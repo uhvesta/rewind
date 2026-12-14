@@ -127,7 +127,8 @@ fn resolve_preempt_on(cli: Option<PreemptOn>, pyproject_preempt_on: Option<&str>
 }
 
 pub fn extract_recorded_project_root(command: &[String]) -> Option<PathBuf> {
-    let mut iter = command.iter();
+    let (inner, _) = rewind_core::runner::strip_netns_command_wrapper(command);
+    let mut iter = inner.iter();
     while let Some(arg) = iter.next() {
         let raw = if arg == "--project-root" {
             iter.next().map(String::as_str)
@@ -145,7 +146,8 @@ pub fn extract_recorded_project_root(command: &[String]) -> Option<PathBuf> {
 }
 
 pub fn extract_recorded_python(command: &[String], project_root: Option<&Path>) -> Option<PathBuf> {
-    let cmd0 = command.first().map(|s| s.trim()).filter(|s| !s.is_empty())?;
+    let (inner, _) = rewind_core::runner::strip_netns_command_wrapper(command);
+    let cmd0 = inner.first().map(|s| s.trim()).filter(|s| !s.is_empty())?;
     let p = PathBuf::from(cmd0);
     if p.is_file() {
         return Some(p);
@@ -748,6 +750,29 @@ mod tests {
             .unwrap();
         assert_eq!(cmd_override.program, other_py.to_string_lossy());
         assert_eq!(ctx_override.runtime_version.as_deref(), Some("3.12.9"));
+
+        // 4. Wrapped `unshare -rn sh -c ... _` netns command unwraps before recovering python and root.
+        let wrapped_cmd = vec![
+            "unshare".to_string(),
+            "-rn".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            "ip link set lo up || true; exec \"$@\"".to_string(),
+            "_".to_string(),
+            ".venv-live/bin/python".to_string(),
+            "-m".to_string(),
+            "rewindpy.fork_server".to_string(),
+            "--project-root".to_string(),
+            proj_dir.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(
+            extract_recorded_project_root(&wrapped_cmd).as_deref(),
+            Some(proj_dir.as_path())
+        );
+        assert_eq!(
+            extract_recorded_python(&wrapped_cmd, Some(proj_dir.as_path())).as_deref(),
+            Some(fake_venv_py.as_path())
+        );
 
         let _ = std::fs::remove_dir_all(&proj_dir);
     }

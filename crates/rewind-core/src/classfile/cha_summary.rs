@@ -9,12 +9,12 @@ use super::parser::{
     ClassView, Instruction, MethodView, Operand, ACC_ABSTRACT, ACC_FINAL, ACC_INTERFACE,
     ACC_NATIVE, ACC_PRIVATE, ACC_STATIC, ACC_SYNCHRONIZED, ACC_VOLATILE,
 };
-use super::zip_scan::{compute_classpath_fingerprint, scan_classpath};
+use super::zip_scan::{scan_classpath, ClasspathScanResult};
 
 /// Magic header for `.rewind/class-summary-v1.bin`.
 pub const SUMMARY_MAGIC: &[u8; 8] = b"RWCSUM01";
 /// Binary format version for `.rewind/class-summary-v1.bin`.
-pub const SUMMARY_VERSION: u32 = 1;
+pub const SUMMARY_VERSION: u32 = 2;
 
 pub const FLAG_READS_SHARED: u16 = 0x0001;
 pub const FLAG_WRITES_SHARED: u16 = 0x0002;
@@ -95,6 +95,7 @@ const OP_ALOAD_3: u8 = 0x2D;
 const OP_IALOAD: u8 = 0x2E;
 const OP_LALOAD: u8 = 0x2F;
 const OP_DALOAD: u8 = 0x31;
+const OP_AALOAD: u8 = 0x32;
 const OP_SALOAD: u8 = 0x35;
 const OP_ISTORE: u8 = 0x36;
 const OP_LSTORE: u8 = 0x37;
@@ -126,6 +127,10 @@ const OP_DUP2_X1: u8 = 0x5D;
 const OP_DUP2_X2: u8 = 0x5E;
 const OP_SWAP: u8 = 0x5F;
 const OP_IADD: u8 = 0x60;
+const OP_IDIV: u8 = 0x6C;
+const OP_LDIV: u8 = 0x6D;
+const OP_IREM: u8 = 0x70;
+const OP_LREM: u8 = 0x71;
 const OP_DREM: u8 = 0x73;
 const OP_INEG: u8 = 0x74;
 const OP_LNEG: u8 = 0x75;
@@ -789,8 +794,13 @@ struct CallArgFlow {
     external_args_safe: bool,
     /// True if this site is an `ObjectMethods` record bootstrap call.
     is_object_method_indy: bool,
-    /// Callback kind if this site is `java/util/Objects.{hashCode,hash,equals,deepEquals,toString}`.
+    /// Callback kind if this site is `java/util/Objects.{hashCode,hash,equals,deepEquals,toString}`
+    /// or `java/lang/String.valueOf(Object)`.
     objects_callback: Option<ObjectsCallbackKind>,
+    /// Categorized `StringBuilder` / `StringBuffer` call site, if any.
+    builder_kind: Option<StringBuilderMethodKind>,
+    /// True when the site receiver is `java/lang/StringBuffer`.
+    is_string_buffer_site: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -800,6 +810,49 @@ enum ObjectsCallbackKind {
     Equals,
     DeepEquals,
     ToString,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StringBuilderMethodKind {
+    PureCtor,
+    CharSeqCtor,
+    PureReader,
+    CompareOtherBuilder,
+    MutatorSafeArgs,
+    MutatorObjectArg(usize),
+    MutatorCharSeqArg(usize),
+    UnknownOrUnsafe,
+}
+
+impl StringBuilderMethodKind {
+    fn is_ctor(self) -> bool {
+        matches!(self, Self::PureCtor | Self::CharSeqCtor)
+    }
+
+    fn is_mutator(self) -> bool {
+        matches!(
+            self,
+            Self::MutatorSafeArgs
+                | Self::MutatorObjectArg(_)
+                | Self::MutatorCharSeqArg(_)
+                | Self::UnknownOrUnsafe
+        )
+    }
+
+    fn obj_arg_pos(self) -> Option<usize> {
+        match self {
+            Self::MutatorObjectArg(pos) => Some(pos),
+            _ => None,
+        }
+    }
+
+    fn charseq_arg_pos(self) -> Option<usize> {
+        match self {
+            Self::CharSeqCtor => Some(0),
+            Self::MutatorCharSeqArg(pos) => Some(pos),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -830,15 +883,22 @@ struct MethodAnalysisIR {
     has_non_field_reads_shared: bool,
     has_non_field_writes_shared: bool,
     fresh_array_write_allocs: u64,
+    fresh_array_read_allocs: u64,
+    fresh_builder_mutated_allocs: u64,
+    fresh_builder_read_allocs: u64,
+    fresh_string_buffer_sync_allocs: u64,
     fresh_array_aastores: Vec<(u64, ArgFlow)>,
     field_reads: Vec<FieldId>,
     field_writes: Vec<(FieldId, bool)>,
     init_this_putfields: BTreeSet<FieldId>,
     init_non_this_putfields: BTreeSet<FieldId>,
     backward_edges: Vec<(usize, usize)>,
-    cfg_succs: Vec<Vec<usize>>,
+    cfg_normal_succs: Vec<Vec<usize>>,
+    cfg_exc_succs: Vec<Vec<usize>>,
     instr_has_local_sync: Vec<bool>,
     instr_can_call_must_sync: Vec<bool>,
+    instr_can_call_exc_must_sync: Vec<bool>,
+    instr_may_exit_exc_uncaught: Vec<bool>,
     instr_is_normal_return: Vec<bool>,
     instr_callees: Vec<BTreeSet<usize>>,
     is_synchronized: bool,
@@ -930,12 +990,16 @@ fn inherits_only_object_method(hierarchy: &ClassHierarchy, cls: &str) -> bool {
 fn external_call_may_return_receiver(
     owner: &str,
     _name: &str,
-    _desc: &str,
+    desc: &str,
     external_args_safe: bool,
 ) -> bool {
-    !external_args_safe
-        || owner == "java/lang/StringBuilder"
-        || owner == "java/lang/String"
+    if !external_args_safe {
+        return true;
+    }
+    if is_string_builder_or_buffer(owner) {
+        return descriptor_return_type(desc) == format!("L{owner};");
+    }
+    owner == "java/lang/String"
 }
 
 fn is_open_world_owner(owner: &str) -> bool {
@@ -976,104 +1040,142 @@ fn resolve_virtual_cached(
     (resolved, fanout_exceeded)
 }
 
-fn is_must_sync_node(
-    idx: usize,
-    instr_has_local_sync: &[bool],
-    instr_can_call_must_sync: &[bool],
-    instr_callees: &[BTreeSet<usize>],
-    flags: &[u16],
-) -> bool {
-    instr_has_local_sync.get(idx).copied().unwrap_or(false)
-        || (instr_can_call_must_sync.get(idx).copied().unwrap_or(false)
-            && !instr_callees[idx].is_empty()
-            && instr_callees[idx]
+fn instr_syncs_normal(ir: &MethodAnalysisIR, idx: usize, flags: &[u16]) -> bool {
+    ir.instr_has_local_sync.get(idx).copied().unwrap_or(false)
+        || (ir.instr_can_call_must_sync.get(idx).copied().unwrap_or(false)
+            && !ir.instr_callees[idx].is_empty()
+            && ir.instr_callees[idx]
                 .iter()
                 .all(|&v| (flags[v] & FLAG_MUST_SYNC) != 0))
 }
 
+fn instr_syncs_exc(ir: &MethodAnalysisIR, idx: usize, must_sync_exc: &[bool]) -> bool {
+    ir.instr_can_call_exc_must_sync
+        .get(idx)
+        .copied()
+        .unwrap_or(false)
+        && !ir.instr_callees[idx].is_empty()
+        && ir.instr_callees[idx]
+            .iter()
+            .all(|&v| must_sync_exc.get(v).copied().unwrap_or(false))
+}
+
+fn opcode_may_throw_jvm_exception(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        OP_LDC
+            | OP_LDC_W
+            | OP_IALOAD..=OP_SALOAD
+            | OP_IASTORE..=OP_SASTORE
+            | OP_IDIV
+            | OP_LDIV
+            | OP_IREM
+            | OP_LREM
+            | OP_GETSTATIC
+            | OP_PUTSTATIC
+            | OP_GETFIELD
+            | OP_PUTFIELD
+            | OP_INVOKEVIRTUAL
+            | OP_INVOKESPECIAL
+            | OP_INVOKESTATIC
+            | OP_INVOKEINTERFACE
+            | OP_INVOKEDYNAMIC
+            | OP_NEW
+            | OP_NEWARRAY
+            | OP_ANEWARRAY
+            | OP_ARRAYLENGTH
+            | OP_ATHROW
+            | OP_CHECKCAST
+            | OP_INSTANCEOF
+            | OP_MONITORENTER
+            | OP_MONITOREXIT
+            | OP_MULTIANEWARRAY
+    )
+}
+
 fn has_sync_free_path(
+    ir: &MethodAnalysisIR,
     start: usize,
     target: usize,
-    cfg_succs: &[Vec<usize>],
-    instr_has_local_sync: &[bool],
-    instr_can_call_must_sync: &[bool],
-    instr_callees: &[BTreeSet<usize>],
     flags: &[u16],
+    must_sync_exc: &[bool],
 ) -> bool {
-    let is_sync_node = |idx: usize| -> bool {
-        is_must_sync_node(
-            idx,
-            instr_has_local_sync,
-            instr_can_call_must_sync,
-            instr_callees,
-            flags,
-        )
-    };
-    if is_sync_node(start) || is_sync_node(target) {
+    let n = ir.cfg_normal_succs.len();
+    if start >= n || target >= n {
         return false;
     }
-    if start == target {
+    if start == target && !instr_syncs_normal(ir, start, flags) {
         return true;
     }
-    let mut visited = vec![false; cfg_succs.len()];
+    let mut visited = vec![false; n];
     let mut queue = VecDeque::new();
     visited[start] = true;
     queue.push_back(start);
     while let Some(u) = queue.pop_front() {
-        for &next in &cfg_succs[u] {
-            if is_sync_node(next) {
-                continue;
+        // Normal-return `FLAG_MUST_SYNC` only seals normal CFG successors; exceptional edges
+        // remain sync-free unless every exceptional exit of the callee is guaranteed synced.
+        if !instr_syncs_normal(ir, u, flags) {
+            for &next in &ir.cfg_normal_succs[u] {
+                if next == target {
+                    return true;
+                }
+                if !visited[next] {
+                    visited[next] = true;
+                    queue.push_back(next);
+                }
             }
-            if next == target {
-                return true;
-            }
-            if !visited[next] {
-                visited[next] = true;
-                queue.push_back(next);
+        }
+        if !instr_syncs_exc(ir, u, must_sync_exc) {
+            for &next in &ir.cfg_exc_succs[u] {
+                if next == target {
+                    return true;
+                }
+                if !visited[next] {
+                    visited[next] = true;
+                    queue.push_back(next);
+                }
             }
         }
     }
     false
 }
 
-fn method_must_sync_on_all_normal_returns(ir: &MethodAnalysisIR, flags: &[u16]) -> bool {
+fn method_must_sync_on_all_normal_returns(
+    ir: &MethodAnalysisIR,
+    flags: &[u16],
+    must_sync_exc: &[bool],
+) -> bool {
     if ir.is_native || ir.is_abstract {
         return false;
     }
     if ir.is_synchronized {
         return true;
     }
-    if ir.cfg_succs.is_empty() || !ir.instr_is_normal_return.iter().any(|&r| r) {
+    if ir.cfg_normal_succs.is_empty() || !ir.instr_is_normal_return.iter().any(|&r| r) {
         return false;
     }
 
-    // 1. Check whether any normal return is reachable from entry `0` without passing through a
-    //    must-sync node.
-    if !is_must_sync_node(
-        0,
-        &ir.instr_has_local_sync,
-        &ir.instr_can_call_must_sync,
-        &ir.instr_callees,
-        flags,
-    ) {
-        let mut visited = vec![false; ir.cfg_succs.len()];
-        let mut queue = VecDeque::new();
-        visited[0] = true;
-        queue.push_back(0usize);
-        while let Some(u) = queue.pop_front() {
-            if ir.instr_is_normal_return[u] {
-                return false;
+    // 1. Check whether any normal return is reachable from entry `0` without crossing a
+    //    sync-blocking edge (`syncs_normal` for normal edges, `syncs_exc` for catch edges).
+    let mut visited = vec![false; ir.cfg_normal_succs.len()];
+    let mut queue = VecDeque::new();
+    visited[0] = true;
+    queue.push_back(0usize);
+    while let Some(u) = queue.pop_front() {
+        if ir.instr_is_normal_return[u] {
+            return false;
+        }
+        if !instr_syncs_normal(ir, u, flags) {
+            for &next in &ir.cfg_normal_succs[u] {
+                if !visited[next] {
+                    visited[next] = true;
+                    queue.push_back(next);
+                }
             }
-            for &next in &ir.cfg_succs[u] {
-                if !visited[next]
-                    && !is_must_sync_node(
-                        next,
-                        &ir.instr_has_local_sync,
-                        &ir.instr_can_call_must_sync,
-                        &ir.instr_callees,
-                        flags,
-                    )
-                {
+        }
+        if !instr_syncs_exc(ir, u, must_sync_exc) {
+            for &next in &ir.cfg_exc_succs[u] {
+                if !visited[next] {
                     visited[next] = true;
                     queue.push_back(next);
                 }
@@ -1083,7 +1185,7 @@ fn method_must_sync_on_all_normal_returns(ir: &MethodAnalysisIR, flags: &[u16]) 
 
     // 2. Require at least one normal return reachable from entry `0` overall so throw-only or
     //    infinite-loop methods with no normal returning path are not vacuously marked MUST_SYNC.
-    let mut visited = vec![false; ir.cfg_succs.len()];
+    let mut visited = vec![false; ir.cfg_normal_succs.len()];
     let mut queue = VecDeque::new();
     visited[0] = true;
     queue.push_back(0usize);
@@ -1091,7 +1193,11 @@ fn method_must_sync_on_all_normal_returns(ir: &MethodAnalysisIR, flags: &[u16]) 
         if ir.instr_is_normal_return[u] {
             return true;
         }
-        for &next in &ir.cfg_succs[u] {
+        for &next in ir
+            .cfg_normal_succs[u]
+            .iter()
+            .chain(ir.cfg_exc_succs[u].iter())
+        {
             if !visited[next] {
                 visited[next] = true;
                 queue.push_back(next);
@@ -1099,6 +1205,58 @@ fn method_must_sync_on_all_normal_returns(ir: &MethodAnalysisIR, flags: &[u16]) 
         }
     }
     false
+}
+
+fn method_must_sync_on_all_exc_exits(
+    ir: &MethodAnalysisIR,
+    method_flags: u16,
+    flags: &[u16],
+    must_sync_exc: &[bool],
+) -> bool {
+    if ir.is_native || ir.is_abstract {
+        return false;
+    }
+    if ir.is_synchronized {
+        return true;
+    }
+    if ir.cfg_normal_succs.is_empty() || (method_flags & (FLAG_HAS_SYNC | FLAG_MUST_SYNC)) == 0 {
+        return false;
+    }
+    let mut visited = vec![false; ir.cfg_normal_succs.len()];
+    let mut queue = VecDeque::new();
+    let mut saw_sync_barrier = false;
+    visited[0] = true;
+    queue.push_back(0usize);
+    while let Some(u) = queue.pop_front() {
+        let normal_synced = instr_syncs_normal(ir, u, flags);
+        let exc_synced = instr_syncs_exc(ir, u, must_sync_exc);
+        if normal_synced || exc_synced {
+            saw_sync_barrier = true;
+        }
+        if ir.instr_is_normal_return[u] {
+            return false;
+        }
+        if !exc_synced && ir.instr_may_exit_exc_uncaught[u] {
+            return false;
+        }
+        if !normal_synced {
+            for &next in &ir.cfg_normal_succs[u] {
+                if !visited[next] {
+                    visited[next] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+        if !exc_synced {
+            for &next in &ir.cfg_exc_succs[u] {
+                if !visited[next] {
+                    visited[next] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    saw_sync_barrier
 }
 
 fn is_two_slot_type(desc: &str) -> bool {
@@ -1176,13 +1334,13 @@ fn resolve_declared_field(
     }
 }
 
-fn resolve_static_or_special_method(
+fn resolve_static_or_special_method_with_owner(
     hierarchy: &ClassHierarchy,
     method_index: &BTreeMap<MethodId, usize>,
     owner: &str,
     name: &str,
     desc: &str,
-) -> Option<usize> {
+) -> Option<(usize, String)> {
     let mut visited = BTreeSet::new();
     let mut cur = Some(owner.to_owned());
     while let Some(ty) = cur {
@@ -1195,11 +1353,197 @@ fn resolve_static_or_special_method(
             descriptor: desc.to_owned(),
         };
         if let Some(&idx) = method_index.get(&mid) {
-            return Some(idx);
+            return Some((idx, ty));
         }
         cur = hierarchy.super_of.get(&ty).and_then(|s| s.clone());
     }
     None
+}
+
+fn resolve_static_or_special_method(
+    hierarchy: &ClassHierarchy,
+    method_index: &BTreeMap<MethodId, usize>,
+    owner: &str,
+    name: &str,
+    desc: &str,
+) -> Option<usize> {
+    resolve_static_or_special_method_with_owner(hierarchy, method_index, owner, name, desc)
+        .map(|(idx, _)| idx)
+}
+
+fn already_initialized_classes(class_name: &str, hierarchy: &ClassHierarchy) -> BTreeSet<String> {
+    let mut init = BTreeSet::new();
+    let mut cur = Some(class_name.to_owned());
+    while let Some(ty) = cur {
+        if !init.insert(ty.clone()) {
+            break;
+        }
+        cur = hierarchy.super_of.get(&ty).and_then(|s| s.clone());
+    }
+    init
+}
+
+fn record_clinit_callees(
+    decl_class: &str,
+    hierarchy: &ClassHierarchy,
+    method_index: &BTreeMap<MethodId, usize>,
+    already_initialized: &BTreeSet<String>,
+    all_callees_set: &mut BTreeSet<usize>,
+) {
+    if already_initialized.contains(decl_class) {
+        return;
+    }
+    if hierarchy.interface_classes.contains(decl_class) {
+        let mid = MethodId {
+            class_name: decl_class.to_owned(),
+            method_name: "<clinit>".to_owned(),
+            descriptor: "()V".to_owned(),
+        };
+        if let Some(&idx) = method_index.get(&mid) {
+            all_callees_set.insert(idx);
+        }
+        return;
+    }
+    let mut visited = BTreeSet::new();
+    let mut cur = Some(decl_class.to_owned());
+    while let Some(ty) = cur {
+        if !visited.insert(ty.clone()) || already_initialized.contains(&ty) {
+            break;
+        }
+        let mid = MethodId {
+            class_name: ty.clone(),
+            method_name: "<clinit>".to_owned(),
+            descriptor: "()V".to_owned(),
+        };
+        if let Some(&idx) = method_index.get(&mid) {
+            all_callees_set.insert(idx);
+        }
+        cur = hierarchy.super_of.get(&ty).and_then(|s| s.clone());
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExternalCallClassification {
+    flags: u16,
+    args_safe: bool,
+    must_sync: bool,
+}
+
+fn atomic_sync_class(name: &str) -> (bool, bool) {
+    // Plain access modes and Object/init utilities provide NO cross-thread synchronization.
+    if matches!(
+        name,
+        "getPlain"
+            | "setPlain"
+            | "weakCompareAndSetPlain"
+            | "<init>"
+            | "length"
+            | "toString"
+            | "hashCode"
+            | "equals"
+    ) {
+        return (false, false);
+    }
+    // Strong/ordered atomic ops guarantee inter-thread ordering (`FLAG_HAS_SYNC` + `must_sync`).
+    if matches!(
+        name,
+        "get"
+            | "set"
+            | "getVolatile"
+            | "setVolatile"
+            | "getAcquire"
+            | "setRelease"
+            | "compareAndSet"
+            | "compareAndExchange"
+            | "compareAndExchangeAcquire"
+            | "compareAndExchangeRelease"
+            | "weakCompareAndSetAcquire"
+            | "weakCompareAndSetRelease"
+            | "weakCompareAndSetVolatile"
+            | "getAndSet"
+            | "getAndIncrement"
+            | "incrementAndGet"
+            | "getAndDecrement"
+            | "decrementAndGet"
+            | "getAndAdd"
+            | "addAndGet"
+            | "getAndBitwiseOr"
+            | "getAndBitwiseAnd"
+            | "getAndBitwiseXor"
+            | "getAndBitwiseOrAcquire"
+            | "getAndBitwiseAndAcquire"
+            | "getAndBitwiseXorAcquire"
+            | "getAndBitwiseOrRelease"
+            | "getAndBitwiseAndRelease"
+            | "getAndBitwiseXorRelease"
+            | "getAndUpdate"
+            | "updateAndGet"
+            | "getAndAccumulate"
+            | "accumulateAndGet"
+            | "attemptStamp"
+            | "getStamp"
+            | "getReference"
+            | "isMarked"
+            | "attemptMark"
+            | "add"
+            | "increment"
+            | "decrement"
+            | "sum"
+            | "reset"
+            | "sumThenReset"
+            | "accumulate"
+            | "getThenReset"
+            | "intValue"
+            | "longValue"
+            | "floatValue"
+            | "doubleValue"
+    ) {
+        return (true, true);
+    }
+    // Weak/opaque accesses (`getOpaque`, `setOpaque`, `lazySet`, `weakCompareAndSet`, unknown):
+    // record possible sync (`FLAG_HAS_SYNC`) without establishing mandatory sync (`must_sync = false`).
+    (true, false)
+}
+
+fn varhandle_sync_class(name: &str) -> (bool, bool) {
+    if matches!(
+        name,
+        "get"
+            | "set"
+            | "getPlain"
+            | "setPlain"
+            | "weakCompareAndSetPlain"
+            | "<init>"
+            | "toString"
+            | "hashCode"
+            | "equals"
+            | "varType"
+            | "coordinateTypes"
+            | "accessModeType"
+            | "isAccessModeSupported"
+    ) {
+        return (false, false);
+    }
+    if matches!(name, "getOpaque" | "setOpaque") {
+        return (true, false);
+    }
+    if name.starts_with("set")
+        || name.starts_with("compareAnd")
+        || matches!(
+            name,
+            "weakCompareAndSet"
+                | "weakCompareAndSetAcquire"
+                | "weakCompareAndSetRelease"
+                | "weakCompareAndSetVolatile"
+                | "getVolatile"
+                | "getAcquire"
+        )
+        || name.starts_with("getAnd")
+        || name.ends_with("Fence")
+    {
+        return (true, true);
+    }
+    (false, false)
 }
 
 fn classify_external_call(
@@ -1207,8 +1551,9 @@ fn classify_external_call(
     owner: &str,
     name: &str,
     desc: &str,
-) -> (u16, bool) {
+) -> ExternalCallClassification {
     let mut flags = 0u16;
+    let mut must_sync = false;
 
     let is_varhandle_owner =
         owner == "java/lang/invoke/VarHandle" || hierarchy.is_subclass_of(owner, "java/lang/invoke/VarHandle");
@@ -1231,9 +1576,20 @@ fn classify_external_call(
         owner.starts_with("java/util/concurrent/StructuredTaskScope")
             || hierarchy.is_subclass_of(owner, "java/util/concurrent/StructuredTaskScope");
 
-    // HAS_SYNC
-    if is_lock_owner
-        || owner.starts_with("java/util/concurrent/atomic/")
+    // HAS_SYNC vs MUST_SYNC
+    if owner.starts_with("java/util/concurrent/atomic/") {
+        let (has_sync, mandatory) = atomic_sync_class(name);
+        if has_sync {
+            flags |= FLAG_HAS_SYNC;
+        }
+        must_sync = mandatory;
+    } else if is_varhandle_owner {
+        let (has_sync, mandatory) = varhandle_sync_class(name);
+        if has_sync {
+            flags |= FLAG_HAS_SYNC;
+        }
+        must_sync = mandatory;
+    } else if is_lock_owner
         || is_blocking_queue_owner
         || is_executor_owner
         || is_structured_task_scope
@@ -1245,13 +1601,6 @@ fn classify_external_call(
                 | "java/util/concurrent/Phaser"
                 | "java/util/concurrent/CompletableFuture"
         )
-        || (is_varhandle_owner
-            && (name.starts_with("set")
-                || name.starts_with("compareAnd")
-                || name.starts_with("weakCompareAnd")
-                || name.starts_with("getAnd")
-                || name.ends_with("Fence")
-                || matches!(name, "getVolatile" | "getAcquire")))
         || (is_unsafe_owner
             && (name.starts_with("put")
                 || name.starts_with("compareAnd")
@@ -1266,6 +1615,7 @@ fn classify_external_call(
             && matches!(name, "start" | "unstarted"))
     {
         flags |= FLAG_HAS_SYNC;
+        must_sync = true;
     }
 
     // HAS_ENV_OR_CLOCK
@@ -1274,9 +1624,23 @@ fn classify_external_call(
             name,
             "nanoTime" | "currentTimeMillis" | "getenv" | "getProperty" | "getProperties"
         ))
-        || (owner == "java/lang/Boolean" && name == "getBoolean")
-        || (owner == "java/lang/Integer" && name == "getInteger")
-        || (owner == "java/lang/Long" && name == "getLong")
+        || (owner == "java/lang/Boolean" && name == "getBoolean" && desc == "(Ljava/lang/String;)Z")
+        || (owner == "java/lang/Integer"
+            && name == "getInteger"
+            && matches!(
+                desc,
+                "(Ljava/lang/String;)Ljava/lang/Integer;"
+                    | "(Ljava/lang/String;I)Ljava/lang/Integer;"
+                    | "(Ljava/lang/String;Ljava/lang/Integer;)Ljava/lang/Integer;"
+            ))
+        || (owner == "java/lang/Long"
+            && name == "getLong"
+            && matches!(
+                desc,
+                "(Ljava/lang/String;)Ljava/lang/Long;"
+                    | "(Ljava/lang/String;J)Ljava/lang/Long;"
+                    | "(Ljava/lang/String;Ljava/lang/Long;)Ljava/lang/Long;"
+            ))
         || (owner == "java/time/Instant" && name == "now")
         || owner == "java/time/Clock"
         || owner.starts_with("java/time/Clock$")
@@ -1290,7 +1654,9 @@ fn classify_external_call(
         || (owner == "java/net/InetAddress" && name == "getLocalHost")
         || (owner == "java/io/File" && name.starts_with("list"))
         || (owner == "java/nio/file/Files" && name == "list")
-        || (owner == "java/lang/Math" && name == "random")
+        || (matches!(owner, "java/lang/Math" | "java/lang/StrictMath")
+            && name == "random"
+            && desc == "()D")
     {
         flags |= FLAG_HAS_ENV_OR_CLOCK;
     }
@@ -1300,9 +1666,16 @@ fn classify_external_call(
         && matches!(
             name,
             "set"
+                | "setPlain"
+                | "setOpaque"
+                | "setVolatile"
+                | "setRelease"
                 | "lazySet"
                 | "getAndSet"
                 | "compareAndSet"
+                | "compareAndExchange"
+                | "compareAndExchangeAcquire"
+                | "compareAndExchangeRelease"
                 | "weakCompareAndSet"
                 | "weakCompareAndSetPlain"
                 | "weakCompareAndSetAcquire"
@@ -1314,16 +1687,28 @@ fn classify_external_call(
                 | "decrementAndGet"
                 | "getAndAdd"
                 | "addAndGet"
+                | "getAndBitwiseOr"
+                | "getAndBitwiseAnd"
+                | "getAndBitwiseXor"
+                | "getAndBitwiseOrAcquire"
+                | "getAndBitwiseAndAcquire"
+                | "getAndBitwiseXorAcquire"
+                | "getAndBitwiseOrRelease"
+                | "getAndBitwiseAndRelease"
+                | "getAndBitwiseXorRelease"
                 | "getAndUpdate"
                 | "updateAndGet"
                 | "getAndAccumulate"
                 | "accumulateAndGet"
+                | "attemptStamp"
+                | "attemptMark"
                 | "add"
                 | "increment"
                 | "decrement"
                 | "reset"
                 | "sumThenReset"
                 | "accumulate"
+                | "getThenReset"
         ))
         || (is_varhandle_owner
             && (name.starts_with("set")
@@ -1391,33 +1776,8 @@ fn classify_external_call(
         flags |= FLAG_WRITES_SHARED;
     }
 
-    // Pure / local-only JDK methods that do NOT read shared heap or escape arguments.
-    let is_pure_jdk = (owner == "java/lang/Object"
-        && matches!(
-            name,
-            "<init>" | "equals" | "hashCode" | "getClass" | "toString"
-        ))
-        || owner == "java/lang/Math" && name != "random"
-        || owner == "java/lang/StrictMath"
-        || (owner == "java/util/Objects" && is_pure_objects_method(name, desc))
-        || (owner == "java/lang/String" && name != "intern")
-        || owner == "java/lang/StringBuilder"
-        || (matches!(
-            owner,
-            "java/lang/Boolean"
-                | "java/lang/Byte"
-                | "java/lang/Short"
-                | "java/lang/Character"
-                | "java/lang/Integer"
-                | "java/lang/Long"
-                | "java/lang/Float"
-                | "java/lang/Double"
-                | "java/lang/Number"
-        ) && !matches!(name, "getBoolean" | "getInteger" | "getLong"))
-        || (owner == "java/lang/Enum" && matches!(name, "<init>" | "name" | "ordinal"))
-        || (owner == "java/lang/Throwable"
-            && matches!(name, "<init>" | "getMessage" | "getCause"))
-        || owner == "java/lang/Record";
+    // Strict method+descriptor pure JDK whitelist (no class-wide wildcards).
+    let is_pure_jdk = is_strict_pure_jdk_method(owner, name, desc);
 
     if !is_pure_jdk && (flags & FLAG_HAS_ENV_OR_CLOCK) == 0 {
         if !(is_varhandle_owner && name.ends_with("Fence")) {
@@ -1425,25 +1785,388 @@ fn classify_external_call(
         }
     }
 
-    let args_safe = is_pure_jdk;
-    (flags, args_safe)
+    ExternalCallClassification {
+        flags,
+        args_safe: is_pure_jdk,
+        must_sync,
+    }
+}
+
+fn is_pure_math_method(name: &str, desc: &str) -> bool {
+    matches!(
+        (name, desc),
+        ("abs", "(I)I" | "(J)J" | "(F)F" | "(D)D")
+            | ("absExact", "(I)I" | "(J)J")
+            | ("min", "(II)I" | "(JJ)J" | "(FF)F" | "(DD)D")
+            | ("max", "(II)I" | "(JJ)J" | "(FF)F" | "(DD)D")
+            | ("addExact", "(II)I" | "(JJ)J")
+            | ("subtractExact", "(II)I" | "(JJ)J")
+            | ("multiplyExact", "(II)I" | "(JI)J" | "(JJ)J")
+            | ("divideExact", "(II)I" | "(JJ)J")
+            | ("floorDiv", "(II)I" | "(JI)J" | "(JJ)J")
+            | ("floorDivExact", "(II)I" | "(JJ)J")
+            | ("ceilDiv", "(II)I" | "(JI)J" | "(JJ)J")
+            | ("ceilDivExact", "(II)I" | "(JJ)J")
+            | ("floorMod", "(II)I" | "(JI)I" | "(JJ)J")
+            | ("ceilMod", "(II)I" | "(JI)I" | "(JJ)J")
+            | ("incrementExact", "(I)I" | "(J)J")
+            | ("decrementExact", "(I)I" | "(J)J")
+            | ("negateExact", "(I)I" | "(J)J")
+            | ("toIntExact", "(J)I")
+            | ("multiplyFull", "(II)J")
+            | ("multiplyHigh", "(JJ)J")
+            | ("unsignedMultiplyHigh", "(JJ)J")
+            | ("round", "(F)I" | "(D)J")
+            | ("getExponent", "(F)I" | "(D)I")
+            | ("scalb", "(DI)D" | "(FI)F")
+            | ("copySign", "(DD)D" | "(FF)F")
+            | ("nextAfter", "(DD)D" | "(FD)F" | "(FF)F")
+            | ("clamp", "(JII)I" | "(JJJ)J" | "(DDD)D" | "(FFF)F")
+            | ("fma", "(DDD)D" | "(FFF)F")
+            | ("atan2", "(DD)D")
+            | ("IEEEremainder", "(DD)D")
+            | ("pow", "(DD)D")
+            | ("hypot", "(DD)D")
+            | (
+                "sin"
+                    | "cos"
+                    | "tan"
+                    | "asin"
+                    | "acos"
+                    | "atan"
+                    | "toRadians"
+                    | "toDegrees"
+                    | "exp"
+                    | "log"
+                    | "log10"
+                    | "sqrt"
+                    | "cbrt"
+                    | "ceil"
+                    | "floor"
+                    | "rint"
+                    | "sinh"
+                    | "cosh"
+                    | "tanh"
+                    | "expm1"
+                    | "log1p"
+                    | "ulp"
+                    | "signum"
+                    | "nextUp"
+                    | "nextDown",
+                "(D)D"
+            )
+            | ("ulp" | "signum" | "nextUp" | "nextDown", "(F)F")
+    )
+}
+
+fn is_pure_wrapper_method(owner: &str, name: &str, desc: &str) -> bool {
+    let (prim, box_desc) = match owner {
+        "java/lang/Boolean" => ("Z", "Ljava/lang/Boolean;"),
+        "java/lang/Byte" => ("B", "Ljava/lang/Byte;"),
+        "java/lang/Short" => ("S", "Ljava/lang/Short;"),
+        "java/lang/Character" => ("C", "Ljava/lang/Character;"),
+        "java/lang/Integer" => ("I", "Ljava/lang/Integer;"),
+        "java/lang/Long" => ("J", "Ljava/lang/Long;"),
+        "java/lang/Float" => ("F", "Ljava/lang/Float;"),
+        "java/lang/Double" => ("D", "Ljava/lang/Double;"),
+        _ => return false,
+    };
+    if (name == "<init>" && desc == format!("({prim})V"))
+        || (name == "valueOf"
+            && (desc == format!("({prim}){box_desc}")
+                || (owner != "java/lang/Character"
+                    && desc == format!("(Ljava/lang/String;){box_desc}"))))
+        || (name == "toString"
+            && (desc == "()Ljava/lang/String;" || desc == format!("({prim})Ljava/lang/String;")))
+        || (name == "hashCode" && (desc == "()I" || desc == format!("({prim})I")))
+        || (name == "equals" && desc == "(Ljava/lang/Object;)Z")
+        || (name == "compareTo" && desc == format!("({box_desc})I"))
+        || (name == "compare" && desc == format!("({prim}{prim})I"))
+    {
+        return true;
+    }
+    if matches!(
+        owner,
+        "java/lang/Byte" | "java/lang/Short" | "java/lang/Integer" | "java/lang/Long"
+            | "java/lang/Float" | "java/lang/Double"
+    ) && matches!(
+        (name, desc),
+        ("byteValue", "()B")
+            | ("shortValue", "()S")
+            | ("intValue", "()I")
+            | ("longValue", "()J")
+            | ("floatValue", "()F")
+            | ("doubleValue", "()D")
+    ) {
+        return true;
+    }
+    match owner {
+        "java/lang/Boolean" => matches!(
+            (name, desc),
+            ("booleanValue", "()Z")
+                | ("parseBoolean", "(Ljava/lang/String;)Z")
+                | ("logicalAnd" | "logicalOr" | "logicalXor", "(ZZ)Z")
+        ),
+        "java/lang/Byte" => matches!(
+            (name, desc),
+            ("parseByte", "(Ljava/lang/String;)B" | "(Ljava/lang/String;I)B")
+                | ("decode", "(Ljava/lang/String;)Ljava/lang/Byte;")
+                | ("toUnsignedInt", "(B)I")
+                | ("toUnsignedLong", "(B)J")
+                | ("compareUnsigned", "(BB)I")
+        ),
+        "java/lang/Short" => matches!(
+            (name, desc),
+            ("parseShort", "(Ljava/lang/String;)S" | "(Ljava/lang/String;I)S")
+                | ("decode", "(Ljava/lang/String;)Ljava/lang/Short;")
+                | ("reverseBytes", "(S)S")
+                | ("toUnsignedInt", "(S)I")
+                | ("toUnsignedLong", "(S)J")
+                | ("compareUnsigned", "(SS)I")
+        ),
+        "java/lang/Character" => matches!(
+            (name, desc),
+            ("charValue", "()C")
+                | ("reverseBytes", "(C)C")
+                | ("isDigit" | "isLetter" | "isLetterOrDigit" | "isWhitespace" | "isSpaceChar"
+                    | "isUpperCase" | "isLowerCase" | "isTitleCase" | "isBmpCodePoint"
+                    | "isValidCodePoint" | "isSupplementaryCodePoint", "(C)Z" | "(I)Z")
+                | ("isHighSurrogate" | "isLowSurrogate", "(C)Z")
+                | ("isSurrogatePair", "(CC)Z")
+                | ("toCodePoint", "(CC)I")
+                | ("highSurrogate" | "lowSurrogate", "(I)C")
+                | ("toUpperCase" | "toLowerCase" | "toTitleCase", "(C)C" | "(I)I")
+                | ("digit", "(CI)I" | "(II)I")
+                | ("forDigit", "(II)C")
+                | ("charCount", "(I)I")
+        ),
+        "java/lang/Integer" => matches!(
+            (name, desc),
+            ("parseInt" | "parseUnsignedInt", "(Ljava/lang/String;)I" | "(Ljava/lang/String;I)I")
+                | ("valueOf", "(Ljava/lang/String;I)Ljava/lang/Integer;")
+                | ("decode", "(Ljava/lang/String;)Ljava/lang/Integer;")
+                | ("toHexString" | "toOctalString" | "toBinaryString" | "toUnsignedString", "(I)Ljava/lang/String;")
+                | ("toString" | "toUnsignedString", "(II)Ljava/lang/String;")
+                | ("toUnsignedLong", "(I)J")
+                | ("compareUnsigned" | "divideUnsigned" | "remainderUnsigned" | "min" | "max" | "sum"
+                    | "rotateLeft" | "rotateRight", "(II)I")
+                | ("highestOneBit" | "lowestOneBit" | "numberOfLeadingZeros" | "numberOfTrailingZeros"
+                    | "bitCount" | "reverse" | "reverseBytes" | "signum", "(I)I")
+        ),
+        "java/lang/Long" => matches!(
+            (name, desc),
+            ("parseLong" | "parseUnsignedLong", "(Ljava/lang/String;)J" | "(Ljava/lang/String;I)J")
+                | ("valueOf", "(Ljava/lang/String;I)Ljava/lang/Long;")
+                | ("decode", "(Ljava/lang/String;)Ljava/lang/Long;")
+                | ("toHexString" | "toOctalString" | "toBinaryString" | "toUnsignedString", "(J)Ljava/lang/String;")
+                | ("toString" | "toUnsignedString", "(JI)Ljava/lang/String;")
+                | ("compareUnsigned", "(JJ)I")
+                | ("divideUnsigned" | "remainderUnsigned" | "min" | "max" | "sum", "(JJ)J")
+                | ("rotateLeft" | "rotateRight", "(JI)J")
+                | ("numberOfLeadingZeros" | "numberOfTrailingZeros" | "bitCount" | "signum", "(J)I")
+                | ("highestOneBit" | "lowestOneBit" | "reverse" | "reverseBytes", "(J)J")
+        ),
+        "java/lang/Float" => matches!(
+            (name, desc),
+            ("parseFloat", "(Ljava/lang/String;)F")
+                | ("isNaN" | "isInfinite", "()Z" | "(F)Z")
+                | ("isFinite", "(F)Z")
+                | ("floatToIntBits" | "floatToRawIntBits", "(F)I")
+                | ("intBitsToFloat", "(I)F")
+                | ("min" | "max" | "sum", "(FF)F")
+        ),
+        "java/lang/Double" => matches!(
+            (name, desc),
+            ("parseDouble", "(Ljava/lang/String;)D")
+                | ("isNaN" | "isInfinite", "()Z" | "(D)Z")
+                | ("isFinite", "(D)Z")
+                | ("doubleToLongBits" | "doubleToRawLongBits", "(D)J")
+                | ("longBitsToDouble", "(J)D")
+                | ("min" | "max" | "sum", "(DD)D")
+        ),
+        _ => false,
+    }
+}
+
+fn is_pure_string_method(name: &str, desc: &str) -> bool {
+    matches!(
+        (name, desc),
+        ("<init>", "()V" | "(Ljava/lang/String;)V")
+            | ("length" | "hashCode", "()I")
+            | ("isEmpty" | "isBlank", "()Z")
+            | ("charAt", "(I)C")
+            | ("codePointAt" | "codePointBefore", "(I)I")
+            | ("codePointCount" | "offsetByCodePoints", "(II)I")
+            | ("equals", "(Ljava/lang/Object;)Z")
+            | ("equalsIgnoreCase" | "startsWith" | "endsWith" | "matches", "(Ljava/lang/String;)Z")
+            | ("startsWith", "(Ljava/lang/String;I)Z")
+            | ("compareTo" | "compareToIgnoreCase", "(Ljava/lang/String;)I")
+            | ("regionMatches", "(ILjava/lang/String;II)Z" | "(ZILjava/lang/String;II)Z")
+            | ("indexOf" | "lastIndexOf", "(I)I" | "(II)I" | "(Ljava/lang/String;)I" | "(Ljava/lang/String;I)I")
+            | ("indexOf", "(III)I" | "(Ljava/lang/String;II)I")
+            | ("substring", "(I)Ljava/lang/String;" | "(II)Ljava/lang/String;")
+            | ("subSequence", "(II)Ljava/lang/CharSequence;")
+            | ("concat" | "stripIndent" | "translateEscapes", "()Ljava/lang/String;")
+            | ("concat", "(Ljava/lang/String;)Ljava/lang/String;")
+            | ("trim" | "strip" | "stripLeading" | "stripTrailing" | "toString", "()Ljava/lang/String;")
+            | ("repeat", "(I)Ljava/lang/String;")
+            | ("indent", "(I)Ljava/lang/String;")
+            | ("replace", "(CC)Ljava/lang/String;")
+            | ("replaceAll" | "replaceFirst", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
+            | ("split", "(Ljava/lang/String;)[Ljava/lang/String;" | "(Ljava/lang/String;I)[Ljava/lang/String;")
+            | ("toCharArray", "()[C")
+            | (
+                "valueOf",
+                "(Z)Ljava/lang/String;"
+                    | "(C)Ljava/lang/String;"
+                    | "(I)Ljava/lang/String;"
+                    | "(J)Ljava/lang/String;"
+                    | "(F)Ljava/lang/String;"
+                    | "(D)Ljava/lang/String;"
+            )
+    )
+}
+
+fn is_strict_pure_jdk_method(owner: &str, name: &str, desc: &str) -> bool {
+    match owner {
+        "java/lang/Object" => matches!(
+            (name, desc),
+            ("<init>", "()V") | ("getClass", "()Ljava/lang/Class;")
+        ),
+        "java/lang/Math" | "java/lang/StrictMath" => is_pure_math_method(name, desc),
+        "java/util/Objects" => is_pure_objects_method(name, desc),
+        "java/lang/String" => is_pure_string_method(name, desc),
+        "java/lang/Number" | "java/lang/Record" => name == "<init>" && desc == "()V",
+        "java/lang/Enum" => matches!(
+            (name, desc),
+            ("<init>", "(Ljava/lang/String;I)V")
+                | ("name", "()Ljava/lang/String;")
+                | ("ordinal", "()I")
+        ),
+        "java/lang/Throwable" => matches!(
+            (name, desc),
+            (
+                "<init>",
+                "()V"
+                    | "(Ljava/lang/String;)V"
+                    | "(Ljava/lang/Throwable;)V"
+                    | "(Ljava/lang/String;Ljava/lang/Throwable;)V"
+            )
+        ),
+        _ => is_pure_wrapper_method(owner, name, desc),
+    }
+}
+
+fn is_string_builder_or_buffer(owner: &str) -> bool {
+    matches!(owner, "java/lang/StringBuilder" | "java/lang/StringBuffer")
+}
+
+fn classify_string_builder_method(
+    owner: &str,
+    name: &str,
+    desc: &str,
+) -> StringBuilderMethodKind {
+    let self_ret = if owner == "java/lang/StringBuffer" {
+        "Ljava/lang/StringBuffer;"
+    } else {
+        "Ljava/lang/StringBuilder;"
+    };
+    match (name, desc) {
+        ("<init>", "()V" | "(I)V" | "(Ljava/lang/String;)V") => StringBuilderMethodKind::PureCtor,
+        ("<init>", "(Ljava/lang/CharSequence;)V") => StringBuilderMethodKind::CharSeqCtor,
+        ("length" | "capacity", "()I")
+        | ("isEmpty", "()Z")
+        | ("charAt", "(I)C")
+        | ("codePointAt" | "codePointBefore", "(I)I")
+        | ("codePointCount" | "offsetByCodePoints", "(II)I")
+        | ("substring", "(I)Ljava/lang/String;" | "(II)Ljava/lang/String;")
+        | ("subSequence", "(II)Ljava/lang/CharSequence;")
+        | ("toString", "()Ljava/lang/String;")
+        | ("indexOf" | "lastIndexOf", "(Ljava/lang/String;)I" | "(Ljava/lang/String;I)I") => {
+            StringBuilderMethodKind::PureReader
+        }
+        ("compareTo", d) if d == format!("(L{owner};)I") => {
+            StringBuilderMethodKind::CompareOtherBuilder
+        }
+        ("append", d) => {
+            if d == format!("(Ljava/lang/Object;){self_ret}") {
+                StringBuilderMethodKind::MutatorObjectArg(0)
+            } else if d == format!("(Ljava/lang/CharSequence;){self_ret}")
+                || d == format!("(Ljava/lang/CharSequence;II){self_ret}")
+            {
+                StringBuilderMethodKind::MutatorCharSeqArg(0)
+            } else if d == format!("(Ljava/lang/StringBuffer;){self_ret}") {
+                StringBuilderMethodKind::UnknownOrUnsafe
+            } else if matches!(
+                d.strip_suffix(self_ret),
+                Some("(Z)" | "(C)" | "(I)" | "(J)" | "(F)" | "(D)" | "(Ljava/lang/String;)")
+            ) {
+                StringBuilderMethodKind::MutatorSafeArgs
+            } else {
+                StringBuilderMethodKind::UnknownOrUnsafe
+            }
+        }
+        ("insert", d) => {
+            if d == format!("(ILjava/lang/Object;){self_ret}") {
+                StringBuilderMethodKind::MutatorObjectArg(1)
+            } else if d == format!("(ILjava/lang/CharSequence;){self_ret}")
+                || d == format!("(ILjava/lang/CharSequence;II){self_ret}")
+            {
+                StringBuilderMethodKind::MutatorCharSeqArg(1)
+            } else if matches!(
+                d.strip_suffix(self_ret),
+                Some("(IZ)" | "(IC)" | "(II)" | "(IJ)" | "(IF)" | "(ID)" | "(ILjava/lang/String;)")
+            ) {
+                StringBuilderMethodKind::MutatorSafeArgs
+            } else {
+                StringBuilderMethodKind::UnknownOrUnsafe
+            }
+        }
+        ("appendCodePoint", d) if d == format!("(I){self_ret}") => {
+            StringBuilderMethodKind::MutatorSafeArgs
+        }
+        ("delete", d) if d == format!("(II){self_ret}") => {
+            StringBuilderMethodKind::MutatorSafeArgs
+        }
+        ("deleteCharAt", d) if d == format!("(I){self_ret}") => {
+            StringBuilderMethodKind::MutatorSafeArgs
+        }
+        ("replace", d) if d == format!("(IILjava/lang/String;){self_ret}") => {
+            StringBuilderMethodKind::MutatorSafeArgs
+        }
+        ("reverse", d) if d == format!("(){self_ret}") => StringBuilderMethodKind::MutatorSafeArgs,
+        ("setCharAt", "(IC)V")
+        | ("setLength" | "ensureCapacity", "(I)V")
+        | ("trimToSize", "()V") => StringBuilderMethodKind::MutatorSafeArgs,
+        _ => StringBuilderMethodKind::UnknownOrUnsafe,
+    }
 }
 
 fn is_pure_objects_method(name: &str, desc: &str) -> bool {
     matches!(
-        name,
-        "isNull"
-            | "nonNull"
-            | "requireNonNullElse"
-            | "checkIndex"
-            | "checkFromToIndex"
-            | "checkFromIndexSize"
-            | "toIdentityString"
-            | "<init>"
-    ) || (name == "requireNonNull" && !desc.contains("Ljava/util/function/Supplier;"))
+        (name, desc),
+        ("isNull" | "nonNull", "(Ljava/lang/Object;)Z")
+            | (
+                "requireNonNull",
+                "(Ljava/lang/Object;)Ljava/lang/Object;"
+                    | "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;"
+            )
+            | ("requireNonNullElse", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
+            | ("checkIndex", "(II)I" | "(JJ)J")
+            | ("checkFromToIndex", "(III)I" | "(JJJ)J")
+            | ("checkFromIndexSize", "(III)I" | "(JJJ)J")
+            | ("toIdentityString", "(Ljava/lang/Object;)Ljava/lang/String;")
+            | ("<init>", "()V")
+    )
 }
 
 fn objects_callback_kind(owner: &str, name: &str, desc: &str) -> Option<ObjectsCallbackKind> {
+    if owner == "java/lang/String"
+        && name == "valueOf"
+        && desc == "(Ljava/lang/Object;)Ljava/lang/String;"
+    {
+        return Some(ObjectsCallbackKind::ToString);
+    }
     if owner != "java/util/Objects" {
         return None;
     }
@@ -1854,15 +2577,22 @@ fn simulate_method_body(
             has_non_field_reads_shared: is_native,
             has_non_field_writes_shared: is_native,
             fresh_array_write_allocs: 0,
+            fresh_array_read_allocs: 0,
+            fresh_builder_mutated_allocs: 0,
+            fresh_builder_read_allocs: 0,
+            fresh_string_buffer_sync_allocs: 0,
             fresh_array_aastores: Vec::new(),
             field_reads: Vec::new(),
             field_writes: Vec::new(),
             init_this_putfields: BTreeSet::new(),
             init_non_this_putfields: BTreeSet::new(),
             backward_edges: Vec::new(),
-            cfg_succs: Vec::new(),
+            cfg_normal_succs: Vec::new(),
+            cfg_exc_succs: Vec::new(),
             instr_has_local_sync: Vec::new(),
             instr_can_call_must_sync: Vec::new(),
+            instr_can_call_exc_must_sync: Vec::new(),
+            instr_may_exit_exc_uncaught: Vec::new(),
             instr_is_normal_return: Vec::new(),
             instr_callees: Vec::new(),
             is_synchronized,
@@ -1895,14 +2625,50 @@ fn simulate_method_body(
     let mut local_returns_this = false;
     let mut return_call_sites = BTreeSet::new();
     let mut call_sites_by_instr: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut builder_cb_sites: BTreeMap<usize, usize> = BTreeMap::new();
     let mut call_site_instr_idx: Vec<usize> = Vec::new();
     let mut indy_kinds: BTreeMap<usize, IndyKind> = BTreeMap::new();
     let mut call_sites: Vec<CallArgFlow> = Vec::new();
     let mut all_callees_set = BTreeSet::new();
     let mut instr_has_local_sync = vec![false; instrs.len()];
     let mut instr_can_call_must_sync = vec![false; instrs.len()];
+    let mut instr_can_call_exc_must_sync = vec![false; instrs.len()];
     let mut instr_is_normal_return = vec![false; instrs.len()];
     let mut instr_callees: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); instrs.len()];
+    let already_initialized = already_initialized_classes(&class_name, hierarchy);
+
+    let apply_ext_flags = |ext: ExternalCallClassification,
+                           resolved_empty: bool,
+                           fanout_exceeded: bool,
+                           has_native_target: bool,
+                           is_static_invoke: bool,
+                           idx: usize,
+                           local_flags: &mut u16,
+                           has_non_field_reads_shared: &mut bool,
+                           has_non_field_writes_shared: &mut bool,
+                           instr_has_local_sync: &mut [bool],
+                           instr_can_call_must_sync: &mut [bool],
+                           instr_can_call_exc_must_sync: &mut [bool]|
+     -> bool {
+        *local_flags |= ext.flags;
+        if (ext.flags & FLAG_READS_SHARED) != 0 {
+            *has_non_field_reads_shared = true;
+        }
+        if (ext.flags & FLAG_WRITES_SHARED) != 0 {
+            *has_non_field_writes_shared = true;
+        }
+        if ext.must_sync && !fanout_exceeded && !has_native_target {
+            if resolved_empty {
+                instr_has_local_sync[idx] = true;
+            } else {
+                instr_can_call_must_sync[idx] = true;
+                if is_static_invoke {
+                    instr_can_call_exc_must_sync[idx] = true;
+                }
+            }
+        }
+        ext.args_safe && !fanout_exceeded && !has_native_target
+    };
 
     let mut has_non_field_reads_shared = is_native;
     let mut has_non_field_writes_shared = is_native;
@@ -1938,13 +2704,13 @@ fn simulate_method_body(
                     }
                 }
             }
-            OP_IALOAD..=OP_SALOAD => {
+            OP_IALOAD..=OP_SALOAD if instr.opcode != OP_AALOAD => {
                 local_flags |= FLAG_READS_SHARED;
                 has_non_field_reads_shared = true;
             }
-            OP_IASTORE..=OP_SASTORE => {
-                // Handled precisely during abstract stack simulation (writes to non-escaping
-                // fresh local arrays stay local unless the array escapes or is returned).
+            OP_IASTORE..=OP_SASTORE | OP_AALOAD => {
+                // Reference loads and writes to non-escaping fresh local arrays are refined
+                // during abstract stack simulation.
             }
             OP_IRETURN..=OP_RETURN => {
                 instr_is_normal_return[idx] = true;
@@ -1955,19 +2721,42 @@ fn simulate_method_body(
             }
             OP_NEW | OP_NEWARRAY | OP_ANEWARRAY | OP_MULTIANEWARRAY => {
                 instr_alloc_bit[idx] = alloc_bit_for();
+                if instr.opcode == OP_NEW {
+                    if let Operand::CpIndex(cp_idx) = instr.operand {
+                        if let Ok(cls_name) = cv.cp.class_name(cp_idx) {
+                            record_clinit_callees(
+                                cls_name.as_ref(),
+                                hierarchy,
+                                method_index,
+                                &already_initialized,
+                                &mut all_callees_set,
+                            );
+                        }
+                    }
+                }
             }
             OP_GETSTATIC | OP_GETFIELD => {
                 if let Operand::CpIndex(cp_idx) = instr.operand {
                     let mref = cv.cp.member_ref(cp_idx)?;
                     field_owners.insert(mref.owner.as_ref().to_owned());
+                    let is_static_op = instr.opcode == OP_GETSTATIC;
                     let fid = resolve_declared_field(
                         hierarchy,
                         declared_fields,
                         mref.owner.as_ref(),
                         mref.name.as_ref(),
                         mref.descriptor.as_ref(),
-                        instr.opcode == OP_GETSTATIC,
+                        is_static_op,
                     );
+                    if is_static_op {
+                        record_clinit_callees(
+                            &fid.owner,
+                            hierarchy,
+                            method_index,
+                            &already_initialized,
+                            &mut all_callees_set,
+                        );
+                    }
                     if !ef_fields.contains_key(&fid) {
                         local_flags |= FLAG_READS_SHARED;
                     }
@@ -1987,6 +2776,15 @@ fn simulate_method_body(
                         mref.descriptor.as_ref(),
                         is_static_op,
                     );
+                    if is_static_op {
+                        record_clinit_callees(
+                            &fid.owner,
+                            hierarchy,
+                            method_index,
+                            &already_initialized,
+                            &mut all_callees_set,
+                        );
+                    }
                     let is_safe_ef_write = match ef_fields.get(&fid) {
                         Some(&ef_flag) if (ef_flag & EF_STATIC_CLINIT_ONLY) != 0 => {
                             is_static_op && method_name == "<clinit>" && class_name == fid.owner
@@ -2064,8 +2862,16 @@ fn simulate_method_body(
                     } else {
                         None
                     };
+                    let builder_kind =
+                        if obj_callback.is_none() && is_string_builder_or_buffer(owner) {
+                            Some(classify_string_builder_method(owner, name, desc))
+                        } else {
+                            None
+                        };
+                    let is_string_buffer_site =
+                        builder_kind.is_some() && owner == "java/lang/StringBuffer";
 
-                    if obj_callback.is_none() {
+                    if obj_callback.is_none() && builder_kind.is_none() {
                         if instr.opcode == OP_INVOKEVIRTUAL || instr.opcode == OP_INVOKEINTERFACE {
                             let (targets, exceeded) = resolve_virtual_cached(
                                 hierarchy,
@@ -2078,21 +2884,51 @@ fn simulate_method_body(
                             );
                             resolved_targets = targets;
                             fanout_exceeded = exceeded;
-                        } else if let Some(target_idx) = resolve_static_or_special_method(
+                        } else if let Some((target_idx, decl_cls)) =
+                            resolve_static_or_special_method_with_owner(
+                                hierarchy,
+                                method_index,
+                                owner,
+                                name,
+                                desc,
+                            )
+                        {
+                            resolved_targets.push(target_idx);
+                            if instr.opcode == OP_INVOKESTATIC {
+                                record_clinit_callees(
+                                    &decl_cls,
+                                    hierarchy,
+                                    method_index,
+                                    &already_initialized,
+                                    &mut all_callees_set,
+                                );
+                            }
+                        } else if instr.opcode == OP_INVOKESTATIC {
+                            record_clinit_callees(
+                                owner,
+                                hierarchy,
+                                method_index,
+                                &already_initialized,
+                                &mut all_callees_set,
+                            );
+                        }
+                    } else if instr.opcode == OP_INVOKESTATIC {
+                        // Static callbacks (`Objects.*`, `String.valueOf`) still trigger JVMS
+                        // static initialization of their declaring class if ever defined in CP.
+                        record_clinit_callees(
+                            owner,
                             hierarchy,
                             method_index,
-                            owner,
-                            name,
-                            desc,
-                        ) {
-                            resolved_targets.push(target_idx);
-                        }
+                            &already_initialized,
+                            &mut all_callees_set,
+                        );
                     }
 
                     let has_native_target = resolved_targets
                         .iter()
                         .any(|t| native_method_indices.contains(t));
                     let has_external_target = obj_callback.is_none()
+                        && builder_kind.is_none()
                         && (resolved_targets.is_empty()
                             || is_open_world_owner(owner)
                             || fanout_exceeded
@@ -2104,33 +2940,37 @@ fn simulate_method_body(
                         has_non_field_writes_shared = true;
                     }
                     if has_external_target {
-                        let (ext_flags, args_safe) =
-                            classify_external_call(hierarchy, owner, name, desc);
-                        local_flags |= ext_flags;
-                        if (ext_flags & FLAG_READS_SHARED) != 0 {
-                            has_non_field_reads_shared = true;
-                        }
-                        if (ext_flags & FLAG_WRITES_SHARED) != 0 {
-                            has_non_field_writes_shared = true;
-                        }
-                        let ext_has_sync = (ext_flags & FLAG_HAS_SYNC) != 0;
-                        if ext_has_sync && !fanout_exceeded && !has_native_target {
-                            if resolved_targets.is_empty() {
-                                instr_has_local_sync[idx] = true;
-                            } else {
-                                instr_can_call_must_sync[idx] = true;
-                            }
-                        }
-                        external_args_safe = args_safe && !fanout_exceeded && !has_native_target;
+                        let ext = classify_external_call(hierarchy, owner, name, desc);
+                        external_args_safe = apply_ext_flags(
+                            ext,
+                            resolved_targets.is_empty(),
+                            fanout_exceeded,
+                            has_native_target,
+                            instr.opcode == OP_INVOKESTATIC,
+                            idx,
+                            &mut local_flags,
+                            &mut has_non_field_reads_shared,
+                            &mut has_non_field_writes_shared,
+                            &mut instr_has_local_sync,
+                            &mut instr_can_call_must_sync,
+                            &mut instr_can_call_exc_must_sync,
+                        );
+                    } else if builder_kind.is_some() {
+                        external_args_safe = true;
                     } else if obj_callback.is_none()
                         && !resolved_targets.is_empty()
                         && !fanout_exceeded
                         && !has_native_target
                     {
                         instr_can_call_must_sync[idx] = true;
+                        if instr.opcode == OP_INVOKESTATIC {
+                            instr_can_call_exc_must_sync[idx] = true;
+                        }
                     }
 
-                    if is_ref_return_type(desc) {
+                    let is_fluid_builder_ret = builder_kind.is_some()
+                        && descriptor_return_type(desc) == format!("L{owner};");
+                    if is_ref_return_type(desc) && !is_fluid_builder_ret {
                         instr_alloc_bit[idx] = alloc_bit_for();
                     }
 
@@ -2139,14 +2979,31 @@ fn simulate_method_body(
                         instr_callees[idx].insert(t);
                     }
 
-                    let arg_slots = match obj_callback {
-                        Some(ObjectsCallbackKind::Equals | ObjectsCallbackKind::DeepEquals) => 1,
-                        Some(
-                            ObjectsCallbackKind::HashCode
-                            | ObjectsCallbackKind::HashVarargs
-                            | ObjectsCallbackKind::ToString,
-                        ) => 0,
-                        None => descriptor_param_count(desc).min(64),
+                    let arg_slots = if let Some(bk) = builder_kind {
+                        match bk {
+                            StringBuilderMethodKind::PureCtor
+                            | StringBuilderMethodKind::PureReader
+                            | StringBuilderMethodKind::MutatorSafeArgs
+                            | StringBuilderMethodKind::MutatorObjectArg(_) => 0,
+                            StringBuilderMethodKind::CharSeqCtor
+                            | StringBuilderMethodKind::CompareOtherBuilder
+                            | StringBuilderMethodKind::MutatorCharSeqArg(_)
+                            | StringBuilderMethodKind::UnknownOrUnsafe => {
+                                descriptor_param_count(desc).min(64)
+                            }
+                        }
+                    } else {
+                        match obj_callback {
+                            Some(ObjectsCallbackKind::Equals | ObjectsCallbackKind::DeepEquals) => {
+                                1
+                            }
+                            Some(
+                                ObjectsCallbackKind::HashCode
+                                | ObjectsCallbackKind::HashVarargs
+                                | ObjectsCallbackKind::ToString,
+                            ) => 0,
+                            None => descriptor_param_count(desc).min(64),
+                        }
                     };
 
                     let site_idx = call_sites.len();
@@ -2170,7 +3027,35 @@ fn simulate_method_body(
                         external_args_safe,
                         is_object_method_indy: false,
                         objects_callback: obj_callback,
+                        builder_kind,
+                        is_string_buffer_site,
                     });
+                    if builder_kind.and_then(|k| k.obj_arg_pos()).is_some() {
+                        let cb_site_idx = call_sites.len();
+                        call_site_instr_idx.push(idx);
+                        builder_cb_sites.insert(idx, cb_site_idx);
+                        call_sites.push(CallArgFlow {
+                            site_idx: cb_site_idx,
+                            owner: owner.to_owned(),
+                            name: name.to_owned(),
+                            desc: desc.to_owned(),
+                            args: Vec::new(),
+                            receiver_param_bits: 0,
+                            receiver_has_this: false,
+                            receiver_alloc_ids: 0,
+                            receiver_call_sites: BTreeSet::new(),
+                            return_alloc_bit: None,
+                            targets: Vec::new(),
+                            has_external_target: false,
+                            is_own_or_super_init: false,
+                            own_or_super_init_safe: false,
+                            external_args_safe: true,
+                            is_object_method_indy: false,
+                            objects_callback: Some(ObjectsCallbackKind::ToString),
+                            builder_kind: None,
+                            is_string_buffer_site: false,
+                        });
+                    }
                 }
             }
             OP_INVOKEDYNAMIC => {
@@ -2311,29 +3196,26 @@ fn simulate_method_body(
                                     has_non_field_writes_shared = true;
                                 }
                                 if has_external_target {
-                                    let (ext_flags, args_safe) = classify_external_call(
+                                    let ext = classify_external_call(
                                         hierarchy,
                                         &target.impl_owner,
                                         &target.impl_name,
                                         &target.impl_descriptor,
                                     );
-                                    local_flags |= ext_flags;
-                                    if (ext_flags & FLAG_READS_SHARED) != 0 {
-                                        has_non_field_reads_shared = true;
-                                    }
-                                    if (ext_flags & FLAG_WRITES_SHARED) != 0 {
-                                        has_non_field_writes_shared = true;
-                                    }
-                                    let ext_has_sync = (ext_flags & FLAG_HAS_SYNC) != 0;
-                                    if ext_has_sync && !fanout_exceeded && !has_native_target {
-                                        if resolved_targets.is_empty() {
-                                            instr_has_local_sync[idx] = true;
-                                        } else {
-                                            instr_can_call_must_sync[idx] = true;
-                                        }
-                                    }
-                                    external_args_safe =
-                                        args_safe && !fanout_exceeded && !has_native_target;
+                                    external_args_safe = apply_ext_flags(
+                                        ext,
+                                        resolved_targets.is_empty(),
+                                        fanout_exceeded,
+                                        has_native_target,
+                                        false,
+                                        idx,
+                                        &mut local_flags,
+                                        &mut has_non_field_reads_shared,
+                                        &mut has_non_field_writes_shared,
+                                        &mut instr_has_local_sync,
+                                        &mut instr_can_call_must_sync,
+                                        &mut instr_can_call_exc_must_sync,
+                                    );
                                 } else if !resolved_targets.is_empty()
                                     && !fanout_exceeded
                                     && !has_native_target
@@ -2394,6 +3276,8 @@ fn simulate_method_body(
                         external_args_safe,
                         is_object_method_indy,
                         objects_callback: None,
+                        builder_kind: None,
+                        is_string_buffer_site: false,
                     });
                 }
             }
@@ -2417,8 +3301,11 @@ fn simulate_method_body(
         }
     }
 
-    // Build intraprocedural CFG and backward loop edges (`target_bci <= instr.bci`).
-    let mut cfg_succs = vec![Vec::new(); instrs.len()];
+    // Build intraprocedural CFG separated into normal edges vs exceptional edges, plus
+    // backward loop edges (`target_bci <= instr.bci`) and uncaught-exception throwability.
+    let mut cfg_normal_succs = vec![Vec::new(); instrs.len()];
+    let mut cfg_exc_succs = vec![Vec::new(); instrs.len()];
+    let mut instr_may_exit_exc_uncaught = vec![false; instrs.len()];
     let mut backward_edges = Vec::new();
     for (idx, instr) in instrs.iter().enumerate() {
         let falls_through = !matches!(
@@ -2439,20 +3326,27 @@ fn simulate_method_body(
                 | OP_ATHROW
         );
         if falls_through && idx + 1 < instrs.len() {
-            cfg_succs[idx].push(idx + 1);
+            cfg_normal_succs[idx].push(idx + 1);
         }
         for (target_bci, target_idx) in decode_branch_targets(instr, &bci_to_idx) {
-            cfg_succs[idx].push(target_idx);
+            cfg_normal_succs[idx].push(target_idx);
             if target_bci <= instr.bci {
                 backward_edges.push((target_idx, idx));
             }
         }
+        let mut has_catch_all = false;
         for handler in exception_table {
             if u32::from(handler.start_pc) <= instr.bci && instr.bci < u32::from(handler.end_pc) {
+                if handler.catch_type.is_none() {
+                    has_catch_all = true;
+                }
                 if let Some(&h_idx) = bci_to_idx.get(&u32::from(handler.handler_pc)) {
-                    cfg_succs[idx].push(h_idx);
+                    cfg_exc_succs[idx].push(h_idx);
                 }
             }
+        }
+        if !has_catch_all && opcode_may_throw_jvm_exception(instr.opcode) {
+            instr_may_exit_exc_uncaught[idx] = true;
         }
     }
     // Retain CFG and per-instruction call/sync metadata for all methods so Phase 3b can compute
@@ -2466,9 +3360,20 @@ fn simulate_method_body(
     let mut observed_obj_arg0_ty: BTreeMap<usize, AType> = BTreeMap::new();
     let mut obj_varargs_arrays: BTreeMap<usize, AVal> = BTreeMap::new();
     let mut obj_extra_vals: BTreeMap<usize, ArgFlow> = BTreeMap::new();
+    let mut builder_unconfined_recv: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut builder_charseq_ty: BTreeMap<usize, AType> = BTreeMap::new();
+    let mut call_site_visited = vec![false; call_sites.len()];
+    let mut call_site_recv_may_be_null = vec![false; call_sites.len()];
     let mut alloc_array_elem_types = vec![AType::Unset; MAX_ALLOC_SITE_BITS];
     let mut alloc_array_aastores = vec![ArgFlow::default(); MAX_ALLOC_SITE_BITS];
+    let mut alloc_array_elem_fresh = vec![false; MAX_ALLOC_SITE_BITS];
+    let mut alloc_array_elem_non_fresh = vec![false; MAX_ALLOC_SITE_BITS];
+    let mut aaload_sites_for_bit = vec![BTreeSet::new(); MAX_ALLOC_SITE_BITS];
     let mut fresh_array_write_allocs = 0u64;
+    let mut fresh_array_read_allocs = 0u64;
+    let mut fresh_builder_mutated_allocs = 0u64;
+    let mut fresh_builder_read_allocs = 0u64;
+    let mut fresh_string_buffer_sync_allocs = 0u64;
     let mut non_objects_hash_used_allocs = 0u64;
 
     // Forward abstract stack/locals simulation with exception_table edges and fallback seeding.
@@ -2506,6 +3411,8 @@ fn simulate_method_body(
             local_this_escapes = true;
             local_arg_escape_bits = u64::MAX;
             returns_non_fresh = true;
+            local_flags |= FLAG_READS_SHARED;
+            has_non_field_reads_shared = true;
             if returns_ref {
                 local_returned_param_bits = u64::MAX;
                 if !is_static_method {
@@ -2520,6 +3427,7 @@ fn simulate_method_body(
             continue;
         };
         let instr = &instrs[idx];
+        let prev_escaped_allocs = local_escaped_alloc_ids;
 
         // Propagate exception_table edges from pre-instruction locals before executing `instr`.
         if !exception_table.is_empty() {
@@ -2606,6 +3514,67 @@ fn simulate_method_body(
                 let v = state.get_local(slot);
                 state.push1(v);
             }
+            OP_AALOAD => {
+                let _index = state.pop1();
+                let arrayref = state.pop1();
+                non_objects_hash_used_allocs |= arrayref.alloc_ids;
+                let is_tracked_fresh_array = !arrayref.may_be_non_fresh
+                    && arrayref.alloc_ids != 0
+                    && arrayref.return_call_sites.is_empty()
+                    && (local_escaped_alloc_ids & arrayref.alloc_ids) == 0;
+                if is_tracked_fresh_array {
+                    fresh_array_read_allocs |= arrayref.alloc_ids;
+                } else {
+                    local_flags |= FLAG_READS_SHARED;
+                    has_non_field_reads_shared = true;
+                }
+                let mut loaded = AVal {
+                    may_be_non_fresh: !is_tracked_fresh_array,
+                    ty: AType::Unset,
+                    ..AVal::default()
+                };
+                if arrayref.alloc_ids != 0 {
+                    for b in 0..MAX_ALLOC_SITE_BITS {
+                        if (arrayref.alloc_ids & (1u64 << b)) != 0 {
+                            aaload_sites_for_bit[b].insert(idx);
+                            let entry = &alloc_array_aastores[b];
+                            loaded.param_bits |= entry.param_bits;
+                            loaded.is_this |= entry.has_this;
+                            loaded.alloc_ids |= entry.alloc_ids;
+                            loaded.may_be_fresh |= alloc_array_elem_fresh[b];
+                            loaded.may_be_non_fresh |= alloc_array_elem_non_fresh[b];
+                            loaded
+                                .return_call_sites
+                                .extend(entry.call_sites.iter().copied());
+                            loaded.ty.join(&alloc_array_elem_types[b]);
+                        }
+                    }
+                }
+                if matches!(loaded.ty, AType::Unset) {
+                    if let AType::Class { name, .. } = &arrayref.ty {
+                        if let Some(elem_desc) = name.strip_prefix('[') {
+                            if elem_desc.starts_with('[') {
+                                loaded.ty = AType::from_descriptor(elem_desc, hierarchy);
+                                // Nested sub-arrays from `multianewarray` do not own separate
+                                // allocation bits unless an explicit sub-array `aastore` ran.
+                                if loaded.alloc_ids == 0 {
+                                    loaded.may_be_non_fresh = true;
+                                }
+                            } else if !is_tracked_fresh_array {
+                                loaded.ty = AType::from_descriptor(elem_desc, hierarchy);
+                            }
+                        }
+                    }
+                }
+                if matches!(loaded.ty, AType::Unset) {
+                    loaded.ty = if is_tracked_fresh_array {
+                        AType::Null
+                    } else {
+                        AType::Unknown
+                    };
+                }
+                state.push1(loaded);
+            }
             OP_IALOAD..=OP_SALOAD => {
                 state.pop_n(2);
                 if instr.opcode == OP_LALOAD || instr.opcode == OP_DALOAD {
@@ -2684,15 +3653,37 @@ fn simulate_method_body(
                     if instr.opcode == OP_AASTORE {
                         for b in 0..MAX_ALLOC_SITE_BITS {
                             if (arrayref.alloc_ids & (1u64 << b)) != 0 {
-                                alloc_array_elem_types[b].join(&val.ty);
+                                let ty_changed = alloc_array_elem_types[b].join(&val.ty);
                                 let entry = &mut alloc_array_aastores[b];
+                                let old_params = entry.param_bits;
+                                let old_this = entry.has_this;
+                                let old_allocs = entry.alloc_ids;
+                                let old_sites_len = entry.call_sites.len();
+                                let old_ef = alloc_array_elem_fresh[b];
+                                let old_enf = alloc_array_elem_non_fresh[b];
                                 entry.param_bits |= val.param_bits;
                                 entry.has_this |= val.is_this;
                                 entry.alloc_ids |= val.alloc_ids;
                                 entry.is_ref = true;
+                                alloc_array_elem_fresh[b] |= val.may_be_fresh;
+                                alloc_array_elem_non_fresh[b] |= val.may_be_non_fresh;
                                 for &cs in &val.return_call_sites {
                                     if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
                                         entry.call_sites.insert(cs);
+                                    }
+                                }
+                                let changed = ty_changed
+                                    || entry.param_bits != old_params
+                                    || entry.has_this != old_this
+                                    || entry.alloc_ids != old_allocs
+                                    || entry.call_sites.len() != old_sites_len
+                                    || alloc_array_elem_fresh[b] != old_ef
+                                    || alloc_array_elem_non_fresh[b] != old_enf;
+                                if changed {
+                                    for &load_idx in &aaload_sites_for_bit[b] {
+                                        if load_idx != idx && !worklist.contains(&load_idx) {
+                                            worklist.push_back(load_idx);
+                                        }
                                     }
                                 }
                             }
@@ -3019,169 +4010,301 @@ fn simulate_method_body(
                     };
 
                     if let Some(&site_idx) = call_sites_by_instr.get(&idx) {
-                        let site = &mut call_sites[site_idx];
-                        if site.objects_callback != Some(ObjectsCallbackKind::HashVarargs) {
+                        call_site_visited[site_idx] = true;
+                        if let Some(ref recv) = receiver {
+                            let recv_may_be_null = !(recv.is_strictly_this()
+                                || (!recv.may_be_non_fresh
+                                    && recv.alloc_ids != 0
+                                    && recv.return_call_sites.is_empty()
+                                    && !matches!(recv.ty, AType::Null | AType::Unknown | AType::Unset)));
+                            if recv_may_be_null {
+                                call_site_recv_may_be_null[site_idx] = true;
+                            }
+                        }
+
+                        let builder_kind = call_sites[site_idx].builder_kind;
+                        let is_string_buffer_site = call_sites[site_idx].is_string_buffer_site;
+                        if let Some(bk) = builder_kind {
                             for arg_val in &popped_args {
                                 non_objects_hash_used_allocs |= arg_val.alloc_ids;
                             }
                             if let Some(ref recv) = receiver {
                                 non_objects_hash_used_allocs |= recv.alloc_ids;
                             }
-                        }
-                        if let Some(cb_kind) = site.objects_callback {
-                            match cb_kind {
-                                ObjectsCallbackKind::HashCode => {
-                                    if let Some(arg0) = popped_args.first() {
-                                        observed_obj_arg0_ty
-                                            .entry(site_idx)
-                                            .or_default()
-                                            .join(&arg0.ty);
-                                        site.receiver_param_bits |= arg0.param_bits;
-                                        site.receiver_has_this |= arg0.is_this;
-                                        site.receiver_alloc_ids |= arg0.alloc_ids;
-                                        for &cs in &arg0.return_call_sites {
-                                            if !site_has_alloc_bit.get(cs).copied().unwrap_or(false)
+                            let recv_confined = receiver.as_ref().is_some_and(|recv| {
+                                !recv.may_be_non_fresh
+                                    && !recv.is_this
+                                    && recv.param_bits == 0
+                                    && recv.alloc_ids != 0
+                                    && recv.return_call_sites.is_empty()
+                                    && (local_escaped_alloc_ids & recv.alloc_ids) == 0
+                            });
+                            if recv_confined {
+                                builder_unconfined_recv.entry(site_idx).or_insert(false);
+                                if let Some(ref recv) = receiver {
+                                    if bk.is_mutator() {
+                                        fresh_builder_mutated_allocs |= recv.alloc_ids;
+                                    } else if !bk.is_ctor() {
+                                        fresh_builder_read_allocs |= recv.alloc_ids;
+                                    }
+                                    if is_string_buffer_site && !bk.is_ctor() {
+                                        fresh_string_buffer_sync_allocs |= recv.alloc_ids;
+                                    }
+                                }
+                            } else {
+                                builder_unconfined_recv.insert(site_idx, true);
+                                if let Some(ref recv) = receiver {
+                                    mark_val_escaped(
+                                        recv,
+                                        &site_has_alloc_bit,
+                                        &mut local_this_escapes,
+                                        &mut local_arg_escape_bits,
+                                        &mut local_escaped_alloc_ids,
+                                        &mut local_escaped_call_sites,
+                                    );
+                                }
+                            }
+                            if let Some(arg_pos) = bk.charseq_arg_pos() {
+                                if let Some(arg_val) = popped_args.get(arg_pos) {
+                                    builder_charseq_ty
+                                        .entry(site_idx)
+                                        .or_default()
+                                        .join(&arg_val.ty);
+                                }
+                            }
+                            if let Some(obj_pos) = bk.obj_arg_pos() {
+                                if let (Some(&cb_site_idx), Some(arg_val)) =
+                                    (builder_cb_sites.get(&idx), popped_args.get(obj_pos))
+                                {
+                                    observed_obj_arg0_ty
+                                        .entry(cb_site_idx)
+                                        .or_default()
+                                        .join(&arg_val.ty);
+                                    let cb_site = &mut call_sites[cb_site_idx];
+                                    cb_site.receiver_param_bits |= arg_val.param_bits;
+                                    cb_site.receiver_has_this |= arg_val.is_this;
+                                    cb_site.receiver_alloc_ids |= arg_val.alloc_ids;
+                                    for &cs in &arg_val.return_call_sites {
+                                        if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                            cb_site.receiver_call_sites.insert(cs);
+                                        }
+                                    }
+                                }
+                            } else {
+                                let site = &mut call_sites[site_idx];
+                                for (p_idx, (arg_val, pty)) in
+                                    popped_args.iter().zip(param_types.iter()).enumerate()
+                                {
+                                    if let Some(slot) = site.args.get_mut(p_idx) {
+                                        slot.param_bits |= arg_val.param_bits;
+                                        slot.has_this |= arg_val.is_this;
+                                        slot.alloc_ids |= arg_val.alloc_ids;
+                                        slot.is_ref = is_ref_type_desc(pty);
+                                        for &cs in &arg_val.return_call_sites {
+                                            if !site_has_alloc_bit
+                                                .get(cs)
+                                                .copied()
+                                                .unwrap_or(false)
                                             {
-                                                site.receiver_call_sites.insert(cs);
+                                                slot.call_sites.insert(cs);
                                             }
                                         }
                                     }
                                 }
-                                ObjectsCallbackKind::ToString => {
-                                    if let Some(arg0) = popped_args.first() {
-                                        observed_obj_arg0_ty
-                                            .entry(site_idx)
-                                            .or_default()
-                                            .join(&arg0.ty);
-                                        site.receiver_param_bits |= arg0.param_bits;
-                                        site.receiver_has_this |= arg0.is_this;
-                                        site.receiver_alloc_ids |= arg0.alloc_ids;
-                                        for &cs in &arg0.return_call_sites {
-                                            if !site_has_alloc_bit.get(cs).copied().unwrap_or(false)
-                                            {
-                                                site.receiver_call_sites.insert(cs);
-                                            }
-                                        }
-                                    }
-                                    if let Some(arg1) = popped_args.get(1) {
-                                        let entry = obj_extra_vals.entry(site_idx).or_default();
-                                        entry.param_bits |= arg1.param_bits;
-                                        entry.has_this |= arg1.is_this;
-                                        entry.alloc_ids |= arg1.alloc_ids;
-                                        entry.is_ref = true;
-                                        for &cs in &arg1.return_call_sites {
-                                            if !site_has_alloc_bit.get(cs).copied().unwrap_or(false)
-                                            {
-                                                entry.call_sites.insert(cs);
-                                            }
+                                if let Some(ref recv) = receiver {
+                                    site.receiver_param_bits |= recv.param_bits;
+                                    site.receiver_has_this |= recv.is_this;
+                                    site.receiver_alloc_ids |= recv.alloc_ids;
+                                    for &cs in &recv.return_call_sites {
+                                        if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                            site.receiver_call_sites.insert(cs);
                                         }
                                     }
                                 }
-                                ObjectsCallbackKind::Equals | ObjectsCallbackKind::DeepEquals => {
-                                    if let Some(arg0) = popped_args.first() {
-                                        observed_obj_arg0_ty
-                                            .entry(site_idx)
-                                            .or_default()
-                                            .join(&arg0.ty);
-                                        site.receiver_param_bits |= arg0.param_bits;
-                                        site.receiver_has_this |= arg0.is_this;
-                                        site.receiver_alloc_ids |= arg0.alloc_ids;
-                                        for &cs in &arg0.return_call_sites {
-                                            if !site_has_alloc_bit.get(cs).copied().unwrap_or(false)
-                                            {
-                                                site.receiver_call_sites.insert(cs);
+                            }
+                        } else {
+                            let site = &mut call_sites[site_idx];
+                            if site.objects_callback != Some(ObjectsCallbackKind::HashVarargs) {
+                                for arg_val in &popped_args {
+                                    non_objects_hash_used_allocs |= arg_val.alloc_ids;
+                                }
+                                if let Some(ref recv) = receiver {
+                                    non_objects_hash_used_allocs |= recv.alloc_ids;
+                                }
+                            }
+                            if let Some(cb_kind) = site.objects_callback {
+                                match cb_kind {
+                                    ObjectsCallbackKind::HashCode => {
+                                        if let Some(arg0) = popped_args.first() {
+                                            observed_obj_arg0_ty
+                                                .entry(site_idx)
+                                                .or_default()
+                                                .join(&arg0.ty);
+                                            site.receiver_param_bits |= arg0.param_bits;
+                                            site.receiver_has_this |= arg0.is_this;
+                                            site.receiver_alloc_ids |= arg0.alloc_ids;
+                                            for &cs in &arg0.return_call_sites {
+                                                if !site_has_alloc_bit
+                                                    .get(cs)
+                                                    .copied()
+                                                    .unwrap_or(false)
+                                                {
+                                                    site.receiver_call_sites.insert(cs);
+                                                }
                                             }
                                         }
                                     }
-                                    if let Some(arg1) = popped_args.get(1) {
-                                        if let Some(slot) = site.args.get_mut(0) {
-                                            slot.param_bits |= arg1.param_bits;
-                                            slot.has_this |= arg1.is_this;
-                                            slot.alloc_ids |= arg1.alloc_ids;
-                                            slot.is_ref = true;
+                                    ObjectsCallbackKind::ToString => {
+                                        if let Some(arg0) = popped_args.first() {
+                                            observed_obj_arg0_ty
+                                                .entry(site_idx)
+                                                .or_default()
+                                                .join(&arg0.ty);
+                                            site.receiver_param_bits |= arg0.param_bits;
+                                            site.receiver_has_this |= arg0.is_this;
+                                            site.receiver_alloc_ids |= arg0.alloc_ids;
+                                            for &cs in &arg0.return_call_sites {
+                                                if !site_has_alloc_bit
+                                                    .get(cs)
+                                                    .copied()
+                                                    .unwrap_or(false)
+                                                {
+                                                    site.receiver_call_sites.insert(cs);
+                                                }
+                                            }
+                                        }
+                                        if let Some(arg1) = popped_args.get(1) {
+                                            let entry =
+                                                obj_extra_vals.entry(site_idx).or_default();
+                                            entry.param_bits |= arg1.param_bits;
+                                            entry.has_this |= arg1.is_this;
+                                            entry.alloc_ids |= arg1.alloc_ids;
+                                            entry.is_ref = true;
                                             for &cs in &arg1.return_call_sites {
                                                 if !site_has_alloc_bit
                                                     .get(cs)
                                                     .copied()
                                                     .unwrap_or(false)
                                                 {
-                                                    slot.call_sites.insert(cs);
+                                                    entry.call_sites.insert(cs);
                                                 }
                                             }
                                         }
                                     }
-                                }
-                                ObjectsCallbackKind::HashVarargs => {
-                                    if let Some(arr_val) = popped_args.first() {
-                                        obj_varargs_arrays
-                                            .entry(site_idx)
-                                            .and_modify(|existing| {
-                                                existing.join(arr_val);
-                                            })
-                                            .or_insert_with(|| arr_val.clone());
-                                    }
-                                }
-                            }
-                        } else {
-                            for (p_idx, (arg_val, pty)) in
-                                popped_args.iter().zip(param_types.iter()).enumerate()
-                            {
-                                let is_ref = is_ref_type_desc(pty);
-                                if let Some(slot) = site.args.get_mut(p_idx) {
-                                    slot.param_bits |= arg_val.param_bits;
-                                    slot.has_this |= arg_val.is_this;
-                                    slot.alloc_ids |= arg_val.alloc_ids;
-                                    slot.is_ref = is_ref;
-                                    for &cs in &arg_val.return_call_sites {
-                                        if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
-                                            slot.call_sites.insert(cs);
+                                    ObjectsCallbackKind::Equals
+                                    | ObjectsCallbackKind::DeepEquals => {
+                                        if let Some(arg0) = popped_args.first() {
+                                            observed_obj_arg0_ty
+                                                .entry(site_idx)
+                                                .or_default()
+                                                .join(&arg0.ty);
+                                            site.receiver_param_bits |= arg0.param_bits;
+                                            site.receiver_has_this |= arg0.is_this;
+                                            site.receiver_alloc_ids |= arg0.alloc_ids;
+                                            for &cs in &arg0.return_call_sites {
+                                                if !site_has_alloc_bit
+                                                    .get(cs)
+                                                    .copied()
+                                                    .unwrap_or(false)
+                                                {
+                                                    site.receiver_call_sites.insert(cs);
+                                                }
+                                            }
+                                        }
+                                        if let Some(arg1) = popped_args.get(1) {
+                                            if let Some(slot) = site.args.get_mut(0) {
+                                                slot.param_bits |= arg1.param_bits;
+                                                slot.has_this |= arg1.is_this;
+                                                slot.alloc_ids |= arg1.alloc_ids;
+                                                slot.is_ref = true;
+                                                for &cs in &arg1.return_call_sites {
+                                                    if !site_has_alloc_bit
+                                                        .get(cs)
+                                                        .copied()
+                                                        .unwrap_or(false)
+                                                    {
+                                                        slot.call_sites.insert(cs);
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
-                                } else if !site.targets.is_empty() {
-                                    mark_val_escaped(
-                                        arg_val,
-                                        &site_has_alloc_bit,
-                                        &mut local_this_escapes,
-                                        &mut local_arg_escape_bits,
-                                        &mut local_escaped_alloc_ids,
-                                        &mut local_escaped_call_sites,
-                                    );
-                                }
-                                if site.has_external_target && !site.external_args_safe {
-                                    mark_val_escaped(
-                                        arg_val,
-                                        &site_has_alloc_bit,
-                                        &mut local_this_escapes,
-                                        &mut local_arg_escape_bits,
-                                        &mut local_escaped_alloc_ids,
-                                        &mut local_escaped_call_sites,
-                                    );
-                                }
-                            }
-                            if let Some(recv) = receiver {
-                                site.receiver_param_bits |= recv.param_bits;
-                                site.receiver_has_this |= recv.is_this;
-                                site.receiver_alloc_ids |= recv.alloc_ids;
-                                for &cs in &recv.return_call_sites {
-                                    if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
-                                        site.receiver_call_sites.insert(cs);
+                                    ObjectsCallbackKind::HashVarargs => {
+                                        if let Some(arr_val) = popped_args.first() {
+                                            obj_varargs_arrays
+                                                .entry(site_idx)
+                                                .and_modify(|existing| {
+                                                    existing.join(arr_val);
+                                                })
+                                                .or_insert_with(|| arr_val.clone());
+                                        }
                                     }
                                 }
-                                if site.has_external_target {
-                                    let skip_escape = if site.is_own_or_super_init {
-                                        site.own_or_super_init_safe
-                                    } else {
-                                        site.external_args_safe
-                                    };
-                                    if !skip_escape {
+                            } else {
+                                for (p_idx, (arg_val, pty)) in
+                                    popped_args.iter().zip(param_types.iter()).enumerate()
+                                {
+                                    let is_ref = is_ref_type_desc(pty);
+                                    if let Some(slot) = site.args.get_mut(p_idx) {
+                                        slot.param_bits |= arg_val.param_bits;
+                                        slot.has_this |= arg_val.is_this;
+                                        slot.alloc_ids |= arg_val.alloc_ids;
+                                        slot.is_ref = is_ref;
+                                        for &cs in &arg_val.return_call_sites {
+                                            if !site_has_alloc_bit
+                                                .get(cs)
+                                                .copied()
+                                                .unwrap_or(false)
+                                            {
+                                                slot.call_sites.insert(cs);
+                                            }
+                                        }
+                                    } else if !site.targets.is_empty() {
                                         mark_val_escaped(
-                                            &recv,
+                                            arg_val,
                                             &site_has_alloc_bit,
                                             &mut local_this_escapes,
                                             &mut local_arg_escape_bits,
                                             &mut local_escaped_alloc_ids,
                                             &mut local_escaped_call_sites,
                                         );
+                                    }
+                                    if site.has_external_target && !site.external_args_safe {
+                                        mark_val_escaped(
+                                            arg_val,
+                                            &site_has_alloc_bit,
+                                            &mut local_this_escapes,
+                                            &mut local_arg_escape_bits,
+                                            &mut local_escaped_alloc_ids,
+                                            &mut local_escaped_call_sites,
+                                        );
+                                    }
+                                }
+                                if let Some(ref recv) = receiver {
+                                    site.receiver_param_bits |= recv.param_bits;
+                                    site.receiver_has_this |= recv.is_this;
+                                    site.receiver_alloc_ids |= recv.alloc_ids;
+                                    for &cs in &recv.return_call_sites {
+                                        if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                            site.receiver_call_sites.insert(cs);
+                                        }
+                                    }
+                                    if site.has_external_target {
+                                        let skip_escape = if site.is_own_or_super_init {
+                                            site.own_or_super_init_safe
+                                        } else {
+                                            site.external_args_safe
+                                        };
+                                        if !skip_escape {
+                                            mark_val_escaped(
+                                                recv,
+                                                &site_has_alloc_bit,
+                                                &mut local_this_escapes,
+                                                &mut local_arg_escape_bits,
+                                                &mut local_escaped_alloc_ids,
+                                                &mut local_escaped_call_sites,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -3192,47 +4315,64 @@ fn simulate_method_body(
                             if is_two_slot_type(ret) {
                                 state.push2_non_fresh();
                             } else if is_ref_return_type(desc) {
-                                let mut ret_ty = AType::from_descriptor(ret, hierarchy);
-                                if mref.owner.as_ref() == "java/util/Objects" {
-                                    if mref.name.as_ref() == "requireNonNull"
-                                        && !desc.contains("Ljava/util/function/Supplier;")
-                                    {
-                                        if let Some(arg0) = popped_args.first() {
-                                            ret_ty = arg0.ty.clone();
-                                        }
-                                    } else if mref.name.as_ref() == "requireNonNullElse" {
-                                        if let (Some(a0), Some(a1)) =
-                                            (popped_args.first(), popped_args.get(1))
-                                        {
-                                            let mut joined = a0.ty.clone();
-                                            joined.join(&a1.ty);
-                                            ret_ty = joined;
-                                        }
+                                if builder_kind.is_some()
+                                    && ret == format!("L{};", mref.owner.as_ref())
+                                {
+                                    if let Some(mut recv_val) = receiver {
+                                        recv_val.ty = AType::Class {
+                                            name: mref.owner.as_ref().to_owned(),
+                                            exact: true,
+                                        };
+                                        state.push1(recv_val);
+                                    } else {
+                                        state.push1(AVal::non_fresh());
                                     }
-                                }
-                                let mut res_val = AVal::call_result(
-                                    site_idx,
-                                    instr_alloc_bit[idx],
-                                    site.has_external_target || site.targets.is_empty(),
-                                    ret_ty,
-                                );
-                                if site.objects_callback == Some(ObjectsCallbackKind::ToString) {
-                                    if let Some(default_str) = popped_args.get(1) {
-                                        res_val.param_bits |= default_str.param_bits;
-                                        res_val.is_this |= default_str.is_this;
-                                        res_val.alloc_ids |= default_str.alloc_ids;
-                                        for &cs in &default_str.return_call_sites {
-                                            if !site_has_alloc_bit
-                                                .get(cs)
-                                                .copied()
-                                                .unwrap_or(false)
+                                } else {
+                                    let site = &call_sites[site_idx];
+                                    let mut ret_ty = AType::from_descriptor(ret, hierarchy);
+                                    if mref.owner.as_ref() == "java/util/Objects" {
+                                        if mref.name.as_ref() == "requireNonNull"
+                                            && !desc.contains("Ljava/util/function/Supplier;")
+                                        {
+                                            if let Some(arg0) = popped_args.first() {
+                                                ret_ty = arg0.ty.clone();
+                                            }
+                                        } else if mref.name.as_ref() == "requireNonNullElse" {
+                                            if let (Some(a0), Some(a1)) =
+                                                (popped_args.first(), popped_args.get(1))
                                             {
-                                                res_val.return_call_sites.insert(cs);
+                                                let mut joined = a0.ty.clone();
+                                                joined.join(&a1.ty);
+                                                ret_ty = joined;
                                             }
                                         }
                                     }
+                                    let mut res_val = AVal::call_result(
+                                        site_idx,
+                                        instr_alloc_bit[idx],
+                                        builder_kind.is_some()
+                                            || site.has_external_target
+                                            || site.targets.is_empty(),
+                                        ret_ty,
+                                    );
+                                    if site.objects_callback == Some(ObjectsCallbackKind::ToString) {
+                                        if let Some(default_str) = popped_args.get(1) {
+                                            res_val.param_bits |= default_str.param_bits;
+                                            res_val.is_this |= default_str.is_this;
+                                            res_val.alloc_ids |= default_str.alloc_ids;
+                                            for &cs in &default_str.return_call_sites {
+                                                if !site_has_alloc_bit
+                                                    .get(cs)
+                                                    .copied()
+                                                    .unwrap_or(false)
+                                                {
+                                                    res_val.return_call_sites.insert(cs);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    state.push1(res_val);
                                 }
-                                state.push1(res_val);
                             } else {
                                 state.push1(AVal::non_fresh());
                             }
@@ -3558,6 +4698,19 @@ fn simulate_method_body(
             _ => {}
         }
 
+        let newly_escaped = local_escaped_alloc_ids & !prev_escaped_allocs;
+        if newly_escaped != 0 {
+            for b in 0..MAX_ALLOC_SITE_BITS {
+                if (newly_escaped & (1u64 << b)) != 0 {
+                    for &load_idx in &aaload_sites_for_bit[b] {
+                        if load_idx != idx && !worklist.contains(&load_idx) {
+                            worklist.push_back(load_idx);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut next_indices = Vec::new();
         if fallthrough && idx + 1 < instrs.len() {
             next_indices.push(idx + 1);
@@ -3794,6 +4947,96 @@ fn simulate_method_body(
         }
     }
 
+    // Refine `StringBuilder` / `StringBuffer` call effects now that receiver confinement and
+    // `CharSequence` argument types have converged, and mark non-null call sites for exc-sync.
+    for site_idx in 0..call_sites.len() {
+        let instr_idx = call_site_instr_idx[site_idx];
+        if instr_can_call_must_sync[instr_idx]
+            && call_site_visited[site_idx]
+            && !call_site_recv_may_be_null[site_idx]
+        {
+            instr_can_call_exc_must_sync[instr_idx] = true;
+        }
+        let Some(bk) = call_sites[site_idx].builder_kind else {
+            continue;
+        };
+        let is_sb = call_sites[site_idx].is_string_buffer_site;
+        let recv_unconfined = builder_unconfined_recv
+            .get(&site_idx)
+            .copied()
+            .unwrap_or(true);
+        let escape_slot = |slot: &ArgFlow,
+                           local_this_escapes: &mut bool,
+                           local_arg_escape_bits: &mut u64,
+                           local_escaped_alloc_ids: &mut u64,
+                           local_escaped_call_sites: &mut BTreeSet<usize>| {
+            if !slot.is_ref {
+                return;
+            }
+            if slot.has_this {
+                *local_this_escapes = true;
+            }
+            *local_arg_escape_bits |= slot.param_bits;
+            *local_escaped_alloc_ids |= slot.alloc_ids;
+            local_escaped_call_sites.extend(slot.call_sites.iter().copied());
+        };
+        if let Some(pos) = bk.charseq_arg_pos() {
+            let ty = builder_charseq_ty.get(&site_idx);
+            let safe_immutable = matches!(
+                ty,
+                Some(AType::Class { name, .. }) if name == "java/lang/String"
+            ) || matches!(ty, Some(AType::Null));
+            if !safe_immutable {
+                local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
+                has_non_field_reads_shared = true;
+                has_non_field_writes_shared = true;
+                if let Some(slot) = call_sites[site_idx].args.get(pos) {
+                    escape_slot(
+                        slot,
+                        &mut local_this_escapes,
+                        &mut local_arg_escape_bits,
+                        &mut local_escaped_alloc_ids,
+                        &mut local_escaped_call_sites,
+                    );
+                }
+            }
+        }
+        if bk == StringBuilderMethodKind::UnknownOrUnsafe {
+            local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
+            has_non_field_reads_shared = true;
+            has_non_field_writes_shared = true;
+            if is_sb {
+                local_flags |= FLAG_HAS_SYNC;
+            }
+            for slot in &call_sites[site_idx].args {
+                escape_slot(
+                    slot,
+                    &mut local_this_escapes,
+                    &mut local_arg_escape_bits,
+                    &mut local_escaped_alloc_ids,
+                    &mut local_escaped_call_sites,
+                );
+            }
+        } else if bk == StringBuilderMethodKind::CompareOtherBuilder {
+            local_flags |= FLAG_READS_SHARED;
+            has_non_field_reads_shared = true;
+            if is_sb {
+                local_flags |= FLAG_HAS_SYNC;
+            }
+        }
+        if recv_unconfined && !bk.is_ctor() {
+            local_flags |= FLAG_READS_SHARED;
+            has_non_field_reads_shared = true;
+            if bk.is_mutator() {
+                local_flags |= FLAG_WRITES_SHARED;
+                has_non_field_writes_shared = true;
+            }
+            if is_sb {
+                local_flags |= FLAG_HAS_SYNC;
+            }
+        }
+    }
+
     let fresh_array_aastores: Vec<(u64, ArgFlow)> = alloc_array_aastores
         .into_iter()
         .enumerate()
@@ -3840,15 +5083,22 @@ fn simulate_method_body(
         has_non_field_reads_shared,
         has_non_field_writes_shared,
         fresh_array_write_allocs,
+        fresh_array_read_allocs,
+        fresh_builder_mutated_allocs,
+        fresh_builder_read_allocs,
+        fresh_string_buffer_sync_allocs,
         fresh_array_aastores,
         field_reads,
         field_writes,
         init_this_putfields,
         init_non_this_putfields,
         backward_edges,
-        cfg_succs,
+        cfg_normal_succs,
+        cfg_exc_succs,
         instr_has_local_sync,
         instr_can_call_must_sync,
+        instr_can_call_exc_must_sync,
+        instr_may_exit_exc_uncaught,
         instr_is_normal_return,
         instr_callees,
         is_synchronized,
@@ -4407,10 +5657,19 @@ pub fn compute_classpath_summary(
         }
     }
 
-    // Recompute local `FLAG_READS_SHARED` / `FLAG_WRITES_SHARED` from converged `ef_fields_map`.
+    // Recompute local `FLAG_READS_SHARED` / `FLAG_WRITES_SHARED` from converged `ef_fields_map`
+    // and whether confined fresh arrays / string builders subsequently escaped.
     for (u, ir) in method_irs.iter_mut().enumerate() {
         let mut updated_local = ir.local_flags & !(FLAG_READS_SHARED | FLAG_WRITES_SHARED);
+        let escaped_or_ret = escaped_alloc_ids[u] | returned_alloc_ids[u];
+        let has_escaped_fresh_array_write = (escaped_or_ret & ir.fresh_array_write_allocs) != 0;
+        let has_escaped_fresh_array_read = (escaped_or_ret & ir.fresh_array_read_allocs) != 0;
+        let has_escaped_builder_write = (escaped_or_ret & ir.fresh_builder_mutated_allocs) != 0;
+        let has_escaped_builder_read = (escaped_or_ret & ir.fresh_builder_read_allocs) != 0;
         if ir.has_non_field_reads_shared
+            || has_escaped_fresh_array_read
+            || has_escaped_builder_write
+            || has_escaped_builder_read
             || ir.field_reads.iter().any(|fid| !ef_fields_map.contains_key(fid))
         {
             updated_local |= FLAG_READS_SHARED;
@@ -4427,10 +5686,15 @@ pub fn compute_classpath_summary(
             };
             !is_safe_ef_write
         });
-        let has_escaped_fresh_array_write =
-            ((escaped_alloc_ids[u] | returned_alloc_ids[u]) & ir.fresh_array_write_allocs) != 0;
-        if ir.has_non_field_writes_shared || has_unsafe_write || has_escaped_fresh_array_write {
+        if ir.has_non_field_writes_shared
+            || has_unsafe_write
+            || has_escaped_fresh_array_write
+            || has_escaped_builder_write
+        {
             updated_local |= FLAG_WRITES_SHARED;
+        }
+        if (escaped_or_ret & ir.fresh_string_buffer_sync_allocs) != 0 {
+            updated_local |= FLAG_HAS_SYNC;
         }
         ir.local_flags = updated_local;
     }
@@ -4453,16 +5717,32 @@ pub fn compute_classpath_summary(
         &mut escaped_call_sites,
     );
 
-    // Phase 3b: Compute `FLAG_MUST_SYNC` bottom-up across SCCs, evaluate sync-avoiding backward
-    // loops using `FLAG_MUST_SYNC`, and propagate `FLAG_HAS_YIELD_FREE_LOOP` monotonically.
+    // Phase 3b: Compute normal-return `FLAG_MUST_SYNC` and exceptional-exit `must_sync_exc`
+    // bottom-up across SCCs, evaluate sync-avoiding backward loops using edge-specific sync
+    // barriers, and propagate `FLAG_HAS_YIELD_FREE_LOOP` monotonically.
+    let mut must_sync_exc = vec![false; n];
     for scc in &sccs {
         loop {
             let mut changed = false;
             for &u in scc {
-                if (flags[u] & FLAG_MUST_SYNC) != 0 {
-                    continue;
+                if !must_sync_exc[u]
+                    && method_must_sync_on_all_exc_exits(
+                        &method_irs[u],
+                        flags[u],
+                        &flags,
+                        &must_sync_exc,
+                    )
+                {
+                    must_sync_exc[u] = true;
+                    changed = true;
                 }
-                if method_must_sync_on_all_normal_returns(&method_irs[u], &flags) {
+                if (flags[u] & FLAG_MUST_SYNC) == 0
+                    && method_must_sync_on_all_normal_returns(
+                        &method_irs[u],
+                        &flags,
+                        &must_sync_exc,
+                    )
+                {
                     flags[u] |= FLAG_MUST_SYNC;
                     changed = true;
                 }
@@ -4474,15 +5754,7 @@ pub fn compute_classpath_summary(
     }
     for (u, ir) in method_irs.iter().enumerate() {
         let has_own_yield_free_loop = ir.backward_edges.iter().any(|&(target_idx, back_idx)| {
-            has_sync_free_path(
-                target_idx,
-                back_idx,
-                &ir.cfg_succs,
-                &ir.instr_has_local_sync,
-                &ir.instr_can_call_must_sync,
-                &ir.instr_callees,
-                &flags,
-            )
+            has_sync_free_path(ir, target_idx, back_idx, &flags, &must_sync_exc)
         });
         if has_own_yield_free_loop {
             flags[u] |= FLAG_HAS_YIELD_FREE_LOOP;
@@ -4824,12 +6096,24 @@ pub fn read_summary_file(path: &Path) -> Result<ClasspathSummary> {
 }
 
 /// Loads a cached [`ClasspathSummary`] if valid for `entries`'s fingerprint,
-/// or scans the classpath, computes summaries, and persists `cache_path`.
+/// or scans the classpath once, computes summaries, and persists `cache_path`.
 pub fn load_or_compute_summary_cache(
     entries: &[PathBuf],
     cache_path: &Path,
 ) -> Result<ClasspathSummary> {
-    let fingerprint = compute_classpath_fingerprint(entries)?;
+    load_or_compute_summary_cache_with(entries, cache_path, scan_classpath)
+}
+
+fn load_or_compute_summary_cache_with<F>(
+    entries: &[PathBuf],
+    cache_path: &Path,
+    mut scan_fn: F,
+) -> Result<ClasspathSummary>
+where
+    F: FnMut(&[PathBuf]) -> Result<ClasspathScanResult>,
+{
+    let scan = scan_fn(entries)?;
+    let fingerprint = scan.classpath_sha256;
     if cache_path.is_file() {
         if let Ok(cached) = read_summary_file(cache_path) {
             if cached.version == SUMMARY_VERSION && cached.classpath_fingerprint == fingerprint {
@@ -4838,7 +6122,6 @@ pub fn load_or_compute_summary_cache(
         }
     }
 
-    let scan = scan_classpath(entries)?;
     let mut class_views = Vec::with_capacity(scan.classes.len());
     for lc in &scan.classes {
         let cv = parse_class(&lc.bytes)
@@ -5761,7 +7044,7 @@ mod tests {
 
         let bin = write_summary_bin(&summary).unwrap();
         assert_eq!(&bin[0..8], b"RWCSUM01");
-        assert_eq!(&bin[8..12], &[0, 0, 0, 1]);
+        assert_eq!(&bin[8..12], &SUMMARY_VERSION.to_be_bytes());
         assert_eq!(&bin[12..44], &fp);
         assert_eq!(&bin[44..48], &2u32.to_be_bytes());
 
@@ -5770,7 +7053,7 @@ mod tests {
         assert_eq!(&bin[50..53], b"a/A");
 
         let decoded = read_summary_bin(&bin).unwrap();
-        assert_eq!(decoded.version, 1);
+        assert_eq!(decoded.version, SUMMARY_VERSION);
         assert_eq!(decoded.classpath_fingerprint, fp);
         assert_eq!(decoded.methods.len(), 2);
         assert_eq!(decoded.methods[0].class_name, "a/A");
@@ -5783,9 +7066,9 @@ mod tests {
         bad_magic[0] = b'X';
         assert!(read_summary_bin(&bad_magic).is_err());
 
-        // Invalid version
+        // Old/invalid version (v1 cache must be rejected after v2 bump)
         let mut bad_ver = bin.clone();
-        bad_ver[11] = 2;
+        bad_ver[11] = 1;
         assert!(read_summary_bin(&bad_ver).is_err());
 
         // Truncated buffer
@@ -8235,5 +9518,1014 @@ mod tests {
             0,
             "loop calling interface where ALL dispatch targets must-sync along all normal paths should be eliminated"
         );
+    }
+
+    #[test]
+    fn i_stat_01_fresh_array_aaload_propagates_escape_and_bumps_cache_version() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        assert!(
+            SUMMARY_VERSION >= 2,
+            "SUMMARY_VERSION must be bumped to invalidate v1 persisted summaries"
+        );
+
+        // 1. BoxEscape.<init>: writes `this.x = -1`, then `Object[] box = { this }; SINK = box[0];`
+        //    `this` escapes through `AALOAD` on a fresh local array, so `BoxEscape.x` is NOT EF.
+        let mut box_cls = ClassBuilder::new("pkg/BoxEscape");
+        box_cls.access_flags(ACC_PUBLIC | ACC_FINAL);
+        box_cls.add_field(ACC_PUBLIC, "x", "I");
+        box_cls.add_field(ACC_PUBLIC | ACC_STATIC, "SINK", "Ljava/lang/Object;");
+        let obj_init = box_cls.add_methodref("java/lang/Object", "<init>", "()V");
+        let x_ref = box_cls.add_fieldref("pkg/BoxEscape", "x", "I");
+        let sink_ref = box_cls.add_fieldref("pkg/BoxEscape", "SINK", "Ljava/lang/Object;");
+        let obj_cls = box_cls.add_class("java/lang/Object");
+
+        let mut init_code = vec![OP_ALOAD_0];
+        emit_u16_op(&mut init_code, OP_INVOKESPECIAL, obj_init);
+        init_code.push(OP_ALOAD_0);
+        init_code.push(OP_ICONST_M1);
+        emit_u16_op(&mut init_code, OP_PUTFIELD, x_ref);
+        init_code.push(OP_ICONST_1);
+        emit_u16_op(&mut init_code, OP_ANEWARRAY, obj_cls);
+        init_code.push(OP_DUP);
+        init_code.push(OP_ICONST_0);
+        init_code.push(OP_ALOAD_0);
+        init_code.push(OP_AASTORE);
+        init_code.push(OP_ICONST_0);
+        init_code.push(OP_AALOAD);
+        emit_u16_op(&mut init_code, OP_PUTSTATIC, sink_ref);
+        init_code.push(OP_RETURN);
+        box_cls.add_method(ACC_PUBLIC, "<init>", "()V", Some(init_code));
+
+        // 2. Nested array: `Object[][] outer = new Object[1][]; Object[] inner = { this }; outer[0] = inner; SINK = outer[0][0];`
+        let mut nested_cls = ClassBuilder::new("pkg/NestedBoxEscape");
+        nested_cls.access_flags(ACC_PUBLIC | ACC_FINAL);
+        nested_cls.add_field(ACC_PUBLIC, "y", "I");
+        let n_obj_init = nested_cls.add_methodref("java/lang/Object", "<init>", "()V");
+        let n_y_ref = nested_cls.add_fieldref("pkg/NestedBoxEscape", "y", "I");
+        let n_sink_ref =
+            nested_cls.add_fieldref("pkg/BoxEscape", "SINK", "Ljava/lang/Object;");
+        let n_obj_cls = nested_cls.add_class("java/lang/Object");
+        let n_obj_arr_cls = nested_cls.add_class("[Ljava/lang/Object;");
+
+        let mut nested_init = vec![OP_ALOAD_0];
+        emit_u16_op(&mut nested_init, OP_INVOKESPECIAL, n_obj_init);
+        nested_init.push(OP_ALOAD_0);
+        nested_init.push(OP_ICONST_M1);
+        emit_u16_op(&mut nested_init, OP_PUTFIELD, n_y_ref);
+        nested_init.push(OP_ICONST_1);
+        emit_u16_op(&mut nested_init, OP_ANEWARRAY, n_obj_arr_cls);
+        nested_init.push(0x4C); // astore_1 (outer)
+        nested_init.push(OP_ICONST_1);
+        emit_u16_op(&mut nested_init, OP_ANEWARRAY, n_obj_cls);
+        nested_init.push(OP_DUP);
+        nested_init.push(OP_ICONST_0);
+        nested_init.push(OP_ALOAD_0);
+        nested_init.push(OP_AASTORE);
+        nested_init.push(0x4D); // astore_2 (inner)
+        nested_init.push(OP_ALOAD_1);
+        nested_init.push(OP_ICONST_0);
+        nested_init.push(OP_ALOAD_2);
+        nested_init.push(OP_AASTORE);
+        nested_init.push(OP_ALOAD_1);
+        nested_init.push(OP_ICONST_0);
+        nested_init.push(OP_AALOAD);
+        nested_init.push(OP_ICONST_0);
+        nested_init.push(OP_AALOAD);
+        emit_u16_op(&mut nested_init, OP_PUTSTATIC, n_sink_ref);
+        nested_init.push(OP_RETURN);
+        nested_cls.add_method(ACC_PUBLIC, "<init>", "()V", Some(nested_init));
+
+        // 3. Static helpers:
+        //    - returnFromBox(Object p): Object[] b = { p }; return b[0]; -> arg0 returns, not fresh
+        //    - leakViaReturn(Object p): SINK = returnFromBox(p); -> arg0 escapes
+        //    - loopBackEdgeStore(Object p): b = new Object[1]; loop: SINK = b[0]; b[0] = p; ifeq loop; return
+        //      (AALOAD executed before AASTORE in back-edge!) -> arg0 must escape!
+        //    - localBoxOnly(): Object[] b = { "ok" }; return b[0]; -> confined fresh array read stays free of FLAG_READS_SHARED & FLAG_WRITES_SHARED!
+        let mut helpers = ClassBuilder::new("pkg/BoxHelpers");
+        helpers.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let h_obj_cls = helpers.add_class("java/lang/Object");
+        let h_sink_ref = helpers.add_fieldref("pkg/BoxEscape", "SINK", "Ljava/lang/Object;");
+        let h_ret_from_box = helpers.add_methodref(
+            "pkg/BoxHelpers",
+            "returnFromBox",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let h_str_cls = helpers.add_class("java/lang/String");
+
+        let mut ret_box_code = vec![OP_ICONST_1];
+        emit_u16_op(&mut ret_box_code, OP_ANEWARRAY, h_obj_cls);
+        ret_box_code.push(OP_DUP);
+        ret_box_code.push(OP_ICONST_0);
+        ret_box_code.push(OP_ALOAD_0);
+        ret_box_code.push(OP_AASTORE);
+        ret_box_code.push(OP_ICONST_0);
+        ret_box_code.push(OP_AALOAD);
+        ret_box_code.push(OP_ARETURN);
+        helpers.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "returnFromBox",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            Some(ret_box_code),
+        );
+
+        let mut leak_ret_code = vec![OP_ALOAD_0];
+        emit_u16_op(&mut leak_ret_code, OP_INVOKESTATIC, h_ret_from_box);
+        emit_u16_op(&mut leak_ret_code, OP_PUTSTATIC, h_sink_ref);
+        leak_ret_code.push(OP_RETURN);
+        helpers.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "leakViaReturn",
+            "(Ljava/lang/Object;)V",
+            Some(leak_ret_code),
+        );
+
+        // loopBackEdgeStore(Object p, int c):
+        // bci 0: iconst_1; 1: anewarray; 4: astore_2
+        // loop (bci 5): aload_2; iconst_0; aaload; putstatic SINK;
+        // aload_2; iconst_0; aload_0; aastore; iload_1; ifeq -> loop (bci 5 - current_bci)
+        // return
+        let mut back_edge_code = vec![OP_ICONST_1];
+        emit_u16_op(&mut back_edge_code, OP_ANEWARRAY, h_obj_cls);
+        back_edge_code.push(0x4D); // astore_2
+        let loop_bci = back_edge_code.len() as i16;
+        back_edge_code.push(OP_ALOAD_2);
+        back_edge_code.push(OP_ICONST_0);
+        back_edge_code.push(OP_AALOAD);
+        emit_u16_op(&mut back_edge_code, OP_PUTSTATIC, h_sink_ref);
+        back_edge_code.push(OP_ALOAD_2);
+        back_edge_code.push(OP_ICONST_0);
+        back_edge_code.push(OP_ALOAD_0);
+        back_edge_code.push(OP_AASTORE);
+        back_edge_code.push(OP_ILOAD_1);
+        let branch_bci = back_edge_code.len() as i16;
+        emit_branch_i16(&mut back_edge_code, OP_IFEQ, loop_bci - branch_bci);
+        back_edge_code.push(OP_RETURN);
+        helpers.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopBackEdgeStore",
+            "(Ljava/lang/Object;I)V",
+            Some(back_edge_code),
+        );
+
+        // localBoxOnly(): new Object[1] -> box[0] = "ok" (via LDC? use String[1] with null/fresh or param-free) -> no shared reads/writes.
+        // Build `String[] s = new String[1]; return s[0];`
+        let mut local_only_code = vec![OP_ICONST_1];
+        emit_u16_op(&mut local_only_code, OP_ANEWARRAY, h_str_cls);
+        local_only_code.push(OP_ICONST_0);
+        local_only_code.push(OP_AALOAD);
+        local_only_code.push(OP_ARETURN);
+        helpers.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "localBoxOnly",
+            "()Ljava/lang/Object;",
+            Some(local_only_code),
+        );
+
+        let box_bytes = box_cls.build();
+        let nested_bytes = nested_cls.build();
+        let helpers_bytes = helpers.build();
+        let views = vec![
+            parse_class(&box_bytes).unwrap(),
+            parse_class(&nested_bytes).unwrap(),
+            parse_class(&helpers_bytes).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [41u8; 32]).unwrap();
+
+        assert!(
+            !summary
+                .effectively_final_fields
+                .iter()
+                .any(|f| f.owner == "pkg/BoxEscape" && f.name == "x"),
+            "`this` loaded through AALOAD into PUTSTATIC must invalidate EF"
+        );
+        assert!(
+            !summary
+                .effectively_final_fields
+                .iter()
+                .any(|f| f.owner == "pkg/NestedBoxEscape" && f.name == "y"),
+            "`this` loaded through nested Object[][] AALOAD into PUTSTATIC must invalidate EF"
+        );
+
+        let ret_m = find_method(&summary, "pkg/BoxHelpers", "returnFromBox");
+        assert_eq!(ret_m.flags & FLAG_RETURNS_FRESH, 0);
+
+        let leak_ret_m = find_method(&summary, "pkg/BoxHelpers", "leakViaReturn");
+        assert_ne!(
+            leak_ret_m.flags & (1u16 << 6),
+            0,
+            "param stored in box and returned via AALOAD must escape caller arg 0"
+        );
+
+        let back_m = find_method(&summary, "pkg/BoxHelpers", "loopBackEdgeStore");
+        assert_ne!(
+            back_m.flags & (1u16 << 6),
+            0,
+            "loop back-edge AASTORE -> AALOAD must propagate param escape"
+        );
+
+        let local_m = find_method(&summary, "pkg/BoxHelpers", "localBoxOnly");
+        assert_eq!(local_m.flags & (FLAG_READS_SHARED | FLAG_WRITES_SHARED), 0);
+        assert_eq!(local_m.flags & FLAG_RETURNS_FRESH, 0);
+    }
+
+    #[test]
+    fn i_stat_02_must_sync_does_not_seal_exceptional_exits() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+        use crate::classfile::parser::ExceptionHandler;
+
+        let mut cls = ClassBuilder::new("pkg/ExcSyncCases");
+        cls.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let m_lock = cls.add_interface_methodref("java/util/concurrent/locks/Lock", "lock", "()V");
+        let ex_cls = cls.add_class("java/lang/RuntimeException");
+        let ex_init = cls.add_methodref("java/lang/RuntimeException", "<init>", "()V");
+        let m_may_throw = cls.add_methodref("pkg/ExcSyncCases", "mayThrowBeforeSync", "(Z)V");
+        let m_static_sync = cls.add_methodref("pkg/ExcSyncCases", "alwaysStaticSync", "()V");
+
+        // mayThrowBeforeSync(boolean b): if (b) throw new RuntimeException(); lock.lock(); return;
+        // Normal returns ALL lock (FLAG_MUST_SYNC), but exceptional path throws before locking!
+        let mut may_throw_code = vec![0x1A]; // iload_0
+        emit_branch_i16(&mut may_throw_code, OP_IFEQ, 11); // -> bci 12
+        emit_u16_op(&mut may_throw_code, OP_NEW, ex_cls);
+        may_throw_code.push(OP_DUP);
+        emit_u16_op(&mut may_throw_code, OP_INVOKESPECIAL, ex_init);
+        may_throw_code.push(OP_ATHROW); // bci 11
+        // bci 12:
+        may_throw_code.push(OP_ACONST_NULL);
+        emit_u16_op(&mut may_throw_code, OP_INVOKEINTERFACE, m_lock);
+        may_throw_code.push(1);
+        may_throw_code.push(0);
+        may_throw_code.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "mayThrowBeforeSync",
+            "(Z)V",
+            Some(may_throw_code),
+        );
+
+        // alwaysStaticSync(): static synchronized -> must_sync AND must_sync_exc!
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC | ACC_SYNCHRONIZED,
+            "alwaysStaticSync",
+            "()V",
+            Some(vec![OP_RETURN]),
+        );
+
+        // caughtNormalReturn(boolean b):
+        //   try { mayThrowBeforeSync(b); } catch (Throwable) { pop; return; }
+        //   return;
+        // If exceptional edge were falsely sealed by FLAG_MUST_SYNC, this would look MUST_SYNC!
+        // bci 0: iload_0; 1: invokestatic mayThrowBeforeSync; 4: return;
+        // bci 5 (handler): pop; 6: return;
+        let caught_code = vec![
+            0x1A,
+            OP_INVOKESTATIC,
+            (m_may_throw >> 8) as u8,
+            m_may_throw as u8,
+            OP_RETURN,
+            OP_POP,
+            OP_RETURN,
+        ];
+        cls.add_method_full(
+            ACC_PUBLIC | ACC_STATIC,
+            "caughtNormalReturn",
+            "(Z)V",
+            4,
+            4,
+            Some(caught_code),
+            vec![ExceptionHandler {
+                start_pc: 0,
+                end_pc: 4,
+                handler_pc: 5,
+                catch_type: None,
+            }],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        // loopCallingCaughtNormalReturn(boolean b): while (true) { caughtNormalReturn(b); }
+        let m_caught_ret = cls.add_methodref("pkg/ExcSyncCases", "caughtNormalReturn", "(Z)V");
+        let mut loop_caught_ret = vec![0x1A];
+        emit_u16_op(&mut loop_caught_ret, OP_INVOKESTATIC, m_caught_ret);
+        emit_branch_i16(&mut loop_caught_ret, OP_GOTO, -4);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopCallingCaughtNormalReturn",
+            "(Z)V",
+            Some(loop_caught_ret),
+        );
+
+        // loopCallingMayThrowWithCatch(boolean b):
+        //   loop (bci 0): try { mayThrowBeforeSync(b); } catch (Throwable) { pop; goto 0; }
+        //   goto 0;
+        // bci 0: iload_0; 1: invokestatic; 4: goto 0 (-4); 7 (handler): pop; 8: goto 0 (-8);
+        let mut loop_catch_code = vec![0x1A];
+        emit_u16_op(&mut loop_catch_code, OP_INVOKESTATIC, m_may_throw);
+        emit_branch_i16(&mut loop_catch_code, OP_GOTO, -4);
+        let h_pc = loop_catch_code.len() as u16;
+        loop_catch_code.push(OP_POP);
+        let b_pc = loop_catch_code.len() as i16;
+        emit_branch_i16(&mut loop_catch_code, OP_GOTO, -b_pc);
+        cls.add_method_full(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopCallingMayThrowWithCatch",
+            "(Z)V",
+            4,
+            4,
+            Some(loop_catch_code),
+            vec![ExceptionHandler {
+                start_pc: 0,
+                end_pc: 4,
+                handler_pc: h_pc,
+                catch_type: None,
+            }],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        // Negative control: loopCallingAlwaysStaticSyncWithCatch():
+        //   loop: try { alwaysStaticSync(); } catch (Throwable) { pop; goto 0; }
+        // `alwaysStaticSync` guarantees sync before any exit (normal and exc), so loop IS eliminated!
+        let mut loop_always_sync = Vec::new();
+        emit_u16_op(&mut loop_always_sync, OP_INVOKESTATIC, m_static_sync);
+        emit_branch_i16(&mut loop_always_sync, OP_GOTO, -3);
+        let h2_pc = loop_always_sync.len() as u16;
+        loop_always_sync.push(OP_POP);
+        let b2_pc = loop_always_sync.len() as i16;
+        emit_branch_i16(&mut loop_always_sync, OP_GOTO, -b2_pc);
+        cls.add_method_full(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopCallingAlwaysStaticSyncWithCatch",
+            "()V",
+            4,
+            4,
+            Some(loop_always_sync),
+            vec![ExceptionHandler {
+                start_pc: 0,
+                end_pc: 3,
+                handler_pc: h2_pc,
+                catch_type: None,
+            }],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        let bytes = cls.build();
+        let views = vec![parse_class(&bytes).unwrap()];
+        let summary = compute_classpath_summary(&views, [42u8; 32]).unwrap();
+
+        let caught_loop = find_method(&summary, "pkg/ExcSyncCases", "loopCallingCaughtNormalReturn");
+        assert_ne!(
+            caught_loop.flags & FLAG_HAS_YIELD_FREE_LOOP,
+            0,
+            "method catching exception from FLAG_MUST_SYNC callee to return normally must NOT be marked MUST_SYNC"
+        );
+
+        let try_loop = find_method(&summary, "pkg/ExcSyncCases", "loopCallingMayThrowWithCatch");
+        assert_ne!(
+            try_loop.flags & FLAG_HAS_YIELD_FREE_LOOP,
+            0,
+            "catch-loop over callee that may throw before syncing must retain FLAG_HAS_YIELD_FREE_LOOP"
+        );
+
+        let safe_loop = find_method(
+            &summary,
+            "pkg/ExcSyncCases",
+            "loopCallingAlwaysStaticSyncWithCatch",
+        );
+        assert_eq!(
+            safe_loop.flags & FLAG_HAS_YIELD_FREE_LOOP,
+            0,
+            "catch-loop over ACC_SYNCHRONIZED static method (sync before every exc exit) can eliminate loop"
+        );
+    }
+
+    #[test]
+    fn i_stat_03_plain_atomic_excluded_from_mandatory_sync() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        let mut cls = ClassBuilder::new("pkg/AtomicSyncCases");
+        cls.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let m_get_plain = cls.add_methodref(
+            "java/util/concurrent/atomic/AtomicBoolean",
+            "getPlain",
+            "()Z",
+        );
+        let m_set_plain = cls.add_methodref(
+            "java/util/concurrent/atomic/AtomicBoolean",
+            "setPlain",
+            "(Z)V",
+        );
+        let m_get_opaque = cls.add_methodref(
+            "java/util/concurrent/atomic/AtomicBoolean",
+            "getOpaque",
+            "()Z",
+        );
+        let m_get_strong = cls.add_methodref(
+            "java/util/concurrent/atomic/AtomicBoolean",
+            "get",
+            "()Z",
+        );
+        let m_cas = cls.add_methodref(
+            "java/util/concurrent/atomic/AtomicBoolean",
+            "compareAndSet",
+            "(ZZ)Z",
+        );
+        let m_plain_helper = cls.add_methodref(
+            "pkg/AtomicSyncCases",
+            "plainHelper",
+            "(Ljava/util/concurrent/atomic/AtomicBoolean;)Z",
+        );
+        let m_cas_helper = cls.add_methodref(
+            "pkg/AtomicSyncCases",
+            "casHelper",
+            "(Ljava/util/concurrent/atomic/AtomicBoolean;)Z",
+        );
+
+        // plainHelper(AtomicBoolean a): return a.getPlain(); -> no HAS_SYNC, reads shared.
+        let mut ph = vec![OP_ALOAD_0];
+        emit_u16_op(&mut ph, OP_INVOKEVIRTUAL, m_get_plain);
+        ph.push(OP_IRETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "plainHelper",
+            "(Ljava/util/concurrent/atomic/AtomicBoolean;)Z",
+            Some(ph),
+        );
+
+        // loopGetPlain(AtomicBoolean a): while (!a.getPlain()) {} -> HAS_YIELD_FREE_LOOP, no HAS_SYNC.
+        let mut lgp = vec![OP_ALOAD_0];
+        emit_u16_op(&mut lgp, OP_INVOKEVIRTUAL, m_get_plain);
+        emit_branch_i16(&mut lgp, OP_IFEQ, -4);
+        lgp.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopGetPlain",
+            "(Ljava/util/concurrent/atomic/AtomicBoolean;)V",
+            Some(lgp),
+        );
+
+        // loopSetPlain(AtomicBoolean a): while (true) { a.setPlain(true); } -> HAS_YIELD_FREE_LOOP, WRITES_SHARED, no HAS_SYNC.
+        let mut lsp = vec![OP_ALOAD_0, OP_ICONST_1];
+        emit_u16_op(&mut lsp, OP_INVOKEVIRTUAL, m_set_plain);
+        emit_branch_i16(&mut lsp, OP_GOTO, -5);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopSetPlain",
+            "(Ljava/util/concurrent/atomic/AtomicBoolean;)V",
+            Some(lsp),
+        );
+
+        // loopViaPlainHelper(AtomicBoolean a): while (!plainHelper(a)) {} -> HAS_YIELD_FREE_LOOP.
+        let mut lph = vec![OP_ALOAD_0];
+        emit_u16_op(&mut lph, OP_INVOKESTATIC, m_plain_helper);
+        emit_branch_i16(&mut lph, OP_IFEQ, -4);
+        lph.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopViaPlainHelper",
+            "(Ljava/util/concurrent/atomic/AtomicBoolean;)V",
+            Some(lph),
+        );
+
+        // loopGetOpaque(AtomicBoolean a): while (!a.getOpaque()) {} -> possible sync HAS_SYNC != 0,
+        // NOT mandatory MUST_SYNC -> loop retains HAS_YIELD_FREE_LOOP!
+        let mut lgo = vec![OP_ALOAD_0];
+        emit_u16_op(&mut lgo, OP_INVOKEVIRTUAL, m_get_opaque);
+        emit_branch_i16(&mut lgo, OP_IFEQ, -4);
+        lgo.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopGetOpaque",
+            "(Ljava/util/concurrent/atomic/AtomicBoolean;)V",
+            Some(lgo),
+        );
+
+        // Strong controls: loopGetStrong(AtomicBoolean a) and casHelper / loopViaCasHelper.
+        let mut lgs = vec![OP_ALOAD_0];
+        emit_u16_op(&mut lgs, OP_INVOKEVIRTUAL, m_get_strong);
+        emit_branch_i16(&mut lgs, OP_IFEQ, -4);
+        lgs.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopGetStrong",
+            "(Ljava/util/concurrent/atomic/AtomicBoolean;)V",
+            Some(lgs),
+        );
+
+        let mut ch = vec![OP_ALOAD_0, OP_ICONST_0, OP_ICONST_1];
+        emit_u16_op(&mut ch, OP_INVOKEVIRTUAL, m_cas);
+        ch.push(OP_IRETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "casHelper",
+            "(Ljava/util/concurrent/atomic/AtomicBoolean;)Z",
+            Some(ch),
+        );
+
+        let mut lch = vec![OP_ALOAD_0];
+        emit_u16_op(&mut lch, OP_INVOKESTATIC, m_cas_helper);
+        emit_branch_i16(&mut lch, OP_IFEQ, -4);
+        lch.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopViaCasHelper",
+            "(Ljava/util/concurrent/atomic/AtomicBoolean;)V",
+            Some(lch),
+        );
+
+        let bytes = cls.build();
+        let views = vec![parse_class(&bytes).unwrap()];
+        let summary = compute_classpath_summary(&views, [43u8; 32]).unwrap();
+
+        let ph_m = find_method(&summary, "pkg/AtomicSyncCases", "plainHelper");
+        assert_eq!(ph_m.flags & FLAG_HAS_SYNC, 0);
+        assert_ne!(ph_m.flags & FLAG_READS_SHARED, 0);
+
+        let lgp_m = find_method(&summary, "pkg/AtomicSyncCases", "loopGetPlain");
+        assert_eq!(lgp_m.flags & FLAG_HAS_SYNC, 0);
+        assert_ne!(lgp_m.flags & FLAG_HAS_YIELD_FREE_LOOP, 0);
+
+        let lsp_m = find_method(&summary, "pkg/AtomicSyncCases", "loopSetPlain");
+        assert_eq!(lsp_m.flags & FLAG_HAS_SYNC, 0);
+        assert_ne!(lsp_m.flags & FLAG_WRITES_SHARED, 0);
+        assert_ne!(lsp_m.flags & FLAG_HAS_YIELD_FREE_LOOP, 0);
+
+        let lph_m = find_method(&summary, "pkg/AtomicSyncCases", "loopViaPlainHelper");
+        assert_ne!(lph_m.flags & FLAG_HAS_YIELD_FREE_LOOP, 0);
+
+        let lgo_m = find_method(&summary, "pkg/AtomicSyncCases", "loopGetOpaque");
+        assert_ne!(lgo_m.flags & FLAG_HAS_SYNC, 0);
+        assert_ne!(
+            lgo_m.flags & FLAG_HAS_YIELD_FREE_LOOP,
+            0,
+            "weak getOpaque must record possible sync without suppressing yield-free loop"
+        );
+
+        let lgs_m = find_method(&summary, "pkg/AtomicSyncCases", "loopGetStrong");
+        assert_ne!(lgs_m.flags & FLAG_HAS_SYNC, 0);
+        assert_eq!(lgs_m.flags & FLAG_HAS_YIELD_FREE_LOOP, 0);
+
+        let lch_m = find_method(&summary, "pkg/AtomicSyncCases", "loopViaCasHelper");
+        assert_ne!(lch_m.flags & FLAG_HAS_SYNC, 0);
+        assert_eq!(lch_m.flags & FLAG_HAS_YIELD_FREE_LOOP, 0);
+    }
+
+    #[test]
+    fn i_stat_04_tightened_jdk_purity_callbacks_and_builder_confinement() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        // Pure and Impure user types for String.valueOf(Object) & StringBuilder.append(Object) callbacks.
+        let mut pure_leaf = ClassBuilder::new("pkg/SbPureLeaf");
+        pure_leaf.access_flags(ACC_PUBLIC | ACC_FINAL);
+        pure_leaf.add_method(
+            ACC_PUBLIC,
+            "toString",
+            "()Ljava/lang/String;",
+            Some(vec![OP_ACONST_NULL, OP_ARETURN]),
+        );
+        let pure_leaf_bytes = pure_leaf.build();
+
+        let mut imp_leaf = ClassBuilder::new("pkg/SbImpureLeaf");
+        imp_leaf.access_flags(ACC_PUBLIC | ACC_FINAL);
+        imp_leaf.add_field(ACC_PUBLIC | ACC_STATIC, "leaked", "Ljava/lang/Object;");
+        let imp_leaked = imp_leaf.add_fieldref("pkg/SbImpureLeaf", "leaked", "Ljava/lang/Object;");
+        let imp_nano = imp_leaf.add_methodref("java/lang/System", "nanoTime", "()J");
+        let mut imp_ts = Vec::new();
+        emit_u16_op(&mut imp_ts, OP_INVOKESTATIC, imp_nano);
+        imp_ts.push(OP_POP2);
+        imp_ts.push(OP_ALOAD_0);
+        emit_u16_op(&mut imp_ts, OP_PUTSTATIC, imp_leaked);
+        imp_ts.push(OP_ACONST_NULL);
+        imp_ts.push(OP_ARETURN);
+        imp_leaf.add_method(ACC_PUBLIC, "toString", "()Ljava/lang/String;", Some(imp_ts));
+        let imp_leaf_bytes = imp_leaf.build();
+
+        let mut cls = ClassBuilder::new("pkg/JdkPurityCases");
+        cls.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let m_strict_rand = cls.add_methodref("java/lang/StrictMath", "random", "()D");
+        let m_strict_abs = cls.add_methodref("java/lang/StrictMath", "abs", "(D)D");
+        let m_str_val_obj =
+            cls.add_methodref("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;");
+        let m_str_lower =
+            cls.add_methodref("java/lang/String", "toLowerCase", "()Ljava/lang/String;");
+        let m_num_int = cls.add_methodref("java/lang/Number", "intValue", "()I");
+
+        let sb_cls = cls.add_class("java/lang/StringBuilder");
+        let m_sb_init = cls.add_methodref("java/lang/StringBuilder", "<init>", "()V");
+        let m_sb_app_str = cls.add_methodref(
+            "java/lang/StringBuilder",
+            "append",
+            "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+        );
+        let m_sb_app_i = cls.add_methodref(
+            "java/lang/StringBuilder",
+            "append",
+            "(I)Ljava/lang/StringBuilder;",
+        );
+        let m_sb_app_obj = cls.add_methodref(
+            "java/lang/StringBuilder",
+            "append",
+            "(Ljava/lang/Object;)Ljava/lang/StringBuilder;",
+        );
+        let m_sb_ts =
+            cls.add_methodref("java/lang/StringBuilder", "toString", "()Ljava/lang/String;");
+
+        let sbuf_cls = cls.add_class("java/lang/StringBuffer");
+        let m_sbuf_init = cls.add_methodref("java/lang/StringBuffer", "<init>", "()V");
+        let m_sbuf_app_str = cls.add_methodref(
+            "java/lang/StringBuffer",
+            "append",
+            "(Ljava/lang/String;)Ljava/lang/StringBuffer;",
+        );
+        let m_sbuf_ts =
+            cls.add_methodref("java/lang/StringBuffer", "toString", "()Ljava/lang/String;");
+
+        // 1. strictMathRandom() -> FLAG_HAS_ENV_OR_CLOCK != 0
+        let mut c_rand = Vec::new();
+        emit_u16_op(&mut c_rand, OP_INVOKESTATIC, m_strict_rand);
+        c_rand.push(0xAF); // dreturn
+        cls.add_method(ACC_PUBLIC | ACC_STATIC, "strictMathRandom", "()D", Some(c_rand));
+
+        // 2. strictMathAbs(double d) -> pure!
+        let mut c_abs = vec![0x26]; // dload_0
+        emit_u16_op(&mut c_abs, OP_INVOKESTATIC, m_strict_abs);
+        c_abs.push(0xAF);
+        cls.add_method(ACC_PUBLIC | ACC_STATIC, "strictMathAbs", "(D)D", Some(c_abs));
+
+        // 3. valueOfPure(SbPureLeaf x) -> pure & no escape
+        let mut c_vop = vec![OP_ALOAD_0];
+        emit_u16_op(&mut c_vop, OP_INVOKESTATIC, m_str_val_obj);
+        c_vop.push(OP_ARETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "valueOfPure",
+            "(Lpkg/SbPureLeaf;)Ljava/lang/String;",
+            Some(c_vop),
+        );
+
+        // 4. valueOfImpure(SbImpureLeaf x) -> FLAG_HAS_ENV_OR_CLOCK | FLAG_WRITES_SHARED + arg0 escape
+        let mut c_voi = vec![OP_ALOAD_0];
+        emit_u16_op(&mut c_voi, OP_INVOKESTATIC, m_str_val_obj);
+        c_voi.push(OP_ARETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "valueOfImpure",
+            "(Lpkg/SbImpureLeaf;)Ljava/lang/String;",
+            Some(c_voi),
+        );
+
+        // 5. stringLower(String s): s.toLowerCase() -> locale-dependent, NOT pure!
+        let mut c_low = vec![OP_ALOAD_0];
+        emit_u16_op(&mut c_low, OP_INVOKEVIRTUAL, m_str_lower);
+        c_low.push(OP_ARETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "stringLower",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            Some(c_low),
+        );
+
+        // 6. openNumber(Number n): n.intValue() -> open-world non-final Number, NOT pure!
+        let mut c_num = vec![OP_ALOAD_0];
+        emit_u16_op(&mut c_num, OP_INVOKEVIRTUAL, m_num_int);
+        c_num.push(OP_IRETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "openNumber",
+            "(Ljava/lang/Number;)I",
+            Some(c_num),
+        );
+
+        // 7. confinedBuilder(String s): new StringBuilder().append(s).append(1).toString() -> pure!
+        let mut c_cb = Vec::new();
+        emit_u16_op(&mut c_cb, OP_NEW, sb_cls);
+        c_cb.push(OP_DUP);
+        emit_u16_op(&mut c_cb, OP_INVOKESPECIAL, m_sb_init);
+        c_cb.push(OP_ALOAD_0);
+        emit_u16_op(&mut c_cb, OP_INVOKEVIRTUAL, m_sb_app_str);
+        c_cb.push(OP_ICONST_1);
+        emit_u16_op(&mut c_cb, OP_INVOKEVIRTUAL, m_sb_app_i);
+        emit_u16_op(&mut c_cb, OP_INVOKEVIRTUAL, m_sb_ts);
+        c_cb.push(OP_ARETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "confinedBuilder",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            Some(c_cb),
+        );
+
+        // 8. confinedBuffer(String s): new StringBuffer().append(s).toString() -> pure!
+        let mut c_cbuf = Vec::new();
+        emit_u16_op(&mut c_cbuf, OP_NEW, sbuf_cls);
+        c_cbuf.push(OP_DUP);
+        emit_u16_op(&mut c_cbuf, OP_INVOKESPECIAL, m_sbuf_init);
+        c_cbuf.push(OP_ALOAD_0);
+        emit_u16_op(&mut c_cbuf, OP_INVOKEVIRTUAL, m_sbuf_app_str);
+        emit_u16_op(&mut c_cbuf, OP_INVOKEVIRTUAL, m_sbuf_ts);
+        c_cbuf.push(OP_ARETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "confinedBuffer",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            Some(c_cbuf),
+        );
+
+        // 9. mutateParamBuilder(StringBuilder sb, String s): sb.append(s); -> READS_SHARED | WRITES_SHARED!
+        let mut c_pb = vec![OP_ALOAD_0, OP_ALOAD_1];
+        emit_u16_op(&mut c_pb, OP_INVOKEVIRTUAL, m_sb_app_str);
+        c_pb.push(OP_POP);
+        c_pb.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "mutateParamBuilder",
+            "(Ljava/lang/StringBuilder;Ljava/lang/String;)V",
+            Some(c_pb),
+        );
+
+        // 10. mutateParamBuffer(StringBuffer sb, String s): sb.append(s); -> READS_SHARED | WRITES_SHARED | HAS_SYNC!
+        let mut c_pbuf = vec![OP_ALOAD_0, OP_ALOAD_1];
+        emit_u16_op(&mut c_pbuf, OP_INVOKEVIRTUAL, m_sbuf_app_str);
+        c_pbuf.push(OP_POP);
+        c_pbuf.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "mutateParamBuffer",
+            "(Ljava/lang/StringBuffer;Ljava/lang/String;)V",
+            Some(c_pbuf),
+        );
+
+        // 11. mutateAndReturnBuilder(String s): return new StringBuilder().append(s); -> WRITES_SHARED!
+        let mut c_ret_b = Vec::new();
+        emit_u16_op(&mut c_ret_b, OP_NEW, sb_cls);
+        c_ret_b.push(OP_DUP);
+        emit_u16_op(&mut c_ret_b, OP_INVOKESPECIAL, m_sb_init);
+        c_ret_b.push(OP_ALOAD_0);
+        emit_u16_op(&mut c_ret_b, OP_INVOKEVIRTUAL, m_sb_app_str);
+        c_ret_b.push(OP_ARETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "mutateAndReturnBuilder",
+            "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+            Some(c_ret_b),
+        );
+
+        // 12. builderAppendImpureObj(SbImpureLeaf x): new StringBuilder().append((Object) x).toString() -> impure!
+        let mut c_bimp = Vec::new();
+        emit_u16_op(&mut c_bimp, OP_NEW, sb_cls);
+        c_bimp.push(OP_DUP);
+        emit_u16_op(&mut c_bimp, OP_INVOKESPECIAL, m_sb_init);
+        c_bimp.push(OP_ALOAD_0);
+        emit_u16_op(&mut c_bimp, OP_INVOKEVIRTUAL, m_sb_app_obj);
+        emit_u16_op(&mut c_bimp, OP_INVOKEVIRTUAL, m_sb_ts);
+        c_bimp.push(OP_ARETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "builderAppendImpureObj",
+            "(Lpkg/SbImpureLeaf;)Ljava/lang/String;",
+            Some(c_bimp),
+        );
+
+        let caller_bytes = cls.build();
+        let views = vec![
+            parse_class(&pure_leaf_bytes).unwrap(),
+            parse_class(&imp_leaf_bytes).unwrap(),
+            parse_class(&caller_bytes).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [44u8; 32]).unwrap();
+
+        let rand_m = find_method(&summary, "pkg/JdkPurityCases", "strictMathRandom");
+        assert!(!is_pure_method_flags(rand_m.flags));
+        assert_ne!(rand_m.flags & FLAG_HAS_ENV_OR_CLOCK, 0);
+
+        let abs_m = find_method(&summary, "pkg/JdkPurityCases", "strictMathAbs");
+        assert!(is_pure_method_flags(abs_m.flags));
+
+        let vop_m = find_method(&summary, "pkg/JdkPurityCases", "valueOfPure");
+        assert!(is_pure_method_flags(vop_m.flags), "{:?}", vop_m);
+        assert_eq!(vop_m.flags & FLAG_ARG_ESCAPE_MASK, 0);
+
+        let voi_m = find_method(&summary, "pkg/JdkPurityCases", "valueOfImpure");
+        assert_ne!(voi_m.flags & FLAG_HAS_ENV_OR_CLOCK, 0);
+        assert_ne!(voi_m.flags & FLAG_WRITES_SHARED, 0);
+        assert_ne!(voi_m.flags & (1u16 << 6), 0);
+
+        assert!(!is_pure_method_flags(
+            find_method(&summary, "pkg/JdkPurityCases", "stringLower").flags
+        ));
+        assert!(!is_pure_method_flags(
+            find_method(&summary, "pkg/JdkPurityCases", "openNumber").flags
+        ));
+
+        let cb_m = find_method(&summary, "pkg/JdkPurityCases", "confinedBuilder");
+        assert!(is_pure_method_flags(cb_m.flags), "{:?}", cb_m);
+
+        let cbuf_m = find_method(&summary, "pkg/JdkPurityCases", "confinedBuffer");
+        assert!(is_pure_method_flags(cbuf_m.flags), "{:?}", cbuf_m);
+
+        let pb_m = find_method(&summary, "pkg/JdkPurityCases", "mutateParamBuilder");
+        assert_ne!(pb_m.flags & FLAG_READS_SHARED, 0);
+        assert_ne!(pb_m.flags & FLAG_WRITES_SHARED, 0);
+
+        let pbuf_m = find_method(&summary, "pkg/JdkPurityCases", "mutateParamBuffer");
+        assert_ne!(pbuf_m.flags & FLAG_READS_SHARED, 0);
+        assert_ne!(pbuf_m.flags & FLAG_WRITES_SHARED, 0);
+        assert_ne!(pbuf_m.flags & FLAG_HAS_SYNC, 0);
+
+        let ret_b_m = find_method(&summary, "pkg/JdkPurityCases", "mutateAndReturnBuilder");
+        assert_ne!(ret_b_m.flags & FLAG_WRITES_SHARED, 0);
+
+        let bimp_m = find_method(&summary, "pkg/JdkPurityCases", "builderAppendImpureObj");
+        assert_ne!(bimp_m.flags & FLAG_HAS_ENV_OR_CLOCK, 0);
+        assert_ne!(bimp_m.flags & FLAG_WRITES_SHARED, 0);
+        assert_ne!(bimp_m.flags & (1u16 << 6), 0);
+    }
+
+    #[test]
+    fn i_stat_05_clinit_propagation_and_self_init_exclusion() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        // InitHost.<clinit> is synchronized AND calls System.nanoTime() -> FLAG_HAS_ENV_OR_CLOCK | FLAG_HAS_SYNC.
+        let mut host = ClassBuilder::new("pkg/InitHost");
+        host.access_flags(ACC_PUBLIC);
+        host.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "STATIC_F", "I");
+        host.add_field(ACC_PUBLIC | ACC_STATIC, "MUT_F", "I");
+        let h_nano = host.add_methodref("java/lang/System", "nanoTime", "()J");
+        let h_obj_init = host.add_methodref("java/lang/Object", "<init>", "()V");
+        let h_static_f = host.add_fieldref("pkg/InitHost", "STATIC_F", "I");
+        let h_helper = host.add_methodref("pkg/InitHost", "helper", "()V");
+        let h_cls = host.add_class("pkg/InitHost");
+
+        let mut h_clinit = Vec::new();
+        emit_u16_op(&mut h_clinit, OP_INVOKESTATIC, h_nano);
+        h_clinit.push(OP_POP2);
+        h_clinit.push(OP_RETURN);
+        host.add_method(
+            ACC_STATIC | ACC_SYNCHRONIZED,
+            "<clinit>",
+            "()V",
+            Some(h_clinit),
+        );
+        let mut h_init = vec![OP_ALOAD_0];
+        emit_u16_op(&mut h_init, OP_INVOKESPECIAL, h_obj_init);
+        h_init.push(OP_RETURN);
+        host.add_method(ACC_PUBLIC, "<init>", "()V", Some(h_init));
+        host.add_method(ACC_PUBLIC | ACC_STATIC, "helper", "()V", Some(vec![OP_RETURN]));
+
+        // InitHost.selfAccess(): reads STATIC_F, calls helper(), new InitHost() -> InitHost is ALREADY initialized!
+        let mut self_acc = Vec::new();
+        emit_u16_op(&mut self_acc, OP_GETSTATIC, h_static_f);
+        emit_u16_op(&mut self_acc, OP_INVOKESTATIC, h_helper);
+        emit_u16_op(&mut self_acc, OP_NEW, h_cls);
+        self_acc.push(OP_POP);
+        self_acc.push(OP_IRETURN);
+        host.add_method(ACC_PUBLIC | ACC_STATIC, "selfAccess", "()I", Some(self_acc));
+        let host_bytes = host.build();
+
+        // InitSub extends InitHost (has NO <clinit> of its own):
+        // subReadInherited(): reads InitSub.STATIC_F (declared on super InitHost) -> both InitSub and InitHost already initialized!
+        let mut sub = ClassBuilder::new("pkg/InitSub");
+        sub.access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("pkg/InitHost"));
+        let s_host_init = sub.add_methodref("pkg/InitHost", "<init>", "()V");
+        let s_static_f_via_sub = sub.add_fieldref("pkg/InitSub", "STATIC_F", "I");
+        let mut s_init = vec![OP_ALOAD_0];
+        emit_u16_op(&mut s_init, OP_INVOKESPECIAL, s_host_init);
+        s_init.push(OP_RETURN);
+        sub.add_method(ACC_PUBLIC, "<init>", "()V", Some(s_init));
+        let mut s_read = Vec::new();
+        emit_u16_op(&mut s_read, OP_GETSTATIC, s_static_f_via_sub);
+        s_read.push(OP_IRETURN);
+        sub.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "subReadInherited",
+            "()I",
+            Some(s_read),
+        );
+        let sub_bytes = sub.build();
+
+        // TriggerCaller (unrelated class): tests GETSTATIC, PUTSTATIC, INVOKESTATIC, NEW + loop.
+        let mut caller = ClassBuilder::new("pkg/TriggerCaller");
+        caller.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let c_get_via_sub = caller.add_fieldref("pkg/InitSub", "STATIC_F", "I");
+        let c_put_host = caller.add_fieldref("pkg/InitHost", "MUT_F", "I");
+        let c_invoke_via_sub = caller.add_methodref("pkg/InitSub", "helper", "()V");
+        let c_new_sub = caller.add_class("pkg/InitSub");
+        let c_helper = caller.add_methodref("pkg/InitHost", "helper", "()V");
+
+        let mut c_gs = Vec::new();
+        emit_u16_op(&mut c_gs, OP_GETSTATIC, c_get_via_sub);
+        c_gs.push(OP_IRETURN);
+        caller.add_method(ACC_PUBLIC | ACC_STATIC, "viaGetStatic", "()I", Some(c_gs));
+
+        let mut c_ps = vec![OP_ICONST_1];
+        emit_u16_op(&mut c_ps, OP_PUTSTATIC, c_put_host);
+        c_ps.push(OP_RETURN);
+        caller.add_method(ACC_PUBLIC | ACC_STATIC, "viaPutStatic", "()V", Some(c_ps));
+
+        let mut c_is = Vec::new();
+        emit_u16_op(&mut c_is, OP_INVOKESTATIC, c_invoke_via_sub);
+        c_is.push(OP_RETURN);
+        caller.add_method(ACC_PUBLIC | ACC_STATIC, "viaInvokeStatic", "()V", Some(c_is));
+
+        let mut c_new = Vec::new();
+        emit_u16_op(&mut c_new, OP_NEW, c_new_sub);
+        c_new.push(OP_POP);
+        c_new.push(OP_RETURN);
+        caller.add_method(ACC_PUBLIC | ACC_STATIC, "viaNewSub", "()V", Some(c_new));
+
+        // loopCallingHelper(): InitHost.<clinit> is synchronized, yet runs only ONCE, so caller
+        // loop must STILL keep FLAG_HAS_YIELD_FREE_LOOP!
+        let mut c_loop = Vec::new();
+        emit_u16_op(&mut c_loop, OP_INVOKESTATIC, c_helper);
+        emit_branch_i16(&mut c_loop, OP_GOTO, -3);
+        caller.add_method(ACC_PUBLIC | ACC_STATIC, "loopCallingHelper", "()V", Some(c_loop));
+
+        let caller_bytes = caller.build();
+        let views = vec![
+            parse_class(&host_bytes).unwrap(),
+            parse_class(&sub_bytes).unwrap(),
+            parse_class(&caller_bytes).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [45u8; 32]).unwrap();
+
+        let self_m = find_method(&summary, "pkg/InitHost", "selfAccess");
+        assert_eq!(
+            self_m.flags & FLAG_HAS_ENV_OR_CLOCK,
+            0,
+            "methods inside InitHost must skip redundant self <clinit>"
+        );
+        let sub_m = find_method(&summary, "pkg/InitSub", "subReadInherited");
+        assert_eq!(
+            sub_m.flags & FLAG_HAS_ENV_OR_CLOCK,
+            0,
+            "methods inside subclass InitSub must skip already-initialized super <clinit>"
+        );
+
+        for name in ["viaGetStatic", "viaPutStatic", "viaInvokeStatic", "viaNewSub"] {
+            let m = find_method(&summary, "pkg/TriggerCaller", name);
+            assert_ne!(
+                m.flags & FLAG_HAS_ENV_OR_CLOCK,
+                0,
+                "{name} must inherit possible declaring-class <clinit> effects"
+            );
+        }
+
+        let loop_m = find_method(&summary, "pkg/TriggerCaller", "loopCallingHelper");
+        assert_ne!(
+            loop_m.flags & FLAG_HAS_YIELD_FREE_LOOP,
+            0,
+            "<clinit> executes once and must NOT suppress yield-free loop via FLAG_MUST_SYNC"
+        );
+    }
+
+    #[test]
+    fn i_stat_22_single_classpath_scan_in_summary_cache() {
+        use std::cell::Cell;
+
+        let dir = tempdir().unwrap();
+        let classes_dir = dir.path().join("classes");
+        let pkg_dir = classes_dir.join("pkg");
+        fs::create_dir_all(&pkg_dir).unwrap();
+
+        let cls = build_test_class(
+            ACC_PUBLIC | ACC_FINAL,
+            "pkg/SingleScan",
+            Some("java/lang/Object"),
+            &[],
+            &[],
+            &[MiniMethod {
+                access_flags: ACC_PUBLIC | ACC_STATIC,
+                name: "ping",
+                descriptor: "()V",
+                code: Some(vec![OP_RETURN]),
+            }],
+            MiniCp::new(),
+        );
+        fs::write(pkg_dir.join("SingleScan.class"), cls).unwrap();
+        let cache_path = dir.path().join(".rewind").join("class-summary-v1.bin");
+        let entries = vec![classes_dir];
+
+        let scans = Cell::new(0usize);
+        let s1 = load_or_compute_summary_cache_with(&entries, &cache_path, |e| {
+            scans.set(scans.get() + 1);
+            scan_classpath(e)
+        })
+        .unwrap();
+        assert_eq!(scans.get(), 1, "cache miss must scan classpath once");
+
+        let s2 = load_or_compute_summary_cache_with(&entries, &cache_path, |e| {
+            scans.set(scans.get() + 1);
+            scan_classpath(e)
+        })
+        .unwrap();
+        assert_eq!(scans.get(), 2, "cache hit must scan classpath once");
+        assert_eq!(s1, s2);
     }
 }

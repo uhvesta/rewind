@@ -24,10 +24,12 @@ CAPSULE_V2_VERSION: int = 2
 CAPSULE_V2_SCHEMA_VERSION: str = "rewind-capsule/v2"
 
 SLAB_TAG_SITE_TABLE: int = 6
+SLAB_TAG_WIRE_FLAGS: int = 7
 SLAB_COUNT: int = 5
-MAX_SLAB_COUNT: int = 6
+MAX_SLAB_COUNT: int = 7
 HEADER_LEN: int = 16
 FOOTER_LEN: int = 32
+_WIRE_FLAG_PEEK: int = 0x01
 
 _MASK32: int = 0xFFFF_FFFF
 _MASK64: int = 0xFFFF_FFFF_FFFF_FFFF
@@ -441,6 +443,18 @@ def _decode_slab6(sr: _BinaryReader) -> dict[int, str]:
     return out
 
 
+def _decode_slab7(sr: _BinaryReader) -> list[int]:
+    count = sr.read_u32()
+    sr.check_count(count, 1, "wire_frame_flags")
+    flags: list[int] = []
+    for _ in range(count):
+        b = sr.read_u8()
+        if b & ~_WIRE_FLAG_PEEK:
+            raise ValueError(f"invalid wire frame flags byte: {b}")
+        flags.append(b)
+    return flags
+
+
 @dataclass
 class CapsuleV2:
     sync_ring: list[SyncRingEntry] = field(default_factory=list)
@@ -455,7 +469,8 @@ class CapsuleV2:
         return self.site_table.get(site_id)
 
     def encode_binary(self) -> bytes:
-        slab_count = MAX_SLAB_COUNT if self.site_table else SLAB_COUNT
+        has_wire_flags = any(bool(frame.peek) for frame in self.wire_frames)
+        slab_count = SLAB_COUNT + (1 if self.site_table else 0) + (1 if has_wire_flags else 0)
         out = bytearray()
         out.extend(CAPSULE_V2_MAGIC)
         out.extend(_HEADER_STRUCT.pack(CAPSULE_V2_VERSION, slab_count))
@@ -556,6 +571,14 @@ class CapsuleV2:
                 _write_str(s6, symbol)
             _write_slab(out, SLAB_TAG_SITE_TABLE, s6)
 
+        # Slab 7 (optional): WireFrameFlags
+        if has_wire_flags:
+            s7 = bytearray()
+            _write_u32(s7, len(self.wire_frames))
+            for frame in self.wire_frames:
+                s7.append(_WIRE_FLAG_PEEK if frame.peek else 0)
+            _write_slab(out, SLAB_TAG_WIRE_FLAGS, s7)
+
         out.extend(hashlib.sha256(out).digest())
         return bytes(out)
 
@@ -574,9 +597,9 @@ class CapsuleV2:
             raise ValueError(
                 f"unsupported capsule-v2 version: {version} (expected {CAPSULE_V2_VERSION})"
             )
-        if slab_count not in (SLAB_COUNT, MAX_SLAB_COUNT):
+        if slab_count < SLAB_COUNT or slab_count > MAX_SLAB_COUNT:
             raise ValueError(
-                f"invalid capsule-v2 slab count: {slab_count} (expected {SLAB_COUNT} or {MAX_SLAB_COUNT})"
+                f"invalid capsule-v2 slab count: {slab_count} (expected {SLAB_COUNT}..{MAX_SLAB_COUNT})"
             )
 
         body_len = len(mv) - FOOTER_LEN
@@ -594,6 +617,7 @@ class CapsuleV2:
         env_file_table: EnvFileTable | None = None
         failure_anchor: FailureAnchor | None = None
         site_table: dict[int, str] | None = None
+        wire_frame_flags: list[int] | None = None
 
         for _ in range(slab_count):
             tag = reader.read_u8()
@@ -620,6 +644,8 @@ class CapsuleV2:
                 failure_anchor = _decode_slab5(sr)
             elif tag == SLAB_TAG_SITE_TABLE:
                 site_table = _decode_slab6(sr)
+            elif tag == SLAB_TAG_WIRE_FLAGS:
+                wire_frame_flags = _decode_slab7(sr)
             sr.finish(f"slab {tag}")
 
         reader.finish("capsule-v2 body")
@@ -632,6 +658,14 @@ class CapsuleV2:
             or failure_anchor is None
         ):
             raise ValueError("missing required capsule-v2 slab")
+
+        if wire_frame_flags is not None:
+            if len(wire_frame_flags) != len(wire_frames):
+                raise ValueError(
+                    f"wire_frame_flags count ({len(wire_frame_flags)}) does not match wire_frames count ({len(wire_frames)})"
+                )
+            for frame, flag in zip(wire_frames, wire_frame_flags):
+                frame.peek = bool(flag & _WIRE_FLAG_PEEK)
 
         entropy_header, clock_rng_entries = entropy_and_clocks
         return cls(
@@ -1223,6 +1257,7 @@ __all__ = [
     "MAX_SLAB_COUNT",
     "SLAB_COUNT",
     "SLAB_TAG_SITE_TABLE",
+    "SLAB_TAG_WIRE_FLAGS",
     "SampledThread",
     "SyncOpKind",
     "SyncRingEntry",

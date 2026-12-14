@@ -5,15 +5,24 @@ import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.execution.TaskExecutionGraph
+import org.gradle.api.logging.Logging
+import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
 import java.io.File
 import java.io.IOException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.Paths
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * `-Prewind.cleanStaleOutputs=true` (F-BUILD-04): before a seeded / explicitly ordered run, delete the
@@ -21,43 +30,200 @@ import java.util.concurrent.ConcurrentHashMap
  * consumer that runs before its (undeclared) producer cannot read the producer's output left over from a
  * previous seed and mask a missing task dependency.
  *
- * Configuration cache: the cleaning runs in `taskGraph.whenReady`, which Gradle does not run when a
- * configuration cache entry is reused, so on a cache hit nothing is cleaned and no
- * `cleanedStaleOutputs` header is written (the per-build [token] has no recorded count). With the
- * configuration cache off, or on the run that stores the entry, it works normally.
+ * Configuration cache: scheduled-task output metadata is captured into CC-serializable parameters of
+ * [RewindStaleOutputCleanerService] and executed at task execution phase via [RewindCleanStaleOutputsAction]
+ * before any task action runs, so both configuration cache store and reuse perform stale cleanup.
  */
 internal object RewindStaleOutputCleaner {
     internal const val PROPERTY = "rewind.cleanStaleOutputs"
+    internal const val STRICT_PROPERTY = "rewind.strictCleanStaleOutputs"
+    internal const val SERVICE_NAME = "rewindStaleOutputCleanerService"
 
     private val cleanedCountByToken = ConcurrentHashMap<String, Int>()
+    private val unperformedReasonByToken = ConcurrentHashMap<String, String>()
 
-    /** Count recorded for this build's [token] by [install]; removed on read. */
+    internal data class CleanTargetEntry(
+        val projectPath: String,
+        val projectDirPath: String,
+        val buildDirPath: String,
+        val outputPaths: List<String>
+    )
+
+    internal data class CleanPlan(
+        val taskCount: Int,
+        val entries: List<CleanTargetEntry>
+    )
+
+    private data class ApprovedBuildDir(
+        val buildLex: Path,
+        val buildCanon: Path,
+        val trustedRoot: Path,
+        val ancestorResolvedBuildLex: Path?
+    )
+
+    /** Count recorded for this build's [token] by execution cleanup; removed on read. */
     internal fun takeCleanedCount(token: String): Int? = cleanedCountByToken.remove(token)
 
-    internal fun install(rootProject: Project, token: String) {
+    /** Non-destructive view of the cleaned count for [token]. */
+    internal fun peekCleanedCount(token: String): Int? = cleanedCountByToken[token]
+
+    /** Reason recorded when expected cleanup could not be performed for [token]; removed on read. */
+    internal fun takeUnperformedReason(token: String): String? = unperformedReasonByToken.remove(token)
+
+    /** Non-destructive view of any recorded cleanup-unperformed reason for [token]. */
+    internal fun peekUnperformedReason(token: String): String? = unperformedReasonByToken[token]
+
+    internal fun recordCleanedCount(token: String, count: Int) {
+        unperformedReasonByToken.remove(token)
+        cleanedCountByToken[token] = count
+    }
+
+    internal fun recordUnperformedReason(token: String, reason: String) {
+        cleanedCountByToken.remove(token)
+        unperformedReasonByToken[token] = reason
+    }
+
+    internal fun install(
+        rootProject: Project,
+        token: String,
+        projectsToAttach: Collection<Project> = emptyList(),
+        externalCleanPlanRef: AtomicReference<String>? = null,
+        unperformedReason: String? = null,
+        strictClean: Boolean = false
+    ): Provider<RewindStaleOutputCleanerService>? {
         val logger = rootProject.logger
         if (!rootProject.gradle.startParameter.isRerunTasks) {
             logger.lifecycle(
                 "[rewind] cleanStaleOutputs: skipped because --rerun-tasks is not set " +
                     "(deleting outputs without it would silently force tasks to re-execute)"
             )
-            return
+            return null
         }
-        rootProject.gradle.taskGraph.whenReady(
-            object : Action<TaskExecutionGraph> {
-                override fun execute(graph: TaskExecutionGraph) {
-                    val tasks = graph.allTasks.filter { !RewindPlugin.isRewindOwnTaskName(it.name) }
-                    val protectedDir = rootProject.layout.buildDirectory.dir("reports/rewind").get().asFile
-                    val removed = cleanDeclaredOutputs(tasks, protectedDir, rootProject.projectDir) { msg ->
-                        logger.lifecycle(msg)
+        val cleanPlanRef = externalCleanPlanRef ?: AtomicReference("")
+        val protectedDir = rootProject.layout.buildDirectory.dir("reports/rewind").get().asFile
+        val rootProjectDir = rootProject.projectDir
+        val serviceProvider = registerService(
+            project = rootProject,
+            token = token,
+            protectedDir = protectedDir,
+            rootProjectDir = rootProjectDir,
+            rerunTasks = true,
+            cleanPlanJson = rootProject.providers.provider { cleanPlanRef.get() },
+            unperformedReason = unperformedReason,
+            strictClean = strictClean
+        )
+        if (unperformedReason == null && externalCleanPlanRef == null) {
+            rootProject.gradle.taskGraph.whenReady(
+                object : Action<TaskExecutionGraph> {
+                    override fun execute(graph: TaskExecutionGraph) {
+                        val tasks = graph.allTasks.filter { !RewindPlugin.isRewindOwnTaskName(it.name) }
+                        cleanPlanRef.set(serializeCleanPlan(buildCleanPlan(tasks)))
                     }
-                    cleanedCountByToken[token] = removed
-                    logger.lifecycle(
-                        "[rewind] cleanStaleOutputs: removed $removed stale output path(s) of ${tasks.size} scheduled task(s)"
-                    )
+                }
+            )
+        }
+        for (proj in projectsToAttach) {
+            attachToProject(proj, serviceProvider)
+        }
+        return serviceProvider
+    }
+
+    internal fun registerService(
+        project: Project,
+        token: String,
+        protectedDir: File,
+        rootProjectDir: File,
+        rerunTasks: Boolean,
+        cleanPlanJson: Provider<String>,
+        unperformedReason: String? = null,
+        strictClean: Boolean = false
+    ): Provider<RewindStaleOutputCleanerService> {
+        return project.gradle.sharedServices.registerIfAbsent(
+            SERVICE_NAME,
+            RewindStaleOutputCleanerService::class.java
+        ) {
+            parameters.token.set(token)
+            parameters.protectedDirPath.set(protectedDir.absolutePath)
+            parameters.rootProjectDirPath.set(rootProjectDir.absolutePath)
+            parameters.rerunTasks.set(rerunTasks)
+            parameters.cleanPlanJson.set(cleanPlanJson)
+            parameters.strictClean.set(strictClean)
+            if (!unperformedReason.isNullOrBlank()) {
+                parameters.unperformedReason.set(unperformedReason)
+            }
+        }
+    }
+
+    internal fun attachToProject(
+        project: Project,
+        serviceProvider: Provider<RewindStaleOutputCleanerService>
+    ) {
+        project.tasks.configureEach(
+            object : Action<Task> {
+                override fun execute(task: Task) {
+                    if (RewindPlugin.isRewindOwnTaskName(task.name)) return
+                    task.usesService(serviceProvider)
+                    task.doFirst(RewindCleanStaleOutputsAction(serviceProvider))
                 }
             }
         )
+    }
+
+    internal fun buildCleanPlan(tasks: Collection<Task>): CleanPlan {
+        val entries = ArrayList<CleanTargetEntry>(tasks.size)
+        for (task in tasks) {
+            val projectPath = runCatching { task.project.path }.getOrNull() ?: continue
+            val projectDirPath = runCatching { task.project.projectDir.absolutePath }.getOrNull() ?: continue
+            val buildDirPath = runCatching { task.project.layout.buildDirectory.get().asFile.absolutePath }.getOrNull() ?: continue
+            val outputPaths = runCatching { task.outputs.files.files }.getOrDefault(emptySet())
+                .map { it.absolutePath }
+            entries.add(
+                CleanTargetEntry(
+                    projectPath = projectPath,
+                    projectDirPath = projectDirPath,
+                    buildDirPath = buildDirPath,
+                    outputPaths = outputPaths
+                )
+            )
+        }
+        return CleanPlan(taskCount = tasks.size, entries = entries)
+    }
+
+    internal fun serializeCleanPlan(plan: CleanPlan): String {
+        val payload = linkedMapOf<String, Any?>(
+            "taskCount" to plan.taskCount,
+            "entries" to plan.entries.map { entry ->
+                linkedMapOf<String, Any?>(
+                    "projectPath" to entry.projectPath,
+                    "projectDirPath" to entry.projectDirPath,
+                    "buildDirPath" to entry.buildDirPath,
+                    "outputPaths" to entry.outputPaths
+                )
+            }
+        )
+        return RewindJson.write(payload)
+    }
+
+    internal fun deserializeCleanPlan(json: String?): CleanPlan? {
+        if (json.isNullOrBlank()) return null
+        return runCatching {
+            val root = RewindJson.asObject(RewindJson.parse(json))
+            val taskCount = RewindJson.asInt(root["taskCount"])
+            val entries = RewindJson.asArray(root["entries"]).mapNotNull { item ->
+                val obj = item as? Map<*, *> ?: return@mapNotNull null
+                val projectPath = RewindJson.asString(obj["projectPath"]) ?: return@mapNotNull null
+                val projectDirPath = RewindJson.asString(obj["projectDirPath"]) ?: return@mapNotNull null
+                val buildDirPath = RewindJson.asString(obj["buildDirPath"]) ?: return@mapNotNull null
+                val outputPaths = RewindJson.asStringList(obj["outputPaths"])
+                CleanTargetEntry(
+                    projectPath = projectPath,
+                    projectDirPath = projectDirPath,
+                    buildDirPath = buildDirPath,
+                    outputPaths = outputPaths
+                )
+            }
+            CleanPlan(taskCount = taskCount, entries = entries)
+        }.getOrNull()
     }
 
     /**
@@ -71,34 +237,38 @@ internal object RewindStaleOutputCleaner {
         rootProjectDir: File,
         onSkippedProject: (String) -> Unit = {}
     ): Int {
-        val protectedCanonical = canonicalPath(protectedDir) ?: return 0
-        val rootCanonical = canonicalPath(rootProjectDir) ?: return 0
-        val buildDirByProject = HashMap<String, Path?>()
-        val seen = HashSet<Path>()
+        return cleanCleanPlan(
+            plan = buildCleanPlan(tasks),
+            protectedDir = protectedDir,
+            rootProjectDir = rootProjectDir,
+            onSkippedProject = onSkippedProject
+        )
+    }
+
+    internal fun cleanCleanPlan(
+        plan: CleanPlan,
+        protectedDir: File,
+        rootProjectDir: File,
+        onSkippedProject: (String) -> Unit = {}
+    ): Int {
+        val protectedLex = protectedDir.toPath().toAbsolutePath().normalize()
+        val protectedCanon = canonicalPath(protectedDir) ?: return 0
+        val rootCanon = canonicalPath(rootProjectDir) ?: return 0
+        val approvedByProject = HashMap<String, ApprovedBuildDir?>()
+        val seenTargets = HashSet<Path>()
         var removed = 0
-        for (task in tasks) {
-            val projectPath = runCatching { task.project.path }.getOrNull() ?: continue
-            // containsKey, not getOrPut: a skipped project is stored as null and must be reported only once.
-            if (!buildDirByProject.containsKey(projectPath)) {
-                val b = runCatching { canonicalPath(task.project.layout.buildDirectory.get().asFile) }.getOrNull()
-                val p = runCatching { canonicalPath(task.project.projectDir) }.getOrNull()
-                val reason = if (b == null || p == null) {
-                    "its project or build directory could not be resolved"
-                } else {
-                    unsafeBuildDirReason(b, p, rootCanonical)
-                }
-                if (reason != null) {
-                    onSkippedProject("[rewind] cleanStaleOutputs: skipped project '$projectPath': $reason")
-                }
-                buildDirByProject[projectPath] = if (reason == null) b else null
+
+        for (entry in plan.entries) {
+            if (!approvedByProject.containsKey(entry.projectPath)) {
+                approvedByProject[entry.projectPath] = validateProjectBuildDir(
+                    entry = entry,
+                    rootCanon = rootCanon,
+                    onSkippedProject = onSkippedProject
+                )
             }
-            val buildDir = buildDirByProject[projectPath] ?: continue
-            val rawProjectDir = runCatching { task.project.projectDir.toPath() }.getOrNull()
-            val outputs = runCatching { task.outputs.files.files }.getOrDefault(emptySet())
-            for (output in outputs) {
-                val canonical = canonicalPath(output) ?: continue
-                if (!isSafeToDelete(canonical, buildDir, protectedCanonical) || !seen.add(canonical)) continue
-                if (runCatching { deleteWithoutFollowingLinks(output.absoluteFile.toPath(), rawProjectDir) }.getOrDefault(false)) {
+            val approved = approvedByProject[entry.projectPath] ?: continue
+            for (rawOutputPath in entry.outputPaths) {
+                if (cleanSingleOutput(rawOutputPath, approved, protectedLex, protectedCanon, seenTargets)) {
                     removed++
                 }
             }
@@ -106,10 +276,117 @@ internal object RewindStaleOutputCleaner {
         return removed
     }
 
-    /**
-     * True only for a canonical [path] strictly inside the canonical [buildDir] that is neither equal to,
-     * an ancestor of, nor inside the rewind reports directory [protectedDir].
-     */
+    private fun validateProjectBuildDir(
+        entry: CleanTargetEntry,
+        rootCanon: Path,
+        onSkippedProject: (String) -> Unit
+    ): ApprovedBuildDir? {
+        val buildFile = File(entry.buildDirPath)
+        val projectFile = File(entry.projectDirPath)
+        val buildLex = buildFile.toPath().toAbsolutePath().normalize()
+        val projLex = projectFile.toPath().toAbsolutePath().normalize()
+        val buildCanon = canonicalPath(buildFile)
+        val projCanon = canonicalPath(projectFile)
+
+        val reason = when {
+            buildCanon == null || projCanon == null ->
+                "its project or build directory could not be resolved"
+            Files.isSymbolicLink(buildLex) ->
+                "its build directory $buildLex is a symbolic link"
+            else -> {
+                unsafeBuildDirReason(buildCanon, projCanon, rootCanon) ?: run {
+                    val rootForBuild = selectTrustedRoot(projLex, buildLex)
+                    unsafeIntermediatePathReason(buildLex, rootForBuild)
+                }
+            }
+        }
+        if (reason != null) {
+            onSkippedProject("[rewind] cleanStaleOutputs: skipped project '${entry.projectPath}': $reason")
+            return null
+        }
+
+        val trustedRoot = selectTrustedRoot(projLex, buildLex)
+        val ancestorResolvedBuildLex = computeAncestorResolvedBuildLex(projLex, buildLex, buildCanon!!)
+        return ApprovedBuildDir(
+            buildLex = buildLex,
+            buildCanon = buildCanon,
+            trustedRoot = trustedRoot,
+            ancestorResolvedBuildLex = ancestorResolvedBuildLex
+        )
+    }
+
+    private fun computeAncestorResolvedBuildLex(projLex: Path, buildLex: Path, buildCanon: Path): Path? {
+        if (Files.isSymbolicLink(projLex)) return null
+        val projReal = runCatching { projLex.toRealPath().normalize() }.getOrNull() ?: return null
+        if (buildLex != projLex && buildLex.startsWith(projLex)) {
+            val expected = projReal.resolve(projLex.relativize(buildLex)).normalize()
+            return if (expected == buildCanon) buildCanon else null
+        }
+        if (buildLex != projReal && buildLex.startsWith(projReal) && buildLex == buildCanon) {
+            val uncanonical = projLex.resolve(projReal.relativize(buildLex)).normalize()
+            val realOfUncanon = runCatching { uncanonical.toRealPath().normalize() }.getOrNull()
+            return if (realOfUncanon == buildCanon) uncanonical else null
+        }
+        return null
+    }
+
+    private fun isLexicallyInsideApprovedBuild(targetLex: Path, approved: ApprovedBuildDir): Boolean {
+        if (targetLex != approved.buildLex && targetLex.startsWith(approved.buildLex)) {
+            return true
+        }
+        val alt = approved.ancestorResolvedBuildLex
+        return alt != null && targetLex != alt && targetLex.startsWith(alt)
+    }
+
+    private fun isProtectedOrAncestor(path: Path, protectedPath: Path): Boolean {
+        return protectedPath.startsWith(path) || path.startsWith(protectedPath)
+    }
+
+    private fun containsDotDotSegment(path: Path): Boolean {
+        for (i in 0 until path.nameCount) {
+            if (path.getName(i).toString() == "..") return true
+        }
+        return false
+    }
+
+    private fun cleanSingleOutput(
+        rawOutputPath: String,
+        approved: ApprovedBuildDir,
+        protectedLex: Path,
+        protectedCanon: Path,
+        seenTargets: MutableSet<Path>
+    ): Boolean {
+        val rawPath = runCatching { Paths.get(rawOutputPath) }.getOrNull() ?: return false
+        if (containsDotDotSegment(rawPath)) return false
+        val outputLex = rawPath.toAbsolutePath().normalize()
+
+        // Both lexical containment inside the approved build dir and intermediate component safety
+        // are mandatory before anything (even a leaf symlink) is considered.
+        if (!isLexicallyInsideApprovedBuild(outputLex, approved)) return false
+        if (unsafeIntermediatePathReason(outputLex, approved.buildLex) != null) return false
+        if (isProtectedOrAncestor(outputLex, protectedLex)) return false
+
+        if (Files.isSymbolicLink(outputLex)) {
+            val parent = outputLex.parent ?: return false
+            val parentCanon = runCatching { parent.toRealPath().normalize() }.getOrNull() ?: return false
+            if (parentCanon != approved.buildCanon && !parentCanon.startsWith(approved.buildCanon)) {
+                return false
+            }
+            val actualLinkPath = parentCanon.resolve(outputLex.fileName)
+            if (actualLinkPath == approved.buildCanon || isProtectedOrAncestor(actualLinkPath, protectedCanon)) {
+                return false
+            }
+            if (!seenTargets.add(actualLinkPath)) return false
+            return runCatching { Files.deleteIfExists(outputLex) }.getOrDefault(false)
+        }
+
+        val outputCanon = canonicalPath(outputLex.toFile()) ?: return false
+        if (!isSafeToDelete(outputCanon, approved.buildCanon, protectedCanon)) return false
+        if (!Files.exists(outputLex, LinkOption.NOFOLLOW_LINKS)) return false
+        if (!seenTargets.add(outputCanon)) return false
+        return runCatching { deleteWithoutFollowingLinks(outputLex, approved.buildLex) }.getOrDefault(false)
+    }
+
     /**
      * Null when [buildDir] is strictly inside [projectDir] and is neither equal to nor an ancestor of
      * [projectDir] or [rootProjectDir] (all canonical). Otherwise the reason the project must be skipped:
@@ -126,13 +403,17 @@ internal object RewindStaleOutputCleaner {
         else -> null
     }
 
+    /**
+     * True only for a canonical [path] strictly inside the canonical [buildDir] that is neither equal to,
+     * an ancestor of, nor inside the rewind reports directory [protectedDir].
+     */
     internal fun isSafeToDelete(path: Path, buildDir: Path, protectedDir: Path): Boolean {
         if (path == buildDir || !path.startsWith(buildDir)) return false
         if (protectedDir.startsWith(path) || path.startsWith(protectedDir)) return false
         return true
     }
 
-    private fun canonicalPath(file: File): Path? = runCatching { file.canonicalFile.toPath() }.getOrNull()
+    private fun canonicalPath(file: File): Path? = runCatching { file.canonicalFile.toPath().normalize() }.getOrNull()
 
     /**
      * Selects the trusted root for validating intermediate components of [buildRoot]:
@@ -279,5 +560,103 @@ internal object RewindStaleOutputCleaner {
             throw GradleException("Refusing to create directory '$dir': $postDeleteReason.")
         }
         Files.createDirectories(dir)
+    }
+}
+
+/**
+ * Configuration-Cache-serializable [BuildService] performing pre-task stale output cleanup at execution
+ * time across both configuration cache store and reuse.
+ */
+abstract class RewindStaleOutputCleanerService :
+    BuildService<RewindStaleOutputCleanerService.Params>,
+    AutoCloseable {
+
+    interface Params : BuildServiceParameters {
+        val token: Property<String>
+        val protectedDirPath: Property<String>
+        val rootProjectDirPath: Property<String>
+        val rerunTasks: Property<Boolean>
+        val cleanPlanJson: Property<String>
+        val unperformedReason: Property<String>
+        val strictClean: Property<Boolean>
+    }
+
+    private val lock = ReentrantLock()
+    private var completed = false
+
+    fun cleanOnce() {
+        var unperformedFailure: String? = null
+        lock.withLock {
+            if (completed) return
+            completed = true
+            val token = parameters.token.orNull?.takeIf { it.isNotBlank() } ?: return
+            if (!parameters.rerunTasks.getOrElse(false)) {
+                return
+            }
+            val logger = Logging.getLogger(RewindStaleOutputCleanerService::class.java)
+            val explicitUnperformed = parameters.unperformedReason.orNull?.takeIf { it.isNotBlank() }
+            if (explicitUnperformed != null) {
+                RewindStaleOutputCleaner.recordUnperformedReason(token, explicitUnperformed)
+                logger.warn("[rewind] cleanStaleOutputs: NOT performed ($explicitUnperformed)")
+                unperformedFailure = explicitUnperformed
+                return@withLock
+            }
+            val plan = RewindStaleOutputCleaner.deserializeCleanPlan(parameters.cleanPlanJson.orNull)
+            if (plan == null) {
+                RewindStaleOutputCleaner.recordUnperformedReason(token, "missing_clean_plan")
+                logger.warn("[rewind] cleanStaleOutputs: NOT performed (missing_clean_plan)")
+                unperformedFailure = "missing_clean_plan"
+                return@withLock
+            }
+            val protectedPath = parameters.protectedDirPath.orNull?.takeIf { it.isNotBlank() }
+            val rootPath = parameters.rootProjectDirPath.orNull?.takeIf { it.isNotBlank() }
+            if (protectedPath == null || rootPath == null) {
+                RewindStaleOutputCleaner.recordUnperformedReason(token, "missing_project_paths")
+                logger.warn("[rewind] cleanStaleOutputs: NOT performed (missing_project_paths)")
+                unperformedFailure = "missing_project_paths"
+                return@withLock
+            }
+            val removed = RewindStaleOutputCleaner.cleanCleanPlan(
+                plan = plan,
+                protectedDir = File(protectedPath),
+                rootProjectDir = File(rootPath)
+            ) { msg ->
+                logger.lifecycle(msg)
+            }
+            RewindStaleOutputCleaner.recordCleanedCount(token, removed)
+            logger.lifecycle(
+                "[rewind] cleanStaleOutputs: removed $removed stale output path(s) of ${plan.taskCount} scheduled task(s)"
+            )
+        }
+        if (unperformedFailure != null && parameters.strictClean.getOrElse(false)) {
+            throw GradleException(
+                "[rewind] Strict cleanStaleOutputs could not be performed: $unperformedFailure"
+            )
+        }
+    }
+
+    override fun close() {
+        lock.withLock {
+            if (!completed) {
+                val token = parameters.token.orNull?.takeIf { it.isNotBlank() } ?: return
+                if (parameters.rerunTasks.getOrElse(false)) {
+                    val reason = parameters.unperformedReason.orNull?.takeIf { it.isNotBlank() }
+                        ?: "no_task_actions_executed"
+                    RewindStaleOutputCleaner.recordUnperformedReason(token, reason)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Configuration-Cache-safe `doFirst` action invoking [RewindStaleOutputCleanerService.cleanOnce] before any
+ * task body executes.
+ */
+internal class RewindCleanStaleOutputsAction(
+    private val serviceProvider: Provider<RewindStaleOutputCleanerService>
+) : Action<Task> {
+    override fun execute(task: Task) {
+        serviceProvider.get().cleanOnce()
     }
 }

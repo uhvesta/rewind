@@ -566,6 +566,17 @@ where
     if cfg.tasks.is_empty() {
         bail!("at least one Gradle task must be specified");
     }
+    if let Some(flag) = cfg
+        .gradle_args
+        .iter()
+        .chain(cfg.tasks.iter())
+        .find(|a| matches!(a.as_str(), "--dry-run" | "-m"))
+    {
+        bail!(
+            "Gradle flag '{}' cannot be used with configuration-cache verification because it skips all task execution",
+            flag
+        );
+    }
 
     if cfg.clear_cache_before_cold_run {
         let cc_dir = cfg.project_dir.join(".gradle").join("configuration-cache");
@@ -749,8 +760,7 @@ where
         (Some(_), Some(_)) => ExecutionCoverage::Partial,
         _ => ExecutionCoverage::Unknown,
     };
-    let no_tasks_executed =
-        execution_coverage == ExecutionCoverage::None && cold_run.skipped_tasks.unwrap_or(0) > 0;
+    let has_executed_tasks = cold_run.executed_tasks.is_some_and(|n| n > 0);
 
     let store_and_reuse_ok = cold_run.exit_code == 0
         && (cold_run.cache_stored || cold_run.cache_reused)
@@ -761,13 +771,15 @@ where
         && cold_run.reported_problem_count == 0
         && warm_run.reported_problem_count == 0
         && findings.is_empty();
-    let passed = store_and_reuse_ok && !no_tasks_executed;
+    let passed = store_and_reuse_ok && has_executed_tasks;
 
-    if store_and_reuse_ok && no_tasks_executed {
-        remediation_set.insert(
+    if store_and_reuse_ok && !has_executed_tasks {
+        let msg = if execution_coverage == ExecutionCoverage::None {
             "No tasks executed in the cold run (all tasks were UP-TO-DATE / FROM-CACHE / SKIPPED); rerun `rewind build verify config-cache --rerun-tasks` so execution-time configuration cache problems are checked."
-                .to_string(),
-        );
+        } else {
+            "No task execution evidence was observed in the cold run output (executionCoverage=unknown); ensure console output is not suppressed (`--quiet`/`-q`) and rerun `rewind build verify config-cache --rerun-tasks`."
+        };
+        remediation_set.insert(msg.to_string());
     }
 
     let incompatible_tasks: Vec<String> = incompatible_task_set.into_iter().collect();
@@ -782,16 +794,21 @@ where
         ConfigCacheProofMode::NotEstablished
     };
 
-    let mut summary = if store_and_reuse_ok && no_tasks_executed {
-        let skipped = cold_run.skipped_tasks.unwrap_or(0);
-        let named = if cold_run.skipped_task_paths.is_empty() {
-            String::new()
+    let mut summary = if store_and_reuse_ok && !has_executed_tasks {
+        if execution_coverage == ExecutionCoverage::None {
+            let skipped = cold_run.skipped_tasks.unwrap_or(0);
+            let named = if cold_run.skipped_task_paths.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", cold_run.skipped_task_paths.join(", "))
+            };
+            format!(
+                "Configuration cache proof INCONCLUSIVE: store/reuse succeeded, but NO task executed in the cold run (executionCoverage=none, {skipped} skipped task(s){named}): execution-time configuration cache problems were not checked; rerun with --rerun-tasks."
+            )
         } else {
-            format!(" ({})", cold_run.skipped_task_paths.join(", "))
-        };
-        format!(
-            "Configuration cache proof INCONCLUSIVE: store/reuse succeeded, but NO task executed in the cold run (executionCoverage=none, {skipped} skipped task(s){named}): execution-time configuration cache problems were not checked; rerun with --rerun-tasks."
-        )
+            "Configuration cache proof INCONCLUSIVE: store/reuse succeeded, but no task execution evidence was observed in the cold run (executionCoverage=unknown): execution-time configuration cache problems were not verified; ensure console output is not suppressed and rerun with --rerun-tasks."
+                .to_string()
+        }
     } else {
         build_summary(
             passed,
@@ -804,11 +821,7 @@ where
             &undeclared_inputs,
         )
     };
-    if passed && execution_coverage == ExecutionCoverage::None {
-        summary = format!(
-            "Configuration cache store/reuse PASSED, but NO task executed in the cold run (executionCoverage=none): execution-time configuration cache problems were not checked; rerun with --rerun-tasks. {summary}"
-        );
-    } else if passed && execution_coverage == ExecutionCoverage::Partial {
+    if passed && execution_coverage == ExecutionCoverage::Partial {
         let skipped = cold_run.skipped_tasks.unwrap_or(0);
         let total = skipped + cold_run.executed_tasks.unwrap_or(0);
         let named = if cold_run.skipped_task_paths.is_empty() {
@@ -1010,7 +1023,8 @@ fn parse_problem_count_line(line: &str) -> Option<usize> {
         && (lower.contains("storing the configuration cache")
             || lower.contains("reusing the configuration cache")
             || lower.contains("configuration cache entry discarded")
-            || lower.contains("configuration cache entry stored")))
+            || lower.contains("configuration cache entry stored")
+            || lower.contains("configuration cache entry reused")))
     {
         return None;
     }
@@ -1455,19 +1469,46 @@ fn third_party_remediation(frame: &str, location: Option<&str>) -> String {
     )
 }
 
+fn strip_ansi_escapes(s: &str) -> String {
+    if !s.contains('\x1b') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_valid_gradle_task_path(tok: &str) -> bool {
+    tok.strip_prefix(':')
+        .is_some_and(|rest| !rest.is_empty() && rest.split(':').all(|seg| !seg.is_empty()))
+}
+
 /// Parse Gradle task outcomes: `(executed, skipped, skipped_task_paths)`.
 ///
 /// Primary source: the `N actionable task(s): X executed, Y up-to-date, ...` line. Per-task
-/// `> Task :x UP-TO-DATE|FROM-CACHE|NO-SOURCE|SKIPPED` lines provide the skipped paths and
-/// the counts when the summary line is absent.
+/// `> Task :x UP-TO-DATE|FROM-CACHE|NO-SOURCE|SKIPPED` lines and dry-run `:x SKIPPED` lines
+/// provide the skipped paths and the counts when the summary line is absent.
 fn parse_task_outcomes(stdout: &str, stderr: &str) -> (Option<usize>, Option<usize>, Vec<String>) {
     const SKIPPED: [&str; 4] = ["UP-TO-DATE", "FROM-CACHE", "NO-SOURCE", "SKIPPED"];
     let mut summary: Option<(usize, usize)> = None;
     let mut executed_lines = 0usize;
     let mut skipped_paths = Vec::new();
     let mut saw_task_line = false;
-    for line in stdout.lines().chain(stderr.lines()) {
-        let line = line.trim();
+    for raw_line in stdout.lines().chain(stderr.lines()) {
+        let cleaned = strip_ansi_escapes(raw_line);
+        let line = cleaned.trim();
         if let Some(rest) = line.strip_prefix("> Task ") {
             let mut parts = rest.split_whitespace();
             let Some(path) = parts.next() else { continue };
@@ -1477,6 +1518,17 @@ fn parse_task_outcomes(stdout: &str, stderr: &str) -> (Option<usize>, Option<usi
                 _ => executed_lines += 1,
             }
             continue;
+        }
+        // Gradle `--dry-run` / `-m` prints `:path SKIPPED` without a `> Task ` prefix.
+        let mut dry_parts = line.split_whitespace();
+        if let (Some(tok0), Some(tok1), None) =
+            (dry_parts.next(), dry_parts.next(), dry_parts.next())
+        {
+            if tok1 == "SKIPPED" && is_valid_gradle_task_path(tok0) {
+                saw_task_line = true;
+                skipped_paths.push(tok0.to_string());
+                continue;
+            }
         }
         let Some(idx) = line.find(" actionable task") else {
             continue;
@@ -1757,7 +1809,8 @@ mod tests {
             if call == 1 {
                 Ok(GradleInvocationOutput {
                     exit_code: 0,
-                    stdout: "Configuration cache entry stored.".to_string(),
+                    stdout: "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored."
+                        .to_string(),
                     stderr: String::new(),
                 })
             } else {
@@ -1808,7 +1861,8 @@ mod tests {
             if call == 1 {
                 Ok(GradleInvocationOutput {
                     exit_code: 0,
-                    stdout: "Configuration cache entry stored.".to_string(),
+                    stdout: "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored."
+                        .to_string(),
                     stderr: String::new(),
                 })
             } else {
@@ -2030,7 +2084,8 @@ mod tests {
             if call == 1 {
                 Ok(GradleInvocationOutput {
                     exit_code: 0,
-                    stdout: "Configuration cache entry stored.".to_string(),
+                    stdout: "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored."
+                        .to_string(),
                     stderr: String::new(),
                 })
             } else {
@@ -2105,7 +2160,7 @@ mod tests {
         };
         let report = two_run_report(
             &cfg,
-            "Configuration cache entry stored.",
+            "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
             "Configuration cache entry reused.",
         );
 
@@ -2129,7 +2184,7 @@ mod tests {
         };
         let report = two_run_report(
             &cfg,
-            "Reusing configuration cache.\nConfiguration cache entry reused.",
+            "Reusing configuration cache.\n> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry reused.",
             "Reusing configuration cache.\nConfiguration cache entry reused.",
         );
 
@@ -2488,6 +2543,108 @@ mod tests {
                 .any(|f| f.source == "problem-count" && f.message.contains("2 configuration cache problem(s)")),
             "expected synthetic problem-count finding, got {:?}",
             report.findings
+        );
+    }
+
+    #[test]
+    fn i_stat_10_rejects_dry_run_flags_parses_dry_run_skipped_and_requires_execution_evidence() {
+        let dir = make_project_dir();
+
+        // 1. --dry-run and -m are rejected before Gradle runs.
+        for (gradle_args, tasks) in [
+            (vec!["--dry-run".to_string()], vec!["build".to_string()]),
+            (vec!["-m".to_string()], vec!["build".to_string()]),
+            (vec![], vec!["build".to_string(), "--dry-run".to_string()]),
+            (vec![], vec!["build".to_string(), "-m".to_string()]),
+        ] {
+            let cfg = VerifyConfigCacheConfig {
+                project_dir: dir.path().to_path_buf(),
+                tasks,
+                gradle_args,
+                ..Default::default()
+            };
+            let err = verify_config_cache_with(&cfg, |_| {
+                panic!("runner must not execute when --dry-run / -m is passed");
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("--dry-run") || err.to_string().contains("-m"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // 2. Dry-run SKIPPED task lines without `> Task ` prefix are parsed and fail to pass.
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let dry_report = two_run_report(
+            &cfg,
+            ":compileJava SKIPPED\n:jar SKIPPED\nBUILD SUCCESSFUL\nConfiguration cache entry stored.",
+            "Reusing configuration cache.\n:compileJava SKIPPED\n:jar SKIPPED\nConfiguration cache entry reused.",
+        );
+        assert!(!dry_report.passed);
+        assert_eq!(dry_report.execution_coverage, ExecutionCoverage::None);
+        assert_eq!(dry_report.executed_tasks, Some(0));
+        assert_eq!(dry_report.skipped_tasks, Some(2));
+        assert_eq!(
+            dry_report.cold_run.skipped_task_paths,
+            vec![":compileJava".to_string(), ":jar".to_string()]
+        );
+        assert!(dry_report.summary.contains("INCONCLUSIVE"));
+
+        // 3. Absence of task execution evidence (e.g. --quiet / unknown execution coverage) never passes.
+        let unknown_report = two_run_report(
+            &cfg,
+            "Configuration cache entry stored.",
+            "Configuration cache entry reused.",
+        );
+        assert!(!unknown_report.passed);
+        assert_eq!(unknown_report.execution_coverage, ExecutionCoverage::Unknown);
+        assert_eq!(unknown_report.executed_tasks, None);
+        assert!(unknown_report.summary.contains("INCONCLUSIVE"));
+        assert!(unknown_report.summary.contains("executionCoverage=unknown"));
+    }
+
+    #[test]
+    fn i_stat_13_recognizes_configuration_cache_entry_reused_with_problems() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            problems_mode: ConfigCacheProblemsMode::Warn,
+            ..Default::default()
+        };
+
+        // 1. Warm run reports "Configuration cache entry reused with 1 problem." -> must fail.
+        let warm_prob_report = two_run_report(
+            &cfg,
+            "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+            "Reusing configuration cache.\nConfiguration cache entry reused with 1 problem.",
+        );
+        assert!(!warm_prob_report.passed);
+        assert!(warm_prob_report.warm_run.cache_reused);
+        assert_eq!(warm_prob_report.warm_run.reported_problem_count, 1);
+        assert!(warm_prob_report.findings.iter().any(|f| f
+            .message
+            .contains("1 configuration cache problem(s)")));
+
+        // 2. Reuse-only cold run reporting "Configuration cache entry reused with 2 problems." -> must fail.
+        let cold_reuse_cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            problems_mode: ConfigCacheProblemsMode::Warn,
+            clear_cache_before_cold_run: false,
+            ..Default::default()
+        };
+        let cold_prob_report = two_run_report(
+            &cold_reuse_cfg,
+            "Reusing configuration cache.\n> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry reused with 2 problems.",
+            "Reusing configuration cache.\nConfiguration cache entry reused with 2 problems.",
+        );
+        assert!(!cold_prob_report.passed);
+        assert_eq!(cold_prob_report.cold_run.reported_problem_count, 2);
+        assert_eq!(
+            parse_problem_count_line("Configuration cache entry reused with 1 problem."),
+            Some(1)
         );
     }
 }

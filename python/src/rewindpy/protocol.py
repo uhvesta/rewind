@@ -162,16 +162,23 @@ class ScheduleWriter:
     def __init__(self, path: str | Path, seed: int, flags: int = 0) -> None:
         self.path = Path(path)
         self._fp: Any = open_raw_fd_file(self.path, append=False)
-        self._fp.write(
-            struct.pack(
-                SCHEDULE_HEADER_FMT,
-                SCHEDULE_MAGIC,
-                SCHEDULE_VERSION,
-                flags,
-                seed & 0xFFFFFFFFFFFFFFFF,
+        try:
+            self._fp.write(
+                struct.pack(
+                    SCHEDULE_HEADER_FMT,
+                    SCHEDULE_MAGIC,
+                    SCHEDULE_VERSION,
+                    flags,
+                    seed & 0xFFFFFFFFFFFFFFFF,
+                )
             )
-        )
-        self._fp.flush()
+            self._fp.flush()
+        except BaseException:
+            try:
+                self._fp.close()
+            except Exception:
+                pass
+            raise
         self.count = 0
 
     def write_decision(
@@ -199,8 +206,10 @@ class ScheduleWriter:
 
     def close(self) -> None:
         if not self._fp.closed:
-            self._fp.flush()
-            self._fp.close()
+            try:
+                self._fp.flush()
+            finally:
+                self._fp.close()
 
 
 def read_schedule_bin(path: str | Path) -> tuple[ScheduleHeader, list[ScheduleDecision]]:
@@ -229,6 +238,237 @@ def read_schedule_bin(path: str | Path) -> tuple[ScheduleHeader, list[ScheduleDe
             clock_adv, pos = decode_uleb128(mv, pos)
         decisions.append(ScheduleDecision(thread_id=tid, decision_kind=kind, clock_advance_ns=clock_adv))
     return ScheduleHeader(version=version, flags=flags, seed=seed), decisions
+
+
+@dataclass(slots=True)
+class ParentEventsData:
+    """Parsed and validated parent events.jsonl payload."""
+
+    events: list[tuple[int, int, str, str, str, str, str, str]]
+    turbo_raw: list[bytes | None]
+    resolved_path: Path | None = None
+
+
+def _validate_parent_event_int(raw_val: Any, field_name: str) -> int:
+    """Require an actual JSON integer (rejecting bool, float, and non-numeric types)."""
+    if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+        raise TypeError(
+            f"field '{field_name}' must be an integer, not {type(raw_val).__name__}"
+        )
+    return raw_val
+
+
+def parse_reseed_event(ev_step: int, res: str, detail: str) -> tuple[int, int] | None:
+    """Extract (after_step, seed) from a canonical replay.reseed event record."""
+    after_step: int | None = ev_step if ev_step >= 0 else None
+    reseed_val: int | None = None
+    for token in f"{res} {detail}".split():
+        if token.startswith("after_step="):
+            try:
+                after_step = int(token.split("=", 1)[1])
+            except ValueError:
+                pass
+        elif token.startswith("seed="):
+            try:
+                reseed_val = int(token.split("=", 1)[1])
+            except ValueError:
+                pass
+    if after_step is not None and after_step >= 0 and reseed_val is not None:
+        return (after_step, reseed_val)
+    return None
+
+
+def load_parent_events(
+    *,
+    parent_events_path: str | Path | None = None,
+    parent_schedule_path: str | Path | None = None,
+    parent_events_text: str | None = None,
+    collect_turbo_raw: bool = False,
+    turbo_until: int = 0,
+) -> ParentEventsData | None:
+    """Resolve, read, and validate parent events.jsonl before opening destination writers."""
+    eff_parent_events: Path | None = None
+    explicit_path = parent_events_path is not None and bool(str(parent_events_path))
+    if parent_events_text is None:
+        with _orig.suspend_blockbuster():
+            if explicit_path:
+                cand = Path(parent_events_path)  # type: ignore[arg-type]
+                if not cand.is_file():
+                    raise HarnessConfigError(
+                        f"Parent events path {cand} does not exist or is not a readable regular file"
+                    )
+                eff_parent_events = cand
+            elif parent_schedule_path is not None:
+                cand = Path(parent_schedule_path).with_name("events.jsonl")
+                if cand.is_file():
+                    eff_parent_events = cand
+                elif cand.exists() or cand.is_symlink():
+                    raise HarnessConfigError(
+                        f"Parent events path {cand} is not a readable regular file"
+                    )
+                else:
+                    return None
+            else:
+                return None
+    elif explicit_path:
+        eff_parent_events = Path(parent_events_path)  # type: ignore[arg-type]
+    elif parent_schedule_path is not None:
+        eff_parent_events = Path(parent_schedule_path).with_name("events.jsonl")
+
+    parsed_parent_events: list[tuple[int, int, str, str, str, str, str, str]] = []
+    parsed_parent_raw: list[bytes | None] = []
+    src_label = (
+        str(eff_parent_events)
+        if eff_parent_events is not None
+        else (str(parent_events_path) if parent_events_path is not None else "<parent events>")
+    )
+    json_loads = json.loads
+    append_ev = parsed_parent_events.append
+    append_raw = parsed_parent_raw.append
+    canonical_jsonl: bool | None = None
+    try:
+        with _orig.suspend_blockbuster():
+            with (
+                io.StringIO(parent_events_text)
+                if parent_events_text is not None
+                else _orig.orig_builtins_open(eff_parent_events, "rb")  # type: ignore[arg-type]
+            ) as fp:
+                for line_no, raw_line in enumerate(fp, start=1):
+                    if isinstance(raw_line, (bytes, bytearray)):
+                        try:
+                            line = raw_line.decode("utf-8").strip()
+                        except UnicodeDecodeError as exc:
+                            preview_b = bytes(raw_line[:80])
+                            raise HarnessConfigError(
+                                f"Invalid UTF-8 in parent events file {src_label} at line {line_no} ({preview_b!r}): {exc}"
+                            ) from exc
+                    else:
+                        line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json_loads(line)
+                        if not isinstance(rec, dict):
+                            raise TypeError(
+                                f"expected JSON object, got {type(rec).__name__}"
+                            )
+                        step_val = _validate_parent_event_int(rec["step"], "step")
+                        t_val = _validate_parent_event_int(rec.get("t", 0), "t")
+                        ev_tuple = (
+                            step_val,
+                            t_val,
+                            str(rec.get("tid", "")),
+                            str(rec.get("kind", "")),
+                            str(rec.get("op", "")),
+                            str(rec.get("loc", "")),
+                            str(rec.get("res", "")),
+                            str(rec.get("detail", "")),
+                        )
+                    except Exception as exc:
+                        preview = line if len(line) <= 120 else line[:117] + "..."
+                        raise HarnessConfigError(
+                            f"Invalid parent events file {src_label} at line {line_no} ({preview!r}): {exc}"
+                        ) from exc
+                    append_ev(ev_tuple)
+                    if collect_turbo_raw:
+                        raw_b: bytes | None = None
+                        if ev_tuple[0] <= turbo_until and not ev_tuple[4].startswith("fs."):
+                            if canonical_jsonl is None:
+                                canonical_jsonl = (
+                                    line
+                                    == json.dumps(
+                                        {
+                                            "step": ev_tuple[0],
+                                            "t": ev_tuple[1],
+                                            "tid": ev_tuple[2],
+                                            "kind": ev_tuple[3],
+                                            "op": ev_tuple[4],
+                                            "loc": ev_tuple[5],
+                                            "res": ev_tuple[6],
+                                            "detail": ev_tuple[7],
+                                        },
+                                        separators=(",", ":"),
+                                        ensure_ascii=False,
+                                    )
+                                )
+                            if (
+                                canonical_jsonl
+                                and line.startswith('{"step":')
+                                and '": "' not in line
+                                and '", "' not in line
+                                and "\\u" not in line
+                                and ',"detail":' in line
+                            ):
+                                raw_b = (line + "\n").encode("utf-8")
+                        append_raw(raw_b)
+    except HarnessConfigError:
+        raise
+    except OSError as exc:
+        raise HarnessConfigError(
+            f"Failed to read parent events file {src_label}: {exc}"
+        ) from exc
+    return ParentEventsData(
+        events=parsed_parent_events,
+        turbo_raw=parsed_parent_raw,
+        resolved_path=eff_parent_events,
+    )
+
+
+def load_parent_schedule_meta(parent_schedule_path: str | Path | None) -> dict[int, int]:
+    """Load and validate optional sibling schedule_meta.json reseed points."""
+    if parent_schedule_path is None:
+        return {}
+    meta_path = Path(parent_schedule_path).with_name("schedule_meta.json")
+    with _orig.suspend_blockbuster():
+        if not meta_path.exists() and not meta_path.is_symlink():
+            return {}
+        if not meta_path.is_file():
+            raise HarnessConfigError(
+                f"Schedule metadata path {meta_path} is not a readable regular file"
+            )
+        try:
+            with _orig.orig_builtins_open(meta_path, "r", encoding="utf-8") as fp:
+                meta = json.load(fp)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HarnessConfigError(
+                f"Invalid schedule metadata file {meta_path}: {exc}"
+            ) from exc
+
+    if not isinstance(meta, dict):
+        raise HarnessConfigError(
+            f"Invalid schedule metadata file {meta_path}: expected JSON object, got {type(meta).__name__}"
+        )
+
+    points: dict[int, int] = {}
+    try:
+        raw_step = meta.get("replayReseedAfterStep")
+        raw_seed = meta.get("replayReseedSeed")
+        if raw_step is not None and raw_seed is not None:
+            step_val = _validate_parent_event_int(raw_step, "replayReseedAfterStep")
+            if step_val < 0:
+                raise ValueError("replayReseedAfterStep must be >= 0")
+            points[step_val] = _validate_parent_event_int(raw_seed, "replayReseedSeed")
+        raw_points = meta.get("reseedPoints")
+        if raw_points is not None:
+            if not isinstance(raw_points, list):
+                raise TypeError(
+                    f"field 'reseedPoints' must be a list, not {type(raw_points).__name__}"
+                )
+            for pt in raw_points:
+                if not isinstance(pt, dict):
+                    raise TypeError(
+                        f"reseedPoints entry must be a JSON object, got {type(pt).__name__}"
+                    )
+                if pt.get("afterStep") is not None and pt.get("seed") is not None:
+                    pt_step = _validate_parent_event_int(pt["afterStep"], "afterStep")
+                    if pt_step < 0:
+                        raise ValueError("afterStep must be >= 0")
+                    points[pt_step] = _validate_parent_event_int(pt["seed"], "seed")
+    except Exception as exc:
+        raise HarnessConfigError(
+            f"Invalid schedule metadata file {meta_path}: {exc}"
+        ) from exc
+    return points
 
 
 _SPOOL_MEM_LIMIT = 262_144
@@ -354,24 +594,32 @@ class EventWriter:
     def close(self, *, discard: bool = False) -> str:
         if not self._closed:
             with _orig.suspend_blockbuster():
-                if not discard and (self._spool_mem is not None or self._spool_fp is not None):
-                    self.materialize()
-                if self._spool_mem is not None:
-                    self._spool_mem.close()
-                    self._spool_mem = None
-                if self._spool_fp is not None:
-                    self._spool_fp.close()
-                    self._spool_fp = None
-                if self._spool_path is not None:
+                try:
+                    if not discard and (self._spool_mem is not None or self._spool_fp is not None):
+                        self.materialize()
+                finally:
                     try:
-                        _orig.orig_os_unlink(self._spool_path)
-                    except OSError:
-                        pass
-                    self._spool_path = None
-                if self._fp is not None and not self._fp.closed:
-                    self._fp.flush()
-                    self._fp.close()
-            self._closed = True
+                        if self._spool_mem is not None:
+                            self._spool_mem.close()
+                            self._spool_mem = None
+                        if self._spool_fp is not None:
+                            self._spool_fp.close()
+                            self._spool_fp = None
+                        if self._spool_path is not None:
+                            try:
+                                _orig.orig_os_unlink(self._spool_path)
+                            except OSError:
+                                pass
+                            self._spool_path = None
+                    finally:
+                        try:
+                            if self._fp is not None and not self._fp.closed:
+                                try:
+                                    self._fp.flush()
+                                finally:
+                                    self._fp.close()
+                        finally:
+                            self._closed = True
         return f"sha256:{self._hasher.hexdigest()}"
 
     def current_hash(self) -> str:

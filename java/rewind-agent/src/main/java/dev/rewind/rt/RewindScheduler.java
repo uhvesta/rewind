@@ -785,9 +785,6 @@ public final class RewindScheduler {
             "Notification Thread",
             "Common-Cleaner",
             "Attach Listener",
-            "rewind-watchdog",
-            "rewind-parent-guard",
-            "rewind-stdin-sentinel",
             "DestroyJavaVM",
             "Coroutines Debugger Cleaner",
             "junit-jupiter-timeout-watcher"
@@ -851,7 +848,7 @@ public final class RewindScheduler {
         }
     }
 
-    static void registerRuntimeInternalThread(Thread thread) {
+    public static void registerRuntimeInternalThread(Thread thread) {
         if (thread == null) {
             return;
         }
@@ -886,7 +883,6 @@ public final class RewindScheduler {
             return false;
         }
         return INTERNAL_THREAD_NAMES.contains(name)
-                || isRewindRuntimeInternalThread(name)
                 || "process reaper".equals(name)
                 || name.startsWith("process reaper")
                 || name.startsWith("ByteBuddy")
@@ -944,8 +940,11 @@ public final class RewindScheduler {
         if (t == null) {
             return false;
         }
+        if (isRewindInternalBypassThread(t)) {
+            return true;
+        }
         if (t instanceof RewindThread) {
-            return isRewindInternalBypassThread(t);
+            return false;
         }
         if (isJvmInternalThread(t.getName())) {
             return true;
@@ -1445,13 +1444,20 @@ public final class RewindScheduler {
 
     private static final int MAX_RACE_FIELD_ENTRIES = 65_536;
     private static final class FieldKey extends WeakReference<Object> {
+        final String stringTarget;
         final int targetHash;
         final String fieldId;
         final int hash;
 
         FieldKey(Object target, String fieldId, ReferenceQueue<Object> queue) {
-            super(target, queue);
-            this.targetHash = System.identityHashCode(target);
+            super(target instanceof String ? null : target, queue);
+            if (target instanceof String) {
+                this.stringTarget = (String) target;
+                this.targetHash = this.stringTarget.hashCode();
+            } else {
+                this.stringTarget = null;
+                this.targetHash = System.identityHashCode(target);
+            }
             this.fieldId = fieldId;
             this.hash = 31 * targetHash + fieldId.hashCode();
         }
@@ -1467,6 +1473,9 @@ public final class RewindScheduler {
             if (!(other instanceof FieldKey)) return false;
             FieldKey o = (FieldKey) other;
             if (this.targetHash != o.targetHash || !this.fieldId.equals(o.fieldId)) return false;
+            if (this.stringTarget != null || o.stringTarget != null) {
+                return this.stringTarget != null && this.stringTarget.equals(o.stringTarget);
+            }
             Object a = this.get();
             Object b = o.get();
             return a != null && a == b;
@@ -2932,7 +2941,7 @@ public final class RewindScheduler {
             }
             String name = curr.getName();
             if (isJvmInternalThreadObj(curr)
-                    || (curr instanceof RewindThread && ((RewindThread) curr).isInternalJvmBypass())
+                    || isRewindInternalBypassThread(curr)
                     || (httpBridgeUsed && isBridgedHttpThread(name))
                     || ignoredThreads.containsKey(curr)) {
                 return false;
@@ -3022,6 +3031,123 @@ public final class RewindScheduler {
     private static final int FIELD_ACCESS_SHARED = 2;
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, Long>> sharedFieldOwners =
             new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> canonicalFieldOwnerCache =
+            new ConcurrentHashMap<>();
+
+    private String resolveCanonicalFieldOwner(Object target, String owner, String name) {
+        if (owner == null || owner.isEmpty() || name == null || name.isEmpty()
+                || "array".equals(owner) || "$content".equals(name) || name.startsWith("unsafe@")) {
+            return owner;
+        }
+        boolean isInstance = target != null && !(target instanceof String);
+        String cacheKey;
+        Class<?> runtimeCls = null;
+        ClassLoader tccl = null;
+        if (isInstance) {
+            runtimeCls = target.getClass();
+            cacheKey = "I|" + runtimeCls.getName() + "|" + System.identityHashCode(runtimeCls) + "|" + owner + "|" + name;
+        } else {
+            tccl = Thread.currentThread().getContextClassLoader();
+            int loaderHash = tccl != null ? System.identityHashCode(tccl) : 0;
+            cacheKey = "S|" + loaderHash + "|" + owner + "|" + name;
+        }
+        String cached = canonicalFieldOwnerCache.get(cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+        String resolved = owner;
+        Class<?> ownerCls = isInstance
+                ? findClassInHierarchy(runtimeCls, owner)
+                : loadClassWithoutInit(owner, tccl);
+        if (ownerCls != null) {
+            Class<?> declaring = findDeclaringFieldClass(ownerCls, name, new HashSet<Class<?>>());
+            if (declaring != null) {
+                resolved = declaring.getName().replace('.', '/');
+            }
+        }
+        if (canonicalFieldOwnerCache.size() < 4096) {
+            canonicalFieldOwnerCache.putIfAbsent(cacheKey, resolved);
+        }
+        return resolved;
+    }
+
+    private static Class<?> findClassInHierarchy(Class<?> cls, String internalOrBinaryName) {
+        String dotted = internalOrBinaryName.indexOf('/') >= 0
+                ? internalOrBinaryName.replace('/', '.')
+                : internalOrBinaryName;
+        return findClassInHierarchy(cls, dotted, new HashSet<Class<?>>());
+    }
+
+    private static Class<?> findClassInHierarchy(Class<?> cls, String dottedName, Set<Class<?>> visited) {
+        Class<?> cur = cls;
+        while (cur != null && visited.add(cur)) {
+            if (dottedName.equals(cur.getName())) {
+                return cur;
+            }
+            for (Class<?> iface : cur.getInterfaces()) {
+                Class<?> match = findClassInHierarchy(iface, dottedName, visited);
+                if (match != null) {
+                    return match;
+                }
+            }
+            cur = cur.getSuperclass();
+        }
+        return null;
+    }
+
+    private static Class<?> loadClassWithoutInit(String internalOrBinaryName, ClassLoader tccl) {
+        String dotted = internalOrBinaryName.indexOf('/') >= 0
+                ? internalOrBinaryName.replace('/', '.')
+                : internalOrBinaryName;
+        if (tccl != null) {
+            try {
+                return Class.forName(dotted, false, tccl);
+            } catch (ClassNotFoundException | LinkageError | SecurityException ignored) {
+            }
+        }
+        ClassLoader own = RewindScheduler.class.getClassLoader();
+        if (own != null && own != tccl) {
+            try {
+                return Class.forName(dotted, false, own);
+            } catch (ClassNotFoundException | LinkageError | SecurityException ignored) {
+            }
+        }
+        try {
+            return Class.forName(dotted, false, ClassLoader.getSystemClassLoader());
+        } catch (ClassNotFoundException | LinkageError | SecurityException ignored) {
+            return null;
+        }
+    }
+
+    private static Class<?> findDeclaringFieldClass(Class<?> cls, String fieldName, Set<Class<?>> visited) {
+        Class<?> cur = cls;
+        while (cur != null && visited.add(cur)) {
+            try {
+                if (cur.getDeclaredField(fieldName) != null) {
+                    return cur;
+                }
+            } catch (NoSuchFieldException ignored) {
+            } catch (ExceptionInInitializerError err) {
+                throw err;
+            } catch (LinkageError | RuntimeException ignored) {
+                return null;
+            }
+            try {
+                for (Class<?> iface : cur.getInterfaces()) {
+                    Class<?> match = findDeclaringFieldClass(iface, fieldName, visited);
+                    if (match != null) {
+                        return match;
+                    }
+                }
+                cur = cur.getSuperclass();
+            } catch (ExceptionInInitializerError err) {
+                throw err;
+            } catch (LinkageError | RuntimeException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
 
     private boolean hasExternalIoWaitersFast() {
         return pendingExternalIoCount > 0 || inFlightHttpExchanges > 0 || pendingExternalAsyncTasks > 0;
@@ -3375,7 +3501,7 @@ public final class RewindScheduler {
                     return;
                 }
                 if (isJvmInternalThreadObj(curr)
-                        || (curr instanceof RewindThread && ((RewindThread) curr).isInternalJvmBypass())
+                        || isRewindInternalBypassThread(curr)
                         || (httpBridgeUsed && isBridgedHttpThread(curr.getName()))) {
                     if (token != null) {
                         token.entered.set(true);
@@ -3984,6 +4110,11 @@ public final class RewindScheduler {
         if (canFastSkipSingleThreadFieldAccess()) {
             return;
         }
+        String canonicalOwner = resolveCanonicalFieldOwner(target, owner, name);
+        if (target instanceof String && target.equals(owner) && canonicalOwner != null && !canonicalOwner.equals(owner)) {
+            target = canonicalOwner;
+        }
+        owner = canonicalOwner;
         int filterAction = -1;
         if (config.sharedFieldsOnly
                 && !aborted
@@ -4371,7 +4502,11 @@ public final class RewindScheduler {
                 || !config.staleReads) {
             return;
         }
-        String safeOwner = owner != null ? owner : "";
+        String canonicalOwner = resolveCanonicalFieldOwner(target, owner, name);
+        if (target instanceof String && target.equals(owner) && canonicalOwner != null && !canonicalOwner.equals(owner)) {
+            target = canonicalOwner;
+        }
+        String safeOwner = canonicalOwner != null ? canonicalOwner : "";
         String safeName = name != null ? name : "";
         recordWeakWrite(target, safeOwner + "#" + safeName, oldVal, newVal, false, loc);
     }
@@ -4466,7 +4601,11 @@ public final class RewindScheduler {
                 || !config.staleReads) {
             return actualVal;
         }
-        String safeOwner = owner != null ? owner : "";
+        String canonicalOwner = resolveCanonicalFieldOwner(target, owner, name);
+        if (target instanceof String && target.equals(owner) && canonicalOwner != null && !canonicalOwner.equals(owner)) {
+            target = canonicalOwner;
+        }
+        String safeOwner = canonicalOwner != null ? canonicalOwner : "";
         String safeName = name != null ? name : "";
         return maybeStaleWeakRead(target, safeOwner + "#" + safeName, actualVal, false, loc);
     }
@@ -6753,7 +6892,7 @@ public final class RewindScheduler {
             if (me == null) {
                 Thread curr = Thread.currentThread();
                 boolean callerIsInternal = isJvmInternalThreadObj(curr)
-                        || (curr instanceof RewindThread && ((RewindThread) curr).isInternalJvmBypass())
+                        || isRewindInternalBypassThread(curr)
                         || (httpBridgeUsed && isBridgedHttpThread(curr.getName()));
                 if (!callerIsInternal && !aborted && !finished) {
                     recordUnmanagedThreadLocked(curr.getName());
@@ -9383,7 +9522,7 @@ public final class RewindScheduler {
                         && !(ts.javaThread instanceof RewindThread && ((RewindThread) ts.javaThread).isExiting())
                         && !ts.javaThread.isDaemon()) {
                     String name = ts.javaThread.getName();
-                    if ((name == null || !name.startsWith("rewind-"))
+                    if (!isRewindInternalBypassThread(ts.javaThread)
                             && !isJvmInternalThread(name)
                             && !RewindExecutor.isIdleWorker(ts.javaThread)
                             && !RewindAsyncBoundary.isIdleExternalWorker(ts.javaThread)

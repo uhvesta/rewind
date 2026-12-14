@@ -794,17 +794,30 @@ class Track1HardeningAndLifecycleTest {
 
     @Test
     void rewindInternalThreadsAllowlistedInIsJvmInternalThread() throws Exception {
-        Method isInternalMethod = RewindScheduler.class.getDeclaredMethod("isJvmInternalThread", String.class);
-        isInternalMethod.setAccessible(true);
-        assertTrue((Boolean) isInternalMethod.invoke(null, "rewind-shutdown-flush"));
-        assertTrue((Boolean) isInternalMethod.invoke(null, "rewind-fault-telemetry-shutdown"));
-        assertTrue((Boolean) isInternalMethod.invoke(null, "rewind-exit-guard"));
-        assertTrue((Boolean) isInternalMethod.invoke(null, "rewind-watchdog"));
-        assertTrue((Boolean) isInternalMethod.invoke(null, "rewind-profile-sampler"));
+        Method isRewindInternalMethod =
+                RewindScheduler.class.getDeclaredMethod("isRewindRuntimeInternalThread", String.class);
+        isRewindInternalMethod.setAccessible(true);
+        Method isJvmInternalMethod = RewindScheduler.class.getDeclaredMethod("isJvmInternalThread", String.class);
+        isJvmInternalMethod.setAccessible(true);
+        Method isJvmInternalObjMethod =
+                RewindScheduler.class.getDeclaredMethod("isJvmInternalThreadObj", Thread.class);
+        isJvmInternalObjMethod.setAccessible(true);
 
-        assertFalse((Boolean) isInternalMethod.invoke(null, "rewind-pool-1"));
-        assertFalse((Boolean) isInternalMethod.invoke(null, "rewind-tpe-1"));
-        assertFalse((Boolean) isInternalMethod.invoke(null, "rewind-http-bridge"));
-        assertFalse((Boolean) isInternalMethod.invoke(null, "rewind-httpclient-bridge"));
+        assertTrue((Boolean) isRewindInternalMethod.invoke(null, "rewind-shutdown-flush"));
+        assertTrue((Boolean) isRewindInternalMethod.invoke(null, "rewind-fault-telemetry-shutdown"));
+        assertTrue((Boolean) isRewindInternalMethod.invoke(null, "rewind-exit-guard"));
+        assertTrue((Boolean) isRewindInternalMethod.invoke(null, "rewind-watchdog"));
+        assertTrue((Boolean) isRewindInternalMethod.invoke(null, "rewind-profile-sampler"));
+
+        assertFalse((Boolean) isJvmInternalMethod.invoke(null, "rewind-watchdog"));
+        assertFalse((Boolean) isJvmInternalObjMethod.invoke(null, new Thread(() -> {}, "rewind-watchdog")));
+        Thread regWatchdog = new Thread(() -> {}, "rewind-watchdog");
+        RewindScheduler.registerRuntimeInternalThread(regWatchdog);
+        assertTrue((Boolean) isJvmInternalObjMethod.invoke(null, regWatchdog));
+
+        assertFalse((Boolean) isRewindInternalMethod.invoke(null, "rewind-pool-1"));
+        assertFalse((Boolean) isRewindInternalMethod.invoke(null, "rewind-tpe-1"));
+        assertFalse((Boolean) isRewindInternalMethod.invoke(null, "rewind-http-bridge"));
+        assertFalse((Boolean) isRewindInternalMethod.invoke(null, "rewind-httpclient-bridge"));
     }
 }

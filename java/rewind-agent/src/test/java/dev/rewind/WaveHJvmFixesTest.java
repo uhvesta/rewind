@@ -472,12 +472,12 @@ public class WaveHJvmFixesTest {
         Path classesDir = dir.resolve("classes-jvm03");
         String targetSrc = ""
                 + "package waveh;\n"
-                + "import java.util.concurrent.CountDownLatch;\n"
+                + "import java.util.concurrent.atomic.AtomicBoolean;\n"
                 + "public class UnmanagedLeakTarget {\n"
                 + "    public static void main(String[] args) throws Exception {\n"
-                + "        CountDownLatch started = new CountDownLatch(1);\n"
+                + "        AtomicBoolean started = new AtomicBoolean(false);\n"
                 + "        Runnable rogueBody = () -> {\n"
-                + "            started.countDown();\n"
+                + "            started.set(true);\n"
                 + "            for (int i = 0; i < 400; i++) {\n"
                 + "                try { Thread.sleep(50L); } catch (Throwable ignored) {}\n"
                 + "            }\n"
@@ -487,7 +487,10 @@ public class WaveHJvmFixesTest {
                 + "                .newInstance(rogueBody, \"waveh-rogue-daemon\");\n"
                 + "        bg.setDaemon(true);\n"
                 + "        bg.start();\n"
-                + "        started.await();\n"
+                + "        long deadline = System.nanoTime() + 5_000_000_000L;\n"
+                + "        while (!started.get() && System.nanoTime() < deadline) {\n"
+                + "            Thread.onSpinWait();\n"
+                + "        }\n"
                 + "    }\n"
                 + "}\n";
         compileSources(classesDir, Collections.singletonMap("waveh/UnmanagedLeakTarget.java", targetSrc));
@@ -548,8 +551,12 @@ public class WaveHJvmFixesTest {
         registerInternal.invoke(null, explicitRegistered);
         assertTrue((Boolean) isJvmInternalObj.invoke(null, explicitRegistered));
 
-        // Plain runtime Thread still recognized by name
-        assertTrue((Boolean) isJvmInternalObj.invoke(null, new Thread(() -> {}, "rewind-watchdog")));
+        // Plain runtime Thread is not recognized by name alone; requires identity registration (Wave I I-JVM-03)
+        Thread plainWatchdog = new Thread(() -> {}, "rewind-watchdog");
+        assertFalse((Boolean) isJvmInternalObj.invoke(null, plainWatchdog));
+        Thread registeredPlainWatchdog = new Thread(() -> {}, "rewind-watchdog");
+        registerInternal.invoke(null, registeredPlainWatchdog);
+        assertTrue((Boolean) isJvmInternalObj.invoke(null, registeredPlainWatchdog));
 
         // Managed RewindThread named "rewind-watchdog" must actually be scheduled via startThread / onThreadBodyEnter
         Path runDir = dir.resolve("managed-spoof-watchdog");

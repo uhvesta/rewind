@@ -303,12 +303,41 @@ fn is_manifest_path(raw_name: &str) -> bool {
         .eq_ignore_ascii_case("META-INF/MANIFEST.MF")
 }
 
+/// Splits a JAR manifest into physical lines on `\r\n`, `\n`, and standalone `\r`.
+fn split_manifest_lines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            lines.push(&text[start..i]);
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else if bytes[i] == b'\n' {
+            lines.push(&text[start..i]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
 /// Checks whether a JAR `META-INF/MANIFEST.MF` main section declares `Multi-Release: true`
-/// per JEP 238, handling CRLF/LF line endings and RFC-style continuation lines (single leading space).
+/// per JEP 238, handling CRLF/LF/CR line endings and RFC-style continuation lines (single leading space).
 fn manifest_declares_multi_release(bytes: &[u8]) -> bool {
     let text = String::from_utf8_lossy(bytes);
     let mut logical_lines: Vec<String> = Vec::new();
-    for raw_line in text.lines() {
+    for raw_line in split_manifest_lines(&text) {
         if raw_line.is_empty() {
             if !logical_lines.is_empty() {
                 break;
@@ -1366,5 +1395,101 @@ mod tests {
         assert_eq!(classes_shaded.len(), 1);
         assert_eq!(classes_shaded[0].bytes, base_foo);
         assert_eq!(skipped_shaded, 0);
+    }
+
+    #[test]
+    fn manifest_cr_only_line_endings_handle_multi_release_and_section_boundaries() {
+        let base_foo = make_class_bytes("com/example/Foo", 52);
+        let v17_foo = make_class_bytes("com/example/Foo", 61);
+
+        // 1. Standalone CR (`\r`) line endings in main section select v17 Foo.
+        let cr_mr_jar = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "META-INF/MANIFEST.MF".to_string(),
+                    data: b"Manifest-Version: 1.0\rMulti-Release: true\r".to_vec(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Foo.class".to_string(),
+                    data: base_foo.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/17/com/example/Foo.class".to_string(),
+                    data: v17_foo.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        let (classes_cr, skipped_cr) =
+            scan_jar_class_entries(&cr_mr_jar, "cr-mr.jar", Some(21)).unwrap();
+        assert_eq!(classes_cr.len(), 1);
+        assert_eq!(classes_cr[0].bytes, v17_foo);
+        assert_eq!(skipped_cr, 1);
+
+        // 2. Standalone CR with continuation line selects v17 Foo.
+        let cr_cont_jar = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "META-INF/MANIFEST.MF".to_string(),
+                    data: b"Manifest-Version: 1.0\rMulti-Release:\r  true\r".to_vec(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Foo.class".to_string(),
+                    data: base_foo.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/17/com/example/Foo.class".to_string(),
+                    data: v17_foo,
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        let (classes_cont, skipped_cont) =
+            scan_jar_class_entries(&cr_cont_jar, "cr-cont.jar", Some(21)).unwrap();
+        assert_eq!(classes_cont.len(), 1);
+        assert_ne!(classes_cont[0].bytes, base_foo);
+        assert_eq!(skipped_cont, 1);
+
+        // 3. Consecutive CR (`\r\r`) terminates the main section, so per-entry Multi-Release is ignored.
+        let cr_entry_only_jar = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "META-INF/MANIFEST.MF".to_string(),
+                    data: b"Manifest-Version: 1.0\rCreated-By: test\r\rName: com/example/Foo.class\rMulti-Release: true\r".to_vec(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Foo.class".to_string(),
+                    data: base_foo.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/17/com/example/Foo.class".to_string(),
+                    data: make_class_bytes("com/example/Foo", 61),
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        let (classes_entry, skipped_entry) =
+            scan_jar_class_entries(&cr_entry_only_jar, "cr-entry.jar", Some(21)).unwrap();
+        assert_eq!(classes_entry.len(), 1);
+        assert_eq!(classes_entry[0].bytes, base_foo);
+        assert_eq!(skipped_entry, 1);
     }
 }

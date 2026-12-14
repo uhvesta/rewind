@@ -294,7 +294,7 @@ public final class RewindAutoSession {
             // Best effort: an early report proves the agent loaded even if shutdown hooks never run.
         }
         try {
-            Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+            Thread reportHook = new Thread(new Runnable() {
                 @Override
                 public void run() {
                     try {
@@ -302,7 +302,9 @@ public final class RewindAutoSession {
                     } catch (Throwable ignored) {
                     }
                 }
-            }, "rewind-session-report"));
+            }, "rewind-session-report");
+            RewindScheduler.registerRuntimeInternalThread(reportHook);
+            Runtime.getRuntime().addShutdownHook(reportHook);
         } catch (Throwable ignored) {
         }
     }

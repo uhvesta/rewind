@@ -3229,11 +3229,11 @@ public final class RewindHooks {
         if (sched == null || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork())) {
             return completedGet(cf);
         }
-        if (Thread.interrupted()) {
-            throw new InterruptedException();
-        }
         if (cf.isDone()) {
             return completedGet(cf);
+        }
+        if (Thread.interrupted()) {
+            throw new InterruptedException();
         }
         final Thread waiter = Thread.currentThread();
         cf.whenComplete((v, ex) -> {
@@ -3259,13 +3259,13 @@ public final class RewindHooks {
                 || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork() && !sched.isTimeoutChaosEnabled())) {
             return completedGet(cf, timeout, unit);
         }
-        if (Thread.interrupted()) {
-            throw new InterruptedException();
-        }
+        long timeoutNs = unit.toNanos(timeout);
         if (cf.isDone()) {
             return completedGet(cf, timeout, unit);
         }
-        long timeoutNs = unit.toNanos(timeout);
+        if (Thread.interrupted()) {
+            throw new InterruptedException();
+        }
         if (timeoutNs <= 0L) {
             throw new TimeoutException();
         }

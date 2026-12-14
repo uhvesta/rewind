@@ -1620,7 +1620,7 @@ fn resolve_pytest_junit_node_id(
 ) -> String {
     let cls = classname.trim();
     let tc_name = name.trim();
-    if tc_name.contains("::") {
+    if rewindpy_cli::project::split_nodeid_outside_brackets(tc_name).len() > 1 {
         return normalize_py_nodeid(tc_name);
     }
     for &t in targets {
@@ -1632,7 +1632,9 @@ fn resolve_pytest_junit_node_id(
         return String::new();
     }
     if cls.is_empty() {
-        if tc_name.contains(".py") || tc_name.contains("::") {
+        if tc_name.contains(".py")
+            || rewindpy_cli::project::split_nodeid_outside_brackets(tc_name).len() > 1
+        {
             return normalize_py_nodeid(tc_name);
         }
         return String::new();
@@ -1780,7 +1782,7 @@ fn is_valid_pytest_line_nodeid(raw: &str, targets: &[&str]) -> bool {
     if norm.is_empty() {
         return false;
     }
-    norm.contains("::")
+    rewindpy_cli::project::split_nodeid_outside_brackets(&norm).len() > 1
         || norm.ends_with(".py")
         || targets.iter().any(|t| normalize_py_nodeid(t) == norm)
 }
@@ -4663,6 +4665,27 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         assert!(!matches_expected_signature_text(
             &sig,
             "tests/test_race.py:12: in test_other\nE   AssertionError: race lost"
+        ));
+    }
+
+    #[test]
+    fn carbon_i17_bracketed_double_colon_in_testcase_name_is_not_treated_as_complete_nodeid() {
+        let dir = tempdir().unwrap();
+        let pkg = dir.path().join("tests");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("test_mod.py"), "def test_parse(): pass\n").unwrap();
+
+        let node = resolve_pytest_junit_node_id(
+            dir.path(),
+            &[],
+            "tests.test_mod",
+            "test_parse[foo::bar]",
+        );
+        assert_eq!(node, "tests/test_mod.py::test_parse[foo::bar]");
+        assert!(!is_valid_pytest_line_nodeid("test_parse[foo::bar]", &[]));
+        assert!(is_valid_pytest_line_nodeid(
+            "tests/test_mod.py::test_parse[foo::bar]",
+            &[]
         ));
     }
 }

@@ -31,7 +31,9 @@ from .protocol import (
 from .runtime import (
     RewindSession,
     RewindUnsupportedPythonError,
+    classify_unconsumed_target_return,
     ensure_supported_python,
+    mark_active_target_not_reached,
     mark_active_target_reached,
 )
 from .scheduler import (
@@ -167,6 +169,52 @@ def _skip_reason(report: Any) -> str:
     return str(longrepr or "skipped").strip().splitlines()[-1] if longrepr else "skipped"
 
 
+def _is_unsupported_coroutine_call_failure(
+    *,
+    pytest_mod: Any,
+    item: Any = None,
+    call: Any = None,
+    report: Any = None,
+) -> str | None:
+    """Detect pytest 9's call-phase failure for async def tests lacking an async plugin."""
+    excinfo = getattr(call, "excinfo", None) if call is not None else None
+    msg_text = ""
+    if excinfo is not None:
+        msg_text = str(getattr(excinfo, "value", "") or "")
+    if not msg_text and report is not None:
+        msg_text = str(getattr(report, "longreprtext", "") or getattr(report, "longrepr", "") or "")
+    if "async def functions are not natively supported" not in msg_text:
+        return None
+
+    fail_exc_cls = getattr(getattr(pytest_mod, "fail", None), "Exception", None)
+    if excinfo is not None:
+        exc_val = getattr(excinfo, "value", None)
+        if fail_exc_cls is not None and not isinstance(exc_val, fail_exc_cls):
+            return None
+        from_pytest_runner = "suitable plugin for your async framework" in msg_text
+        if not from_pytest_runner:
+            tb = getattr(excinfo, "traceback", None)
+            if tb:
+                last_path = str(getattr(tb[-1], "path", "") or "").replace("\\", "/")
+                if "/_pytest/" in last_path or last_path.startswith("_pytest/"):
+                    from_pytest_runner = True
+        if not from_pytest_runner and item is not None:
+            obj = getattr(item, "obj", None) or getattr(item, "function", None)
+            if obj is not None:
+                try:
+                    unwrapped = inspect.unwrap(obj)
+                except Exception:
+                    unwrapped = obj
+                from_pytest_runner = inspect.iscoroutinefunction(unwrapped)
+        if not from_pytest_runner:
+            return None
+    elif "suitable plugin for your async framework" not in msg_text:
+        return None
+
+    first_line = msg_text.strip().splitlines()[0] if msg_text.strip() else "async def functions are not natively supported"
+    return first_line
+
+
 def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -> None:
     """Invoke pytest.main; the target counts as reached only when a test body ran to an outcome.
 
@@ -176,7 +224,6 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
     """
     import pytest
 
-    from .runtime import get_active_session
     from .scheduler import get_active_scheduler
 
     class _TargetReachedPlugin:
@@ -186,6 +233,9 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             self.executed = 0
             self.skipped = 0
             self.first_skip: str | None = None
+            self.unsupported_coro = 0
+            self.first_unsupported_coro: str | None = None
+            self._unsupported_coro_reports: set[int] = set()
             self.selected: int | None = None
             self.deselected = 0
             self.not_found: str | None = None
@@ -224,6 +274,16 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 begin(getattr(item, "nodeid", None) or self.fallback_name)
 
         def pytest_runtest_logreport(self, report: Any) -> None:
+            if report.when == "call" and getattr(report, "failed", False):
+                if id(report) in self._unsupported_coro_reports:
+                    return
+                direct_msg = _is_unsupported_coroutine_call_failure(pytest_mod=pytest, report=report)
+                if direct_msg is not None:
+                    self.unsupported_coro += 1
+                    if self.first_unsupported_coro is None:
+                        nodeid = getattr(report, "nodeid", None) or self.fallback_name
+                        self.first_unsupported_coro = f"{nodeid}: {direct_msg}"
+                    return
             if report.when == "call" and (report.passed or report.failed or hasattr(report, "wasxfail")):
                 # The call phase ran the body to an outcome (xfail/xpass also executed it).
                 self.executed += 1
@@ -242,19 +302,33 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             outcome = yield
             rep = outcome.get_result()
             self._stop_after_abort(getattr(item, "session", None))
-            if self.first_failure is None and getattr(rep, "failed", False):
+            if getattr(rep, "failed", False):
                 nodeid = getattr(item, "nodeid", None) or self.fallback_name
-                excinfo = getattr(call, "excinfo", None)
-                if excinfo is not None:
-                    typename = getattr(excinfo, "typename", None) or type(excinfo.value).__name__
-                    msg = str(excinfo.value).strip().splitlines()
-                    first_line = msg[0] if msg else ""
-                    summary = f"{typename}: {first_line}" if first_line else str(typename)
-                    self.first_failure = f"{nodeid}: {summary}"
-                else:
-                    longrepr = str(getattr(rep, "longreprtext", "") or getattr(rep, "longrepr", "")).strip()
-                    tail = longrepr.splitlines()[-1] if longrepr else "failed"
-                    self.first_failure = f"{nodeid}: {tail}"
+                if getattr(rep, "when", None) == "call":
+                    coro_diag = _is_unsupported_coroutine_call_failure(
+                        pytest_mod=pytest,
+                        item=item,
+                        call=call,
+                        report=rep,
+                    )
+                    if coro_diag is not None:
+                        self._unsupported_coro_reports.add(id(rep))
+                        self.unsupported_coro += 1
+                        if self.first_unsupported_coro is None:
+                            self.first_unsupported_coro = f"{nodeid}: {coro_diag}"
+                        return
+                if self.first_failure is None:
+                    excinfo = getattr(call, "excinfo", None)
+                    if excinfo is not None:
+                        typename = getattr(excinfo, "typename", None) or type(excinfo.value).__name__
+                        msg = str(excinfo.value).strip().splitlines()
+                        first_line = msg[0] if msg else ""
+                        summary = f"{typename}: {first_line}" if first_line else str(typename)
+                        self.first_failure = f"{nodeid}: {summary}"
+                    else:
+                        longrepr = str(getattr(rep, "longreprtext", "") or getattr(rep, "longrepr", "")).strip()
+                        tail = longrepr.splitlines()[-1] if longrepr else "failed"
+                        self.first_failure = f"{nodeid}: {tail}"
 
     base_args = ["-q", "--no-header", "-p", "no:cacheprovider"]
     if not any(arg in ("-s", "--capture") or arg.startswith("--capture=") for arg in pytest_args):
@@ -280,14 +354,31 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
     if plugin.aborted:
         return  # the scheduler's latched abort is the run's one result
     not_found = rc == 4 and plugin.not_found is not None
-    if rc not in (0, 5) and not not_found:
+    unsupported_coro_only = (
+        rc != 0
+        and plugin.unsupported_coro > 0
+        and plugin.first_failure is None
+        and plugin.executed == 0
+    )
+    if rc not in (0, 5) and not not_found and not unsupported_coro_only:
         if plugin.first_failure:
             raise AssertionError(f"{plugin.first_failure} (pytest exited with code {rc})")
+        if plugin.unsupported_coro > 0:
+            raise RuntimeError(
+                f"pytest could not execute async def test(s) without an async plugin: "
+                f"{plugin.first_unsupported_coro} (pytest exited with code {rc})"
+            )
         raise AssertionError(f"pytest exited with code {rc}")
     if plugin.executed:
         return
     if not_found:
         why = f"no tests collected ({plugin.not_found})"
+    elif unsupported_coro_only:
+        why = (
+            f"all {plugin.unsupported_coro} selected async def tests were skipped/not run "
+            f"(pytest requires an async plugin such as pytest-asyncio or anyio): "
+            f"{plugin.first_unsupported_coro}"
+        )
     elif rc == 5 or not plugin.selected:
         why = "no tests collected" + (f", {plugin.deselected} deselected" if plugin.deselected else "")
     elif plugin.skipped:
@@ -295,9 +386,7 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
     else:
         why = "no test body ran"
     sys.stderr.write(f"rewindpy.worker: target not reached for {fallback_name}: {why}\n")
-    active = get_active_session()
-    if active is not None:
-        active.mark_target_not_reached(f"{fallback_name} (not run: {why})")
+    mark_active_target_not_reached(f"{fallback_name} (not run: {why})")
 
 
 def _log_target_failure(target: str) -> None:
@@ -395,21 +484,78 @@ def _temporary_chdir_root(project_root: Path) -> Iterator[None]:
             os.chdir(orig_cwd)
 
 
+class _TargetTrackingTestResult(unittest.TextTestResult):
+    """TextTestResult that marks target_reached only when a test body actually executes."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.executed: int = 0
+        self._executed_test_ids: set[int] = set()
+
+    def _record_executed(self, test: Any) -> None:
+        if isinstance(test, unittest.TestCase) and id(test) not in self._executed_test_ids:
+            self._executed_test_ids.add(id(test))
+            self.executed += 1
+            mark_active_target_reached(test.id())
+
+    def addSuccess(self, test: unittest.TestCase) -> None:
+        self._record_executed(test)
+        super().addSuccess(test)
+
+    def addFailure(self, test: unittest.TestCase, err: Any) -> None:
+        self._record_executed(test)
+        super().addFailure(test, err)
+
+    def addError(self, test: Any, err: Any) -> None:
+        self._record_executed(test)
+        super().addError(test, err)
+
+    def addExpectedFailure(self, test: unittest.TestCase, err: Any) -> None:
+        self._record_executed(test)
+        super().addExpectedFailure(test, err)
+
+    def addUnexpectedSuccess(self, test: unittest.TestCase) -> None:
+        self._record_executed(test)
+        super().addUnexpectedSuccess(test)
+
+    def addSubTest(self, test: unittest.TestCase, subtest: Any, err: Any) -> None:
+        self._record_executed(test)
+        super().addSubTest(test, subtest, err)
+
+
+def _finalize_unittest_result(result: _TargetTrackingTestResult | None, target: str) -> None:
+    if result is None:
+        why = "no test body ran"
+        sys.stderr.write(f"rewindpy.worker: target not reached for {target}: {why}\n")
+        mark_active_target_not_reached(f"{target} (not run: {why})")
+        return
+    if not result.wasSuccessful():
+        parts = [f"{test}: {tb}" for test, tb in result.failures + result.errors]
+        parts.extend(f"{test}: unexpected success" for test in result.unexpectedSuccesses)
+        details = "\n".join(parts)
+        raise AssertionError(f"unittest failed for {target}\n{details}")
+    if result.executed > 0:
+        return
+    if result.skipped:
+        first_reason = str(result.skipped[0][1]).strip() or "skipped"
+        why = f"all {len(result.skipped)} selected tests were skipped: {first_reason}"
+    else:
+        why = "no test body ran"
+    sys.stderr.write(f"rewindpy.worker: target not reached for {target}: {why}\n")
+    mark_active_target_not_reached(f"{target} (not run: {why})")
+
+
 def _run_unittest_cli(unittest_args: list[str], project_root: Path, target: str) -> None:
     """Run ``-m unittest ...`` CLI invocations through unittest's own argument parser."""
     _ensure_sys_path(project_root)
     loader = unittest.TestLoader()
-
-    class Result(unittest.TextTestResult):
-        def startTest(self, test: unittest.TestCase) -> None:
-            mark_active_target_reached(test.id())
-            super().startTest(test)
+    captured_results: list[_TargetTrackingTestResult] = []
 
     class _Runner(unittest.TextTestRunner):
         def __init__(self, **kwargs: Any) -> None:
             kwargs["stream"] = sys.stdout
             kwargs.setdefault("verbosity", 2)
-            kwargs["resultclass"] = Result
+            kwargs["resultclass"] = _TargetTrackingTestResult
             super().__init__(**kwargs)
 
         def run(self, test: Any) -> Any:
@@ -417,7 +563,9 @@ def _run_unittest_cli(unittest_args: list[str], project_root: Path, target: str)
                 raise RuntimeError("\n".join(loader.errors))
             if not test.countTestCases():
                 raise RuntimeError(f"No unittest tests discovered for {target}")
-            return super().run(test)
+            res = super().run(test)
+            captured_results.append(res)
+            return res
 
     with _temporary_chdir_root(project_root):
         try:
@@ -433,14 +581,13 @@ def _run_unittest_cli(unittest_args: list[str], project_root: Path, target: str)
             code = exc.code
             if code not in (None, 0):
                 raise RuntimeError(f"unittest exited with code {code} for {target}") from exc
+            _finalize_unittest_result(captured_results[-1] if captured_results else None, target)
             return
 
-    result = getattr(prog, "result", None)
+    result = getattr(prog, "result", None) or (captured_results[-1] if captured_results else None)
     if result is None:
         raise RuntimeError(f"No unittest tests discovered for {target}")
-    if not result.wasSuccessful():
-        details = "\n".join(f"{test}: {tb}" for test, tb in result.failures + result.errors)
-        raise AssertionError(f"unittest failed for {target}\n{details}")
+    _finalize_unittest_result(result, target)
 
 
 def _run_unittest_target(target: str, project_root: Path) -> None:
@@ -475,15 +622,12 @@ def _run_unittest_target(target: str, project_root: Path) -> None:
     if not suite.countTestCases():
         raise RuntimeError(f"No unittest tests discovered for {target}")
 
-    class Result(unittest.TextTestResult):
-        def startTest(self, test: unittest.TestCase) -> None:
-            mark_active_target_reached(test.id())
-            super().startTest(test)
-
-    result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2, resultclass=Result).run(suite)
-    if not result.wasSuccessful():
-        details = "\n".join(f"{test}: {tb}" for test, tb in result.failures + result.errors)
-        raise AssertionError(f"unittest failed for {target}\n{details}")
+    result = unittest.TextTestRunner(
+        stream=sys.stdout,
+        verbosity=2,
+        resultclass=_TargetTrackingTestResult,
+    ).run(suite)
+    _finalize_unittest_result(result, target)
 
 
 def _validate_script(body: Path) -> None:
@@ -676,11 +820,20 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
                 if not isinstance(fn, type) and not inspect.iscoroutinefunction(fn):
                     sig = inspect.signature(fn)
                     if len(sig.parameters) == 0:
+                        is_gen_fn = inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn)
+
                         @functools.wraps(fn)
                         def run_fn() -> Any:
-                            mark_active_target_reached(target)
+                            if not is_gen_fn:
+                                mark_active_target_reached(target)
                             try:
-                                return fn()
+                                ret = fn()
+                                unconsumed = classify_unconsumed_target_return(ret)
+                                if unconsumed is not None:
+                                    mark_active_target_not_reached(
+                                        f"{target} (not run: un-consumed {unconsumed})"
+                                    )
+                                return ret
                             except Exception:
                                 _log_target_failure(target)
                                 raise
@@ -692,11 +845,11 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
                     inst = cls()
                     method = getattr(inst, parts[2])
                     if inspect.iscoroutinefunction(method) and not inspect.signature(method).parameters:
-                        async def run_async_method() -> None:
+                        async def run_async_method() -> Any:
                             _call_lifecycle_hook(inst, "setup_method", method)
                             mark_active_target_reached(target)
                             try:
-                                await method()
+                                return await method()
                             except Exception:
                                 _log_target_failure(target)
                                 raise
@@ -707,16 +860,30 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
                     if not inspect.iscoroutinefunction(method):
                         sig = inspect.signature(method)
                         if len(sig.parameters) == 0:
-                            def run_method() -> None:
+                            is_gen_fn = inspect.isgeneratorfunction(method) or inspect.isasyncgenfunction(method)
+
+                            def run_method() -> Any:
                                 _call_lifecycle_hook(inst, "setup_method", method)
-                                mark_active_target_reached(target)
+                                if not is_gen_fn:
+                                    mark_active_target_reached(target)
                                 try:
-                                    method()
+                                    ret = method()
+                                    if inspect.iscoroutine(ret):
+                                        import asyncio
+
+                                        ret = asyncio.run(ret)
+                                    unconsumed = classify_unconsumed_target_return(ret)
+                                    if unconsumed is not None:
+                                        mark_active_target_not_reached(
+                                            f"{target} (not run: un-consumed {unconsumed})"
+                                        )
+                                    return ret
                                 except Exception:
                                     _log_target_failure(target)
                                     raise
                                 finally:
                                     _call_lifecycle_hook(inst, "teardown_method", method)
+
                             return run_method, include_paths
         except ImportError:
             pass

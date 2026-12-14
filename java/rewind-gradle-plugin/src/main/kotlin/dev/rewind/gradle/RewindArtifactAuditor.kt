@@ -139,6 +139,98 @@ internal object RewindArtifactAuditor {
         return false
     }
 
+    fun diffRoots(
+        baseline: File,
+        compared: File,
+        baselineLabel: String,
+        comparedLabel: String,
+        includeTestReports: Boolean = false,
+        taskByPath: Map<String, String> = emptyMap()
+    ): DirectoryDiffResult {
+        val baseExists = baseline.exists()
+        val cmpExists = compared.exists()
+        if (!baseExists && !cmpExists) {
+            return DirectoryDiffResult(examinedArtifacts = 0, differences = emptyList())
+        }
+
+        val baseIsDir = baseline.isDirectory
+        val cmpIsDir = compared.isDirectory
+        val baseIsFile = baseline.isFile
+        val cmpIsFile = compared.isFile
+
+        if ((baseIsDir && cmpIsFile) || (baseIsFile && cmpIsDir)) {
+            val dirSide = if (baseIsDir) baselineLabel else comparedLabel
+            val fileSide = if (baseIsDir) comparedLabel else baselineLabel
+            return DirectoryDiffResult(
+                examinedArtifacts = 1,
+                differences = listOf(
+                    NonReproducibleArtifactReport(
+                        artifactPath = normalizeRelPath(compared.name.ifEmpty { baseline.name }),
+                        taskPath = null,
+                        kind = "type_mismatch",
+                        baselineLabel = baselineLabel,
+                        comparedLabel = comparedLabel,
+                        baselineSha256 = if (baseIsFile) sha256(baseline) else null,
+                        comparedSha256 = if (cmpIsFile) sha256(compared) else null,
+                        baselineSize = if (baseIsFile) baseline.length() else null,
+                        comparedSize = if (cmpIsFile) compared.length() else null,
+                        summaryKinds = listOf("type_mismatch"),
+                        entryDiffs = emptyList(),
+                        remediation = "Artifact type mismatch: '$dirSide' is a directory while '$fileSide' is a regular file."
+                    )
+                )
+            )
+        }
+
+        if (baseIsDir || cmpIsDir) {
+            val dirResult = diffDirectories(
+                baselineDir = baseline,
+                comparedDir = compared,
+                baselineLabel = baselineLabel,
+                comparedLabel = comparedLabel,
+                includeTestReports = includeTestReports,
+                taskByPath = taskByPath
+            )
+            if (!baseExists || !cmpExists) {
+                if (dirResult.differences.isNotEmpty()) {
+                    return dirResult
+                }
+                val presentLabel = if (baseExists) baselineLabel else comparedLabel
+                val missingLabel = if (baseExists) comparedLabel else baselineLabel
+                val presentName = if (baseExists) baseline.name else compared.name
+                return DirectoryDiffResult(
+                    examinedArtifacts = maxOf(dirResult.examinedArtifacts, 1),
+                    differences = listOf(
+                        NonReproducibleArtifactReport(
+                            artifactPath = normalizeRelPath(presentName.ifEmpty { "." }),
+                            taskPath = null,
+                            kind = "missing_artifact",
+                            baselineLabel = baselineLabel,
+                            comparedLabel = comparedLabel,
+                            summaryKinds = listOf("missing_artifact"),
+                            entryDiffs = emptyList(),
+                            remediation = "Directory '$presentName' exists in $presentLabel but is missing in $missingLabel."
+                        )
+                    )
+                )
+            }
+            return dirResult
+        }
+
+        val single = diffArtifacts(
+            baselineFile = baseline,
+            comparedFile = compared,
+            artifactPath = compared.name.ifEmpty { baseline.name },
+            taskPath = null,
+            baselineLabel = baselineLabel,
+            comparedLabel = comparedLabel
+        )
+        return DirectoryDiffResult(
+            examinedArtifacts = 1,
+            differences = listOfNotNull(single)
+        )
+    }
+
     fun diffDirectories(
         baselineDir: File,
         comparedDir: File,
@@ -180,8 +272,45 @@ internal object RewindArtifactAuditor {
         baselineLabel: String,
         comparedLabel: String
     ): NonReproducibleArtifactReport? {
-        val existsA = baselineFile.isFile
-        val existsB = comparedFile.isFile
+        val isDirA = baselineFile.isDirectory
+        val isDirB = comparedFile.isDirectory
+        val isFileA = baselineFile.isFile
+        val isFileB = comparedFile.isFile
+        if ((isDirA && isFileB) || (isFileA && isDirB)) {
+            val dirLabel = if (isDirA) baselineLabel else comparedLabel
+            val fileLabel = if (isDirA) comparedLabel else baselineLabel
+            return NonReproducibleArtifactReport(
+                artifactPath = normalizeRelPath(artifactPath),
+                taskPath = taskPath,
+                kind = "type_mismatch",
+                baselineLabel = baselineLabel,
+                comparedLabel = comparedLabel,
+                baselineSha256 = if (isFileA) sha256(baselineFile) else null,
+                comparedSha256 = if (isFileB) sha256(comparedFile) else null,
+                baselineSize = if (isFileA) baselineFile.length() else null,
+                comparedSize = if (isFileB) comparedFile.length() else null,
+                summaryKinds = listOf("type_mismatch"),
+                entryDiffs = emptyList(),
+                remediation = "Artifact '$artifactPath' is a directory in $dirLabel but a file in $fileLabel."
+            )
+        }
+        if ((isDirA && !comparedFile.exists()) || (isDirB && !baselineFile.exists())) {
+            val presentLabel = if (isDirA) baselineLabel else comparedLabel
+            val missingLabel = if (isDirA) comparedLabel else baselineLabel
+            return NonReproducibleArtifactReport(
+                artifactPath = normalizeRelPath(artifactPath),
+                taskPath = taskPath,
+                kind = "missing_artifact",
+                baselineLabel = baselineLabel,
+                comparedLabel = comparedLabel,
+                summaryKinds = listOf("missing_artifact"),
+                entryDiffs = emptyList(),
+                remediation = "Directory '$artifactPath' exists in $presentLabel but is missing in $missingLabel."
+            )
+        }
+
+        val existsA = isFileA
+        val existsB = isFileB
         if (!existsA && !existsB) return null
 
         if (!existsA || !existsB) {

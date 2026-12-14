@@ -835,10 +835,14 @@ run {
                         }
                         addFinalizedByPredecessorsFallback(predecessors, finalizedByByTask)
 
-                        var rngState = seedVal
-                        fun nextU64Fallback(): Long {
-                            val s = rngState + -0x61c8864680b583ebL
-                            rngState = s
+                        val fnv1aOffsetBasis = -0x340d631b7bdddcdbL
+                        val fnv1aPrime = 0x100000001b3L
+                        fun computeSeededPriorityFallback(seed: Long, taskPath: String): Long {
+                            var hash = fnv1aOffsetBasis xor seed
+                            for (b in taskPath.toByteArray(java.nio.charset.StandardCharsets.UTF_8)) {
+                                hash = (hash xor (b.toLong() and 0xFFL)) * fnv1aPrime
+                            }
+                            val s = hash + -0x61c8864680b583ebL
                             var z = s
                             z = (z xor (z ushr 30)) * -0x40a7b892e31b1a47L
                             z = (z xor (z ushr 27)) * -0x6b2fb644ecceee15L
@@ -846,7 +850,7 @@ run {
                         }
                         val priorities = HashMap<String, Long>(allTasks.size)
                         for (t in allTasks) {
-                            priorities[t.path] = nextU64Fallback()
+                            priorities[t.path] = computeSeededPriorityFallback(seedVal, t.path)
                         }
                         val inDegree = HashMap<String, Int>(allTasks.size)
                         val dependents = HashMap<String, MutableList<String>>(allTasks.size)

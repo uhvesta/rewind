@@ -595,7 +595,7 @@ public final class RewindNetworkBoundary {
     private static void registerShutdownHookIfNeeded() {
         if (SHUTDOWN_HOOK_REGISTERED.compareAndSet(false, true)) {
             try {
-                Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+                Thread telemetryHook = new Thread(new Runnable() {
                     @Override
                     public void run() {
                         RewindNetworkBoundary b = currentBoundary;
@@ -603,7 +603,9 @@ public final class RewindNetworkBoundary {
                             b.finishRun();
                         }
                     }
-                }, "rewind-fault-telemetry-shutdown"));
+                }, "rewind-fault-telemetry-shutdown");
+                RewindScheduler.registerRuntimeInternalThread(telemetryHook);
+                Runtime.getRuntime().addShutdownHook(telemetryHook);
             } catch (IllegalStateException | SecurityException ignored) {
                 // JVM already shutting down or security policy disallows shutdown hooks.
             }

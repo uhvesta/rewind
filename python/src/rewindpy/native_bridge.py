@@ -318,6 +318,26 @@ class NativeRingBuffer:
         self._write_seq = 0
         self._read_seq = 0
         self._lock = _orig.orig_Lock()
+        self._native_session_id = 0
+        if self._use_native and _native_mod is not None:
+            self._reset_native_ring()
+
+    def _reset_native_ring(self) -> None:
+        assert _native_mod is not None
+        reset_fn = getattr(_native_mod, "reset_ring", None)
+        if reset_fn is not None:
+            self._native_session_id = int(reset_fn())
+        else:
+            _native_mod.clear_ring()
+            self._native_session_id = 1
+
+    def _is_active_native_session(self) -> bool:
+        if not (self._use_native and _native_mod is not None):
+            return False
+        sid_fn = getattr(_native_mod, "ring_session_id", None)
+        if sid_fn is None:
+            return True
+        return int(sid_fn()) == self._native_session_id
 
     @property
     def is_native(self) -> bool:
@@ -339,7 +359,7 @@ class NativeRingBuffer:
         loc: str = "",
     ) -> int:
         """Record a memory event and return its assigned monotonic sequence number."""
-        if self._use_native and _native_mod is not None:
+        if self._is_active_native_session() and _native_mod is not None:
             return int(
                 _native_mod.record_mem_event(
                     obj_id,
@@ -353,6 +373,8 @@ class NativeRingBuffer:
                 )
             )
         with self._lock:
+            if not self._ring:
+                self._ring = [None] * self._capacity
             seq = self._write_seq
             self._write_seq = seq + 1
             idx = seq % self._capacity
@@ -372,10 +394,12 @@ class NativeRingBuffer:
 
     def drain_events(self, max_events: int = 0) -> list[MemEvent]:
         """Drain up to ``max_events`` (0 = all) unread events, advancing read cursor."""
-        if self._use_native and _native_mod is not None:
+        if self._is_active_native_session() and _native_mod is not None:
             raw = _native_mod.drain_events(max_events)
             return [MemEvent(*t) for t in raw]
         with self._lock:
+            if not self._ring:
+                return []
             w = self._write_seq
             r = self._read_seq
             if w <= r:
@@ -397,10 +421,12 @@ class NativeRingBuffer:
         """Return up to ``limit`` most-recent unread events without advancing read cursor."""
         if limit <= 0:
             return []
-        if self._use_native and _native_mod is not None:
+        if self._is_active_native_session() and _native_mod is not None:
             raw = _native_mod.peek_events(limit)
             return [MemEvent(*t) for t in raw]
         with self._lock:
+            if not self._ring:
+                return []
             w = self._write_seq
             r = self._read_seq
             if w <= r:
@@ -440,7 +466,11 @@ class NativeRingBuffer:
     def clear_ring(self) -> None:
         """Reset the ring buffer cursors and clear stored events."""
         if self._use_native and _native_mod is not None:
-            _native_mod.clear_ring()
+            with self._lock:
+                self._ring = []
+                self._write_seq = 0
+                self._read_seq = 0
+                self._reset_native_ring()
         else:
             with self._lock:
                 self._ring = [None] * self._capacity
@@ -449,7 +479,7 @@ class NativeRingBuffer:
 
     def ring_stats(self) -> tuple[int, int, int]:
         """Return ``(write_seq, read_seq, capacity)``."""
-        if self._use_native and _native_mod is not None:
+        if self._is_active_native_session() and _native_mod is not None:
             w, r, cap = _native_mod.ring_stats()
             return (int(w), int(r), int(cap))
         with self._lock:

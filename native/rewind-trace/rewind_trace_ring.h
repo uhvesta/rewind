@@ -34,6 +34,11 @@
 #define REWIND_TRACE_OP_EXEC 5u
 #define REWIND_TRACE_OP_RENAME 6u
 #define REWIND_TRACE_OP_CONT 7u
+#define REWIND_TRACE_OP_OPEN_RDWR 8u
+
+/* Header flags (uint32_t) */
+#define REWIND_TRACE_HDR_FLAG_INCOMPLETE 0x01u
+#define REWIND_TRACE_HDR_FLAG_SINK_ERROR 0x02u
 
 /* Slot flags (uint8_t) */
 #define REWIND_TRACE_FLAG_MORE 0x01u

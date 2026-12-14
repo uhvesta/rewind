@@ -1524,7 +1524,13 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
         List<Integer> doneIndices = null;
         for (int i = 0; i < cfs.length; i++) {
-            if (cfs[i].isDone()) {
+            boolean done;
+            try {
+                done = cfs[i].isDone();
+            } catch (UnsupportedOperationException ignored) {
+                done = false;
+            }
+            if (done) {
                 if (doneIndices == null) {
                     doneIndices = new ArrayList<>();
                 }
@@ -1624,13 +1630,21 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         });
         if (dep instanceof CompletableFuture<?>) {
             final CompletableFuture<?> depCf = (CompletableFuture<?>) dep;
-            if (!depCf.isDone()) {
+            boolean alreadyDone;
+            try {
+                alreadyDone = depCf.isDone();
+            } catch (UnsupportedOperationException ignored) {
+                return;
+            }
+            if (!alreadyDone) {
                 coordinator.addDetachAction(() -> {
-                    if (!depCf.isDone()) {
-                        try {
+                    try {
+                        if (!depCf.isDone()) {
                             depCf.complete(null);
-                        } catch (Throwable ignored) {
                         }
+                    } catch (RewindAbortError err) {
+                        throw err;
+                    } catch (Throwable ignored) {
                     }
                 });
             }
@@ -1678,7 +1692,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 }
             }
             if (runNow) {
-                detachAction.run();
+                runBestEffortDetach(detachAction);
             }
         }
 
@@ -1697,8 +1711,17 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             }
             if (actions != null) {
                 for (int i = 0; i < actions.size(); i++) {
-                    actions.get(i).run();
+                    runBestEffortDetach(actions.get(i));
                 }
+            }
+        }
+
+        private static void runBestEffortDetach(Runnable detachAction) {
+            try {
+                detachAction.run();
+            } catch (RewindAbortError err) {
+                throw err;
+            } catch (Throwable ignored) {
             }
         }
     }
@@ -1764,25 +1787,27 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
     @Override
     public T get() throws InterruptedException, ExecutionException {
-        if (Thread.interrupted()) {
-            throw new InterruptedException();
-        }
-        if (!isDone() && RewindScheduler.isActive()) {
-            ensureSignalAttached();
-            RewindExecutor compensated = RewindForkJoinPoolSupport.beginCompensatedBlock();
-            try {
-                lock.lockInterruptibly();
+        if (!isDone()) {
+            if (Thread.interrupted()) {
+                throw new InterruptedException();
+            }
+            if (RewindScheduler.isActive()) {
+                ensureSignalAttached();
+                RewindExecutor compensated = RewindForkJoinPoolSupport.beginCompensatedBlock();
                 try {
-                    while (!isDone() && RewindScheduler.isActive()) {
-                        doneCond.await();
+                    lock.lockInterruptibly();
+                    try {
+                        while (!isDone() && RewindScheduler.isActive()) {
+                            doneCond.await();
+                        }
+                    } finally {
+                        if (lock.isHeldByCurrentThread()) {
+                            lock.unlock();
+                        }
                     }
                 } finally {
-                    if (lock.isHeldByCurrentThread()) {
-                        lock.unlock();
-                    }
+                    RewindForkJoinPoolSupport.endCompensatedBlock(compensated);
                 }
-            } finally {
-                RewindForkJoinPoolSupport.endCompensatedBlock(compensated);
             }
         }
         try {
@@ -1795,39 +1820,41 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     @Override
     public T get(long timeout, TimeUnit unit)
             throws InterruptedException, ExecutionException, TimeoutException {
-        if (Thread.interrupted()) {
-            throw new InterruptedException();
-        }
-        if (!isDone() && RewindScheduler.isActive()) {
-            ensureSignalAttached();
-            long nanos = Math.max(0L, unit.toNanos(timeout));
-            RewindScheduler sched = RewindScheduler.current();
-            if (!isDone() && nanos > 0L && sched != null && sched.isTimeoutChaosEnabled()
-                    && sched.shouldInjectTimeoutChaos("cf.await", "cf", "")) {
-                throw new TimeoutException();
+        long nanos = Math.max(0L, unit.toNanos(timeout));
+        if (!isDone()) {
+            if (Thread.interrupted()) {
+                throw new InterruptedException();
             }
-            boolean timedOut = false;
-            RewindExecutor compensated = RewindForkJoinPoolSupport.beginCompensatedBlock();
-            try {
-                lock.lockInterruptibly();
+            if (RewindScheduler.isActive()) {
+                ensureSignalAttached();
+                RewindScheduler sched = RewindScheduler.current();
+                if (!isDone() && nanos > 0L && sched != null && sched.isTimeoutChaosEnabled()
+                        && sched.shouldInjectTimeoutChaos("cf.await", "cf", "")) {
+                    throw new TimeoutException();
+                }
+                boolean timedOut = false;
+                RewindExecutor compensated = RewindForkJoinPoolSupport.beginCompensatedBlock();
                 try {
-                    while (!isDone() && RewindScheduler.isActive()) {
-                        if (nanos <= 0L) {
-                            timedOut = true;
-                            break;
+                    lock.lockInterruptibly();
+                    try {
+                        while (!isDone() && RewindScheduler.isActive()) {
+                            if (nanos <= 0L) {
+                                timedOut = true;
+                                break;
+                            }
+                            nanos = doneCond.awaitNanos(nanos);
                         }
-                        nanos = doneCond.awaitNanos(nanos);
+                    } finally {
+                        if (lock.isHeldByCurrentThread()) {
+                            lock.unlock();
+                        }
                     }
                 } finally {
-                    if (lock.isHeldByCurrentThread()) {
-                        lock.unlock();
-                    }
+                    RewindForkJoinPoolSupport.endCompensatedBlock(compensated);
                 }
-            } finally {
-                RewindForkJoinPoolSupport.endCompensatedBlock(compensated);
-            }
-            if (timedOut && !isDone()) {
-                throw new TimeoutException();
+                if (timedOut && !isDone()) {
+                    throw new TimeoutException();
+                }
             }
         }
         try {

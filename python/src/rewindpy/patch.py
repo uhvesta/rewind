@@ -67,6 +67,7 @@ from .detectors_sota import (
     get_active_wire_controller,
     get_sota_config,
     is_sota_enabled,
+    validate_recv_into_args,
 )
 from .protocol import normalize_loc
 from .scheduler import (
@@ -96,6 +97,9 @@ _MP_POOL_INIT_LOCK = _orig.orig_Lock()
 _ZERO_DELAY_TIMER_REFS: dict[int, weakref.ref[Any]] = {}
 _SENTINEL = object()
 _ORIG_UUID7 = getattr(uuid, "uuid7", None)
+_ORIG_RANDOM_SEED = _orig.orig_Random.seed
+_ORIG_RANDOM_URANDOM = getattr(random, "_urandom", None)
+_ORIG_SECRETS_RANDBITS = getattr(secrets, "randbits", None)
 _ORIG_SOCKET_SEND = socket.socket.send
 _ORIG_SOCKET_SENDALL = socket.socket.sendall
 _ORIG_SOCKET_GETADDRINFO = socket.getaddrinfo
@@ -345,7 +349,11 @@ class RewindThread:
         self._args = tuple(args)
         self._kwargs = dict(kwargs) if kwargs is not None else {}
         self._name = str(name) if name is not None else "Thread-rewind"
-        self._daemon = bool(daemon) if daemon is not None else False
+        self._daemon = (
+            bool(daemon)
+            if daemon is not None
+            else bool(threading.current_thread().daemon)
+        )
         self._managed: ManagedThread | None = None
         self._orig_thread: _orig.orig_Thread | None = None
         self._rewind_started = False
@@ -892,6 +900,17 @@ class RewindCondition:
     notifyAll = notify_all
 
 
+def _create_fallback_semaphore(initial_value: int, *, bounded: bool) -> Any:
+    if bounded:
+        # CPython 3.10's BoundedSemaphore.__init__ calls global threading.Semaphore.__init__,
+        # which resolves to RewindSemaphore while patches are active.
+        fb = _orig.orig_BoundedSemaphore.__new__(_orig.orig_BoundedSemaphore)
+        _orig.orig_Semaphore.__init__(fb, initial_value)
+        fb._initial_value = initial_value
+        return fb
+    return _orig.orig_Semaphore(initial_value)
+
+
 class RewindSemaphore:
     """Cooperative replacement for threading.Semaphore."""
 
@@ -903,12 +922,19 @@ class RewindSemaphore:
         self._initial_value = value
         self._fallback_value: int = value
         self._fallback: Any = None
+        self._fb_lock = _orig.orig_Lock()
 
     def _get_fallback(self) -> Any:
-        if self._fallback is None:
-            cls = _orig.orig_BoundedSemaphore if self._bounded else _orig.orig_Semaphore
-            self._fallback = cls(self._initial_value)
-        return self._fallback
+        fb = self._fallback
+        if fb is None:
+            with self._fb_lock:
+                fb = self._fallback
+                if fb is None:
+                    fb = _create_fallback_semaphore(self._initial_value, bounded=self._bounded)
+                    if hasattr(fb, "_value"):
+                        fb._value = int(self._fallback_value)
+                    self._fallback = fb
+        return fb
 
     def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
         sched = get_active_scheduler()
@@ -921,13 +947,14 @@ class RewindSemaphore:
                 timeout=timeout,
                 loc=_caller_loc(sched),
             )
-        acquired = self._get_fallback().acquire(blocking=blocking, timeout=timeout)
+        fb = self._get_fallback()
+        acquired = fb.acquire(blocking=blocking, timeout=timeout)
         if acquired:
-            fb = self._fallback
-            if fb is not None and hasattr(fb, "_value"):
-                self._fallback_value = int(fb._value)
-            else:
-                self._fallback_value = max(0, self._fallback_value - 1)
+            with self._fb_lock:
+                if hasattr(fb, "_value"):
+                    self._fallback_value = int(fb._value)
+                else:
+                    self._fallback_value = max(0, self._fallback_value - 1)
         return acquired
 
     def release(self, n: int = 1) -> None:
@@ -941,19 +968,27 @@ class RewindSemaphore:
                 loc=_caller_loc(sched),
             )
             return
-        self._get_fallback().release(n)
-        fb = self._fallback
-        if fb is not None and hasattr(fb, "_value"):
-            self._fallback_value = int(fb._value)
-        else:
-            self._fallback_value += n
+        fb = self._get_fallback()
+        fb.release(n)
+        with self._fb_lock:
+            if hasattr(fb, "_value"):
+                self._fallback_value = int(fb._value)
+            else:
+                self._fallback_value += n
 
     def _sync_fallback_value(self, new_value: int) -> None:
-        self._fallback_value = int(new_value)
-        if self._fallback is not None and hasattr(self._fallback, "_value"):
-            self._fallback._value = int(new_value)
+        val = int(new_value)
+        with self._fb_lock:
+            self._fallback_value = val
+            fb = self._fallback
+            if fb is None:
+                fb = _create_fallback_semaphore(self._initial_value, bounded=self._bounded)
+                self._fallback = fb
+            if hasattr(fb, "_value"):
+                fb._value = val
 
     def _at_fork_reinit(self) -> None:
+        self._fb_lock = _orig.orig_Lock()
         self._fallback = None
         self._fallback_value = self._initial_value
 
@@ -2220,7 +2255,7 @@ class _RewindGlobalRandom(_orig.orig_Random):
     def __init__(self) -> None:
         # Do not advance OS urandom or mutate _orig.orig_random_inst on import
         self._rewind_init_done = False
-        _orig.orig_Random.seed(self, 0)
+        _ORIG_RANDOM_SEED(self, 0)
         self._explicit_rng: _orig.orig_Random | None = None
         self._rewind_init_done = True
 
@@ -2354,7 +2389,7 @@ def _patched_Random_init(self: Any, x: Any = None) -> None:
     if type(self) is _RewindGlobalRandom:
         return
     sched = get_active_scheduler()
-    if sched is not None and x is None:
+    if sched is not None and x is None and not isinstance(self, random.SystemRandom):
         ident = _orig.orig_get_ident()
         if ident not in _IN_ENTROPY_HOOK:
             _IN_ENTROPY_HOOK.add(ident)
@@ -2364,6 +2399,30 @@ def _patched_Random_init(self: Any, x: Any = None) -> None:
                 _IN_ENTROPY_HOOK.discard(ident)
         x = sched.next_user_seed(op="Random.__init__", loc=_caller_loc(sched))
     _orig.orig_Random_init(self, x)
+
+
+def _patched_Random_seed(self: Any, a: Any = None, version: int = 2) -> None:
+    if type(self) is _RewindGlobalRandom:
+        _RewindGlobalRandom.seed(self, a, version=version)
+        return
+    if isinstance(self, random.SystemRandom):
+        _ORIG_RANDOM_SEED(self, a, version=version)
+        return
+    sched = get_active_scheduler()
+    if sched is not None and not sched._should_bypass_sync() and a is None:
+        ident = _orig.orig_get_ident()
+        if ident not in _IN_ENTROPY_HOOK:
+            _IN_ENTROPY_HOOK.add(ident)
+            try:
+                _record_entropy_manifest(sched, start_depth=3, wrapper_modules=("random",))
+            finally:
+                _IN_ENTROPY_HOOK.discard(ident)
+        if sched.seed_entropy:
+            a = sched.next_entropy_u64()
+            sched.emit_random_event("Random.seed", loc=_caller_loc(sched), detail="seed=auto")
+        else:
+            a = sched.next_user_seed(op="Random.seed", loc=_caller_loc(sched))
+    _ORIG_RANDOM_SEED(self, a, version=version)
 
 
 def _rewind_os_urandom(size: int) -> bytes:
@@ -2497,6 +2556,20 @@ def _rewind_secrets_choice(seq: Any) -> Any:
             return seq[sched.next_entropy_bound(len(seq))]
         return seq[sched.next_user_bound(len(seq))]
     return _orig.orig_secrets_choice(seq)
+
+
+def _rewind_secrets_randbits(k: int) -> int:
+    sched = get_active_scheduler()
+    if sched is not None:
+        if k < 0:
+            raise ValueError("number of bits must be non-negative")
+        _record_entropy_manifest(sched, start_depth=3)
+        sched.emit_random_event("secrets.randbits", loc=_caller_loc(sched))
+        draw_u64 = sched.next_entropy_u64 if sched.seed_entropy else sched.next_user_u64
+        return _make_u64_bits_fn(draw_u64)(k)
+    if _ORIG_SECRETS_RANDBITS is not None:
+        return _ORIG_SECRETS_RANDBITS(k)
+    return random.SystemRandom().getrandbits(k)
 
 
 class RewindThreadPoolExecutor(_orig.orig_ThreadPoolExecutor):  # type: ignore[misc]
@@ -3309,8 +3382,12 @@ def _patched_socket_connect_ex(self: Any, address: Any) -> int:
 def _patched_socket_close(self: Any) -> Any:
     sota_cfg = get_sota_config() if is_sota_enabled() else None
     if sota_cfg is not None and sota_cfg.net_replay:
-        get_active_wire_controller().close_virtual_socket(self)
-    elif sota_cfg is not None and sota_cfg.net_record:
+        try:
+            get_active_wire_controller().close_virtual_socket(self)
+        finally:
+            _orig.orig_socket_close(self)
+        return None
+    if sota_cfg is not None and sota_cfg.net_record:
         get_active_wire_controller().release_recorded_socket(self)
     return _orig.orig_socket_close(self)
 
@@ -3429,15 +3506,12 @@ def _patched_socket_recv(self: Any, bufsize: int, flags: int = 0) -> bytes:
 
 
 def _patched_socket_recv_into(self: Any, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
+    req_n = validate_recv_into_args(buffer, nbytes)
     sota_cfg = get_sota_config() if is_sota_enabled() else None
     if sota_cfg is not None and sota_cfg.net_replay:
-        with memoryview(buffer).cast("B") as view:
-            req_n = nbytes if nbytes > 0 else view.nbytes
-            data = get_active_wire_controller().replay_recv(
-                self, req_n, flags=flags, protocol=WireProtocol.TCP
-            )
-            view[: len(data)] = data
-            return len(data)
+        return get_active_wire_controller().replay_recv_into(
+            self, buffer, nbytes, flags=flags, protocol=WireProtocol.TCP
+        )
     eff_nbytes = nbytes
     is_peek = bool(flags & getattr(socket, "MSG_PEEK", 0))
     sched = get_active_scheduler()
@@ -3447,10 +3521,9 @@ def _patched_socket_recv_into(self: Any, buffer: Any, nbytes: int = 0, flags: in
         and (self.type & socket.SOCK_STREAM) == socket.SOCK_STREAM
         and self.type != socket.SOCK_DGRAM
         and flags == 0
+        and req_n > 1
     ):
-        req_n = nbytes if nbytes > 0 else memoryview(buffer).nbytes
-        if req_n > 1:
-            eff_nbytes = sched.next_tcp_partial_read_cap(req_n, loc=_external_caller_loc(sched))
+        eff_nbytes = sched.next_tcp_partial_read_cap(req_n, loc=_external_caller_loc(sched))
     count = _cooperative_socket_recv(
         self, lambda: _orig.orig_socket_recv_into(self, buffer, eff_nbytes, flags)
     )
@@ -3468,6 +3541,159 @@ def _patched_socket_recv_into(self: Any, buffer: Any, nbytes: int = 0, flags: in
     return count
 
 
+def _is_socket_would_block_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout, BlockingIOError)):
+        return True
+    if isinstance(exc, OSError):
+        return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
+    return False
+
+
+def _should_coop_socket_send(self: Any, sched: Any, flags: int) -> tuple[bool, float | None]:
+    if (
+        sched is None
+        or sched._should_bypass_sync()
+        or sched.live_thread_count <= 1
+        or sched.get_managed_thread() is None
+    ):
+        return False, None
+    dontwait = getattr(socket, "MSG_DONTWAIT", 0)
+    if dontwait and (flags & dontwait):
+        return False, None
+    orig_timeout = self.gettimeout()
+    if orig_timeout is not None and orig_timeout <= 0:
+        return False, orig_timeout
+    return True, orig_timeout
+
+
+def _compute_socket_deadline_ns(sched: Any, orig_timeout: float | None) -> int | None:
+    if orig_timeout is not None and math.isfinite(orig_timeout):
+        return sched.virtual_time_ns + max(1, math.ceil(orig_timeout * 1_000_000_000))
+    return None
+
+
+def _cooperative_socket_send_wait_step(
+    self: Any,
+    sched: Any,
+    loc: str,
+    deadline_ns: int | None,
+) -> None:
+    if deadline_ns is not None:
+        remaining_ns = deadline_ns - sched.virtual_time_ns
+        if remaining_ns <= 0:
+            raise TimeoutError("timed out") from None
+        step_ns = min(1_000_000, remaining_ns)
+    else:
+        step_ns = 1_000_000
+
+    before_ns = sched.virtual_time_ns
+    has_other_runnable = False
+    try:
+        has_other_runnable = bool(sched.has_other_runnable_threads())
+    except Exception:
+        has_other_runnable = False
+    sched.selector_yield(loc=loc, step_ns=step_ns)
+    if (
+        not has_other_runnable
+        and sched.virtual_time_ns > before_ns
+        and (deadline_ns is None or sched.virtual_time_ns < deadline_ns)
+    ):
+        try:
+            _orig.orig_select_select([], [self], [], 0.001)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+
+
+def _cooperative_socket_send_impl(
+    self: Any,
+    data: Any,
+    flags: int,
+    *,
+    send_all: bool,
+    record_wire: bool = False,
+) -> int:
+    with memoryview(data).cast("B") as view:
+        total = view.nbytes
+        sched = get_active_scheduler()
+        use_coop, orig_timeout = _should_coop_socket_send(self, sched, flags)
+        if not use_coop:
+            if send_all:
+                _ORIG_SOCKET_SENDALL(self, data, flags)
+                sent_total = total
+            else:
+                sent_total = _ORIG_SOCKET_SEND(self, data, flags)
+            if record_wire and sent_total > 0:
+                wire = get_active_wire_controller()
+                wire.record(
+                    wire.get_or_assign_conn_id(self),
+                    WireProtocol.TCP,
+                    WireDirection.OUTBOUND,
+                    bytes(view[:sent_total]),
+                )
+            return sent_total
+        assert sched is not None
+
+        if total == 0:
+            return int(_ORIG_SOCKET_SEND(self, data, flags))
+
+        deadline_ns = _compute_socket_deadline_ns(sched, orig_timeout)
+        loc = _caller_loc(sched)
+        offset = 0
+        try:
+            self.settimeout(0.0)
+            while offset < total:
+                chunk = view[offset:] if send_all else data
+                try:
+                    sent = int(_ORIG_SOCKET_SEND(self, chunk, flags))
+                    if sent > 0:
+                        offset += sent
+                        if not send_all or offset >= total:
+                            break
+                        if sched.live_thread_count <= 1 and deadline_ns is not None:
+                            rem = (deadline_ns - sched.virtual_time_ns) / 1_000_000_000.0
+                            if rem <= 0:
+                                raise TimeoutError("timed out") from None
+                            self.settimeout(rem)
+                        continue
+                except OSError as exc:
+                    if not _is_socket_would_block_error(exc):
+                        raise
+
+                if sched.live_thread_count <= 1:
+                    if deadline_ns is not None:
+                        rem = (deadline_ns - sched.virtual_time_ns) / 1_000_000_000.0
+                        if rem <= 0:
+                            raise TimeoutError("timed out") from None
+                        self.settimeout(rem)
+                    else:
+                        self.settimeout(None)
+                    if not send_all:
+                        sent = int(_ORIG_SOCKET_SEND(self, data, flags))
+                        offset = sent
+                        break
+                    sent = int(_ORIG_SOCKET_SEND(self, view[offset:], flags))
+                    if sent <= 0:
+                        raise OSError(errno.ECONNRESET, "socket send returned 0")
+                    offset += sent
+                    continue
+
+                _cooperative_socket_send_wait_step(self, sched, loc, deadline_ns)
+            return offset
+        finally:
+            try:
+                self.settimeout(orig_timeout)
+            except OSError:
+                pass
+            if record_wire and offset > 0:
+                wire = get_active_wire_controller()
+                wire.record(
+                    wire.get_or_assign_conn_id(self),
+                    WireProtocol.TCP,
+                    WireDirection.OUTBOUND,
+                    bytes(view[:offset]),
+                )
+
+
 def _patched_socket_send(self: Any, data: Any, flags: int = 0) -> int:
     sota_cfg = get_sota_config() if is_sota_enabled() else None
     if sota_cfg is not None and sota_cfg.net_replay:
@@ -3476,18 +3702,13 @@ def _patched_socket_send(self: Any, data: Any, flags: int = 0) -> int:
         return get_active_wire_controller().replay_send(
             self, payload, flags=flags, protocol=WireProtocol.TCP
         )
-    sent = _ORIG_SOCKET_SEND(self, data, flags)
-    if sota_cfg is not None and sota_cfg.net_record and sent > 0:
-        wire = get_active_wire_controller()
-        with memoryview(data).cast("B") as view:
-            payload = bytes(view[:sent])
-        wire.record(
-            wire.get_or_assign_conn_id(self),
-            WireProtocol.TCP,
-            WireDirection.OUTBOUND,
-            payload,
-        )
-    return sent
+    return _cooperative_socket_send_impl(
+        self,
+        data,
+        flags,
+        send_all=False,
+        record_wire=bool(sota_cfg is not None and sota_cfg.net_record),
+    )
 
 
 def _patched_socket_sendall(self: Any, data: Any, flags: int = 0) -> None:
@@ -3508,18 +3729,13 @@ def _patched_socket_sendall(self: Any, data: Any, flags: int = 0) -> None:
                 raise OSError(errno.ECONNRESET, "net_replay outbound send stalled")
             offset += sent
         return None
-    _ORIG_SOCKET_SENDALL(self, data, flags)
-    if sota_cfg is not None and sota_cfg.net_record:
-        with memoryview(data).cast("B") as view:
-            payload = bytes(view)
-        if payload:
-            wire = get_active_wire_controller()
-            wire.record(
-                wire.get_or_assign_conn_id(self),
-                WireProtocol.TCP,
-                WireDirection.OUTBOUND,
-                payload,
-            )
+    _cooperative_socket_send_impl(
+        self,
+        data,
+        flags,
+        send_all=True,
+        record_wire=bool(sota_cfg is not None and sota_cfg.net_record),
+    )
     return None
 
 
@@ -7386,6 +7602,9 @@ def install_patches(
 
     # random
     random.Random.__init__ = _patched_Random_init  # type: ignore[method-assign]
+    random.Random.seed = _patched_Random_seed  # type: ignore[method-assign]
+    if _ORIG_RANDOM_URANDOM is not None:
+        random._urandom = _rewind_os_urandom  # type: ignore[attr-defined]
     random._inst = _rewind_random_inst  # type: ignore[attr-defined]
     for name in _orig.orig_random_funcs:
         if hasattr(_rewind_random_inst, name):
@@ -7401,6 +7620,8 @@ def install_patches(
     secrets.token_urlsafe = _rewind_secrets_token_urlsafe
     secrets.randbelow = _rewind_secrets_randbelow
     secrets.choice = _rewind_secrets_choice
+    if _ORIG_SECRETS_RANDBITS is not None:
+        secrets.randbits = _rewind_secrets_randbits  # type: ignore[assignment]
 
     # socket & subprocess
     socket.socket.__init__ = _patched_socket_init  # type: ignore[method-assign]
@@ -7644,6 +7865,9 @@ def uninstall_patches() -> None:
 
     # random
     random.Random.__init__ = _orig.orig_Random_init  # type: ignore[method-assign]
+    random.Random.seed = _ORIG_RANDOM_SEED  # type: ignore[method-assign]
+    if _ORIG_RANDOM_URANDOM is not None:
+        random._urandom = _ORIG_RANDOM_URANDOM  # type: ignore[attr-defined]
     random._inst = _orig.orig_random_inst  # type: ignore[attr-defined]
     for name, func in _orig.orig_random_funcs.items():
         setattr(random, name, func)
@@ -7658,6 +7882,8 @@ def uninstall_patches() -> None:
     secrets.token_urlsafe = _orig.orig_secrets_token_urlsafe
     secrets.randbelow = _orig.orig_secrets_randbelow
     secrets.choice = _orig.orig_secrets_choice
+    if _ORIG_SECRETS_RANDBITS is not None:
+        secrets.randbits = _ORIG_SECRETS_RANDBITS  # type: ignore[assignment]
 
     # socket & subprocess
     socket.socket.__init__ = _orig.orig_socket_init  # type: ignore[method-assign]

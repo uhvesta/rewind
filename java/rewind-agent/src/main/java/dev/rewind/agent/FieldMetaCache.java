@@ -25,6 +25,49 @@ import java.util.concurrent.ConcurrentHashMap;
  * and synthetic fields (e.g. $assertionsDisabled), mutable static fields, and class hierarchy relationships.
  */
 public final class FieldMetaCache {
+    private static final class FieldKey {
+        final String name;
+        final String descriptor;
+        final int hash;
+
+        FieldKey(String name, String descriptor) {
+            this.name = name;
+            this.descriptor = descriptor;
+            this.hash = 31 * name.hashCode() + descriptor.hashCode();
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof FieldKey)) {
+                return false;
+            }
+            FieldKey other = (FieldKey) obj;
+            return hash == other.hash
+                    && name.equals(other.name)
+                    && descriptor.equals(other.descriptor);
+        }
+    }
+
+    private static final class FieldSpec {
+        final int access;
+        final boolean skip;
+        final boolean isVolatile;
+
+        FieldSpec(int access, boolean skip, boolean isVolatile) {
+            this.access = access;
+            this.skip = skip;
+            this.isVolatile = isVolatile;
+        }
+    }
+
     public static final class ClassFieldInfo {
         final String internalName;
         final String superName;
@@ -33,6 +76,8 @@ public final class FieldMetaCache {
         final Set<String> skipFields;
         final Set<String> volatileFields;
         final Map<String, Integer> fieldAccessByName;
+        final Map<FieldKey, FieldSpec> fieldSpecs;
+        final boolean hasDescriptorSpecs;
         final boolean isEnum;
         final boolean hasMutableStaticFields;
         final boolean hasClinit;
@@ -46,7 +91,8 @@ public final class FieldMetaCache {
                 boolean hasMutableStaticFields,
                 boolean hasClinit
         ) {
-            this(null, superName, null, declaredFields, skipFields, volatileFields, null, false, hasMutableStaticFields, hasClinit);
+            this(null, superName, null, declaredFields, skipFields, volatileFields, null, null, false,
+                    false, hasMutableStaticFields, hasClinit);
         }
 
         ClassFieldInfo(
@@ -60,7 +106,7 @@ public final class FieldMetaCache {
                 boolean hasClinit
         ) {
             this(null, superName, null, declaredFields, skipFields, volatileFields,
-                    fieldAccessByName, isEnum, hasMutableStaticFields, hasClinit);
+                    fieldAccessByName, null, false, isEnum, hasMutableStaticFields, hasClinit);
         }
 
         ClassFieldInfo(
@@ -71,6 +117,24 @@ public final class FieldMetaCache {
                 Set<String> skipFields,
                 Set<String> volatileFields,
                 Map<String, Integer> fieldAccessByName,
+                boolean isEnum,
+                boolean hasMutableStaticFields,
+                boolean hasClinit
+        ) {
+            this(internalName, superName, interfaces, declaredFields, skipFields, volatileFields,
+                    fieldAccessByName, null, false, isEnum, hasMutableStaticFields, hasClinit);
+        }
+
+        ClassFieldInfo(
+                String internalName,
+                String superName,
+                List<String> interfaces,
+                Set<String> declaredFields,
+                Set<String> skipFields,
+                Set<String> volatileFields,
+                Map<String, Integer> fieldAccessByName,
+                Map<FieldKey, FieldSpec> fieldSpecs,
+                boolean hasDescriptorSpecs,
                 boolean isEnum,
                 boolean hasMutableStaticFields,
                 boolean hasClinit
@@ -89,6 +153,10 @@ public final class FieldMetaCache {
             this.fieldAccessByName = fieldAccessByName == null || fieldAccessByName.isEmpty()
                     ? Collections.<String, Integer>emptyMap()
                     : Collections.unmodifiableMap(new HashMap<>(fieldAccessByName));
+            this.fieldSpecs = fieldSpecs == null || fieldSpecs.isEmpty()
+                    ? Collections.<FieldKey, FieldSpec>emptyMap()
+                    : Collections.unmodifiableMap(new HashMap<>(fieldSpecs));
+            this.hasDescriptorSpecs = hasDescriptorSpecs;
             this.isEnum = isEnum;
             Set<String> names = new HashSet<>(this.skipFields);
             names.addAll(this.volatileFields);
@@ -96,7 +164,8 @@ public final class FieldMetaCache {
             this.declaredFields = Collections.unmodifiableSet(names);
             this.hasMutableStaticFields = hasMutableStaticFields;
             this.hasClinit = hasClinit;
-            this.flagsSummary = buildFlagsSummary(superName, this.skipFields, this.volatileFields, isEnum, hasMutableStaticFields)
+            this.flagsSummary = buildFlagsSummary(
+                    superName, this.skipFields, this.volatileFields, this.fieldSpecs, isEnum, hasMutableStaticFields)
                     + "|d=" + new java.util.TreeSet<>(names);
         }
 
@@ -128,10 +197,54 @@ public final class FieldMetaCache {
             return access != null ? access.intValue() : 0;
         }
 
+        public int fieldAccess(String fieldName, String descriptor) {
+            if (fieldName == null) {
+                return 0;
+            }
+            if (descriptor != null && hasDescriptorSpecs) {
+                FieldSpec spec = fieldSpecs.get(new FieldKey(fieldName, descriptor));
+                return spec != null ? spec.access : 0;
+            }
+            return fieldAccess(fieldName);
+        }
+
+        boolean declaresField(String fieldName, String descriptor) {
+            if (fieldName == null) {
+                return false;
+            }
+            if (descriptor != null && hasDescriptorSpecs) {
+                return fieldSpecs.containsKey(new FieldKey(fieldName, descriptor));
+            }
+            return declaredFields.contains(fieldName);
+        }
+
+        boolean isSkipField(String fieldName, String descriptor) {
+            if (fieldName == null) {
+                return true;
+            }
+            if (descriptor != null && hasDescriptorSpecs) {
+                FieldSpec spec = fieldSpecs.get(new FieldKey(fieldName, descriptor));
+                return spec != null && spec.skip;
+            }
+            return skipFields.contains(fieldName);
+        }
+
+        boolean isVolatileField(String fieldName, String descriptor) {
+            if (fieldName == null) {
+                return false;
+            }
+            if (descriptor != null && hasDescriptorSpecs) {
+                FieldSpec spec = fieldSpecs.get(new FieldKey(fieldName, descriptor));
+                return spec != null && spec.isVolatile;
+            }
+            return volatileFields.contains(fieldName);
+        }
+
         private static String buildFlagsSummary(
                 String superName,
                 Set<String> skipFields,
                 Set<String> volatileFields,
+                Map<FieldKey, FieldSpec> fieldSpecs,
                 boolean isEnum,
                 boolean hasMutableStaticFields
         ) {
@@ -157,6 +270,20 @@ public final class FieldMetaCache {
                 for (int i = 0; i < sortedVol.size(); i++) {
                     if (i > 0) sb.append(',');
                     sb.append(sortedVol.get(i));
+                }
+            }
+            if (!fieldSpecs.isEmpty()) {
+                List<String> sortedSpecs = new ArrayList<>(fieldSpecs.size());
+                for (Map.Entry<FieldKey, FieldSpec> entry : fieldSpecs.entrySet()) {
+                    FieldKey k = entry.getKey();
+                    FieldSpec v = entry.getValue();
+                    sortedSpecs.add(k.name + ":" + k.descriptor + "=" + Integer.toHexString(v.access));
+                }
+                Collections.sort(sortedSpecs);
+                sb.append("|fd=");
+                for (int i = 0; i < sortedSpecs.size(); i++) {
+                    if (i > 0) sb.append(',');
+                    sb.append(sortedSpecs.get(i));
                 }
             }
             return sb.toString();
@@ -191,25 +318,40 @@ public final class FieldMetaCache {
     }
 
     public boolean shouldSkipField(ClassLoader loader, String ownerInternalName, String fieldName) {
+        return shouldSkipField(loader, ownerInternalName, fieldName, null);
+    }
+
+    public boolean shouldSkipField(
+            ClassLoader loader, String ownerInternalName, String fieldName, String descriptor) {
         if (fieldName == null) {
             return true;
         }
-        ClassFieldInfo declaring = findDeclaringClassInfo(loader, ownerInternalName, fieldName);
-        return declaring != null && declaring.skipFields.contains(fieldName);
+        ClassFieldInfo declaring = findDeclaringClassInfo(loader, ownerInternalName, fieldName, descriptor);
+        return declaring != null && declaring.isSkipField(fieldName, descriptor);
     }
 
     /** Resolves declaring-class metadata for {@code fieldName} in {@code ownerInternalName}'s hierarchy, or null. */
     public ClassFieldInfo findDeclaringClassInfo(ClassLoader loader, String ownerInternalName, String fieldName) {
+        return findDeclaringClassInfo(loader, ownerInternalName, fieldName, null);
+    }
+
+    /**
+     * Resolves declaring-class metadata for {@code (fieldName, descriptor)} in {@code ownerInternalName}'s
+     * hierarchy per JVMS 5.4.3.2, or null if unknown/not found.
+     */
+    public ClassFieldInfo findDeclaringClassInfo(
+            ClassLoader loader, String ownerInternalName, String fieldName, String descriptor) {
         if (fieldName == null || ownerInternalName == null) {
             return null;
         }
-        return findDeclaringClassInfo(loader, ownerInternalName, fieldName, new HashSet<String>(), 0);
+        return findDeclaringClassInfo(loader, ownerInternalName, fieldName, descriptor, new HashSet<String>(), 0);
     }
 
     private ClassFieldInfo findDeclaringClassInfo(
             ClassLoader loader,
             String ownerInternalName,
             String fieldName,
+            String descriptor,
             Set<String> visited,
             int depth) {
         String cur = ownerInternalName;
@@ -219,11 +361,12 @@ public final class FieldMetaCache {
             if (meta == null) {
                 break;
             }
-            if (meta.declaredFields.contains(fieldName)) {
+            if (meta.declaresField(fieldName, descriptor)) {
                 return meta;
             }
             for (String iface : meta.interfaces) {
-                ClassFieldInfo ifaceMatch = findDeclaringClassInfo(loader, iface, fieldName, visited, curDepth + 1);
+                ClassFieldInfo ifaceMatch =
+                        findDeclaringClassInfo(loader, iface, fieldName, descriptor, visited, curDepth + 1);
                 if (ifaceMatch != null) {
                     return ifaceMatch;
                 }
@@ -235,11 +378,16 @@ public final class FieldMetaCache {
     }
 
     public boolean isVolatileField(ClassLoader loader, String ownerInternalName, String fieldName) {
+        return isVolatileField(loader, ownerInternalName, fieldName, null);
+    }
+
+    public boolean isVolatileField(
+            ClassLoader loader, String ownerInternalName, String fieldName, String descriptor) {
         if (fieldName == null) {
             return false;
         }
-        ClassFieldInfo declaring = findDeclaringClassInfo(loader, ownerInternalName, fieldName);
-        return declaring != null && declaring.volatileFields.contains(fieldName);
+        ClassFieldInfo declaring = findDeclaringClassInfo(loader, ownerInternalName, fieldName, descriptor);
+        return declaring != null && declaring.isVolatileField(fieldName, descriptor);
     }
 
     public ClassFieldInfo getClassFieldInfo(ClassLoader loader, String internalName) {
@@ -425,6 +573,7 @@ public final class FieldMetaCache {
         final Set<String> skip = new HashSet<>();
         final Set<String> volatiles = new HashSet<>();
         final Map<String, Integer> accessByName = new HashMap<>();
+        final Map<FieldKey, FieldSpec> fieldSpecs = new HashMap<>();
         boolean mutable;
 
         Fields() {
@@ -436,20 +585,24 @@ public final class FieldMetaCache {
         }
 
         void add(int access, String name, String descriptor) {
+            String safeDesc = descriptor != null ? descriptor : "";
             declared.add(name);
             accessByName.put(name, Integer.valueOf(access));
-            boolean synthetic = isVerifiedSyntheticField(ownerInternalName, ownerIsEnum, access, name, descriptor);
+            boolean synthetic = isVerifiedSyntheticField(ownerInternalName, ownerIsEnum, access, name, safeDesc);
             boolean immutableBinding = (access & Opcodes.ACC_FINAL) != 0;
-            if (synthetic || immutableBinding) skip.add(name);
-            else if ((access & Opcodes.ACC_VOLATILE) != 0) volatiles.add(name);
+            boolean skipField = synthetic || immutableBinding;
+            boolean volField = !skipField && (access & Opcodes.ACC_VOLATILE) != 0;
+            if (skipField) skip.add(name);
+            else if (volField) volatiles.add(name);
+            fieldSpecs.put(new FieldKey(name, safeDesc), new FieldSpec(access, skipField, volField));
             if (!synthetic && (access & Opcodes.ACC_STATIC) != 0
-                    && (!immutableBinding || mutableReference(descriptor))) mutable = true;
+                    && (!immutableBinding || mutableReference(safeDesc))) mutable = true;
         }
 
         ClassFieldInfo info(String parent, List<String> interfaces, boolean clinit) {
             return new ClassFieldInfo(
                     ownerInternalName, parent, interfaces, declared, skip, volatiles,
-                    accessByName, ownerIsEnum, mutable, clinit);
+                    accessByName, fieldSpecs, true, ownerIsEnum, mutable, clinit);
         }
     }
 

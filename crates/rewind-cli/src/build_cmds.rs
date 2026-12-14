@@ -1444,6 +1444,30 @@ fn write_bisect_tasks_output(
     o.finish(next)
 }
 
+pub(crate) fn bisect_tasks_exit_code(report: &BisectTasksReport) -> i32 {
+    if report.critical_pair.is_some() {
+        return 1;
+    }
+    match report.status.as_str() {
+        "found_critical_pair" | "both_orders_failed" => 1,
+        "budget_exhausted"
+        | "inconclusive"
+        | "different_failures"
+        | "failing_order_passed" => 2,
+        "no_conflict" => {
+            if report.truncated_by_budget
+                || report.failure_excerpt.is_some()
+                || (!report.failing_order.is_empty() && report.passing_order.is_empty())
+            {
+                2
+            } else {
+                0
+            }
+        }
+        _ => 2,
+    }
+}
+
 /// CLI handler for `rewind bisect-tasks`.
 pub fn handle_bisect_tasks(args: &BisectTasksArgs) -> Result<i32> {
     let cfg = BisectTasksConfig {
@@ -1463,11 +1487,7 @@ pub fn handle_bisect_tasks(args: &BisectTasksArgs) -> Result<i32> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write_bisect_tasks_output(&report, &next, args.json, &mut out)?;
-    Ok(if report.critical_pair.is_some() {
-        1
-    } else {
-        0
-    })
+    Ok(bisect_tasks_exit_code(&report))
 }
 
 // ---------------------------------------------------------------------------
@@ -3030,5 +3050,54 @@ mod tests {
         .unwrap();
         fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(handle_verify_inputs(&up_to_date.args).unwrap(), 0);
+    }
+
+    #[test]
+    fn carbon_i11_bisect_tasks_exit_codes_map_statuses_explicitly() {
+        let base = BisectTasksReport {
+            status: "no_conflict".to_string(),
+            passing_order: vec![":a".into(), ":b".into()],
+            failing_order: Vec::new(),
+            interpolation_steps: 0,
+            transition_index: None,
+            minimal_subset: Vec::new(),
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
+            critical_pair: None,
+            runs_executed: 2,
+            cache_hits: 0,
+            truncated_by_budget: false,
+            failure_excerpt: None,
+            lazy_config_note: String::new(),
+            diagnosis: String::new(),
+            snapshot_stats: None,
+        };
+        assert_eq!(bisect_tasks_exit_code(&base), 0);
+
+        for status in ["found_critical_pair", "both_orders_failed"] {
+            let mut rep = base.clone();
+            rep.status = status.to_string();
+            assert_eq!(bisect_tasks_exit_code(&rep), 1, "status={status}");
+        }
+
+        for status in [
+            "budget_exhausted",
+            "inconclusive",
+            "different_failures",
+            "failing_order_passed",
+            "unexpected_status",
+        ] {
+            let mut rep = base.clone();
+            rep.status = status.to_string();
+            assert_eq!(bisect_tasks_exit_code(&rep), 2, "status={status}");
+        }
+
+        let mut no_conflict_truncated = base.clone();
+        no_conflict_truncated.truncated_by_budget = true;
+        assert_eq!(bisect_tasks_exit_code(&no_conflict_truncated), 2);
+
+        let mut no_conflict_failed = base;
+        no_conflict_failed.failure_excerpt = Some("FAILED".into());
+        assert_eq!(bisect_tasks_exit_code(&no_conflict_failed), 2);
     }
 }

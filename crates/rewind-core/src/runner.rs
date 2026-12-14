@@ -11,7 +11,7 @@ use crate::schema::{
     classify_outcome, looks_like_harness_bootstrap_failure, CanonicalEvent, DivergenceInfo,
     EventKind, FailureInfo, OutcomeBreakdown, OutcomeClass, PerturbationConfig, RunRecord,
     RunStatus, RuntimeKind, StrategyKind, WorkerConfig, WorkerResult, CLI_PROTOCOL_VERSION,
-    DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS, DEFAULT_WALL_TIMEOUT_MS,
+    DEFAULT_LOCALE, DEFAULT_VIRTUAL_CPUS, DEFAULT_WALL_TIMEOUT_MS,
 };
 use crate::store::RunStore;
 use anyhow::{Context, Result};
@@ -237,6 +237,139 @@ pub fn validate_netns_support() -> Result<()> {
         }
         Ok(())
     }
+}
+
+/// Launch and calibration policy recovered from a recorded [`RunRecord`] and optional
+/// `.worker_config.json`, shared across prove, replay, fork, confirm, and verification.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecordedLaunchPolicy {
+    pub target_kind: Option<String>,
+    pub preempt_on: Option<String>,
+    pub unmanaged_block_ms: Option<u64>,
+    pub conflict_sites: Vec<String>,
+    pub pct_horizon: Option<u64>,
+    pub first_concurrent_step: Option<u64>,
+    pub last_concurrent_step: Option<u64>,
+    pub port_isolation: bool,
+    pub port_range_base: Option<u16>,
+    pub port_range_size: Option<u16>,
+    pub netns: bool,
+    pub no_warm_pool: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+const NETNS_UNSHARE_SH_SCRIPT: &str =
+    "ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true; exec \"$@\"";
+
+/// Wrap `worker_cmd` inside `unshare -rn sh -c <script> _ <program> <args...>` for Linux
+/// network-namespace isolation.
+#[cfg(target_os = "linux")]
+pub(crate) fn wrap_worker_command_for_netns(worker_cmd: &mut WorkerCommand) {
+    let mut wrapped_args = vec![
+        "-rn".to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        NETNS_UNSHARE_SH_SCRIPT.to_string(),
+        "_".to_string(),
+        worker_cmd.program.clone(),
+    ];
+    wrapped_args.extend(worker_cmd.args.iter().cloned());
+    worker_cmd.program = "unshare".to_string();
+    worker_cmd.args = wrapped_args;
+}
+
+/// Strip a recorded `unshare -rn sh -c <script> _` (or `unshare -rn <prog> ...`) wrapper from
+/// `RunRecord::command`, returning `(inner_command, netns_was_present)`.
+pub fn strip_netns_command_wrapper(command: &[String]) -> (&[String], bool) {
+    let Some(first) = command.first() else {
+        return (command, false);
+    };
+    let is_unshare = first == "unshare"
+        || Path::new(first)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "unshare");
+    if is_unshare && command.get(1).map(String::as_str) == Some("-rn") {
+        if command.get(2).map(String::as_str) == Some("sh")
+            && command.get(3).map(String::as_str) == Some("-c")
+        {
+            if matches!(command.get(5).map(String::as_str), Some("_" | "--")) {
+                return (&command[6..], true);
+            }
+            return (&[], true);
+        }
+        return (&command[2..], true);
+    }
+    (command, false)
+}
+
+/// Load launch policy (`target_kind`, `preempt_on`, `netns`, `port_isolation`, `conflict_sites`,
+/// calibration) from `parent` and its run directory's `.worker_config.json` (if still present).
+pub fn load_recorded_launch_policy(
+    parent: &RunRecord,
+    parent_dir: Option<&Path>,
+) -> RecordedLaunchPolicy {
+    let cal = &parent.perturbations.calibration;
+    let (_, netns) = strip_netns_command_wrapper(&parent.command);
+    let mut policy = RecordedLaunchPolicy {
+        target_kind: parent
+            .target_kind()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        preempt_on: parent
+            .preempt_on()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        unmanaged_block_ms: None,
+        conflict_sites: Vec::new(),
+        pct_horizon: cal.pct_horizon,
+        first_concurrent_step: cal.first_concurrent_step,
+        last_concurrent_step: cal.last_concurrent_step,
+        port_isolation: false,
+        port_range_base: None,
+        port_range_size: None,
+        netns,
+        no_warm_pool: netns,
+    };
+    if let Some(dir) = parent_dir {
+        if let Ok(raw) = fs::read_to_string(dir.join(".worker_config.json")) {
+            if let Ok(wc) = serde_json::from_str::<WorkerConfig>(&raw) {
+                if policy.target_kind.is_none() && !wc.target_kind.trim().is_empty() {
+                    policy.target_kind = Some(wc.target_kind.trim().to_string());
+                }
+                if policy.preempt_on.is_none() && !wc.preempt_on.trim().is_empty() {
+                    policy.preempt_on = Some(wc.preempt_on.trim().to_string());
+                }
+                if wc.unmanaged_block_ms > 0 {
+                    policy.unmanaged_block_ms = Some(wc.unmanaged_block_ms);
+                }
+                if !wc.conflict_sites.is_empty() {
+                    policy.conflict_sites = wc.conflict_sites;
+                }
+                if wc.pct_horizon.is_some() {
+                    policy.pct_horizon = wc.pct_horizon;
+                }
+                if wc.first_concurrent_step.is_some() {
+                    policy.first_concurrent_step = wc.first_concurrent_step;
+                }
+                if wc.last_concurrent_step.is_some() {
+                    policy.last_concurrent_step = wc.last_concurrent_step;
+                }
+                if wc.port_isolation {
+                    policy.port_isolation = true;
+                }
+                if let (Some(start), Some(end)) = (wc.port_range_start, wc.port_range_end) {
+                    if end >= start {
+                        policy.port_range_base = Some(start);
+                        policy.port_range_size = Some(end.saturating_sub(start).saturating_add(1));
+                    }
+                }
+            }
+        }
+    }
+    policy
 }
 
 #[derive(Clone, Debug)]
@@ -2272,18 +2405,7 @@ fn execute_single_run_once(
     }
     #[cfg(target_os = "linux")]
     if req.netns {
-        let mut wrapped_args = vec![
-            "-rn".to_string(),
-            "sh".to_string(),
-            "-c".to_string(),
-            "ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true; exec \"$@\""
-                .to_string(),
-            "_".to_string(),
-            worker_cmd.program.clone(),
-        ];
-        wrapped_args.extend(worker_cmd.args.iter().cloned());
-        worker_cmd.program = "unshare".to_string();
-        worker_cmd.args = wrapped_args;
+        wrap_worker_command_for_netns(&mut worker_cmd);
     }
 
     let mut full_command = Vec::with_capacity(1 + worker_cmd.args.len());
@@ -3681,6 +3803,7 @@ pub fn write_junit_xml(path: &Path, target: &str, records: &[RunRecord]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::DEFAULT_TIMEZONE;
     use tempfile::tempdir;
 
     struct ScriptedMockAdapter {
@@ -8480,5 +8603,102 @@ EOF
         assert_eq!(non_fork_val["mode"], "replay");
         assert!(non_fork_val.get("replayReseedAfterStep").is_none());
         assert_eq!(non_fork_val["seed"], 42);
+    }
+
+    #[test]
+    fn strip_netns_command_wrapper_unwraps_unshare_and_preserves_metadata() {
+        let wrapped = vec![
+            "unshare".to_string(),
+            "-rn".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            NETNS_UNSHARE_SH_SCRIPT.to_string(),
+            "_".to_string(),
+            "/opt/venv/bin/python".to_string(),
+            "-m".to_string(),
+            "rewindpy.worker".to_string(),
+            "--project-root".to_string(),
+            "/tmp/proj".to_string(),
+        ];
+        let (inner, netns) = strip_netns_command_wrapper(&wrapped);
+        assert!(netns);
+        assert_eq!(
+            inner,
+            &[
+                "/opt/venv/bin/python",
+                "-m",
+                "rewindpy.worker",
+                "--project-root",
+                "/tmp/proj"
+            ]
+        );
+
+        let plain = vec!["/usr/bin/java".to_string(), "-jar".to_string(), "a.jar".to_string()];
+        let (inner_plain, netns_plain) = strip_netns_command_wrapper(&plain);
+        assert!(!netns_plain);
+        assert_eq!(inner_plain, plain.as_slice());
+
+        let mut rec = RunRecord {
+            format_version: 1,
+            run_id: "r1".to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.12.0".to_string(),
+            target: "t.py::test_a".to_string(),
+            command: wrapped,
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 1,
+            depth: 2,
+            max_steps: 100,
+            timeout_virtual_ns: 1000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 1,
+            virtual_time_ns: 10,
+            event_count: 1,
+            event_hash: "sha256:aa".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig {
+                target_kind: Some("pytest".to_string()),
+                preempt_on: Some("line".to_string()),
+                ..PerturbationConfig::default()
+            },
+        };
+        let policy = load_recorded_launch_policy(&rec, None);
+        assert!(policy.netns);
+        assert!(policy.no_warm_pool);
+        assert_eq!(policy.target_kind.as_deref(), Some("pytest"));
+        assert_eq!(policy.preempt_on.as_deref(), Some("line"));
+
+        rec.command = plain;
+        let policy2 = load_recorded_launch_policy(&rec, None);
+        assert!(!policy2.netns);
+        assert!(!policy2.no_warm_pool);
     }
 }

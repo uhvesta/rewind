@@ -973,12 +973,32 @@ pub fn build_pollution_graph(profiles: &[TestRiskProfile]) -> Vec<PollutionEdge>
     edges.into_iter().collect()
 }
 
+impl PruneReport {
+    /// Recomputes `prune_ratio` from `pruned_pure_tests.len()` and `total_tests`.
+    pub fn recompute_prune_ratio(&mut self) {
+        self.prune_ratio = if self.total_tests == 0 {
+            0.0
+        } else {
+            self.pruned_pure_tests.len() as f64 / self.total_tests as f64
+        };
+    }
+}
+
 /// Tier-2.5 Bipartite `Pure(t)` Pruner.
 ///
 /// Only tests that are `is_intrinsically_pure()` AND do not participate in any
 /// `(Writer -> Reader)` pollution edge are pruned. Pure-looking victim tests that read
 /// a static key or file written by another test are always retained for order-pollution testing.
 pub fn prune_pure_tests(profiles: &[TestRiskProfile]) -> PruneReport {
+    prune_pure_tests_excluding_unknown(profiles, &BTreeSet::new())
+}
+
+/// Tier-2.5 Bipartite `Pure(t)` Pruner excluding tests whose static risk profile is unknown
+/// (`risk_unknown == true`) so neither `pruned_pure_tests` nor `prune_ratio` counts them as pruned.
+pub fn prune_pure_tests_excluding_unknown(
+    profiles: &[TestRiskProfile],
+    unknown_test_ids: &BTreeSet<String>,
+) -> PruneReport {
     let total_tests = profiles.len();
     let pollution_edges = build_pollution_graph(profiles);
 
@@ -993,6 +1013,7 @@ pub fn prune_pure_tests(profiles: &[TestRiskProfile]) -> PruneReport {
     let mut retained_pollution = BTreeSet::new();
 
     for p in profiles {
+        let is_unknown = unknown_test_ids.contains(&p.test_id);
         let has_conc = p.risk.has_concurrency_or_nondeterminism();
         let in_pollution = pollution_participants.contains(p.test_id.as_str())
             || p.risk.static_writes > 0
@@ -1004,25 +1025,24 @@ pub fn prune_pure_tests(profiles: &[TestRiskProfile]) -> PruneReport {
         if in_pollution {
             retained_pollution.insert(p.test_id.clone());
         }
-        if p.risk.is_intrinsically_pure() && !pollution_participants.contains(p.test_id.as_str()) {
+        if !is_unknown
+            && p.risk.is_intrinsically_pure()
+            && !pollution_participants.contains(p.test_id.as_str())
+        {
             pruned_pure.insert(p.test_id.clone());
         }
     }
 
-    let prune_ratio = if total_tests == 0 {
-        0.0
-    } else {
-        pruned_pure.len() as f64 / total_tests as f64
-    };
-
-    PruneReport {
+    let mut report = PruneReport {
         total_tests,
         pruned_pure_tests: pruned_pure.into_iter().collect(),
         retained_for_concurrency: retained_conc.into_iter().collect(),
         retained_for_order_pollution: retained_pollution.into_iter().collect(),
         pollution_edges,
-        prune_ratio,
-    }
+        prune_ratio: 0.0,
+    };
+    report.recompute_prune_ratio();
+    report
 }
 
 // ---------------------------------------------------------------------------
@@ -2076,6 +2096,26 @@ py_test(
             ThompsonBanditAllocator::eligible_arms_for_profile(&file_reader, true),
             vec![ProbeArm::TuscanOrder]
         );
+
+        let unknown_set = BTreeSet::from(["pure_unk".to_string()]);
+        let mixed_profiles = vec![
+            TestRiskProfile {
+                test_id: "pure_known".to_string(),
+                ..Default::default()
+            },
+            TestRiskProfile {
+                test_id: "pure_unk".to_string(),
+                ..Default::default()
+            },
+        ];
+        let mut excl_report = prune_pure_tests_excluding_unknown(&mixed_profiles, &unknown_set);
+        assert_eq!(excl_report.total_tests, 2);
+        assert_eq!(excl_report.pruned_pure_tests, vec!["pure_known".to_string()]);
+        assert!((excl_report.prune_ratio - 0.5).abs() < 1e-12);
+
+        excl_report.pruned_pure_tests.clear();
+        excl_report.recompute_prune_ratio();
+        assert!((excl_report.prune_ratio - 0.0).abs() < 1e-12);
     }
 
     #[test]

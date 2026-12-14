@@ -766,7 +766,7 @@ def test_worker_config_end_to_end_and_edge_cases(
     assert e2e_bp["forcedTid"] == 0
     assert e2e_bp["forcedApplied"] is True
 
-    # 2. Non-runnable forced_tid=999 at forced_step=1 -> does not crash, forcedApplied is False
+    # 2. Non-runnable forced_tid=999 at forced_step=1 -> does not crash, reports divergence & forcedApplied is False (I-PY-04)
     bad_tid_dir = tmp_path / "non_runnable_tid"
     res_bad_tid = _run_session(
         bad_tid_dir,
@@ -776,14 +776,14 @@ def test_worker_config_end_to_end_and_edge_cases(
         forced_tid=999,
         record_branch_points=True,
     )
-    assert res_bad_tid.status == "pass", res_bad_tid.failure
+    assert res_bad_tid.status == "divergence", res_bad_tid.failure
     bad_tid_bp = json.loads((bad_tid_dir / "branch_points.json").read_text(encoding="utf-8"))
     assert bad_tid_bp["schemaVersion"] == "rewind-branch-points/v1"
     assert bad_tid_bp["forcedStep"] == 1
     assert bad_tid_bp["forcedTid"] == 999
     assert bad_tid_bp["forcedApplied"] is False
 
-    # 3. forced_step=999999 beyond end -> does not crash, forcedApplied is False
+    # 3. forced_step=999999 beyond end -> does not crash, reports divergence & forcedApplied is False (I-PY-04)
     beyond_dir = tmp_path / "beyond_end"
     res_beyond = _run_session(
         beyond_dir,
@@ -793,7 +793,7 @@ def test_worker_config_end_to_end_and_edge_cases(
         forced_tid=0,
         record_branch_points=True,
     )
-    assert res_beyond.status == "pass", res_beyond.failure
+    assert res_beyond.status == "divergence", res_beyond.failure
     beyond_bp = json.loads((beyond_dir / "branch_points.json").read_text(encoding="utf-8"))
     assert beyond_bp["schemaVersion"] == "rewind-branch-points/v1"
     assert beyond_bp["forcedStep"] == 999999

@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::bytecode::TestClassInfo;
 use super::{
-    evaluate_quarantine_gate, prune_pure_tests, ArmStats, FlakeCandidate, ProbeArm, PruneReport,
-    RunEvidence, TestRiskProfile, ThompsonBanditAllocator,
+    evaluate_quarantine_gate, ArmStats, FlakeCandidate, ProbeArm, PruneReport, RunEvidence,
+    TestRiskProfile, ThompsonBanditAllocator,
 };
 use crate::capsule_v2::FlakeAxis;
 use crate::schema::{ClockEpoch, OutcomeBreakdown, OutcomeClass, PerturbationConfig, StrategyKind};
@@ -792,7 +792,6 @@ fn unit_specs(
         if members.len() < 2 {
             return Vec::new();
         }
-        let max_rows = cfg.seeds_per_probe.max(members.len()).min(16);
         let square = crate::tuscan::generate_tuscan_square(members.len());
         let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
         let mut orders: Vec<Vec<String>> = square
@@ -800,9 +799,7 @@ fn unit_specs(
             .map(|row| row.into_iter().map(|idx| members[idx].clone()).collect())
             .filter(|order: &Vec<String>| seen.insert(order.clone()))
             .collect();
-        if orders.len() > 1 {
-            orders.retain(|o| o != &members);
-        }
+        let max_rows = cfg.seeds_per_probe.max(orders.len()).min(16);
         orders.truncate(max_rows);
         let total = orders.len();
         return orders
@@ -1377,6 +1374,49 @@ impl Hunt<'_> {
         base_spec(module, targets, &self.env_of(module, &class))
     }
 
+    /// Constructs a counterfactual pass spec from a failing spec, preserving `module`, `targets`,
+    /// `seed`, and non-perturbed env while removing only the tested perturbation.
+    fn counterfactual_from_spec(&self, spec: &ProbeSpec, targets: Vec<String>) -> ProbeSpec {
+        let class = targets
+            .last()
+            .map(|t| class_of(t).to_string())
+            .unwrap_or_default();
+        let env = self.env_of(&spec.module, &class);
+        let (timezone, locale) = if spec.variant.starts_with("timezone=") {
+            (env.timezone, spec.locale.clone())
+        } else if spec.variant.starts_with("locale=") {
+            (spec.timezone.clone(), env.locale)
+        } else {
+            (spec.timezone.clone(), spec.locale.clone())
+        };
+        ProbeSpec {
+            module: spec.module.clone(),
+            targets,
+            seed: spec.seed,
+            strategy: None,
+            perturbations: PerturbationConfig::default(),
+            timezone,
+            locale,
+            variant: "baseline".to_string(),
+        }
+    }
+
+    /// Returns the cached passing baseline outcome ONLY if `pass_spec` matches the exact
+    /// baseline spec that produced it (including seed, env, and targets).
+    fn matching_baseline(&self, ci: Option<usize>, pass_spec: &ProbeSpec) -> Option<ProbeOutcome> {
+        let i = ci?;
+        let env = self.green[i].as_ref()?;
+        let base = base_spec(
+            &self.classes[i].module,
+            vec![self.classes[i].class_name.clone()],
+            env,
+        );
+        if *pass_spec != base {
+            return None;
+        }
+        self.baseline_out[i].clone().filter(|b| b.is_pass())
+    }
+
     /// Investigates a failing probe of a non-order arm. Returns `true` if anything was admitted.
     fn investigate_perturbation(
         &mut self,
@@ -1445,10 +1485,9 @@ impl Hunt<'_> {
                         );
                         return false;
                     }
-                    let pass_spec = self.unperturbed(&spec.module, spec.targets.clone());
-                    let pass = ci
-                        .and_then(|i| self.baseline_out[i].clone())
-                        .filter(|b| b.is_pass())
+                    let pass_spec = self.counterfactual_from_spec(spec, spec.targets.clone());
+                    let pass = self
+                        .matching_baseline(ci, &pass_spec)
                         .unwrap_or_else(|| self.verify_one(&pass_spec));
                     let witness = format!("{} seed={} (failing test not identified)", spec.variant, spec.seed);
                     return self.confirm(&key, arm, category, spec, out, &pass_spec, &pass, witness, None);
@@ -1547,8 +1586,7 @@ impl Hunt<'_> {
                         continue;
                     }
                     // Pass twin: the same single test without the perturbation, same seed.
-                    let mut ps = self.unperturbed(&ms.module, ms.targets.clone());
-                    ps.seed = ms.seed;
+                    let mut ps = self.counterfactual_from_spec(&ms, ms.targets.clone());
                     let mut po = self.verify_one(&ps);
                     if !po.is_pass() && category == FlakeCategory::Concurrency {
                         // The schedule is the perturbation: any passing schedule seed is a twin.
@@ -1573,11 +1611,10 @@ impl Hunt<'_> {
                     (ms, mo, ps, po)
                 }
                 None => {
-                    // Fails only in its class context: keep the class-level request.
-                    let ps = self.unperturbed(&spec.module, spec.targets.clone());
-                    let po = ci
-                        .and_then(|i| self.baseline_out[i].clone())
-                        .filter(|b| b.is_pass())
+                    // Fails only in its class context: keep the class-level request and failing seed.
+                    let ps = self.counterfactual_from_spec(spec, spec.targets.clone());
+                    let po = self
+                        .matching_baseline(ci, &ps)
                         .unwrap_or_else(|| self.verify_one(&ps));
                     (spec.clone(), out.clone(), ps, po)
                 }
@@ -2014,11 +2051,12 @@ pub fn run_hunt(
             p
         })
         .collect();
-    let mut prune_report = prune_pure_tests(&profiles);
-    // Unknown profiles are never pruned.
-    prune_report
-        .pruned_pure_tests
-        .retain(|t| !classes.iter().any(|c| c.class_name == *t && c.risk_unknown));
+    let unknown_tests: BTreeSet<String> = classes
+        .iter()
+        .filter(|c| c.risk_unknown)
+        .map(|c| c.class_name.clone())
+        .collect();
+    let prune_report = super::prune_pure_tests_excluding_unknown(&profiles, &unknown_tests);
     execution.pruned_pure = prune_report.pruned_pure_tests.clone();
 
     // ---- Probe loop -------------------------------------------------------------------
@@ -2826,24 +2864,36 @@ mod tests {
         }
         assert_eq!(pairs.len(), 12, "missing pairs: {pairs:?}");
 
-        // For 3 classes, identity [p.A, p.B, p.C] is skipped and the remaining 3 rows + baseline
-        // cover all 3 * 2 = 6 ordered adjacent pairs.
+        // For 3 classes, identity [p.A, p.B, p.C] is retained and all 4 Tuscan rows cover
+        // all 3 * 2 = 6 ordered adjacent pairs exclusively from executed specs.
         let classes_3 = classes[..3].to_vec();
         let green_3 = green[..3].to_vec();
         let specs_3 = unit_specs(&unit, &classes_3, &green_3, &cfg);
-        assert_eq!(specs_3.len(), 3);
+        assert_eq!(specs_3.len(), 4);
         let identity_3 = vec!["p.A".to_string(), "p.B".to_string(), "p.C".to_string()];
-        assert!(specs_3.iter().all(|s| s.targets != identity_3));
+        assert!(specs_3.iter().any(|s| s.targets == identity_3));
         let mut pairs_3 = BTreeSet::new();
-        for w in identity_3.windows(2) {
-            pairs_3.insert((w[0].clone(), w[1].clone()));
-        }
         for s in &specs_3 {
             for w in s.targets.windows(2) {
                 pairs_3.insert((w[0].clone(), w[1].clone()));
             }
         }
         assert_eq!(pairs_3.len(), 6);
+
+        // For 2 classes, identity [p.A, p.B] is also retained and both pairs are covered.
+        let classes_2 = classes[..2].to_vec();
+        let green_2 = green[..2].to_vec();
+        let specs_2 = unit_specs(&unit, &classes_2, &green_2, &cfg);
+        assert_eq!(specs_2.len(), 2);
+        let identity_2 = vec!["p.A".to_string(), "p.B".to_string()];
+        assert!(specs_2.iter().any(|s| s.targets == identity_2));
+        let mut pairs_2 = BTreeSet::new();
+        for s in &specs_2 {
+            for w in s.targets.windows(2) {
+                pairs_2.insert((w[0].clone(), w[1].clone()));
+            }
+        }
+        assert_eq!(pairs_2.len(), 2);
 
         // Large suites (> 16 classes) are capped at 16 rows.
         let classes_20: Vec<TestClassInfo> = (0..20)
@@ -3460,5 +3510,138 @@ mod tests {
             drained_ids,
             BTreeSet::from(["p.ManyFail#t1", "p.ManyFail#t2", "p.ManyFail#t3", "p.ManyFail#t4"])
         );
+    }
+
+    #[test]
+    fn i_stat_11_class_level_fallback_counterfactual_preserves_failing_seed() {
+        // Class passes at baseline seed=7 (both perturbed and unperturbed), passes at seed=8,
+        // and at seed=9 fails EVEN WITHOUT collection_shuffle (e.g. a seed-only failure, NOT a
+        // NonDex flake). Class-level fallback counterfactual MUST run at seed=9 (and fail),
+        // rather than reusing baseline_out from seed=7!
+        let classes = vec![class("p.SeedFallback", &["a", "b"], rng_risk())];
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|s: &ProbeSpec, _: &[String], _: usize| {
+                // Only class-level fails at seed=9 (method-level attribution passes so it falls back
+                // to the class-level counterfactual).
+                if s.seed == 9 && s.targets == vec!["p.SeedFallback".to_string()] {
+                    FakeResult::Fail(Vec::new())
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        );
+        let cfg = HuntConfig {
+            seeds_per_probe: 3, // tries seeds 7, 8, 9
+            ..cfg_with(&[ProbeArm::NonDexShuffle])
+        };
+        let r = run_hunt(&classes, &cfg, &mut fake);
+        assert!(
+            r.candidates.is_empty(),
+            "seed=9 unperturbed also fails, so NonDex must not be admitted using seed=7 baseline: {:?}",
+            r.candidates
+        );
+        assert!(
+            r.unconfirmed.iter().any(|u| u.reason.contains("no passing counterfactual")),
+            "{:?}",
+            r.unconfirmed
+        );
+        // Verify the counterfactual spec actually ran with seed=9 and collection_shuffle=false.
+        assert!(fake.log.iter().any(|s| {
+            s.seed == 9
+                && !s.perturbations.collection_shuffle
+                && s.targets == vec!["p.SeedFallback".to_string()]
+        }));
+
+        // Conversely, when seed=9 passes unperturbed and fails ONLY with collection_shuffle,
+        // the counterfactual must run with seed=9 (not baseline seed=7) and admit the flake!
+        let mut fake_valid = Fake::new(
+            &classes,
+            Box::new(|s: &ProbeSpec, _: &[String], _: usize| {
+                if s.seed == 9
+                    && s.perturbations.collection_shuffle
+                    && s.targets == vec!["p.SeedFallback".to_string()]
+                {
+                    FakeResult::Fail(vec!["p.SeedFallback#a".to_string()])
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        );
+        let r_valid = run_hunt(&classes, &cfg, &mut fake_valid);
+        assert_eq!(r_valid.candidates.len(), 1, "{:?}", r_valid.unconfirmed);
+        let pass_run_id = r_valid.candidates[0].pass_twin_run_id.as_ref().unwrap();
+        assert_ne!(pass_run_id, "run0001", "must not reuse baseline seed=7 run");
+        assert!(fake_valid.log.iter().any(|s| {
+            s.seed == 9
+                && !s.perturbations.collection_shuffle
+                && s.targets == vec!["p.SeedFallback".to_string()]
+        }));
+    }
+
+    #[test]
+    fn i_stat_16_tuscan_identity_order_exposes_cross_class_polluter() {
+        let static_risk = RiskVector {
+            static_writes: 1,
+            static_reads: 1,
+            ..RiskVector::default()
+        };
+        // 3 classes: p.B#m fails ONLY when immediately preceded by p.A#m, which for n=3 only
+        // occurs in the identity row [p.A, p.B, p.C] (or when [p.A, p.B] runs). Wait: in
+        // generate_tuscan_square(3): [0,1,2], [2,1,0], [1,2,0], [0,2,1] -> pair (0,1) ONLY
+        // appears in row 0 ([0,1,2]), the identity order!
+        let classes = vec![
+            class("p.A", &["m"], static_risk.clone()),
+            class("p.B", &["m"], static_risk.clone()),
+            class("p.C", &["m"], static_risk),
+        ];
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|_: &ProbeSpec, order: &[String], _: usize| {
+                let mut prev_a = false;
+                let mut failed = Vec::new();
+                for t in order {
+                    if prev_a && t == "p.B#m" {
+                        failed.push(t.clone());
+                    }
+                    prev_a = t == "p.A#m";
+                }
+                if failed.is_empty() {
+                    FakeResult::Pass
+                } else {
+                    FakeResult::Fail(failed)
+                }
+            }),
+        );
+        let r = run_hunt(&classes, &cfg_with(&[ProbeArm::TuscanOrder]), &mut fake);
+        assert_eq!(r.candidates.len(), 1, "{:?}", r.unconfirmed);
+        assert_eq!(r.candidates[0].test_id, "p.B#m");
+        assert_eq!(r.candidates[0].polluter.as_deref(), Some("p.A#m"));
+    }
+
+    #[test]
+    fn i_stat_23_and_17_risk_unknown_recomputes_prune_ratio_and_enables_probes() {
+        let mut unk = class("p.UnknownRisk", &["m1", "m2"], RiskVector::default());
+        unk.risk_unknown = true;
+        let known_pure = class("p.KnownPure", &["m"], RiskVector::default());
+        let classes = vec![unk, known_pure];
+
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|_: &ProbeSpec, _: &[String], _: usize| FakeResult::Pass),
+        );
+        let r = run_hunt(&classes, &HuntConfig::default(), &mut fake);
+        assert_eq!(r.prune_report.total_tests, 2);
+        assert_eq!(r.prune_report.pruned_pure_tests, vec!["p.KnownPure".to_string()]);
+        assert!((r.prune_report.prune_ratio - 0.5).abs() < 1e-12);
+        // p.UnknownRisk must be scheduled on schedule and clock probes despite zero static counters.
+        assert!(fake
+            .log
+            .iter()
+            .any(|s| s.targets == vec!["p.UnknownRisk".to_string()] && s.strategy == Some(StrategyKind::Conflict)));
+        assert!(fake
+            .log
+            .iter()
+            .any(|s| s.targets == vec!["p.UnknownRisk".to_string()] && s.perturbations.clock_chaos));
     }
 }

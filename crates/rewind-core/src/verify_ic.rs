@@ -48,6 +48,15 @@ pub struct CanonicalField {
     pub invisible_type_annotations: Vec<String>,
 }
 
+/// Canonicalized formal parameter entry from a JVMS `MethodParameters` attribute.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanonicalMethodParameter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub access_flags: u16,
+}
+
 /// Canonicalized representation of a JVM class method, independent of constant pool ordering.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +67,8 @@ pub struct CanonicalMethod {
     pub signature: Option<String>,
     pub exceptions: Vec<String>,
     pub canonical_code_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<CanonicalMethodParameter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visible_annotations: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -360,13 +371,50 @@ fn decode_mutf8(bytes: &[u8]) -> String {
     out
 }
 
+#[derive(Clone, Debug)]
+struct Mutf8String {
+    display: String,
+    raw: Vec<u8>,
+}
+
+impl Mutf8String {
+    fn from_mutf8(bytes: &[u8]) -> Self {
+        Self {
+            display: decode_mutf8(bytes),
+            raw: bytes.to_vec(),
+        }
+    }
+
+    fn is_lossless_display(&self) -> bool {
+        !self.raw.contains(&0)
+            && std::str::from_utf8(&self.raw).is_ok_and(|s| s == self.display)
+    }
+
+    fn canonical_debug(&self) -> String {
+        if self.is_lossless_display() {
+            format!("{:?}", self.display)
+        } else {
+            format!("mutf8:{}:{:?}", hex::encode(&self.raw), self.display)
+        }
+    }
+
+    fn hash_token(&self) -> String {
+        if self.is_lossless_display() {
+            self.display.clone()
+        } else {
+            // `\0` never appears when `is_lossless_display()` holds, so this cannot collide.
+            format!("\0mutf8:{}", hex::encode(&self.raw))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JVMS Constant Pool & Resolution
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 enum CpEntry {
-    Utf8(String),
+    Utf8(Mutf8String),
     Integer(i32),
     Float(u32),
     Long(i64),
@@ -403,7 +451,7 @@ impl ConstantPool {
                 1 => {
                     let len = cursor.read_u16()? as usize;
                     let bytes = cursor.read_bytes(len)?;
-                    CpEntry::Utf8(decode_mutf8(bytes))
+                    CpEntry::Utf8(Mutf8String::from_mutf8(bytes))
                 }
                 3 => CpEntry::Integer(cursor.read_i32()?),
                 4 => CpEntry::Float(cursor.read_u32()?),
@@ -447,11 +495,19 @@ impl ConstantPool {
             .ok_or_else(|| anyhow::anyhow!("constant pool index #{index} is empty or out of bounds"))
     }
 
-    fn resolve_utf8(&self, index: u16) -> Result<&str> {
+    fn resolve_utf8_entry(&self, index: u16) -> Result<&Mutf8String> {
         match self.get(index)? {
-            CpEntry::Utf8(s) => Ok(s.as_str()),
+            CpEntry::Utf8(s) => Ok(s),
             other => bail!("expected CONSTANT_Utf8 at #{index}, found {other:?}"),
         }
+    }
+
+    fn resolve_utf8(&self, index: u16) -> Result<&str> {
+        Ok(self.resolve_utf8_entry(index)?.display.as_str())
+    }
+
+    fn resolve_utf8_hash_token(&self, index: u16) -> Result<String> {
+        Ok(self.resolve_utf8_entry(index)?.hash_token())
     }
 
     fn resolve_class_name(&self, index: u16) -> Result<String> {
@@ -461,11 +517,18 @@ impl ConstantPool {
         }
     }
 
-    fn resolve_name_and_type(&self, index: u16) -> Result<(String, String)> {
+    fn resolve_class_hash_token(&self, index: u16) -> Result<String> {
+        match self.get(index)? {
+            CpEntry::Class(name_idx) => self.resolve_utf8_hash_token(*name_idx),
+            other => bail!("expected CONSTANT_Class at #{index}, found {other:?}"),
+        }
+    }
+
+    fn resolve_name_and_type_hash_tokens(&self, index: u16) -> Result<(String, String)> {
         match self.get(index)? {
             CpEntry::NameAndType(name_idx, desc_idx) => Ok((
-                self.resolve_utf8(*name_idx)?.to_string(),
-                self.resolve_utf8(*desc_idx)?.to_string(),
+                self.resolve_utf8_hash_token(*name_idx)?,
+                self.resolve_utf8_hash_token(*desc_idx)?,
             )),
             other => bail!("expected CONSTANT_NameAndType at #{index}, found {other:?}"),
         }
@@ -499,7 +562,7 @@ impl ConstantPool {
             bail!("constant pool resolution exceeded max depth at #{index}");
         }
         match self.get(index)? {
-            CpEntry::Utf8(s) => Ok(format!("Utf8:{s:?}")),
+            CpEntry::Utf8(s) => Ok(format!("Utf8:{}", s.canonical_debug())),
             CpEntry::Integer(v) => Ok(format!("Int:{v}")),
             CpEntry::Float(bits) => Ok(format!("Float:{:?}(0x{bits:08x})", f32::from_bits(*bits))),
             CpEntry::Long(v) => Ok(format!("Long:{v}")),
@@ -507,31 +570,31 @@ impl ConstantPool {
                 Ok(format!("Double:{:?}(0x{bits:016x})", f64::from_bits(*bits)))
             }
             CpEntry::Class(name_idx) => {
-                let name = self.resolve_utf8(*name_idx)?;
+                let name = self.resolve_utf8_hash_token(*name_idx)?;
                 Ok(format!("Class:{name}"))
             }
             CpEntry::StringRef(str_idx) => {
-                let s = self.resolve_utf8(*str_idx)?;
-                Ok(format!("Str:{s:?}"))
+                let s = self.resolve_utf8_entry(*str_idx)?;
+                Ok(format!("Str:{}", s.canonical_debug()))
             }
             CpEntry::Fieldref(class_idx, nat_idx) => {
-                let cls = self.resolve_class_name(*class_idx)?;
-                let (name, desc) = self.resolve_name_and_type(*nat_idx)?;
+                let cls = self.resolve_class_hash_token(*class_idx)?;
+                let (name, desc) = self.resolve_name_and_type_hash_tokens(*nat_idx)?;
                 Ok(format!("Fieldref:{cls}.{name}:{desc}"))
             }
             CpEntry::Methodref(class_idx, nat_idx) => {
-                let cls = self.resolve_class_name(*class_idx)?;
-                let (name, desc) = self.resolve_name_and_type(*nat_idx)?;
+                let cls = self.resolve_class_hash_token(*class_idx)?;
+                let (name, desc) = self.resolve_name_and_type_hash_tokens(*nat_idx)?;
                 Ok(format!("Methodref:{cls}.{name}:{desc}"))
             }
             CpEntry::InterfaceMethodref(class_idx, nat_idx) => {
-                let cls = self.resolve_class_name(*class_idx)?;
-                let (name, desc) = self.resolve_name_and_type(*nat_idx)?;
+                let cls = self.resolve_class_hash_token(*class_idx)?;
+                let (name, desc) = self.resolve_name_and_type_hash_tokens(*nat_idx)?;
                 Ok(format!("InterfaceMethodref:{cls}.{name}:{desc}"))
             }
             CpEntry::NameAndType(name_idx, desc_idx) => {
-                let name = self.resolve_utf8(*name_idx)?;
-                let desc = self.resolve_utf8(*desc_idx)?;
+                let name = self.resolve_utf8_hash_token(*name_idx)?;
+                let desc = self.resolve_utf8_hash_token(*desc_idx)?;
                 Ok(format!("NameAndType:{name}:{desc}"))
             }
             CpEntry::MethodHandle(kind, ref_idx) => {
@@ -540,38 +603,42 @@ impl ConstantPool {
                 Ok(format!("MethodHandle:{kind}:{target}"))
             }
             CpEntry::MethodType(desc_idx) => {
-                let desc = self.resolve_utf8(*desc_idx)?;
+                let desc = self.resolve_utf8_hash_token(*desc_idx)?;
                 Ok(format!("MethodType:{desc}"))
             }
             CpEntry::Dynamic(bsm_idx, nat_idx) => {
-                let (name, desc) = self.resolve_name_and_type(*nat_idx)?;
-                let bsm_tag = format_bsm_tag(*bsm_idx, bootstrap_methods);
+                let (name, desc) = self.resolve_name_and_type_hash_tokens(*nat_idx)?;
+                let bsm_tag = format_bsm_tag(*bsm_idx, bootstrap_methods)?;
                 Ok(format!("Dynamic:{bsm_tag}:{name}:{desc}"))
             }
             CpEntry::InvokeDynamic(bsm_idx, nat_idx) => {
-                let (name, desc) = self.resolve_name_and_type(*nat_idx)?;
-                let bsm_tag = format_bsm_tag(*bsm_idx, bootstrap_methods);
+                let (name, desc) = self.resolve_name_and_type_hash_tokens(*nat_idx)?;
+                let bsm_tag = format_bsm_tag(*bsm_idx, bootstrap_methods)?;
                 Ok(format!("InvokeDynamic:{bsm_tag}:{name}:{desc}"))
             }
             CpEntry::Module(name_idx) => {
-                let name = self.resolve_utf8(*name_idx)?;
+                let name = self.resolve_utf8_hash_token(*name_idx)?;
                 Ok(format!("Module:{name}"))
             }
             CpEntry::Package(name_idx) => {
-                let name = self.resolve_utf8(*name_idx)?;
+                let name = self.resolve_utf8_hash_token(*name_idx)?;
                 Ok(format!("Package:{name}"))
             }
         }
     }
 }
 
-fn format_bsm_tag(bsm_idx: u16, bootstrap_methods: Option<&[String]>) -> String {
-    if let Some(bsms) = bootstrap_methods {
-        if let Some(resolved) = bsms.get(bsm_idx as usize) {
-            return format!("[{resolved}]");
-        }
-    }
-    format!("#{bsm_idx}")
+fn format_bsm_tag(bsm_idx: u16, bootstrap_methods: Option<&[String]>) -> Result<String> {
+    let Some(bsms) = bootstrap_methods else {
+        bail!("bootstrap method index #{bsm_idx} referenced without BootstrapMethods context");
+    };
+    let Some(resolved) = bsms.get(bsm_idx as usize) else {
+        bail!(
+            "bootstrap method index #{bsm_idx} out of bounds (count={})",
+            bsms.len()
+        );
+    };
+    Ok(format!("[{resolved}]"))
 }
 
 // ---------------------------------------------------------------------------
@@ -593,13 +660,25 @@ struct RawExceptionHandler {
     catch_type_idx: u16,
 }
 
+struct RawField {
+    canonical: CanonicalField,
+    hash_name: String,
+    hash_descriptor: String,
+    hash_signature: Option<String>,
+}
+
 struct RawMethod {
     access_flags: u16,
     name: String,
     descriptor: String,
+    hash_name: String,
+    hash_descriptor: String,
     signature: Option<String>,
+    hash_signature: Option<String>,
     exceptions: Vec<String>,
     raw_code: Option<RawCodeAttr>,
+    parameters: Vec<CanonicalMethodParameter>,
+    parameter_hash_names: Vec<Option<String>>,
     visible_annotations: Vec<String>,
     invisible_annotations: Vec<String>,
     visible_parameter_annotations: Vec<Vec<String>>,
@@ -960,10 +1039,44 @@ fn parse_raw_code_attr(payload: &[u8], cp: &ConstantPool) -> Result<RawCodeAttr>
     })
 }
 
+fn feed_canonical_bci(
+    hasher: &mut Sha256,
+    bci_to_idx: &[Option<usize>],
+    bci: isize,
+    allow_end: bool,
+) {
+    let valid_insn = if bci >= 0 {
+        let u = bci as usize;
+        let limit = if allow_end {
+            bci_to_idx.len()
+        } else {
+            bci_to_idx.len().saturating_sub(1)
+        };
+        if u < limit {
+            bci_to_idx[u]
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    match valid_insn {
+        Some(insn_idx) => {
+            hasher.update([1u8]);
+            hasher.update((insn_idx as u32).to_be_bytes());
+        }
+        None => {
+            hasher.update([0u8]);
+            hasher.update((bci as i64).to_be_bytes());
+        }
+    }
+}
+
 fn feed_verification_type_info(
     hasher: &mut Sha256,
     cursor: &mut ClassCursor<'_>,
     cp: &ConstantPool,
+    bci_to_idx: &[Option<usize>],
 ) -> Result<()> {
     let tag = cursor.read_u8()?;
     hasher.update([tag]);
@@ -973,14 +1086,14 @@ fn feed_verification_type_info(
         // ITEM_Object: resolve CONSTANT_Class_info symbolically across CP reordering.
         7 => {
             let cp_idx = cursor.read_u16()?;
-            let cls_name = cp.resolve_class_name(cp_idx)?;
+            let cls_name = cp.resolve_class_hash_token(cp_idx)?;
             feed_str(hasher, &cls_name);
             Ok(())
         }
-        // ITEM_Uninitialized: u2 offset
+        // ITEM_Uninitialized: u2 BCI offset of the `new` instruction, canonicalized to instruction index.
         8 => {
             let offset = cursor.read_u16()?;
-            hasher.update(offset.to_be_bytes());
+            feed_canonical_bci(hasher, bci_to_idx, offset as isize, false);
             Ok(())
         }
         other => bail!("invalid StackMapTable verification_type_info tag {other}"),
@@ -991,52 +1104,56 @@ fn feed_canonical_stack_map_table(
     hasher: &mut Sha256,
     payload: &[u8],
     cp: &ConstantPool,
+    bci_to_idx: &[Option<usize>],
 ) -> Result<()> {
     let mut cursor = ClassCursor::new(payload);
     let num_entries = cursor.read_u16()?;
     hasher.update(num_entries.to_be_bytes());
+    let mut prev_bci: Option<isize> = None;
     for _ in 0..num_entries {
         let frame_type = cursor.read_u8()?;
-        hasher.update([frame_type]);
+        let (canonical_kind, offset_delta) = match frame_type {
+            0..=63 => (0u8, u16::from(frame_type)),
+            64..=127 => (1u8, u16::from(frame_type - 64)),
+            128..=246 => bail!("reserved StackMapTable frame_type {frame_type}"),
+            247 => (1u8, cursor.read_u16()?),
+            248..=250 => (frame_type, cursor.read_u16()?),
+            251 => (0u8, cursor.read_u16()?),
+            252..=254 => (frame_type, cursor.read_u16()?),
+            255 => (255u8, cursor.read_u16()?),
+        };
+        let frame_bci = match prev_bci {
+            None => offset_delta as isize,
+            Some(prev) => prev + 1 + offset_delta as isize,
+        };
+        prev_bci = Some(frame_bci);
+        hasher.update([canonical_kind]);
+        feed_canonical_bci(hasher, bci_to_idx, frame_bci, false);
+
         match frame_type {
-            0..=63 => {}
-            64..=127 => {
-                feed_verification_type_info(hasher, &mut cursor, cp)?;
-            }
-            128..=246 => {
-                bail!("reserved StackMapTable frame_type {frame_type}");
-            }
-            247 => {
-                let offset_delta = cursor.read_u16()?;
-                hasher.update(offset_delta.to_be_bytes());
-                feed_verification_type_info(hasher, &mut cursor, cp)?;
-            }
-            248..=251 => {
-                let offset_delta = cursor.read_u16()?;
-                hasher.update(offset_delta.to_be_bytes());
+            0..=63 | 248..=251 => {}
+            64..=127 | 247 => {
+                feed_verification_type_info(hasher, &mut cursor, cp, bci_to_idx)?;
             }
             252..=254 => {
-                let offset_delta = cursor.read_u16()?;
-                hasher.update(offset_delta.to_be_bytes());
                 let k = usize::from(frame_type - 251);
                 for _ in 0..k {
-                    feed_verification_type_info(hasher, &mut cursor, cp)?;
+                    feed_verification_type_info(hasher, &mut cursor, cp, bci_to_idx)?;
                 }
             }
             255 => {
-                let offset_delta = cursor.read_u16()?;
-                hasher.update(offset_delta.to_be_bytes());
                 let num_locals = cursor.read_u16()?;
                 hasher.update(num_locals.to_be_bytes());
                 for _ in 0..num_locals {
-                    feed_verification_type_info(hasher, &mut cursor, cp)?;
+                    feed_verification_type_info(hasher, &mut cursor, cp, bci_to_idx)?;
                 }
                 let num_stack = cursor.read_u16()?;
                 hasher.update(num_stack.to_be_bytes());
                 for _ in 0..num_stack {
-                    feed_verification_type_info(hasher, &mut cursor, cp)?;
+                    feed_verification_type_info(hasher, &mut cursor, cp, bci_to_idx)?;
                 }
             }
+            128..=246 => unreachable!(),
         }
     }
     if cursor.remaining() != 0 {
@@ -1048,30 +1165,44 @@ fn feed_canonical_stack_map_table(
     Ok(())
 }
 
-fn canonicalize_code(
-    raw: &RawCodeAttr,
-    cp: &ConstantPool,
-    bootstrap_methods: &[String],
-) -> Result<String> {
-    let mut hasher = Sha256::new();
-    hasher.update(b"rewind-canonical-code-v1\0");
-    hasher.update(raw.max_stack.to_be_bytes());
-    hasher.update(raw.max_locals.to_be_bytes());
+enum DecodedInsnKind {
+    NoOperand,
+    OneByte(u8),
+    TwoBytes([u8; 2]),
+    CpIndex(u16),
+    CpInvokeTail(u16, [u8; 2]),
+    MultiANewArray(u16, u8),
+    Branch(isize),
+    TableSwitch {
+        default_bci: isize,
+        low: i32,
+        high: i32,
+        targets: Vec<isize>,
+    },
+    LookupSwitch {
+        default_bci: isize,
+        pairs: Vec<(i32, isize)>,
+    },
+    Wide {
+        sub: u8,
+        operands: Vec<u8>,
+    },
+}
 
-    let code = &raw.code;
+struct DecodedInsn {
+    canonical_op: u8,
+    kind: DecodedInsnKind,
+}
+
+fn parse_code_instructions(code: &[u8]) -> Result<(Vec<DecodedInsn>, Vec<Option<usize>>)> {
+    let mut insns = Vec::new();
+    let mut bci_to_idx = vec![None; code.len() + 1];
     let mut pc = 0usize;
-    let bsm_slice = if bootstrap_methods.is_empty() {
-        None
-    } else {
-        Some(bootstrap_methods)
-    };
 
     while pc < code.len() {
+        bci_to_idx[pc] = Some(insns.len());
         let op = code[pc];
-        // Normalize semantically identical `ldc` (0x12) and `ldc_w` (0x13) so CP index growth past 255 causes zero false positives.
-        let canonical_op = if op == 0x13 { 0x12 } else { op };
-        hasher.update([canonical_op]);
-        match op {
+        let (canonical_op, kind, next_pc) = match op {
             // 1-byte zero-operand opcodes
             0x00..=0x0f
             | 0x1a..=0x35
@@ -1084,28 +1215,23 @@ fn canonicalize_code(
             | 0xc3
             | 0xca
             | 0xfe
-            | 0xff => {
-                pc += 1;
-            }
+            | 0xff => (op, DecodedInsnKind::NoOperand, pc + 1),
             // 2-byte non-CP opcodes: bipush, iload..aload, istore..astore, ret, newarray
             0x10 | 0x15..=0x19 | 0x36..=0x3a | 0xa9 | 0xbc => {
                 let operand = *code
                     .get(pc + 1)
                     .ok_or_else(|| anyhow::anyhow!("truncated opcode 0x{op:02x} at pc {pc}"))?;
-                hasher.update([operand]);
-                pc += 2;
+                (op, DecodedInsnKind::OneByte(operand), pc + 2)
             }
-            // ldc (u8 CP index)
+            // ldc (u8 CP index) -> normalized to 0x12
             0x12 => {
                 let idx = *code
                     .get(pc + 1)
                     .ok_or_else(|| anyhow::anyhow!("truncated ldc at pc {pc}"))?;
-                let resolved = cp.resolve_canonical(idx as u16, bsm_slice)?;
-                feed_str(&mut hasher, &resolved);
-                pc += 2;
+                (0x12, DecodedInsnKind::CpIndex(u16::from(idx)), pc + 2)
             }
             // 3-byte u16 CP-referencing opcodes:
-            // ldc_w, ldc2_w, getstatic, putstatic, getfield, putfield,
+            // ldc_w (normalized to 0x12), ldc2_w, getstatic, putstatic, getfield, putfield,
             // invokevirtual, invokespecial, invokestatic, new, anewarray, checkcast, instanceof
             0x13 | 0x14 | 0xb2..=0xb8 | 0xbb | 0xbd | 0xc0 | 0xc1 => {
                 let hi = *code
@@ -1114,19 +1240,34 @@ fn canonicalize_code(
                 let lo = *code
                     .get(pc + 2)
                     .ok_or_else(|| anyhow::anyhow!("truncated CP opcode 0x{op:02x} at pc {pc}"))?;
-                let idx = u16::from_be_bytes([hi, lo]);
-                let resolved = cp.resolve_canonical(idx, bsm_slice)?;
-                feed_str(&mut hasher, &resolved);
-                pc += 3;
+                let canonical_op = if op == 0x13 { 0x12 } else { op };
+                (
+                    canonical_op,
+                    DecodedInsnKind::CpIndex(u16::from_be_bytes([hi, lo])),
+                    pc + 3,
+                )
             }
-            // 3-byte non-CP opcodes: sipush, iinc, if*, goto, jsr, ifnull, ifnonnull
-            0x11 | 0x84 | 0x99..=0xa8 | 0xc6 | 0xc7 => {
+            // 3-byte non-branch, non-CP opcodes: sipush, iinc
+            0x11 | 0x84 => {
                 let end = pc + 3;
                 if end > code.len() {
                     bail!("truncated 3-byte opcode 0x{op:02x} at pc {pc}");
                 }
-                hasher.update(&code[pc + 1..end]);
-                pc = end;
+                (
+                    op,
+                    DecodedInsnKind::TwoBytes([code[pc + 1], code[pc + 2]]),
+                    end,
+                )
+            }
+            // 3-byte branch opcodes: if*, goto, jsr, ifnull, ifnonnull
+            0x99..=0xa8 | 0xc6 | 0xc7 => {
+                let end = pc + 3;
+                if end > code.len() {
+                    bail!("truncated branch opcode 0x{op:02x} at pc {pc}");
+                }
+                let offset = i16::from_be_bytes([code[pc + 1], code[pc + 2]]);
+                let target_bci = pc as isize + isize::from(offset);
+                (op, DecodedInsnKind::Branch(target_bci), end)
             }
             // invokeinterface & invokedynamic (u16 CP index + 2 trailing bytes)
             0xb9 | 0xba => {
@@ -1135,10 +1276,11 @@ fn canonicalize_code(
                     bail!("truncated 5-byte invoke opcode 0x{op:02x} at pc {pc}");
                 }
                 let idx = u16::from_be_bytes([code[pc + 1], code[pc + 2]]);
-                let resolved = cp.resolve_canonical(idx, bsm_slice)?;
-                feed_str(&mut hasher, &resolved);
-                hasher.update(&code[pc + 3..end]);
-                pc = end;
+                (
+                    op,
+                    DecodedInsnKind::CpInvokeTail(idx, [code[pc + 3], code[pc + 4]]),
+                    end,
+                )
             }
             // multianewarray (u16 CP index + u8 dimensions)
             0xc5 => {
@@ -1147,19 +1289,19 @@ fn canonicalize_code(
                     bail!("truncated multianewarray at pc {pc}");
                 }
                 let idx = u16::from_be_bytes([code[pc + 1], code[pc + 2]]);
-                let resolved = cp.resolve_canonical(idx, bsm_slice)?;
-                feed_str(&mut hasher, &resolved);
-                hasher.update([code[pc + 3]]);
-                pc = end;
+                (op, DecodedInsnKind::MultiANewArray(idx, code[pc + 3]), end)
             }
-            // goto_w, jsr_w (5 bytes)
+            // goto_w, jsr_w (5 bytes; normalized to goto/jsr with canonical instruction target)
             0xc8 | 0xc9 => {
                 let end = pc + 5;
                 if end > code.len() {
                     bail!("truncated wide branch opcode 0x{op:02x} at pc {pc}");
                 }
-                hasher.update(&code[pc + 1..end]);
-                pc = end;
+                let offset =
+                    i32::from_be_bytes([code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4]]);
+                let target_bci = pc as isize + offset as isize;
+                let canonical_op = if op == 0xc8 { 0xa7 } else { 0xa8 };
+                (canonical_op, DecodedInsnKind::Branch(target_bci), end)
             }
             // tableswitch
             0xaa => {
@@ -1168,7 +1310,12 @@ fn canonicalize_code(
                 if base + 12 > code.len() {
                     bail!("truncated tableswitch header at pc {pc}");
                 }
-                let default_bytes = &code[base..base + 4];
+                let default_off = i32::from_be_bytes([
+                    code[base],
+                    code[base + 1],
+                    code[base + 2],
+                    code[base + 3],
+                ]);
                 let low = i32::from_be_bytes([
                     code[base + 4],
                     code[base + 5],
@@ -1195,11 +1342,27 @@ fn canonicalize_code(
                 if end > code.len() {
                     bail!("truncated tableswitch jump table at pc {pc}");
                 }
-                hasher.update(default_bytes);
-                hasher.update(low.to_be_bytes());
-                hasher.update(high.to_be_bytes());
-                hasher.update(&code[base + 12..end]);
-                pc = end;
+                let mut targets = Vec::with_capacity(count);
+                for i in 0..count {
+                    let off_start = base + 12 + i * 4;
+                    let off = i32::from_be_bytes([
+                        code[off_start],
+                        code[off_start + 1],
+                        code[off_start + 2],
+                        code[off_start + 3],
+                    ]);
+                    targets.push(pc as isize + off as isize);
+                }
+                (
+                    op,
+                    DecodedInsnKind::TableSwitch {
+                        default_bci: pc as isize + default_off as isize,
+                        low,
+                        high,
+                        targets,
+                    },
+                    end,
+                )
             }
             // lookupswitch
             0xab => {
@@ -1208,7 +1371,12 @@ fn canonicalize_code(
                 if base + 8 > code.len() {
                     bail!("truncated lookupswitch header at pc {pc}");
                 }
-                let default_bytes = &code[base..base + 4];
+                let default_off = i32::from_be_bytes([
+                    code[base],
+                    code[base + 1],
+                    code[base + 2],
+                    code[base + 3],
+                ]);
                 let npairs = i32::from_be_bytes([
                     code[base + 4],
                     code[base + 5],
@@ -1228,17 +1396,37 @@ fn canonicalize_code(
                 if end > code.len() {
                     bail!("truncated lookupswitch pairs at pc {pc}");
                 }
-                hasher.update(default_bytes);
-                hasher.update(npairs.to_be_bytes());
-                hasher.update(&code[base + 8..end]);
-                pc = end;
+                let mut pairs = Vec::with_capacity(npairs as usize);
+                for i in 0..(npairs as usize) {
+                    let p_start = base + 8 + i * 8;
+                    let key = i32::from_be_bytes([
+                        code[p_start],
+                        code[p_start + 1],
+                        code[p_start + 2],
+                        code[p_start + 3],
+                    ]);
+                    let off = i32::from_be_bytes([
+                        code[p_start + 4],
+                        code[p_start + 5],
+                        code[p_start + 6],
+                        code[p_start + 7],
+                    ]);
+                    pairs.push((key, pc as isize + off as isize));
+                }
+                (
+                    op,
+                    DecodedInsnKind::LookupSwitch {
+                        default_bci: pc as isize + default_off as isize,
+                        pairs,
+                    },
+                    end,
+                )
             }
             // wide
             0xc4 => {
                 let sub = *code
                     .get(pc + 1)
                     .ok_or_else(|| anyhow::anyhow!("truncated wide opcode at pc {pc}"))?;
-                hasher.update([sub]);
                 let len = match sub {
                     0x84 => 6,
                     0x15..=0x19 | 0x36..=0x3a | 0xa9 => 4,
@@ -1248,22 +1436,97 @@ fn canonicalize_code(
                 if end > code.len() {
                     bail!("truncated wide instruction at pc {pc}");
                 }
-                hasher.update(&code[pc + 2..end]);
-                pc = end;
+                (
+                    op,
+                    DecodedInsnKind::Wide {
+                        sub,
+                        operands: code[pc + 2..end].to_vec(),
+                    },
+                    end,
+                )
             }
             other => bail!("unassigned JVMS opcode 0x{other:02x} at pc {pc}"),
+        };
+        insns.push(DecodedInsn { canonical_op, kind });
+        pc = next_pc;
+    }
+
+    bci_to_idx[code.len()] = Some(insns.len());
+    Ok((insns, bci_to_idx))
+}
+
+fn canonicalize_code(
+    raw: &RawCodeAttr,
+    cp: &ConstantPool,
+    bootstrap_methods: &[String],
+) -> Result<String> {
+    let (insns, bci_to_idx) = parse_code_instructions(&raw.code)?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"rewind-canonical-code-v1\0");
+    hasher.update(raw.max_stack.to_be_bytes());
+    hasher.update(raw.max_locals.to_be_bytes());
+
+    for insn in &insns {
+        hasher.update([insn.canonical_op]);
+        match &insn.kind {
+            DecodedInsnKind::NoOperand => {}
+            DecodedInsnKind::OneByte(b) => hasher.update([*b]),
+            DecodedInsnKind::TwoBytes(bs) => hasher.update(bs),
+            DecodedInsnKind::CpIndex(idx) => {
+                let resolved = cp.resolve_canonical(*idx, Some(bootstrap_methods))?;
+                feed_str(&mut hasher, &resolved);
+            }
+            DecodedInsnKind::CpInvokeTail(idx, tail) => {
+                let resolved = cp.resolve_canonical(*idx, Some(bootstrap_methods))?;
+                feed_str(&mut hasher, &resolved);
+                hasher.update(tail);
+            }
+            DecodedInsnKind::MultiANewArray(idx, dims) => {
+                let resolved = cp.resolve_canonical(*idx, Some(bootstrap_methods))?;
+                feed_str(&mut hasher, &resolved);
+                hasher.update([*dims]);
+            }
+            DecodedInsnKind::Branch(target_bci) => {
+                feed_canonical_bci(&mut hasher, &bci_to_idx, *target_bci, false);
+            }
+            DecodedInsnKind::TableSwitch {
+                default_bci,
+                low,
+                high,
+                targets,
+            } => {
+                feed_canonical_bci(&mut hasher, &bci_to_idx, *default_bci, false);
+                hasher.update(low.to_be_bytes());
+                hasher.update(high.to_be_bytes());
+                for target in targets {
+                    feed_canonical_bci(&mut hasher, &bci_to_idx, *target, false);
+                }
+            }
+            DecodedInsnKind::LookupSwitch { default_bci, pairs } => {
+                feed_canonical_bci(&mut hasher, &bci_to_idx, *default_bci, false);
+                hasher.update((pairs.len() as i32).to_be_bytes());
+                for (key, target) in pairs {
+                    hasher.update(key.to_be_bytes());
+                    feed_canonical_bci(&mut hasher, &bci_to_idx, *target, false);
+                }
+            }
+            DecodedInsnKind::Wide { sub, operands } => {
+                hasher.update([*sub]);
+                hasher.update(operands);
+            }
         }
     }
 
     hasher.update((raw.exception_table.len() as u32).to_be_bytes());
     for handler in &raw.exception_table {
-        hasher.update(handler.start_pc.to_be_bytes());
-        hasher.update(handler.end_pc.to_be_bytes());
-        hasher.update(handler.handler_pc.to_be_bytes());
+        feed_canonical_bci(&mut hasher, &bci_to_idx, handler.start_pc as isize, false);
+        feed_canonical_bci(&mut hasher, &bci_to_idx, handler.end_pc as isize, true);
+        feed_canonical_bci(&mut hasher, &bci_to_idx, handler.handler_pc as isize, false);
         let catch_name = if handler.catch_type_idx == 0 {
             "<any>".to_string()
         } else {
-            cp.resolve_class_name(handler.catch_type_idx)?
+            cp.resolve_class_hash_token(handler.catch_type_idx)?
         };
         feed_str(&mut hasher, &catch_name);
     }
@@ -1272,7 +1535,7 @@ fn canonicalize_code(
         None => hasher.update([0]),
         Some(smt_bytes) => {
             hasher.update([1]);
-            feed_canonical_stack_map_table(&mut hasher, smt_bytes, cp)?;
+            feed_canonical_stack_map_table(&mut hasher, smt_bytes, cp, &bci_to_idx)?;
         }
     }
 
@@ -1509,20 +1772,142 @@ fn parse_class_attributes(
     Ok(attrs)
 }
 
+struct BootstrapMethodResolver<'a> {
+    cp: &'a ConstantPool,
+    raw_bsms: &'a [RawBootstrapMethod],
+    memo: Vec<Option<(String, usize)>>,
+    visiting_bsm: Vec<bool>,
+    visiting_cp: Vec<bool>,
+}
+
+impl<'a> BootstrapMethodResolver<'a> {
+    fn new(cp: &'a ConstantPool, raw_bsms: &'a [RawBootstrapMethod]) -> Self {
+        Self {
+            cp,
+            raw_bsms,
+            memo: vec![None; raw_bsms.len()],
+            visiting_bsm: vec![false; raw_bsms.len()],
+            visiting_cp: vec![false; cp.entries.len()],
+        }
+    }
+
+    fn resolve_bsm(&mut self, bsm_idx: usize, depth: usize) -> Result<(String, usize)> {
+        let Some(bsm) = self.raw_bsms.get(bsm_idx) else {
+            bail!(
+                "bootstrap method index #{bsm_idx} out of bounds (count={})",
+                self.raw_bsms.len()
+            );
+        };
+        if let Some((cached, sub_depth)) = &self.memo[bsm_idx] {
+            if depth + *sub_depth > MAX_CP_RESOLVE_DEPTH {
+                bail!("bootstrap method resolution exceeded max depth at #{bsm_idx}");
+            }
+            return Ok((cached.clone(), *sub_depth));
+        }
+        if self.visiting_bsm[bsm_idx] {
+            bail!("cyclic BootstrapMethods reference at index #{bsm_idx}");
+        }
+        if depth > MAX_CP_RESOLVE_DEPTH {
+            bail!("bootstrap method resolution exceeded max depth at #{bsm_idx}");
+        }
+
+        self.visiting_bsm[bsm_idx] = true;
+        let result = (|| -> Result<(String, usize)> {
+            let (handle, h_depth) = self.resolve_cp(bsm.method_handle_idx, depth + 1)?;
+            let mut max_child_depth = h_depth;
+            let mut args = Vec::with_capacity(bsm.arg_indices.len());
+            for &arg_idx in &bsm.arg_indices {
+                let (arg_str, a_depth) = self.resolve_cp(arg_idx, depth + 1)?;
+                max_child_depth = max_child_depth.max(a_depth);
+                args.push(arg_str);
+            }
+            Ok((format!("{handle}({})", args.join(",")), 1 + max_child_depth))
+        })();
+        self.visiting_bsm[bsm_idx] = false;
+
+        let (resolved, sub_depth) = result?;
+        self.memo[bsm_idx] = Some((resolved.clone(), sub_depth));
+        Ok((resolved, sub_depth))
+    }
+
+    fn resolve_cp(&mut self, cp_idx: u16, depth: usize) -> Result<(String, usize)> {
+        if depth > MAX_CP_RESOLVE_DEPTH {
+            bail!("constant pool resolution exceeded max depth at #{cp_idx}");
+        }
+        let _ = self.cp.get(cp_idx)?;
+        let cp_usize = usize::from(cp_idx);
+        if self.visiting_cp[cp_usize] {
+            bail!("cyclic constant pool reference at #{cp_idx}");
+        }
+        self.visiting_cp[cp_usize] = true;
+        let result = match self.cp.get(cp_idx)? {
+            CpEntry::Dynamic(bsm_idx, nat_idx) => {
+                let (name, desc) = self.cp.resolve_name_and_type_hash_tokens(*nat_idx)?;
+                let (resolved_bsm, bsm_depth) =
+                    self.resolve_bsm(usize::from(*bsm_idx), depth + 1)?;
+                Ok((format!("Dynamic:[{resolved_bsm}]:{name}:{desc}"), 1 + bsm_depth))
+            }
+            CpEntry::InvokeDynamic(bsm_idx, nat_idx) => {
+                let (name, desc) = self.cp.resolve_name_and_type_hash_tokens(*nat_idx)?;
+                let (resolved_bsm, bsm_depth) =
+                    self.resolve_bsm(usize::from(*bsm_idx), depth + 1)?;
+                Ok((
+                    format!("InvokeDynamic:[{resolved_bsm}]:{name}:{desc}"),
+                    1 + bsm_depth,
+                ))
+            }
+            CpEntry::MethodHandle(kind, ref_idx) => {
+                let (target, t_depth) = self.resolve_cp(*ref_idx, depth + 1)?;
+                Ok((format!("MethodHandle:{kind}:{target}"), 1 + t_depth))
+            }
+            _ => Ok((self.cp.resolve_canonical_depth(cp_idx, None, depth)?, 0)),
+        };
+        self.visiting_cp[cp_usize] = false;
+        result
+    }
+}
+
 fn resolve_bootstrap_methods(
     raw_bsms: &[RawBootstrapMethod],
     cp: &ConstantPool,
 ) -> Result<Vec<String>> {
+    let mut resolver = BootstrapMethodResolver::new(cp, raw_bsms);
     let mut resolved = Vec::with_capacity(raw_bsms.len());
-    for bsm in raw_bsms {
-        let handle = cp.resolve_canonical(bsm.method_handle_idx, None)?;
-        let mut args = Vec::with_capacity(bsm.arg_indices.len());
-        for &arg_idx in &bsm.arg_indices {
-            args.push(cp.resolve_canonical(arg_idx, None)?);
-        }
-        resolved.push(format!("{handle}({})", args.join(",")));
+    for idx in 0..raw_bsms.len() {
+        resolved.push(resolver.resolve_bsm(idx, 0)?.0);
     }
     Ok(resolved)
+}
+
+fn parse_method_parameters_attr(
+    payload: &[u8],
+    cp: &ConstantPool,
+) -> Result<(Vec<CanonicalMethodParameter>, Vec<Option<String>>)> {
+    let mut cursor = ClassCursor::new(payload);
+    let count = cursor.read_u8()? as usize;
+    let mut params = Vec::with_capacity(count);
+    let mut hash_names = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name_idx = cursor.read_u16()?;
+        let access_flags = cursor.read_u16()?;
+        let (name, hash_name) = if name_idx == 0 {
+            (None, None)
+        } else {
+            (
+                Some(cp.resolve_utf8(name_idx)?.to_string()),
+                Some(cp.resolve_utf8_hash_token(name_idx)?),
+            )
+        };
+        params.push(CanonicalMethodParameter { name, access_flags });
+        hash_names.push(hash_name);
+    }
+    if cursor.remaining() != 0 {
+        bail!(
+            "trailing {} byte(s) in MethodParameters attribute",
+            cursor.remaining()
+        );
+    }
+    Ok((params, hash_names))
 }
 
 /// Parse a JVM `.class` byte buffer into a canonical, index-independent ABI & bytecode fingerprint.
@@ -1541,30 +1926,41 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
     let access_flags = cursor.read_u16()?;
     let this_class_idx = cursor.read_u16()?;
     let class_name = cp.resolve_class_name(this_class_idx)?;
+    let hash_class_name = cp.resolve_class_hash_token(this_class_idx)?;
 
     let super_class_idx = cursor.read_u16()?;
-    let super_class = if super_class_idx == 0 {
-        None
+    let (super_class, hash_super_class) = if super_class_idx == 0 {
+        (None, None)
     } else {
-        Some(cp.resolve_class_name(super_class_idx)?)
+        (
+            Some(cp.resolve_class_name(super_class_idx)?),
+            Some(cp.resolve_class_hash_token(super_class_idx)?),
+        )
     };
 
     let interfaces_count = cursor.read_u16()? as usize;
     let mut interfaces = Vec::with_capacity(interfaces_count);
+    let mut hash_interfaces = Vec::with_capacity(interfaces_count);
     for _ in 0..interfaces_count {
         let iface_idx = cursor.read_u16()?;
         interfaces.push(cp.resolve_class_name(iface_idx)?);
+        hash_interfaces.push(cp.resolve_class_hash_token(iface_idx)?);
     }
 
     // Parse fields.
     let fields_count = cursor.read_u16()? as usize;
-    let mut fields = Vec::with_capacity(fields_count);
+    let mut raw_fields = Vec::with_capacity(fields_count);
     for _ in 0..fields_count {
         let field_flags = cursor.read_u16()?;
-        let name = cp.resolve_utf8(cursor.read_u16()?)?.to_string();
-        let descriptor = cp.resolve_utf8(cursor.read_u16()?)?.to_string();
+        let name_idx = cursor.read_u16()?;
+        let desc_idx = cursor.read_u16()?;
+        let name = cp.resolve_utf8(name_idx)?.to_string();
+        let descriptor = cp.resolve_utf8(desc_idx)?.to_string();
+        let hash_name = cp.resolve_utf8_hash_token(name_idx)?;
+        let hash_descriptor = cp.resolve_utf8_hash_token(desc_idx)?;
         let attr_count = cursor.read_u16()? as usize;
         let mut signature: Option<String> = None;
+        let mut hash_signature: Option<String> = None;
         let mut constant_value: Option<String> = None;
         let mut visible_annotations = Vec::new();
         let mut invisible_annotations = Vec::new();
@@ -1581,6 +1977,7 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
                     }
                     let idx = u16::from_be_bytes([payload[0], payload[1]]);
                     signature = Some(cp.resolve_utf8(idx)?.to_string());
+                    hash_signature = Some(cp.resolve_utf8_hash_token(idx)?);
                 }
                 "ConstantValue" => {
                     if payload.len() != 2 {
@@ -1608,31 +2005,49 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
                 _ => {}
             }
         }
-        fields.push(CanonicalField {
-            name,
-            descriptor,
-            access_flags: field_flags,
-            signature,
-            constant_value,
-            visible_annotations,
-            invisible_annotations,
-            visible_type_annotations,
-            invisible_type_annotations,
+        raw_fields.push(RawField {
+            canonical: CanonicalField {
+                name,
+                descriptor,
+                access_flags: field_flags,
+                signature,
+                constant_value,
+                visible_annotations,
+                invisible_annotations,
+                visible_type_annotations,
+                invisible_type_annotations,
+            },
+            hash_name,
+            hash_descriptor,
+            hash_signature,
         });
     }
-    fields.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.descriptor.cmp(&b.descriptor)));
+    raw_fields.sort_by(|a, b| {
+        a.canonical
+            .name
+            .cmp(&b.canonical.name)
+            .then_with(|| a.canonical.descriptor.cmp(&b.canonical.descriptor))
+            .then_with(|| a.hash_name.cmp(&b.hash_name))
+            .then_with(|| a.hash_descriptor.cmp(&b.hash_descriptor))
+    });
 
     // Parse methods (deferring Code canonicalization until BootstrapMethods is read).
     let methods_count = cursor.read_u16()? as usize;
     let mut raw_methods = Vec::with_capacity(methods_count);
     for _ in 0..methods_count {
         let method_flags = cursor.read_u16()?;
-        let name = cp.resolve_utf8(cursor.read_u16()?)?.to_string();
-        let descriptor = cp.resolve_utf8(cursor.read_u16()?)?.to_string();
+        let name_idx = cursor.read_u16()?;
+        let desc_idx = cursor.read_u16()?;
+        let name = cp.resolve_utf8(name_idx)?.to_string();
+        let descriptor = cp.resolve_utf8(desc_idx)?.to_string();
+        let hash_name = cp.resolve_utf8_hash_token(name_idx)?;
+        let hash_descriptor = cp.resolve_utf8_hash_token(desc_idx)?;
         let attr_count = cursor.read_u16()? as usize;
         let mut signature: Option<String> = None;
+        let mut hash_signature: Option<String> = None;
         let mut exceptions = Vec::new();
         let mut raw_code: Option<RawCodeAttr> = None;
+        let mut parameters: Option<(Vec<CanonicalMethodParameter>, Vec<Option<String>>)> = None;
         let mut visible_annotations = Vec::new();
         let mut invisible_annotations = Vec::new();
         let mut visible_parameter_annotations = Vec::new();
@@ -1651,6 +2066,7 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
                     }
                     let idx = u16::from_be_bytes([payload[0], payload[1]]);
                     signature = Some(cp.resolve_utf8(idx)?.to_string());
+                    hash_signature = Some(cp.resolve_utf8_hash_token(idx)?);
                 }
                 "Exceptions" => {
                     let mut ac = ClassCursor::new(payload);
@@ -1663,6 +2079,12 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
                 }
                 "Code" => {
                     raw_code = Some(parse_raw_code_attr(payload, &cp)?);
+                }
+                "MethodParameters" => {
+                    if parameters.is_some() {
+                        bail!("duplicate MethodParameters attribute on method '{name}{descriptor}'");
+                    }
+                    parameters = Some(parse_method_parameters_attr(payload, &cp)?);
                 }
                 "RuntimeVisibleAnnotations" => {
                     parse_annotations_attr(payload, &cp, &mut visible_annotations, None)?;
@@ -1694,13 +2116,19 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
                 _ => {}
             }
         }
+        let (parameters, parameter_hash_names) = parameters.unwrap_or_default();
         raw_methods.push(RawMethod {
             access_flags: method_flags,
             name,
             descriptor,
+            hash_name,
+            hash_descriptor,
             signature,
+            hash_signature,
             exceptions,
             raw_code,
+            parameters,
+            parameter_hash_names,
             visible_annotations,
             invisible_annotations,
             visible_parameter_annotations,
@@ -1714,29 +2142,22 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
     let class_attrs = parse_class_attributes(&mut cursor, &cp)?;
     let bootstrap_methods = resolve_bootstrap_methods(&class_attrs.raw_bootstrap_methods, &cp)?;
 
-    let mut methods = Vec::with_capacity(raw_methods.len());
-    for rm in raw_methods {
+    raw_methods.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.descriptor.cmp(&b.descriptor))
+            .then_with(|| a.hash_name.cmp(&b.hash_name))
+            .then_with(|| a.hash_descriptor.cmp(&b.hash_descriptor))
+    });
+
+    let mut method_code_hashes = Vec::with_capacity(raw_methods.len());
+    for rm in &raw_methods {
         let canonical_code_sha256 = match rm.raw_code {
             Some(ref raw) => Some(canonicalize_code(raw, &cp, &bootstrap_methods)?),
             None => None,
         };
-        methods.push(CanonicalMethod {
-            name: rm.name,
-            descriptor: rm.descriptor,
-            access_flags: rm.access_flags,
-            signature: rm.signature,
-            exceptions: rm.exceptions,
-            canonical_code_sha256,
-            visible_annotations: rm.visible_annotations,
-            invisible_annotations: rm.invisible_annotations,
-            visible_parameter_annotations: rm.visible_parameter_annotations,
-            invisible_parameter_annotations: rm.invisible_parameter_annotations,
-            visible_type_annotations: rm.visible_type_annotations,
-            invisible_type_annotations: rm.invisible_type_annotations,
-            annotation_default: rm.annotation_default,
-        });
+        method_code_hashes.push(canonical_code_sha256);
     }
-    methods.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.descriptor.cmp(&b.descriptor)));
 
     let has_kotlin_metadata = class_attrs.kotlin_metadata_pairs.is_some();
     let kotlin_metadata_sha256 = class_attrs.kotlin_metadata_pairs.as_ref().map(|pairs| {
@@ -1753,12 +2174,12 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
     // Compute canonical ABI SHA-256 (excludes method Code bodies and debug attributes).
     let mut abi_hasher = Sha256::new();
     abi_hasher.update(b"rewind-abi-v1\0");
-    feed_str(&mut abi_hasher, &class_name);
+    feed_str(&mut abi_hasher, &hash_class_name);
     abi_hasher.update(major_version.to_be_bytes());
     abi_hasher.update(minor_version.to_be_bytes());
     abi_hasher.update(access_flags.to_be_bytes());
-    feed_opt_str(&mut abi_hasher, super_class.as_deref());
-    feed_str_slice(&mut abi_hasher, &interfaces);
+    feed_opt_str(&mut abi_hasher, hash_super_class.as_deref());
+    feed_str_slice(&mut abi_hasher, &hash_interfaces);
     feed_opt_str(&mut abi_hasher, class_attrs.signature.as_deref());
     feed_str_slice(&mut abi_hasher, &class_attrs.permitted_subclasses);
     feed_str_slice(&mut abi_hasher, &class_attrs.record_components);
@@ -1820,12 +2241,13 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
         feed_str(&mut abi_hasher, digest);
     }
 
-    abi_hasher.update((fields.len() as u32).to_be_bytes());
-    for f in &fields {
-        feed_str(&mut abi_hasher, &f.name);
-        feed_str(&mut abi_hasher, &f.descriptor);
+    abi_hasher.update((raw_fields.len() as u32).to_be_bytes());
+    for rf in &raw_fields {
+        let f = &rf.canonical;
+        feed_str(&mut abi_hasher, &rf.hash_name);
+        feed_str(&mut abi_hasher, &rf.hash_descriptor);
         abi_hasher.update(f.access_flags.to_be_bytes());
-        feed_opt_str(&mut abi_hasher, f.signature.as_deref());
+        feed_opt_str(&mut abi_hasher, rf.hash_signature.as_deref());
         feed_opt_str(&mut abi_hasher, f.constant_value.as_deref());
         feed_str_slice(&mut abi_hasher, &f.visible_annotations);
         feed_str_slice(&mut abi_hasher, &f.invisible_annotations);
@@ -1833,13 +2255,18 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
         feed_str_slice(&mut abi_hasher, &f.invisible_type_annotations);
     }
 
-    abi_hasher.update((methods.len() as u32).to_be_bytes());
-    for m in &methods {
-        feed_str(&mut abi_hasher, &m.name);
-        feed_str(&mut abi_hasher, &m.descriptor);
+    abi_hasher.update((raw_methods.len() as u32).to_be_bytes());
+    for m in &raw_methods {
+        feed_str(&mut abi_hasher, &m.hash_name);
+        feed_str(&mut abi_hasher, &m.hash_descriptor);
         abi_hasher.update(m.access_flags.to_be_bytes());
-        feed_opt_str(&mut abi_hasher, m.signature.as_deref());
+        feed_opt_str(&mut abi_hasher, m.hash_signature.as_deref());
         feed_str_slice(&mut abi_hasher, &m.exceptions);
+        abi_hasher.update((m.parameters.len() as u32).to_be_bytes());
+        for (param, hash_name) in m.parameters.iter().zip(&m.parameter_hash_names) {
+            feed_opt_str(&mut abi_hasher, hash_name.as_deref());
+            abi_hasher.update(param.access_flags.to_be_bytes());
+        }
         feed_str_slice(&mut abi_hasher, &m.visible_annotations);
         feed_str_slice(&mut abi_hasher, &m.invisible_annotations);
         abi_hasher.update((m.visible_parameter_annotations.len() as u32).to_be_bytes());
@@ -1859,13 +2286,35 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
     // Compute canonical Bytecode SHA-256 across all sorted methods.
     let mut bc_hasher = Sha256::new();
     bc_hasher.update(b"rewind-bytecode-v1\0");
-    bc_hasher.update((methods.len() as u32).to_be_bytes());
-    for m in &methods {
-        feed_str(&mut bc_hasher, &m.name);
-        feed_str(&mut bc_hasher, &m.descriptor);
-        feed_opt_str(&mut bc_hasher, m.canonical_code_sha256.as_deref());
+    bc_hasher.update((raw_methods.len() as u32).to_be_bytes());
+    for (m, code_hash) in raw_methods.iter().zip(&method_code_hashes) {
+        feed_str(&mut bc_hasher, &m.hash_name);
+        feed_str(&mut bc_hasher, &m.hash_descriptor);
+        feed_opt_str(&mut bc_hasher, code_hash.as_deref());
     }
     let bytecode_sha256 = format_sha256(bc_hasher);
+
+    let fields = raw_fields.into_iter().map(|rf| rf.canonical).collect();
+    let methods = raw_methods
+        .into_iter()
+        .zip(method_code_hashes)
+        .map(|(rm, canonical_code_sha256)| CanonicalMethod {
+            name: rm.name,
+            descriptor: rm.descriptor,
+            access_flags: rm.access_flags,
+            signature: rm.signature,
+            exceptions: rm.exceptions,
+            canonical_code_sha256,
+            parameters: rm.parameters,
+            visible_annotations: rm.visible_annotations,
+            invisible_annotations: rm.invisible_annotations,
+            visible_parameter_annotations: rm.visible_parameter_annotations,
+            invisible_parameter_annotations: rm.invisible_parameter_annotations,
+            visible_type_annotations: rm.visible_type_annotations,
+            invisible_type_annotations: rm.invisible_type_annotations,
+            annotation_default: rm.annotation_default,
+        })
+        .collect();
 
     Ok(ClassAbiFingerprint {
         class_name,
@@ -2084,6 +2533,13 @@ pub fn compare_class_fingerprints(
                         cm.name, cm.descriptor
                     ));
                 }
+                if inm.parameters != cm.parameters {
+                    has_jvm_abi_diff = true;
+                    details.push(format!(
+                        "method '{}{}' MethodParameters differ",
+                        cm.name, cm.descriptor
+                    ));
+                }
                 if inm.visible_annotations != cm.visible_annotations
                     || inm.invisible_annotations != cm.invisible_annotations
                     || inm.visible_parameter_annotations != cm.visible_parameter_annotations
@@ -2135,7 +2591,7 @@ pub fn compare_class_fingerprints(
     {
         has_jvm_abi_diff = true;
         details.push(
-            "class attributes (NestHost/NestMembers/InnerClasses/Annotations/Module/ScalaSig) differ"
+            "class attributes (NestHost/NestMembers/InnerClasses/Annotations/Module/ScalaSig) or raw MUTF-8 strings differ"
                 .to_string(),
         );
     }
@@ -3137,8 +3593,11 @@ mod tests {
         }
 
         fn add_utf8(&mut self, s: &str) -> u16 {
+            self.add_utf8_bytes(s.as_bytes())
+        }
+
+        fn add_utf8_bytes(&mut self, bytes: &[u8]) -> u16 {
             let mut buf = vec![1u8];
-            let bytes = s.as_bytes();
             buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
             buf.extend_from_slice(bytes);
             self.push_cp(buf)
@@ -3172,6 +3631,26 @@ mod tests {
         fn add_methodref(&mut self, class_idx: u16, nat_idx: u16) -> u16 {
             let mut buf = vec![10u8];
             buf.extend_from_slice(&class_idx.to_be_bytes());
+            buf.extend_from_slice(&nat_idx.to_be_bytes());
+            self.push_cp(buf)
+        }
+
+        fn add_method_handle(&mut self, ref_kind: u8, ref_idx: u16) -> u16 {
+            let mut buf = vec![15u8, ref_kind];
+            buf.extend_from_slice(&ref_idx.to_be_bytes());
+            self.push_cp(buf)
+        }
+
+        fn add_dynamic(&mut self, bsm_attr_idx: u16, nat_idx: u16) -> u16 {
+            let mut buf = vec![17u8];
+            buf.extend_from_slice(&bsm_attr_idx.to_be_bytes());
+            buf.extend_from_slice(&nat_idx.to_be_bytes());
+            self.push_cp(buf)
+        }
+
+        fn add_invoke_dynamic(&mut self, bsm_attr_idx: u16, nat_idx: u16) -> u16 {
+            let mut buf = vec![18u8];
+            buf.extend_from_slice(&bsm_attr_idx.to_be_bytes());
             buf.extend_from_slice(&nat_idx.to_be_bytes());
             self.push_cp(buf)
         }
@@ -4640,5 +5119,637 @@ mod tests {
             stale_cmp.findings[0].kind,
             IcDiscrepancyKind::InlineOrBytecodeDrift
         );
+    }
+
+    #[test]
+    fn i_stat_06_distinguishes_lone_surrogates_across_ldc_const_value_annotations_and_kotlin_metadata() {
+        let mutf8_d800: &[u8] = &[0xED, 0xA0, 0x80]; // "\uD800"
+        let mutf8_d801: &[u8] = &[0xED, 0xA0, 0x81]; // "\uD801"
+        let mutf8_fffd: &[u8] = &[0xEF, 0xBF, 0xBD]; // "\uFFFD"
+
+        let build_surrogate_class = |pad_cp: bool,
+                                     ldc_bytes: &[u8],
+                                     const_bytes: &[u8],
+                                     anno_bytes: &[u8],
+                                     km_bytes: &[u8]| {
+            let mut b = TestClassBuilder::new();
+            if pad_cp {
+                let _ = b.add_utf8("com/acme/Pad1");
+                let _ = b.add_utf8("com/acme/Pad2");
+            }
+            let u_this = b.add_utf8("com/acme/Surrogate");
+            let u_sup = b.add_utf8("java/lang/Object");
+            let u_const_attr = b.add_utf8("ConstantValue");
+            let u_code_attr = b.add_utf8("Code");
+            let u_rva = b.add_utf8("RuntimeVisibleAnnotations");
+            let u_fname = b.add_utf8("TAG");
+            let u_fdesc = b.add_utf8("Ljava/lang/String;");
+            let u_mname = b.add_utf8("run");
+            let u_mdesc = b.add_utf8("()Ljava/lang/String;");
+            let u_ann_type = b.add_utf8("Lcom/acme/Ann;");
+            let u_ann_key = b.add_utf8("value");
+            let u_km_type = b.add_utf8("Lkotlin/Metadata;");
+            let u_k_key = b.add_utf8("k");
+            let u_d1_key = b.add_utf8("d1");
+            let u_k_val = b.add_int(1);
+
+            let u_ldc = b.add_utf8_bytes(ldc_bytes);
+            let s_ldc = b.add_string(u_ldc);
+            let u_const = b.add_utf8_bytes(const_bytes);
+            let s_const = b.add_string(u_const);
+            let u_anno = b.add_utf8_bytes(anno_bytes);
+            let u_km = b.add_utf8_bytes(km_bytes);
+
+            b.this_class_idx = b.add_class(u_this);
+            b.super_class_idx = b.add_class(u_sup);
+
+            b.fields.push(TestField {
+                access_flags: 0x0019,
+                name_idx: u_fname,
+                desc_idx: u_fdesc,
+                attrs: vec![
+                    (u_const_attr, s_const.to_be_bytes().to_vec()),
+                    (
+                        u_rva,
+                        encode_single_string_annotation_attr(u_ann_type, u_ann_key, u_anno),
+                    ),
+                ],
+            });
+
+            let code = [0x12, s_ldc as u8, 0xb0]; // ldc, areturn
+            b.methods.push(TestMethod {
+                access_flags: 0x0009,
+                name_idx: u_mname,
+                desc_idx: u_mdesc,
+                attrs: vec![(u_code_attr, encode_code_attr(1, 1, &code, None))],
+            });
+
+            b.class_attrs.push((
+                u_rva,
+                encode_kotlin_metadata_attr(u_km_type, u_k_key, u_k_val, u_d1_key, u_km),
+            ));
+            b.build()
+        };
+
+        let base = fingerprint_class_bytes(&build_surrogate_class(
+            false, mutf8_d800, mutf8_d800, mutf8_d800, mutf8_d800,
+        ))
+        .unwrap();
+        let reordered = fingerprint_class_bytes(&build_surrogate_class(
+            true, mutf8_d800, mutf8_d800, mutf8_d800, mutf8_d800,
+        ))
+        .unwrap();
+        assert_eq!(base.abi_sha256, reordered.abi_sha256);
+        assert_eq!(base.bytecode_sha256, reordered.bytecode_sha256);
+        assert!(compare_class_fingerprints("Surrogate.class", "java", &reordered, &base).is_none());
+
+        // 1. ldc "\uD800" vs "\uD801" vs "\uFFFD"
+        let diff_ldc_801 = fingerprint_class_bytes(&build_surrogate_class(
+            false, mutf8_d801, mutf8_d800, mutf8_d800, mutf8_d800,
+        ))
+        .unwrap();
+        let diff_ldc_fffd = fingerprint_class_bytes(&build_surrogate_class(
+            false, mutf8_fffd, mutf8_d800, mutf8_d800, mutf8_d800,
+        ))
+        .unwrap();
+        assert_ne!(base.bytecode_sha256, diff_ldc_801.bytecode_sha256);
+        assert_ne!(base.bytecode_sha256, diff_ldc_fffd.bytecode_sha256);
+        assert_ne!(diff_ldc_801.bytecode_sha256, diff_ldc_fffd.bytecode_sha256);
+        let d_ldc = compare_class_fingerprints("Surrogate.class", "java", &diff_ldc_801, &base).unwrap();
+        assert_eq!(d_ldc.kind, IcDiscrepancyKind::InlineOrBytecodeDrift);
+
+        // 2. ConstantValue "\uD800" vs "\uD801"
+        let diff_const = fingerprint_class_bytes(&build_surrogate_class(
+            false, mutf8_d800, mutf8_d801, mutf8_d800, mutf8_d800,
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, diff_const.abi_sha256);
+        let d_const = compare_class_fingerprints("Surrogate.class", "java", &diff_const, &base).unwrap();
+        assert_eq!(d_const.kind, IcDiscrepancyKind::ConstantValueDrift);
+
+        // 3. Annotation string "\uD800" vs "\uD801"
+        let diff_anno = fingerprint_class_bytes(&build_surrogate_class(
+            false, mutf8_d800, mutf8_d800, mutf8_d801, mutf8_d800,
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, diff_anno.abi_sha256);
+        let d_anno = compare_class_fingerprints("Surrogate.class", "java", &diff_anno, &base).unwrap();
+        assert_eq!(d_anno.kind, IcDiscrepancyKind::AbiMismatch);
+
+        // 4. @kotlin.Metadata d1 "\uD800" vs "\uD801"
+        let diff_km = fingerprint_class_bytes(&build_surrogate_class(
+            false, mutf8_d800, mutf8_d800, mutf8_d800, mutf8_d801,
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, diff_km.abi_sha256);
+        assert_ne!(base.kotlin_metadata_sha256, diff_km.kotlin_metadata_sha256);
+        let d_km = compare_class_fingerprints("Surrogate.class", "kotlin", &diff_km, &base).unwrap();
+        assert_eq!(d_km.kind, IcDiscrepancyKind::KotlinMetadataDrift);
+    }
+
+    #[test]
+    fn i_stat_07_ldc_widening_canonicalizes_branches_switches_exceptions_and_stack_maps() {
+        #[derive(Clone, Copy)]
+        enum Mutation {
+            None,
+            ShiftBranchTarget,
+            ShiftSwitchTarget,
+            ShiftExceptionHandler,
+            ShiftUninitializedOffset,
+        }
+
+        let build_widening_class = |pad_over_255: bool, mutation: Mutation| -> Vec<u8> {
+            let mut b = TestClassBuilder::new();
+            let u_this = b.add_utf8("com/acme/WidenTest");
+            let u_sup = b.add_utf8("java/lang/Object");
+            let u_code = b.add_utf8("Code");
+            let u_smt = b.add_utf8("StackMapTable");
+            let u_mn = b.add_utf8("eval");
+            let u_md = b.add_utf8("(I)V");
+            let u_ex = b.add_utf8("java/lang/RuntimeException");
+            let cls_ex = b.add_class(u_ex);
+
+            b.this_class_idx = b.add_class(u_this);
+            b.super_class_idx = b.add_class(u_sup);
+
+            if pad_over_255 {
+                for i in 0..270 {
+                    let _ = b.add_utf8(&format!("com/acme/Pad{i}"));
+                }
+            }
+            let u_lit = b.add_utf8("hello-widen");
+            let s_lit = b.add_string(u_lit);
+
+            // Build instruction stream tracking exact BCIs of key labels:
+            let mut code = Vec::new();
+            // [0] iload_1
+            code.push(0x1b);
+            // [1] ifeq -> target `pc_new` (patched below)
+            let pc_ifeq = code.len();
+            code.extend_from_slice(&[0x99, 0x00, 0x00]);
+            // [2] ldc or ldc_w (2 bytes vs 3 bytes -> shifts everything after!)
+            if s_lit <= 255 {
+                code.push(0x12);
+                code.push(s_lit as u8);
+            } else {
+                code.push(0x13);
+                code.extend_from_slice(&s_lit.to_be_bytes());
+            }
+            // [3] pop
+            code.push(0x57);
+            // [4] goto -> `pc_after_nops` (patched below)
+            let pc_goto = code.len();
+            code.extend_from_slice(&[0xa7, 0x00, 0x00]);
+
+            // [5] `pc_new`: `new` RuntimeException (3 bytes) + `pop` (1 byte)
+            let pc_new = code.len();
+            code.push(0xbb);
+            code.extend_from_slice(&cls_ex.to_be_bytes());
+            let pc_after_new = code.len();
+            code.push(0x57);
+
+            // Insert enough `nop`s so delta from `pc_new` to `pc_after_nops` is 63 when `ldc`
+            // is 2B (or 64 when `ldc_w` is 3B -> forces same_frame 63 -> same_frame_extended 251!).
+            // Wait: `ldc` is BEFORE `pc_new`, so put `ldc` BETWEEN `pc_new` and `pc_after_nops` too:
+            if s_lit <= 255 {
+                code.push(0x12);
+                code.push(s_lit as u8);
+            } else {
+                code.push(0x13);
+                code.extend_from_slice(&s_lit.to_be_bytes());
+            }
+            code.push(0x57); // pop
+            // Between `pc_new` and `pc_after_nops` we have: new(3) + pop(1) + ldc(2|3) + pop(1) + nops(57)
+            // = 64 bytes (delta = 64 - 1 = 63) for ldc, 65 bytes (delta = 64) for ldc_w!
+            for _ in 0..57 {
+                code.push(0x00);
+            }
+
+            let pc_after_nops = code.len();
+            // `iload_1` + `tableswitch` (alignment padding shifts due to earlier ldc_w!)
+            code.push(0x1b);
+            let pc_tsw = code.len();
+            code.push(0xaa);
+            let pad_tsw = (4 - ((pc_tsw + 1) % 4)) % 4;
+            code.extend(std::iter::repeat_n(0u8, pad_tsw));
+            let tsw_header = code.len();
+            code.extend_from_slice(&[0u8; 4]); // default
+            code.extend_from_slice(&0i32.to_be_bytes()); // low = 0
+            code.extend_from_slice(&0i32.to_be_bytes()); // high = 0
+            code.extend_from_slice(&[0u8; 4]); // target[0]
+
+            let pc_tsw_case0 = code.len();
+            code.push(0x00); // nop
+            let pc_tsw_default = code.len();
+            code.push(0x1b); // iload_1
+
+            // `lookupswitch` (alignment padding also shifts!)
+            let pc_lsw = code.len();
+            code.push(0xab);
+            let pad_lsw = (4 - ((pc_lsw + 1) % 4)) % 4;
+            code.extend(std::iter::repeat_n(0u8, pad_lsw));
+            let lsw_header = code.len();
+            code.extend_from_slice(&[0u8; 4]); // default
+            code.extend_from_slice(&1i32.to_be_bytes()); // npairs = 1
+            code.extend_from_slice(&7i32.to_be_bytes()); // key = 7
+            code.extend_from_slice(&[0u8; 4]); // target[7]
+
+            let pc_lsw_match = code.len();
+            code.push(0xb1); // return
+
+            let pc_handler = code.len();
+            code.push(0x57); // pop caught exception
+            let pc_end = code.len();
+            code.push(0xb1); // return
+
+            // Patch relative offsets:
+            let ifeq_target = match mutation {
+                Mutation::ShiftBranchTarget => pc_after_new,
+                _ => pc_new,
+            };
+            let ifeq_off = (ifeq_target as isize - pc_ifeq as isize) as i16;
+            code[pc_ifeq + 1..pc_ifeq + 3].copy_from_slice(&ifeq_off.to_be_bytes());
+
+            let goto_off = (pc_after_nops as isize - pc_goto as isize) as i16;
+            code[pc_goto + 1..pc_goto + 3].copy_from_slice(&goto_off.to_be_bytes());
+
+            let tsw_def_off = (pc_tsw_default as isize - pc_tsw as isize) as i32;
+            let tsw_c0_target = match mutation {
+                Mutation::ShiftSwitchTarget => pc_tsw_default,
+                _ => pc_tsw_case0,
+            };
+            let tsw_c0_off = (tsw_c0_target as isize - pc_tsw as isize) as i32;
+            code[tsw_header..tsw_header + 4].copy_from_slice(&tsw_def_off.to_be_bytes());
+            code[tsw_header + 12..tsw_header + 16].copy_from_slice(&tsw_c0_off.to_be_bytes());
+
+            let lsw_def_off = (pc_handler as isize - pc_lsw as isize) as i32;
+            let lsw_m_off = (pc_lsw_match as isize - pc_lsw as isize) as i32;
+            code[lsw_header..lsw_header + 4].copy_from_slice(&lsw_def_off.to_be_bytes());
+            code[lsw_header + 12..lsw_header + 16].copy_from_slice(&lsw_m_off.to_be_bytes());
+
+            // Exception table (both end_pc < code.len() and end_pc == code.len()):
+            let ex_handler_pc = match mutation {
+                Mutation::ShiftExceptionHandler => pc_end,
+                _ => pc_handler,
+            };
+            let exceptions = [
+                (pc_new as u16, pc_lsw_match as u16, ex_handler_pc as u16, cls_ex),
+                (pc_handler as u16, code.len() as u16, ex_handler_pc as u16, 0u16),
+            ];
+
+            // StackMapTable:
+            // Frame 0 at `pc_new` (full_frame with ITEM_Uninitialized pointing to `pc_new`):
+            let uninit_off = match mutation {
+                Mutation::ShiftUninitializedOffset => pc_after_new as u16,
+                _ => pc_new as u16,
+            };
+            // Frame 1 at `pc_after_nops`: delta crosses 63 -> 64 (`same_frame` -> `same_frame_extended`)!
+            let delta1 = (pc_after_nops - pc_new - 1) as u16;
+            // Frame 2 at `pc_handler`: `same_locals_1_stack_item`
+            let delta2 = (pc_handler - pc_after_nops - 1) as u16;
+
+            let mut smt = Vec::new();
+            smt.extend_from_slice(&3u16.to_be_bytes()); // num_entries
+            // Entry 0: full_frame (255) at pc_new
+            smt.push(255u8);
+            smt.extend_from_slice(&(pc_new as u16).to_be_bytes());
+            smt.extend_from_slice(&1u16.to_be_bytes()); // 1 local
+            smt.push(8u8); // ITEM_Uninitialized
+            smt.extend_from_slice(&uninit_off.to_be_bytes());
+            smt.extend_from_slice(&0u16.to_be_bytes()); // 0 stack
+            // Entry 1: same_frame (0..=63) or same_frame_extended (251)
+            if delta1 <= 63 {
+                smt.push(delta1 as u8);
+            } else {
+                smt.push(251u8);
+                smt.extend_from_slice(&delta1.to_be_bytes());
+            }
+            // Entry 2: same_locals_1_stack_item (64..=127) or extended (247)
+            if delta2 <= 63 {
+                smt.push(64 + delta2 as u8);
+            } else {
+                smt.push(247u8);
+                smt.extend_from_slice(&delta2.to_be_bytes());
+            }
+            smt.push(7u8); // ITEM_Object
+            smt.extend_from_slice(&cls_ex.to_be_bytes());
+
+            let mut code_payload = Vec::new();
+            code_payload.extend_from_slice(&3u16.to_be_bytes()); // max_stack
+            code_payload.extend_from_slice(&2u16.to_be_bytes()); // max_locals
+            code_payload.extend_from_slice(&(code.len() as u32).to_be_bytes());
+            code_payload.extend_from_slice(&code);
+            code_payload.extend_from_slice(&(exceptions.len() as u16).to_be_bytes());
+            for (s, e, h, c) in exceptions {
+                code_payload.extend_from_slice(&s.to_be_bytes());
+                code_payload.extend_from_slice(&e.to_be_bytes());
+                code_payload.extend_from_slice(&h.to_be_bytes());
+                code_payload.extend_from_slice(&c.to_be_bytes());
+            }
+            code_payload.extend_from_slice(&1u16.to_be_bytes());
+            code_payload.extend_from_slice(&u_smt.to_be_bytes());
+            code_payload.extend_from_slice(&(smt.len() as u32).to_be_bytes());
+            code_payload.extend_from_slice(&smt);
+
+            b.methods.push(TestMethod {
+                access_flags: 0x0009,
+                name_idx: u_mn,
+                desc_idx: u_md,
+                attrs: vec![(u_code, code_payload)],
+            });
+            b.build()
+        };
+
+        let clean = build_widening_class(false, Mutation::None);
+        let widened = build_widening_class(true, Mutation::None);
+        let clean_fp = fingerprint_class_bytes(&clean).unwrap();
+        let widened_fp = fingerprint_class_bytes(&widened).unwrap();
+        assert_ne!(clean_fp.raw_sha256, widened_fp.raw_sha256);
+        assert_eq!(clean_fp.abi_sha256, widened_fp.abi_sha256);
+        assert_eq!(
+            clean_fp.bytecode_sha256, widened_fp.bytecode_sha256,
+            "ldc -> ldc_w widening must produce identical canonical bytecode fingerprint"
+        );
+        assert!(compare_class_fingerprints("WidenTest.class", "java", &widened_fp, &clean_fp).is_none());
+
+        for (label, mut_kind) in [
+            ("branch target", Mutation::ShiftBranchTarget),
+            ("switch target", Mutation::ShiftSwitchTarget),
+            ("exception handler", Mutation::ShiftExceptionHandler),
+            ("ITEM_Uninitialized offset", Mutation::ShiftUninitializedOffset),
+        ] {
+            let mutated_fp =
+                fingerprint_class_bytes(&build_widening_class(false, mut_kind)).unwrap();
+            let diff =
+                compare_class_fingerprints("WidenTest.class", "java", &mutated_fp, &clean_fp)
+                    .unwrap_or_else(|| panic!("expected InlineOrBytecodeDrift for {label}"));
+            assert_eq!(diff.kind, IcDiscrepancyKind::InlineOrBytecodeDrift);
+        }
+    }
+
+    #[test]
+    fn i_stat_08_resolves_nested_dynamic_constants_with_memo_cycle_and_depth_guard() {
+        let encode_bsm_attr = |bsms: &[(u16, Vec<u16>)]| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&(bsms.len() as u16).to_be_bytes());
+            for (mh, args) in bsms {
+                p.extend_from_slice(&mh.to_be_bytes());
+                p.extend_from_slice(&(args.len() as u16).to_be_bytes());
+                for a in args {
+                    p.extend_from_slice(&a.to_be_bytes());
+                }
+            }
+            p
+        };
+
+        let build_nested_condy_class = |reorder_bsms: bool, inner_arg: &str| -> Vec<u8> {
+            let mut b = TestClassBuilder::new();
+            let u_this = b.add_utf8("com/acme/Condy");
+            let u_sup = b.add_utf8("java/lang/Object");
+            let u_code = b.add_utf8("Code");
+            let u_bsm_attr = b.add_utf8("BootstrapMethods");
+            let u_mn = b.add_utf8("call");
+            let u_md = b.add_utf8("()Ljava/lang/Object;");
+
+            let u_bsm_cls = b.add_utf8("com/acme/Bsm");
+            let cls_bsm = b.add_class(u_bsm_cls);
+            let u_bsm_m = b.add_utf8("boot");
+            let u_bsm_d = b.add_utf8("(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;");
+            let nat_bsm = b.add_name_and_type(u_bsm_m, u_bsm_d);
+            let mref_bsm = b.add_methodref(cls_bsm, nat_bsm);
+            let mh_bsm = b.add_method_handle(6, mref_bsm); // REF_invokeStatic
+
+            let u_dyn_name = b.add_utf8("constVal");
+            let u_dyn_desc = b.add_utf8("Ljava/lang/String;");
+            let nat_dyn = b.add_name_and_type(u_dyn_name, u_dyn_desc);
+
+            let u_indy_name = b.add_utf8("make");
+            let u_indy_desc = b.add_utf8("()Ljava/lang/Object;");
+            let nat_indy = b.add_name_and_type(u_indy_name, u_indy_desc);
+
+            let u_inner = b.add_utf8(inner_arg);
+            let s_inner = b.add_string(u_inner);
+
+            b.this_class_idx = b.add_class(u_this);
+            b.super_class_idx = b.add_class(u_sup);
+
+            let (bsms, outer_bsm_idx) = if !reorder_bsms {
+                let dyn_cp = b.add_dynamic(0, nat_dyn);
+                (
+                    vec![(mh_bsm, vec![s_inner]), (mh_bsm, vec![dyn_cp])],
+                    1u16,
+                )
+            } else {
+                // Shift BSM indices by prepending an unused dummy BSM at #0!
+                let u_dummy = b.add_utf8("unused");
+                let s_dummy = b.add_string(u_dummy);
+                let dyn_cp = b.add_dynamic(1, nat_dyn);
+                (
+                    vec![
+                        (mh_bsm, vec![s_dummy]),
+                        (mh_bsm, vec![s_inner]),
+                        (mh_bsm, vec![dyn_cp]),
+                    ],
+                    2u16,
+                )
+            };
+
+            let indy_cp = b.add_invoke_dynamic(outer_bsm_idx, nat_indy);
+            let code = [0xba, (indy_cp >> 8) as u8, indy_cp as u8, 0, 0, 0xb0]; // invokedynamic, areturn
+
+            b.methods.push(TestMethod {
+                access_flags: 0x0009,
+                name_idx: u_mn,
+                desc_idx: u_md,
+                attrs: vec![(u_code, encode_code_attr(2, 1, &code, None))],
+            });
+            b.class_attrs.push((u_bsm_attr, encode_bsm_attr(&bsms)));
+            b.build()
+        };
+
+        let base = fingerprint_class_bytes(&build_nested_condy_class(false, "v1")).unwrap();
+        let reordered = fingerprint_class_bytes(&build_nested_condy_class(true, "v1")).unwrap();
+        assert_eq!(base.bytecode_sha256, reordered.bytecode_sha256);
+        assert!(compare_class_fingerprints("Condy.class", "java", &reordered, &base).is_none());
+
+        let changed_inner = fingerprint_class_bytes(&build_nested_condy_class(false, "v2")).unwrap();
+        assert_ne!(base.bytecode_sha256, changed_inner.bytecode_sha256);
+        let diff = compare_class_fingerprints("Condy.class", "java", &changed_inner, &base).unwrap();
+        assert_eq!(diff.kind, IcDiscrepancyKind::InlineOrBytecodeDrift);
+
+        // Diamond DAG sharing across 20 levels (2^20 paths without memoization) finishes immediately.
+        let mut dag_b = TestClassBuilder::new();
+        let u_this = dag_b.add_utf8("com/acme/Dag");
+        let u_sup = dag_b.add_utf8("java/lang/Object");
+        let u_code = dag_b.add_utf8("Code");
+        let u_bsm_attr = dag_b.add_utf8("BootstrapMethods");
+        let u_mn = dag_b.add_utf8("dag");
+        let u_md = dag_b.add_utf8("()Ljava/lang/Object;");
+        let u_bsm_cls = dag_b.add_utf8("com/acme/Bsm");
+        let cls_bsm = dag_b.add_class(u_bsm_cls);
+        let u_bsm_m = dag_b.add_utf8("combine");
+        let u_bsm_d = dag_b.add_utf8("()Ljava/lang/Object;");
+        let nat_bsm = dag_b.add_name_and_type(u_bsm_m, u_bsm_d);
+        let mref_bsm = dag_b.add_methodref(cls_bsm, nat_bsm);
+        let mh_bsm = dag_b.add_method_handle(6, mref_bsm);
+        let nat_dyn = dag_b.add_name_and_type(u_mn, u_md);
+        dag_b.this_class_idx = dag_b.add_class(u_this);
+        dag_b.super_class_idx = dag_b.add_class(u_sup);
+
+        let mut dag_bsms = vec![(mh_bsm, vec![dag_b.add_int(1)])];
+        for level in 0..10u16 {
+            let prev_dyn = dag_b.add_dynamic(level, nat_dyn);
+            dag_bsms.push((mh_bsm, vec![prev_dyn, prev_dyn]));
+        }
+        let top_dyn = dag_b.add_dynamic(10, nat_dyn);
+        let dag_code = [0x13, (top_dyn >> 8) as u8, top_dyn as u8, 0xb0];
+        dag_b.methods.push(TestMethod {
+            access_flags: 0x0009,
+            name_idx: u_mn,
+            desc_idx: u_md,
+            attrs: vec![(u_code, encode_code_attr(2, 1, &dag_code, None))],
+        });
+        dag_b.class_attrs.push((u_bsm_attr, encode_bsm_attr(&dag_bsms)));
+        assert!(fingerprint_class_bytes(&dag_b.build()).is_ok());
+
+        // Cycle in BootstrapMethods (BSM 0 -> Dynamic(bsm=1) -> BSM 1 -> Dynamic(bsm=0)) -> Err.
+        let mut cyc_b = TestClassBuilder::new();
+        let u_this = cyc_b.add_utf8("com/acme/Cycle");
+        let u_sup = cyc_b.add_utf8("java/lang/Object");
+        let u_bsm_attr = cyc_b.add_utf8("BootstrapMethods");
+        let u_bsm_cls = cyc_b.add_utf8("com/acme/Bsm");
+        let cls_bsm = cyc_b.add_class(u_bsm_cls);
+        let u_bsm_m = dag_b.add_utf8("boot"); // unused
+        let _ = u_bsm_m;
+        let u_m = cyc_b.add_utf8("boot");
+        let u_d = cyc_b.add_utf8("()Ljava/lang/Object;");
+        let nat = cyc_b.add_name_and_type(u_m, u_d);
+        let mref = cyc_b.add_methodref(cls_bsm, nat);
+        let mh = cyc_b.add_method_handle(6, mref);
+        let d0 = cyc_b.add_dynamic(0, nat);
+        let d1 = cyc_b.add_dynamic(1, nat);
+        cyc_b.this_class_idx = cyc_b.add_class(u_this);
+        cyc_b.super_class_idx = cyc_b.add_class(u_sup);
+        cyc_b
+            .class_attrs
+            .push((u_bsm_attr, encode_bsm_attr(&[(mh, vec![d1]), (mh, vec![d0])])));
+        let cyc_err = fingerprint_class_bytes(&cyc_b.build()).unwrap_err();
+        assert!(cyc_err.to_string().contains("cyclic BootstrapMethods"), "{cyc_err}");
+
+        // Excessive recursion depth -> Err.
+        let mut deep_b = TestClassBuilder::new();
+        let u_this = deep_b.add_utf8("com/acme/Deep");
+        let u_sup = deep_b.add_utf8("java/lang/Object");
+        let u_bsm_attr = deep_b.add_utf8("BootstrapMethods");
+        let u_m = deep_b.add_utf8("boot");
+        let u_d = deep_b.add_utf8("()Ljava/lang/Object;");
+        let cls = deep_b.add_class(u_this);
+        let nat = deep_b.add_name_and_type(u_m, u_d);
+        let mref = deep_b.add_methodref(cls, nat);
+        let mh = deep_b.add_method_handle(6, mref);
+        deep_b.this_class_idx = cls;
+        deep_b.super_class_idx = deep_b.add_class(u_sup);
+        let mut deep_bsms = vec![(mh, vec![deep_b.add_int(0)])];
+        for level in 0..(MAX_CP_RESOLVE_DEPTH as u16 + 2) {
+            let prev = deep_b.add_dynamic(level, nat);
+            deep_bsms.push((mh, vec![prev]));
+        }
+        deep_b
+            .class_attrs
+            .push((u_bsm_attr, encode_bsm_attr(&deep_bsms)));
+        let deep_err = fingerprint_class_bytes(&deep_b.build()).unwrap_err();
+        assert!(deep_err.to_string().contains("max depth"), "{deep_err}");
+    }
+
+    #[test]
+    fn i_stat_12_parses_and_hashes_method_parameters_in_declaration_order() {
+        let build_with_params =
+            |reorder_cp: bool, params: &[(Option<&str>, u16)]| -> Vec<u8> {
+                let mut b = TestClassBuilder::new();
+                if reorder_cp {
+                    let _ = b.add_utf8("com/acme/CpPadding");
+                }
+                let u_this = b.add_utf8("com/acme/Params");
+                let u_sup = b.add_utf8("java/lang/Object");
+                let u_mp = b.add_utf8("MethodParameters");
+                let u_mn = b.add_utf8("compute");
+                let u_md = b.add_utf8("(II)I");
+                b.this_class_idx = b.add_class(u_this);
+                b.super_class_idx = b.add_class(u_sup);
+
+                let mut payload = vec![params.len() as u8];
+                for (name_opt, flags) in params {
+                    let name_idx = match name_opt {
+                        Some(n) => b.add_utf8(n),
+                        None => 0,
+                    };
+                    payload.extend_from_slice(&name_idx.to_be_bytes());
+                    payload.extend_from_slice(&flags.to_be_bytes());
+                }
+
+                b.methods.push(TestMethod {
+                    access_flags: 0x0001,
+                    name_idx: u_mn,
+                    desc_idx: u_md,
+                    attrs: vec![(u_mp, payload)],
+                });
+                b.build()
+            };
+
+        let base = fingerprint_class_bytes(&build_with_params(
+            false,
+            &[(Some("alpha"), 0x0010), (None, 0x1000)],
+        ))
+        .unwrap();
+        assert_eq!(
+            base.methods[0].parameters,
+            vec![
+                CanonicalMethodParameter {
+                    name: Some("alpha".to_string()),
+                    access_flags: 0x0010,
+                },
+                CanonicalMethodParameter {
+                    name: None,
+                    access_flags: 0x1000,
+                },
+            ]
+        );
+
+        let reordered = fingerprint_class_bytes(&build_with_params(
+            true,
+            &[(Some("alpha"), 0x0010), (None, 0x1000)],
+        ))
+        .unwrap();
+        assert_eq!(base.abi_sha256, reordered.abi_sha256);
+        assert!(compare_class_fingerprints("Params.class", "java", &reordered, &base).is_none());
+
+        // Declaration order matters: swapping (alpha, None) -> (None, alpha) is an ABI change.
+        let swapped = fingerprint_class_bytes(&build_with_params(
+            false,
+            &[(None, 0x1000), (Some("alpha"), 0x0010)],
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, swapped.abi_sha256);
+        let diff_swap = compare_class_fingerprints("Params.class", "java", &swapped, &base).unwrap();
+        assert_eq!(diff_swap.kind, IcDiscrepancyKind::AbiMismatch);
+        assert!(diff_swap
+            .details
+            .iter()
+            .any(|d| d.contains("MethodParameters differ")));
+
+        // Changing parameter name or access flags is detected.
+        let renamed = fingerprint_class_bytes(&build_with_params(
+            false,
+            &[(Some("beta"), 0x0010), (None, 0x1000)],
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, renamed.abi_sha256);
+
+        let reflagged = fingerprint_class_bytes(&build_with_params(
+            false,
+            &[(Some("alpha"), 0x8010), (None, 0x1000)],
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, reflagged.abi_sha256);
     }
 }

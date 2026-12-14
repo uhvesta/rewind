@@ -94,7 +94,8 @@ public class WaveGJvmRuntimeTest {
         assertTrue((Boolean) isRewindInternal.invoke(null, "rewind-watchdog"));
         assertTrue((Boolean) isRewindInternal.invoke(null, "rewind-parent-guard"));
         assertTrue((Boolean) isRewindInternal.invoke(null, "rewind-stdin-sentinel"));
-        assertTrue((Boolean) isJvmInternal.invoke(null, "rewind-watchdog"));
+        assertFalse((Boolean) isJvmInternal.invoke(null, "rewind-watchdog"));
+        assertFalse((Boolean) isJvmInternalObj.invoke(null, new Thread(() -> {}, "rewind-watchdog")));
 
         RewindThread bypassed = new RewindThread(() -> {}, "rewind-job");
         bypassed.setInternalJvmBypass(true);

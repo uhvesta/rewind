@@ -536,6 +536,7 @@ public final class RewindRunner {
                         schedRef.emergencyShutdownFlush(null);
                     }
                 }, "rewind-shutdown-flush");
+                RewindScheduler.registerRuntimeInternalThread(shutdownHook);
                 Runtime.getRuntime().addShutdownHook(shutdownHook);
             } catch (Throwable t) {
                 Throwable unwrapped = unwrap(t);
@@ -581,6 +582,7 @@ public final class RewindRunner {
                 }
             }, "rewind-exit-guard");
             exitGuard.setDaemon(true);
+            RewindScheduler.registerRuntimeInternalThread(exitGuard);
             exitGuard.start();
             System.exit(exitCode);
             return;
@@ -597,6 +599,7 @@ public final class RewindRunner {
         if ("main".equals(origThreadName)) {
             rpcThread.setName("rewind-warm-rpc");
         }
+        RewindScheduler.registerRuntimeInternalThread(rpcThread);
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(rpcIn, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
@@ -3492,6 +3495,7 @@ public final class RewindRunner {
             }
         }, "rewind-parent-guard");
         guard.setDaemon(true);
+        RewindScheduler.registerRuntimeInternalThread(guard);
         guard.start();
     }
 
@@ -3540,6 +3544,7 @@ public final class RewindRunner {
             }
         }, "rewind-wall-timeout-halt");
         hardHalt.setDaemon(true);
+        RewindScheduler.registerRuntimeInternalThread(hardHalt);
         hardHalt.start();
         String line = null;
         try {
@@ -3600,6 +3605,7 @@ public final class RewindRunner {
             }
         }, "rewind-stdin-sentinel");
         sentinel.setDaemon(true);
+        RewindScheduler.registerRuntimeInternalThread(sentinel);
         sentinel.start();
     }
 

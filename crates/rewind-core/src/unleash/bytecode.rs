@@ -1342,6 +1342,7 @@ impl ClassFactsTable {
         let mut note = None;
         let mut seen = BTreeSet::new();
         let mut queue = VecDeque::new();
+        let mut truncated_subtypes: Vec<(String, Vec<String>)> = Vec::new();
         if seen.insert(internal.to_string()) {
             queue.push_back((internal.to_string(), 0usize));
         }
@@ -1384,21 +1385,43 @@ impl ClassFactsTable {
             } else {
                 &[]
             };
-            let mut edges = f.refs.iter().chain(subtype_slice.iter().take(MAX_CHA_SUBTYPES));
             if depth < REACHABILITY_DEPTH {
+                let edges = f.refs.iter().chain(subtype_slice.iter().take(MAX_CHA_SUBTYPES));
                 for r in edges {
                     if seen.insert(r.clone()) {
                         queue.push_back((r.clone(), depth + 1));
                     }
                 }
-            } else if let Some(unexplored) = edges.find(|r| !seen.contains(*r)) {
+                if subtype_slice.len() > MAX_CHA_SUBTYPES {
+                    truncated_subtypes.push((
+                        name.clone(),
+                        subtype_slice[MAX_CHA_SUBTYPES..].to_vec(),
+                    ));
+                }
+            } else {
+                let mut edges = f.refs.iter().chain(subtype_slice.iter());
+                if let Some(unexplored) = edges.find(|r| !seen.contains(*r)) {
+                    unknown = true;
+                    note.get_or_insert_with(|| {
+                        format!(
+                            "reachability depth limit ({REACHABILITY_DEPTH}) reached before {}",
+                            dotted(unexplored)
+                        )
+                    });
+                }
+            }
+        }
+        for (parent, skipped) in truncated_subtypes {
+            if let Some(omitted) = skipped.iter().find(|s| !seen.contains(*s)) {
                 unknown = true;
                 note.get_or_insert_with(|| {
                     format!(
-                        "reachability depth limit ({REACHABILITY_DEPTH}) reached before {}",
-                        dotted(unexplored)
+                        "CHA subtype fanout limit ({MAX_CHA_SUBTYPES}) reached on {} before {}",
+                        dotted(&parent),
+                        dotted(omitted)
                     )
                 });
+                break;
             }
         }
         (profile, unknown, note)
@@ -2143,6 +2166,79 @@ mod tests {
         assert!(cp_idx
             .unparseable
             .contains_key(corrupt_jar.to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn cha_subtype_truncation_marks_risk_unknown_when_unvisited_subtype_omitted() {
+        let build_scenario = |num_impls: usize, direct_ref_last: bool| -> TestClassInfo {
+            let mut iface = ClassBuilder::new("fx/Plugin");
+            iface.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+            iface.add_method(ACC_PUBLIC | ACC_ABSTRACT, "run", "()V", None);
+
+            let mut idx = ClassIndex::default();
+            idx.insert_bytes("", iface.build());
+
+            let last_name = format!("fx/PluginImpl{:02}", num_impls - 1);
+            for i in 0..num_impls {
+                let name = format!("fx/PluginImpl{i:02}");
+                let mut impl_cls = ClassBuilder::new(&name);
+                impl_cls.add_interface("fx/Plugin");
+                let mut code = Vec::new();
+                if i == num_impls - 1 {
+                    let run_async = b_run_async(&mut impl_cls);
+                    code.extend_from_slice(&op_u16(0xb8, run_async));
+                    code.push(0x57);
+                }
+                code.push(0xb1);
+                impl_cls.add_method(ACC_PUBLIC, "run", "()V", Some(code));
+                idx.insert_bytes("", impl_cls.build());
+            }
+
+            let mut test_cls = ClassBuilder::new("fx/PluginTest");
+            let run_ref = test_cls.add_interface_methodref("fx/Plugin", "run", "()V");
+            let mut test_code = Vec::new();
+            test_code.extend_from_slice(&op_u16(0xb9, run_ref));
+            test_code.extend_from_slice(&[1, 0]);
+            if direct_ref_last {
+                let last_ref = test_cls.add_methodref(&last_name, "run", "()V");
+                test_code.push(0x01); // aconst_null
+                test_code.extend_from_slice(&op_u16(0xb6, last_ref));
+            }
+            test_code.push(0xb1);
+            add_annotated_test_method(
+                &mut test_cls,
+                "runsPlugin",
+                "Lorg/junit/jupiter/api/Test;",
+                test_code,
+            );
+            idx.insert_bytes("", test_cls.build());
+
+            let table = ClassFactsTable::build(&idx);
+            let names: BTreeSet<String> = ["fx/PluginTest".to_string()].into();
+            enumerate_test_classes(&table, &names, "m")
+                .into_iter()
+                .next()
+                .unwrap()
+        };
+
+        // At exact cap (32), all subtypes are visited -> risk_unknown stays false.
+        let exact = build_scenario(MAX_CHA_SUBTYPES, false);
+        assert!(!exact.risk_unknown, "{:?}", exact.analysis_note);
+        assert!(exact.analysis_note.is_none());
+        assert!(exact.profile.risk.async_tasks >= 1);
+
+        // Past cap (33) with unvisited 33rd subtype -> risk_unknown = true with analysis note.
+        let truncated = build_scenario(MAX_CHA_SUBTYPES + 1, false);
+        assert!(truncated.risk_unknown);
+        let note = truncated.analysis_note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("CHA subtype fanout limit") && note.contains("fx.PluginImpl32"),
+            "unexpected note: {note}"
+        );
+
+        // Past cap (33) when the 33rd subtype was already directly visited -> not omitted -> false.
+        let covered = build_scenario(MAX_CHA_SUBTYPES + 1, true);
+        assert!(!covered.risk_unknown, "{:?}", covered.analysis_note);
     }
 
     #[test]

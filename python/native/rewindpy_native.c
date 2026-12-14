@@ -48,7 +48,15 @@ typedef struct {
     uint8_t *bitmap;
     size_t bitmap_len;
     size_t code_words;
+#if PY_VERSION_HEX < 0x030C0000
+    PyObject *weakref;
+#endif
 } BitmapSlot;
+
+typedef struct {
+    uint64_t seq;
+    RewindMemEvent ev;
+} RewindDrainItem;
 
 static RewindMemEvent g_ring[REWIND_RING_CAPACITY];
 
@@ -66,6 +74,7 @@ static _Atomic uint8_t g_ring_slot_lock[REWIND_RING_CAPACITY];
 static _Atomic uint64_t g_ring_write_seq = 0;
 static _Atomic uint64_t g_ring_read_seq = 0;
 static _Atomic uint64_t g_ring_gen = 0;
+static _Atomic uint64_t g_ring_session_id = 1;
 static atomic_flag g_table_lock = ATOMIC_FLAG_INIT;
 static atomic_flag g_ring_cursor_lock = ATOMIC_FLAG_INIT;
 static atomic_flag g_ring_clear_lock = ATOMIC_FLAG_INIT;
@@ -130,6 +139,7 @@ static volatile uint8_t g_ring_slot_lock[REWIND_RING_CAPACITY];
 static volatile uint64_t g_ring_write_seq = 0;
 static volatile uint64_t g_ring_read_seq = 0;
 static volatile uint64_t g_ring_gen = 0;
+static volatile uint64_t g_ring_session_id = 1;
 static volatile int g_table_lock_flag = 0;
 static volatile int g_ring_cursor_lock_flag = 0;
 static volatile int g_ring_clear_lock_flag = 0;
@@ -228,16 +238,41 @@ static inline size_t hash_ptr(uintptr_t ptr, size_t mask) {
     return (size_t)x & mask;
 }
 
-static int table_rehash_locked(size_t new_cap) {
+static int table_rehash_locked(size_t new_cap, PyObject ***out_dead_wrs, size_t *out_dead_count) {
     BitmapSlot *new_table = (BitmapSlot *)calloc(new_cap, sizeof(BitmapSlot));
     if (new_table == NULL) {
         return -1;
     }
+#if PY_VERSION_HEX < 0x030C0000
+    PyObject **dead_wrs = NULL;
+    size_t dead_count = 0u;
+    if (g_table_count > 0u) {
+        dead_wrs = (PyObject **)malloc(g_table_count * sizeof(PyObject *));
+    }
+#else
+    (void)out_dead_wrs;
+    (void)out_dead_count;
+#endif
     size_t mask = new_cap - 1u;
     size_t live = 0;
     for (size_t i = 0; i < g_table_cap; ++i) {
         uintptr_t k = g_table[i].key;
         if (k != REWIND_SLOT_EMPTY && k != REWIND_SLOT_TOMBSTONE) {
+#if PY_VERSION_HEX < 0x030C0000
+            if (g_table[i].weakref == NULL ||
+                PyWeakref_GET_OBJECT(g_table[i].weakref) != (PyObject *)k) {
+                if (dead_wrs != NULL) {
+                    free(g_table[i].bitmap);
+                    dead_wrs[dead_count++] = g_table[i].weakref;
+                    continue;
+                }
+                /* If OOM prevented collecting dead_wrs, clear bitmap safely and keep slot until evicted outside lock */
+                free(g_table[i].bitmap);
+                g_table[i].bitmap = NULL;
+                g_table[i].bitmap_len = 0u;
+                g_table[i].code_words = 0u;
+            }
+#endif
             size_t idx = hash_ptr(k, mask);
             while (new_table[idx].key != REWIND_SLOT_EMPTY) {
                 idx = (idx + 1u) & mask;
@@ -251,10 +286,20 @@ static int table_rehash_locked(size_t new_cap) {
     g_table_cap = new_cap;
     g_table_count = live;
     g_table_used = live;
+#if PY_VERSION_HEX < 0x030C0000
+    *out_dead_wrs = dead_wrs;
+    *out_dead_count = dead_count;
+#endif
     return 0;
 }
 
-static int table_set(uintptr_t key, const uint8_t *src, size_t bitmap_len, size_t code_words) {
+static int table_set(
+    uintptr_t key,
+    PyObject *code_obj,
+    const uint8_t *src,
+    size_t bitmap_len,
+    size_t code_words
+) {
     uint8_t *copy = NULL;
     if (bitmap_len > 0u) {
         copy = (uint8_t *)malloc(bitmap_len);
@@ -263,12 +308,29 @@ static int table_set(uintptr_t key, const uint8_t *src, size_t bitmap_len, size_
         }
         memcpy(copy, src, bitmap_len);
     }
+#if PY_VERSION_HEX < 0x030C0000
+    PyObject *wr = PyWeakref_NewRef(code_obj, NULL);
+    if (wr == NULL) {
+        free(copy);
+        return -2;
+    }
+#else
+    (void)code_obj;
+#endif
+
+    PyObject **dead_wrs = NULL;
+    size_t dead_count = 0u;
+    uint8_t *old_bm = NULL;
+    PyObject *old_wr = NULL;
 
     table_lock();
     if (g_table_cap == 0u) {
-        if (table_rehash_locked(REWIND_TABLE_INIT_CAP) < 0) {
+        if (table_rehash_locked(REWIND_TABLE_INIT_CAP, &dead_wrs, &dead_count) < 0) {
             table_unlock();
             free(copy);
+#if PY_VERSION_HEX < 0x030C0000
+            Py_DECREF(wr);
+#endif
             return -1;
         }
     } else if ((g_table_used + 1u) * 10u >= g_table_cap * 7u) {
@@ -276,9 +338,12 @@ static int table_set(uintptr_t key, const uint8_t *src, size_t bitmap_len, size_
         if (next_cap < REWIND_TABLE_INIT_CAP) {
             next_cap = REWIND_TABLE_INIT_CAP;
         }
-        if (table_rehash_locked(next_cap) < 0) {
+        if (table_rehash_locked(next_cap, &dead_wrs, &dead_count) < 0) {
             table_unlock();
             free(copy);
+#if PY_VERSION_HEX < 0x030C0000
+            Py_DECREF(wr);
+#endif
             return -1;
         }
     }
@@ -290,12 +355,15 @@ static int table_set(uintptr_t key, const uint8_t *src, size_t bitmap_len, size_
     for (;;) {
         uintptr_t cur = g_table[idx].key;
         if (cur == key) {
-            free(g_table[idx].bitmap);
+            old_bm = g_table[idx].bitmap;
             g_table[idx].bitmap = copy;
             g_table[idx].bitmap_len = bitmap_len;
             g_table[idx].code_words = code_words;
-            table_unlock();
-            return 0;
+#if PY_VERSION_HEX < 0x030C0000
+            old_wr = g_table[idx].weakref;
+            g_table[idx].weakref = wr;
+#endif
+            break;
         }
         if (cur == REWIND_SLOT_EMPTY) {
             size_t target = (first_tombstone != (size_t)-1) ? first_tombstone : idx;
@@ -306,21 +374,46 @@ static int table_set(uintptr_t key, const uint8_t *src, size_t bitmap_len, size_
             g_table[target].bitmap = copy;
             g_table[target].bitmap_len = bitmap_len;
             g_table[target].code_words = code_words;
+#if PY_VERSION_HEX < 0x030C0000
+            g_table[target].weakref = wr;
+#endif
             g_table_count += 1u;
-            table_unlock();
-            return 0;
+            break;
         }
         if (cur == REWIND_SLOT_TOMBSTONE && first_tombstone == (size_t)-1) {
             first_tombstone = idx;
         }
         idx = (idx + 1u) & mask;
     }
+    table_unlock();
+
+    free(old_bm);
+#if PY_VERSION_HEX < 0x030C0000
+    if (old_wr != NULL && Py_IsInitialized()) {
+        Py_DECREF(old_wr);
+    }
+    if (dead_wrs != NULL) {
+        if (Py_IsInitialized()) {
+            for (size_t i = 0; i < dead_count; ++i) {
+                Py_XDECREF(dead_wrs[i]);
+            }
+        }
+        free(dead_wrs);
+    }
+#else
+    (void)old_wr;
+    (void)dead_wrs;
+    (void)dead_count;
+#endif
+    return 0;
 }
 
 static void table_delete(uintptr_t key) {
     if (key == REWIND_SLOT_EMPTY || key == REWIND_SLOT_TOMBSTONE) {
         return;
     }
+    uint8_t *old_bm = NULL;
+    PyObject *old_wr = NULL;
     table_lock();
     if (g_table_cap == 0u || g_table_count == 0u) {
         table_unlock();
@@ -331,45 +424,59 @@ static void table_delete(uintptr_t key) {
     for (;;) {
         uintptr_t cur = g_table[idx].key;
         if (cur == key) {
-            free(g_table[idx].bitmap);
+            old_bm = g_table[idx].bitmap;
             g_table[idx].bitmap = NULL;
             g_table[idx].bitmap_len = 0u;
             g_table[idx].code_words = 0u;
+#if PY_VERSION_HEX < 0x030C0000
+            old_wr = g_table[idx].weakref;
+            g_table[idx].weakref = NULL;
+#endif
             g_table[idx].key = REWIND_SLOT_TOMBSTONE;
             g_table_count -= 1u;
-            table_unlock();
-            return;
+            break;
         }
         if (cur == REWIND_SLOT_EMPTY) {
-            table_unlock();
-            return;
+            break;
         }
         idx = (idx + 1u) & mask;
     }
+    table_unlock();
+    free(old_bm);
+#if PY_VERSION_HEX < 0x030C0000
+    if (old_wr != NULL && Py_IsInitialized()) {
+        Py_DECREF(old_wr);
+    }
+#else
+    (void)old_wr;
+#endif
 }
 
 static void table_clear_all(int free_backing) {
+    (void)free_backing;
     table_lock();
-    if (g_table != NULL) {
-        for (size_t i = 0; i < g_table_cap; ++i) {
-            uintptr_t cur = g_table[i].key;
-            if (cur != REWIND_SLOT_EMPTY && cur != REWIND_SLOT_TOMBSTONE) {
-                free(g_table[i].bitmap);
-            }
-            g_table[i].key = REWIND_SLOT_EMPTY;
-            g_table[i].bitmap = NULL;
-            g_table[i].bitmap_len = 0u;
-            g_table[i].code_words = 0u;
-        }
-        g_table_count = 0u;
-        g_table_used = 0u;
-        if (free_backing) {
-            free(g_table);
-            g_table = NULL;
-            g_table_cap = 0u;
-        }
-    }
+    BitmapSlot *old_table = g_table;
+    size_t old_cap = g_table_cap;
+    g_table = NULL;
+    g_table_cap = 0u;
+    g_table_count = 0u;
+    g_table_used = 0u;
     table_unlock();
+
+    if (old_table != NULL) {
+        for (size_t i = 0; i < old_cap; ++i) {
+            uintptr_t cur = old_table[i].key;
+            if (cur != REWIND_SLOT_EMPTY && cur != REWIND_SLOT_TOMBSTONE) {
+                free(old_table[i].bitmap);
+#if PY_VERSION_HEX < 0x030C0000
+                if (old_table[i].weakref != NULL && Py_IsInitialized()) {
+                    Py_DECREF(old_table[i].weakref);
+                }
+#endif
+            }
+        }
+        free(old_table);
+    }
 }
 
 static int table_lookup_action(uintptr_t key, Py_ssize_t offset) {
@@ -386,6 +493,25 @@ static int table_lookup_action(uintptr_t key, Py_ssize_t offset) {
     for (;;) {
         uintptr_t cur = g_table[idx].key;
         if (cur == key) {
+#if PY_VERSION_HEX < 0x030C0000
+            if (g_table[idx].weakref == NULL ||
+                PyWeakref_GET_OBJECT(g_table[idx].weakref) != (PyObject *)key) {
+                uint8_t *stale_bm = g_table[idx].bitmap;
+                PyObject *stale_wr = g_table[idx].weakref;
+                g_table[idx].bitmap = NULL;
+                g_table[idx].bitmap_len = 0u;
+                g_table[idx].code_words = 0u;
+                g_table[idx].weakref = NULL;
+                g_table[idx].key = REWIND_SLOT_TOMBSTONE;
+                g_table_count -= 1u;
+                table_unlock();
+                free(stale_bm);
+                if (stale_wr != NULL && Py_IsInitialized()) {
+                    Py_DECREF(stale_wr);
+                }
+                return REWIND_ACTION_DISABLE;
+            }
+#endif
             size_t word_idx = ((size_t)offset) >> 1;
             int action = REWIND_ACTION_DISABLE;
             if (word_idx < g_table[idx].code_words) {
@@ -497,23 +623,27 @@ static int resolve_kw_slots(
         Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
         for (Py_ssize_t k = 0; k < nkw; ++k) {
             PyObject *kw_obj = PyTuple_GET_ITEM(kwnames, k);
-            const char *kw_str = PyUnicode_AsUTF8(kw_obj);
-            if (kw_str == NULL) {
+            if (!PyUnicode_Check(kw_obj)) {
+                PyErr_SetString(PyExc_TypeError, "keywords must be strings");
                 return -1;
             }
             Py_ssize_t match_idx = -1;
             for (Py_ssize_t j = 0; j < total_params; ++j) {
-                if (strcmp(kw_str, kw_list[j]) == 0) {
+                int cmp = PyUnicode_CompareWithASCIIString(kw_obj, kw_list[j]);
+                if (cmp == 0) {
                     match_idx = j;
                     break;
+                }
+                if (cmp == -1 && PyErr_Occurred()) {
+                    return -1;
                 }
             }
             if (match_idx < 0) {
                 PyErr_Format(
                     PyExc_TypeError,
-                    "%s() got an unexpected keyword argument '%s'",
+                    "%s() got an unexpected keyword argument '%U'",
                     fn_name,
-                    kw_str
+                    kw_obj
                 );
                 return -1;
             }
@@ -522,7 +652,7 @@ static int resolve_kw_slots(
                     PyExc_TypeError,
                     "%s() got multiple values for argument '%s'",
                     fn_name,
-                    kw_str
+                    kw_list[match_idx]
                 );
                 return -1;
             }
@@ -616,9 +746,19 @@ static PyObject *py_set_code_bitmap(PyObject *self, PyObject *const *args, Py_ss
     if (PyObject_GetBuffer(args[1], &view, PyBUF_SIMPLE) < 0) {
         return NULL;
     }
+#if PY_VERSION_HEX >= 0x030B0000
     PyObject *co_code = PyCode_GetCode((PyCodeObject *)args[0]);
+#else
+    PyObject *co_code = PyObject_GetAttrString(args[0], "co_code");
+#endif
     if (co_code == NULL) {
         PyBuffer_Release(&view);
+        return NULL;
+    }
+    if (!PyBytes_Check(co_code)) {
+        Py_DECREF(co_code);
+        PyBuffer_Release(&view);
+        PyErr_SetString(PyExc_TypeError, "code.co_code must be bytes");
         return NULL;
     }
     size_t code_words = (size_t)PyBytes_GET_SIZE(co_code) >> 1;
@@ -626,11 +766,15 @@ static PyObject *py_set_code_bitmap(PyObject *self, PyObject *const *args, Py_ss
 
     int rc = table_set(
         (uintptr_t)args[0],
+        args[0],
         (const uint8_t *)view.buf,
         (size_t)view.len,
         code_words
     );
     PyBuffer_Release(&view);
+    if (rc == -2) {
+        return NULL;
+    }
     if (rc < 0) {
         return PyErr_NoMemory();
     }
@@ -770,103 +914,172 @@ static PyObject *py_drain_events(
         }
     }
 
-    drain_lock();
-    cursor_lock();
-    uint64_t gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
-    if ((gen & 1u) != 0u) {
-        cursor_unlock();
-        drain_unlock();
-        return PyList_New(0);
-    }
-    uint64_t w = atomic_load_explicit(&g_ring_write_seq, memory_order_relaxed);
-    uint64_t r = atomic_load_explicit(&g_ring_read_seq, memory_order_relaxed);
-    cursor_unlock();
-
-    if (w <= r) {
-        drain_unlock();
-        return PyList_New(0);
-    }
-    if (w - r > REWIND_RING_CAPACITY) {
-        r = w - REWIND_RING_CAPACITY;
-    }
-    uint64_t count = w - r;
-    if (max_events > 0 && (uint64_t)max_events < count) {
-        count = (uint64_t)max_events;
-    }
-
-    RewindMemEvent stack_buf[256];
-    RewindMemEvent *events_buf = stack_buf;
-    if (count > 256u) {
-        events_buf = (RewindMemEvent *)malloc((size_t)count * sizeof(RewindMemEvent));
-        if (events_buf == NULL) {
-            drain_unlock();
-            return PyErr_NoMemory();
-        }
-    }
-
-    uint64_t consumed = 0;
-    size_t out_count = 0;
-    int gen_aborted = 0;
-    for (uint64_t k = 0; k < count; ++k) {
-        uint64_t s = r + k;
-        size_t idx = (size_t)(s & REWIND_RING_MASK);
-        uint64_t expected = (s + 1u) * 2u;
-
-        slot_lock(idx);
-        if (atomic_load_explicit(&g_ring_gen, memory_order_acquire) != gen) {
-            slot_unlock(idx);
-            gen_aborted = 1;
-            break;
-        }
-        uint64_t slot_seq = atomic_load_explicit(&g_ring_slot_seq[idx], memory_order_relaxed);
-        if (slot_seq < expected) {
-            slot_unlock(idx);
-            break;
-        }
-        consumed = k + 1u;
-        if (slot_seq != expected) {
-            slot_unlock(idx);
-            continue;
-        }
-        events_buf[out_count++] = g_ring[idx];
-        slot_unlock(idx);
-    }
-
-    if (consumed > 0u && !gen_aborted) {
-        uint64_t target_r = r + consumed;
+    for (;;) {
+        /* Phase 1: snapshot records under short spinlock, without Python allocations. */
+        drain_lock();
         cursor_lock();
-        if (atomic_load_explicit(&g_ring_gen, memory_order_relaxed) == gen) {
-            uint64_t cur_r = atomic_load_explicit(&g_ring_read_seq, memory_order_relaxed);
-            if (cur_r < target_r) {
-                atomic_store_explicit(&g_ring_read_seq, target_r, memory_order_relaxed);
+        uint64_t gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
+        if ((gen & 1u) != 0u) {
+            cursor_unlock();
+            drain_unlock();
+            return PyList_New(0);
+        }
+        uint64_t w = atomic_load_explicit(&g_ring_write_seq, memory_order_relaxed);
+        uint64_t r = atomic_load_explicit(&g_ring_read_seq, memory_order_relaxed);
+        cursor_unlock();
+
+        if (w <= r) {
+            drain_unlock();
+            return PyList_New(0);
+        }
+        if (w - r > REWIND_RING_CAPACITY) {
+            r = w - REWIND_RING_CAPACITY;
+        }
+        uint64_t count = w - r;
+        if (max_events > 0 && (uint64_t)max_events < count) {
+            count = (uint64_t)max_events;
+        }
+
+        RewindDrainItem stack_buf[256];
+        RewindDrainItem *items_buf = stack_buf;
+        if (count > 256u) {
+            items_buf = (RewindDrainItem *)malloc((size_t)count * sizeof(RewindDrainItem));
+            if (items_buf == NULL) {
+                drain_unlock();
+                return PyErr_NoMemory();
             }
         }
-        cursor_unlock();
-    }
-    drain_unlock();
 
-    PyObject *list = PyList_New((Py_ssize_t)out_count);
-    if (list == NULL) {
-        if (events_buf != stack_buf) {
-            free(events_buf);
+        uint64_t consumed = 0;
+        size_t out_count = 0;
+        int gen_aborted = 0;
+        for (uint64_t k = 0; k < count; ++k) {
+            uint64_t s = r + k;
+            size_t idx = (size_t)(s & REWIND_RING_MASK);
+            uint64_t expected = (s + 1u) * 2u;
+
+            slot_lock(idx);
+            if (atomic_load_explicit(&g_ring_gen, memory_order_acquire) != gen) {
+                slot_unlock(idx);
+                gen_aborted = 1;
+                break;
+            }
+            uint64_t slot_seq = atomic_load_explicit(&g_ring_slot_seq[idx], memory_order_relaxed);
+            if (slot_seq < expected) {
+                slot_unlock(idx);
+                break;
+            }
+            consumed = k + 1u;
+            if (slot_seq != expected) {
+                slot_unlock(idx);
+                continue;
+            }
+            items_buf[out_count].seq = s;
+            items_buf[out_count].ev = g_ring[idx];
+            out_count += 1u;
+            slot_unlock(idx);
         }
-        return NULL;
-    }
-    for (size_t i = 0; i < out_count; ++i) {
-        PyObject *tup = make_event_tuple(&events_buf[i]);
-        if (tup == NULL) {
-            Py_DECREF(list);
-            if (events_buf != stack_buf) {
-                free(events_buf);
+        uint64_t target_r = r + consumed;
+        drain_unlock();
+
+        if (gen_aborted) {
+            if (items_buf != stack_buf) {
+                free(items_buf);
+            }
+            return PyList_New(0);
+        }
+
+        /* Phase 2: allocate Python list and tuples without holding any spinlock. */
+        PyObject *list = PyList_New((Py_ssize_t)out_count);
+        if (list == NULL) {
+            if (items_buf != stack_buf) {
+                free(items_buf);
             }
             return NULL;
         }
-        PyList_SET_ITEM(list, (Py_ssize_t)i, tup);
+        for (size_t i = 0; i < out_count; ++i) {
+            PyObject *tup = make_event_tuple(&items_buf[i].ev);
+            if (tup == NULL) {
+                Py_DECREF(list);
+                if (items_buf != stack_buf) {
+                    free(items_buf);
+                }
+                return NULL;
+            }
+            PyList_SET_ITEM(list, (Py_ssize_t)i, tup);
+        }
+
+        if (consumed == 0u) {
+            if (items_buf != stack_buf) {
+                free(items_buf);
+            }
+            return list;
+        }
+
+        /* Phase 3: commit g_ring_read_seq only after all Python allocations succeed. */
+        uint64_t window_start = r;
+        size_t buf_offset = 0u;
+        for (;;) {
+            drain_lock();
+            cursor_lock();
+            uint64_t cur_gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
+            if (cur_gen != gen) {
+                cursor_unlock();
+                drain_unlock();
+                if (items_buf != stack_buf) {
+                    free(items_buf);
+                }
+                Py_DECREF(list);
+                return PyList_New(0);
+            }
+            uint64_t cur_r = atomic_load_explicit(&g_ring_read_seq, memory_order_relaxed);
+            if (cur_r <= window_start) {
+                atomic_store_explicit(&g_ring_read_seq, target_r, memory_order_relaxed);
+                cursor_unlock();
+                drain_unlock();
+                if (items_buf != stack_buf) {
+                    free(items_buf);
+                }
+                return list;
+            }
+            if (cur_r < target_r) {
+                size_t keep = buf_offset;
+                while (keep < out_count && items_buf[keep].seq < cur_r) {
+                    keep += 1u;
+                }
+                cursor_unlock();
+                drain_unlock();
+                PyObject *sliced = PyList_GetSlice(
+                    list,
+                    (Py_ssize_t)(keep - buf_offset),
+                    PyList_GET_SIZE(list)
+                );
+                if (sliced == NULL) {
+                    if (items_buf != stack_buf) {
+                        free(items_buf);
+                    }
+                    Py_DECREF(list);
+                    return NULL;
+                }
+                Py_DECREF(list);
+                list = sliced;
+                buf_offset = keep;
+                window_start = cur_r;
+                continue;
+            }
+            uint64_t cur_w = atomic_load_explicit(&g_ring_write_seq, memory_order_relaxed);
+            cursor_unlock();
+            drain_unlock();
+            if (items_buf != stack_buf) {
+                free(items_buf);
+            }
+            Py_DECREF(list);
+            if (cur_w <= cur_r) {
+                return PyList_New(0);
+            }
+            break;
+        }
     }
-    if (events_buf != stack_buf) {
-        free(events_buf);
-    }
-    return list;
 }
 
 static PyObject *py_peek_events(
@@ -952,9 +1165,7 @@ static PyObject *py_peek_events(
     return list;
 }
 
-static PyObject *py_clear_ring(PyObject *self, PyObject *ignored) {
-    (void)self;
-    (void)ignored;
+static uint64_t clear_ring_impl(int bump_session) {
     clear_lock();
     drain_lock();
     cursor_lock();
@@ -962,11 +1173,17 @@ static PyObject *py_clear_ring(PyObject *self, PyObject *ignored) {
     atomic_store_explicit(&g_ring_gen, base_gen + 1u, memory_order_release);
     atomic_store_explicit(&g_ring_write_seq, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_ring_read_seq, 0u, memory_order_relaxed);
+    uint64_t sid = atomic_load_explicit(&g_ring_session_id, memory_order_relaxed);
+    if (bump_session) {
+        sid += 1u;
+        atomic_store_explicit(&g_ring_session_id, sid, memory_order_relaxed);
+    }
     cursor_unlock();
 
     for (size_t i = 0; i < REWIND_RING_CAPACITY; ++i) {
         slot_lock(i);
         atomic_store_explicit(&g_ring_slot_seq[i], 0u, memory_order_relaxed);
+        memset(&g_ring[i], 0, sizeof(RewindMemEvent));
         slot_unlock(i);
     }
 
@@ -975,7 +1192,30 @@ static PyObject *py_clear_ring(PyObject *self, PyObject *ignored) {
     cursor_unlock();
     drain_unlock();
     clear_unlock();
+    return sid;
+}
+
+static PyObject *py_clear_ring(PyObject *self, PyObject *ignored) {
+    (void)self;
+    (void)ignored;
+    clear_ring_impl(0);
     Py_RETURN_NONE;
+}
+
+static PyObject *py_reset_ring(PyObject *self, PyObject *ignored) {
+    (void)self;
+    (void)ignored;
+    uint64_t sid = clear_ring_impl(1);
+    return PyLong_FromUnsignedLongLong((unsigned long long)sid);
+}
+
+static PyObject *py_ring_session_id(PyObject *self, PyObject *ignored) {
+    (void)self;
+    (void)ignored;
+    cursor_lock();
+    uint64_t sid = atomic_load_explicit(&g_ring_session_id, memory_order_acquire);
+    cursor_unlock();
+    return PyLong_FromUnsignedLongLong((unsigned long long)sid);
 }
 
 static PyObject *py_ring_stats(PyObject *self, PyObject *ignored) {
@@ -1124,6 +1364,18 @@ static PyMethodDef rewindpy_native_methods[] = {
         py_clear_ring,
         METH_NOARGS,
         "Reset the ring buffer cursors and slots.",
+    },
+    {
+        "reset_ring",
+        py_reset_ring,
+        METH_NOARGS,
+        "Reset the ring buffer cursors/slots and advance session epoch.",
+    },
+    {
+        "ring_session_id",
+        py_ring_session_id,
+        METH_NOARGS,
+        "Return the active native ring buffer session epoch.",
     },
     {
         "ring_stats",

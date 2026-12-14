@@ -76,7 +76,7 @@ pub fn parse_epoch_millis(raw: &str) -> Result<i64> {
     let integer = s
         .parse::<i64>()
         .with_context(|| format!("invalid epoch timestamp '{raw}'"))?;
-    if integer.abs() >= PLAIN_MILLIS_THRESHOLD {
+    if integer.unsigned_abs() >= PLAIN_MILLIS_THRESHOLD as u64 {
         Ok(integer)
     } else {
         integer
@@ -260,6 +260,8 @@ pub fn execute_bisect_time(
     let mut probes_executed = 0usize;
     let mut preset_results = Vec::new();
     let mut outcome_breakdown = OutcomeBreakdown::default();
+    let mut first_failing_preset: Option<(ClockEpoch, i64, String)> = None;
+    let mut first_invalid_preset: Option<(ClockEpoch, i64, OutcomeClass)> = None;
 
     if cfg.probe_presets {
         let presets: Vec<ClockEpoch> = if cfg.presets.is_empty() {
@@ -283,6 +285,12 @@ pub fn execute_bisect_time(
             let passed = class == OutcomeClass::TargetPass;
             if passed {
                 cleanup_run(store, &rec.run_id);
+            } else if class == OutcomeClass::TargetFailure {
+                if first_failing_preset.is_none() {
+                    first_failing_preset = Some((preset, epoch_ms, rec.run_id.clone()));
+                }
+            } else if first_invalid_preset.is_none() {
+                first_invalid_preset = Some((preset, epoch_ms, class));
             }
             preset_results.push(PresetProbeResult {
                 preset,
@@ -330,29 +338,89 @@ pub fn execute_bisect_time(
 
     if cfg.from_epoch_ms == cfg.to_epoch_ms {
         let passed = from_class == OutcomeClass::TargetPass;
-        let (verdict, first_fail_run_id) = if passed {
+        if passed {
             cleanup_run(store, &from_rec.run_id);
-            (BisectVerdict::AllPassed, None)
+            if first_failing_preset.is_some() || first_invalid_preset.is_some() {
+                let reason = match (&first_failing_preset, &first_invalid_preset) {
+                    (Some((preset, ms, _)), Some((inv_preset, inv_ms, inv_cls))) => format!(
+                        "requested preset {} ({}, {ms}ms) failed and preset {} ({}, {inv_ms}ms) ended with {inv_cls}, while endpoint {} ({}ms) passed",
+                        preset.as_str(),
+                        format_epoch_utc(*ms),
+                        inv_preset.as_str(),
+                        format_epoch_utc(*inv_ms),
+                        format_epoch_utc(cfg.from_epoch_ms),
+                        cfg.from_epoch_ms,
+                    ),
+                    (Some((preset, ms, _)), None) => format!(
+                        "requested preset {} ({}, {ms}ms) failed while endpoint {} ({}ms) passed",
+                        preset.as_str(),
+                        format_epoch_utc(*ms),
+                        format_epoch_utc(cfg.from_epoch_ms),
+                        cfg.from_epoch_ms,
+                    ),
+                    (None, Some((inv_preset, inv_ms, inv_cls))) => format!(
+                        "requested preset {} ({}, {inv_ms}ms) ended with {inv_cls} instead of a valid target pass",
+                        inv_preset.as_str(),
+                        format_epoch_utc(*inv_ms),
+                    ),
+                    (None, None) => unreachable!(),
+                };
+                return Ok(BisectTimeReport {
+                    from_epoch_ms: cfg.from_epoch_ms,
+                    to_epoch_ms: cfg.to_epoch_ms,
+                    from_status,
+                    to_status: from_status,
+                    transition_found: false,
+                    last_pass_epoch_ms: Some(cfg.from_epoch_ms),
+                    last_pass_utc: Some(format_epoch_utc(cfg.from_epoch_ms)),
+                    first_fail_epoch_ms: first_failing_preset.as_ref().map(|(_, ms, _)| *ms),
+                    first_fail_utc: first_failing_preset
+                        .as_ref()
+                        .map(|(_, ms, _)| format_epoch_utc(*ms)),
+                    first_fail_run_id: first_failing_preset.map(|(_, _, id)| id),
+                    probes_executed,
+                    preset_results,
+                    verdict: BisectVerdict::Inconclusive,
+                    inconclusive_reason: Some(reason),
+                    outcome_breakdown,
+                });
+            }
+            return Ok(BisectTimeReport {
+                from_epoch_ms: cfg.from_epoch_ms,
+                to_epoch_ms: cfg.to_epoch_ms,
+                from_status,
+                to_status: from_status,
+                transition_found: false,
+                last_pass_epoch_ms: Some(cfg.from_epoch_ms),
+                last_pass_utc: Some(format_epoch_utc(cfg.from_epoch_ms)),
+                first_fail_epoch_ms: None,
+                first_fail_utc: None,
+                first_fail_run_id: None,
+                probes_executed,
+                preset_results,
+                verdict: BisectVerdict::AllPassed,
+                inconclusive_reason: None,
+                outcome_breakdown,
+            });
         } else {
-            (BisectVerdict::AllFailed, Some(from_rec.run_id))
-        };
-        return Ok(BisectTimeReport {
-            from_epoch_ms: cfg.from_epoch_ms,
-            to_epoch_ms: cfg.to_epoch_ms,
-            from_status,
-            to_status: from_status,
-            transition_found: false,
-            last_pass_epoch_ms: passed.then_some(cfg.from_epoch_ms),
-            last_pass_utc: passed.then(|| format_epoch_utc(cfg.from_epoch_ms)),
-            first_fail_epoch_ms: (!passed).then_some(cfg.from_epoch_ms),
-            first_fail_utc: (!passed).then(|| format_epoch_utc(cfg.from_epoch_ms)),
-            first_fail_run_id,
-            probes_executed,
-            preset_results,
-            verdict,
-            inconclusive_reason: None,
-            outcome_breakdown,
-        });
+            return Ok(BisectTimeReport {
+                from_epoch_ms: cfg.from_epoch_ms,
+                to_epoch_ms: cfg.to_epoch_ms,
+                from_status,
+                to_status: from_status,
+                transition_found: false,
+                last_pass_epoch_ms: None,
+                last_pass_utc: None,
+                first_fail_epoch_ms: Some(cfg.from_epoch_ms),
+                first_fail_utc: Some(format_epoch_utc(cfg.from_epoch_ms)),
+                first_fail_run_id: Some(from_rec.run_id),
+                probes_executed,
+                preset_results,
+                verdict: BisectVerdict::AllFailed,
+                inconclusive_reason: None,
+                outcome_breakdown,
+            });
+        }
     }
 
     let (to_rec, to_class) = probe_with_retry(
@@ -399,6 +467,51 @@ pub fn execute_bisect_time(
         if from_class == OutcomeClass::TargetPass {
             cleanup_run(store, &from_rec.run_id);
             cleanup_run(store, &to_rec.run_id);
+            if first_failing_preset.is_some() || first_invalid_preset.is_some() {
+                let reason = match (&first_failing_preset, &first_invalid_preset) {
+                    (Some((preset, ms, _)), Some((inv_preset, inv_ms, inv_cls))) => format!(
+                        "requested preset {} ({}, {ms}ms) failed and preset {} ({}, {inv_ms}ms) ended with {inv_cls}, while range [{} .. {}] passed",
+                        preset.as_str(),
+                        format_epoch_utc(*ms),
+                        inv_preset.as_str(),
+                        format_epoch_utc(*inv_ms),
+                        format_epoch_utc(cfg.from_epoch_ms),
+                        format_epoch_utc(cfg.to_epoch_ms),
+                    ),
+                    (Some((preset, ms, _)), None) => format!(
+                        "requested preset {} ({}, {ms}ms) failed while range [{} .. {}] passed",
+                        preset.as_str(),
+                        format_epoch_utc(*ms),
+                        format_epoch_utc(cfg.from_epoch_ms),
+                        format_epoch_utc(cfg.to_epoch_ms),
+                    ),
+                    (None, Some((inv_preset, inv_ms, inv_cls))) => format!(
+                        "requested preset {} ({}, {inv_ms}ms) ended with {inv_cls} instead of a valid target pass",
+                        inv_preset.as_str(),
+                        format_epoch_utc(*inv_ms),
+                    ),
+                    (None, None) => unreachable!(),
+                };
+                return Ok(BisectTimeReport {
+                    from_epoch_ms: cfg.from_epoch_ms,
+                    to_epoch_ms: cfg.to_epoch_ms,
+                    from_status,
+                    to_status,
+                    transition_found: false,
+                    last_pass_epoch_ms: Some(cfg.to_epoch_ms),
+                    last_pass_utc: Some(format_epoch_utc(cfg.to_epoch_ms)),
+                    first_fail_epoch_ms: first_failing_preset.as_ref().map(|(_, ms, _)| *ms),
+                    first_fail_utc: first_failing_preset
+                        .as_ref()
+                        .map(|(_, ms, _)| format_epoch_utc(*ms)),
+                    first_fail_run_id: first_failing_preset.map(|(_, _, id)| id),
+                    probes_executed,
+                    preset_results,
+                    verdict: BisectVerdict::Inconclusive,
+                    inconclusive_reason: Some(reason),
+                    outcome_breakdown,
+                });
+            }
             return Ok(BisectTimeReport {
                 from_epoch_ms: cfg.from_epoch_ms,
                 to_epoch_ms: cfg.to_epoch_ms,
@@ -454,8 +567,8 @@ pub fn execute_bisect_time(
         let ref_fp = FailureFingerprint::of(&to_rec);
         let mut fail_run_id = to_rec.run_id;
 
-        while hi.saturating_sub(lo) > tol {
-            let mid = lo + (hi - lo) / 2;
+        while (hi as i128 - lo as i128) > tol as i128 {
+            let mid = (lo as i128 + (hi as i128 - lo as i128) / 2) as i64;
             if mid == lo || mid == hi {
                 break;
             }
@@ -533,8 +646,8 @@ pub fn execute_bisect_time(
     cleanup_run(store, &to_rec.run_id);
     let ref_fp = FailureFingerprint::of(&from_rec);
     let mut fail_run_id = from_rec.run_id;
-    while hi.saturating_sub(lo) > tol {
-        let mid = lo + (hi - lo) / 2;
+    while (hi as i128 - lo as i128) > tol as i128 {
+        let mid = (lo as i128 + (hi as i128 - lo as i128) / 2) as i64;
         if mid == lo || mid == hi {
             break;
         }
@@ -832,8 +945,8 @@ pub fn execute_queue_delay_bisect(
         let ref_fp = FailureFingerprint::of(&max_rec);
         let mut fail_run_id = max_rec.run_id;
 
-        while hi.saturating_sub(lo) > tol {
-            let mid = lo + (hi - lo) / 2;
+        while (hi as u128 - lo as u128) > tol as u128 {
+            let mid = (lo as u128 + (hi as u128 - lo as u128) / 2) as u64;
             if mid == lo || mid == hi {
                 break;
             }
@@ -904,8 +1017,8 @@ pub fn execute_queue_delay_bisect(
     let ref_fp = FailureFingerprint::of(&min_rec);
     let mut fail_run_id = min_rec.run_id;
     let mut pass_run_id = max_rec.run_id;
-    while hi.saturating_sub(lo) > tol {
-        let mid = lo + (hi - lo) / 2;
+    while (hi as u128 - lo as u128) > tol as u128 {
+        let mid = (lo as u128 + (hi as u128 - lo as u128) / 2) as u64;
         if mid == lo || mid == hi {
             break;
         }
@@ -1662,5 +1775,123 @@ esac
             .inconclusive_reason
             .as_deref()
             .is_some_and(|r| r.contains("harness_error")));
+    }
+
+    #[test]
+    fn parse_epoch_millis_and_bisect_time_handle_i64_min_and_wide_spans_without_overflow() {
+        assert_eq!(
+            parse_epoch_millis(&i64::MIN.to_string()).unwrap(),
+            i64::MIN
+        );
+        assert_eq!(
+            parse_epoch_millis(&format!("{}ms", i64::MIN)).unwrap(),
+            i64::MIN
+        );
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let cfg = BisectTimeConfig {
+            from_epoch_ms: i64::MIN,
+            to_epoch_ms: i64::MAX,
+            tolerance_ms: 1,
+            probe_presets: false,
+            presets: Vec::new(),
+        };
+        let report = execute_bisect_time(
+            &store,
+            &TimeBombMockAdapter { bomb_epoch_ms: 0 },
+            &base_req(),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(report.verdict, BisectVerdict::TransitionFound);
+        assert!(report.transition_found);
+        assert_eq!(report.last_pass_epoch_ms, Some(-1));
+        assert_eq!(report.first_fail_epoch_ms, Some(0));
+    }
+
+    #[test]
+    fn bisect_time_failing_or_invalid_requested_presets_prevent_all_passed() {
+        // 1. Range [2024-01-01, 2024-01-02] passes, but LeapDay preset (2024-02-29) fails.
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let cfg = BisectTimeConfig {
+            from_epoch_ms: parse_epoch_millis("2024-01-01").unwrap(),
+            to_epoch_ms: parse_epoch_millis("2024-01-02").unwrap(),
+            tolerance_ms: 1000,
+            probe_presets: true,
+            presets: vec![ClockEpoch::LeapDay],
+        };
+        let report = execute_bisect_time(
+            &store,
+            &TimeBombMockAdapter {
+                bomb_epoch_ms: parse_epoch_millis("2024-02-29").unwrap(),
+            },
+            &base_req(),
+            &cfg,
+        )
+        .unwrap();
+        assert_ne!(report.verdict, BisectVerdict::AllPassed);
+        assert_eq!(report.verdict, BisectVerdict::Inconclusive);
+        assert!(report.first_fail_run_id.is_some());
+        assert!(report
+            .inconclusive_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("leap_day")));
+
+        // 2. Single-point range passes, but preset fails with HarnessError -> Inconclusive.
+        struct PresetHarnessErrorAdapter;
+        impl WorkerAdapter for PresetHarnessErrorAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let is_preset = req.perturbations.clock_epoch.is_some();
+                let script = if is_preset {
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+echo '{"status":"harness_error","exitCode":1,"steps":0,"virtualTimeNs":0,"failure":{"kind":"agent","message":"broken preset","step":0,"thread":"T0","location":null,"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+exit 1
+"#
+                } else {
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}' > "$run_dir/.worker_result.json"
+exit 0
+"#
+                };
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+        let dir2 = tempdir().unwrap();
+        let store2 = RunStore::new(dir2.path().to_path_buf());
+        let same_day = parse_epoch_millis("2024-01-01").unwrap();
+        let cfg2 = BisectTimeConfig {
+            from_epoch_ms: same_day,
+            to_epoch_ms: same_day,
+            tolerance_ms: 1000,
+            probe_presets: true,
+            presets: vec![ClockEpoch::Y2038],
+        };
+        let report2 =
+            execute_bisect_time(&store2, &PresetHarnessErrorAdapter, &base_req(), &cfg2)
+                .unwrap();
+        assert_ne!(report2.verdict, BisectVerdict::AllPassed);
+        assert_eq!(report2.verdict, BisectVerdict::Inconclusive);
+        assert!(report2
+            .inconclusive_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("y2038") && r.contains("harness_error")));
     }
 }

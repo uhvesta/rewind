@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import fcntl
+import functools
 import gc
 import io
 import json
@@ -58,10 +59,14 @@ from .protocol import (
     FailureInfo,
     HarnessConfigError,
     LocationInfo,
+    ParentEventsData,
     ScheduleDecision,
     ScheduleWriter,
+    load_parent_events,
+    load_parent_schedule_meta,
     normalize_fs_path,
     normalize_loc,
+    parse_reseed_event,
     read_schedule_bin,
 )
 from .stacklet import (
@@ -522,7 +527,13 @@ class ProcessWatchdog:
         self._started: bool = False
         if self._parent_pids or self.wall_timeout_s > 0 or self._stdin_fd is not None:
             self._started = True
-            _orig.orig_start_new_thread(self._run, ())
+            try:
+                _orig.orig_start_new_thread(self._run, ())
+            except BaseException:
+                self._started = False
+                self._done.set()
+                self._close_stdin_fd()
+                raise
         else:
             self._done.set()
 
@@ -896,6 +907,50 @@ def _diff_tls_snapshots(
     return diffs
 
 
+def _is_pytest_excepthook(hook: Any) -> bool:
+    """Return True if hook (or any partial/__wrapped__/__func__ target) belongs to _pytest."""
+    seen: set[int] = set()
+    cur = hook
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        hook_mod = getattr(cur, "__module__", "") or getattr(
+            getattr(cur, "__func__", None), "__module__", ""
+        )
+        if isinstance(hook_mod, str) and (hook_mod == "_pytest" or hook_mod.startswith("_pytest.")):
+            return True
+        if not isinstance(cur, functools.partial):
+            type_mod = getattr(type(cur), "__module__", "")
+            if isinstance(type_mod, str) and (type_mod == "_pytest" or type_mod.startswith("_pytest.")):
+                return True
+        if isinstance(cur, functools.partial):
+            cur = cur.func
+        elif getattr(cur, "__wrapped__", None) is not None:
+            cur = getattr(cur, "__wrapped__", None)
+        elif getattr(cur, "__func__", None) is not None:
+            cur = getattr(cur, "__func__", None)
+        else:
+            break
+    return False
+
+
+def _close_writer_quietly(writer: Any, *, discard: bool = False) -> None:
+    if writer is None:
+        return
+    close_fn = getattr(writer, "close", None)
+    if not callable(close_fn):
+        return
+    try:
+        if discard:
+            try:
+                close_fn(discard=True)
+                return
+            except TypeError:
+                pass
+        close_fn()
+    except Exception:
+        pass
+
+
 class RewindScheduler:
     """Single-token cooperative scheduler coordinating threads, virtual time, and synchronization."""
 
@@ -972,8 +1027,168 @@ class RewindScheduler:
         checkpoint_callback: Callable[[int, Any], None] | None = None,
         parent_schedule: tuple[Any, list[ScheduleDecision]] | None = None,
         parent_events_text: str | None = None,
+        parent_events_data: ParentEventsData | None = None,
+        parent_meta_points: dict[int, int] | None = None,
         replay_reseed_after_step: int | None = None,
         replay_reseed_seed: int | None = None,
+    ) -> None:
+        self.schedule_writer = schedule_writer
+        self.event_writer = event_writer
+        try:
+            self._init_body(
+                mode=mode,
+                strategy=strategy,
+                seed=seed,
+                depth=depth,
+                max_steps=max_steps,
+                timeout_virtual_ns=timeout_virtual_ns,
+                project_root=project_root,
+                fork_from_step=fork_from_step,
+                parent_schedule_path=parent_schedule_path,
+                unmanaged_block_ms=unmanaged_block_ms,
+                exit_on_hang=exit_on_hang,
+                detect_external_io=detect_external_io,
+                fail_on_external_io=fail_on_external_io,
+                fault_inject=fault_inject,
+                virtual_cpus=virtual_cpus,
+                timezone=timezone,
+                locale=locale,
+                granularity=granularity,
+                clock_chaos=clock_chaos,
+                clock_epoch_preset=clock_epoch_preset,
+                listdir_shuffle=listdir_shuffle,
+                hermetic_fs=hermetic_fs,
+                fail_on_unhermetic_fs=fail_on_unhermetic_fs,
+                gc_chaos=gc_chaos,
+                test_order_seed=test_order_seed,
+                check_state_leak=check_state_leak,
+                detect_subprocess=detect_subprocess,
+                detect_lock_cycles=detect_lock_cycles,
+                detect_races=detect_races,
+                check_resource_leaks=check_resource_leaks,
+                cancel_chaos=cancel_chaos,
+                seed_entropy=seed_entropy,
+                pct_horizon=pct_horizon,
+                conflict_sites=conflict_sites,
+                spurious_wakeups=spurious_wakeups,
+                stale_reads=stale_reads,
+                timeout_chaos=timeout_chaos,
+                interrupt_chaos=interrupt_chaos,
+                collection_shuffle=collection_shuffle,
+                check_static_mutation=check_static_mutation,
+                detect_port_leaks=detect_port_leaks,
+                detect_check_then_act=detect_check_then_act,
+                detect_fragile_asserts=detect_fragile_asserts,
+                detect_temp_collisions=detect_temp_collisions,
+                first_concurrent_step=first_concurrent_step,
+                last_concurrent_step=last_concurrent_step,
+                record_manifest=record_manifest,
+                temp_tracker=temp_tracker,
+                test_id=test_id,
+                step_cost_ns=step_cost_ns,
+                sleep_jitter_pct=sleep_jitter_pct,
+                fail_on_unmanaged=fail_on_unmanaged,
+                unmanaged_policy=unmanaged_policy,
+                forced_step=forced_step,
+                forced_tid=forced_tid,
+                record_branch_points=record_branch_points,
+                parent_events_path=parent_events_path,
+                pass_fast=pass_fast,
+                debug=debug,
+                turbo_prefix_until_step=turbo_prefix_until_step,
+                snapshot_keypoint_step=snapshot_keypoint_step,
+                snapshot_control_pipe=snapshot_control_pipe,
+                target_bci_set=target_bci_set,
+                use_stacklets=use_stacklets,
+                checkpoint_step=checkpoint_step,
+                checkpoint_callback=checkpoint_callback,
+                parent_schedule=parent_schedule,
+                parent_events_text=parent_events_text,
+                parent_events_data=parent_events_data,
+                parent_meta_points=parent_meta_points,
+                replay_reseed_after_step=replay_reseed_after_step,
+                replay_reseed_seed=replay_reseed_seed,
+            )
+        except BaseException:
+            _close_writer_quietly(event_writer, discard=True)
+            _close_writer_quietly(schedule_writer)
+            raise
+
+    def _init_body(
+        self,
+        *,
+        mode: str,
+        strategy: str,
+        seed: int,
+        depth: int,
+        max_steps: int,
+        timeout_virtual_ns: int,
+        project_root: str | None,
+        fork_from_step: int | None,
+        parent_schedule_path: str | None,
+        unmanaged_block_ms: int,
+        exit_on_hang: bool,
+        detect_external_io: bool,
+        fail_on_external_io: bool,
+        fault_inject: list[str] | tuple[str, ...] | set[str] | None,
+        virtual_cpus: int,
+        timezone: str,
+        locale: str,
+        granularity: str,
+        clock_chaos: bool,
+        clock_epoch_preset: str | None,
+        listdir_shuffle: bool,
+        hermetic_fs: bool,
+        fail_on_unhermetic_fs: bool,
+        gc_chaos: bool,
+        test_order_seed: int | None,
+        check_state_leak: bool,
+        detect_subprocess: bool,
+        detect_lock_cycles: bool,
+        detect_races: bool,
+        check_resource_leaks: bool,
+        cancel_chaos: bool,
+        seed_entropy: bool,
+        pct_horizon: int | None,
+        conflict_sites: list[str] | tuple[str, ...] | None,
+        spurious_wakeups: bool,
+        stale_reads: bool,
+        timeout_chaos: bool,
+        interrupt_chaos: bool,
+        collection_shuffle: bool,
+        check_static_mutation: bool,
+        detect_port_leaks: bool,
+        detect_check_then_act: bool,
+        detect_fragile_asserts: bool,
+        detect_temp_collisions: bool,
+        first_concurrent_step: int | None,
+        last_concurrent_step: int | None,
+        record_manifest: bool,
+        temp_tracker: TempPathTracker | None,
+        test_id: str | None,
+        step_cost_ns: int | None,
+        sleep_jitter_pct: int | None,
+        fail_on_unmanaged: bool,
+        unmanaged_policy: str | None,
+        forced_step: int | None,
+        forced_tid: int | None,
+        record_branch_points: bool,
+        parent_events_path: str | Path | None,
+        pass_fast: bool,
+        debug: bool,
+        turbo_prefix_until_step: int,
+        snapshot_keypoint_step: int | None,
+        snapshot_control_pipe: str | None,
+        target_bci_set: list[str] | tuple[str, ...] | None,
+        use_stacklets: bool,
+        checkpoint_step: int | None,
+        checkpoint_callback: Callable[[int, Any], None] | None,
+        parent_schedule: tuple[Any, list[ScheduleDecision]] | None,
+        parent_events_text: str | None,
+        parent_events_data: ParentEventsData | None,
+        parent_meta_points: dict[int, int] | None,
+        replay_reseed_after_step: int | None,
+        replay_reseed_seed: int | None,
     ) -> None:
         self.mode = "run" if mode == "check" else mode
         norm_strategy = str(strategy or "pct").strip().lower() or "pct"
@@ -984,12 +1199,13 @@ class RewindScheduler:
                 f"Unsupported strategy {norm_strategy!r}; expected one of {', '.join(VALID_STRATEGIES)}"
             )
         self.strategy = norm_strategy
+        self._target_seed = seed
         self.seed = seed
         self.depth = max(1, depth)
         self.max_steps = max_steps
         self.timeout_virtual_ns = timeout_virtual_ns
-        self.schedule_writer = schedule_writer
-        self.event_writer = event_writer
+        schedule_writer = self.schedule_writer
+        event_writer = self.event_writer
         self.project_root = project_root
         self.fork_from_step = fork_from_step
         self.unmanaged_block_ms = unmanaged_block_ms
@@ -1169,6 +1385,7 @@ class RewindScheduler:
         self._crash_slice: dict[str, Any] | None = None
         self._caller_loc_cache: dict[tuple[Any, int, bool], str] = {}
         self._forced_applied: bool = False
+        self._forced_unreached_detail: str | None = None
         self._counterfactual_diverged: bool = False
         self._replay_tiebreak: bool = False
         self._branch_points: deque[tuple[int, int, tuple[int, ...], str, str]] = deque(maxlen=_MAX_BRANCH_POINTS)
@@ -1269,9 +1486,10 @@ class RewindScheduler:
                 self.fork_from_step = k
                 self._in_prefix = k > 0
 
-        # PRNGs: during replay or fork prefix (1..=K), use parent_seed so sleep jitter
-        # and user RNG calls match the parent run bit-for-bit.
-        init_seed = self._parent_seed if self._in_prefix else self.seed
+        # PRNGs & active execution seed: during replay or fork prefix (1..=K), use parent_seed
+        # so sleep jitter, user RNG calls, asyncio timer ordering, and SOTA match the parent run.
+        init_seed = self._parent_seed if self._in_prefix else self._target_seed
+        self.seed = init_seed
         self._init_seed = init_seed
         self._reset_rngs_locked(init_seed)
 
@@ -1292,122 +1510,23 @@ class RewindScheduler:
         self._recorded_reseed_steps_set: set[int] = set()
 
         if self.mode in ("replay", "fork"):
-            eff_parent_events: Path | None = None
-            with _orig.suspend_blockbuster():
-                if parent_events_path is not None and str(parent_events_path):
-                    cand = Path(parent_events_path)
-                    if cand.is_file():
-                        eff_parent_events = cand
-                    elif cand.exists() or cand.is_symlink():
-                        raise HarnessConfigError(
-                            f"Parent events path {cand} is not a readable regular file"
-                        )
-                elif parent_schedule_path is not None:
-                    cand = Path(parent_schedule_path).with_name("events.jsonl")
-                    if cand.is_file():
-                        eff_parent_events = cand
-
-            parsed_parent_events: list[tuple[int, int, str, str, str, str, str, str]] = []
-            parsed_parent_raw: list[bytes | None] = []
-            loaded_parent_events = False
-            collect_turbo_raw = self._in_turbo_prefix
-            canonical_jsonl: bool | None = None
-            turbo_until = self.turbo_prefix_until_step
-            if eff_parent_events is not None or parent_events_text is not None:
-                src_label = (
-                    str(eff_parent_events)
-                    if eff_parent_events is not None
-                    else (str(parent_events_path) if parent_events_path is not None else "<parent events>")
+            ev_data = parent_events_data
+            if ev_data is None:
+                ev_data = load_parent_events(
+                    parent_events_path=parent_events_path,
+                    parent_schedule_path=parent_schedule_path,
+                    parent_events_text=parent_events_text,
+                    collect_turbo_raw=self._in_turbo_prefix,
+                    turbo_until=self.turbo_prefix_until_step,
                 )
-                json_loads = json.loads
-                append_ev = parsed_parent_events.append
-                append_raw = parsed_parent_raw.append
-                try:
-                    with _orig.suspend_blockbuster():
-                        with (
-                            io.StringIO(parent_events_text)
-                            if parent_events_text is not None
-                            else _orig.orig_builtins_open(eff_parent_events, "rb")
-                        ) as fp:
-                            for line_no, raw_line in enumerate(fp, start=1):
-                                if isinstance(raw_line, (bytes, bytearray)):
-                                    try:
-                                        line = raw_line.decode("utf-8").strip()
-                                    except UnicodeDecodeError as exc:
-                                        preview_b = bytes(raw_line[:80])
-                                        raise HarnessConfigError(
-                                            f"Invalid UTF-8 in parent events file {src_label} at line {line_no} ({preview_b!r}): {exc}"
-                                        ) from exc
-                                else:
-                                    line = raw_line.strip()
-                                if not line:
-                                    continue
-                                try:
-                                    rec = json_loads(line)
-                                    if not isinstance(rec, dict):
-                                        raise TypeError(
-                                            f"expected JSON object, got {type(rec).__name__}"
-                                        )
-                                    raw_step = rec["step"]
-                                    if isinstance(raw_step, bool):
-                                        raise TypeError("field 'step' must be an integer, not bool")
-                                    raw_t = rec.get("t", 0)
-                                    if isinstance(raw_t, bool):
-                                        raise TypeError("field 't' must be an integer, not bool")
-                                    ev_tuple = (
-                                        int(raw_step),
-                                        int(raw_t),
-                                        str(rec.get("tid", "")),
-                                        str(rec.get("kind", "")),
-                                        str(rec.get("op", "")),
-                                        str(rec.get("loc", "")),
-                                        str(rec.get("res", "")),
-                                        str(rec.get("detail", "")),
-                                    )
-                                except Exception as exc:
-                                    preview = line if len(line) <= 120 else line[:117] + "..."
-                                    raise HarnessConfigError(
-                                        f"Invalid parent events file {src_label} at line {line_no} ({preview!r}): {exc}"
-                                    ) from exc
-                                append_ev(ev_tuple)
-                                if collect_turbo_raw:
-                                    raw_b: bytes | None = None
-                                    if ev_tuple[0] <= turbo_until and not ev_tuple[4].startswith("fs."):
-                                        if canonical_jsonl is None:
-                                            canonical_jsonl = (
-                                                line
-                                                == json.dumps(
-                                                    {
-                                                        "step": ev_tuple[0],
-                                                        "t": ev_tuple[1],
-                                                        "tid": ev_tuple[2],
-                                                        "kind": ev_tuple[3],
-                                                        "op": ev_tuple[4],
-                                                        "loc": ev_tuple[5],
-                                                        "res": ev_tuple[6],
-                                                        "detail": ev_tuple[7],
-                                                    },
-                                                    separators=(",", ":"),
-                                                    ensure_ascii=False,
-                                                )
-                                            )
-                                        if (
-                                            canonical_jsonl
-                                            and line.startswith('{"step":')
-                                            and '": "' not in line
-                                            and '", "' not in line
-                                            and "\\u" not in line
-                                            and ',"detail":' in line
-                                        ):
-                                            raw_b = (line + "\n").encode("utf-8")
-                                    append_raw(raw_b)
-                    loaded_parent_events = True
-                except HarnessConfigError:
-                    raise
-                except OSError as exc:
-                    raise HarnessConfigError(
-                        f"Failed to read parent events file {src_label}: {exc}"
-                    ) from exc
+            parsed_parent_events: list[tuple[int, int, str, str, str, str, str, str]] = (
+                list(ev_data.events) if ev_data is not None else []
+            )
+            parsed_parent_raw: list[bytes | None] = (
+                list(ev_data.turbo_raw) if ev_data is not None else []
+            )
+            loaded_parent_events = ev_data is not None
+            turbo_until = self.turbo_prefix_until_step
 
             for ev_step, _t, _tid, _kind, op, _loc, res, detail in parsed_parent_events:
                 if op == "replay.reseed":
@@ -1415,37 +1534,15 @@ class RewindScheduler:
                     if parsed_reseed is not None:
                         self._replay_reseed_points[parsed_reseed[0]] = parsed_reseed[1]
 
-            if parent_schedule_path is not None:
-                meta_path = Path(parent_schedule_path).with_name("schedule_meta.json")
-                try:
-                    meta: Any = None
-                    with _orig.suspend_blockbuster():
-                        if meta_path.is_file():
-                            with _orig.orig_builtins_open(meta_path, "r", encoding="utf-8") as fp:
-                                meta = json.load(fp)
-                    if isinstance(meta, dict):
-                        raw_step = meta.get("replayReseedAfterStep")
-                        raw_seed = meta.get("replayReseedSeed")
-                        if raw_step is not None and raw_seed is not None:
-                            step_val = int(raw_step)
-                            if step_val >= 0:
-                                self._replay_reseed_points[step_val] = int(raw_seed)
-                        raw_points = meta.get("reseedPoints")
-                        if isinstance(raw_points, list):
-                            for pt in raw_points:
-                                if (
-                                    isinstance(pt, dict)
-                                    and pt.get("afterStep") is not None
-                                    and pt.get("seed") is not None
-                                ):
-                                    pt_step = int(pt["afterStep"])
-                                    if pt_step >= 0:
-                                        self._replay_reseed_points[pt_step] = int(pt["seed"])
-                except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                    pass
+            meta_points = (
+                parent_meta_points
+                if parent_meta_points is not None
+                else load_parent_schedule_meta(parent_schedule_path)
+            )
+            self._replay_reseed_points.update(meta_points)
 
             if self.replay_reseed_after_step is not None:
-                reseed_seed = self.seed if self.replay_reseed_seed is None else self.replay_reseed_seed
+                reseed_seed = self._target_seed if self.replay_reseed_seed is None else self.replay_reseed_seed
                 self._replay_reseed_points[self.replay_reseed_after_step] = reseed_seed
 
             if self._in_prefix and loaded_parent_events:
@@ -1492,7 +1589,9 @@ class RewindScheduler:
             if 0 in self._replay_reseed_points:
                 reseed0 = self._replay_reseed_points[0]
                 self._applied_reseed_steps.add(0)
+                self.seed = reseed0
                 self._reset_rngs_locked(reseed0)
+                self._sync_sota_seed_locked(reseed0)
                 self._record_reseed_event_locked(0, reseed0)
 
         # PCT, Wakeup, Conflict & Starve state
@@ -1659,24 +1758,25 @@ class RewindScheduler:
         self._futures_rng = SplitMix64(seed ^ FUTURES_SEED_MASK)
         self._collection_rng = SplitMix64(seed ^ COLLECTION_SEED_MASK)
 
+    def _sync_sota_seed_locked(self, new_seed: int) -> None:
+        """Keep active SOTA config and chaos controllers synced across reseed boundaries."""
+        sota_mod = sys.modules.get("rewindpy.detectors_sota")
+        if sota_mod is None or not sota_mod.is_sota_enabled():
+            return
+        import dataclasses
+
+        with sota_mod._SOTA_LOCK:
+            cur_cfg = sota_mod._SOTA_CONFIG
+            if cur_cfg.seed != new_seed:
+                sota_mod._SOTA_CONFIG = dataclasses.replace(cur_cfg, seed=new_seed)
+            if cur_cfg.fs_chaos:
+                sota_mod._ACTIVE_FS_CHAOS = sota_mod.FsChaosController(seed=new_seed)
+            if cur_cfg.dns_chaos:
+                sota_mod._ACTIVE_DNS_CHAOS = sota_mod.DnsChaosController(seed=new_seed)
+
     @staticmethod
     def _parse_reseed_event(ev_step: int, res: str, detail: str) -> tuple[int, int] | None:
-        after_step: int | None = ev_step if ev_step >= 0 else None
-        reseed_val: int | None = None
-        for token in f"{res} {detail}".split():
-            if token.startswith("after_step="):
-                try:
-                    after_step = int(token.split("=", 1)[1])
-                except ValueError:
-                    pass
-            elif token.startswith("seed="):
-                try:
-                    reseed_val = int(token.split("=", 1)[1])
-                except ValueError:
-                    pass
-        if after_step is not None and after_step >= 0 and reseed_val is not None:
-            return (after_step, reseed_val)
-        return None
+        return parse_reseed_event(ev_step, res, detail)
 
     def _record_reseed_event_locked(self, step: int, new_seed: int) -> None:
         if step in self._recorded_reseed_steps_set:
@@ -1700,7 +1800,9 @@ class RewindScheduler:
         if step in self._replay_reseed_points and step not in self._applied_reseed_steps:
             new_seed = self._replay_reseed_points[step]
             self._applied_reseed_steps.add(step)
+            self.seed = new_seed
             self._reset_rngs_locked(new_seed)
+            self._sync_sota_seed_locked(new_seed)
             self._spurious_streaks.clear()
             self._record_reseed_event_locked(step, new_seed)
 
@@ -2079,7 +2181,9 @@ class RewindScheduler:
                     if new_forced_tid < 0:
                         raise ValueError(f"Invalid forced_tid in RESTORE control message: {parts[2]!r}")
             self.seed = new_seed
+            self._target_seed = new_seed
             self._reset_rngs_locked(new_seed)
+            self._sync_sota_seed_locked(new_seed)
             self._spurious_streaks.clear()
             self._starve_victim_tid = None
             self._starve_remaining = 0
@@ -2099,6 +2203,7 @@ class RewindScheduler:
             self._turbo_parent_idx = 0
             self._counterfactual_diverged = False
             self._forced_applied = False
+            self._forced_unreached_detail = None
             if new_forced_tid is not None:
                 self.forced_step = step
                 self.forced_tid = new_forced_tid
@@ -2133,52 +2238,84 @@ class RewindScheduler:
             self._baseline_os_idents.add(cur_ident)
         if self.check_resource_leaks:
             self._baseline_fds = self._snapshot_open_fds()
-        _set_active_scheduler(self)
-        if get_active_process_watchdog() is None:
-            env_ppid = resolve_parent_pid()
-            env_wall_ms = resolve_wall_timeout_ms(default_ms=0)
-            env_watch_stdin = should_watch_stdin_eof(default_piped=False)
-            if env_ppid is not None or env_wall_ms > 0 or env_watch_stdin:
-                pw = ProcessWatchdog(
-                    parent_pids=(env_ppid,) if env_ppid is not None else (),
-                    wall_timeout_ms=env_wall_ms,
-                    watch_stdin=env_watch_stdin,
-                    wall_grace_ms=2000 if env_wall_ms >= 5000 else 0,
-                )
-                self._owned_process_watchdog = pw
-                set_active_process_watchdog(pw)
-        with self._sched_lock:
-            self._emit_event_locked(
-                step=0,
-                t=0,
-                tid="T0",
-                kind="RUN_START",
-                op="start",
-                loc="",
-                res="",
-                detail=f"seed={self._init_seed}",
-            )
-            if self.test_order_seed is not None:
+        try:
+            _set_active_scheduler(self)
+            if get_active_process_watchdog() is None:
+                env_ppid = resolve_parent_pid()
+                env_wall_ms = resolve_wall_timeout_ms(default_ms=0)
+                env_watch_stdin = should_watch_stdin_eof(default_piped=False)
+                if env_ppid is not None or env_wall_ms > 0 or env_watch_stdin:
+                    pw = ProcessWatchdog(
+                        parent_pids=(env_ppid,) if env_ppid is not None else (),
+                        wall_timeout_ms=env_wall_ms,
+                        watch_stdin=env_watch_stdin,
+                        wall_grace_ms=2000 if env_wall_ms >= 5000 else 0,
+                    )
+                    self._owned_process_watchdog = pw
+                    set_active_process_watchdog(pw)
+            with self._sched_lock:
                 self._emit_event_locked(
                     step=0,
                     t=0,
                     tid="T0",
-                    kind="RANDOM",
-                    op="test.order_shuffle",
+                    kind="RUN_START",
+                    op="start",
                     loc="",
                     res="",
-                    detail=f"seed={self.test_order_seed}",
+                    detail=f"seed={self._init_seed}",
                 )
-            if (
-                self.snapshot_keypoint_step == 0
-                and self.snapshot_control_pipe is not None
-                and not self._snapshot_keypoint_done
-            ):
-                self._snapshot_handshake_locked(0)
-            self._last_step_wall_ns = _orig.orig_monotonic_ns()
-        if self.unmanaged_block_ms > 0:
-            self._watchdog_started = True
-            _orig.orig_start_new_thread(self._watchdog_loop, ())
+                if self.test_order_seed is not None:
+                    self._emit_event_locked(
+                        step=0,
+                        t=0,
+                        tid="T0",
+                        kind="RANDOM",
+                        op="test.order_shuffle",
+                        loc="",
+                        res="",
+                        detail=f"seed={self.test_order_seed}",
+                    )
+                if (
+                    self.snapshot_keypoint_step == 0
+                    and self.snapshot_control_pipe is not None
+                    and not self._snapshot_keypoint_done
+                ):
+                    self._snapshot_handshake_locked(0)
+                self._last_step_wall_ns = _orig.orig_monotonic_ns()
+            if self.unmanaged_block_ms > 0:
+                self._watchdog_started = True
+                try:
+                    _orig.orig_start_new_thread(self._watchdog_loop, ())
+                except BaseException:
+                    self._watchdog_started = False
+                    raise
+        except BaseException:
+            self.rollback()
+            raise
+
+    def rollback(self) -> None:
+        """Roll back scheduler, watchdogs, and active registration after startup failure."""
+        self._watchdog_stop.set()
+        if self._watchdog_started and _orig.orig_get_ident() != self.watchdog_ident:
+            self._watchdog_done.wait(timeout=0.5)
+        self._watchdog_started = False
+        self._stop_owned_process_watchdog()
+        with self._sched_lock:
+            self._abort_requested = True
+            self._finished = True
+            self._in_turbo_prefix = False
+            self._active_tid = None
+            for t in self._threads.values():
+                t.cond.notify_all()
+        self._monitor = None
+        if self.stacklet_pool is not None:
+            try:
+                self.stacklet_pool.close()
+            except Exception:
+                pass
+        if get_active_scheduler() is self:
+            _set_active_scheduler(None)
+        self._clear_heavy_state_after_finish()
 
     def _watchdog_loop(self) -> None:
         ident = _orig.orig_get_ident()
@@ -2502,8 +2639,6 @@ class RewindScheduler:
                     self.failure_info = None
             if (
                 self._prefix_validator is not None
-                and not self._counterfactual_diverged
-                and self.forced_step is None
                 and self.result_status in ("pass", "fail")
             ):
                 div = self._prefix_validator.check_complete()
@@ -2519,7 +2654,6 @@ class RewindScheduler:
             if (
                 self._in_prefix
                 and not self._counterfactual_diverged
-                and self.forced_step is None
                 and self.result_status in ("pass", "fail")
                 and (
                     (self.mode == "replay" and self.current_step < len(self._parent_decisions))
@@ -2544,6 +2678,39 @@ class RewindScheduler:
                     step=step,
                     divergence=DivergenceInfo(step=step, expected=expected, actual=actual),
                 )
+            if self.forced_step is not None and self.result_status in ("pass", "fail"):
+                if self.current_step < self.forced_step:
+                    div_step = self.forced_step
+                    expected = (
+                        f"forced decision at step {self.forced_step} (T{self.forced_tid})"
+                        if self.forced_tid is not None
+                        else f"forced decision at step {self.forced_step}"
+                    )
+                    actual = (
+                        f"run ended at step {self.current_step} before reaching "
+                        f"forcedStep={self.forced_step} ({self.result_status})"
+                    )
+                    self.result_status = "divergence"
+                    self.failure_info = FailureInfo(
+                        kind="divergence",
+                        message=f"Forced decision unreached at step {div_step}: expected {expected}, got {actual}",
+                        step=div_step,
+                        divergence=DivergenceInfo(step=div_step, expected=expected, actual=actual),
+                    )
+                elif self.forced_tid is not None and not self._forced_applied:
+                    div_step = self.forced_step
+                    expected = f"forced decision T{self.forced_tid} at step {self.forced_step}"
+                    actual = (
+                        self._forced_unreached_detail
+                        or f"forced thread T{self.forced_tid} was not applied at step {self.forced_step}"
+                    )
+                    self.result_status = "divergence"
+                    self.failure_info = FailureInfo(
+                        kind="divergence",
+                        message=f"Forced decision not applied at step {div_step}: expected {expected}, got {actual}",
+                        step=div_step,
+                        divergence=DivergenceInfo(step=div_step, expected=expected, actual=actual),
+                    )
 
             self._abort_requested = True
             self._active_tid = None
@@ -3126,10 +3293,7 @@ class RewindScheduler:
         except BaseException as exc:
             custom_hook = getattr(threading, "excepthook", None)
             default_hook = getattr(threading, "__excepthook__", None)
-            hook_mod = getattr(custom_hook, "__module__", "") or getattr(
-                getattr(custom_hook, "__func__", None), "__module__", ""
-            )
-            is_pytest_hook = isinstance(hook_mod, str) and hook_mod.startswith("_pytest.")
+            is_pytest_hook = _is_pytest_excepthook(custom_hook)
             if (
                 isinstance(exc, Exception)
                 and custom_hook is not None
@@ -3251,6 +3415,8 @@ class RewindScheduler:
         did_yield = False
         with self._sched_lock:
             caller = self._require_caller_locked()
+            if mt is caller or mt.tid == caller.tid:
+                raise RuntimeError("cannot join current thread")
             if mt.state == "finished":
                 if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
                     self._merge_joined_thread_vc_locked(caller, mt)
@@ -3502,8 +3668,6 @@ class RewindScheduler:
             if not self._in_prefix or self._counterfactual_diverged:
                 return False
             next_step = self.current_step + 1
-            if self.forced_step is not None and next_step > self.forced_step:
-                return False
             if self.mode == "fork" and self.fork_from_step is not None and next_step > self.fork_from_step:
                 return False
             idx = self.current_step
@@ -8388,6 +8552,7 @@ class RewindScheduler:
             while bst.releasing and not bst.broken:
                 if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
                     bst.broken = True
+                    bst.count = 0
                     bst.broken_gens.add(bst.generation)
                     self._wake_barrier_waiters_locked(bst)
                     raise _t.BrokenBarrierError()
@@ -8409,6 +8574,7 @@ class RewindScheduler:
                     if caller.tid in bst.releasing_waiters:
                         bst.releasing_waiters.remove(caller.tid)
                     bst.broken = True
+                    bst.count = 0
                     bst.broken_gens.add(bst.generation)
                     self._wake_barrier_waiters_locked(bst)
                     raise _t.BrokenBarrierError()
@@ -8421,6 +8587,14 @@ class RewindScheduler:
             if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
                 self._merge_vc(bst.gen_vc, caller.vc)
             if bst.count == bst.parties:
+                # Final party arrived: generation is draining/releasing, so report n_waiting == 0
+                # and suspend arrival deadlines on waiting parties while the barrier action runs.
+                bst.count = 0
+                for wtid in bst.waiters:
+                    w = self._threads.get(wtid)
+                    if w is not None and w.state == "blocked" and w.blocked_res == bst.res_id:
+                        w.deadline_ns = None
+                        w.timed_out = False
                 act = bst.action
                 if act is not None:
                     bst.releasing = True
@@ -8431,6 +8605,7 @@ class RewindScheduler:
                         self._sched_lock.acquire()
                         bst.releasing = False
                         bst.broken = True
+                        bst.count = 0
                         bst.broken_gens.add(gen)
                         self._wake_barrier_waiters_locked(bst)
                         raise
@@ -8438,6 +8613,7 @@ class RewindScheduler:
                     bst.releasing = False
 
                 if bst.broken or gen in bst.broken_gens:
+                    bst.count = 0
                     self._wake_barrier_waiters_locked(bst)
                     raise _t.BrokenBarrierError()
 
@@ -8474,6 +8650,7 @@ class RewindScheduler:
             while bst.generation == gen and not bst.broken:
                 if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
                     bst.broken = True
+                    bst.count = 0
                     bst.broken_gens.add(gen)
                     self._wake_barrier_waiters_locked(bst)
                     raise _t.BrokenBarrierError()
@@ -8511,6 +8688,7 @@ class RewindScheduler:
                         bst.waiters.remove(caller.tid)
                     if bst.generation == gen:
                         bst.broken = True
+                        bst.count = 0
                         bst.broken_gens.add(gen)
                         self._wake_barrier_waiters_locked(bst)
                         raise _t.BrokenBarrierError()
@@ -8527,7 +8705,7 @@ class RewindScheduler:
         with self._sched_lock:
             caller = self._require_caller_locked()
             bst = self._get_barrier_state(barrier_obj, parties, action, timeout)
-            if bst.waiters or bst.releasing_waiters or bst.count > 0:
+            if bst.waiters or bst.releasing_waiters or bst.count > 0 or bst.releasing:
                 bst.broken_gens.add(bst.generation)
             bst.broken = False
             bst.count = 0
@@ -8562,6 +8740,7 @@ class RewindScheduler:
             caller = self._require_caller_locked()
             bst = self._get_barrier_state(barrier_obj, parties, action, timeout)
             bst.broken = True
+            bst.count = 0
             bst.broken_gens.add(bst.generation)
             woken_tids = self._wake_barrier_waiters_locked(bst)
             self._emit_event_locked(
@@ -8715,7 +8894,9 @@ class RewindScheduler:
             self._turbo_diverge_step = k
         self._in_prefix = False
         self._in_turbo_prefix = False
+        self.seed = self._target_seed
         self._reset_rngs_locked(self.seed)
+        self._sync_sota_seed_locked(self.seed)
         self._record_reseed_event_locked(k, self.seed)
         self._spurious_streaks.clear()
         self._starve_victim_tid = None
@@ -8758,7 +8939,9 @@ class RewindScheduler:
         self._watchdog_started = False
         self.watchdog_ident = None
         self.seed = int(new_seed)
+        self._target_seed = self.seed
         self._reset_rngs_locked(self.seed)
+        self._sync_sota_seed_locked(self.seed)
         self._record_reseed_event_locked(self.current_step, self.seed)
         self._spurious_streaks.clear()
         self._starve_victim_tid = None
@@ -8779,6 +8962,7 @@ class RewindScheduler:
         self._turbo_parent_idx = 0
         self._counterfactual_diverged = False
         self._forced_applied = False
+        self._forced_unreached_detail = None
         if forced_tid is not None:
             tid_val = int(forced_tid)
             if tid_val < 0:
@@ -9028,6 +9212,11 @@ class RewindScheduler:
             forced_thread: ManagedThread | None = None
             if self.forced_step is not None and step == self.forced_step and self.forced_tid is not None:
                 forced_thread = next((t for t in runnable if t.tid == self.forced_tid), None)
+                if forced_thread is None:
+                    self._forced_unreached_detail = (
+                        f"forced thread T{self.forced_tid} was not runnable at step {step} "
+                        f"(runnable={[t.name for t in runnable]})"
+                    )
 
             # Thread selection
             if self._in_prefix:

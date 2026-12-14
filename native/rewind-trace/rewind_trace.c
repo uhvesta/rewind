@@ -16,6 +16,7 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__linux__)
@@ -37,13 +39,14 @@
 #define REWIND_MAX_EVENT_SLOTS 24u
 
 static _Thread_local int t_in_hook = 0;
+static _Thread_local uint32_t t_trace_fd_writer_depth = 0u;
 
 static _Atomic uint64_t g_dedup_table[REWIND_DEDUP_SIZE];
 static _Atomic uint32_t g_cached_pid = 0;
 
 typedef struct {
     _Atomic uintptr_t owner;
-    uint32_t depth;
+    _Atomic uint32_t depth;
 } RewindReentrantLock;
 
 static RewindReentrantLock g_init_lock = {0};
@@ -57,6 +60,8 @@ static _Atomic int g_trace_fd = -1;
 static RewindReentrantLock g_trace_fd_lock = {0};
 static _Atomic uint32_t g_trace_fd_writers = 0;
 static _Atomic uint64_t g_file_seq = 0;
+static _Atomic bool g_trace_sink_error = false;
+static char g_trace_file_path[4096] = {0};
 
 static inline bool rewind_open_needs_mode(int oflag) {
     if ((oflag & O_CREAT) != 0) {
@@ -180,7 +185,8 @@ static int rewind_invalidate_trace_fd_if_matches(int target_fd) {
         return -1;
     }
     int saved_errno = errno;
-    while (atomic_load_explicit(&g_trace_fd_writers, memory_order_seq_cst) != 0u) {
+    uint32_t self_depth = t_trace_fd_writer_depth;
+    while (atomic_load_explicit(&g_trace_fd_writers, memory_order_seq_cst) > self_depth) {
         sched_yield();
     }
     errno = saved_errno;
@@ -256,8 +262,7 @@ static uint64_t rewind_fnv1a_path(uint8_t opcode, const char *path, size_t len) 
     return h == 0u ? 1ULL : h;
 }
 
-static bool rewind_dedup_seen(uint8_t opcode, const char *path, size_t len) {
-    uint64_t h = rewind_fnv1a_path(opcode, path, len);
+static bool rewind_dedup_contains(uint64_t h) {
     uint32_t base = (uint32_t)(h & REWIND_DEDUP_MASK);
 
     for (uint32_t i = 0; i < REWIND_DEDUP_MAX_PROBES; i++) {
@@ -267,20 +272,35 @@ static bool rewind_dedup_seen(uint8_t opcode, const char *path, size_t len) {
             return true;
         }
         if (cur == 0u) {
+            return false;
+        }
+    }
+    return false;
+}
+
+static void rewind_dedup_insert(uint64_t h) {
+    uint32_t base = (uint32_t)(h & REWIND_DEDUP_MASK);
+
+    for (uint32_t i = 0; i < REWIND_DEDUP_MAX_PROBES; i++) {
+        uint32_t idx = (base + i) & REWIND_DEDUP_MASK;
+        uint64_t cur = atomic_load_explicit(&g_dedup_table[idx], memory_order_relaxed);
+        if (cur == h) {
+            return;
+        }
+        if (cur == 0u) {
             uint64_t expected = 0u;
             if (atomic_compare_exchange_strong_explicit(
                     &g_dedup_table[idx], &expected, h, memory_order_relaxed,
                     memory_order_relaxed)) {
-                return false;
+                return;
             }
             if (expected == h) {
-                return true;
+                return;
             }
         }
     }
 
     atomic_store_explicit(&g_dedup_table[base], h, memory_order_relaxed);
-    return false;
 }
 
 static uintptr_t rewind_thread_token(void) {
@@ -291,7 +311,9 @@ static uintptr_t rewind_thread_token(void) {
 static void rewind_reentrant_lock(RewindReentrantLock *lock) {
     uintptr_t self = rewind_thread_token();
     if (atomic_load_explicit(&lock->owner, memory_order_relaxed) == self) {
-        lock->depth++;
+        uint32_t d = atomic_load_explicit(&lock->depth, memory_order_relaxed);
+        atomic_store_explicit(&lock->depth, d + 1u, memory_order_relaxed);
+        atomic_signal_fence(memory_order_seq_cst);
         return;
     }
     uint32_t spins = 0u;
@@ -307,6 +329,7 @@ static void rewind_reentrant_lock(RewindReentrantLock *lock) {
             errno = saved_errno;
         }
     }
+    atomic_signal_fence(memory_order_seq_cst);
 }
 
 static void rewind_reentrant_unlock(RewindReentrantLock *lock) {
@@ -314,10 +337,13 @@ static void rewind_reentrant_unlock(RewindReentrantLock *lock) {
     if (atomic_load_explicit(&lock->owner, memory_order_relaxed) != self) {
         return;
     }
-    if (lock->depth > 0u) {
-        lock->depth--;
+    uint32_t d = atomic_load_explicit(&lock->depth, memory_order_relaxed);
+    if (d > 0u) {
+        atomic_store_explicit(&lock->depth, d - 1u, memory_order_relaxed);
+        atomic_signal_fence(memory_order_seq_cst);
         return;
     }
+    atomic_signal_fence(memory_order_seq_cst);
     atomic_store_explicit(&lock->owner, 0u, memory_order_release);
 }
 
@@ -359,10 +385,14 @@ static void rewind_atfork_child(void) {
     }
     int trace_fd = atomic_exchange_explicit(&g_trace_fd, -1, memory_order_acq_rel);
     atomic_store_explicit(&g_trace_fd_writers, 0u, memory_order_relaxed);
+    t_trace_fd_writer_depth = 0u;
+    t_in_hook = 0;
     if (trace_fd >= 0) {
         rewind_raw_close(trace_fd);
     }
     if (g_shm_ring == NULL) {
+        atomic_store_explicit(&g_trace_sink_error, false, memory_order_release);
+        g_trace_file_path[0] = '\0';
         atomic_store_explicit(&g_file_seq, 0u, memory_order_relaxed);
         atomic_store_explicit(&g_init_state, 0, memory_order_release);
     }
@@ -391,82 +421,286 @@ static uint32_t rewind_parse_slot_count(void) {
     return (uint32_t)val;
 }
 
+static void rewind_shm_backoff(uint32_t iter) {
+    if (iter < 64u) {
+        sched_yield();
+    } else {
+        struct timespec ts = {0, 1000000L};
+        (void)nanosleep(&ts, NULL);
+    }
+}
+
+static bool rewind_validate_shm_header(const RewindTraceRingHeader *hdr,
+                                       size_t available_bytes,
+                                       uint32_t *out_slots) {
+    if (hdr == NULL || available_bytes < sizeof(RewindTraceRingHeader)) {
+        return false;
+    }
+    if (memcmp(hdr->magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN) != 0) {
+        return false;
+    }
+    if (hdr->version != REWIND_TRACE_VERSION ||
+        hdr->slot_size != REWIND_TRACE_SLOT_SIZE) {
+        return false;
+    }
+    uint32_t slots = hdr->slot_count;
+    if (slots < 64u || slots > (1u << 24) || (slots & (slots - 1u)) != 0u) {
+        return false;
+    }
+    if ((size_t)slots > (SIZE_MAX - sizeof(RewindTraceRingHeader)) / sizeof(RewindTraceSlot)) {
+        return false;
+    }
+    if (rewind_trace_ring_byte_size(slots) > available_bytes) {
+        return false;
+    }
+    if (out_slots != NULL) {
+        *out_slots = slots;
+    }
+    return true;
+}
+
+static bool rewind_shm_magic_ready(const RewindTraceRingHeader *hdr) {
+    return __atomic_load_n(&hdr->magic[0], __ATOMIC_ACQUIRE) ==
+               (uint8_t)REWIND_TRACE_MAGIC[0] &&
+           memcmp(hdr->magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN) == 0;
+}
+
 static bool rewind_init_shm(void) {
     const char *shm_name = getenv(REWIND_TRACE_ENV_SHM);
     if (shm_name == NULL || shm_name[0] == '\0') {
         return false;
     }
 
-    int fd = shm_open(shm_name, O_RDWR | O_CREAT, 0600);
-    if (fd < 0) {
-        return false;
-    }
-
     uint32_t slot_count = rewind_parse_slot_count();
     size_t expected_size = rewind_trace_ring_byte_size(slot_count);
 
-    struct stat st;
-    if (fstat(fd, &st) != 0) {
-        rewind_raw_close(fd);
-        return false;
-    }
-    size_t map_size = expected_size;
-    if (st.st_size < (off_t)expected_size) {
-        if (ftruncate(fd, (off_t)expected_size) != 0) {
+    for (uint32_t attempt = 0; attempt < 4u; attempt++) {
+        int fd = shm_open(shm_name, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) {
+            if (ftruncate(fd, (off_t)expected_size) != 0) {
+                rewind_raw_close(fd);
+                (void)shm_unlink(shm_name);
+                return false;
+            }
+            void *addr = mmap(NULL, expected_size, PROT_READ | PROT_WRITE,
+                              MAP_SHARED, fd, 0);
+            rewind_raw_close(fd);
+            if (addr == MAP_FAILED) {
+                (void)shm_unlink(shm_name);
+                return false;
+            }
+
+            RewindTraceRingHeader *hdr = (RewindTraceRingHeader *)addr;
+            hdr->version = REWIND_TRACE_VERSION;
+            hdr->slot_size = REWIND_TRACE_SLOT_SIZE;
+            hdr->slot_count = slot_count;
+            hdr->flags = 0u;
+            atomic_store_explicit(&hdr->head, 0u, memory_order_relaxed);
+            atomic_store_explicit(&hdr->dropped, 0u, memory_order_relaxed);
+            atomic_store_explicit(&hdr->written, 0u, memory_order_relaxed);
+            memset(hdr->reserved, 0, sizeof(hdr->reserved));
+            memcpy(&hdr->magic[1], &REWIND_TRACE_MAGIC[1], REWIND_TRACE_MAGIC_LEN - 1u);
+            atomic_thread_fence(memory_order_release);
+            __atomic_store_n(&hdr->magic[0], (uint8_t)REWIND_TRACE_MAGIC[0],
+                             __ATOMIC_RELEASE);
+
+            g_shm_ring = hdr;
+            g_shm_slot_mask = slot_count - 1u;
+            return true;
+        }
+
+        if (errno != EEXIST) {
+            return false;
+        }
+
+        fd = shm_open(shm_name, O_RDWR, 0600);
+        if (fd < 0) {
+            if (errno == ENOENT) {
+                continue;
+            }
+            return false;
+        }
+
+        struct stat st;
+        bool sized = false;
+        for (uint32_t wait_iter = 0; wait_iter < 320u; wait_iter++) {
+            if (fstat(fd, &st) != 0) {
+                break;
+            }
+            if (st.st_size >= (off_t)sizeof(RewindTraceRingHeader)) {
+                sized = true;
+                break;
+            }
+            rewind_shm_backoff(wait_iter);
+        }
+        if (!sized) {
             rewind_raw_close(fd);
             return false;
         }
-    } else {
-        map_size = (size_t)st.st_size;
+
+        RewindTraceRingHeader *hdr_map = (RewindTraceRingHeader *)mmap(
+            NULL, sizeof(RewindTraceRingHeader), PROT_READ, MAP_SHARED, fd, 0);
+        if (hdr_map == MAP_FAILED) {
+            rewind_raw_close(fd);
+            return false;
+        }
+
+        bool ready = false;
+        for (uint32_t wait_iter = 0; wait_iter < 320u; wait_iter++) {
+            if (rewind_shm_magic_ready(hdr_map)) {
+                ready = true;
+                break;
+            }
+            rewind_shm_backoff(wait_iter);
+        }
+
+        uint32_t active_slots = 0u;
+        bool valid = ready &&
+                     fstat(fd, &st) == 0 &&
+                     st.st_size >= (off_t)sizeof(RewindTraceRingHeader) &&
+                     rewind_validate_shm_header(hdr_map, (size_t)st.st_size,
+                                                &active_slots);
+        (void)munmap(hdr_map, sizeof(RewindTraceRingHeader));
+        if (!valid) {
+            rewind_raw_close(fd);
+            return false;
+        }
+
+        size_t ring_bytes = rewind_trace_ring_byte_size(active_slots);
+        void *addr = mmap(NULL, ring_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        rewind_raw_close(fd);
+        if (addr == MAP_FAILED) {
+            return false;
+        }
+
+        RewindTraceRingHeader *hdr = (RewindTraceRingHeader *)addr;
+        uint32_t rechecked_slots = 0u;
+        if (!rewind_shm_magic_ready(hdr) ||
+            !rewind_validate_shm_header(hdr, ring_bytes, &rechecked_slots) ||
+            rechecked_slots != active_slots) {
+            (void)munmap(addr, ring_bytes);
+            return false;
+        }
+
+        g_shm_ring = hdr;
+        g_shm_slot_mask = active_slots - 1u;
+        return true;
     }
 
-    void *addr = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    rewind_raw_close(fd);
-    if (addr == MAP_FAILED) {
-        return false;
-    }
-
-    RewindTraceRingHeader *hdr = (RewindTraceRingHeader *)addr;
-    if (memcmp(hdr->magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN) != 0) {
-        hdr->version = REWIND_TRACE_VERSION;
-        hdr->slot_size = REWIND_TRACE_SLOT_SIZE;
-        hdr->slot_count = slot_count;
-        hdr->flags = 0u;
-        atomic_store_explicit(&hdr->head, 0u, memory_order_relaxed);
-        atomic_store_explicit(&hdr->dropped, 0u, memory_order_relaxed);
-        atomic_store_explicit(&hdr->written, 0u, memory_order_relaxed);
-        memset(hdr->reserved, 0, sizeof(hdr->reserved));
-        atomic_thread_fence(memory_order_release);
-        memcpy(hdr->magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN);
-        atomic_thread_fence(memory_order_release);
-    }
-
-    uint32_t active_slots = hdr->slot_count;
-    if (active_slots < 64u || (active_slots & (active_slots - 1u)) != 0u ||
-        rewind_trace_ring_byte_size(active_slots) > map_size) {
-        active_slots = slot_count;
-    }
-
-    g_shm_ring = hdr;
-    g_shm_slot_mask = active_slots - 1u;
-    return true;
+    return false;
 }
 
-static void rewind_write_all(int fd, const void *buf, size_t len) {
+typedef enum {
+    REWIND_WRITE_OK = 0,
+    REWIND_WRITE_FD_INVALIDATED = 1,
+    REWIND_WRITE_ERROR = 2
+} RewindWriteStatus;
+
+static RewindWriteStatus rewind_write_all_fd(int fd,
+                                             const void *buf,
+                                             size_t len,
+                                             bool check_trace_fd,
+                                             size_t *bytes_written_out) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t off = 0;
+    uint32_t zero_writes = 0u;
     while (off < len) {
+        if (check_trace_fd &&
+            atomic_load_explicit(&g_trace_fd, memory_order_acquire) != fd) {
+            if (bytes_written_out != NULL) {
+                *bytes_written_out = off;
+            }
+            return REWIND_WRITE_FD_INVALIDATED;
+        }
         ssize_t n = write(fd, p + off, len - off);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            break;
+            if (bytes_written_out != NULL) {
+                *bytes_written_out = off;
+            }
+            return REWIND_WRITE_ERROR;
         }
         if (n == 0) {
-            break;
+            zero_writes++;
+            if (zero_writes >= 16u) {
+                if (bytes_written_out != NULL) {
+                    *bytes_written_out = off;
+                }
+                return REWIND_WRITE_ERROR;
+            }
+            continue;
+        }
+        zero_writes = 0u;
+        off += (size_t)n;
+    }
+    if (bytes_written_out != NULL) {
+        *bytes_written_out = off;
+    }
+    return REWIND_WRITE_OK;
+}
+
+static bool rewind_pread_exact(int fd, void *buf, size_t len, off_t offset) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = pread(fd, p + off, len - off, offset + (off_t)off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
         }
         off += (size_t)n;
+    }
+    return true;
+}
+
+static bool rewind_pwrite_exact(int fd, const void *buf, size_t len, off_t offset) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = pwrite(fd, p + off, len - off, offset + (off_t)off);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static void rewind_mark_file_sink_error_locked(void) {
+    atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
+    int fd = atomic_exchange_explicit(&g_trace_fd, -1, memory_order_acq_rel);
+    if (fd >= 0) {
+        uint32_t self_depth = t_trace_fd_writer_depth;
+        while (atomic_load_explicit(&g_trace_fd_writers, memory_order_seq_cst) > self_depth) {
+            sched_yield();
+        }
+        rewind_raw_close(fd);
+    }
+
+    if (g_trace_file_path[0] != '\0') {
+        int hfd = rewind_raw_open(g_trace_file_path, O_RDWR | O_CLOEXEC, 0);
+        if (hfd >= 0) {
+            RewindTraceRingHeader hdr;
+            if (rewind_pread_exact(hfd, &hdr, sizeof(hdr), 0) &&
+                memcmp(hdr.magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN) == 0) {
+                uint32_t new_flags = hdr.flags | REWIND_TRACE_HDR_FLAG_INCOMPLETE |
+                                     REWIND_TRACE_HDR_FLAG_SINK_ERROR;
+                (void)rewind_pwrite_exact(
+                    hfd, &new_flags, sizeof(new_flags),
+                    (off_t)offsetof(RewindTraceRingHeader, flags));
+            }
+            rewind_raw_close(hfd);
+        }
     }
 }
 
@@ -503,6 +737,7 @@ static bool rewind_init_file(void) {
     rewind_lock_trace_fd();
     int fd = rewind_raw_open(path_buf, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (fd < 0) {
+        atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
         rewind_unlock_trace_fd();
         return false;
     }
@@ -515,16 +750,30 @@ static bool rewind_init_file(void) {
     }
 #endif
 
-    if (fstat(fd, &st) == 0 && st.st_size == 0) {
+    if (fstat(fd, &st) != 0) {
+        rewind_raw_close(fd);
+        atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
+        rewind_unlock_trace_fd();
+        return false;
+    }
+
+    if (st.st_size == 0) {
         RewindTraceRingHeader hdr;
         memset(&hdr, 0, sizeof(hdr));
         memcpy(hdr.magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN);
         hdr.version = REWIND_TRACE_VERSION;
         hdr.slot_size = REWIND_TRACE_SLOT_SIZE;
         hdr.slot_count = 0u;
-        rewind_write_all(fd, &hdr, sizeof(hdr));
+        if (rewind_write_all_fd(fd, &hdr, sizeof(hdr), false, NULL) != REWIND_WRITE_OK) {
+            rewind_raw_close(fd);
+            atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
+            rewind_unlock_trace_fd();
+            return false;
+        }
     }
 
+    memcpy(g_trace_file_path, path_buf, (size_t)n + 1u);
+    atomic_store_explicit(&g_trace_sink_error, false, memory_order_release);
     atomic_store_explicit(&g_trace_fd, fd, memory_order_release);
     rewind_unlock_trace_fd();
     return true;
@@ -655,7 +904,8 @@ static void rewind_trace_emit(uint8_t opcode, const char *path) {
         rewind_ensure_init();
     }
     if (g_shm_ring == NULL &&
-        atomic_load_explicit(&g_trace_fd, memory_order_acquire) < 0) {
+        (atomic_load_explicit(&g_trace_sink_error, memory_order_acquire) ||
+         atomic_load_explicit(&g_trace_fd, memory_order_acquire) < 0)) {
         return;
     }
 
@@ -665,7 +915,8 @@ static void rewind_trace_emit(uint8_t opcode, const char *path) {
         len = REWIND_TRACE_MAX_PATH_LEN;
     }
 
-    if (rewind_dedup_seen(opcode, path, len)) {
+    uint64_t dedup_hash = rewind_fnv1a_path(opcode, path, len);
+    if (rewind_dedup_contains(dedup_hash)) {
         return;
     }
 
@@ -704,49 +955,172 @@ static void rewind_trace_emit(uint8_t opcode, const char *path) {
 
         atomic_fetch_add_explicit(&hdr->written, (uint64_t)n_slots,
                                   memory_order_relaxed);
+        rewind_dedup_insert(dedup_hash);
     } else {
-        int fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
-        if (fd >= 0) {
-            int old_cancel_state = PTHREAD_CANCEL_ENABLE;
-            int cancel_rc =
-                pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
-            atomic_fetch_add_explicit(&g_trace_fd_writers, 1u, memory_order_seq_cst);
-            fd = atomic_load_explicit(&g_trace_fd, memory_order_seq_cst);
+        bool write_ok = false;
+        int old_cancel_state = PTHREAD_CANCEL_ENABLE;
+        int cancel_rc =
+            pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
+        rewind_lock_trace_fd();
+        if (!atomic_load_explicit(&g_trace_sink_error, memory_order_acquire)) {
+            int fd = atomic_load_explicit(&g_trace_fd, memory_order_seq_cst);
             if (fd >= 0) {
-                RewindTraceSlot batch[REWIND_MAX_EVENT_SLOTS];
-                uint64_t base = atomic_fetch_add_explicit(&g_file_seq, (uint64_t)n_slots,
-                                                          memory_order_relaxed);
+                t_trace_fd_writer_depth++;
+                atomic_signal_fence(memory_order_seq_cst);
+                atomic_fetch_add_explicit(&g_trace_fd_writers, 1u, memory_order_seq_cst);
+                fd = atomic_load_explicit(&g_trace_fd, memory_order_seq_cst);
+                if (fd >= 0) {
+                    RewindTraceSlot batch[REWIND_MAX_EVENT_SLOTS];
+                    uint64_t base = atomic_fetch_add_explicit(&g_file_seq, (uint64_t)n_slots,
+                                                              memory_order_relaxed);
 
-                for (size_t i = 0; i < n_slots; i++) {
-                    size_t offset = i * REWIND_TRACE_SLOT_PATH_CAP;
-                    size_t rem = len - offset;
-                    size_t chunk_len =
-                        rem > REWIND_TRACE_SLOT_PATH_CAP ? REWIND_TRACE_SLOT_PATH_CAP : rem;
-                    uint8_t slot_op = (i == 0u) ? opcode : (uint8_t)REWIND_TRACE_OP_CONT;
-                    uint8_t fl = (uint8_t)(REWIND_TRACE_FLAG_COMMITTED |
-                                           (i + 1u < n_slots ? REWIND_TRACE_FLAG_MORE : 0u) |
-                                           (truncated && i == 0u ? REWIND_TRACE_FLAG_TRUNCATED : 0u));
-                    atomic_init(&batch[i].flags, 0u);
-                    rewind_populate_slot(&batch[i], slot_op, path + offset, chunk_len, pid,
-                                         base, fl, memory_order_relaxed);
+                    for (size_t i = 0; i < n_slots; i++) {
+                        size_t offset = i * REWIND_TRACE_SLOT_PATH_CAP;
+                        size_t rem = len - offset;
+                        size_t chunk_len =
+                            rem > REWIND_TRACE_SLOT_PATH_CAP ? REWIND_TRACE_SLOT_PATH_CAP : rem;
+                        uint8_t slot_op = (i == 0u) ? opcode : (uint8_t)REWIND_TRACE_OP_CONT;
+                        uint8_t fl = (uint8_t)(REWIND_TRACE_FLAG_COMMITTED |
+                                               (i + 1u < n_slots ? REWIND_TRACE_FLAG_MORE : 0u) |
+                                               (truncated && i == 0u ? REWIND_TRACE_FLAG_TRUNCATED : 0u));
+                        atomic_init(&batch[i].flags, 0u);
+                        rewind_populate_slot(&batch[i], slot_op, path + offset, chunk_len, pid,
+                                             base, fl, memory_order_relaxed);
+                    }
+
+                    size_t total_bytes = n_slots * sizeof(RewindTraceSlot);
+                    size_t written = 0u;
+                    RewindWriteStatus wst =
+                        rewind_write_all_fd(fd, batch, total_bytes, true, &written);
+                    if (wst == REWIND_WRITE_OK) {
+                        write_ok = true;
+                    } else if (wst == REWIND_WRITE_ERROR ||
+                               (written > 0u && written < total_bytes)) {
+                        rewind_mark_file_sink_error_locked();
+                    }
                 }
-
-                ssize_t nw = write(fd, batch, n_slots * sizeof(RewindTraceSlot));
-                (void)nw;
+                atomic_fetch_sub_explicit(&g_trace_fd_writers, 1u, memory_order_release);
+                atomic_signal_fence(memory_order_seq_cst);
+                t_trace_fd_writer_depth--;
             }
-            atomic_fetch_sub_explicit(&g_trace_fd_writers, 1u, memory_order_release);
-            if (cancel_rc == 0) {
-                int unused_state = 0;
-                pthread_setcancelstate(old_cancel_state, &unused_state);
-            }
+        }
+        rewind_unlock_trace_fd();
+        if (cancel_rc == 0) {
+            int unused_state = 0;
+            pthread_setcancelstate(old_cancel_state, &unused_state);
+        }
+        if (write_ok) {
+            rewind_dedup_insert(dedup_hash);
         }
     }
 }
 
+static const char *rewind_resolve_at_path(int dirfd,
+                                          const char *path,
+                                          char *buf,
+                                          size_t buf_cap) {
+    if (path == NULL || path[0] == '\0') {
+        return NULL;
+    }
+    if (path[0] == '/') {
+        return path;
+    }
+#ifdef AT_FDCWD
+    if (dirfd == AT_FDCWD) {
+        return path;
+    }
+#endif
+    if (buf == NULL || buf_cap < 32u) {
+        return path;
+    }
+
+    char dir_buf[4096];
+    bool dir_ok = false;
+
+#if defined(__APPLE__)
+    if (dirfd >= 0 && fcntl(dirfd, F_GETPATH, dir_buf) != -1 && dir_buf[0] != '\0') {
+        dir_ok = true;
+    }
+#elif defined(__linux__)
+    if (dirfd >= 0) {
+        char proc_fd[64];
+        int pn = snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", dirfd);
+        if (pn > 0 && (size_t)pn < sizeof(proc_fd)) {
+            ssize_t rlen = readlink(proc_fd, dir_buf, sizeof(dir_buf) - 1u);
+            if (rlen > 0 && (size_t)rlen < sizeof(dir_buf) - 1u) {
+                dir_buf[rlen] = '\0';
+                if (dir_buf[0] != '\0') {
+                    dir_ok = true;
+                }
+            }
+        }
+    }
+#endif
+
+    if (dir_ok) {
+        size_t dlen = strlen(dir_buf);
+        while (dlen > 1u && dir_buf[dlen - 1u] == '/') {
+            dlen--;
+            dir_buf[dlen] = '\0';
+        }
+        int n;
+        if (strcmp(path, ".") == 0) {
+            n = snprintf(buf, buf_cap, "%s", dir_buf);
+        } else if (dlen == 1u && dir_buf[0] == '/') {
+            n = snprintf(buf, buf_cap, "/%s", path);
+        } else {
+            n = snprintf(buf, buf_cap, "%s/%s", dir_buf, path);
+        }
+        if (n > 0) {
+            return buf;
+        }
+    }
+
+    int n = snprintf(buf, buf_cap, "<unresolved-dirfd:%d>/%s", dirfd, path);
+    if (n > 0) {
+        return buf;
+    }
+    return NULL;
+}
+
+static void rewind_trace_emit_at(uint8_t opcode, int dirfd, const char *path) {
+    char resolved[4096];
+    const char *effective = rewind_resolve_at_path(dirfd, path, resolved, sizeof(resolved));
+    if (effective != NULL) {
+        rewind_trace_emit(opcode, effective);
+    }
+}
+
 static inline uint8_t rewind_open_opcode(int oflag) {
-    return (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND))
-               ? (uint8_t)REWIND_TRACE_OP_OPEN_WRITE
-               : (uint8_t)REWIND_TRACE_OP_OPEN;
+    int acc = oflag & O_ACCMODE;
+    if (acc == O_RDWR) {
+        return (uint8_t)REWIND_TRACE_OP_OPEN_RDWR;
+    }
+    if (acc == O_WRONLY) {
+        return (uint8_t)REWIND_TRACE_OP_OPEN_WRITE;
+    }
+    return (uint8_t)REWIND_TRACE_OP_OPEN;
+}
+
+static inline uint8_t rewind_fopen_opcode(const char *mode) {
+    if (mode == NULL || mode[0] == '\0') {
+        return (uint8_t)REWIND_TRACE_OP_FOPEN;
+    }
+    char base = mode[0];
+    bool plus = false;
+    for (const char *p = mode + 1; *p != '\0' && *p != ','; p++) {
+        if (*p == '+') {
+            plus = true;
+            break;
+        }
+    }
+    if (plus) {
+        return (uint8_t)REWIND_TRACE_OP_OPEN_RDWR;
+    }
+    if (base == 'w' || base == 'a') {
+        return (uint8_t)REWIND_TRACE_OP_OPEN_WRITE;
+    }
+    return (uint8_t)REWIND_TRACE_OP_FOPEN;
 }
 
 #if defined(__APPLE__)
@@ -771,12 +1145,34 @@ static void rewind_trace_guarded(uint8_t opcode, const char *path) {
     }
 }
 
+static void rewind_trace_guarded_at(uint8_t opcode, int dirfd, const char *path) {
+    if (!t_in_hook) {
+        int saved_errno = errno;
+        t_in_hook = 1;
+        rewind_trace_emit_at(opcode, dirfd, path);
+        t_in_hook = 0;
+        errno = saved_errno;
+    }
+}
+
 static void rewind_trace_guarded_rename(const char *oldpath, const char *newpath) {
     if (!t_in_hook) {
         int saved_errno = errno;
         t_in_hook = 1;
         rewind_trace_emit(REWIND_TRACE_OP_RENAME, oldpath);
         rewind_trace_emit(REWIND_TRACE_OP_RENAME, newpath);
+        t_in_hook = 0;
+        errno = saved_errno;
+    }
+}
+
+static void rewind_trace_guarded_renameat(int olddirfd, const char *oldpath,
+                                          int newdirfd, const char *newpath) {
+    if (!t_in_hook) {
+        int saved_errno = errno;
+        t_in_hook = 1;
+        rewind_trace_emit_at(REWIND_TRACE_OP_RENAME, olddirfd, oldpath);
+        rewind_trace_emit_at(REWIND_TRACE_OP_RENAME, newdirfd, newpath);
         t_in_hook = 0;
         errno = saved_errno;
     }
@@ -807,16 +1203,23 @@ static int rewind_openat(int dirfd, const char *path, int oflag, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    rewind_trace_guarded(rewind_open_opcode(oflag), path);
+    rewind_trace_guarded_at(rewind_open_opcode(oflag), dirfd, path);
     if (needs_mode) {
         return openat(dirfd, path, oflag, mode);
     }
     return openat(dirfd, path, oflag);
 }
 
+extern FILE *rewind_darwin_fopen(const char *path, const char *mode) __asm("_fopen");
+
 static FILE *rewind_fopen(const char *path, const char *mode) {
-    rewind_trace_guarded(REWIND_TRACE_OP_FOPEN, path);
+    rewind_trace_guarded(rewind_fopen_opcode(mode), path);
     return fopen(path, mode);
+}
+
+static FILE *rewind_fopen_plain(const char *path, const char *mode) {
+    rewind_trace_guarded(rewind_fopen_opcode(mode), path);
+    return rewind_darwin_fopen(path, mode);
 }
 
 static int rewind_stat(const char *path, struct stat *buf) {
@@ -851,7 +1254,7 @@ static int rewind_rename(const char *oldpath, const char *newpath) {
 
 static int rewind_renameat(int olddirfd, const char *oldpath,
                            int newdirfd, const char *newpath) {
-    rewind_trace_guarded_rename(oldpath, newpath);
+    rewind_trace_guarded_renameat(olddirfd, oldpath, newdirfd, newpath);
     return renameat(olddirfd, oldpath, newdirfd, newpath);
 }
 
@@ -887,6 +1290,7 @@ static int rewind_dup2(int oldfd, int newfd) {
 DYLD_INTERPOSE(rewind_open, open)
 DYLD_INTERPOSE(rewind_openat, openat)
 DYLD_INTERPOSE(rewind_fopen, fopen)
+DYLD_INTERPOSE(rewind_fopen_plain, rewind_darwin_fopen)
 DYLD_INTERPOSE(rewind_stat, stat)
 DYLD_INTERPOSE(rewind_lstat, lstat)
 DYLD_INTERPOSE(rewind_execve, execve)
@@ -949,7 +1353,7 @@ int openat(int dirfd, const char *path, int oflag, ...) {
 
     rewind_real_openat_t real_fn;
     REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_openat,
-                             rewind_trace_emit(rewind_open_opcode(oflag), path));
+                             rewind_trace_emit_at(rewind_open_opcode(oflag), dirfd, path));
     if (real_fn == NULL) {
         errno = ENOSYS;
         return -1;
@@ -964,7 +1368,7 @@ __attribute__((visibility("default")))
 FILE *fopen(const char *path, const char *mode) {
     rewind_real_fopen_t real_fn;
     REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_fopen,
-                             rewind_trace_emit(REWIND_TRACE_OP_FOPEN, path));
+                             rewind_trace_emit(rewind_fopen_opcode(mode), path));
     if (real_fn == NULL) {
         errno = ENOSYS;
         return NULL;
@@ -1042,8 +1446,8 @@ __attribute__((visibility("default")))
 int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
     rewind_real_renameat_t real_fn;
     REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_renameat, {
-        rewind_trace_emit(REWIND_TRACE_OP_RENAME, oldpath);
-        rewind_trace_emit(REWIND_TRACE_OP_RENAME, newpath);
+        rewind_trace_emit_at(REWIND_TRACE_OP_RENAME, olddirfd, oldpath);
+        rewind_trace_emit_at(REWIND_TRACE_OP_RENAME, newdirfd, newpath);
     });
     if (real_fn == NULL) {
         errno = ENOSYS;

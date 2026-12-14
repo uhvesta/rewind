@@ -9,19 +9,19 @@ use rewind_cli_common::cli::{
     validate_cli_strategy, CheckArgs, CliGranularity, CliStrategy, PerturbationArgs,
 };
 use rewind_cli_common::commands::{
-    flush_ignoring_broken_pipe, validate_python_target_bci_set, write_line_ignoring_broken_pipe,
-    CliBackend, ResolvedRunContext,
+    flush_ignoring_broken_pipe, load_recorded_launch_policy, validate_python_target_bci_set,
+    write_line_ignoring_broken_pipe, CliBackend, RecordedLaunchPolicy, ResolvedRunContext,
 };
 use rewind_core::bisect_time::{
     execute_bisect_time, execute_queue_delay_bisect, format_epoch_utc, parse_epoch_millis,
     BisectTimeConfig, BisectTimeReport, BisectVerdict, QueueDelayBisectConfig,
     QueueDelayBisectReport,
 };
-use rewind_core::confirm::{execute_confirm, ConfirmReport, ConfirmStatus};
+use rewind_core::confirm::{execute_confirm_with_policy, ConfirmReport, ConfirmStatus};
 use rewind_core::runner::{RunRequest, WorkerAdapter};
 use rewind_core::scan::{scan_directory, ScanFinding, ScanReport, SmellKind};
 use rewind_core::schema::{
-    RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    RuntimeKind, RunRecord, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use rewind_core::sleep_sweep::{execute_sleep_sweep_with_signature, SleepSweepReport};
 use rewind_core::store::{resolve_store_dir, resolve_store_for_run, RunStore};
@@ -39,6 +39,11 @@ pub(crate) struct ConfirmParams<'a> {
     pub runtime: RuntimeChoice,
     pub store: Option<&'a Path>,
     pub json: bool,
+    pub port_isolation: bool,
+    pub port_range_base: Option<u16>,
+    pub port_range_size: Option<u16>,
+    pub netns: bool,
+    pub no_warm_pool: bool,
     pub jvm: &'a JvmCliExtra,
     pub python: &'a PythonCliExtra,
 }
@@ -573,6 +578,50 @@ pub(crate) fn confirm_exit_code(report: &ConfirmReport) -> i32 {
     }
 }
 
+fn build_confirm_launch_policy(
+    parent: &RunRecord,
+    parent_dir: &Path,
+    runtime: RuntimeKind,
+    resolved_target_kind: &str,
+    resolved_preempt_on: &str,
+    args: &ConfirmParams<'_>,
+) -> RecordedLaunchPolicy {
+    let mut policy = load_recorded_launch_policy(parent, Some(parent_dir));
+    let target_kind_override = match runtime {
+        RuntimeKind::Jvm => args.jvm.junit,
+        RuntimeKind::Python => {
+            !matches!(args.python.runner, rewindpy_cli::project::RunnerMode::Auto)
+        }
+    };
+    if (target_kind_override || policy.target_kind.is_none())
+        && !resolved_target_kind.trim().is_empty()
+    {
+        policy.target_kind = Some(resolved_target_kind.to_string());
+    }
+    if (args.python.preempt_on.is_some() || policy.preempt_on.is_none())
+        && !resolved_preempt_on.trim().is_empty()
+    {
+        policy.preempt_on = Some(resolved_preempt_on.to_string());
+    }
+    if args.port_isolation {
+        policy.port_isolation = true;
+    }
+    if args.port_range_base.is_some() {
+        policy.port_range_base = args.port_range_base;
+    }
+    if args.port_range_size.is_some() {
+        policy.port_range_size = args.port_range_size;
+    }
+    if args.netns {
+        policy.netns = true;
+        policy.no_warm_pool = true;
+    }
+    if args.no_warm_pool {
+        policy.no_warm_pool = true;
+    }
+    policy
+}
+
 /// Handler for `rewind check --confirm <RUN_ID>`.
 pub(crate) fn handle_confirm(args: &ConfirmParams<'_>) -> Result<i32> {
     if args.attempts == 0 {
@@ -586,7 +635,7 @@ pub(crate) fn handle_confirm(args: &ConfirmParams<'_>) -> Result<i32> {
         RuntimeChoice::Python => RuntimeKind::Python,
     };
 
-    let (adapter, _, _) = match runtime {
+    let (adapter, target_kind, preempt_on) = match runtime {
         RuntimeKind::Jvm => {
             let backend = JvmBackend {
                 extra: args.jvm.clone(),
@@ -601,7 +650,16 @@ pub(crate) fn handle_confirm(args: &ConfirmParams<'_>) -> Result<i32> {
         }
     };
 
-    let report = execute_confirm(&store, adapter.as_ref(), &parent, &parent_dir, args.attempts)?;
+    let policy =
+        build_confirm_launch_policy(&parent, &parent_dir, runtime, &target_kind, &preempt_on, args);
+    let report = execute_confirm_with_policy(
+        &store,
+        adapter.as_ref(),
+        &parent,
+        &parent_dir,
+        args.attempts,
+        Some(policy),
+    )?;
     let next = build_confirm_next_pointers(&report, args.store);
 
     let stdout = std::io::stdout();
@@ -861,6 +919,22 @@ fn bisect_time_exit_code(verdict: BisectVerdict) -> i32 {
         BisectVerdict::TransitionFound | BisectVerdict::AllFailed => 1,
         BisectVerdict::Inconclusive => 2,
     }
+}
+
+fn bisect_time_report_exit_code(report: &BisectTimeReport) -> i32 {
+    if report.verdict == BisectVerdict::AllPassed && report.preset_results.iter().any(|p| !p.passed)
+    {
+        return if report
+            .preset_results
+            .iter()
+            .any(|p| !p.passed && p.status.is_test_failure())
+        {
+            1
+        } else {
+            2
+        };
+    }
+    bisect_time_exit_code(report.verdict)
 }
 
 fn write_bisect_time_output(
@@ -1155,7 +1229,7 @@ pub fn handle_bisect_time(args: &BisectTimeArgs) -> Result<i32> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write_bisect_time_output(&report, &setup.store_dir, &next, args.json, &mut out)?;
-    Ok(bisect_time_exit_code(report.verdict))
+    Ok(bisect_time_report_exit_code(&report))
 }
 
 // ============================================================================
@@ -2193,5 +2267,150 @@ public class TimerTest {
             txt.contains("[inconclusive] cand0 (a<b=true, b<a=true, attempts=3) reason=harness_error (agent attach failed)"),
             "txt={txt}"
         );
+    }
+
+    #[test]
+    fn carbon_i13_bisect_time_report_exit_code_rejects_all_passed_when_preset_fails() {
+        use rewind_core::bisect_time::PresetProbeResult;
+        use rewind_core::schema::ClockEpoch;
+
+        let failing_preset_report = BisectTimeReport {
+            from_epoch_ms: 0,
+            to_epoch_ms: 1000,
+            from_status: RunStatus::Pass,
+            to_status: RunStatus::Pass,
+            transition_found: false,
+            last_pass_epoch_ms: None,
+            last_pass_utc: None,
+            first_fail_epoch_ms: None,
+            first_fail_utc: None,
+            first_fail_run_id: None,
+            probes_executed: 3,
+            preset_results: vec![PresetProbeResult {
+                preset: ClockEpoch::Y2038,
+                epoch_ms: 2_147_483_648_000,
+                epoch_utc: "2038-01-19T03:14:08Z".to_string(),
+                run_id: "pre1".to_string(),
+                status: RunStatus::Fail,
+                passed: false,
+            }],
+            verdict: BisectVerdict::AllPassed,
+            inconclusive_reason: None,
+            outcome_breakdown: Default::default(),
+        };
+        assert_eq!(bisect_time_report_exit_code(&failing_preset_report), 1);
+
+        let invalid_preset_report = BisectTimeReport {
+            preset_results: vec![PresetProbeResult {
+                preset: ClockEpoch::Midnight,
+                epoch_ms: 0,
+                epoch_utc: "2026-01-01T00:00:00Z".to_string(),
+                run_id: "pre2".to_string(),
+                status: RunStatus::HarnessError,
+                passed: false,
+            }],
+            ..failing_preset_report
+        };
+        assert_eq!(bisect_time_report_exit_code(&invalid_preset_report), 2);
+    }
+
+    #[test]
+    fn carbon_i14_build_confirm_launch_policy_forwards_recorded_and_cli_options() {
+        use rewind_core::schema::{PerturbationConfig, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS};
+        let dir = tempdir().unwrap();
+        let parent_dir = dir.path();
+
+        let parent = RunRecord {
+            format_version: 1,
+            run_id: "parent_confirm".into(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.13.18".into(),
+            target: "script.py".into(),
+            command: vec![
+                "unshare".into(),
+                "-rn".into(),
+                "sh".into(),
+                "-c".into(),
+                "exec \"$@\"".into(),
+                "_".into(),
+                "/usr/bin/python3".into(),
+                "script.py".into(),
+            ],
+            inputs_hash: "sha256:00".into(),
+            strategy: StrategyKind::Pct,
+            seed: 1,
+            depth: 2,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 5,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:ev".into(),
+            failure: None,
+            started_at_utc: String::new(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".into(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.into(),
+            locale: DEFAULT_LOCALE.into(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig {
+                target_kind: Some("script".into()),
+                preempt_on: Some("line".into()),
+                ..Default::default()
+            },
+        };
+        let jvm = JvmCliExtra::default();
+        let py = PythonCliExtra::default();
+        let params = ConfirmParams {
+            run_id: "parent_confirm",
+            attempts: 4,
+            runtime: RuntimeChoice::Auto,
+            store: None,
+            json: false,
+            port_isolation: true,
+            port_range_base: Some(25_000),
+            port_range_size: Some(32),
+            netns: false,
+            no_warm_pool: false,
+            jvm: &jvm,
+            python: &py,
+        };
+        let policy = build_confirm_launch_policy(
+            &parent,
+            parent_dir,
+            RuntimeKind::Python,
+            "pytest",
+            "shared-op",
+            &params,
+        );
+        assert_eq!(policy.target_kind.as_deref(), Some("script"));
+        assert_eq!(policy.preempt_on.as_deref(), Some("line"));
+        assert!(policy.port_isolation);
+        assert_eq!(policy.port_range_base, Some(25_000));
+        assert_eq!(policy.port_range_size, Some(32));
+        assert!(policy.netns);
+        assert!(policy.no_warm_pool);
     }
 }

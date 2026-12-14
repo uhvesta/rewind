@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import locale as _locale
 import os
 import sys
@@ -26,11 +27,15 @@ from .protocol import (
     STARTUP_PYTHONHASHSEED,
     VALID_STRATEGIES,
     EventWriter,
+    FailureInfo,
     HarnessConfigError,
     ProbeOutcome,
     ScheduleWriter,
     WorkerResult,
+    load_parent_events,
+    load_parent_schedule_meta,
     normalize_preempt_on,
+    parse_reseed_event,
     read_schedule_bin,
     write_probe_outcome,
     write_worker_result,
@@ -208,6 +213,22 @@ def mark_active_target_reached(name: str | None = None) -> None:
     session = get_active_session()
     if session is not None:
         session.mark_target_reached(name)
+
+
+def mark_active_target_not_reached(reason: str) -> None:
+    """Mark the active RewindSession's target as not reached with reason, if one is active."""
+    session = get_active_session()
+    if session is not None:
+        session.mark_target_not_reached(reason)
+
+
+def classify_unconsumed_target_return(value: Any) -> str | None:
+    """Return the type name if value is an unsupported awaitable, generator, or async generator."""
+    if inspect.iscoroutine(value):
+        return None
+    if inspect.isawaitable(value) or inspect.isgenerator(value) or inspect.isasyncgen(value):
+        return type(value).__name__
+    return None
 
 
 class RewindSession:
@@ -498,6 +519,8 @@ class RewindSession:
         )
         self.propagate_children = bool(propagate_children)
         self._prev_sota_config: Any = None
+        self._prev_fs_chaos: Any = None
+        self._prev_dns_chaos: Any = None
         self.crash_slice: PythonCrashSlice | None = None
 
         self._schedule_writer: ScheduleWriter | None = None
@@ -516,15 +539,65 @@ class RewindSession:
         self._fn_name: str | None = None
         self._gc_was_enabled: bool = False
 
-    def __enter__(self) -> RewindSession:
-        install_patches(
-            virtual_cpus=self.virtual_cpus,
-            timezone=self.timezone,
-            locale=self.locale,
-            granularity=self.granularity,
+    def _resolve_initial_inputs(
+        self,
+    ) -> tuple[
+        Any,
+        Any,
+        dict[int, int] | None,
+        int,
+        int,
+        str | Path | None,
+        bool,
+        bool,
+        list[Any] | None,
+    ]:
+        """Load and validate parent inputs and network replay frames before opening writers or mutating state."""
+        parent_schedule = None
+        parent_events_data = None
+        parent_meta_points: dict[int, int] | None = None
+        schedule_seed = self.seed
+        resolved_parent_events_path: str | Path | None = self.parent_events_path
+
+        if self.mode in ("replay", "fork"):
+            if self.parent_schedule_path is None:
+                raise ValueError(f"mode={self.mode} requires parent_schedule_path")
+            parent_schedule = read_schedule_bin(self.parent_schedule_path)
+            if self.mode == "replay" or (self.fork_from_step is not None and self.fork_from_step > 0):
+                schedule_seed = parent_schedule[0].seed
+            parent_events_data = load_parent_events(
+                parent_events_path=self.parent_events_path,
+                parent_schedule_path=self.parent_schedule_path,
+                collect_turbo_raw=bool(self.turbo_prefix_until_step > 0),
+                turbo_until=self.turbo_prefix_until_step,
+            )
+            if parent_events_data is not None and parent_events_data.resolved_path is not None:
+                resolved_parent_events_path = parent_events_data.resolved_path
+            parent_meta_points = load_parent_schedule_meta(self.parent_schedule_path)
+
+        effective_sota_seed = schedule_seed
+        if self.mode in ("replay", "fork"):
+            reseed_points: dict[int, int] = {}
+            if parent_events_data is not None:
+                for ev_step, _t, _tid, _kind, op, _loc, res, detail in parent_events_data.events:
+                    if op == "replay.reseed":
+                        parsed_reseed = parse_reseed_event(ev_step, res, detail)
+                        if parsed_reseed is not None:
+                            reseed_points[parsed_reseed[0]] = parsed_reseed[1]
+            if parent_meta_points:
+                reseed_points.update(parent_meta_points)
+            if self.replay_reseed_after_step is not None:
+                reseed_seed = self.seed if self.replay_reseed_seed is None else self.replay_reseed_seed
+                reseed_points[self.replay_reseed_after_step] = reseed_seed
+            if 0 in reseed_points:
+                effective_sota_seed = reseed_points[0]
+
+        eff_net_replay = bool(
+            self.net_replay
+            or self.net_replay_path is not None
+            or self.net_replay_frames is not None
         )
-        self._tz_state = apply_session_timezone(self.timezone)
-        if (
+        sota_needed = bool(
             self.sql_row_shuffle
             or self.detect_fs_case_mismatch
             or self.tz_chaos
@@ -532,68 +605,123 @@ class RewindSession:
             or self.fs_chaos
             or self.dns_chaos
             or self.net_record
-            or self.net_replay
-            or self.net_replay_path is not None
-            or self.net_replay_frames is not None
-        ):
+            or eff_net_replay
+        )
+        validated_net_frames: list[Any] | None = None
+        if eff_net_replay:
             from . import detectors_sota as _sota
 
-            eff_net_replay = bool(
-                self.net_replay
-                or self.net_replay_path is not None
-                or self.net_replay_frames is not None
-            )
-            self._prev_sota_config = _sota.get_sota_config()
-            _sota_cfg = _sota.SotaRuntimeConfig(
-                seed=self.seed,
-                sql_row_shuffle=self.sql_row_shuffle,
-                detect_fs_case_mismatch=self.detect_fs_case_mismatch,
-                tz_chaos=self.tz_chaos,
-                locale_chaos=self.locale_chaos,
-                fs_chaos=self.fs_chaos,
-                dns_chaos=self.dns_chaos,
-                net_record=self.net_record,
-                net_replay=eff_net_replay,
-                net_replay_path=self.net_replay_path,
-                net_replay_frames=self.net_replay_frames,
-            )
-            with _sota._SOTA_LOCK:
-                _sota._ACTIVE_FS_CHAOS = _sota.FsChaosController(seed=self.seed)
-                _sota._ACTIVE_DNS_CHAOS = _sota.DnsChaosController(seed=self.seed)
-            _sota.set_sota_config(_sota_cfg)
+            with _orig.suspend_blockbuster():
+                if self.net_replay_frames is not None:
+                    validated_net_frames = _sota.load_net_replay_frames(self.net_replay_frames)
+                elif self.net_replay_path is not None:
+                    validated_net_frames = _sota.load_net_replay_frames(self.net_replay_path)
+
+        return (
+            parent_schedule,
+            parent_events_data,
+            parent_meta_points,
+            schedule_seed,
+            effective_sota_seed,
+            resolved_parent_events_path,
+            sota_needed,
+            eff_net_replay,
+            validated_net_frames,
+        )
+
+    def _rollback_enter(self) -> None:
+        """Roll back initialized session components in reverse startup order."""
+        mon = self.monitor
+        self.monitor = None
+        if mon is not None:
+            try:
+                mon.stop()
+            except Exception:
+                pass
+        sched = self.scheduler
+        self.scheduler = None
+        if sched is not None:
+            try:
+                sched.set_monitor(None)
+            except Exception:
+                pass
+            try:
+                sched.rollback()
+            except Exception:
+                pass
+        ew = self._event_writer
+        self._event_writer = None
+        if ew is not None:
+            try:
+                ew.close(discard=True)
+            except Exception:
+                pass
+        sw = self._schedule_writer
+        self._schedule_writer = None
+        if sw is not None:
+            try:
+                sw.close()
+            except Exception:
+                pass
+        self._state_snapshot = None
+        self._static_snapshot = None
+        if self._gc_was_enabled:
+            self._gc_was_enabled = False
+            gc.enable()
         try:
-            schedule_seed = self.seed
-            # Read the parent inputs exactly once, into memory, BEFORE any output file is opened: the
-            # parent may be run_dir/schedule.bin or events.jsonl itself (same path, symlink or hard
-            # link), and opening the writers below truncates those files.
-            parent_schedule = None
-            parent_events_text: str | None = None
-            resolved_parent_events_path: str | Path | None = self.parent_events_path
-            if self.parent_schedule_path is not None and self.mode in ("replay", "fork"):
-                parent_schedule = read_schedule_bin(self.parent_schedule_path)
-                if self.mode == "replay" or (self.fork_from_step is not None and self.fork_from_step > 0):
-                    schedule_seed = parent_schedule[0].seed
-                parent_events = (
-                    Path(self.parent_events_path)
-                    if self.parent_events_path is not None
-                    else Path(self.parent_schedule_path).with_name("events.jsonl")
+            self._restore_sota_config()
+        finally:
+            try:
+                self._restore_chaos_controllers()
+            finally:
+                if self._tz_state is not None:
+                    had_tz, prev_tz = self._tz_state
+                    self._tz_state = None
+                    restore_session_timezone(had_tz, prev_tz)
+
+    def __enter__(self) -> RewindSession:
+        (
+            parent_schedule,
+            parent_events_data,
+            parent_meta_points,
+            schedule_seed,
+            effective_sota_seed,
+            resolved_parent_events_path,
+            sota_needed,
+            eff_net_replay,
+            validated_net_frames,
+        ) = self._resolve_initial_inputs()
+        try:
+            install_patches(
+                virtual_cpus=self.virtual_cpus,
+                timezone=self.timezone,
+                locale=self.locale,
+                granularity=self.granularity,
+            )
+            self._tz_state = apply_session_timezone(self.timezone)
+            if sota_needed:
+                from . import detectors_sota as _sota
+
+                self._prev_sota_config = _sota.get_sota_config()
+                _sota_cfg = _sota.SotaRuntimeConfig(
+                    seed=effective_sota_seed,
+                    sql_row_shuffle=self.sql_row_shuffle,
+                    detect_fs_case_mismatch=self.detect_fs_case_mismatch,
+                    tz_chaos=self.tz_chaos,
+                    locale_chaos=self.locale_chaos,
+                    fs_chaos=self.fs_chaos,
+                    dns_chaos=self.dns_chaos,
+                    net_record=self.net_record,
+                    net_replay=eff_net_replay,
+                    net_replay_path=self.net_replay_path,
+                    net_replay_frames=validated_net_frames,
                 )
-                with _orig.suspend_blockbuster():
-                    if parent_events.is_file():
-                        resolved_parent_events_path = parent_events
-                        try:
-                            events_aliased = os.path.samefile(parent_events, self.run_dir / "events.jsonl")
-                        except OSError:
-                            events_aliased = False
-                        if events_aliased:
-                            raw_events = parent_events.read_bytes()
-                            try:
-                                parent_events_text = raw_events.decode("utf-8")
-                            except UnicodeDecodeError as exc:
-                                bad_line = raw_events[: exc.start].count(b"\n") + 1
-                                raise HarnessConfigError(
-                                    f"Invalid UTF-8 in parent events file {parent_events} at line {bad_line}: {exc}"
-                                ) from exc
+                with _sota._SOTA_LOCK:
+                    self._prev_fs_chaos = _sota._ACTIVE_FS_CHAOS
+                    self._prev_dns_chaos = _sota._ACTIVE_DNS_CHAOS
+                    _sota._ACTIVE_FS_CHAOS = _sota.FsChaosController(seed=effective_sota_seed)
+                    _sota._ACTIVE_DNS_CHAOS = _sota.DnsChaosController(seed=effective_sota_seed)
+                _sota.set_sota_config(_sota_cfg)
             self.effective_timezone = self.timezone
             self.effective_locale = self.locale
             if self.tz_chaos or self.locale_chaos:
@@ -601,11 +729,11 @@ class RewindSession:
 
                 if self.tz_chaos:
                     tz_ctrl = _sota.TimezoneChaosController()
-                    self.effective_timezone = tz_ctrl.apply(schedule_seed)
+                    self.effective_timezone = tz_ctrl.apply(effective_sota_seed)
                     self._tz_chaos_ctrl = tz_ctrl
                 if self.locale_chaos:
                     loc_ctrl = _sota.LocaleChaosController()
-                    self.effective_locale = loc_ctrl.apply(schedule_seed)
+                    self.effective_locale = loc_ctrl.apply(effective_sota_seed)
                     self._locale_chaos_ctrl = loc_ctrl
             self._schedule_writer = ScheduleWriter(self.run_dir / "schedule.bin", seed=schedule_seed)
             defer_events = bool(self.pass_fast and self.mode in ("run", "check") and not self.debug)
@@ -623,7 +751,8 @@ class RewindSession:
                 fork_from_step=self.fork_from_step,
                 parent_schedule_path=self.parent_schedule_path,
                 parent_schedule=parent_schedule,
-                parent_events_text=parent_events_text,
+                parent_events_data=parent_events_data,
+                parent_meta_points=parent_meta_points,
                 unmanaged_block_ms=self.unmanaged_block_ms,
                 exit_on_hang=self.exit_on_hang,
                 detect_external_io=self.detect_external_io,
@@ -709,15 +838,7 @@ class RewindSession:
                     extra_roots=tuple(self.include_paths),
                 )
         except BaseException:
-            if self._gc_was_enabled:
-                self._gc_was_enabled = False
-                gc.enable()
-            self._restore_sota_config()
-            self._restore_chaos_controllers()
-            if self._tz_state is not None:
-                had_tz, prev_tz = self._tz_state
-                self._tz_state = None
-                restore_session_timezone(had_tz, prev_tz)
+            self._rollback_enter()
             raise
         with _ACTIVE_SESSION_LOCK:
             _ACTIVE_SESSION_STACK.append(self)
@@ -736,19 +857,33 @@ class RewindSession:
 
     def _restore_sota_config(self) -> None:
         """Restore the previous SOTA config and clear wire replay state when leaving replay/record."""
-        if self._prev_sota_config is not None:
+        if (
+            self._prev_sota_config is not None
+            or self._prev_fs_chaos is not None
+            or self._prev_dns_chaos is not None
+        ):
             from . import detectors_sota as _sota
 
-            prev_cfg = self._prev_sota_config
-            self._prev_sota_config = None
-            _sota.set_sota_config(prev_cfg)
-            if (
-                self.net_replay
-                or self.net_record
-                or self.net_replay_path is not None
-                or self.net_replay_frames is not None
-            ) and not getattr(prev_cfg, "net_replay", False):
-                _sota.get_active_wire_controller().clear()
+            prev_fs = self._prev_fs_chaos
+            prev_dns = self._prev_dns_chaos
+            self._prev_fs_chaos = None
+            self._prev_dns_chaos = None
+            with _sota._SOTA_LOCK:
+                if prev_fs is not None:
+                    _sota._ACTIVE_FS_CHAOS = prev_fs
+                if prev_dns is not None:
+                    _sota._ACTIVE_DNS_CHAOS = prev_dns
+            if self._prev_sota_config is not None:
+                prev_cfg = self._prev_sota_config
+                self._prev_sota_config = None
+                _sota.set_sota_config(prev_cfg)
+                if (
+                    self.net_replay
+                    or self.net_record
+                    or self.net_replay_path is not None
+                    or self.net_replay_frames is not None
+                ) and not getattr(prev_cfg, "net_replay", False):
+                    _sota.get_active_wire_controller().clear()
 
     def mark_target_reached(self, name: str | None = None) -> None:
         """Record that execution reached the requested target."""
@@ -763,6 +898,43 @@ class RewindSession:
             if self.target_reached is not None:
                 self.target_reached = False
                 self.target_name = reason
+
+    def _apply_completion_metadata(
+        self,
+        result: WorkerResult,
+        *,
+        exc_val: BaseException | None = None,
+    ) -> None:
+        """Compute valid_completion, target_entry, assertion_entry, and first_blocker."""
+        status = result.status
+        failure = result.failure
+        target_reached = result.target_reached
+        valid_comp = (status in ("pass", "fail")) and (target_reached is not False)
+        assertion_ent = (status == "pass" and valid_comp) or (
+            failure is not None
+            and failure.kind == "assertion"
+            and target_reached is not False
+        )
+        first_blk: dict[str, Any] | None = None
+        if target_reached is False and failure is not None:
+            exc_type_name = type(exc_val).__name__ if exc_val is not None else failure.kind
+            first_blk = {
+                "phase": "setup",
+                "exceptionType": exc_type_name,
+                "message": failure.message,
+            }
+            if failure.location is not None:
+                loc_norm = (
+                    f"{failure.location.file}:{failure.location.line}"
+                    if hasattr(failure.location, "file") and hasattr(failure.location, "line")
+                    else str(failure.location)
+                )
+                if loc_norm:
+                    first_blk["stackTop"] = loc_norm
+        result.valid_completion = valid_comp
+        result.target_entry = target_reached
+        result.assertion_entry = assertion_ent
+        result.first_blocker = first_blk
 
     def __exit__(self, exc_type: Any, exc_val: BaseException | None, exc_tb: Any) -> bool:
         leak_exc: AssertionError | None = None
@@ -850,31 +1022,10 @@ class RewindSession:
                 if self.scheduler is not None:
                     status, exit_code, failure, event_hash, event_count = self.scheduler.finish(exc_val)
                     had_ext_io = bool(getattr(self.scheduler, "had_external_io", False))
-                    valid_comp = (status in ("pass", "fail")) and (self.target_reached is not False)
-                    target_ent = self.target_reached
-                    assertion_ent = (status == "pass" and valid_comp) or (
-                        failure is not None and failure.kind == "assertion"
-                    )
                     causal_reached = bool(
                         self.scheduler.first_concurrent_step is not None
                         or self.scheduler.current_step > 0
                     )
-                    first_blk: dict[str, Any] | None = None
-                    if self.target_reached is False and failure is not None:
-                        exc_type_name = type(exc_val).__name__ if exc_val is not None else failure.kind
-                        first_blk = {
-                            "phase": "setup",
-                            "exceptionType": exc_type_name,
-                            "message": failure.message,
-                        }
-                        if failure.location is not None:
-                            loc_norm = (
-                                f"{failure.location.file}:{failure.location.line}"
-                                if hasattr(failure.location, "file") and hasattr(failure.location, "line")
-                                else str(failure.location)
-                            )
-                            if loc_norm:
-                                first_blk["stackTop"] = loc_norm
                     self.result = WorkerResult(
                         status=status,
                         exit_code=exit_code,
@@ -895,14 +1046,11 @@ class RewindSession:
                         ),
                         target_reached=self.target_reached,
                         target_name=self.target_name,
-                        valid_completion=valid_comp,
                         had_external_io=had_ext_io,
-                        target_entry=target_ent,
-                        assertion_entry=assertion_ent,
                         causal_boundary_reached=causal_reached,
-                        first_blocker=first_blk,
                         python_hash_seed=self.python_hash_seed,
                     )
+                    self._apply_completion_metadata(self.result, exc_val=exc_val)
         finally:
             if self._gc_was_enabled:
                 self._gc_was_enabled = False
@@ -959,8 +1107,6 @@ class RewindSession:
 
     def run(self, fn: Callable[[], Any], write_result: bool = False) -> WorkerResult:
         """Execute fn() inside this RewindSession and return WorkerResult."""
-        import inspect
-
         self._fn_name = getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None)
         unconsumed: str | None = None
         with self:
@@ -970,25 +1116,24 @@ class RewindSession:
                 # An async target must really run under the scheduler, not be dropped un-awaited.
                 import asyncio
 
-                asyncio.run(ret)
-            elif inspect.isawaitable(ret) or inspect.isgenerator(ret) or inspect.isasyncgen(ret):
-                unconsumed = type(ret).__name__
-                if inspect.isgenerator(ret):
-                    ret.close()
+                ret = asyncio.run(ret)
+            unconsumed = classify_unconsumed_target_return(ret)
+            if unconsumed is not None and inspect.isgenerator(ret):
+                ret.close()
         assert self.result is not None
-        if unconsumed is not None and self.result.status == "pass":
-            from .protocol import FailureInfo
-
-            # Nothing of the target body is known to have run: never report that as a pass.
-            self.result.status = "harness_error"
-            self.result.exit_code = 1
-            self.result.failure = FailureInfo(
-                kind="harness_error",
-                message=f"target {self._fn_name or fn!r} returned an un-consumed {unconsumed}; "
-                "RewindSession.run only drives coroutines (async def) to completion",
-            )
+        if unconsumed is not None:
+            if self.result.status == "pass":
+                # Nothing of the target body is known to have run: never report that as a pass.
+                self.result.status = "harness_error"
+                self.result.exit_code = 1
+                self.result.failure = FailureInfo(
+                    kind="harness_error",
+                    message=f"target {self._fn_name or fn!r} returned an un-consumed {unconsumed}; "
+                    "RewindSession.run only drives coroutines (async def) to completion",
+                )
             if self.result.target_reached:
                 self.result.target_reached = False
+            self._apply_completion_metadata(self.result)
         if write_result:
             write_worker_result(self.run_dir / ".worker_result.json", self.result)
         if self.probe_outcome_path is not None and self.result is not None:

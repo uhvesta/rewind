@@ -2218,10 +2218,17 @@ class RewindMonitor:
     def start(self) -> None:
         if self.granularity == "sync" and not self._race_monitoring_active():
             return
-        if not self._force_settrace and hasattr(sys, "monitoring"):
-            self._start_monitoring()
-        else:
-            self._start_settrace()
+        try:
+            if not self._force_settrace and hasattr(sys, "monitoring"):
+                self._start_monitoring()
+            else:
+                self._start_settrace()
+        except BaseException:
+            try:
+                self.stop()
+            except Exception:
+                pass
+            raise
 
     def stop(self) -> None:
         if self._use_settrace:
@@ -2236,8 +2243,13 @@ class RewindMonitor:
         m = sys.monitoring
         tid = self._tool_id
         self._tool_id = None
+        local_flag = self._local_event_flag
+        self._local_event_flag = 0
         try:
-            m.set_events(tid, 0)
+            try:
+                m.set_events(tid, 0)
+            except Exception:
+                pass
             if self._watchdog_probe_code is not None:
                 try:
                     m.set_local_events(tid, self._watchdog_probe_code, 0)
@@ -2245,16 +2257,24 @@ class RewindMonitor:
                     pass
                 self._watchdog_probe_code = None
             for code in list(self._armed_codes):
-                m.set_local_events(tid, code, 0)
+                try:
+                    m.set_local_events(tid, code, 0)
+                except Exception:
+                    pass
             self._armed_codes.clear()
             self._tracked_user_codes.clear()
-            m.register_callback(tid, m.events.PY_START, None)
-            m.register_callback(tid, m.events.PY_RESUME, None)
-            if self._local_event_flag & m.events.LINE:
-                m.register_callback(tid, m.events.LINE, None)
-            m.register_callback(tid, m.events.INSTRUCTION, None)
-            self._local_event_flag = 0
-            m.restart_events()
+            events_to_clear = [m.events.PY_START, m.events.PY_RESUME, m.events.INSTRUCTION]
+            if local_flag & m.events.LINE:
+                events_to_clear.append(m.events.LINE)
+            for ev in events_to_clear:
+                try:
+                    m.register_callback(tid, ev, None)
+                except Exception:
+                    pass
+            try:
+                m.restart_events()
+            except Exception:
+                pass
         finally:
             try:
                 m.free_tool_id(tid)

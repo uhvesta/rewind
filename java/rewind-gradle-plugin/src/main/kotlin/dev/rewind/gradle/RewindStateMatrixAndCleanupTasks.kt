@@ -278,11 +278,12 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
             val axisFlips = computeAxisFlips(cellResults)
 
             val anyCellFailed = cellResults.any { !it.passed }
-            val noExplicitOutputsMatched = explicitPatterns.isNotEmpty() && cellResults.all { it.outputFilesMap.isEmpty() }
+            val examinedArtifacts = cellResults.flatMapTo(LinkedHashSet()) { it.outputFilesMap.keys }.size
+            val noArtifactsExamined = examinedArtifacts <= 0
             val status = when {
                 anyCellFailed -> "failed"
                 outputVariants.size > 1 -> "state_matrix_drift"
-                noExplicitOutputsMatched -> "inconclusive"
+                noArtifactsExamined -> "inconclusive"
                 else -> "clean"
             }
 
@@ -292,6 +293,7 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
                 "status" to status,
                 "buildTasks" to tasks,
                 "anyCellFailed" to anyCellFailed,
+                "examinedArtifacts" to examinedArtifacts,
                 "outputVariantCount" to outputVariants.size,
                 "cells" to cellResults.map { r ->
                     linkedMapOf(
@@ -330,22 +332,30 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
                     )
                 }
             )
-            if (noExplicitOutputsMatched) {
-                reportPayload["inconclusiveReason"] =
+            if (noArtifactsExamined) {
+                reportPayload["inconclusiveReason"] = if (explicitPatterns.isNotEmpty()) {
                     "Explicit outputFiles patterns (${explicitPatterns.joinToString(", ")}) matched zero files across all matrix cells."
+                } else {
+                    "Zero build artifacts were found across all ${cellResults.size} state matrix cells (examinedArtifacts=0)."
+                }
             }
             reportFile.writeText(RewindJson.write(reportPayload))
 
-            if (noExplicitOutputsMatched && !anyCellFailed && outputVariants.size <= 1) {
+            if (noArtifactsExamined && !anyCellFailed && outputVariants.size <= 1) {
+                val scopeDetail = if (explicitPatterns.isNotEmpty()) {
+                    "explicit outputFiles patterns (${explicitPatterns.joinToString(", ")}) matched zero files"
+                } else {
+                    "zero build artifacts were examined across ${cellResults.size} matrix cell(s)"
+                }
                 logger.warn(
-                    "[rewind] rewindStateMatrix: explicit outputFiles patterns (${explicitPatterns.joinToString(", ")}) " +
-                        "matched zero files; reporting status=inconclusive."
+                    "[rewind] rewindStateMatrix: $scopeDetail; reporting status=inconclusive."
                 )
             }
 
             logger.lifecycle(
                 "[rewind] rewindStateMatrix summary: status=$status, cells=${cellResults.size}, " +
-                    "failedCells=${cellResults.count { !it.passed }}, outputVariants=${outputVariants.size}"
+                    "failedCells=${cellResults.count { !it.passed }}, outputVariants=${outputVariants.size}, " +
+                    "examinedArtifacts=$examinedArtifacts"
             )
             logger.lifecycle("[rewind] State matrix report: file://${reportFile.absolutePath}")
 

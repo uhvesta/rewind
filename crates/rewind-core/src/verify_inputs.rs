@@ -2023,6 +2023,8 @@ pub const TRACE_FLAG_MORE: u8 = 0x01;
 pub const TRACE_FLAG_TRUNCATED: u8 = 0x02;
 pub const TRACE_FLAG_COMMITTED: u8 = 0x04;
 pub const TRACE_OP_CONT: u8 = 7;
+pub const TRACE_HDR_FLAG_INCOMPLETE: u32 = 0x01;
+pub const TRACE_HDR_FLAG_SINK_ERROR: u32 = 0x02;
 
 /// Filesystem/process operation captured in a trace ring slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -2034,6 +2036,7 @@ pub enum TraceOpcode {
     Stat = 4,
     Exec = 5,
     Rename = 6,
+    OpenRdwr = 8,
 }
 
 impl TraceOpcode {
@@ -2046,13 +2049,22 @@ impl TraceOpcode {
             4 => Some(Self::Stat),
             5 => Some(Self::Exec),
             6 => Some(Self::Rename),
+            8 => Some(Self::OpenRdwr),
             _ => None,
         }
     }
 
     /// Returns `true` if this opcode represents a read/input-observing access.
     pub fn is_read_access(self) -> bool {
-        matches!(self, Self::Open | Self::Fopen | Self::Stat | Self::Exec)
+        matches!(
+            self,
+            Self::Open | Self::OpenRdwr | Self::Fopen | Self::Stat | Self::Exec
+        )
+    }
+
+    /// Returns `true` if this opcode represents a write/mutating access.
+    pub fn is_write_access(self) -> bool {
+        matches!(self, Self::OpenWrite | Self::OpenRdwr | Self::Rename)
     }
 }
 
@@ -2077,6 +2089,18 @@ pub struct TraceRingHeader {
     pub head: u64,
     pub dropped: u64,
     pub written: u64,
+}
+
+impl TraceRingHeader {
+    /// Returns `true` if the trace header indicates an incomplete trace stream.
+    pub fn is_incomplete(&self) -> bool {
+        (self.flags & TRACE_HDR_FLAG_INCOMPLETE) != 0
+    }
+
+    /// Returns `true` if the trace sink recorded an unrecoverable write error.
+    pub fn has_sink_error(&self) -> bool {
+        (self.flags & TRACE_HDR_FLAG_SINK_ERROR) != 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2257,7 +2281,14 @@ impl TraceRingReader {
     pub fn read_file(path: &Path) -> Result<Vec<TraceEvent>> {
         let bytes = fs::read(path)
             .with_context(|| format!("failed to read trace file '{}'", path.display()))?;
-        let (_, events) = Self::decode_bytes(&bytes)?;
+        let (header, events) = Self::decode_bytes(&bytes)?;
+        if header.has_sink_error() || header.is_incomplete() {
+            bail!(
+                "trace file '{}' marked incomplete/sink_error (flags=0x{:x})",
+                path.display(),
+                header.flags
+            );
+        }
         Ok(events)
     }
 
@@ -2475,6 +2506,9 @@ pub fn find_undeclared_traced_reads(
     let mut undeclared = BTreeSet::new();
     for ev in events {
         if !ev.opcode.is_read_access() || ev.path.is_empty() {
+            continue;
+        }
+        if ev.path.starts_with("<unresolved-dirfd:") {
             continue;
         }
         let raw_path = Path::new(&ev.path);
@@ -3684,6 +3718,59 @@ mod tests {
                 "src/main/resources/secret.cfg".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn trace_ring_reader_handles_open_rdwr_unresolved_dirfd_and_sink_error_flags() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&build_trace_header(
+            0,
+            TRACE_HDR_FLAG_INCOMPLETE | TRACE_HDR_FLAG_SINK_ERROR,
+            4,
+            0,
+            4,
+        ));
+        buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::OpenRdwr as u8,
+            TRACE_FLAG_COMMITTED,
+            303,
+            1,
+            b"/proj/src/rw.dat",
+        ));
+        buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::OpenWrite as u8,
+            TRACE_FLAG_COMMITTED,
+            303,
+            2,
+            b"/proj/src/write_only.dat",
+        ));
+        buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            303,
+            3,
+            b"<unresolved-dirfd:9>/secret.txt",
+        ));
+
+        let (hdr, events) = TraceRingReader::decode_bytes(&buf).unwrap();
+        assert!(hdr.is_incomplete());
+        assert!(hdr.has_sink_error());
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].opcode, TraceOpcode::OpenRdwr);
+        assert!(events[0].opcode.is_read_access());
+        assert!(events[0].opcode.is_write_access());
+        assert!(!events[1].opcode.is_read_access());
+        assert!(events[1].opcode.is_write_access());
+
+        let project = Path::new("/proj");
+        let undeclared = find_undeclared_traced_reads(&events, project, &BTreeSet::new());
+        assert_eq!(undeclared, vec!["src/rw.dat".to_string()]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_trace = dir.path().join("err.rwtr");
+        fs::write(&bad_trace, &buf).unwrap();
+        let err = TraceRingReader::read_file(&bad_trace).unwrap_err();
+        assert!(err.to_string().contains("incomplete/sink_error"), "{err}");
     }
 
     #[test]

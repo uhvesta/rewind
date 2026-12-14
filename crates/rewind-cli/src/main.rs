@@ -2129,7 +2129,10 @@ struct CliParseError {
     is_stdout: bool,
 }
 
-fn extract_unknown_flag_token(err: &clap::Error, raw_args: &[String]) -> Option<String> {
+fn extract_unknown_flag_token(
+    err: &clap::Error,
+    raw_args: &[std::ffi::OsString],
+) -> Option<String> {
     if let Some(clap::error::ContextValue::String(s)) =
         err.get(clap::error::ContextKind::InvalidArg)
     {
@@ -2140,22 +2143,24 @@ fn extract_unknown_flag_token(err: &clap::Error, raw_args: &[String]) -> Option<
     }
     let pre_end = raw_args
         .iter()
-        .position(|a| a == "--")
+        .position(|a| a == std::ffi::OsStr::new("--"))
         .unwrap_or(raw_args.len());
+    let err_text = err.to_string();
     raw_args
         .get(1..pre_end)
         .unwrap_or(&[])
         .iter()
-        .find(|a| a.starts_with("--") && err.to_string().contains(a.as_str()))
-        .cloned()
+        .filter_map(|a| a.to_str())
+        .find(|a| a.starts_with("--") && err_text.contains(*a))
+        .map(str::to_string)
 }
 
 fn parse_cli_from<I, T>(args: I) -> std::result::Result<RewindUnifiedCli, CliParseError>
 where
     I: IntoIterator<Item = T>,
-    T: Into<String>,
+    T: Into<std::ffi::OsString>,
 {
-    let raw_args: Vec<String> = args.into_iter().map(Into::into).collect();
+    let raw_args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
     let cmd = cli_command();
     let matches = match cmd.clone().try_get_matches_from(&raw_args) {
         Ok(m) => m,
@@ -2208,12 +2213,12 @@ where
     Ok(cli)
 }
 
-fn args_request_json(raw_args: &[String]) -> bool {
-    let pre_end = raw_args
-        .iter()
-        .position(|a| a == "--")
-        .unwrap_or(raw_args.len());
-    raw_args[..pre_end].iter().any(|a| a == "--json")
+fn args_request_json<S: AsRef<std::ffi::OsStr>>(raw_args: &[S]) -> bool {
+    rewind_cli_common::cli::raw_args_request_json(raw_args)
+}
+
+fn format_cli_parse_error_json(err: &CliParseError) -> Option<String> {
+    rewind_cli_common::cli::format_json_cli_error(err.exit_code, &err.message)
 }
 
 fn is_usage_error(err: &anyhow::Error) -> bool {
@@ -2224,14 +2229,19 @@ fn is_usage_error(err: &anyhow::Error) -> bool {
 }
 
 fn main() {
-    let raw_args: Vec<String> = std::env::args().collect();
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let json_mode = args_request_json(&raw_args);
-    let cli = match parse_cli_from(raw_args.clone()) {
+    let cli = match parse_cli_from(raw_args) {
         Ok(cli) => cli,
         Err(e) => {
             if e.is_stdout {
                 print!("{}", e.message);
             } else {
+                if json_mode {
+                    if let Some(json_str) = format_cli_parse_error_json(&e) {
+                        println!("{json_str}");
+                    }
+                }
                 eprint!("{}", e.message);
             }
             std::process::exit(e.exit_code);
@@ -3480,5 +3490,36 @@ CounterTest > counterTimeout() FAILED
             }
             _ => panic!("expected check command"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn carbon_i18_i19_parse_cli_accepts_non_utf8_os_args_and_formats_json_parse_errors() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let non_utf8_store = OsString::from_vec(b"/tmp/rewind-store-\xff".to_vec());
+        let parsed = parse_cli_from([
+            OsString::from("rewind"),
+            OsString::from("check"),
+            OsString::from("--store"),
+            non_utf8_store.clone(),
+            OsString::from("--"),
+            OsString::from("test_mod.py::test_fn"),
+        ])
+        .unwrap();
+        match parsed.command {
+            RewindCommand::Check(c) => {
+                assert_eq!(c.check.store.unwrap().as_os_str(), non_utf8_store.as_os_str());
+            }
+            _ => panic!("expected check command"),
+        }
+
+        let err = parse_cli_from(["rewind", "check", "--json", "--not-a-real-flag"]).unwrap_err();
+        assert_eq!(err.exit_code, 2);
+        let rendered = format_cli_parse_error_json(&err).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(val["error"]["kind"], "usage_error");
+        assert!(val["next"].as_array().unwrap().is_empty());
     }
 }

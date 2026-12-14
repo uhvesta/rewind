@@ -848,7 +848,11 @@ internal object RewindHermeticityAuditor {
             task is JavaExec ||
             task is AbstractReportTask
 
-    internal fun captureSerializedTaskGraph(taskGraph: TaskExecutionGraph, rootDir: File): String {
+    internal fun captureSerializedTaskGraph(
+        taskGraph: TaskExecutionGraph,
+        rootDir: File,
+        syntheticMustRunAfter: Map<String, Set<String>> = emptyMap()
+    ): String {
         val tasks = taskGraph.allTasks
         if (tasks.isEmpty()) return "[]"
 
@@ -859,11 +863,12 @@ internal object RewindHermeticityAuditor {
         }
         for (t in tasks) {
             val preds = fullPreds.getValue(t.path)
+            val syntheticForTask = syntheticMustRunAfter[t.path].orEmpty()
             val graphDeps = runCatching { taskGraph.getDependencies(t) }.getOrDefault(emptySet())
             val softDeps = runCatching { t.shouldRunAfter.getDependencies(t) }.getOrDefault(emptySet())
             val softPaths = softDeps.mapTo(HashSet()) { it.path }
             for (d in graphDeps) {
-                if (d.path != t.path && d.path in allPaths && d.path !in softPaths) {
+                if (d.path != t.path && d.path in allPaths && d.path !in softPaths && d.path !in syntheticForTask) {
                     preds.add(d.path)
                 }
             }
@@ -876,6 +881,7 @@ internal object RewindHermeticityAuditor {
                 else -> emptySet()
             }
             val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
+                .filter { it.path !in syntheticForTask }
             for (d in directDeps + inputDeps + cpDeps + mra) {
                 if (d.path != t.path && d.path in allPaths) {
                     preds.add(d.path)
@@ -1053,7 +1059,8 @@ internal object RewindHermeticityAuditor {
         rootDir: File,
         observedInputs: Map<String, Set<Path>> = emptyMap(),
         observedOutputs: Map<String, Set<Path>> = emptyMap(),
-        precomputedPredecessors: Map<String, Set<String>> = emptyMap()
+        precomputedPredecessors: Map<String, Set<String>> = emptyMap(),
+        syntheticMustRunAfter: Map<String, Set<String>> = emptyMap()
     ): List<TaskOverlapFinding> {
         val activeTasks = tasks.filter { it.actions.isNotEmpty() }.sortedBy { it.path }
         if (activeTasks.isEmpty()) return emptyList()
@@ -1061,13 +1068,14 @@ internal object RewindHermeticityAuditor {
         val rootPath = rootDir.canonicalFile.toPath().normalize()
         val byPath = activeTasks.associateBy { it.path }
 
-        // Collect hard ordering edges ONLY (never shouldRunAfter!)
+        // Collect hard ordering edges ONLY (never shouldRunAfter or Rewind's synthetic mustRunAfter!)
         val predecessors = LinkedHashMap<String, MutableSet<String>>(activeTasks.size)
         for (t in activeTasks) {
             predecessors[t.path] = linkedSetOf()
         }
         for (t in tasks) {
             val preds = predecessors[t.path] ?: continue
+            val syntheticForTask = syntheticMustRunAfter[t.path].orEmpty()
             val deps = runCatching { t.taskDependencies.getDependencies(t) }.getOrDefault(emptySet())
             val inputDeps = runCatching { t.inputs.files.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
             val compileDeps = when (t) {
@@ -1077,6 +1085,7 @@ internal object RewindHermeticityAuditor {
                 else -> emptySet()
             }
             val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
+                .filter { it.path !in syntheticForTask }
             for (d in deps + inputDeps + compileDeps + mra) {
                 if (d.path != t.path && d.path in byPath) {
                     preds.add(d.path)
@@ -1091,6 +1100,7 @@ internal object RewindHermeticityAuditor {
         }
         for (t in tasks) {
             val preds = fullPreds.getValue(t.path)
+            val syntheticForTask = syntheticMustRunAfter[t.path].orEmpty()
             precomputedPredecessors[t.path].orEmpty().forEach { p ->
                 if (p != t.path && p in allByPath) {
                     preds.add(p)
@@ -1105,6 +1115,7 @@ internal object RewindHermeticityAuditor {
                 else -> emptySet()
             }
             val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
+                .filter { it.path !in syntheticForTask }
             for (d in deps + inputDeps + compileDeps + mra) {
                 if (d.path != t.path && d.path in allByPath) {
                     preds.add(d.path)
@@ -4287,6 +4298,7 @@ abstract class RewindAuditService :
     private val dependencyHashCache = ConcurrentHashMap<String, String>()
     private val processResourcesOutputDirs = Collections.synchronizedSet(LinkedHashSet<Path>())
     private val precomputedPredecessors = ConcurrentHashMap<String, Set<String>>()
+    private val syntheticMustRunAfterEdges = ConcurrentHashMap<String, Set<String>>()
 
     internal fun addConfigLeaks(leaks: List<RewindHermeticityAuditor.ConfigLeakFinding>) {
         if (leaks.isNotEmpty()) {
@@ -4311,7 +4323,11 @@ abstract class RewindAuditService :
 
     @Volatile private var ioTraceSkippedReason: String? = null
 
-    fun attachToTaskGraph(taskGraph: TaskExecutionGraph, projectDirs: List<File>) {
+    fun attachToTaskGraph(
+        taskGraph: TaskExecutionGraph,
+        projectDirs: List<File>,
+        syntheticMustRunAfterProvider: () -> Map<String, Set<String>> = { emptyMap() }
+    ) {
         if (parameters.traceIo.getOrElse(false) && parameters.maxWorkerCount.getOrElse(1) > 1) {
             ioTraceSkippedReason = "parallel_workers"
             org.gradle.api.logging.Logging.getLogger(RewindAuditService::class.java).warn(
@@ -4357,6 +4373,9 @@ abstract class RewindAuditService :
             graphTasks.addAll(allTasks)
             processResourcesOutputDirs.clear()
             precomputedPredecessors.clear()
+            syntheticMustRunAfterEdges.clear()
+            val syntheticMap = syntheticMustRunAfterProvider()
+            syntheticMustRunAfterEdges.putAll(syntheticMap)
             val allPaths = allTasks.map { it.path }.toSet()
             for (t in allTasks) {
                 testTaskPaths[t.path] = (t is Test)
@@ -4366,11 +4385,12 @@ abstract class RewindAuditService :
                     }
                 }
                 val preds = LinkedHashSet<String>()
+                val syntheticForTask = syntheticMap[t.path].orEmpty()
                 val graphDeps = runCatching { getDependencies(t) }.getOrDefault(emptySet())
                 val softDeps = runCatching { t.shouldRunAfter.getDependencies(t) }.getOrDefault(emptySet())
                 val softPaths = softDeps.mapTo(HashSet()) { it.path }
                 for (d in graphDeps) {
-                    if (d.path != t.path && d.path in allPaths && d.path !in softPaths) {
+                    if (d.path != t.path && d.path in allPaths && d.path !in softPaths && d.path !in syntheticForTask) {
                         preds.add(d.path)
                     }
                 }
@@ -4383,6 +4403,7 @@ abstract class RewindAuditService :
                     else -> emptySet()
                 }
                 val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
+                    .filter { it.path !in syntheticForTask }
                 for (d in directDeps + inputDeps + cpDeps + mra) {
                     if (d.path != t.path && d.path in allPaths) {
                         preds.add(d.path)
@@ -4676,7 +4697,8 @@ abstract class RewindAuditService :
                     rootDir = rootDir,
                     observedInputs = inMap,
                     observedOutputs = outMap,
-                    precomputedPredecessors = precomputedPredecessors.toMap()
+                    precomputedPredecessors = precomputedPredecessors.toMap(),
+                    syntheticMustRunAfter = syntheticMustRunAfterEdges.toMap()
                 )
             } else if (serializedNodes.isNotEmpty()) {
                 RewindHermeticityAuditor.analyzeSerializedTaskGraphOverlaps(

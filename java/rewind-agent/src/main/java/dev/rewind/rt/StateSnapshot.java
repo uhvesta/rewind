@@ -105,7 +105,7 @@ public final class StateSnapshot {
                 || name.startsWith("junit-jupiter-timeout-watcher")))) {
             return true;
         }
-        if (name != null && name.startsWith("rewind-")) {
+        if (RewindScheduler.isRewindInternalBypassThread(t)) {
             return true;
         }
         if (RewindExecutor.isIdleWorker(t)) {

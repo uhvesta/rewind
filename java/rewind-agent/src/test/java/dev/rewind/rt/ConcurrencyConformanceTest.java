@@ -1364,8 +1364,14 @@ public class ConcurrencyConformanceTest {
         assertFalse(RewindProcessSupport.isProcessAlive(-1L));
         assertFalse(RewindProcessSupport.isProcessAlive(999_999_999L));
 
-        assertTrue(RewindScheduler.isJvmInternalThread("rewind-parent-guard"));
-        assertTrue(RewindScheduler.isJvmInternalThread("rewind-stdin-sentinel"));
+        assertTrue(RewindScheduler.isRewindRuntimeInternalThread("rewind-parent-guard"));
+        assertTrue(RewindScheduler.isRewindRuntimeInternalThread("rewind-stdin-sentinel"));
+        assertFalse(RewindScheduler.isJvmInternalThread("rewind-parent-guard"));
+        assertFalse(RewindScheduler.isJvmInternalThread("rewind-stdin-sentinel"));
+        assertFalse(RewindScheduler.isJvmInternalThreadObj(new Thread(() -> {}, "rewind-parent-guard")));
+        Thread regGuard = new Thread(() -> {}, "rewind-parent-guard");
+        RewindScheduler.registerRuntimeInternalThread(regGuard);
+        assertTrue(RewindScheduler.isJvmInternalThreadObj(regGuard));
     }
 
     @Test

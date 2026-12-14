@@ -9,6 +9,10 @@ GRADLE_MAX_WORKERS="${REWIND_GRADLE_MAX_WORKERS:-2}"
 BINS="rewind rewindjvm rewindpy"
 INSTALL_PLUGINS=false
 TMP_DIR=""
+PY_STAGE=""
+PY_BACKUP=""
+ENV_TMP=""
+BIN_TMP=""
 WARNINGS=0
 
 for arg in "$@"; do
@@ -70,6 +74,23 @@ warn() {
 }
 
 cleanup() {
+  if [[ -n "$BIN_TMP" && -f "$BIN_TMP" ]]; then
+    rm -f "$BIN_TMP"
+  fi
+  if [[ -n "$ENV_TMP" && -f "$ENV_TMP" ]]; then
+    rm -f "$ENV_TMP"
+  fi
+  if [[ -n "$PY_STAGE" && ! -L "$PY_STAGE" && -d "$PY_STAGE" ]]; then
+    rm -rf "$PY_STAGE"
+  fi
+  if [[ -n "$PY_BACKUP" && ! -L "$PY_BACKUP" && -d "$PY_BACKUP" ]]; then
+    if [[ -n "${REWIND_HOME:-}" && ! -e "$REWIND_HOME/python" && -d "$PY_BACKUP/python" ]]; then
+      mv "$PY_BACKUP/python" "$REWIND_HOME/python" 2>/dev/null || true
+    fi
+    if [[ ! -e "$PY_BACKUP/python" ]]; then
+      rm -rf "$PY_BACKUP"
+    fi
+  fi
   if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
     rm -rf "$TMP_DIR"
   fi
@@ -126,6 +147,79 @@ paths_overlap() {
     return 0
   fi
   return 1
+}
+
+verify_install_subpath() {
+  local expected_root="$1"
+  local rel_path="$2"
+  local expect_dir="${3:-false}"
+  if [[ -L "$expected_root" || ! -d "$expected_root" ]]; then
+    echo "Error: expected installation root must be a non-symlink directory: $expected_root" >&2
+    exit 1
+  fi
+  local canon_root
+  canon_root="$(canonical_path "$expected_root")" || {
+    echo "Error: cannot canonicalize installation root: $expected_root" >&2
+    exit 1
+  }
+  if [[ "$canon_root" != "$expected_root" ]]; then
+    echo "Error: installation root $expected_root is not canonical ($canon_root)" >&2
+    exit 1
+  fi
+
+  local cur="$expected_root"
+  local expected_parent="$expected_root"
+  local part
+  local IFS='/'
+  for part in $rel_path; do
+    [[ -z "$part" ]] && continue
+    expected_parent="$cur"
+    cur="$cur/$part"
+    if [[ -L "$cur" ]]; then
+      echo "Error: refusing symlinked installation path: $cur" >&2
+      exit 1
+    fi
+    if [[ -e "$cur" ]]; then
+      local canon_parent
+      canon_parent="$(canonical_path "$expected_parent")" || {
+        echo "Error: cannot canonicalize parent directory: $expected_parent" >&2
+        exit 1
+      }
+      if [[ "$canon_parent" != "$expected_parent" ]]; then
+        echo "Error: canonical parent of $cur ($canon_parent) does not match expected root ($expected_parent)" >&2
+        exit 1
+      fi
+      local canon_cur
+      canon_cur="$(canonical_path "$cur")" || {
+        echo "Error: cannot canonicalize installation path: $cur" >&2
+        exit 1
+      }
+      if [[ "$canon_cur" != "$cur" ]]; then
+        echo "Error: installation path $cur resolves unexpectedly to $canon_cur" >&2
+        exit 1
+      fi
+    fi
+  done
+  if [[ "$expect_dir" == "true" && -e "$cur" && ! -d "$cur" ]]; then
+    echo "Error: expected directory at $cur, found non-directory" >&2
+    exit 1
+  fi
+}
+
+verify_rewind_home_layout() {
+  verify_install_subpath "$REWIND_HOME" "lib" true
+  verify_install_subpath "$REWIND_HOME" "lib/rewind-agent-all.jar" false
+  verify_install_subpath "$REWIND_HOME" "lib/rewind-gradle-plugin.jar" false
+  verify_install_subpath "$REWIND_HOME" "lib/rewind-diagnose-plugin.jar" false
+  verify_install_subpath "$REWIND_HOME" "gradle" true
+  verify_install_subpath "$REWIND_HOME" "gradle/rewind-init.gradle.kts" false
+  verify_install_subpath "$REWIND_HOME" "gradle/rewind-diagnose-init.gradle.kts" false
+  verify_install_subpath "$REWIND_HOME" "gradle/rewind-profile-init.gradle.kts" false
+  verify_install_subpath "$REWIND_HOME" "python" true
+  verify_install_subpath "$REWIND_HOME" "python/src" true
+  verify_install_subpath "$REWIND_HOME" "python/src/rewindpy" true
+  verify_install_subpath "$REWIND_HOME" "python/pyproject.toml" false
+  verify_install_subpath "$REWIND_HOME" "env.sh" false
 }
 
 check_install_paths_safe() {
@@ -186,6 +280,7 @@ mkdir -p "$BIN_DIR" "$REWIND_HOME"
 REWIND_HOME="$(cd "$REWIND_HOME" && pwd -P)"
 BIN_DIR="$(cd "$BIN_DIR" && pwd -P)"
 check_install_paths_safe
+verify_rewind_home_layout
 
 # 1. JVM jars first: the Rust build scripts (crates/rewind-cli/build.rs,
 #    crates/rewindjvm-cli/build.rs) embed whatever jars exist at cargo build time.
@@ -233,9 +328,11 @@ for bin in $BINS; do
     echo "Error: cargo did not produce $TARGET_DIR/$PROFILE_DIR/$bin" >&2
     exit 1
   fi
-  cp "$TARGET_DIR/$PROFILE_DIR/$bin" "$BIN_DIR/$bin.tmp.$$"
-  chmod +x "$BIN_DIR/$bin.tmp.$$"
-  mv -f "$BIN_DIR/$bin.tmp.$$" "$BIN_DIR/$bin"
+  BIN_TMP="$(mktemp "$BIN_DIR/.$bin.tmp.XXXXXX")"
+  cp "$TARGET_DIR/$PROFILE_DIR/$bin" "$BIN_TMP"
+  chmod +x "$BIN_TMP"
+  mv -f "$BIN_TMP" "$BIN_DIR/$bin"
+  BIN_TMP=""
   echo "Installed $BIN_DIR/$bin"
 done
 
@@ -243,6 +340,8 @@ done
 #    `rewind setup gradle` manages (3 jars + 3 init scripts), then check the
 #    jars it embedded are the ones just built (catches a stale/empty embed).
 if [[ "$HAVE_JAVA" == "true" ]]; then
+  verify_install_subpath "$REWIND_HOME" "lib" true
+  verify_install_subpath "$REWIND_HOME" "gradle" true
   echo "Installing JVM agent, Gradle plugins and init scripts into $REWIND_HOME..."
   (cd "$REWIND_HOME" && "$BIN_DIR/rewind" setup gradle --dir "$REWIND_HOME" >/dev/null)
   for pair in "rewind-agent-all.jar:$AGENT_JAR" \
@@ -268,26 +367,62 @@ fi
 # 4. Python runtime. rewindpy falls back to $REWIND_HOME/python/src when the
 #    target interpreter cannot import rewindpy itself.
 check_install_paths_safe
-rm -rf "$REWIND_HOME/python/src"
-mkdir -p "$REWIND_HOME/python/src"
-cp -R "$SRC_DIR/python/src/rewindpy" "$REWIND_HOME/python/src/rewindpy"
-cp "$SRC_DIR/python/pyproject.toml" "$REWIND_HOME/python/pyproject.toml"
-find "$REWIND_HOME/python/src" -name __pycache__ -type d -prune -exec rm -rf {} +
+verify_rewind_home_layout
+PY_DEST="$REWIND_HOME/python"
+PY_STAGE="$(mktemp -d "$REWIND_HOME/.python.staging.XXXXXX")"
+chmod 0755 "$PY_STAGE"
+mkdir -p "$PY_STAGE/src"
+cp -R "$SRC_DIR/python/src/rewindpy" "$PY_STAGE/src/rewindpy"
+cp "$SRC_DIR/python/pyproject.toml" "$PY_STAGE/pyproject.toml"
+find "$PY_STAGE/src" -name __pycache__ -type d -prune -exec rm -rf {} +
+
+verify_install_subpath "$REWIND_HOME" "python" true
+verify_install_subpath "$REWIND_HOME" "python/src" true
+verify_install_subpath "$REWIND_HOME" "python/src/rewindpy" true
+verify_install_subpath "$REWIND_HOME" "python/pyproject.toml" false
+
+if [[ -e "$PY_DEST" ]]; then
+  PY_BACKUP="$(mktemp -d "$REWIND_HOME/.python.backup.XXXXXX")"
+  mv "$PY_DEST" "$PY_BACKUP/python"
+fi
+if ! mv "$PY_STAGE" "$PY_DEST"; then
+  if [[ -n "$PY_BACKUP" && -d "$PY_BACKUP/python" && ! -e "$PY_DEST" ]]; then
+    mv "$PY_BACKUP/python" "$PY_DEST" || true
+  fi
+  echo "Error: failed to replace $PY_DEST from staging directory" >&2
+  exit 1
+fi
+PY_STAGE=""
+if [[ -n "$PY_BACKUP" ]]; then
+  if [[ ! -L "$PY_BACKUP" && -d "$PY_BACKUP" && "$(canonical_path "$(dirname "$PY_BACKUP")")" == "$REWIND_HOME" ]]; then
+    rm -rf "$PY_BACKUP"
+  fi
+  PY_BACKUP=""
+fi
 echo "Installed Python runtime to $REWIND_HOME/python/src/rewindpy"
 
+verify_install_subpath "$REWIND_HOME" "env.sh" false
+if [[ -d "$REWIND_HOME/env.sh" ]]; then
+  echo "Error: $REWIND_HOME/env.sh is a directory" >&2
+  exit 1
+fi
+ENV_TMP="$(mktemp "$REWIND_HOME/.env.sh.tmp.XXXXXX")"
 {
-  echo "export REWIND_HOME=\"$REWIND_HOME\""
+  printf 'export REWIND_HOME=%q\n' "$REWIND_HOME"
   if [[ "$HAVE_JAVA" == "true" ]]; then
-    echo "export REWIND_AGENT_JAR=\"$REWIND_HOME/lib/rewind-agent-all.jar\""
-    echo "export REWIND_PLUGIN_JAR=\"$REWIND_HOME/lib/rewind-gradle-plugin.jar\""
-    echo "export REWIND_GRADLE_INIT_SCRIPT=\"$REWIND_HOME/gradle/rewind-init.gradle.kts\""
-    echo "export REWIND_INIT_SCRIPT=\"$REWIND_HOME/gradle/rewind-init.gradle.kts\""
+    printf 'export REWIND_AGENT_JAR=%q\n' "$REWIND_HOME/lib/rewind-agent-all.jar"
+    printf 'export REWIND_PLUGIN_JAR=%q\n' "$REWIND_HOME/lib/rewind-gradle-plugin.jar"
+    printf 'export REWIND_GRADLE_INIT_SCRIPT=%q\n' "$REWIND_HOME/gradle/rewind-init.gradle.kts"
+    printf 'export REWIND_INIT_SCRIPT=%q\n' "$REWIND_HOME/gradle/rewind-init.gradle.kts"
   fi
-  echo "case \":\$PATH:\" in"
-  echo "  *\":$BIN_DIR:\"*) ;;"
-  echo "  *) export PATH=\"$BIN_DIR:\$PATH\" ;;"
-  echo "esac"
-} > "$REWIND_HOME/env.sh"
+  printf 'case ":$PATH:" in\n'
+  printf '  *:%q:*) ;;\n' "$BIN_DIR"
+  printf '  *) export PATH=%q":$PATH" ;;\n' "$BIN_DIR"
+  printf 'esac\n'
+} > "$ENV_TMP"
+chmod 0644 "$ENV_TMP"
+mv -f "$ENV_TMP" "$REWIND_HOME/env.sh"
+ENV_TMP=""
 echo "Wrote $REWIND_HOME/env.sh"
 
 # Agent plugins are optional; report each failure instead of hiding it.

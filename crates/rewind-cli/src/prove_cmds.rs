@@ -7,17 +7,19 @@ use clap::{Args, ValueEnum};
 use rewind_cli_common::cli::{CliUnmanagedPolicy, SnapshotCliArgs};
 use rewind_cli_common::commands::{
     detect_inputs_drift, flush_ignoring_broken_pipe, load_recorded_launch_policy,
-    write_line_ignoring_broken_pipe, CliBackend, ExistingRunContext,
+    strip_netns_command_wrapper, write_line_ignoring_broken_pipe, CliBackend, ExistingRunContext,
 };
 use rewind_core::analysis::recommended_verify_seeds;
 use rewind_core::bisect_tasks::PreservedFileGuard;
 use rewind_core::fault_spec::parse_fault_spec_args;
 use rewind_core::prove::{
     prove_auto, prove_build_causation, prove_env_causation, prove_perturbation_causation,
-    prove_schedule_causation, verify_proof, CausalProof, ProofVerdict, ProveBuildConfig,
-    ProveConfig,
+    prove_schedule_causation, verify_proof, verify_proof_with_template, CausalProof,
+    ProofReplayConfig, ProofVerdict, ProveBuildConfig, ProveConfig,
 };
-use rewind_core::runner::{wall_timeout_ms_from_env, RunMode, RunRequest};
+use rewind_core::runner::{
+    wall_timeout_ms_from_env, RunMode, RunRequest, WorkerAdapter, WorkerCommand,
+};
 #[cfg(test)]
 use rewind_core::schema::PerturbationConfig;
 use rewind_core::schema::{
@@ -238,8 +240,9 @@ fn resolve_adapter_detailed(
 }
 
 fn extract_flag_path_from_command(command: &[String], flag: &str) -> Option<PathBuf> {
+    let (inner, _) = strip_netns_command_wrapper(command);
     let eq_prefix = format!("{flag}=");
-    let mut iter = command.iter();
+    let mut iter = inner.iter();
     while let Some(arg) = iter.next() {
         if arg == flag {
             if let Some(val) = iter.next() {
@@ -270,9 +273,17 @@ fn apply_proof_replay_config(rec: &mut RunRecord, proof: &CausalProof) {
     if rec.command.is_empty() && !rc.command.is_empty() {
         rec.command = rc.command.clone();
     } else if !rc.command.is_empty() {
-        if rec.command.first().map(Path::new).is_none_or(|p| !p.is_file())
-            && rc.command.first().map(Path::new).is_some_and(|p| p.is_file())
-        {
+        let rec_exe_ok = strip_netns_command_wrapper(&rec.command)
+            .0
+            .first()
+            .map(Path::new)
+            .is_some_and(|p| p.is_file());
+        let rc_exe_ok = strip_netns_command_wrapper(&rc.command)
+            .0
+            .first()
+            .map(Path::new)
+            .is_some_and(|p| p.is_file());
+        if !rec_exe_ok && rc_exe_ok {
             let existing_proj_root = extract_project_root_from_command(&rec.command);
             rec.command = rc.command.clone();
             if extract_project_root_from_command(&rec.command).is_none() {
@@ -288,6 +299,44 @@ fn apply_proof_replay_config(rec: &mut RunRecord, proof: &CausalProof) {
                 rec.command
                     .push(proj_root.to_string_lossy().into_owned());
             }
+        }
+    }
+    if rec
+        .perturbations
+        .target_kind
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        let kind = (!rc.target_kind.trim().is_empty())
+            .then(|| rc.target_kind.clone())
+            .or_else(|| {
+                rc.perturbations
+                    .target_kind
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            });
+        if kind.is_some() {
+            rec.perturbations.target_kind = kind;
+        }
+    }
+    if rec
+        .perturbations
+        .preempt_on
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        let po = (!rc.preempt_on.trim().is_empty())
+            .then(|| rc.preempt_on.clone())
+            .or_else(|| {
+                rc.perturbations
+                    .preempt_on
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            });
+        if po.is_some() {
+            rec.perturbations.preempt_on = po;
         }
     }
     if let Some(h) = rc
@@ -307,6 +356,64 @@ fn apply_proof_replay_config(rec: &mut RunRecord, proof: &CausalProof) {
         .or(rc.perturbations.calibration.last_concurrent_step)
     {
         rec.perturbations.calibration.last_concurrent_step = Some(s);
+    }
+}
+
+struct UnreconstructibleVerifyAdapter;
+
+impl WorkerAdapter for UnreconstructibleVerifyAdapter {
+    fn build_command(
+        &self,
+        _req: &RunRequest,
+        _run_dir: &Path,
+        _config_path: &Path,
+    ) -> Result<WorkerCommand> {
+        bail!("proof execution policy could not be reconstructed for verification")
+    }
+}
+
+fn overlay_proof_replay_config_on_request(req: &mut RunRequest, rc: &ProofReplayConfig) {
+    if req.pct_horizon.is_none() {
+        req.pct_horizon = rc.pct_horizon.or(rc.perturbations.calibration.pct_horizon);
+    }
+    if req.conflict_sites.is_empty() && !rc.conflict_sites.is_empty() {
+        req.conflict_sites = rc.conflict_sites.clone();
+    }
+    if req.first_concurrent_step.is_none() {
+        req.first_concurrent_step = rc
+            .first_concurrent_step
+            .or(rc.perturbations.calibration.first_concurrent_step);
+    }
+    if req.last_concurrent_step.is_none() {
+        req.last_concurrent_step = rc
+            .last_concurrent_step
+            .or(rc.perturbations.calibration.last_concurrent_step);
+    }
+    if rc.port_isolation {
+        req.port_isolation = true;
+    }
+    if req.port_range_base.is_none() {
+        req.port_range_base = rc.port_range_base;
+    }
+    if req.port_range_size.is_none() {
+        req.port_range_size = rc.port_range_size;
+    }
+    if rc.netns || strip_netns_command_wrapper(&rc.command).1 {
+        req.netns = true;
+        req.no_warm_pool = true;
+    }
+    if rc.no_warm_pool {
+        req.no_warm_pool = true;
+    }
+    if let Some(wt) = rc.wall_timeout_ms {
+        if std::env::var("REWIND_WALL_TIMEOUT_MS").is_err() {
+            req.wall_timeout_ms = wt;
+        }
+    }
+    if let Some(ub) = rc.unmanaged_block_ms {
+        if std::env::var("REWIND_UNMANAGED_BLOCK_MS").is_err() {
+            req.unmanaged_block_ms = ub;
+        }
     }
 }
 
@@ -360,9 +467,18 @@ fn build_prove_template_req_with_dir(
         .preempt_on
         .map(|p| p.as_str())
         .or(rec.preempt_on())
+        .or(policy.preempt_on.as_deref())
         .unwrap_or(&preempt_on)
         .to_owned();
-    let target_kind = rec.target_kind().unwrap_or(&target_kind).to_owned();
+    let target_kind_explicit = match rec.runtime {
+        RuntimeKind::Jvm => args.jvm.junit,
+        RuntimeKind::Python => !matches!(args.python.runner, rewindpy_cli::project::RunnerMode::Auto),
+    };
+    let target_kind = rec
+        .target_kind()
+        .or_else(|| (!target_kind_explicit).then_some(policy.target_kind.as_deref()).flatten())
+        .unwrap_or(&target_kind)
+        .to_owned();
 
     Ok(Some(RunRequest {
         runtime: rec.runtime,
@@ -379,6 +495,7 @@ fn build_prove_template_req_with_dir(
         unmanaged_block_ms: std::env::var("REWIND_UNMANAGED_BLOCK_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
+            .or(policy.unmanaged_block_ms)
             .unwrap_or(2000),
         target_kind,
         preempt_on,
@@ -857,30 +974,69 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
         let verified = if !rewind_core::prove::verify_needs_runtime(&input_proof) {
             verify_proof(None, None, &input_proof, None)?
         } else {
-            let ref_id = args
-                .run_id
-                .as_deref()
-                .or(input_proof.original_run_id.as_deref())
-                .or_else(|| input_proof.fail_twin.as_ref().map(|t| t.run_id.as_str()))
-                .or_else(|| input_proof.pass_twin.as_ref().map(|t| t.run_id.as_str()));
-            let (store, mut rec) =
-                match ref_id.map(|id| resolve_store_for_run(id, args.store.as_deref(), None)) {
-                    Some(Ok((store, rec, _, _))) => (store, rec),
-                    _ => {
-                        let synth_rec = input_proof.synthesize_run_record().context(
-                            "proof has no run record in store and no embedded replayConfig; pass RUN_ID explicitly",
-                        )?;
-                        let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
-                        (store, synth_rec)
-                    }
-                };
-            apply_proof_replay_config(&mut rec, &input_proof);
-            let existing =
-                resolve_adapter_detailed(args.runtime, &rec, &args.jvm, &args.python.extra())?;
-            let res =
-                verify_proof(Some(&store), Some(existing.adapter.as_ref()), &input_proof, None)?;
-            resolved_store = Some(store);
-            res
+            let resolved = if let Some(explicit_id) = args.run_id.as_deref() {
+                let (store, rec, run_dir, _) =
+                    resolve_store_for_run(explicit_id, args.store.as_deref(), None)?;
+                Some((store, rec, Some(run_dir)))
+            } else {
+                let candidate_match = [
+                    input_proof.original_run_id.as_deref(),
+                    input_proof.fail_twin.as_ref().map(|t| t.run_id.as_str()),
+                    input_proof.pass_twin.as_ref().map(|t| t.run_id.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(|id| resolve_store_for_run(id, args.store.as_deref(), None).ok());
+                if let Some((store, rec, run_dir, _)) = candidate_match {
+                    Some((store, rec, Some(run_dir)))
+                } else {
+                    input_proof.synthesize_run_record().map(|synth_rec| {
+                        (
+                            RunStore::new(resolve_store_dir(args.store.as_deref())),
+                            synth_rec,
+                            None,
+                        )
+                    })
+                }
+            };
+
+            if let Some((store, mut rec, run_dir_opt)) = resolved {
+                apply_proof_replay_config(&mut rec, &input_proof);
+                let existing =
+                    resolve_adapter_detailed(args.runtime, &rec, &args.jvm, &args.python.extra())?;
+                let mut template_req = build_prove_template_req_with_dir(
+                    args,
+                    &rec,
+                    run_dir_opt.as_deref(),
+                    existing.target_kind,
+                    existing.preempt_on,
+                    existing.inputs_hash,
+                    existing.runtime_version,
+                )?;
+                if let (Some(req), Some(rc)) =
+                    (template_req.as_mut(), input_proof.replay_config.as_ref())
+                {
+                    overlay_proof_replay_config_on_request(req, rc);
+                }
+                let res = verify_proof_with_template(
+                    Some(&store),
+                    Some(existing.adapter.as_ref()),
+                    &input_proof,
+                    template_req.as_ref(),
+                    None,
+                )?;
+                resolved_store = Some(store);
+                res
+            } else {
+                let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
+                verify_proof_with_template(
+                    Some(&store),
+                    Some(&UnreconstructibleVerifyAdapter),
+                    &input_proof,
+                    None,
+                    None,
+                )?
+            }
         };
 
         if let Some(out_path) = args.out.as_deref() {
@@ -1180,6 +1336,7 @@ mod tests {
                 inputs_fix: "outputs.dir(...)".into(),
                 pass_output_hashes: BTreeMap::new(),
                 fail_output_hashes: BTreeMap::new(),
+                divergent_output_paths: Vec::new(),
                 failure_excerpt: Some("missing output".into()),
             }),
             probes_executed: 3,
@@ -2299,6 +2456,13 @@ fi
             conflict_sites: Vec::new(),
             first_concurrent_step: None,
             last_concurrent_step: None,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            wall_timeout_ms: None,
+            unmanaged_block_ms: None,
+            no_warm_pool: false,
             sufficiency_pass_twin: None,
             sufficiency_fail_twin: None,
         };
@@ -2674,5 +2838,184 @@ exit 0
             "handle_prove --verify must preserve custom input proof inside build/"
         );
         assert_eq!(CausalProof::read_proof_file(&custom_proof_path).unwrap(), proof);
+    }
+
+    #[test]
+    fn carbon_i01_apply_proof_replay_config_handles_netns_wrapper_and_verify_returns_inconclusive_without_config() {
+        use clap::Parser;
+        use tempfile::tempdir;
+
+        #[derive(Parser)]
+        struct WrapProve {
+            #[command(flatten)]
+            args: ProveArgs,
+        }
+
+        // 1) Stripping netns `unshare -rn sh -c ... _` lets apply_proof_replay_config recover
+        //    --project-root, target_kind, preempt_on, and isolation settings cleanly.
+        let mut proof = sample_schedule_proof();
+        let dir = tempdir().unwrap();
+        let proj = std::fs::canonicalize(dir.path()).unwrap();
+        let py_exe = proj.join("python");
+        std::fs::write(&py_exe, "#!/bin/sh\necho 3.13.18\necho 1\n").unwrap();
+        proof.replay_config = Some(ProofReplayConfig {
+            runtime: RuntimeKind::Python,
+            target: "app.py".to_string(),
+            target_kind: "script".to_string(),
+            preempt_on: "line".to_string(),
+            command: vec![
+                "unshare".into(),
+                "-rn".into(),
+                "sh".into(),
+                "-c".into(),
+                "exec \"$@\"".into(),
+                "_".into(),
+                py_exe.to_string_lossy().into_owned(),
+                "-m".into(),
+                "rewindpy.fork_server".into(),
+                "--project-root".into(),
+                proj.to_string_lossy().into_owned(),
+            ],
+            inputs_hash: "sha256:00".to_string(),
+            runtime_version: "3.13.18".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 7,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            port_isolation: true,
+            port_range_base: Some(23_000),
+            port_range_size: Some(16),
+            netns: true,
+            wall_timeout_ms: Some(45_000),
+            unmanaged_block_ms: Some(3_500),
+            no_warm_pool: true,
+            sufficiency_pass_twin: None,
+            sufficiency_fail_twin: None,
+        });
+
+        let mut rec = RunRecord {
+            format_version: 1,
+            run_id: "rec01".into(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.13.18".into(),
+            target: "app.py".into(),
+            command: vec![
+                "unshare".into(),
+                "-rn".into(),
+                "sh".into(),
+                "-c".into(),
+                "exec \"$@\"".into(),
+                "_".into(),
+                "/missing/python".into(),
+            ],
+            inputs_hash: "sha256:00".into(),
+            strategy: StrategyKind::Pct,
+            seed: 7,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 4,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:ev".into(),
+            failure: None,
+            started_at_utc: String::new(),
+            duration_ms: 0,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".into(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.into(),
+            locale: DEFAULT_LOCALE.into(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        };
+
+        apply_proof_replay_config(&mut rec, &proof);
+        assert_eq!(rec.target_kind(), Some("script"));
+        assert_eq!(rec.preempt_on(), Some("line"));
+        assert_eq!(
+            extract_project_root_from_command(&rec.command).as_deref(),
+            Some(proj.as_path())
+        );
+
+        let prove_args = WrapProve::try_parse_from(["prove", "rec01"]).unwrap().args;
+        let mut tmpl_req = build_prove_template_req_with_dir(
+            &prove_args,
+            &rec,
+            None,
+            "pytest".to_string(),
+            "shared-op".to_string(),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        overlay_proof_replay_config_on_request(&mut tmpl_req, proof.replay_config.as_ref().unwrap());
+        assert_eq!(tmpl_req.target_kind, "script");
+        assert_eq!(tmpl_req.preempt_on, "line");
+        assert!(tmpl_req.port_isolation);
+        assert_eq!(tmpl_req.port_range_base, Some(23_000));
+        assert_eq!(tmpl_req.port_range_size, Some(16));
+        assert!(tmpl_req.netns);
+        assert!(tmpl_req.no_warm_pool);
+        assert_eq!(tmpl_req.wall_timeout_ms, 45_000);
+        assert_eq!(tmpl_req.unmanaged_block_ms, 3_500);
+
+        // 2) handle_prove --verify on a proof with neither store runs nor replayConfig emits
+        //    verdict=INCONCLUSIVE + verification_policy_unreconstructible (exit 1) cleanly.
+        let bare_proof_path = proj.join("bare_proof.json");
+        let out_path = proj.join("verified_bare.json");
+        let missing_store = proj.join("missing_store");
+        sample_schedule_proof().write_proof_file(&bare_proof_path).unwrap();
+        let verify_bare = WrapProve::try_parse_from([
+            "prove",
+            "--verify",
+            bare_proof_path.to_str().unwrap(),
+            "--store",
+            missing_store.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap()
+        .args;
+        let rc = handle_prove(&verify_bare).unwrap();
+        assert_eq!(rc, 1);
+        let verified = CausalProof::read_proof_file(&out_path).unwrap();
+        assert_eq!(verified.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(verified.cause_kind, "verification_policy_unreconstructible");
     }
 }

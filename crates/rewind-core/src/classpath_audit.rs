@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 const CLASSFILE_MAGIC: u32 = 0xCAFE_BABE;
+const DEFAULT_TARGET_JAVA_RELEASE: u16 = 25;
 
 fn sha256_prefixed(data: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(data)))
@@ -367,16 +368,91 @@ pub struct ClasspathEntryProblem {
 const NOT_AN_ARCHIVE: &str = "not a directory or JAR/ZIP archive";
 
 struct ClasspathScan {
-    index: BTreeMap<String, Vec<ScannedCopy>>,
+    class_index: BTreeMap<String, Vec<ScannedCopy>>,
+    resource_index: BTreeMap<String, Vec<ScannedCopy>>,
     readable_entries: usize,
     problems: Vec<ClasspathEntryProblem>,
+}
+
+struct EntryScanData {
+    classes: Vec<(String, String, Vec<u8>)>,
+    resources: Vec<(String, String, Vec<u8>)>,
+}
+
+fn is_manifest_path(raw_name: &str) -> bool {
+    raw_name
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .eq_ignore_ascii_case("META-INF/MANIFEST.MF")
+}
+
+/// Checks whether a JAR `META-INF/MANIFEST.MF` main section declares `Multi-Release: true`
+/// per JEP 238, handling CRLF/LF line endings and RFC-style continuation lines.
+fn manifest_declares_multi_release(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let mut logical_lines: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        if raw_line.is_empty() {
+            if !logical_lines.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if let Some(cont) = raw_line.strip_prefix(' ') {
+            if let Some(last) = logical_lines.last_mut() {
+                last.push_str(cont);
+            }
+        } else {
+            logical_lines.push(raw_line.to_string());
+        }
+    }
+    for line in logical_lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("Multi-Release")
+                && value.trim().eq_ignore_ascii_case("true")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Classify a JAR `.class` entry into `(release_version, canonical_class_path)`.
+/// Base entries return `version = 0`; JEP 238 `META-INF/versions/<N>/<class_path>` entries
+/// return `version = N` (`N >= 9`). Returns `None` for `module-info.class` and non-class entries.
+fn classify_jar_class_entry(norm_path: &str) -> Option<(u16, String)> {
+    let trimmed = norm_path.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.ends_with('/') || !trimmed.ends_with(".class") {
+        return None;
+    }
+    let (version, rel_path) = if let Some(after) = trimmed.strip_prefix("META-INF/versions/") {
+        let (ver_str, rest) = after.split_once('/')?;
+        let ver = ver_str.parse::<u16>().ok()?;
+        if ver < 9 || rest.is_empty() || rest.starts_with("META-INF/") {
+            return None;
+        }
+        (ver, rest)
+    } else if trimmed.starts_with("META-INF/") {
+        return None;
+    } else {
+        (0u16, trimmed)
+    };
+
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    if file_name == "module-info.class" {
+        return None;
+    }
+    Some((version, rel_path.to_string()))
 }
 
 /// Scan one classpath entry; `Err` carries the problem without aborting the whole audit.
 fn scan_entry(
     entry: &Path,
     include_metadata: bool,
-) -> std::result::Result<Vec<(String, String, Vec<u8>)>, (EntryProblemKind, String)> {
+    target_java_release: Option<u16>,
+) -> std::result::Result<EntryScanData, (EntryProblemKind, String)> {
+    let target_release = target_java_release.unwrap_or(DEFAULT_TARGET_JAVA_RELEASE);
     let unreadable = |e: &dyn std::fmt::Display| (EntryProblemKind::Unreadable, e.to_string());
     let meta = match fs::metadata(entry) {
         Ok(m) => m,
@@ -385,7 +461,8 @@ fn scan_entry(
         }
         Err(e) => return Err(unreadable(&e)),
     };
-    let mut out = Vec::new();
+    let mut classes = Vec::new();
+    let mut resources = Vec::new();
     if meta.is_dir() {
         let mut files: Vec<(String, PathBuf)> = Vec::new();
         for item in WalkDir::new(entry).follow_links(false) {
@@ -397,18 +474,27 @@ fn scan_entry(
                 continue;
             };
             let norm = rel.to_string_lossy().replace('\\', "/");
-            if should_skip_resource(&norm, include_metadata) {
+            if norm.is_empty() || norm.ends_with('/') {
                 continue;
             }
             files.push((norm, item.path().to_path_buf()));
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
         for (norm, full_path) in files {
+            let is_runtime_class =
+                norm.ends_with(".class") && !is_benign_metadata_resource(&norm);
+            if !is_runtime_class && should_skip_resource(&norm, include_metadata) {
+                continue;
+            }
             let bytes = fs::read(&full_path).map_err(|e| {
                 unreadable(&format!("failed to read '{}': {e}", full_path.display()))
             })?;
             let sha256 = sha256_prefixed(&bytes);
-            out.push((norm, sha256, bytes));
+            if is_runtime_class {
+                classes.push((norm, sha256, bytes));
+            } else {
+                resources.push((norm, sha256, bytes));
+            }
         }
     } else {
         let raw = fs::read(entry).map_err(|e| unreadable(&e))?;
@@ -417,33 +503,77 @@ fn scan_entry(
         }
         let zip_entries = read_zip_entries_with_data(&raw)
             .map_err(|e| unreadable(&format!("corrupt or truncated archive: {e:#}")))?;
-        let mut seen_in_jar = BTreeSet::new();
+
+        let is_multi_release = zip_entries
+            .iter()
+            .find(|(info, _)| is_manifest_path(&info.name))
+            .is_some_and(|(_, mf_bytes)| manifest_declares_multi_release(mf_bytes));
+
+        let mut selected_classes: BTreeMap<String, (u16, String, Vec<u8>)> = BTreeMap::new();
+        let mut seen_resources = BTreeSet::new();
+
         for (info, data) in zip_entries {
             let norm = info.name.replace('\\', "/");
-            if should_skip_resource(&norm, include_metadata) || !seen_in_jar.insert(norm.clone()) {
+            if norm.is_empty() || norm.ends_with('/') {
                 continue;
             }
             let sha256 = info
                 .content_sha256
                 .unwrap_or_else(|| sha256_prefixed(&data));
-            out.push((norm, sha256, data));
+
+            if let Some((version, class_path)) = classify_jar_class_entry(&norm) {
+                if (!is_multi_release && version > 0) || version > target_release {
+                    continue;
+                }
+                match selected_classes.get(&class_path) {
+                    Some((existing_ver, _, _)) if version <= *existing_ver => {}
+                    _ => {
+                        selected_classes.insert(class_path, (version, sha256, data));
+                    }
+                }
+                continue;
+            }
+
+            if should_skip_resource(&norm, include_metadata) || !seen_resources.insert(norm.clone()) {
+                continue;
+            }
+            resources.push((norm, sha256, data));
         }
+
+        classes.extend(
+            selected_classes
+                .into_iter()
+                .map(|(path, (_, sha256, bytes))| (path, sha256, bytes)),
+        );
     }
-    Ok(out)
+    Ok(EntryScanData { classes, resources })
 }
 
-fn scan_classpath(entries: &[PathBuf], include_metadata: bool) -> ClasspathScan {
-    let mut index: BTreeMap<String, Vec<ScannedCopy>> = BTreeMap::new();
+fn scan_classpath_with_release(
+    entries: &[PathBuf],
+    include_metadata: bool,
+    target_java_release: Option<u16>,
+) -> ClasspathScan {
+    let mut class_index: BTreeMap<String, Vec<ScannedCopy>> = BTreeMap::new();
+    let mut resource_index: BTreeMap<String, Vec<ScannedCopy>> = BTreeMap::new();
     let mut readable_entries = 0usize;
     let mut problems = Vec::new();
 
     for (cp_idx, entry) in entries.iter().enumerate() {
         let cp_label = entry.to_string_lossy().into_owned();
-        match scan_entry(entry, include_metadata) {
-            Ok(files) => {
+        match scan_entry(entry, include_metadata, target_java_release) {
+            Ok(data) => {
                 readable_entries += 1;
-                for (norm, sha256, bytes) in files {
-                    index.entry(norm).or_default().push(ScannedCopy {
+                for (norm, sha256, bytes) in data.classes {
+                    class_index.entry(norm).or_default().push(ScannedCopy {
+                        classpath_index: cp_idx,
+                        classpath_entry: cp_label.clone(),
+                        sha256,
+                        bytes,
+                    });
+                }
+                for (norm, sha256, bytes) in data.resources {
+                    resource_index.entry(norm).or_default().push(ScannedCopy {
                         classpath_index: cp_idx,
                         classpath_entry: cp_label.clone(),
                         sha256,
@@ -461,7 +591,8 @@ fn scan_classpath(entries: &[PathBuf], include_metadata: bool) -> ClasspathScan 
     }
 
     ClasspathScan {
-        index,
+        class_index,
+        resource_index,
         readable_entries,
         problems,
     }
@@ -712,6 +843,13 @@ fn duplicates_from_index(index: &BTreeMap<String, Vec<ScannedCopy>>) -> Vec<Clas
     duplicates
 }
 
+fn duplicates_from_scan(scan: &ClasspathScan) -> Vec<ClasspathDuplicate> {
+    let mut duplicates = duplicates_from_index(&scan.class_index);
+    duplicates.extend(duplicates_from_index(&scan.resource_index));
+    duplicates.sort_by(|a, b| a.resource_path.cmp(&b.resource_path));
+    duplicates
+}
+
 /// Scan classpath JARs/ZIPs and directories and report duplicate `.class` files and resources.
 ///
 /// When `include_metadata` is `false`, benign metadata (`META-INF/*`, `module-info.class`,
@@ -720,7 +858,17 @@ pub fn detect_classpath_duplicates_with_options(
     entries: &[PathBuf],
     include_metadata: bool,
 ) -> Result<Vec<ClasspathDuplicate>> {
-    let scan = scan_classpath(entries, include_metadata);
+    detect_classpath_duplicates_with_release(entries, include_metadata, None)
+}
+
+/// Like [`detect_classpath_duplicates_with_options`], selecting multi-release JAR class entries
+/// up to `target_java_release` (defaults to Java 25 when `None`).
+pub fn detect_classpath_duplicates_with_release(
+    entries: &[PathBuf],
+    include_metadata: bool,
+    target_java_release: Option<u16>,
+) -> Result<Vec<ClasspathDuplicate>> {
+    let scan = scan_classpath_with_release(entries, include_metadata, target_java_release);
     // Missing entries are tolerated here (JVM semantics); an unreadable archive is an error.
     if let Some(p) = scan
         .problems
@@ -729,7 +877,7 @@ pub fn detect_classpath_duplicates_with_options(
     {
         bail!("classpath entry '{}' is unreadable: {}", p.classpath_entry, p.reason);
     }
-    Ok(duplicates_from_index(&scan.index))
+    Ok(duplicates_from_scan(&scan))
 }
 
 /// Scan classpath JARs/ZIPs and directories and report duplicate `.class` files and non-metadata resources.
@@ -767,6 +915,73 @@ fn normalize_binary_class_name(raw: &str) -> String {
         s = &s[1..s.len() - 1];
     }
     s.replace('/', ".")
+}
+
+fn parse_jvm_field_type(bytes: &[u8], pos: &mut usize) -> bool {
+    while *pos < bytes.len() && bytes[*pos] == b'[' {
+        *pos += 1;
+    }
+    let Some(&ch) = bytes.get(*pos) else {
+        return false;
+    };
+    match ch {
+        b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' => {
+            *pos += 1;
+            true
+        }
+        b'L' => {
+            *pos += 1;
+            let start = *pos;
+            while *pos < bytes.len() && bytes[*pos] != b';' {
+                let c = bytes[*pos];
+                if matches!(c, b'.' | b'[' | b'(' | b')') || c.is_ascii_whitespace() {
+                    return false;
+                }
+                *pos += 1;
+            }
+            if *pos <= start || *pos >= bytes.len() || bytes[*pos] != b';' {
+                return false;
+            }
+            let inner = &bytes[start..*pos];
+            if inner.first() == Some(&b'/')
+                || inner.last() == Some(&b'/')
+                || inner.windows(2).any(|w| w == b"//")
+            {
+                return false;
+            }
+            *pos += 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Validates JVMS §4.3.3 method descriptors (e.g. `(I)I`, `(II)V`, `([I)J`,
+/// `(Ljava/lang/String;)V`) as well as parameter-list prefix descriptors ending in `)`
+/// (e.g. `()`, `(I)`, `([Ljava/lang/String;)`).
+fn is_valid_jvm_method_descriptor_or_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'(') {
+        return false;
+    }
+    let mut pos = 1usize;
+    while pos < bytes.len() && bytes[pos] != b')' {
+        if !parse_jvm_field_type(bytes, &mut pos) {
+            return false;
+        }
+    }
+    if pos >= bytes.len() || bytes[pos] != b')' {
+        return false;
+    }
+    pos += 1;
+    if pos == bytes.len() {
+        return true;
+    }
+    if bytes[pos] == b'V' {
+        pos += 1;
+        return pos == bytes.len();
+    }
+    parse_jvm_field_type(bytes, &mut pos) && pos == bytes.len()
 }
 
 fn java_type_to_descriptor(ty: &str) -> String {
@@ -944,7 +1159,7 @@ pub fn parse_linkage_error(raw: &str) -> Option<LinkageQuery> {
         let (member_name, member_descriptor) = if let Some(paren_idx) = member_clean.find('(') {
             let name = member_clean[..paren_idx].trim().to_string();
             let desc_raw = member_clean[paren_idx..].trim();
-            let desc = if desc_raw.contains(';') || desc_raw.ends_with(')') || desc_raw.len() <= 3 {
+            let desc = if is_valid_jvm_method_descriptor_or_prefix(desc_raw) {
                 desc_raw.to_string()
             } else if let Some(close_idx) = desc_raw.find(')') {
                 let args = &desc_raw[1..close_idx];
@@ -1226,12 +1441,31 @@ pub fn summarize_duplicate_pairs(duplicates: &[ClasspathDuplicate]) -> Vec<Dupli
     out
 }
 
-fn match_member_in_class(
+const OBJECT_INHERITABLE_METHODS: &[(&str, &str, u16)] = &[
+    ("getClass", "()Ljava/lang/Class;", 0x0011),
+    ("hashCode", "()I", 0x0101),
+    ("equals", "(Ljava/lang/Object;)Z", 0x0001),
+    ("clone", "()Ljava/lang/Object;", 0x0104),
+    ("toString", "()Ljava/lang/String;", 0x0001),
+    ("notify", "()V", 0x0011),
+    ("notifyAll", "()V", 0x0011),
+    ("wait", "()V", 0x0011),
+    ("wait", "(J)V", 0x0011),
+    ("wait", "(JI)V", 0x0011),
+    ("finalize", "()V", 0x0004),
+];
+
+fn match_member_in_class_filtered(
     parsed: &ParsedClassFile,
     kind: LinkageErrorKind,
     member_name: &str,
     member_desc: Option<&str>,
-) -> (bool, Vec<String>) {
+    direct_on_queried: bool,
+) -> Vec<String> {
+    const ACC_PRIVATE: u16 = 0x0002;
+    const ACC_STATIC: u16 = 0x0008;
+    const ACC_INTERFACE: u16 = 0x0200;
+
     let mut matches = Vec::new();
     let check_methods = matches!(
         kind,
@@ -1241,11 +1475,23 @@ fn match_member_in_class(
         kind,
         LinkageErrorKind::NoSuchFieldError | LinkageErrorKind::MemberLookup
     );
+    let is_iface = (parsed.access_flags & ACC_INTERFACE) != 0;
 
     if check_methods {
         for m in &parsed.methods {
             if m.name != member_name {
                 continue;
+            }
+            if !direct_on_queried {
+                if m.name == "<init>" || m.name == "<clinit>" {
+                    continue;
+                }
+                if (m.access_flags & ACC_PRIVATE) != 0 {
+                    continue;
+                }
+                if is_iface && (m.access_flags & ACC_STATIC) != 0 {
+                    continue;
+                }
             }
             if let Some(desc) = member_desc {
                 let desc_ok = if desc.ends_with(')') {
@@ -1263,23 +1509,177 @@ fn match_member_in_class(
 
     if check_fields {
         for f in &parsed.fields {
+            if !direct_on_queried && (f.access_flags & ACC_PRIVATE) != 0 {
+                continue;
+            }
             if f.name == member_name {
                 matches.push(format!("{}:{}", f.name, f.descriptor));
             }
         }
     }
 
-    (!matches.is_empty(), matches)
+    matches
+}
+
+struct AncestorWalkState<'a> {
+    class_index: &'a BTreeMap<String, Vec<ScannedCopy>>,
+    kind: LinkageErrorKind,
+    member_name: &'a str,
+    member_desc: Option<&'a str>,
+    caller_is_interface: bool,
+    visiting: BTreeSet<String>,
+    visited: BTreeSet<String>,
+    matches: Vec<String>,
+    uninspectable: BTreeSet<String>,
+}
+
+impl<'a> AncestorWalkState<'a> {
+    fn visit_ancestor(&mut self, internal_name: &str, expect_interface: bool) {
+        if self.visiting.contains(internal_name) {
+            self.uninspectable.insert(internal_name.to_string());
+            return;
+        }
+        if !self.visited.insert(internal_name.to_string()) {
+            return;
+        }
+
+        let resource_path = format!("{internal_name}.class");
+        let Some(copies) = self.class_index.get(&resource_path) else {
+            if internal_name == "java/lang/Object" && !expect_interface {
+                let check_methods = matches!(
+                    self.kind,
+                    LinkageErrorKind::NoSuchMethodError | LinkageErrorKind::MemberLookup
+                );
+                if check_methods {
+                    const ACC_PUBLIC: u16 = 0x0001;
+                    for &(name, desc, flags) in OBJECT_INHERITABLE_METHODS {
+                        if name != self.member_name {
+                            continue;
+                        }
+                        if self.caller_is_interface && (flags & ACC_PUBLIC) == 0 {
+                            continue;
+                        }
+                        if let Some(wanted) = self.member_desc {
+                            let ok = if wanted.ends_with(')') {
+                                desc.starts_with(wanted)
+                            } else {
+                                desc == wanted
+                            };
+                            if !ok {
+                                continue;
+                            }
+                        }
+                        self.matches.push(format!("{name}{desc}"));
+                    }
+                }
+            } else {
+                self.uninspectable.insert(internal_name.to_string());
+            }
+            return;
+        };
+
+        let Some(winner) = copies.first() else {
+            self.uninspectable.insert(internal_name.to_string());
+            return;
+        };
+        let Ok(parsed) = parse_class_file(&winner.bytes) else {
+            self.uninspectable.insert(internal_name.to_string());
+            return;
+        };
+
+        self.matches.extend(match_member_in_class_filtered(
+            &parsed,
+            self.kind,
+            self.member_name,
+            self.member_desc,
+            false,
+        ));
+
+        self.visiting.insert(internal_name.to_string());
+        if let Some(ref sup) = parsed.super_class {
+            self.visit_ancestor(sup, false);
+        }
+        for iface in &parsed.interfaces {
+            self.visit_ancestor(iface, true);
+        }
+        self.visiting.remove(internal_name);
+    }
+}
+
+fn inspect_member_with_inheritance(
+    copy: &ScannedCopy,
+    class_index: &BTreeMap<String, Vec<ScannedCopy>>,
+    kind: LinkageErrorKind,
+    member_name: &str,
+    member_desc: Option<&str>,
+) -> (Option<bool>, Vec<String>, Vec<String>) {
+    let Ok(parsed) = parse_class_file(&copy.bytes) else {
+        return (
+            None,
+            Vec::new(),
+            vec![format!("class copy in '{}'", copy.classpath_entry)],
+        );
+    };
+
+    let direct_matches =
+        match_member_in_class_filtered(&parsed, kind, member_name, member_desc, true);
+    if !direct_matches.is_empty() {
+        return (Some(true), direct_matches, Vec::new());
+    }
+
+    // Constructors and class initializers are never inherited.
+    if member_name == "<init>" || member_name == "<clinit>" {
+        return (Some(false), Vec::new(), Vec::new());
+    }
+
+    const ACC_INTERFACE: u16 = 0x0200;
+    let mut state = AncestorWalkState {
+        class_index,
+        kind,
+        member_name,
+        member_desc,
+        caller_is_interface: (parsed.access_flags & ACC_INTERFACE) != 0,
+        visiting: BTreeSet::from([parsed.this_class.clone()]),
+        visited: BTreeSet::from([parsed.this_class.clone()]),
+        matches: Vec::new(),
+        uninspectable: BTreeSet::new(),
+    };
+
+    if let Some(ref sup) = parsed.super_class {
+        state.visit_ancestor(sup, false);
+    }
+    for iface in &parsed.interfaces {
+        state.visit_ancestor(iface, true);
+    }
+
+    let mut deduped = Vec::new();
+    for m in state.matches {
+        if !deduped.contains(&m) {
+            deduped.push(m);
+        }
+    }
+
+    if !deduped.is_empty() {
+        (Some(true), deduped, Vec::new())
+    } else if !state.uninspectable.is_empty() {
+        (
+            None,
+            Vec::new(),
+            state.uninspectable.into_iter().collect(),
+        )
+    } else {
+        (Some(false), Vec::new(), Vec::new())
+    }
 }
 
 fn resolve_query(
     query: LinkageQuery,
-    index: &BTreeMap<String, Vec<ScannedCopy>>,
+    class_index: &BTreeMap<String, Vec<ScannedCopy>>,
     entries_scanned: usize,
     unscanned_entries: usize,
 ) -> LinkageResolution {
     let resource_path = format!("{}.class", query.class_name.replace('.', "/"));
-    let Some(copies) = index.get(&resource_path) else {
+    let Some(copies) = class_index.get(&resource_path) else {
         let caveat = if unscanned_entries > 0 {
             format!(
                 " {unscanned_entries} missing/unreadable entry/entries were NOT scanned; the class may be there."
@@ -1299,7 +1699,6 @@ fn resolve_query(
             winner_has_member: None,
             entries_with_member: Vec::new(),
             entries_without_member: Vec::new(),
-            
         };
     };
 
@@ -1307,36 +1706,28 @@ fn resolve_query(
     let mut entries_with_member = Vec::new();
     let mut entries_without_member = Vec::new();
     let mut winner_has_member = None;
+    let mut winner_uninspectable = Vec::new();
 
     for (idx, copy) in copies.iter().enumerate() {
         let is_winner = idx == 0;
         let (has_member, matching_members) = if let Some(ref member_name) = query.member_name {
-            match parse_class_file(&copy.bytes) {
-                Ok(parsed) => {
-                    let (found, matched) = match_member_in_class(
-                        &parsed,
-                        query.kind,
-                        member_name,
-                        query.member_descriptor.as_deref(),
-                    );
-                    if found {
-                        entries_with_member.push(copy.classpath_entry.clone());
-                    } else {
-                        entries_without_member.push(copy.classpath_entry.clone());
-                    }
-                    if is_winner {
-                        winner_has_member = Some(found);
-                    }
-                    (Some(found), matched)
-                }
-                Err(_) => {
-                    entries_without_member.push(copy.classpath_entry.clone());
-                    if is_winner {
-                        winner_has_member = Some(false);
-                    }
-                    (Some(false), Vec::new())
-                }
+            let (found_opt, matched, uninspectable) = inspect_member_with_inheritance(
+                copy,
+                class_index,
+                query.kind,
+                member_name,
+                query.member_descriptor.as_deref(),
+            );
+            match found_opt {
+                Some(true) => entries_with_member.push(copy.classpath_entry.clone()),
+                Some(false) => entries_without_member.push(copy.classpath_entry.clone()),
+                None => {}
             }
+            if is_winner {
+                winner_has_member = found_opt;
+                winner_uninspectable = uninspectable;
+            }
+            (found_opt, matched)
         } else {
             (None, Vec::new())
         };
@@ -1380,6 +1771,26 @@ fn resolve_query(
             winner_entry.as_deref().unwrap_or(""),
             member_label
         )
+    } else if winner_has_member.is_none() {
+        let missing_ancs = winner_uninspectable.join(", ");
+        if entries_with_member.is_empty() {
+            format!(
+                "Member '{}' on class '{}' winner '{}' is UNKNOWN because required ancestor(s) [{}] could not be inspected.",
+                member_label,
+                query.class_name,
+                winner_entry.as_deref().unwrap_or(""),
+                missing_ancs
+            )
+        } else {
+            format!(
+                "Member '{}' on class '{}' winner '{}' is UNKNOWN because required ancestor(s) [{}] could not be inspected (shadowed entries [{}] have it).",
+                member_label,
+                query.class_name,
+                winner_entry.as_deref().unwrap_or(""),
+                missing_ancs,
+                entries_with_member.join(", ")
+            )
+        }
     } else {
         let locations: Vec<&str> = copies.iter().map(|c| c.classpath_entry.as_str()).collect();
         format!(
@@ -1410,12 +1821,20 @@ pub fn audit_classpath_with_options(
     queries: &[String],
     include_metadata: bool,
 ) -> Result<ClasspathAuditReport> {
-    let ClasspathScan {
-        index,
-        readable_entries,
-        problems,
-    } = scan_classpath(entries, include_metadata);
-    let duplicates = duplicates_from_index(&index);
+    audit_classpath_with_release(entries, queries, include_metadata, None)
+}
+
+/// Like [`audit_classpath_with_options`], selecting multi-release JAR class entries up to
+/// `target_java_release` (defaults to Java 25 when `None`).
+pub fn audit_classpath_with_release(
+    entries: &[PathBuf],
+    queries: &[String],
+    include_metadata: bool,
+    target_java_release: Option<u16>,
+) -> Result<ClasspathAuditReport> {
+    let scan = scan_classpath_with_release(entries, include_metadata, target_java_release);
+    let duplicates = duplicates_from_scan(&scan);
+    let resources_indexed = scan.class_index.len() + scan.resource_index.len();
 
     let mut resolutions = Vec::new();
     for raw in queries {
@@ -1426,7 +1845,12 @@ pub fn audit_classpath_with_options(
             member_name: None,
             member_descriptor: None,
         });
-        resolutions.push(resolve_query(query, &index, readable_entries, problems.len()));
+        resolutions.push(resolve_query(
+            query,
+            &scan.class_index,
+            scan.readable_entries,
+            scan.problems.len(),
+        ));
     }
 
     let duplicate_pairs = summarize_duplicate_pairs(&duplicates);
@@ -1435,22 +1859,22 @@ pub fn audit_classpath_with_options(
         .filter(|d| d.is_class && d.abi_diff.is_some())
         .count();
     let identical_duplicates = duplicate_pairs.iter().map(|p| p.identical_duplicates).sum();
-    let count = |kind| problems.iter().filter(|p| p.problem == kind).count();
+    let count = |kind| scan.problems.iter().filter(|p| p.problem == kind).count();
 
     Ok(ClasspathAuditReport {
         entries_scanned: entries.len(),
-        resources_indexed: index.len(),
+        resources_indexed,
         duplicates,
         resolutions,
         classpath_entries: entries
             .iter()
             .map(|e| e.to_string_lossy().into_owned())
             .collect(),
-        readable_entries,
+        readable_entries: scan.readable_entries,
         missing_entries: count(EntryProblemKind::Missing),
         unreadable_entries: count(EntryProblemKind::Unreadable),
-        incomplete: !problems.is_empty(),
-        entry_problems: problems,
+        incomplete: !scan.problems.is_empty(),
+        entry_problems: scan.problems,
         duplicate_pairs,
         conflicting_duplicates,
         identical_duplicates,
@@ -2745,5 +3169,448 @@ mod tests {
         assert_eq!(benign.conflicting_duplicates, 0);
         assert!(benign.duplicates[0].abi_diff.is_none());
         assert_eq!(benign.compute_verdict(false), ClasspathAuditVerdict::Clean);
+    }
+
+    #[test]
+    fn i_stat_18_validates_jvm_descriptor_grammar_before_java_conversion() {
+        for (query, expected_desc) in [
+            ("P#m(I)I", "(I)I"),
+            ("P#m(II)V", "(II)V"),
+            ("P#m([I)J", "([I)J"),
+            ("P#m(ZBCDFIJS)V", "(ZBCDFIJS)V"),
+            ("P#m([[Ljava/lang/String;I)Z", "([[Ljava/lang/String;I)Z"),
+            ("P#m(I)", "(I)"),
+            ("P#m([I)", "([I)"),
+            ("P#m()", "()"),
+            // Java-style descriptors still convert cleanly:
+            ("P#m(int)", "(I)"),
+            ("P#m(int, long[])boolean", "(I[J)Z"),
+            ("P#m(java.lang.String, int)void", "(Ljava/lang/String;I)V"),
+            ("P#m(Foo)Bar", "(LFoo;)LBar;"),
+        ] {
+            let parsed = parse_linkage_error(query).unwrap_or_else(|| panic!("parse {query}"));
+            assert_eq!(
+                parsed.member_descriptor.as_deref(),
+                Some(expected_desc),
+                "query={query}"
+            );
+        }
+
+        let dir = tempdir().unwrap();
+        let cls = build_minimal_class(
+            "com/acme/P",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "m",
+                    descriptor: "(I)I",
+                },
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "m",
+                    descriptor: "(II)V",
+                },
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "m",
+                    descriptor: "([I)J",
+                },
+            ],
+            false,
+        );
+        let jar = dir.path().join("p.jar");
+        fs::write(&jar, build_stored_jar(&[("com/acme/P.class", &cls)])).unwrap();
+
+        let report = audit_classpath(
+            &[jar],
+            &[
+                "com.acme.P#m(I)I".to_string(),
+                "com.acme.P#m(II)V".to_string(),
+                "com.acme.P#m([I)J".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(report.compute_verdict(false), ClasspathAuditVerdict::Clean);
+        for res in &report.resolutions {
+            assert_eq!(res.winner_has_member, Some(true), "{res:?}");
+        }
+    }
+
+    #[test]
+    fn i_stat_19_walks_superclasses_and_superinterfaces_and_returns_unknown_when_uninspectable() {
+        let dir = tempdir().unwrap();
+
+        let iface = build_minimal_class_with_flags(
+            0x0601, // ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
+            "com/acme/Iface",
+            "java/lang/Object",
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0019,
+                name: "IFACE_CONST",
+                descriptor: "I",
+            }],
+            &[
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "ifaceDefault",
+                    descriptor: "()V",
+                },
+                MemberSpec {
+                    access_flags: 0x0009, // ACC_STATIC on interface: NOT inherited!
+                    name: "ifaceStatic",
+                    descriptor: "()V",
+                },
+            ],
+            false,
+        );
+        let parent_v1 = build_minimal_class(
+            "com/acme/Parent",
+            "java/lang/Object",
+            &["com/acme/Iface"],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "PARENT_FIELD",
+                descriptor: "Ljava/lang/String;",
+            }],
+            &[
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "<init>",
+                    descriptor: "(I)V",
+                },
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "parentMethod",
+                    descriptor: "()V",
+                },
+                MemberSpec {
+                    access_flags: 0x0002, // ACC_PRIVATE: NOT inherited!
+                    name: "parentPrivate",
+                    descriptor: "()V",
+                },
+            ],
+            false,
+        );
+        let parent_v2 = build_minimal_class(
+            "com/acme/Parent",
+            "java/lang/Object",
+            &["com/acme/Iface"],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "PARENT_FIELD",
+                descriptor: "Ljava/lang/String;",
+            }],
+            &[
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "parentMethod",
+                    descriptor: "()V",
+                },
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "newApi",
+                    descriptor: "()V",
+                },
+            ],
+            false,
+        );
+        let child = build_minimal_class(
+            "com/acme/Child",
+            "com/acme/Parent",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "childOnly",
+                descriptor: "()V",
+            }],
+            false,
+        );
+
+        let child_jar = dir.path().join("child.jar");
+        let parent_jar = dir.path().join("parent.jar");
+        let iface_jar = dir.path().join("iface.jar");
+        fs::write(&child_jar, build_stored_jar(&[("com/acme/Child.class", &child)])).unwrap();
+        fs::write(&parent_jar, build_stored_jar(&[("com/acme/Parent.class", &parent_v1)])).unwrap();
+        fs::write(&iface_jar, build_stored_jar(&[("com/acme/Iface.class", &iface)])).unwrap();
+
+        let report = audit_classpath(
+            &[child_jar.clone(), parent_jar.clone(), iface_jar.clone()],
+            &[
+                "com.acme.Child#parentMethod()V".to_string(),
+                "java.lang.NoSuchFieldError: com.acme.Child.PARENT_FIELD".to_string(),
+                "com.acme.Child#ifaceDefault()V".to_string(),
+                "java.lang.NoSuchFieldError: com.acme.Child.IFACE_CONST".to_string(),
+                "com.acme.Child#toString()Ljava/lang/String;".to_string(),
+                "com.acme.Child#ifaceStatic()V".to_string(),
+                "com.acme.Iface#ifaceStatic()V".to_string(),
+                "com.acme.Child#parentPrivate()V".to_string(),
+                "com.acme.Child#<init>(I)V".to_string(),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(report.resolutions[0].winner_has_member, Some(true)); // parentMethod
+        assert_eq!(report.resolutions[1].winner_has_member, Some(true)); // PARENT_FIELD
+        assert_eq!(report.resolutions[2].winner_has_member, Some(true)); // ifaceDefault
+        assert_eq!(report.resolutions[3].winner_has_member, Some(true)); // IFACE_CONST
+        assert_eq!(report.resolutions[4].winner_has_member, Some(true)); // java/lang/Object.toString
+        assert_eq!(report.resolutions[5].winner_has_member, Some(false)); // interface static not inherited
+        assert_eq!(report.resolutions[6].winner_has_member, Some(true)); // direct on interface
+        assert_eq!(report.resolutions[7].winner_has_member, Some(false)); // private not inherited
+        assert_eq!(report.resolutions[8].winner_has_member, Some(false)); // <init> not inherited
+
+        // Ordered classpath index: shadowed parent_v2 has newApi, winner parent_v1 lacks it -> Some(false).
+        let parent_v2_jar = dir.path().join("parent-v2.jar");
+        fs::write(&parent_v2_jar, build_stored_jar(&[("com/acme/Parent.class", &parent_v2)])).unwrap();
+        let shadowed_report = audit_classpath(
+            &[child_jar.clone(), parent_jar, parent_v2_jar, iface_jar],
+            &["java.lang.NoSuchMethodError: com.acme.Child.newApi()V".to_string()],
+        )
+        .unwrap();
+        assert_eq!(shadowed_report.resolutions[0].winner_has_member, Some(false));
+        assert_eq!(
+            shadowed_report.compute_verdict(false),
+            ClasspathAuditVerdict::Conflict
+        );
+
+        // Missing or corrupt or cyclic required ancestor -> winner_has_member is None (unknown), NOT Conflict!
+        let orphan = build_minimal_class(
+            "com/acme/Orphan",
+            "com/acme/MissingParent",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "own",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let child_of_corrupt = build_minimal_class(
+            "com/acme/ChildOfCorrupt",
+            "com/acme/CorruptParent",
+            &[],
+            &[],
+            &[],
+            false,
+        );
+        let cyc_a = build_minimal_class("com/acme/CycA", "com/acme/CycB", &[], &[], &[], false);
+        let cyc_b = build_minimal_class("com/acme/CycB", "com/acme/CycA", &[], &[], &[], false);
+
+        let partial_jar = dir.path().join("partial.jar");
+        fs::write(
+            &partial_jar,
+            build_stored_jar(&[
+                ("com/acme/Orphan.class", &orphan),
+                ("com/acme/ChildOfCorrupt.class", &child_of_corrupt),
+                ("com/acme/CorruptParent.class", b"not-valid-class-bytes"),
+                ("com/acme/CycA.class", &cyc_a),
+                ("com/acme/CycB.class", &cyc_b),
+            ]),
+        )
+        .unwrap();
+
+        let unknown_rep = audit_classpath(
+            &[partial_jar],
+            &[
+                "com.acme.Orphan#maybeInherited()V".to_string(),
+                "com.acme.Orphan#own()V".to_string(),
+                "com.acme.ChildOfCorrupt#maybeInherited()V".to_string(),
+                "com.acme.CycA#maybeInherited()V".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(unknown_rep.resolutions[0].winner_has_member, None);
+        assert!(unknown_rep.resolutions[0].diagnosis.contains("UNKNOWN"));
+        assert!(unknown_rep.resolutions[0]
+            .diagnosis
+            .contains("com/acme/MissingParent"));
+        assert_eq!(unknown_rep.resolutions[1].winner_has_member, Some(true));
+        assert_eq!(unknown_rep.resolutions[2].winner_has_member, None);
+        assert_eq!(unknown_rep.resolutions[3].winner_has_member, None);
+        assert_eq!(unknown_rep.compute_verdict(false), ClasspathAuditVerdict::Clean);
+    }
+
+    #[test]
+    fn i_stat_20_selects_multi_release_jar_classes_separately_from_raw_resources() {
+        let dir = tempdir().unwrap();
+
+        let foo_v8 = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "baseOnly",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let foo_v17 = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "baseOnly",
+                    descriptor: "()V",
+                },
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "v17Method",
+                    descriptor: "()V",
+                },
+            ],
+            false,
+        );
+        let foo_v21 = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "baseOnly",
+                    descriptor: "()V",
+                },
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "v21Method",
+                    descriptor: "()V",
+                },
+            ],
+            false,
+        );
+        let only_17 = build_minimal_class(
+            "com/acme/Only17",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "ping",
+                descriptor: "()V",
+            }],
+            false,
+        );
+
+        let mr_jar = dir.path().join("mr.jar");
+        fs::write(
+            &mr_jar,
+            build_stored_jar(&[
+                ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n"),
+                ("com/acme/Foo.class", &foo_v8),
+                ("META-INF/versions/17/com/acme/Foo.class", &foo_v17),
+                ("META-INF/versions/21/com/acme/Foo.class", &foo_v21),
+                ("META-INF/versions/17/com/acme/Only17.class", &only_17),
+                ("META-INF/versions/17/mr-resource.txt", b"v17-res\n"),
+                ("shared.properties", b"mode=mr\n"),
+            ]),
+        )
+        .unwrap();
+
+        // 1. Default release (Java 25): selects v21 Foo and v17 Only17; zero self-duplicates.
+        let default_rep = audit_classpath(
+            &[mr_jar.clone()],
+            &[
+                "com.acme.Foo#v21Method()V".to_string(),
+                "com.acme.Foo#v17Method()V".to_string(),
+                "com.acme.Only17#ping()V".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(default_rep.duplicates.is_empty());
+        assert_eq!(default_rep.resolutions[0].winner_has_member, Some(true));
+        assert_eq!(default_rep.resolutions[1].winner_has_member, Some(false));
+        assert_eq!(default_rep.resolutions[2].winner_has_member, Some(true));
+
+        // 2. Target release 17: selects v17 Foo (has v17Method, lacks v21Method).
+        let rep_17 = audit_classpath_with_release(
+            &[mr_jar.clone()],
+            &[
+                "com.acme.Foo#v17Method()V".to_string(),
+                "com.acme.Foo#v21Method()V".to_string(),
+            ],
+            false,
+            Some(17),
+        )
+        .unwrap();
+        assert_eq!(rep_17.resolutions[0].winner_has_member, Some(true));
+        assert_eq!(rep_17.resolutions[1].winner_has_member, Some(false));
+
+        // 3. Target release 8: selects base v8 Foo and omits Only17.
+        let rep_8 = audit_classpath_with_release(
+            &[mr_jar.clone()],
+            &[
+                "com.acme.Foo#baseOnly()V".to_string(),
+                "com.acme.Foo#v17Method()V".to_string(),
+                "com.acme.Only17#ping()V".to_string(),
+            ],
+            false,
+            Some(8),
+        )
+        .unwrap();
+        assert_eq!(rep_8.resolutions[0].winner_has_member, Some(true));
+        assert_eq!(rep_8.resolutions[1].winner_has_member, Some(false));
+        assert!(!rep_8.resolutions[2].class_found);
+
+        // 4. Without `Multi-Release: true` in manifest, META-INF/versions/* classes are ignored.
+        let non_mr_jar = dir.path().join("non-mr.jar");
+        fs::write(
+            &non_mr_jar,
+            build_stored_jar(&[
+                ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n"),
+                ("com/acme/Foo.class", &foo_v8),
+                ("META-INF/versions/17/com/acme/Foo.class", &foo_v17),
+            ]),
+        )
+        .unwrap();
+        let non_mr_rep = audit_classpath(
+            &[non_mr_jar],
+            &["com.acme.Foo#v17Method()V".to_string()],
+        )
+        .unwrap();
+        assert_eq!(non_mr_rep.resolutions[0].winner_has_member, Some(false));
+
+        // 5. Duplicate comparison against a plain JAR compares the MR-selected class (v21 vs v8)
+        //    AND raw resource duplicates independently, with include_metadata controlling raw META-INF resources.
+        let plain_jar = dir.path().join("plain.jar");
+        fs::write(
+            &plain_jar,
+            build_stored_jar(&[
+                ("com/acme/Foo.class", &foo_v8),
+                ("META-INF/versions/17/mr-resource.txt", b"v17-plain\n"),
+                ("shared.properties", b"mode=plain\n"),
+            ]),
+        )
+        .unwrap();
+        let dup_rep = audit_classpath(&[mr_jar.clone(), plain_jar.clone()], &[]).unwrap();
+        let dup_paths: Vec<&str> = dup_rep
+            .duplicates
+            .iter()
+            .map(|d| d.resource_path.as_str())
+            .collect();
+        assert_eq!(dup_paths, vec!["com/acme/Foo.class", "shared.properties"]);
+        let abi = dup_rep.duplicates[0].abi_diff.as_ref().unwrap();
+        assert_eq!(abi.diffs[0].extra_methods, vec!["v21Method()V"]);
+
+        let dup_with_meta =
+            detect_classpath_duplicates_with_options(&[mr_jar, plain_jar], true).unwrap();
+        let meta_paths: Vec<&str> = dup_with_meta
+            .iter()
+            .map(|d| d.resource_path.as_str())
+            .collect();
+        assert!(meta_paths.contains(&"META-INF/versions/17/mr-resource.txt"), "{meta_paths:?}");
+        assert!(meta_paths.contains(&"com/acme/Foo.class"), "{meta_paths:?}");
+        assert!(meta_paths.contains(&"shared.properties"), "{meta_paths:?}");
     }
 }

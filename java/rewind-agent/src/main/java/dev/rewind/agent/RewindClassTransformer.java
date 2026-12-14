@@ -2385,7 +2385,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                                         && !owner.startsWith("javax/")
                                         && !owner.startsWith("org/jacoco/")
                                         && !isRewindInternal(owner)
-                                        && !fieldMetaCache.shouldSkipField(loader, owner, fieldName)) {
+                                        && !fieldMetaCache.shouldSkipField(loader, owner, fieldName, desc)) {
                                     found.add(key);
                                 }
                             }
@@ -3029,9 +3029,17 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     && !owner.startsWith("java/") && !owner.startsWith("javax/")
                     && !owner.startsWith("org/jacoco/")
                     && !isRewindInternal(owner)) {
-                boolean isVolatile = fieldMetaCache.isVolatileField(loader, owner, name);
-                boolean isEffectivelyFinal = (summaryIndex != null && summaryIndex.isEffectivelyFinalField(owner, name))
-                        || (classAnalysis != null && owner.equals(className) && classAnalysis.isLocalEffectivelyFinal(name));
+                FieldMetaCache.ClassFieldInfo declaringMeta =
+                        fieldMetaCache.findDeclaringClassInfo(loader, owner, name, descriptor);
+                String hookOwner = (declaringMeta != null && declaringMeta.getInternalName() != null)
+                        ? declaringMeta.getInternalName()
+                        : owner;
+                boolean isVolatile = declaringMeta != null && declaringMeta.isVolatileField(name, descriptor);
+                boolean shouldSkip = declaringMeta != null && declaringMeta.isSkipField(name, descriptor);
+                boolean isEffectivelyFinal = (summaryIndex != null
+                        && (summaryIndex.isEffectivelyFinalField(hookOwner, name)
+                                || (!hookOwner.equals(owner) && summaryIndex.isEffectivelyFinalField(owner, name))))
+                        || (classAnalysis != null && hookOwner.equals(className) && classAnalysis.isLocalEffectivelyFinal(name));
                 boolean instrumentField;
                 if (isEffectivelyFinal && !isVolatile) {
                     instrumentField = false;
@@ -3040,12 +3048,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 } else {
                     instrumentField = (syncGranularity && !staleReadsEnabled)
                             ? isVolatile
-                            : !fieldMetaCache.shouldSkipField(loader, owner, name);
+                            : !shouldSkip;
                 }
                 if (instrumentField) {
                     if (opcode == Opcodes.GETSTATIC) {
-                        super.visitLdcInsn(owner);
-                        emitOnFieldAccess(owner, name, false, isVolatile);
+                        super.visitLdcInsn(hookOwner);
+                        emitOnFieldAccess(hookOwner, name, false, isVolatile);
                         super.visitFieldInsn(opcode, owner, name, descriptor);
                         if (staleReadsEnabled && !isVolatile) {
                             Label skipStale = new Label();
@@ -3054,8 +3062,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             Type fieldType = Type.getType(descriptor);
                             int valLocal = newLocal(fieldType);
                             storeLocal(valLocal);
-                            super.visitLdcInsn(owner);
-                            super.visitLdcInsn(owner);
+                            super.visitLdcInsn(hookOwner);
+                            super.visitLdcInsn(hookOwner);
                             super.visitLdcInsn(name);
                             loadLocal(valLocal);
                             pushFileLine();
@@ -3064,8 +3072,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         }
                         return;
                     } else if (opcode == Opcodes.PUTSTATIC) {
-                        super.visitLdcInsn(owner);
-                        emitOnFieldAccess(owner, name, true, isVolatile);
+                        super.visitLdcInsn(hookOwner);
+                        emitOnFieldAccess(hookOwner, name, true, isVolatile);
                         if (staleReadsEnabled && !isVolatile) {
                             Label skipStale = new Label();
                             super.visitFieldInsn(Opcodes.GETSTATIC, HOOKS, "STALE_READS_ACTIVE", "Z");
@@ -3073,8 +3081,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             Type fieldType = Type.getType(descriptor);
                             int newValLocal = newLocal(fieldType);
                             storeLocal(newValLocal);
-                            super.visitLdcInsn(owner);
-                            super.visitLdcInsn(owner);
+                            super.visitLdcInsn(hookOwner);
+                            super.visitLdcInsn(hookOwner);
                             super.visitLdcInsn(name);
                             super.visitFieldInsn(Opcodes.GETSTATIC, owner, name, descriptor);
                             box(fieldType);
@@ -3093,7 +3101,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         }
                     } else if (opcode == Opcodes.GETFIELD) {
                         super.visitInsn(Opcodes.DUP);
-                        emitOnFieldAccess(owner, name, false, isVolatile);
+                        emitOnFieldAccess(hookOwner, name, false, isVolatile);
                         if (staleReadsEnabled && !isVolatile) {
                             Label fastPath = new Label();
                             Label doneLabel = new Label();
@@ -3107,7 +3115,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             int valLocal = newLocal(fieldType);
                             storeLocal(valLocal);
                             loadLocal(objLocal);
-                            super.visitLdcInsn(owner);
+                            super.visitLdcInsn(hookOwner);
                             super.visitLdcInsn(name);
                             loadLocal(valLocal);
                             pushFileLine();
@@ -3123,7 +3131,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         int tmpVal = newLocal(valType);
                         storeLocal(tmpVal);
                         super.visitInsn(Opcodes.DUP);
-                        emitOnFieldAccess(owner, name, true, isVolatile);
+                        emitOnFieldAccess(hookOwner, name, true, isVolatile);
                         if (staleReadsEnabled && !isVolatile) {
                             Label skipStale = new Label();
                             super.visitFieldInsn(Opcodes.GETSTATIC, HOOKS, "STALE_READS_ACTIVE", "Z");
@@ -3134,7 +3142,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             super.visitInsn(Opcodes.DUP);
                             storeLocal(objLocal);
                             loadLocal(objLocal);
-                            super.visitLdcInsn(owner);
+                            super.visitLdcInsn(hookOwner);
                             super.visitLdcInsn(name);
                             loadLocal(objLocal);
                             super.visitFieldInsn(Opcodes.GETFIELD, owner, name, descriptor);
@@ -3171,15 +3179,15 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     || owner.startsWith("org/jacoco/")
                     || RewindTypeFilter.isJdkCore(owner)
                     || isRewindInternal(owner)
-                    || fieldMetaCache.shouldSkipField(loader, owner, name)) {
+                    || fieldMetaCache.shouldSkipField(loader, owner, name, descriptor)) {
                 return;
             }
             FieldMetaCache.ClassFieldInfo declaringMeta =
-                    fieldMetaCache.findDeclaringClassInfo(loader, owner, name);
+                    fieldMetaCache.findDeclaringClassInfo(loader, owner, name, descriptor);
             String declaringOwner = (declaringMeta != null && declaringMeta.getInternalName() != null)
                     ? declaringMeta.getInternalName()
                     : owner;
-            if (isClinit && declaringOwner.equals(className)) {
+            if (isClinit && declaringMeta != null && declaringOwner.equals(className)) {
                 return;
             }
             if (declaringOwner.startsWith("java/")
@@ -3189,7 +3197,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     || isRewindInternal(declaringOwner)) {
                 return;
             }
-            int fieldAccess = declaringMeta != null ? declaringMeta.fieldAccess(name) : 0;
+            int fieldAccess = declaringMeta != null ? declaringMeta.fieldAccess(name, descriptor) : 0;
             boolean ownerIsEnum = declaringMeta != null && declaringMeta.isEnum();
             int slotId = dev.rewind.rt.RewindStaticUndoLog.registerStaticField(
                     declaringOwner, name, descriptor, fieldAccess, ownerIsEnum);

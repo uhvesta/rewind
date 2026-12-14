@@ -427,6 +427,11 @@ pub fn handle_check_unified(args: &UnifiedCheckArgs) -> Result<i32> {
             runtime: args.runtime,
             store: args.check.store.as_deref(),
             json: args.check.json,
+            port_isolation: args.check.port_isolation,
+            port_range_base: args.check.port_range_base,
+            port_range_size: args.check.port_range_size,
+            netns: args.check.netns,
+            no_warm_pool: args.check.no_warm_pool,
             jvm: &args.jvm,
             python: &args.python,
         });

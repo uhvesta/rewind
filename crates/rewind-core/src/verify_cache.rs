@@ -519,15 +519,31 @@ pub(crate) fn parse_from_cache_tasks(stdout: &str, stderr: &str) -> Vec<String> 
 pub(crate) fn parse_gradle_task_outcomes(stdout: &str, stderr: &str) -> BTreeMap<String, String> {
     let mut outcomes = BTreeMap::new();
     for line in stdout.lines().chain(stderr.lines()) {
-        let trimmed = line.trim();
+        let cleaned = strip_ansi_escapes(line);
+        let trimmed = cleaned.trim();
         if let Some(rest) = trimmed.strip_prefix("> Task ") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if let Some(&task_path) = parts.first() {
-                outcomes.insert(task_path.to_string(), parts[1..].join(" "));
+                if is_valid_gradle_task_path(task_path) {
+                    outcomes.insert(task_path.to_string(), parts[1..].join(" "));
+                }
             }
         }
     }
     outcomes
+}
+
+fn is_console_suppressing_flag(tok: &str) -> bool {
+    if matches!(tok, "--quiet" | "-q" | "--warn" | "-w") {
+        return true;
+    }
+    tok.strip_prefix("-Dorg.gradle.logging.level=").is_some_and(|lvl| {
+        matches!(lvl.to_ascii_lowercase().as_str(), "quiet" | "warn" | "error")
+    })
+}
+
+fn is_dry_run_flag(tok: &str) -> bool {
+    matches!(tok, "--dry-run" | "-m")
 }
 
 fn build_cache_init_script(cache_dir: &Path) -> String {
@@ -1064,10 +1080,11 @@ pub(crate) fn assemble_gradle_args(
     while i < user_args.len() {
         let tok = &user_args[i];
         if locks_cache_semantics
-            && matches!(
+            && (matches!(
                 tok.as_str(),
                 "--build-cache" | "--no-build-cache" | "--rerun-tasks"
-            )
+            ) || is_console_suppressing_flag(tok)
+                || is_dry_run_flag(tok))
         {
             i += 1;
             continue;
@@ -1154,6 +1171,41 @@ where
         );
     }
     let explicit_outputs = relativize_output_paths(&cfg.project_dir, &cfg.output_paths)?;
+
+    if let Some(flag) = cfg
+        .gradle_args
+        .iter()
+        .chain(cfg.tasks.iter())
+        .find(|tok| is_console_suppressing_flag(tok) || is_dry_run_flag(tok))
+    {
+        let reason = format!(
+            "Gradle flag '{flag}' suppresses or skips task console outcomes required to verify build-cache relocation"
+        );
+        return Ok(VerifyCacheReport {
+            relocatable: false,
+            verdict: CacheRelocationVerdict::Inconclusive,
+            verdict_reason: Some(reason.clone()),
+            cache_entries_stored: 0,
+            compared_outputs: 0,
+            identical_outputs: 0,
+            non_reproducible_outputs: Vec::new(),
+            from_cache_observed: false,
+            embedded_absolute_path: false,
+            cache_dir: String::new(),
+            dir_a: String::new(),
+            dir_b: String::new(),
+            dir_b_clean: String::new(),
+            runs: Vec::new(),
+            diffs: Vec::new(),
+            categories: Vec::new(),
+            remediations: vec![
+                "Remove `--quiet`, `-q`, `--warn`, `-w`, `--dry-run`, and `-m` from `--gradle-arg` and re-run `rewind build verify cache`."
+                    .to_string(),
+            ],
+            failure_detail: None,
+            summary: format!("Build-cache relocatability INCONCLUSIVE: {reason}."),
+        });
+    }
 
     let temp = TempDirGuard::new("verify-cache")?;
     let cache_dir = temp.path().join("local-build-cache");
@@ -1364,11 +1416,44 @@ where
         && outcomes_b
             .values()
             .all(|o| matches!(o.as_str(), "UP-TO-DATE" | "NO-SOURCE" | "SKIPPED"));
+    let missing_console_evidence = outcomes_a.is_empty() || outcomes_b.is_empty();
     let partial_cache_miss = from_cache_observed
         && (from_cache_tasks_len < cache_entries_stored
             || cache_entries_after_b > cache_entries_stored);
 
-    let (verdict, verdict_reason, summary) = if !from_cache_observed && cache_entries_stored > 0 {
+    let (verdict, verdict_reason, summary) = if missing_console_evidence {
+        let missing_side = match (outcomes_a.is_empty(), outcomes_b.is_empty()) {
+            (true, true) => "dirA and dirB",
+            (true, false) => "dirA",
+            (false, true) => "dirB",
+            (false, false) => unreachable!(),
+        };
+        let reason = format!(
+            "no Gradle task outcome lines (`> Task :...`) were observed in {missing_side} console output (console output may be suppressed by `--quiet`/`-q` or logging configuration)"
+        );
+        (
+            CacheRelocationVerdict::Inconclusive,
+            Some(reason.clone()),
+            format!("Build-cache relocatability INCONCLUSIVE: {reason} ({checked})."),
+        )
+    } else if !from_cache_observed && all_b_up_to_date_or_skipped {
+        let reason = if compared_outputs == 0 {
+            format!(
+                "no FROM-CACHE hit in dirB and 0 outputs compared (all {} task(s) UP-TO-DATE/NO-SOURCE/SKIPPED)",
+                outcomes_b.len()
+            )
+        } else {
+            format!(
+                "no FROM-CACHE hit in dirB (all {} task(s) UP-TO-DATE/NO-SOURCE/SKIPPED)",
+                outcomes_b.len()
+            )
+        };
+        (
+            CacheRelocationVerdict::Inconclusive,
+            Some(reason.clone()),
+            format!("Build-cache relocatability INCONCLUSIVE: {reason}."),
+        )
+    } else if !from_cache_observed && cache_entries_stored > 0 {
         let reason = format!(
             "dirA stored {cache_entries_stored} build-cache entr(ies) but dirB at a different path got no FROM-CACHE hit: cache keys are path-sensitive"
         );
@@ -1397,16 +1482,6 @@ where
             CacheRelocationVerdict::NotRelocatable,
             Some(reason.clone()),
             format!("Build cache is NOT relocatable: {reason} ({checked})."),
-        )
-    } else if !from_cache_observed && compared_outputs == 0 && all_b_up_to_date_or_skipped {
-        let reason = format!(
-            "no FROM-CACHE hit in dirB and 0 outputs compared (all {} task(s) UP-TO-DATE/NO-SOURCE/SKIPPED)",
-            outcomes_b.len()
-        );
-        (
-            CacheRelocationVerdict::Inconclusive,
-            Some(reason.clone()),
-            format!("Build-cache relocatability INCONCLUSIVE: {reason}."),
         )
     } else if !from_cache_observed {
         let reason = "no FROM-CACHE hit in dirB and dirA stored no build-cache entries (build cache disabled, or no cacheable task ran)".to_string();
@@ -2773,5 +2848,119 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
         assert_eq!(report.diffs.len(), 1);
         assert_eq!(report.diffs[0].relative_path, "dist/result.json");
         assert_eq!(report.diffs[0].status, "missing_in_first");
+    }
+
+    #[test]
+    fn i_stat_09_rejects_and_strips_quiet_flags_and_returns_inconclusive_without_task_lines() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+
+        // 1. assemble_gradle_args strips console-suppressing and dry-run flags in cache verification mode.
+        let assembled = assemble_gradle_args(
+            &["jar".to_string()],
+            &["--build-cache".to_string()],
+            &[
+                "--quiet".to_string(),
+                "-q".to_string(),
+                "--warn".to_string(),
+                "-w".to_string(),
+                "-Dorg.gradle.logging.level=quiet".to_string(),
+                "--dry-run".to_string(),
+                "-m".to_string(),
+                "--info".to_string(),
+            ],
+        );
+        assert!(!assembled.iter().any(|a| is_console_suppressing_flag(a)), "{assembled:?}");
+        assert!(!assembled.iter().any(|a| is_dry_run_flag(a)), "{assembled:?}");
+        assert!(assembled.contains(&"--info".to_string()), "{assembled:?}");
+
+        // 2. Passing --quiet / -q via gradle_args or tasks is rejected as Inconclusive before running Gradle.
+        for (gradle_args, tasks) in [
+            (vec!["--quiet".to_string()], vec!["jar".to_string()]),
+            (vec!["-q".to_string()], vec!["jar".to_string()]),
+            (vec![], vec!["jar".to_string(), "-q".to_string()]),
+            (vec!["-Dorg.gradle.logging.level=quiet".to_string()], vec!["jar".to_string()]),
+        ] {
+            let cfg = VerifyCacheConfig {
+                project_dir: proj.path().to_path_buf(),
+                tasks,
+                output_paths: vec!["build/libs/app.txt".to_string()],
+                gradle_args,
+                max_diff_entries: 16,
+            };
+            let report = verify_build_cache_with_runner(&cfg, |_| {
+                panic!("runner must not execute when console-suppressing flags are passed");
+            })
+            .unwrap();
+            assert!(!report.relocatable);
+            assert_eq!(report.verdict, CacheRelocationVerdict::Inconclusive);
+            assert!(report.summary.contains("INCONCLUSIVE"), "{}", report.summary);
+        }
+
+        // 3. Even when Gradle outputs zero task lines (e.g. gradle.properties sets logging=quiet)
+        //    after dirA stored entries into the cache, dirB must be Inconclusive, never NotRelocatable.
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["jar".to_string()],
+            output_paths: vec!["build/libs/app.txt".to_string()],
+            gradle_args: Vec::new(),
+            max_diff_entries: 16,
+        };
+        let mut call = 0usize;
+        let report = verify_build_cache_with_runner(&cfg, |inv| {
+            call += 1;
+            write_out(&inv.work_dir, "build/libs/app.txt", b"ok\n")?;
+            if call == 1 {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-jar"), b"cached")?;
+                return Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "BUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "BUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(!report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::Inconclusive);
+        assert_eq!(report.cache_entries_stored, 1);
+        assert!(report.summary.contains("INCONCLUSIVE"), "{}", report.summary);
+
+        // Also test when dirA had task lines, stored entries, and dirB suppressed task lines.
+        let mut call2 = 0usize;
+        let report_b_suppressed = verify_build_cache_with_runner(&cfg, |inv| {
+            call2 += 1;
+            write_out(&inv.work_dir, "build/libs/app.txt", b"ok\n")?;
+            if call2 == 1 {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-jar"), b"cached")?;
+                return Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: if call2 == 2 {
+                    "BUILD SUCCESSFUL\n"
+                } else {
+                    "> Task :jar\nBUILD SUCCESSFUL\n"
+                }
+                .to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(!report_b_suppressed.relocatable);
+        assert_eq!(
+            report_b_suppressed.verdict,
+            CacheRelocationVerdict::Inconclusive
+        );
     }
 }

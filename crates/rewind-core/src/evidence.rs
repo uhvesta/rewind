@@ -12,8 +12,8 @@
 
 use crate::schedule::{DecisionKind, Schedule};
 use crate::schema::{
-    classify_outcome, evidence_eligibility as shared_evidence_eligibility, EvidenceIneligible,
-    FailureInfo, OutcomeClass, RunRecord, RunStatus,
+    classify_outcome, evidence_eligibility as shared_evidence_eligibility,
+    is_schedule_verdict_failure, EvidenceIneligible, FailureInfo, OutcomeClass, RunRecord, RunStatus,
 };
 use anyhow::Result;
 use sha2::{Digest, Sha256};
@@ -187,6 +187,137 @@ impl FailureFingerprint {
 /// `true` when both runs failed and their [`FailureFingerprint`]s match.
 pub fn failure_identity_matches(original: &RunRecord, candidate: &RunRecord) -> bool {
     match (FailureFingerprint::of(original), FailureFingerprint::of(candidate)) {
+        (Some(a), Some(b)) => a.matches(&b),
+        _ => false,
+    }
+}
+
+/// `true` when `event_hash` is non-empty and not the SHA-256 of an empty trace (`compute_event_hash(b"")`).
+pub fn has_non_empty_trace_hash(event_hash: &str) -> bool {
+    let trimmed = event_hash.trim();
+    !trimmed.is_empty() && trimmed != crate::events::compute_event_hash(b"")
+}
+
+/// Strict replay-equivalence + evidence-eligibility check between an expected run record and an
+/// actual re-executed/fresh run record.
+///
+/// Rejects divergence/error/harness_error/unmanaged/invalid-timeout statuses, ineligible evidence
+/// (`target_reached=false`, `target_entry=false`, `valid_completion=false`, blockers,
+/// `replayable=false`, `unmanaged_threads_observed > 0`, wall timeouts, step-budget stops),
+/// missing or empty-trace hashes (`compute_event_hash(b"")`), hash mismatches, and mismatched
+/// failure fingerprints.
+pub fn replay_equivalence_mismatch(expected: &RunRecord, actual: &RunRecord) -> Option<String> {
+    if actual.status == RunStatus::Divergence {
+        let why = actual
+            .failure
+            .as_ref()
+            .map(|f| f.message.as_str())
+            .unwrap_or("replay divergence");
+        return Some(format!("the replay diverged ({why})"));
+    }
+    if actual.status != expected.status {
+        return Some(format!(
+            "the replay ended with status {} instead of {}",
+            actual.status, expected.status
+        ));
+    }
+    if matches!(
+        actual.status,
+        RunStatus::Divergence
+            | RunStatus::Error
+            | RunStatus::HarnessError
+            | RunStatus::UnmanagedError
+    ) {
+        return Some(format!(
+            "the run ended with invalid status {}",
+            actual.status
+        ));
+    }
+    let role = if expected.status.is_pass() {
+        EvidenceRole::PassingTwin
+    } else {
+        EvidenceRole::FailingTwin
+    };
+    if let Err(why) = evidence_eligibility(expected, role) {
+        return Some(format!("the original run is not evidence-eligible ({why})"));
+    }
+    if let Err(why) = evidence_eligibility(actual, role) {
+        return Some(format!("the replay is not evidence-eligible ({why})"));
+    }
+    if expected.status == RunStatus::Timeout
+        && (!is_schedule_verdict_failure(expected) || !is_schedule_verdict_failure(actual))
+    {
+        return Some(
+            "the timeout run is not a valid virtual-clock schedule verdict failure".to_string(),
+        );
+    }
+    if !has_non_empty_trace_hash(&expected.event_hash) {
+        return Some("the original run has no recorded trace (empty event hash)".to_string());
+    }
+    if !has_non_empty_trace_hash(&actual.event_hash) {
+        return Some("the replay has no recorded trace (empty event hash)".to_string());
+    }
+    if actual.event_hash != expected.event_hash {
+        return Some(format!(
+            "the replay's event hash {:?} differs from the original's {:?}",
+            actual.event_hash, expected.event_hash
+        ));
+    }
+    let same_failure = match (
+        FailureFingerprint::of(expected),
+        FailureFingerprint::of(actual),
+    ) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.matches(&b),
+        _ => false,
+    };
+    if !same_failure {
+        return Some("the replay failed with a different failure identity".to_string());
+    }
+    None
+}
+
+/// `true` iff [`replay_equivalence_mismatch`] returns `None`.
+pub fn is_replay_equivalent(expected: &RunRecord, actual: &RunRecord) -> bool {
+    replay_equivalence_mismatch(expected, actual).is_none()
+}
+
+/// Strict stored-twin summary equivalence check enforcing `evidence_eligibility`, non-empty trace
+/// hash (rejecting `compute_event_hash(b"")`), matching status/hash, and matching
+/// [`FailureFingerprint`].
+pub fn replay_summary_matches(
+    expected_status: RunStatus,
+    expected_event_hash: &str,
+    expected_failure: Option<&FailureInfo>,
+    expected_role: EvidenceRole,
+    actual: &RunRecord,
+) -> bool {
+    if matches!(
+        expected_status,
+        RunStatus::Divergence
+            | RunStatus::Error
+            | RunStatus::HarnessError
+            | RunStatus::UnmanagedError
+    ) {
+        return false;
+    }
+    if actual.status != expected_status || !is_evidence_eligible(actual, expected_role) {
+        return false;
+    }
+    if actual.status == RunStatus::Timeout && !is_schedule_verdict_failure(actual) {
+        return false;
+    }
+    if !has_non_empty_trace_hash(expected_event_hash)
+        || !has_non_empty_trace_hash(&actual.event_hash)
+        || actual.event_hash != expected_event_hash
+    {
+        return false;
+    }
+    match (
+        FailureFingerprint::from_parts(expected_status, expected_failure),
+        FailureFingerprint::of(actual),
+    ) {
+        (None, None) => true,
         (Some(a), Some(b)) => a.matches(&b),
         _ => false,
     }
@@ -530,5 +661,92 @@ mod tests {
         assert_eq!(read_decision_receipt(&tmp.path().join("missing"), 1).unwrap(), None);
         std::fs::write(a.join("schedule.bin"), b"garbage").unwrap();
         assert!(read_decision_receipt(&a, 1).is_err());
+    }
+
+    #[test]
+    fn strict_replay_equivalence_rejects_empty_trace_ineligible_timeout_and_fingerprint_drift() {
+        let empty_trace = crate::events::compute_event_hash(b"");
+
+        let p_pass = record("pass");
+        let a_pass = record("pass");
+        assert!(is_replay_equivalent(&p_pass, &a_pass));
+
+        // Empty trace hash compute_event_hash(b"") rejected on both sides.
+        let mut p_empty_hash = record("pass");
+        p_empty_hash.event_hash = empty_trace.clone();
+        let mut a_empty_hash = record("pass");
+        a_empty_hash.event_hash = empty_trace;
+        assert!(!is_replay_equivalent(&p_empty_hash, &a_empty_hash));
+
+        // UnmanagedError / HarnessError / Divergence rejected even with identical hashes.
+        for bad in [
+            RunStatus::UnmanagedError,
+            RunStatus::HarnessError,
+            RunStatus::Divergence,
+            RunStatus::Error,
+        ] {
+            let mut e = record("pass");
+            e.status = bad;
+            let mut a = record("pass");
+            a.status = bad;
+            assert!(!is_replay_equivalent(&e, &a), "must reject {bad}");
+        }
+
+        // Wall timeout and bare Timeout without virtual-clock verdict rejected.
+        let mut wt_a = record("timeout");
+        wt_a.failure = Some(FailureInfo {
+            kind: "wall_timeout".into(),
+            message: "exceeded 1000ms".into(),
+            step: Some(12),
+            thread: Some("T0".into()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        assert!(!is_replay_equivalent(&wt_a, &wt_a));
+        let bare_to = record("timeout");
+        assert!(!is_replay_equivalent(&bare_to, &bare_to));
+
+        // Virtual-clock schedule verdict timeout is accepted when eligible & matching.
+        let mut vt = record("timeout");
+        vt.failure = Some(FailureInfo {
+            kind: "timeout".into(),
+            message: "virtual timeout exceeded (1000000ns)".into(),
+            step: Some(12),
+            thread: Some("T0".into()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        assert!(is_replay_equivalent(&vt, &vt));
+
+        // Ineligible pass (target_reached=false, unmanaged threads > 0) rejected.
+        let mut unreached = record("pass");
+        unreached.target_reached = Some(false);
+        assert!(!is_replay_equivalent(&unreached, &unreached));
+        let mut unmanaged = record("pass");
+        unmanaged.unmanaged_threads_observed = Some(1);
+        assert!(!is_replay_equivalent(&unmanaged, &unmanaged));
+
+        // FailureFingerprint mismatch rejected even when status + event_hash match.
+        let f1 = failing("assertion", "AssertionError: a", loc("a.py", 10, "f1"));
+        let f2 = failing("assertion", "ValueError: b", loc("a.py", 10, "f1"));
+        assert!(!is_replay_equivalent(&f1, &f2));
+        assert!(is_replay_equivalent(&f1, &f1));
+
+        assert!(replay_summary_matches(
+            f1.status,
+            &f1.event_hash,
+            f1.failure.as_ref(),
+            EvidenceRole::FailingTwin,
+            &f1,
+        ));
+        assert!(!replay_summary_matches(
+            f1.status,
+            &f1.event_hash,
+            f1.failure.as_ref(),
+            EvidenceRole::FailingTwin,
+            &f2,
+        ));
     }
 }

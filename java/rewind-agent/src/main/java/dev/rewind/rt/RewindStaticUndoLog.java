@@ -199,7 +199,7 @@ public final class RewindStaticUndoLog {
     }
 
     private static int registerStaticFieldSlot(String normOwner, String safeName, String safeDesc) {
-        String key = normOwner + "#" + safeName;
+        String key = normOwner + "\u0000" + safeName + "\u0000" + safeDesc;
         Integer existing = SLOT_BY_KEY.get(key);
         if (existing != null) {
             return existing.intValue();
@@ -325,7 +325,7 @@ public final class RewindStaticUndoLog {
             String fieldName,
             String descriptor,
             Class<?> loaded) {
-        Field f = findStaticFieldInHierarchy(loaded, fieldName);
+        Field f = findStaticFieldInHierarchy(loaded, fieldName, descriptor, null);
         int access = f != null
                 ? (f.getModifiers() | (f.isSynthetic() ? ACCESS_SYNTHETIC : 0))
                 : 0;
@@ -428,6 +428,8 @@ public final class RewindStaticUndoLog {
         }
         Class<?> declaringClass = null;
         Field resolvedField = null;
+        boolean resolutionFailed = false;
+        String failureReason = null;
         if (ownerClass != null && entry.cachedSymbolicClass == ownerClass) {
             declaringClass = entry.cachedOwnerClass;
             resolvedField = entry.cachedField;
@@ -435,19 +437,37 @@ public final class RewindStaticUndoLog {
         if (declaringClass == null || resolvedField == null) {
             Class<?> symbolicClass = ownerClass != null ? ownerClass : loadClassWithoutInit(entry.ownerInternalName);
             if (symbolicClass != null) {
-                resolvedField = findStaticFieldInHierarchy(symbolicClass, entry.fieldName);
-                if (resolvedField != null) {
-                    resolvedField.setAccessible(true);
-                    declaringClass = resolvedField.getDeclaringClass();
+                String[] failureOut = new String[1];
+                Field found = findStaticFieldInHierarchy(symbolicClass, entry.fieldName, entry.descriptor, failureOut);
+                if (found != null) {
+                    declaringClass = found.getDeclaringClass();
+                    if (trySetAccessible(found, entry, failureOut)) {
+                        resolvedField = found;
+                    } else {
+                        resolutionFailed = true;
+                        failureReason = failureOut[0];
+                    }
+                } else {
+                    resolutionFailed = true;
+                    failureReason = failureOut[0] != null
+                            ? failureOut[0]
+                            : ("static_undo_unresolved:" + entry.ownerInternalName + "."
+                                    + entry.fieldName + ":" + entry.descriptor);
                 }
+            } else {
+                resolutionFailed = true;
+                failureReason = "static_undo_class_unresolved:" + entry.ownerInternalName;
             }
+        }
+        if (resolutionFailed && failureReason != null) {
+            requireRetire(failureReason);
         }
         Class<?> targetClass = declaringClass != null ? declaringClass : ownerClass;
         Class<?> activeClinit = currentActiveClinit();
         if (activeClinit != null && activeClinit == targetClass) {
             return;
         }
-        if (declaringClass != null && entry.cachedOwnerClass != declaringClass) {
+        if (declaringClass != null && resolvedField != null && entry.cachedOwnerClass != declaringClass) {
             ensureOwnerClassInitialized(declaringClass);
         }
         if (activeClinit != null && targetClass != null && activeClinit != targetClass) {
@@ -456,6 +476,16 @@ public final class RewindStaticUndoLog {
         }
         int ep = currentEpoch;
         if (declaringClass != null && entry.recordedEpoch == ep && entry.recordedOwnerClass == declaringClass) {
+            return;
+        }
+        if (resolutionFailed) {
+            synchronized (LOG_LOCK) {
+                if (ACTIVE) {
+                    failEpochLocked(failureReason != null
+                            ? failureReason
+                            : (entry.ownerInternalName + "." + entry.fieldName + " could not be resolved"));
+                }
+            }
             return;
         }
         recordFirstWriteLocked(entry, ownerClass, declaringClass, resolvedField, ep);
@@ -567,32 +597,154 @@ public final class RewindStaticUndoLog {
                 return null;
             }
         }
-        Field found = findStaticFieldInHierarchy(cls, entry.fieldName);
+        String[] failureOut = new String[1];
+        Field found = findStaticFieldInHierarchy(cls, entry.fieldName, entry.descriptor, failureOut);
         if (found != null) {
-            found.setAccessible(true);
+            if (!trySetAccessible(found, entry, failureOut)) {
+                if (failureOut[0] != null) {
+                    requireRetire(failureOut[0]);
+                }
+                return null;
+            }
+        } else if (failureOut[0] != null) {
+            requireRetire(failureOut[0]);
         }
         return found;
     }
 
-    private static Field findStaticFieldInHierarchy(Class<?> cls, String fieldName) {
-        Class<?> cur = cls;
-        while (cur != null) {
-            try {
-                Field f = cur.getDeclaredField(fieldName);
-                if (Modifier.isStatic(f.getModifiers())) {
-                    return f;
-                }
-            } catch (NoSuchFieldException ignored) {
+    private static boolean trySetAccessible(Field f, SlotEntry entry, String[] failureOut) {
+        try {
+            f.setAccessible(true);
+            return true;
+        } catch (ExceptionInInitializerError err) {
+            throw err;
+        } catch (LinkageError | RuntimeException err) {
+            if (failureOut != null && failureOut.length > 0 && failureOut[0] == null) {
+                failureOut[0] = "static_undo_inaccessible:" + entry.ownerInternalName + "."
+                        + entry.fieldName + ":" + err;
             }
-            for (Class<?> iface : cur.getInterfaces()) {
-                Field f = findStaticFieldInHierarchy(iface, fieldName);
+            return false;
+        }
+    }
+
+    private static Field findStaticFieldInHierarchy(
+            Class<?> cls, String fieldName, String descriptor, String[] failureOut) {
+        if (cls == null || fieldName == null || descriptor == null || descriptor.isEmpty()) {
+            return null;
+        }
+        boolean[] instanceShadowedOut = new boolean[1];
+        return findStaticFieldInHierarchy(
+                cls, fieldName, descriptor, new HashSet<Class<?>>(), failureOut, instanceShadowedOut);
+    }
+
+    private static Field findStaticFieldInHierarchy(
+            Class<?> cls,
+            String fieldName,
+            String descriptor,
+            Set<Class<?>> visited,
+            String[] failureOut,
+            boolean[] instanceShadowedOut) {
+        Class<?> cur = cls;
+        while (cur != null && visited.add(cur)) {
+            Field exact = findDeclaredFieldWithDescriptor(cur, fieldName, descriptor, failureOut);
+            if (failureOut != null && failureOut[0] != null) {
+                return null;
+            }
+            if (exact != null) {
+                if (Modifier.isStatic(exact.getModifiers())) {
+                    return exact;
+                }
+                instanceShadowedOut[0] = true;
+                return null;
+            }
+            Class<?>[] ifaces;
+            try {
+                ifaces = cur.getInterfaces();
+            } catch (ExceptionInInitializerError err) {
+                throw err;
+            } catch (LinkageError | RuntimeException err) {
+                if (failureOut != null && failureOut.length > 0 && failureOut[0] == null) {
+                    failureOut[0] = "static_undo_reflection_error:" + cur.getName() + "." + fieldName + ":" + err;
+                }
+                return null;
+            }
+            for (Class<?> iface : ifaces) {
+                Field f = findStaticFieldInHierarchy(
+                        iface, fieldName, descriptor, visited, failureOut, instanceShadowedOut);
+                if ((failureOut != null && failureOut[0] != null) || instanceShadowedOut[0]) {
+                    return null;
+                }
                 if (f != null) {
                     return f;
                 }
             }
-            cur = cur.getSuperclass();
+            try {
+                cur = cur.getSuperclass();
+            } catch (ExceptionInInitializerError err) {
+                throw err;
+            } catch (LinkageError | RuntimeException err) {
+                if (failureOut != null && failureOut.length > 0 && failureOut[0] == null) {
+                    failureOut[0] = "static_undo_reflection_error:" + cur.getName() + "." + fieldName + ":" + err;
+                }
+                return null;
+            }
         }
         return null;
+    }
+
+    private static Field findDeclaredFieldWithDescriptor(
+            Class<?> cur, String fieldName, String descriptor, String[] failureOut) {
+        try {
+            Field f = cur.getDeclaredField(fieldName);
+            if (fieldMatchesDescriptor(f, descriptor)) {
+                return f;
+            }
+            // JVMS allows a class to declare multiple fields with the same name and distinct descriptors.
+            for (Field candidate : cur.getDeclaredFields()) {
+                if (fieldName.equals(candidate.getName()) && fieldMatchesDescriptor(candidate, descriptor)) {
+                    return candidate;
+                }
+            }
+            return null;
+        } catch (NoSuchFieldException ignored) {
+            return null;
+        } catch (ExceptionInInitializerError err) {
+            throw err;
+        } catch (LinkageError | RuntimeException err) {
+            if (failureOut != null && failureOut.length > 0 && failureOut[0] == null) {
+                failureOut[0] = "static_undo_reflection_error:" + cur.getName() + "." + fieldName + ":" + err;
+            }
+            return null;
+        }
+    }
+
+    private static boolean fieldMatchesDescriptor(Field f, String descriptor) {
+        if (f == null || descriptor == null || descriptor.isEmpty()) {
+            return false;
+        }
+        Class<?> type = f.getType();
+        if (type == null) {
+            return false;
+        }
+        if (type.isPrimitive()) {
+            if (descriptor.length() != 1) {
+                return false;
+            }
+            char c = descriptor.charAt(0);
+            if (type == int.class) return c == 'I';
+            if (type == boolean.class) return c == 'Z';
+            if (type == long.class) return c == 'J';
+            if (type == double.class) return c == 'D';
+            if (type == float.class) return c == 'F';
+            if (type == byte.class) return c == 'B';
+            if (type == char.class) return c == 'C';
+            if (type == short.class) return c == 'S';
+            return false;
+        }
+        if (type.isArray()) {
+            return descriptor.charAt(0) == '[' && descriptor.equals(type.getName().replace('.', '/'));
+        }
+        return descriptor.equals("L" + type.getName().replace('.', '/') + ";");
     }
 
     public static void markUnsafeClass(String ownerInternalName) {

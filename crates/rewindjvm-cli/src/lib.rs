@@ -577,7 +577,8 @@ impl CliBackend for JvmBackend {
 }
 
 pub(crate) fn recorded_java_executable(command: &[String]) -> Option<PathBuf> {
-    command
+    let (inner, _) = rewind_core::runner::strip_netns_command_wrapper(command);
+    inner
         .first()
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_file())
@@ -628,12 +629,13 @@ struct RecordedJvmArgs {
 }
 
 fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
+    let (inner, _) = rewind_core::runner::strip_netns_command_wrapper(command);
     let mut rec_agent: Option<PathBuf> = None;
     let mut rec_cp: Option<String> = None;
     let mut rec_junit = false;
     let mut rec_jvm_args: Vec<String> = Vec::new();
 
-    let mut iter = command.iter().skip(1).peekable();
+    let mut iter = inner.iter().skip(1).peekable();
     while let Some(arg) = iter.next() {
         if let Some(jar_str) = arg.strip_prefix("-javaagent:") {
             let jar_path = PathBuf::from(jar_str);
@@ -748,6 +750,34 @@ mod tests {
             parsed.classpath.as_deref(),
             Some("/tmp/classes:/m2/byte-buddy-agent-1.14.17.jar")
         );
+    }
+
+    #[test]
+    fn strip_netns_wrapper_allows_java_exe_and_jvm_arg_recovery() {
+        let dir = crate::agent::tests::TestTempDir::new("strip-netns");
+        let fake_java = dir.path().join("java");
+        std::fs::write(&fake_java, b"#!/bin/sh\n").unwrap();
+        let wrapped = vec![
+            "unshare".to_string(),
+            "-rn".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            "ip link set lo up || true; exec \"$@\"".to_string(),
+            "_".to_string(),
+            fake_java.to_string_lossy().into_owned(),
+            "-javaagent:/opt/rewind-agent-all.jar".to_string(),
+            "-Drewind.junit=true".to_string(),
+            "-Xmx256m".to_string(),
+            "-cp".to_string(),
+            "/tmp/classes".to_string(),
+            "dev.rewind.agent.RewindRunner".to_string(),
+        ];
+        assert_eq!(recorded_java_executable(&wrapped), Some(fake_java));
+        let parsed = parse_recorded_command(&wrapped);
+        assert_eq!(parsed.agent, Some(PathBuf::from("/opt/rewind-agent-all.jar")));
+        assert!(parsed.junit);
+        assert_eq!(parsed.classpath.as_deref(), Some("/tmp/classes"));
+        assert_eq!(parsed.jvm_args, vec!["-Xmx256m"]);
     }
 
     #[test]

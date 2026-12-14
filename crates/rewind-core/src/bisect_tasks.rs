@@ -341,6 +341,26 @@ pub(crate) fn build_failure_identity_matches(a: &TaskOrderEval, b: &TaskOrderEva
     !na.is_empty() && na == nb
 }
 
+/// Sorted relative output paths whose SHA-256 digests differ (or appear on only one side)
+/// between two build evaluations.
+pub(crate) fn divergent_output_paths(
+    a_hashes: &BTreeMap<String, String>,
+    b_hashes: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    for (path, hash) in a_hashes {
+        if b_hashes.get(path) != Some(hash) {
+            paths.insert(path.clone());
+        }
+    }
+    for (path, hash) in b_hashes {
+        if a_hashes.get(path) != Some(hash) {
+            paths.insert(path.clone());
+        }
+    }
+    paths.into_iter().collect()
+}
+
 fn matches_original_build_failure(
     candidate: &TaskOrderEval,
     pass_baseline: &TaskOrderEval,
@@ -349,10 +369,185 @@ fn matches_original_build_failure(
     if !original_fail.passed {
         build_failure_identity_matches(original_fail, candidate)
     } else {
-        candidate.passed
-            && !pass_baseline.output_hashes.is_empty()
-            && candidate.output_hashes != pass_baseline.output_hashes
+        if !candidate.passed || pass_baseline.output_hashes.is_empty() {
+            return false;
+        }
+        let expected_paths =
+            divergent_output_paths(&pass_baseline.output_hashes, &original_fail.output_hashes);
+        if expected_paths.is_empty() {
+            return false;
+        }
+        let candidate_paths =
+            divergent_output_paths(&pass_baseline.output_hashes, &candidate.output_hashes);
+        candidate_paths == expected_paths
     }
+}
+
+struct PreparedBaselines {
+    norm_pass: Vec<String>,
+    norm_fail: Vec<String>,
+    interp: InversionInterpolation,
+    base_eval: TaskOrderEval,
+    end_eval: TaskOrderEval,
+}
+
+enum BaselinePreparation {
+    Ready(PreparedBaselines),
+    EarlyReport(BisectTasksReport),
+}
+
+fn prepare_bisection_baselines<F>(
+    runner: &mut CachedEvaluator<F>,
+    passing_order: &[String],
+    failing_order: &[String],
+) -> Result<BaselinePreparation>
+where
+    F: FnMut(&[String]) -> Result<TaskOrderEval>,
+{
+    let (mut norm_pass, mut norm_fail) = normalize_order_pair(passing_order, failing_order);
+    let mut interp = build_inversion_interpolation(&norm_pass, &norm_fail);
+    let m = interp.len();
+
+    let Some(mut base_eval) = runner.run(&norm_pass)? else {
+        return Ok(BaselinePreparation::EarlyReport(BisectTasksReport {
+            status: "budget_exhausted".to_string(),
+            passing_order: norm_pass,
+            failing_order: norm_fail,
+            interpolation_steps: m,
+            transition_index: None,
+            minimal_subset: Vec::new(),
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
+            critical_pair: None,
+            runs_executed: runner.runs_executed,
+            cache_hits: runner.cache_hits,
+            truncated_by_budget: true,
+            failure_excerpt: None,
+            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+            diagnosis: "Evaluation budget exhausted before baseline passing order could run."
+                .to_string(),
+            snapshot_stats: None,
+        }));
+    };
+
+    if m == 0 {
+        let diagnosis = if base_eval.passed {
+            "Passing and failing task orders have zero inversions.".to_string()
+        } else {
+            "Passing and failing task orders normalized to the identical order; two distinct orders are required to bisect or establish a deterministic build failure.".to_string()
+        };
+        return Ok(BaselinePreparation::EarlyReport(BisectTasksReport {
+            status: "no_conflict".to_string(),
+            passing_order: norm_pass,
+            failing_order: norm_fail,
+            interpolation_steps: 0,
+            transition_index: None,
+            minimal_subset: Vec::new(),
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
+            critical_pair: None,
+            runs_executed: runner.runs_executed,
+            cache_hits: runner.cache_hits,
+            truncated_by_budget: false,
+            failure_excerpt: (!base_eval.passed)
+                .then(|| non_empty_string(&base_eval.excerpt))
+                .flatten(),
+            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+            diagnosis,
+            snapshot_stats: None,
+        }));
+    }
+
+    let end_order = interp.state_at(m);
+    let Some(mut end_eval) = runner.run(&end_order)? else {
+        return Ok(BaselinePreparation::EarlyReport(BisectTasksReport {
+            status: "budget_exhausted".to_string(),
+            passing_order: norm_pass,
+            failing_order: norm_fail,
+            interpolation_steps: m,
+            transition_index: None,
+            minimal_subset: Vec::new(),
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
+            critical_pair: None,
+            runs_executed: runner.runs_executed,
+            cache_hits: runner.cache_hits,
+            truncated_by_budget: true,
+            failure_excerpt: (!base_eval.passed)
+                .then(|| non_empty_string(&base_eval.excerpt))
+                .flatten(),
+            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+            diagnosis: "Evaluation budget exhausted before failing order could run.".to_string(),
+            snapshot_stats: None,
+        }));
+    };
+
+    if !base_eval.passed && end_eval.passed {
+        // The caller supplied the failing order as passing_order and vice versa; flip direction
+        // and bisect the genuine pass-to-fail transition rather than misclassifying as deterministic.
+        std::mem::swap(&mut norm_pass, &mut norm_fail);
+        std::mem::swap(&mut base_eval, &mut end_eval);
+        interp = build_inversion_interpolation(&norm_pass, &norm_fail);
+    } else if !base_eval.passed && !end_eval.passed {
+        let same_failure = build_failure_identity_matches(&base_eval, &end_eval);
+        let status = if same_failure {
+            "both_orders_failed"
+        } else {
+            "different_failures"
+        };
+        let diagnosis = if same_failure {
+            "Both distinct task orders failed with matching failure identity; build failure may be task-order independent."
+        } else {
+            "Both distinct task orders failed, but with different failure identities; cannot bisect a pass-to-fail transition or conclude a deterministic build failure."
+        };
+        return Ok(BaselinePreparation::EarlyReport(BisectTasksReport {
+            status: status.to_string(),
+            passing_order: norm_pass,
+            failing_order: norm_fail,
+            interpolation_steps: m,
+            transition_index: None,
+            minimal_subset: Vec::new(),
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
+            critical_pair: None,
+            runs_executed: runner.runs_executed,
+            cache_hits: runner.cache_hits,
+            truncated_by_budget: false,
+            failure_excerpt: non_empty_string(&base_eval.excerpt)
+                .or_else(|| non_empty_string(&end_eval.excerpt)),
+            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+            diagnosis: diagnosis.to_string(),
+            snapshot_stats: None,
+        }));
+    } else if is_equivalent_pass(&end_eval, &base_eval) {
+        return Ok(BaselinePreparation::EarlyReport(BisectTasksReport {
+            status: "failing_order_passed".to_string(),
+            passing_order: norm_pass,
+            failing_order: norm_fail,
+            interpolation_steps: m,
+            transition_index: None,
+            minimal_subset: Vec::new(),
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
+            critical_pair: None,
+            runs_executed: runner.runs_executed,
+            cache_hits: runner.cache_hits,
+            truncated_by_budget: false,
+            failure_excerpt: None,
+            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+            diagnosis: "Supposed failing_order passed with identical outputs; no conflict reproduced."
+                .to_string(),
+            snapshot_stats: None,
+        }));
+    }
+
+    Ok(BaselinePreparation::Ready(PreparedBaselines {
+        norm_pass,
+        norm_fail,
+        interp,
+        base_eval,
+        end_eval,
+    }))
 }
 
 /// Bisect a passing vs failing task ordering into the exact critical adjacent pair `(a, b)`
@@ -373,145 +568,30 @@ where
         bail!("max_runs must be >= 1");
     }
 
-    let (mut norm_pass, mut norm_fail) = normalize_order_pair(passing_order, failing_order);
-    let mut interp = build_inversion_interpolation(&norm_pass, &norm_fail);
-    let mut m = interp.len();
-
     let mut runner = CachedEvaluator::new(eval, max_runs);
-
-    let Some(mut base_eval) = runner.run(&norm_pass)? else {
-        return Ok(BisectTasksReport {
-            status: "budget_exhausted".to_string(),
-            passing_order: norm_pass,
-            failing_order: norm_fail,
-            interpolation_steps: m,
-            transition_index: None,
-            minimal_subset: Vec::new(),
-            critical_pass_order: Vec::new(),
-            critical_fail_order: Vec::new(),
-            critical_pair: None,
-            runs_executed: runner.runs_executed,
-            cache_hits: runner.cache_hits,
-            truncated_by_budget: true,
-            failure_excerpt: None,
-            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
-            diagnosis: "Evaluation budget exhausted before baseline passing order could run."
-                .to_string(),
-            snapshot_stats: None,
-        });
+    let ready = match prepare_bisection_baselines(&mut runner, passing_order, failing_order)? {
+        BaselinePreparation::EarlyReport(report) => return Ok(report),
+        BaselinePreparation::Ready(ready) => ready,
     };
+    bisect_ready_baselines(&mut runner, ready, max_runs)
+}
 
-    if m == 0 {
-        let diagnosis = if base_eval.passed {
-            "Passing and failing task orders have zero inversions.".to_string()
-        } else {
-            "Passing and failing task orders normalized to the identical order; two distinct orders are required to bisect or establish a deterministic build failure.".to_string()
-        };
-        return Ok(BisectTasksReport {
-            status: "no_conflict".to_string(),
-            passing_order: norm_pass,
-            failing_order: norm_fail,
-            interpolation_steps: 0,
-            transition_index: None,
-            minimal_subset: Vec::new(),
-            critical_pass_order: Vec::new(),
-            critical_fail_order: Vec::new(),
-            critical_pair: None,
-            runs_executed: runner.runs_executed,
-            cache_hits: runner.cache_hits,
-            truncated_by_budget: false,
-            failure_excerpt: (!base_eval.passed)
-                .then(|| non_empty_string(&base_eval.excerpt))
-                .flatten(),
-            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
-            diagnosis,
-            snapshot_stats: None,
-        });
-    }
-
-    let end_order = interp.state_at(m);
-    let Some(mut end_eval) = runner.run(&end_order)? else {
-        return Ok(BisectTasksReport {
-            status: "budget_exhausted".to_string(),
-            passing_order: norm_pass,
-            failing_order: norm_fail,
-            interpolation_steps: m,
-            transition_index: None,
-            minimal_subset: Vec::new(),
-            critical_pass_order: Vec::new(),
-            critical_fail_order: Vec::new(),
-            critical_pair: None,
-            runs_executed: runner.runs_executed,
-            cache_hits: runner.cache_hits,
-            truncated_by_budget: true,
-            failure_excerpt: (!base_eval.passed)
-                .then(|| non_empty_string(&base_eval.excerpt))
-                .flatten(),
-            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
-            diagnosis: "Evaluation budget exhausted before failing order could run.".to_string(),
-            snapshot_stats: None,
-        });
-    };
-
-    if !base_eval.passed && end_eval.passed {
-        // The caller supplied the failing order as passing_order and vice versa; flip direction
-        // and bisect the genuine pass-to-fail transition rather than misclassifying as deterministic.
-        std::mem::swap(&mut norm_pass, &mut norm_fail);
-        std::mem::swap(&mut base_eval, &mut end_eval);
-        interp = build_inversion_interpolation(&norm_pass, &norm_fail);
-        m = interp.len();
-    } else if !base_eval.passed && !end_eval.passed {
-        let same_failure = build_failure_identity_matches(&base_eval, &end_eval);
-        let status = if same_failure {
-            "both_orders_failed"
-        } else {
-            "different_failures"
-        };
-        let diagnosis = if same_failure {
-            "Both distinct task orders failed with matching failure identity; build failure may be task-order independent."
-        } else {
-            "Both distinct task orders failed, but with different failure identities; cannot bisect a pass-to-fail transition or conclude a deterministic build failure."
-        };
-        return Ok(BisectTasksReport {
-            status: status.to_string(),
-            passing_order: norm_pass,
-            failing_order: norm_fail,
-            interpolation_steps: m,
-            transition_index: None,
-            minimal_subset: Vec::new(),
-            critical_pass_order: Vec::new(),
-            critical_fail_order: Vec::new(),
-            critical_pair: None,
-            runs_executed: runner.runs_executed,
-            cache_hits: runner.cache_hits,
-            truncated_by_budget: false,
-            failure_excerpt: non_empty_string(&base_eval.excerpt)
-                .or_else(|| non_empty_string(&end_eval.excerpt)),
-            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
-            diagnosis: diagnosis.to_string(),
-            snapshot_stats: None,
-        });
-    } else if is_equivalent_pass(&end_eval, &base_eval) {
-        return Ok(BisectTasksReport {
-            status: "failing_order_passed".to_string(),
-            passing_order: norm_pass,
-            failing_order: norm_fail,
-            interpolation_steps: m,
-            transition_index: None,
-            minimal_subset: Vec::new(),
-            critical_pass_order: Vec::new(),
-            critical_fail_order: Vec::new(),
-            critical_pair: None,
-            runs_executed: runner.runs_executed,
-            cache_hits: runner.cache_hits,
-            truncated_by_budget: false,
-            failure_excerpt: None,
-            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
-            diagnosis: "Supposed failing_order passed with identical outputs; no conflict reproduced."
-                .to_string(),
-            snapshot_stats: None,
-        });
-    }
+fn bisect_ready_baselines<F>(
+    runner: &mut CachedEvaluator<F>,
+    ready: PreparedBaselines,
+    max_runs: usize,
+) -> Result<BisectTasksReport>
+where
+    F: FnMut(&[String]) -> Result<TaskOrderEval>,
+{
+    let PreparedBaselines {
+        norm_pass,
+        norm_fail,
+        interp,
+        base_eval,
+        end_eval,
+    } = ready;
+    let m = interp.len();
 
     let mut last_failure_excerpt = non_empty_string(&end_eval.excerpt);
 
@@ -1191,6 +1271,12 @@ pub(crate) fn clean_all_gradle_build_dirs(project_dir: &Path) -> Result<usize> {
     if !project_dir.is_dir() {
         return Ok(0);
     }
+    if !is_real_gradle_project_dir(project_dir) {
+        bail!(
+            "refusing to clean build directories outside a real Gradle project ('{}' lacks settings.gradle[.kts] or build.gradle[.kts])",
+            project_dir.display()
+        );
+    }
     let mut removed = 0usize;
     clean_gradle_build_dirs_inner(project_dir, true, &mut removed)?;
     Ok(removed)
@@ -1366,8 +1452,12 @@ fn execute_gradle_with_task_control_roots(
 
     let run_once = |cc_mode: bool, no_daemon_flag: bool, force_no_cc: bool| -> Result<std::process::Output> {
         // Always clean stale outputs across root, buildSrc, and all subprojects before spawning
-        // Gradle (including CC mode, where Configuration Cache hits bypass taskGraph.whenReady).
-        clean_all_gradle_build_dirs(project_dir)?;
+        // Gradle (including CC mode, where Configuration Cache hits bypass taskGraph.whenReady),
+        // but only inside a validated real Gradle project directory.
+        if is_real_gradle_project {
+            validate_real_gradle_project_dir(project_dir)?;
+            clean_all_gradle_build_dirs(project_dir)?;
+        }
 
         let mut cmd = Command::new(gradlew);
         cmd.current_dir(project_dir);
@@ -1679,7 +1769,8 @@ pub fn execute_gradle_task_order_with_snapshot_control(
     };
 
     let run_once = |no_daemon_flag: bool| -> Result<std::process::Output> {
-        if reset_clean_before_run {
+        if reset_clean_before_run && is_real_gradle_project_dir(project_dir) {
+            validate_real_gradle_project_dir(project_dir)?;
             clean_all_gradle_build_dirs(project_dir)?;
         }
 
@@ -2138,13 +2229,14 @@ pub fn prefilter_candidate_pairs_for_orders(
 }
 
 /// Probe inverted I/O-overlap candidate pairs directly as 2-task orders `[producer, consumer]`
-/// vs `[consumer, producer]` before falling back to full interpolation + `ddmin`.
+/// vs `[consumer, producer]` after validating full-order baselines, before falling back to
+/// full interpolation + `ddmin`.
 pub fn bisect_task_order_with_overlap_prefilter<F>(
     passing_order: &[String],
     failing_order: &[String],
     overlap_pairs: &[(String, String)],
     max_runs: usize,
-    mut eval: F,
+    eval: F,
 ) -> Result<BisectTasksReport>
 where
     F: FnMut(&[String]) -> Result<TaskOrderEval>,
@@ -2156,15 +2248,22 @@ where
         bail!("max_runs must be >= 1");
     }
 
-    let (norm_pass, norm_fail) = normalize_order_pair(passing_order, failing_order);
-    let candidates = prefilter_candidate_pairs_for_orders(&norm_pass, &norm_fail, overlap_pairs);
-    let mut pre_runs = 0usize;
-
-    let pre_budget = if max_runs >= 6 {
-        (max_runs / 2).min(16)
-    } else {
-        max_runs
+    let mut runner = CachedEvaluator::new(eval, max_runs);
+    let ready = match prepare_bisection_baselines(&mut runner, passing_order, failing_order)? {
+        BaselinePreparation::EarlyReport(report) => return Ok(report),
+        BaselinePreparation::Ready(ready) => ready,
     };
+
+    let candidates =
+        prefilter_candidate_pairs_for_orders(&ready.norm_pass, &ready.norm_fail, overlap_pairs);
+    let mut pre_runs = 0usize;
+    let remaining_after_baselines = max_runs.saturating_sub(runner.runs_executed);
+    let pre_budget = if remaining_after_baselines >= 6 {
+        (remaining_after_baselines / 2).min(16)
+    } else {
+        remaining_after_baselines
+    };
+
     if !candidates.is_empty() && pre_budget >= 2 {
         for (producer, consumer) in candidates {
             if pre_runs + 2 > pre_budget {
@@ -2173,39 +2272,43 @@ where
             let pass_pair = vec![producer.clone(), consumer.clone()];
             let fail_pair = vec![consumer.clone(), producer.clone()];
 
-            pre_runs += 1;
-            let p_eval = eval(&pass_pair)?;
-            if !p_eval.passed {
+            let before = runner.runs_executed;
+            let Some(p_eval) = runner.run(&pass_pair)? else {
+                break;
+            };
+            pre_runs += runner.runs_executed.saturating_sub(before);
+            if !is_equivalent_pass(&p_eval, &ready.base_eval) {
                 continue;
             }
 
-            pre_runs += 1;
-            let f_eval = eval(&fail_pair)?;
-            let diverges = !f_eval.passed
-                || (!p_eval.output_hashes.is_empty()
-                    && f_eval.output_hashes != p_eval.output_hashes);
-            if diverges {
-                let interp = build_inversion_interpolation(&norm_pass, &norm_fail);
+            let before = runner.runs_executed;
+            let Some(f_eval) = runner.run(&fail_pair)? else {
+                break;
+            };
+            pre_runs += runner.runs_executed.saturating_sub(before);
+            if matches_original_build_failure(&f_eval, &ready.base_eval, &ready.end_eval) {
                 let critical_pair = build_critical_pair(producer.clone(), consumer.clone());
                 let diagnosis = format!(
-                    "Critical task-order pair found via I/O-overlap pre-filtering in {pre_runs} run(s): `{producer}` must run before `{consumer}` (reduced from {} tasks to 2 minimal tasks). Fix: {}",
-                    norm_pass.len(),
+                    "Critical task-order pair found via I/O-overlap pre-filtering in {pre_runs} prefilter run(s) ({} total runs): `{producer}` must run before `{consumer}` (reduced from {} tasks to 2 minimal tasks). Fix: {}",
+                    runner.runs_executed,
+                    ready.norm_pass.len(),
                     critical_pair.kotlin_fix
                 );
                 return Ok(BisectTasksReport {
                     status: "found_critical_pair".to_string(),
-                    passing_order: norm_pass,
-                    failing_order: norm_fail,
-                    interpolation_steps: interp.len(),
+                    passing_order: ready.norm_pass,
+                    failing_order: ready.norm_fail,
+                    interpolation_steps: ready.interp.len(),
                     transition_index: None,
                     minimal_subset: pass_pair.clone(),
                     critical_pass_order: pass_pair,
                     critical_fail_order: fail_pair,
                     critical_pair: Some(critical_pair),
-                    runs_executed: pre_runs,
-                    cache_hits: 0,
+                    runs_executed: runner.runs_executed,
+                    cache_hits: runner.cache_hits,
                     truncated_by_budget: false,
-                    failure_excerpt: non_empty_string(&f_eval.excerpt),
+                    failure_excerpt: non_empty_string(&f_eval.excerpt)
+                        .or_else(|| non_empty_string(&ready.end_eval.excerpt)),
                     lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
                     diagnosis,
                     snapshot_stats: None,
@@ -2214,11 +2317,7 @@ where
         }
     }
 
-    let remaining_budget = max_runs.saturating_sub(pre_runs);
-    let mut report =
-        bisect_task_order_with_eval(passing_order, failing_order, remaining_budget.max(1), eval)?;
-    report.runs_executed += pre_runs;
-    Ok(report)
+    bisect_ready_baselines(&mut runner, ready, max_runs)
 }
 
 /// Discover passing & failing Gradle task orders (via `run_gradle_check_build` if omitted)
@@ -2234,7 +2333,7 @@ pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
             raw_dir.display()
         )
     })?;
-    let gradlew = resolve_gradlew(&project_dir)?;
+    let gradlew = validate_real_gradle_project_dir(&project_dir)?;
 
     let (passing_order, failing_order, check_diag) = match (&cfg.passing_order, &cfg.failing_order)
     {
@@ -2537,6 +2636,7 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let proj = dir.path();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
         let gradlew = proj.join("gradlew");
         let args_log = proj.join("gradlew-args.log");
 
@@ -2551,6 +2651,8 @@ for arg in "$@"; do
       ;;
   esac
 done
+mkdir -p build/reports/rewind
+printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
 if [[ "$order" == *":sub-b:use"*":sub-a:gen"* ]]; then
   echo "Task :sub-b:use failed because :sub-a:gen ran later" >&2
   exit 1
@@ -2568,7 +2670,7 @@ exit 0
             passing_order: Some(s(&[":prep", ":sub-a:gen", ":sub-b:use", ":pkg"])),
             failing_order: Some(s(&[":pkg", ":sub-b:use", ":sub-a:gen", ":prep"])),
             output_files: Vec::new(),
-            gradle_args: Vec::new(),
+            gradle_args: vec!["--no-configuration-cache".to_string()],
             check_seeds: 4,
             base_seed: 0,
             max_runs: 30,
@@ -2620,6 +2722,7 @@ exit 0
 
         let dir = tempdir().unwrap();
         let proj = dir.path();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"cow\"\n").unwrap();
         let gradlew = proj.join("gradlew");
         let log_file = proj.join("invocations.log");
 
@@ -2636,6 +2739,8 @@ for arg in "$@"; do
       ;;
   esac
 done
+mkdir -p build/reports/rewind
+printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
 
 case ",$order," in
   *",:p1,"*)
@@ -2929,7 +3034,7 @@ exit 0
         .unwrap();
 
         assert_eq!(report.status, "found_critical_pair");
-        assert_eq!(report.runs_executed, 2);
+        assert_eq!(report.runs_executed, 4);
         assert_eq!(report.minimal_subset, s(&[":sub-a:gen", ":sub-b:use"]));
         assert_eq!(
             report.critical_pass_order,
@@ -3257,6 +3362,7 @@ exit 0
         let dir = tempdir().unwrap();
         let proj = dir.path().join("proj");
         fs::create_dir_all(proj.join("build/outputs")).unwrap();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
         fs::write(proj.join("build/outputs/root.jar"), "stale").unwrap();
         fs::create_dir_all(proj.join("buildSrc/build/libs")).unwrap();
         fs::write(proj.join("buildSrc/build/libs/buildSrc.jar"), "stale").unwrap();
@@ -3566,6 +3672,7 @@ exit 0
 
         let dir = tempdir().unwrap();
         let proj = dir.path();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
         let proof_path = proj.join("build/reports/rewind/proof.json");
         fs::create_dir_all(proof_path.parent().unwrap()).unwrap();
         fs::write(&proof_path, b"{\"verdict\":\"PROVEN_BUILD_CAUSAL\"}\n").unwrap();
@@ -3655,5 +3762,147 @@ exit 0
         let pair = dd_report.critical_pair.unwrap();
         assert_eq!(pair.producer_before_in_pass, ":gen");
         assert_eq!(pair.consumer_after_in_pass, ":use");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_gradle_project_never_deletes_build_dir_in_bisect_tasks_or_clean() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let keep_file = proj.join("build/keep.txt");
+        fs::create_dir_all(keep_file.parent().unwrap()).unwrap();
+        fs::write(&keep_file, "important-user-data").unwrap();
+
+        let gradlew = proj.join("gradlew");
+        fs::write(&gradlew, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        // Direct clean_all_gradle_build_dirs refuses outside a real Gradle project.
+        let clean_err = clean_all_gradle_build_dirs(proj).unwrap_err();
+        assert!(clean_err.to_string().contains("real Gradle project"), "{clean_err}");
+        assert!(keep_file.is_file());
+
+        // execute_gradle_with_task_control_roots without settings.gradle/build.gradle must not delete build/.
+        let order = s(&[":a", ":b"]);
+        execute_gradle_with_task_control(proj, &gradlew, &order, &[], &[], Some(&order), None, None)
+            .unwrap();
+        assert!(keep_file.is_file());
+
+        // run_bisect_tasks rejects bare gradlew outside a real Gradle project and leaves build/ untouched.
+        let cfg = BisectTasksConfig {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: order.clone(),
+            passing_order: Some(s(&[":a", ":b"])),
+            failing_order: Some(s(&[":b", ":a"])),
+            ..Default::default()
+        };
+        let err = run_bisect_tasks(&cfg).unwrap_err();
+        assert!(err.to_string().contains("not a real Gradle project"), "{err}");
+        assert!(keep_file.is_file());
+    }
+
+    #[test]
+    fn overlap_prefilter_runs_full_baselines_and_matches_divergent_paths_and_failures() {
+        let passing = s(&[":prep", ":gen", ":lint", ":use"]);
+        let failing = s(&[":use", ":lint", ":gen", ":prep"]);
+        let pairs = vec![(":gen".to_string(), ":use".to_string())];
+
+        // 1. Both full-order baselines fail with the same failure -> `both_orders_failed`,
+        // even though isolated [:gen, :use] would appear to diverge/pass!
+        let mut evaluated_orders = Vec::new();
+        let both_fail = bisect_task_order_with_overlap_prefilter(
+            &passing,
+            &failing,
+            &pairs,
+            20,
+            |order| {
+                evaluated_orders.push(order.to_vec());
+                if order.len() == 4 {
+                    Ok(TaskOrderEval {
+                        passed: false,
+                        output_hashes: BTreeMap::new(),
+                        excerpt: "Execution failed for task ':prep'".to_string(),
+                    })
+                } else {
+                    Ok(TaskOrderEval {
+                        passed: order == [":gen", ":use"],
+                        output_hashes: BTreeMap::new(),
+                        excerpt: "missing generated file".to_string(),
+                    })
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(both_fail.status, "both_orders_failed");
+        assert_eq!(evaluated_orders, vec![passing.clone(), failing.clone()]);
+
+        // 2. Pair fails with an UNRELATED failure identity -> prefilter rejects it and falls
+        // through to bisection, avoiding false attribution.
+        let unrelated_pair = bisect_task_order_with_overlap_prefilter(
+            &passing,
+            &failing,
+            &pairs,
+            30,
+            |order| {
+                if order == [":use", ":gen"] {
+                    return Ok(TaskOrderEval {
+                        passed: false,
+                        output_hashes: BTreeMap::new(),
+                        excerpt: "OutOfMemoryError in standalone pair".to_string(),
+                    });
+                }
+                let g = order.iter().position(|t| t == ":gen");
+                let u = order.iter().position(|t| t == ":use");
+                let ok = matches!((g, u), (Some(gi), Some(ui)) if gi < ui);
+                Ok(TaskOrderEval {
+                    passed: ok,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if ok {
+                        String::new()
+                    } else {
+                        "NoSuchFileException: build/gen.txt".to_string()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(unrelated_pair.status, "found_critical_pair");
+        // Fallback bisection included additional context tasks so it did not accept bad [:use, :gen].
+        assert!(unrelated_pair.minimal_subset.len() > 2);
+
+        // 3. Unrelated output-path divergence in hash mode is rejected by divergent_output_paths match.
+        let mut h_pass = BTreeMap::new();
+        h_pass.insert("build/a.jar".to_string(), "1".to_string());
+        h_pass.insert("build/b.jar".to_string(), "1".to_string());
+        let mut h_fail = h_pass.clone();
+        h_fail.insert("build/a.jar".to_string(), "2".to_string());
+        let mut h_other = h_pass.clone();
+        h_other.insert("build/b.jar".to_string(), "9".to_string());
+        assert_eq!(
+            divergent_output_paths(&h_pass, &h_fail),
+            vec!["build/a.jar".to_string()]
+        );
+        let e_pass = TaskOrderEval {
+            passed: true,
+            output_hashes: h_pass,
+            excerpt: String::new(),
+        };
+        let e_fail = TaskOrderEval {
+            passed: true,
+            output_hashes: h_fail,
+            excerpt: String::new(),
+        };
+        let e_other = TaskOrderEval {
+            passed: true,
+            output_hashes: h_other,
+            excerpt: String::new(),
+        };
+        assert!(matches_original_build_failure(&e_fail, &e_pass, &e_fail));
+        assert!(!matches_original_build_failure(&e_other, &e_pass, &e_fail));
     }
 }

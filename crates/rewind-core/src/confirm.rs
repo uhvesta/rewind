@@ -2,7 +2,10 @@
 
 use crate::evidence::{is_evidence_eligible, EvidenceRole};
 use crate::prng::derive_seed;
-use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
+use crate::runner::{
+    execute_single_run, load_recorded_launch_policy, RecordedLaunchPolicy, RunMode, RunRequest,
+    WorkerAdapter,
+};
 use crate::schema::{
     classify_outcome, CanonicalEvent, EventKind, OutcomeClass, RunRecord, StrategyKind,
     DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
@@ -739,6 +742,7 @@ fn build_fork_request(
     strategy: StrategyKind,
     seed: u64,
     conflict_sites: Vec<String>,
+    policy: &RecordedLaunchPolicy,
 ) -> RunRequest {
     let granularity = if parent.granularity.is_empty() {
         "full".to_string()
@@ -760,6 +764,33 @@ fn build_fork_request(
     } else {
         parent.locale.clone()
     };
+    let mut merged_sites = BTreeSet::new();
+    for s in &policy.conflict_sites {
+        if !s.is_empty() {
+            merged_sites.insert(s.clone());
+        }
+    }
+    for s in conflict_sites {
+        if !s.is_empty() {
+            merged_sites.insert(s);
+        }
+    }
+    let target_kind = policy
+        .target_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| parent.target_kind())
+        .unwrap_or_default()
+        .to_string();
+    let preempt_on = policy
+        .preempt_on
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| parent.preempt_on())
+        .unwrap_or_default()
+        .to_string();
 
     RunRequest {
         runtime: parent.runtime,
@@ -777,9 +808,9 @@ fn build_fork_request(
         debug: false,
         inputs_hash: parent.inputs_hash.clone(),
         runtime_version: parent.runtime_version.clone(),
-        unmanaged_block_ms: 2000,
-        target_kind: String::new(),
-        preempt_on: String::new(),
+        unmanaged_block_ms: policy.unmanaged_block_ms.unwrap_or(2000),
+        target_kind,
+        preempt_on,
         detect_external_io: parent.detect_external_io,
         fail_on_external_io: parent.fail_on_external_io,
         fault_inject: parent.fault_inject.clone(),
@@ -788,22 +819,22 @@ fn build_fork_request(
         timezone,
         locale,
         perturbations: parent.perturbations.clone(),
-        pct_horizon: None,
-        conflict_sites,
-        first_concurrent_step: None,
-        last_concurrent_step: None,
+        pct_horizon: policy.pct_horizon,
+        conflict_sites: merged_sites.into_iter().collect(),
+        first_concurrent_step: policy.first_concurrent_step,
+        last_concurrent_step: policy.last_concurrent_step,
         pass_fast: false,
         no_cache: true,
         wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
         forced_step: None,
         forced_tid: None,
         record_branch_points: false,
-        port_isolation: false,
-        port_range_base: None,
-        port_range_size: None,
-        netns: false,
+        port_isolation: policy.port_isolation,
+        port_range_base: policy.port_range_base,
+        port_range_size: policy.port_range_size,
+        netns: policy.netns,
         snapshot: crate::snapshot::SnapshotRunConfig::default(),
-        no_warm_pool: false,
+        no_warm_pool: policy.no_warm_pool || policy.netns,
     }
 }
 
@@ -815,6 +846,20 @@ pub fn execute_confirm(
     parent_dir: &Path,
     attempts_per_order: usize,
 ) -> Result<ConfirmReport> {
+    execute_confirm_with_policy(store, adapter, parent, parent_dir, attempts_per_order, None)
+}
+
+/// [`execute_confirm`] with an optional caller-supplied [`RecordedLaunchPolicy`] (for example,
+/// when CLI resolution supplies `target_kind`/`preempt_on`/isolation settings).
+pub fn execute_confirm_with_policy(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    parent: &RunRecord,
+    parent_dir: &Path,
+    attempts_per_order: usize,
+    launch_policy: Option<RecordedLaunchPolicy>,
+) -> Result<ConfirmReport> {
+    let effective_policy = launch_policy.unwrap_or_else(|| load_recorded_launch_policy(parent, Some(parent_dir)));
     let (parent_events, _) = store.read_run_events(parent_dir)?;
     let candidates = extract_candidates(parent, &parent_events);
 
@@ -888,6 +933,7 @@ pub fn execute_confirm(
                     strategy,
                     seed,
                     conflict_sites.clone(),
+                    &effective_policy,
                 );
 
                 let child_rec = execute_single_run(store, adapter, &req)?;
@@ -1065,9 +1111,20 @@ pub fn execute_confirm(
                     )
                 });
                 (ConfirmStatus::Inconclusive, None, fk, fm)
-            } else {
+            } else if passed_a_before_b && passed_b_before_a {
                 benign_count += 1;
                 (ConfirmStatus::Benign, None, None, None)
+            } else {
+                inconclusive_count += 1;
+                (
+                    ConfirmStatus::Inconclusive,
+                    None,
+                    Some("ordering_not_exercised".to_string()),
+                    Some(
+                        "both candidate orderings (A-before-B and B-before-A) did not pass; ordering not exercised"
+                            .to_string(),
+                    ),
+                )
             };
 
         confirmed_candidates.push(ConfirmedCandidate {
@@ -1581,5 +1638,187 @@ esac
             // Ephemeral failing/invalid runs must be cleaned up when not Confirmed.
             assert_eq!(store.list_runs(None, None, 100).unwrap().len(), 1, "mode={mode}");
         }
+    }
+
+    #[test]
+    fn confirm_returns_inconclusive_when_reverse_order_never_exercised_and_forwards_policy() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Debug, PartialEq)]
+        struct SeenReq {
+            target_kind: String,
+            preempt_on: String,
+            port_isolation: bool,
+            port_range_base: Option<u16>,
+            port_range_size: Option<u16>,
+            netns: bool,
+        }
+
+        struct SameOrderOnlyAdapter {
+            seen: Arc<Mutex<Vec<SeenReq>>>,
+        }
+        impl WorkerAdapter for SameOrderOnlyAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.seen.lock().unwrap().push(SeenReq {
+                    target_kind: req.target_kind.clone(),
+                    preempt_on: req.preempt_on.clone(),
+                    port_isolation: req.port_isolation,
+                    port_range_base: req.port_range_base,
+                    port_range_size: req.port_range_size,
+                    netns: req.netns,
+                });
+                // Always writes A-before-B pass (never B-before-A!).
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<'EOF'
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:1","res":"T1","detail":""}
+{"step":2,"t":20,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:10","res":"shared","detail":""}
+{"step":3,"t":30,"tid":"T1","kind":"MEM_READ","op":"read","loc":"App.java:20","res":"shared","detail":""}
+EOF
+echo '{"status":"pass","exitCode":0,"steps":3,"virtualTimeNs":30,"failure":null}' > "$run_dir/.worker_result.json"
+exit 0
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let (parent_id, parent_dir) = store.allocate_run_dir("parent_ord").unwrap();
+        let parent_events = vec![
+            make_ev(0, "T0", EventKind::RunStart, "start", "", "", ""),
+            make_ev(1, "T0", EventKind::ThreadCreate, "spawn", "App.java:1", "T1", ""),
+            make_ev(2, "T0", EventKind::MemWrite, "write", "App.java:10", "shared", ""),
+            make_ev(3, "T1", EventKind::MemRead, "read", "App.java:20", "shared", ""),
+            make_ev(
+                4,
+                "T1",
+                EventKind::Step,
+                "diag.data_race",
+                "App.java:20",
+                "shared",
+                "T1 READ@App.java:20 vs T0 WRITE@App.java:10",
+            ),
+        ];
+        fs::write(
+            parent_dir.join("events.jsonl"),
+            serialize_events(&parent_events).unwrap(),
+        )
+        .unwrap();
+
+        let mut parent_rec = dummy_parent_record(&parent_id, RunStatus::Pass, None);
+        parent_rec.set_target_kind(Some("junit".to_string()));
+        parent_rec.set_preempt_on(Some("shared-op".to_string()));
+        parent_rec.command = vec![
+            "unshare".to_string(),
+            "-rn".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            "exec \"$@\"".to_string(),
+            "_".to_string(),
+            "/usr/bin/java".to_string(),
+        ];
+        store.write_run_record(&parent_dir, &parent_rec).unwrap();
+
+        let wc = serde_json::json!({
+            "runId": parent_id,
+            "runDir": parent_dir.to_string_lossy(),
+            "mode": "run",
+            "strategy": "pct",
+            "seed": 0,
+            "depth": 3,
+            "maxSteps": 200,
+            "timeoutVirtualNs": 1000000000u64,
+            "forkFromStep": null,
+            "parentSchedulePath": null,
+            "parentEventsPath": null,
+            "target": "AppTest#testRace",
+            "targetKind": "junit",
+            "preemptOn": "shared-op",
+            "debug": false,
+            "unmanagedBlockMs": 2000,
+            "portIsolation": true,
+            "portRangeStart": 22000,
+            "portRangeEnd": 22031
+        });
+        fs::write(
+            parent_dir.join(".worker_config.json"),
+            serde_json::to_string_pretty(&wc).unwrap(),
+        )
+        .unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let policy = RecordedLaunchPolicy {
+            netns: false, // Test build_command without requiring Linux unshare binary at runtime.
+            ..load_recorded_launch_policy(&parent_rec, Some(&parent_dir))
+        };
+        assert_eq!(policy.target_kind.as_deref(), Some("junit"));
+        assert_eq!(policy.preempt_on.as_deref(), Some("shared-op"));
+        assert!(policy.port_isolation);
+        assert_eq!(policy.port_range_base, Some(22000));
+        assert_eq!(policy.port_range_size, Some(32));
+
+        let report = execute_confirm_with_policy(
+            &store,
+            &SameOrderOnlyAdapter {
+                seen: Arc::clone(&seen),
+            },
+            &parent_rec,
+            &parent_dir,
+            2,
+            Some(policy),
+        )
+        .unwrap();
+
+        // Only A-before-B ever passed; B-before-A was never observed -> must NOT be Benign!
+        assert_eq!(report.benign_count, 0);
+        assert_eq!(report.inconclusive_count, 1);
+        assert_eq!(report.candidates[0].status, ConfirmStatus::Inconclusive);
+        assert_eq!(
+            report.candidates[0].failure_kind.as_deref(),
+            Some("ordering_not_exercised")
+        );
+
+        let recorded_reqs = seen.lock().unwrap();
+        assert!(!recorded_reqs.is_empty());
+        for r in recorded_reqs.iter() {
+            assert_eq!(r.target_kind, "junit");
+            assert_eq!(r.preempt_on, "shared-op");
+            assert!(r.port_isolation);
+            assert_eq!(r.port_range_base, Some(22000));
+            assert_eq!(r.port_range_size, Some(32));
+        }
+
+        // Direct build_fork_request with netns=true policy forwards netns & no_warm_pool as well.
+        let raw_policy = load_recorded_launch_policy(&parent_rec, Some(&parent_dir));
+        assert!(raw_policy.netns);
+        let fork_req = build_fork_request(
+            &parent_rec,
+            &parent_dir,
+            1,
+            StrategyKind::Conflict,
+            42,
+            Vec::new(),
+            &raw_policy,
+        );
+        assert!(fork_req.netns);
+        assert!(fork_req.no_warm_pool);
+        assert_eq!(fork_req.target_kind, "junit");
+        assert_eq!(fork_req.preempt_on, "shared-op");
+        assert!(fork_req.port_isolation);
+        assert_eq!(fork_req.port_range_base, Some(22000));
+        assert_eq!(fork_req.port_range_size, Some(32));
     }
 }

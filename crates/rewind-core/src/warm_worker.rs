@@ -1410,9 +1410,7 @@ impl WarmWorkerPool {
             false,
         )?;
 
-        if fresh_outcome.record.status == warm_outcome.record.status
-            && fresh_outcome.record.event_hash == warm_outcome.record.event_hash
-        {
+        if crate::evidence::is_replay_equivalent(&warm_outcome.record, &fresh_outcome.record) {
             self.verified_samples.fetch_add(1, Ordering::Relaxed);
 
             // Admit through the shared admission rule on the sampled fresh cold run's evidence
@@ -3517,5 +3515,137 @@ for line in sys.stdin:
             "bounded sync_channel shutdown stalled: {:?}",
             t_drop.elapsed()
         );
+    }
+
+    #[test]
+    fn warm_worker_verification_rejects_empty_trace_unmanaged_and_mismatched_failure() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+
+        // 1. Both warm server and oneshot return empty-trace hash compute_event_hash(b"") ->
+        // must NOT count as verified_sample; must treat as verification mismatch and disable pool!
+        {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let empty_hash = compute_event_hash(b"");
+            let empty_server = format!(
+                r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg["op"] == "ping":
+        print(json.dumps({{"op": "pong"}}), flush=True)
+    elif msg["op"] == "run":
+        print(json.dumps({{"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"eventCount":0,"eventHash":"{empty_hash}","failure":None}}), flush=True)
+    elif msg["op"] == "shutdown":
+        break
+"#
+            );
+            let empty_oneshot = r#"
+import json, os, pathlib
+cfg = json.loads(pathlib.Path(os.environ["REWIND_CONFIG"]).read_text())
+run_dir = pathlib.Path(cfg["runDir"])
+(run_dir / ".worker_result.json").write_text(json.dumps({
+    "status": "pass",
+    "exitCode": 0,
+    "steps": 0,
+    "virtualTimeNs": 0,
+    "failure": None,
+}), encoding="utf-8")
+"#
+            .to_string();
+
+            let adapter = MockWarmAdapter {
+                python: py.clone(),
+                server_script: empty_server,
+                oneshot_script: empty_oneshot,
+                enable_server: true,
+            };
+            let server_cmd = adapter.build_server_command(&sample_req(0)).unwrap().unwrap();
+            let pool = WarmWorkerPool::new(
+                server_cmd,
+                WarmWorkerPoolConfig {
+                    max_workers: 1,
+                    verify_sample_interval: Some(1),
+                    ..WarmWorkerPoolConfig::default()
+                },
+            );
+            let mut req1 = sample_req(1);
+            req1.pass_fast = true;
+            req1.no_cache = true;
+            let _ = pool.execute_run(&store, &adapter, &req1, 1).unwrap();
+            assert_eq!(pool.stats().verified_samples, 0);
+            assert_eq!(pool.stats().verification_mismatches, 1);
+            assert!(pool.is_disabled());
+        }
+
+        // 2. Identical event_hash + status=fail but different FailureFingerprint -> mismatch!
+        {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let ev_text = "{\"step\":0,\"t\":0,\"tid\":\"T0\",\"kind\":\"RUN_START\",\"op\":\"start\",\"loc\":\"\",\"res\":\"\",\"detail\":\"x\"}\n";
+            let shared_hash = compute_event_hash(ev_text.as_bytes());
+            let warm_fail_server = format!(
+                r#"
+import sys, json, pathlib
+ev = {ev_lit}
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg["op"] == "ping":
+        print(json.dumps({{"op": "pong"}}), flush=True)
+    elif msg["op"] == "run":
+        cfg = msg["config"]
+        run_dir = pathlib.Path(cfg["runDir"])
+        (run_dir / "events.jsonl").write_text(ev, encoding="utf-8")
+        print(json.dumps({{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"eventCount":1,"eventHash":"{shared_hash}","failure":{{"kind":"assertion","message":"AssertionError: warm","step":1,"thread":"T0"}}}}), flush=True)
+    elif msg["op"] == "shutdown":
+        break
+"#,
+                ev_lit = serde_json::to_string(ev_text).unwrap(),
+            );
+            let fresh_fail_oneshot = format!(
+                r#"
+import json, os, pathlib
+cfg = json.loads(pathlib.Path(os.environ["REWIND_CONFIG"]).read_text())
+run_dir = pathlib.Path(cfg["runDir"])
+(run_dir / "events.jsonl").write_text({ev_lit}, encoding="utf-8")
+(run_dir / ".worker_result.json").write_text(json.dumps({{
+    "status": "fail",
+    "exitCode": 1,
+    "steps": 1,
+    "virtualTimeNs": 0,
+    "eventCount": 1,
+    "eventHash": "{shared_hash}",
+    "failure": {{"kind": "assertion", "message": "ValueError: cold", "step": 1, "thread": "T0"}},
+}}), encoding="utf-8")
+"#,
+                ev_lit = serde_json::to_string(ev_text).unwrap(),
+            );
+
+            let adapter = MockWarmAdapter {
+                python: py,
+                server_script: warm_fail_server,
+                oneshot_script: fresh_fail_oneshot,
+                enable_server: true,
+            };
+            let server_cmd = adapter.build_server_command(&sample_req(0)).unwrap().unwrap();
+            let pool = WarmWorkerPool::new(
+                server_cmd,
+                WarmWorkerPoolConfig {
+                    max_workers: 1,
+                    verify_sample_interval: None,
+                    verify_non_pass: true,
+                    ..WarmWorkerPoolConfig::default()
+                },
+            );
+            let mut req = sample_req(0);
+            req.no_cache = true;
+            let out = pool.execute_run(&store, &adapter, &req, 0).unwrap();
+            assert_eq!(out.record.failure.as_ref().map(|f| f.message.as_str()), Some("ValueError: cold"));
+            assert_eq!(pool.stats().verified_samples, 0);
+            assert_eq!(pool.stats().verification_mismatches, 1);
+            assert!(pool.is_disabled());
+        }
     }
 }

@@ -13,7 +13,7 @@ use crate::build_snapshot::{
     BuildSnapshotStats,
 };
 use crate::events::{format_event_summary, read_and_validate_events, serialize_events};
-use crate::gradle::{resolve_gradlew, run_gradle_check_build, GradleCheckBuildParams};
+use crate::gradle::{run_gradle_check_build, GradleCheckBuildParams};
 use crate::runner::{
     create_warm_pool_with_options, execute_run_with_optional_warm_pool, execute_single_run,
     keep_probes_enabled, RunMode, RunRequest, WarmWorkerPool, WorkerAdapter,
@@ -595,6 +595,8 @@ pub struct BuildCausalEvidence {
     pub kotlin_fix: String,
     pub groovy_fix: String,
     pub inputs_fix: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub divergent_output_paths: Vec<String>,
     pub pass_output_hashes: BTreeMap<String, String>,
     pub fail_output_hashes: BTreeMap<String, String>,
     pub failure_excerpt: Option<String>,
@@ -646,20 +648,78 @@ pub struct ProofReplayConfig {
     pub first_concurrent_step: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_concurrent_step: Option<u64>,
+    #[serde(default)]
+    pub port_isolation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_range_base: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_range_size: Option<u16>,
+    #[serde(default)]
+    pub netns: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmanaged_block_ms: Option<u64>,
+    #[serde(default)]
+    pub no_warm_pool: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sufficiency_pass_twin: Option<TwinRunSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sufficiency_fail_twin: Option<TwinRunSummary>,
 }
 
+fn infer_target_kind(runtime: RuntimeKind, target: &str, command: &[String]) -> String {
+    let (inner_cmd, _) = crate::runner::strip_netns_command_wrapper(command);
+    match runtime {
+        RuntimeKind::Jvm => {
+            if inner_cmd.iter().any(|c| c == "-Drewind.junit=true") || target.contains('#') {
+                "junit".to_string()
+            } else if !inner_cmd.is_empty() {
+                "main".to_string()
+            } else {
+                String::new()
+            }
+        }
+        RuntimeKind::Python => {
+            if target.contains("::") || target.ends_with(".py") {
+                "pytest".to_string()
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
 impl ProofReplayConfig {
     /// Capture the full replay configuration from a [`RunRequest`] and optional [`RunRecord`].
     pub fn from_request_and_record(req: &RunRequest, rec: Option<&RunRecord>) -> Self {
+        let netns = req.netns
+            || rec.is_some_and(|r| crate::runner::strip_netns_command_wrapper(&r.command).1);
+        let perturbations = req.perturbations.clone();
+        let target_kind = (!req.target_kind.trim().is_empty())
+            .then(|| req.target_kind.clone())
+            .or_else(|| {
+                rec.and_then(|r| r.target_kind())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| {
+                let cmd = rec.map(|r| r.command.as_slice()).unwrap_or(&[]);
+                infer_target_kind(req.runtime, &req.target, cmd)
+            });
+        let preempt_on = (!req.preempt_on.trim().is_empty())
+            .then(|| req.preempt_on.clone())
+            .or_else(|| {
+                rec.and_then(|r| r.preempt_on())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
         Self {
             runtime: req.runtime,
             target: req.target.clone(),
-            target_kind: req.target_kind.clone(),
-            preempt_on: req.preempt_on.clone(),
+            target_kind,
+            preempt_on,
             command: rec.map(|r| r.command.clone()).unwrap_or_default(),
             inputs_hash: req.inputs_hash.clone(),
             runtime_version: req.runtime_version.clone(),
@@ -675,7 +735,7 @@ impl ProofReplayConfig {
             detect_external_io: req.detect_external_io,
             fail_on_external_io: req.fail_on_external_io,
             fault_inject: req.fault_inject.clone(),
-            perturbations: req.perturbations.clone(),
+            perturbations,
             pct_horizon: req
                 .pct_horizon
                 .or_else(|| rec.and_then(|r| r.perturbations.calibration.pct_horizon)),
@@ -686,12 +746,40 @@ impl ProofReplayConfig {
             last_concurrent_step: req
                 .last_concurrent_step
                 .or_else(|| rec.and_then(|r| r.perturbations.calibration.last_concurrent_step)),
+            port_isolation: req.port_isolation,
+            port_range_base: req.port_range_base,
+            port_range_size: req.port_range_size,
+            netns,
+            wall_timeout_ms: (req.wall_timeout_ms > 0).then_some(req.wall_timeout_ms),
+            unmanaged_block_ms: (req.unmanaged_block_ms > 0).then_some(req.unmanaged_block_ms),
+            no_warm_pool: req.no_warm_pool || netns,
             sufficiency_pass_twin: None,
             sufficiency_fail_twin: None,
         }
     }
 
     fn to_run_request(&self, target: String, seed: u64) -> RunRequest {
+        let netns = self.netns || crate::runner::strip_netns_command_wrapper(&self.command).1;
+        let target_kind = (!self.target_kind.trim().is_empty())
+            .then(|| self.target_kind.clone())
+            .or_else(|| {
+                self.perturbations
+                    .target_kind
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| infer_target_kind(self.runtime, &target, &self.command));
+        let preempt_on = (!self.preempt_on.trim().is_empty())
+            .then(|| self.preempt_on.clone())
+            .or_else(|| {
+                self.perturbations
+                    .preempt_on
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
         RunRequest {
             runtime: self.runtime,
             target,
@@ -704,9 +792,9 @@ impl ProofReplayConfig {
             debug: false,
             inputs_hash: self.inputs_hash.clone(),
             runtime_version: self.runtime_version.clone(),
-            unmanaged_block_ms: 2000,
-            target_kind: self.target_kind.clone(),
-            preempt_on: self.preempt_on.clone(),
+            unmanaged_block_ms: self.unmanaged_block_ms.unwrap_or(2000),
+            target_kind,
+            preempt_on,
             detect_external_io: self.detect_external_io,
             fail_on_external_io: self.fail_on_external_io,
             fault_inject: self.fault_inject.clone(),
@@ -743,16 +831,16 @@ impl ProofReplayConfig {
                 .or(self.perturbations.calibration.last_concurrent_step),
             pass_fast: false,
             no_cache: true,
-            wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+            wall_timeout_ms: self.wall_timeout_ms.unwrap_or(DEFAULT_WALL_TIMEOUT_MS),
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
-            port_isolation: false,
-            port_range_base: None,
-            port_range_size: None,
-            netns: false,
+            port_isolation: self.port_isolation,
+            port_range_base: self.port_range_base,
+            port_range_size: self.port_range_size,
+            netns,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
-            no_warm_pool: false,
+            no_warm_pool: self.no_warm_pool || netns,
         }
     }
 }
@@ -917,6 +1005,12 @@ impl CausalProof {
             matched_signature: None,
             perturbations: {
                 let mut p = rc.perturbations.clone();
+                if p.target_kind.is_none() && !rc.target_kind.trim().is_empty() {
+                    p.target_kind = Some(rc.target_kind.clone());
+                }
+                if p.preempt_on.is_none() && !rc.preempt_on.trim().is_empty() {
+                    p.preempt_on = Some(rc.preempt_on.clone());
+                }
                 if let Some(h) = rc.pct_horizon {
                     p.calibration.pct_horizon = Some(h);
                 }
@@ -959,27 +1053,152 @@ impl CausalProof {
     }
 }
 
-fn apply_replay_calibration_to_request(req: &mut RunRequest, rc: Option<&ProofReplayConfig>) {
-    let Some(rc) = rc else {
-        return;
-    };
-    if req.pct_horizon.is_none() {
-        req.pct_horizon = rc
-            .pct_horizon
-            .or(rc.perturbations.calibration.pct_horizon);
+fn apply_replay_policy_to_request(
+    req: &mut RunRequest,
+    rec: Option<&RunRecord>,
+    rc: Option<&ProofReplayConfig>,
+    tmpl: Option<&RunRequest>,
+) {
+    if let Some(rc) = rc {
+        if req.pct_horizon.is_none() {
+            req.pct_horizon = rc
+                .pct_horizon
+                .or(rc.perturbations.calibration.pct_horizon);
+        }
+        if req.conflict_sites.is_empty() && !rc.conflict_sites.is_empty() {
+            req.conflict_sites = rc.conflict_sites.clone();
+        }
+        if req.first_concurrent_step.is_none() {
+            req.first_concurrent_step = rc
+                .first_concurrent_step
+                .or(rc.perturbations.calibration.first_concurrent_step);
+        }
+        if req.last_concurrent_step.is_none() {
+            req.last_concurrent_step = rc
+                .last_concurrent_step
+                .or(rc.perturbations.calibration.last_concurrent_step);
+        }
+        if req.target_kind.trim().is_empty() {
+            let kind = (!rc.target_kind.trim().is_empty())
+                .then(|| rc.target_kind.clone())
+                .or_else(|| {
+                    rc.perturbations
+                        .target_kind
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| infer_target_kind(req.runtime, &req.target, &rc.command));
+            if !kind.is_empty() {
+                req.target_kind = kind;
+            }
+        }
+        if req.preempt_on.trim().is_empty() {
+            if let Some(po) = (!rc.preempt_on.trim().is_empty())
+                .then(|| rc.preempt_on.clone())
+                .or_else(|| {
+                    rc.perturbations
+                        .preempt_on
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                })
+            {
+                req.preempt_on = po;
+            }
+        }
+        if rc.port_isolation {
+            req.port_isolation = true;
+        }
+        if req.port_range_base.is_none() {
+            req.port_range_base = rc.port_range_base;
+        }
+        if req.port_range_size.is_none() {
+            req.port_range_size = rc.port_range_size;
+        }
+        if rc.netns || crate::runner::strip_netns_command_wrapper(&rc.command).1 {
+            req.netns = true;
+            req.no_warm_pool = true;
+        }
+        if let Some(wt) = rc.wall_timeout_ms {
+            if req.wall_timeout_ms == DEFAULT_WALL_TIMEOUT_MS || req.wall_timeout_ms == 0 {
+                req.wall_timeout_ms = wt;
+            }
+        }
+        if let Some(ub) = rc.unmanaged_block_ms {
+            if req.unmanaged_block_ms == 2000 || req.unmanaged_block_ms == 0 {
+                req.unmanaged_block_ms = ub;
+            }
+        }
+        if rc.no_warm_pool {
+            req.no_warm_pool = true;
+        }
     }
-    if req.conflict_sites.is_empty() && !rc.conflict_sites.is_empty() {
-        req.conflict_sites = rc.conflict_sites.clone();
+    if let Some(rec) = rec {
+        if req.target_kind.trim().is_empty() {
+            if let Some(kind) = rec.target_kind().filter(|s| !s.trim().is_empty()) {
+                req.target_kind = kind.to_string();
+            }
+        }
+        if req.preempt_on.trim().is_empty() {
+            if let Some(po) = rec.preempt_on().filter(|s| !s.trim().is_empty()) {
+                req.preempt_on = po.to_string();
+            }
+        }
+        if crate::runner::strip_netns_command_wrapper(&rec.command).1 {
+            req.netns = true;
+            req.no_warm_pool = true;
+        }
     }
-    if req.first_concurrent_step.is_none() {
-        req.first_concurrent_step = rc
-            .first_concurrent_step
-            .or(rc.perturbations.calibration.first_concurrent_step);
+    if let Some(t) = tmpl {
+        if req.target_kind.trim().is_empty() && !t.target_kind.trim().is_empty() {
+            req.target_kind = t.target_kind.clone();
+        }
+        if req.preempt_on.trim().is_empty() && !t.preempt_on.trim().is_empty() {
+            req.preempt_on = t.preempt_on.clone();
+        }
+        if t.port_isolation {
+            req.port_isolation = true;
+        }
+        if req.port_range_base.is_none() {
+            req.port_range_base = t.port_range_base;
+        }
+        if req.port_range_size.is_none() {
+            req.port_range_size = t.port_range_size;
+        }
+        if t.netns {
+            req.netns = true;
+            req.no_warm_pool = true;
+        }
+        if (req.wall_timeout_ms == DEFAULT_WALL_TIMEOUT_MS || req.wall_timeout_ms == 0)
+            && t.wall_timeout_ms > 0
+        {
+            req.wall_timeout_ms = t.wall_timeout_ms;
+        }
+        if (req.unmanaged_block_ms == 2000 || req.unmanaged_block_ms == 0)
+            && t.unmanaged_block_ms > 0
+        {
+            req.unmanaged_block_ms = t.unmanaged_block_ms;
+        }
+        if t.no_warm_pool {
+            req.no_warm_pool = true;
+        }
+        if req.pct_horizon.is_none() {
+            req.pct_horizon = t.pct_horizon;
+        }
+        if req.conflict_sites.is_empty() && !t.conflict_sites.is_empty() {
+            req.conflict_sites = t.conflict_sites.clone();
+        }
+        if req.first_concurrent_step.is_none() {
+            req.first_concurrent_step = t.first_concurrent_step;
+        }
+        if req.last_concurrent_step.is_none() {
+            req.last_concurrent_step = t.last_concurrent_step;
+        }
     }
-    if req.last_concurrent_step.is_none() {
-        req.last_concurrent_step = rc
-            .last_concurrent_step
-            .or(rc.perturbations.calibration.last_concurrent_step);
+    if req.target_kind.trim().is_empty() {
+        let cmd = rc.map(|c| c.command.as_slice()).unwrap_or(&[]);
+        req.target_kind = infer_target_kind(req.runtime, &req.target, cmd);
     }
 }
 
@@ -1349,12 +1568,6 @@ fn effective_fail_record(rec: &RunRecord, cfg: &ProveConfig) -> RunRecord {
     out
 }
 
-fn read_worker_config_for_dir(run_dir: Option<&Path>) -> Option<crate::schema::WorkerConfig> {
-    let dir = run_dir?;
-    let raw = fs::read_to_string(dir.join(".worker_config.json")).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
 fn build_request_from_record(rec: &RunRecord, cfg: &ProveConfig) -> RunRequest {
     build_request_from_record_with_dir(rec, cfg, None)
 }
@@ -1366,34 +1579,40 @@ fn build_request_from_record_with_dir(
 ) -> RunRequest {
     let tmpl = cfg.template_req.as_ref();
     let effective_rec = effective_fail_record(rec, cfg);
-    let wc = read_worker_config_for_dir(run_dir);
-    let cal = &effective_rec.perturbations.calibration;
+    let policy = crate::runner::load_recorded_launch_policy(&effective_rec, run_dir);
     let pct_horizon = tmpl
         .and_then(|t| t.pct_horizon)
-        .or_else(|| wc.as_ref().and_then(|w| w.pct_horizon))
-        .or(cal.pct_horizon);
+        .or(policy.pct_horizon);
     let conflict_sites = if let Some(sites) = tmpl
         .map(|t| &t.conflict_sites)
         .filter(|s| !s.is_empty())
     {
         sites.clone()
-    } else if let Some(sites) = wc
-        .as_ref()
-        .map(|w| &w.conflict_sites)
-        .filter(|s| !s.is_empty())
-    {
-        sites.clone()
+    } else if !policy.conflict_sites.is_empty() {
+        policy.conflict_sites.clone()
     } else {
         Vec::new()
     };
     let first_concurrent_step = tmpl
         .and_then(|t| t.first_concurrent_step)
-        .or_else(|| wc.as_ref().and_then(|w| w.first_concurrent_step))
-        .or(cal.first_concurrent_step);
+        .or(policy.first_concurrent_step);
     let last_concurrent_step = tmpl
         .and_then(|t| t.last_concurrent_step)
-        .or_else(|| wc.as_ref().and_then(|w| w.last_concurrent_step))
-        .or(cal.last_concurrent_step);
+        .or(policy.last_concurrent_step);
+    let target_kind = tmpl
+        .map(|t| t.target_kind.clone())
+        .filter(|s| !s.is_empty())
+        .or(policy.target_kind)
+        .unwrap_or_else(|| infer_target_kind(rec.runtime, &rec.target, &effective_rec.command));
+    let preempt_on = tmpl
+        .map(|t| t.preempt_on.clone())
+        .filter(|s| !s.is_empty())
+        .or(policy.preempt_on)
+        .unwrap_or_default();
+    let port_isolation = tmpl.map_or(policy.port_isolation, |t| {
+        t.port_isolation || policy.port_isolation
+    });
+    let netns = tmpl.map_or(policy.netns, |t| t.netns || policy.netns);
     RunRequest {
         runtime: rec.runtime,
         target: rec.target.clone(),
@@ -1406,29 +1625,12 @@ fn build_request_from_record_with_dir(
         debug: cfg.debug || tmpl.is_some_and(|t| t.debug),
         inputs_hash: rec.inputs_hash.clone(),
         runtime_version: rec.runtime_version.clone(),
-        unmanaged_block_ms: tmpl.map_or(2000, |t| t.unmanaged_block_ms),
-        target_kind: tmpl
-            .map(|t| t.target_kind.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| match rec.runtime {
-                RuntimeKind::Jvm => {
-                    if rec.command.iter().any(|c| c == "-Drewind.junit=true")
-                        || rec.target.contains('#')
-                    {
-                        "junit".to_string()
-                    } else {
-                        "main".to_string()
-                    }
-                }
-                RuntimeKind::Python => {
-                    if rec.target.contains("::") || rec.target.ends_with(".py") {
-                        "pytest".to_string()
-                    } else {
-                        String::new()
-                    }
-                }
-            }),
-        preempt_on: tmpl.map(|t| t.preempt_on.clone()).unwrap_or_default(),
+        unmanaged_block_ms: tmpl
+            .map(|t| t.unmanaged_block_ms)
+            .or(policy.unmanaged_block_ms)
+            .unwrap_or(2000),
+        target_kind,
+        preempt_on,
         detect_external_io: rec.detect_external_io,
         fail_on_external_io: rec.fail_on_external_io,
         fault_inject: rec.fault_inject.clone(),
@@ -1463,16 +1665,23 @@ fn build_request_from_record_with_dir(
         forced_step: None,
         forced_tid: None,
         record_branch_points: false,
-        port_isolation: tmpl.is_some_and(|t| t.port_isolation),
-        port_range_base: tmpl.and_then(|t| t.port_range_base),
-        port_range_size: tmpl.and_then(|t| t.port_range_size),
-        netns: tmpl.is_some_and(|t| t.netns),
+        port_isolation,
+        port_range_base: tmpl
+            .and_then(|t| t.port_range_base)
+            .or(policy.port_range_base),
+        port_range_size: tmpl
+            .and_then(|t| t.port_range_size)
+            .or(policy.port_range_size),
+        netns,
         snapshot: if cfg.snapshot != crate::snapshot::SnapshotRunConfig::default() {
             cfg.snapshot.clone()
         } else {
             tmpl.map(|t| t.snapshot.clone()).unwrap_or_default()
         },
-        no_warm_pool: cfg.no_warm_pool || tmpl.is_some_and(|t| t.no_warm_pool),
+        no_warm_pool: cfg.no_warm_pool
+            || tmpl.is_some_and(|t| t.no_warm_pool)
+            || policy.no_warm_pool
+            || netns,
     }
 }
 
@@ -1488,42 +1697,7 @@ fn read_events_or_empty(run_dir: &Path) -> Result<Vec<CanonicalEvent>> {
 /// means: no divergence, the same status, the same NON-EMPTY event hash (two empty traces prove
 /// nothing) and, for a failing run, the same failure identity.
 fn replay_mismatch(original: &RunRecord, replay: &RunRecord) -> Option<String> {
-    if replay.status == RunStatus::Divergence {
-        let why = replay
-            .failure
-            .as_ref()
-            .map(|f| f.message.as_str())
-            .unwrap_or("replay divergence");
-        return Some(format!("the replay diverged ({why})"));
-    }
-    if replay.status != original.status {
-        return Some(format!(
-            "the replay ended with status {} instead of {}",
-            replay.status, original.status
-        ));
-    }
-    let empty_trace = crate::events::compute_event_hash(b"");
-    if original.event_hash.trim().is_empty() || original.event_hash == empty_trace {
-        return Some("the original run has no recorded trace (empty event hash)".to_string());
-    }
-    if replay.event_hash != original.event_hash {
-        return Some(format!(
-            "the replay's event hash {:?} differs from the original's {:?}",
-            replay.event_hash, original.event_hash
-        ));
-    }
-    let same_failure = match (
-        crate::evidence::FailureFingerprint::of(replay),
-        crate::evidence::FailureFingerprint::of(original),
-    ) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.matches(&b),
-        _ => false,
-    };
-    if !same_failure {
-        return Some("the replay failed with a different failure identity".to_string());
-    }
-    None
+    crate::evidence::replay_equivalence_mismatch(original, replay)
 }
 
 fn replay_run_and_verify(
@@ -1586,6 +1760,7 @@ fn replay_run_and_verify_counted(
     Ok(identical)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_branch_points_file(path: &Path) -> Result<Vec<BranchPoint>> {
     Ok(read_branch_points_manifest(path)?.points)
 }
@@ -5021,6 +5196,7 @@ where
                         inputs_fix: String::new(),
                         pass_output_hashes: BTreeMap::new(),
                         fail_output_hashes: recheck_b.output_hashes,
+                        divergent_output_paths: Vec::new(),
                         failure_excerpt: (!recheck_b.excerpt.trim().is_empty())
                             .then(|| recheck_b.excerpt.trim().to_string())
                             .or(report.failure_excerpt),
@@ -5207,12 +5383,13 @@ where
                 .or(report.failure_excerpt);
             let inputs_fix =
                 format!("tasks.named(\"{task_b}\") {{ inputs.files(tasks.named(\"{task_a}\")) }}");
-            let shared_resource = if !p1.output_hashes.is_empty() && f1.output_hashes != p1.output_hashes {
-                p1.output_hashes
-                    .keys()
-                    .find(|k| f1.output_hashes.get(*k) != p1.output_hashes.get(*k))
-                    .cloned()
-                    .unwrap_or_else(|| "gradle-task-graph".to_string())
+            let divergent_output_paths = if f1.passed {
+                crate::bisect_tasks::divergent_output_paths(&p1.output_hashes, &f1.output_hashes)
+            } else {
+                Vec::new()
+            };
+            let shared_resource = if let Some(first_div) = divergent_output_paths.first() {
+                first_div.clone()
             } else {
                 "gradle-task-graph".to_string()
             };
@@ -5279,6 +5456,7 @@ where
                     inputs_fix,
                     pass_output_hashes: p1.output_hashes,
                     fail_output_hashes: f1.output_hashes,
+                    divergent_output_paths,
                     failure_excerpt,
                 }),
                 probes_executed: probes,
@@ -5551,7 +5729,7 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
     let project_dir = fs::canonicalize(raw_dir).with_context(|| {
         format!("failed to canonicalize project_dir '{}'", raw_dir.display())
     })?;
-    let gradlew = resolve_gradlew(&project_dir)?;
+    let gradlew = validate_real_gradle_project_dir(&project_dir)?;
 
     let effective_out = cfg.out_path.clone().or_else(|| {
         project_dir
@@ -5817,10 +5995,95 @@ pub fn prove_auto(
     Ok(proof)
 }
 
+#[derive(Debug)]
+struct UnreconstructiblePolicyError(String);
+
+impl UnreconstructiblePolicyError {
+    fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into())
+    }
+}
+
+impl fmt::Display for UnreconstructiblePolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnreconstructiblePolicyError {}
+
+fn validate_reconstructed_policy(
+    req: &RunRequest,
+    has_store_record: bool,
+    rc: Option<&ProofReplayConfig>,
+    tmpl: Option<&RunRequest>,
+) -> std::result::Result<(), UnreconstructiblePolicyError> {
+    if req.target.trim().is_empty() {
+        return Err(UnreconstructiblePolicyError::new(
+            "proof has no target; original execution policy cannot be reconstructed",
+        ));
+    }
+    if req.max_steps == 0 || req.timeout_virtual_ns == 0 || req.wall_timeout_ms == 0 {
+        return Err(UnreconstructiblePolicyError::new(
+            "proof execution bounds (max_steps, timeout_virtual_ns, or wall_timeout_ms) are missing or zero",
+        ));
+    }
+    if rc.is_some_and(|c| c.wall_timeout_ms == Some(0)) {
+        return Err(UnreconstructiblePolicyError::new(
+            "proof replayConfig specifies wallTimeoutMs=0",
+        ));
+    }
+    if req.port_isolation || req.port_range_base.is_some() || req.port_range_size.is_some() {
+        crate::runner::compute_port_range_for_attempt(
+            req.port_range_base,
+            req.port_range_size,
+            0,
+        )
+        .map_err(|e| {
+            UnreconstructiblePolicyError::new(format!(
+                "invalid port isolation configuration in proof replayConfig: {e:#}"
+            ))
+        })?;
+    }
+    if !has_store_record && rc.is_none() && tmpl.is_none() {
+        return Err(UnreconstructiblePolicyError::new(
+            "proof has neither stored run records nor embedded replayConfig; original execution policy cannot be reconstructed",
+        ));
+    }
+    if !has_store_record
+        && tmpl.is_none()
+        && req.runtime == RuntimeKind::Jvm
+        && req.target_kind.trim().is_empty()
+    {
+        return Err(UnreconstructiblePolicyError::new(
+            "JVM proof target_kind is missing and cannot be reconstructed",
+        ));
+    }
+    if !has_store_record
+        && tmpl.is_none()
+        && rc.is_some_and(|c| c.target_kind.trim().is_empty())
+        && req.target_kind.trim().is_empty()
+    {
+        return Err(UnreconstructiblePolicyError::new(
+            "proof replayConfig is missing target_kind and it cannot be inferred from target/command",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn fallback_request_for_proof(
     store: Option<&RunStore>,
     proof: &CausalProof,
 ) -> Result<RunRequest> {
+    Ok(fallback_request_for_proof_with_template(store, proof, None)?)
+}
+
+fn fallback_request_for_proof_with_template(
+    store: Option<&RunStore>,
+    proof: &CausalProof,
+    template_req: Option<&RunRequest>,
+) -> std::result::Result<RunRequest, UnreconstructiblePolicyError> {
     if let Some(store) = store {
         for candidate_id in [
             proof.original_run_id.as_deref(),
@@ -5831,15 +6094,25 @@ fn fallback_request_for_proof(
         .flatten()
         {
             if let Ok((rec, run_dir)) = store.read_run_record(candidate_id) {
-                let mut req = build_request_from_record_with_dir(
-                    &rec,
-                    &ProveConfig::default(),
-                    Some(&run_dir),
+                let mut prove_cfg = ProveConfig::default();
+                prove_cfg.template_req = template_req.cloned();
+                let mut req =
+                    build_request_from_record_with_dir(&rec, &prove_cfg, Some(&run_dir));
+                apply_replay_policy_to_request(
+                    &mut req,
+                    Some(&rec),
+                    proof.replay_config.as_ref(),
+                    template_req,
                 );
-                apply_replay_calibration_to_request(&mut req, proof.replay_config.as_ref());
                 if let Some(seed) = proof.seed {
                     req.seed = seed;
                 }
+                validate_reconstructed_policy(
+                    &req,
+                    true,
+                    proof.replay_config.as_ref(),
+                    template_req,
+                )?;
                 return Ok(req);
             }
         }
@@ -5849,61 +6122,36 @@ fn fallback_request_for_proof(
         let target = proof
             .replay_target
             .clone()
-            .or_else(|| (!rc.target.is_empty()).then(|| rc.target.clone()))
+            .or_else(|| (!rc.target.trim().is_empty()).then(|| rc.target.clone()))
             .or_else(|| proof.target.clone())
-            .context("proof replayConfig has no target for verification")?;
-        return Ok(rc.to_run_request(target, proof.seed.unwrap_or(rc.seed)));
+            .ok_or_else(|| {
+                UnreconstructiblePolicyError::new(
+                    "proof replayConfig has no target for verification",
+                )
+            })?;
+        let mut req = rc.to_run_request(target, proof.seed.unwrap_or(rc.seed));
+        apply_replay_policy_to_request(&mut req, None, Some(rc), template_req);
+        validate_reconstructed_policy(&req, false, Some(rc), template_req)?;
+        return Ok(req);
     }
 
-    let target = proof
-        .replay_target
-        .clone()
-        .or_else(|| proof.target.clone())
-        .context("proof has neither store records nor target for verification")?;
-    Ok(RunRequest {
-        runtime: RuntimeKind::Python,
-        target_kind: if target.contains("::") || target.ends_with(".py") {
-            "pytest".into()
-        } else {
-            String::new()
-        },
-        target,
-        mode: RunMode::Check,
-        strategy: StrategyKind::Pct,
-        seed: proof.seed.unwrap_or(0),
-        depth: 3,
-        max_steps: 100_000,
-        timeout_virtual_ns: 30_000_000_000,
-        debug: false,
-        inputs_hash: String::new(),
-        runtime_version: String::new(),
-        unmanaged_block_ms: 2000,
-        preempt_on: String::new(),
-        detect_external_io: false,
-        fail_on_external_io: false,
-        fault_inject: Vec::new(),
-        granularity: "full".to_string(),
-        virtual_cpus: DEFAULT_VIRTUAL_CPUS,
-        timezone: DEFAULT_TIMEZONE.to_string(),
-        locale: DEFAULT_LOCALE.to_string(),
-        perturbations: PerturbationConfig::default(),
-        pct_horizon: None,
-        conflict_sites: Vec::new(),
-        first_concurrent_step: None,
-        last_concurrent_step: None,
-        pass_fast: false,
-        no_cache: true,
-        wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
-        forced_step: None,
-        forced_tid: None,
-        record_branch_points: false,
-        port_isolation: false,
-        port_range_base: None,
-        port_range_size: None,
-        netns: false,
-        snapshot: crate::snapshot::SnapshotRunConfig::default(),
-        no_warm_pool: false,
-    })
+    if let Some(tmpl) = template_req {
+        let mut req = tmpl.clone();
+        if req.target.trim().is_empty() {
+            if let Some(target) = proof.replay_target.clone().or_else(|| proof.target.clone()) {
+                req.target = target;
+            }
+        }
+        if let Some(seed) = proof.seed {
+            req.seed = seed;
+        }
+        validate_reconstructed_policy(&req, false, None, template_req)?;
+        return Ok(req);
+    }
+
+    Err(UnreconstructiblePolicyError::new(
+        "proof has neither store records nor embedded replayConfig; original execution policy cannot be reconstructed",
+    ))
 }
 
 fn parse_fault_rule_for_factor(raw: &str) -> Option<crate::fault_spec::FaultRule> {
@@ -5912,108 +6160,229 @@ fn parse_fault_rule_for_factor(raw: &str) -> Option<crate::fault_spec::FaultRule
         .or_else(|| serde_json::from_str::<crate::fault_spec::FaultRule>(raw).ok())
 }
 
-fn apply_factor_value(req: &mut RunRequest, factor: &FactorIntervention, is_fail: bool) -> Vec<(String, String)> {
+fn parse_strict_bool(val: &str, name: &str) -> std::result::Result<bool, String> {
+    match val {
+        "true" => Ok(true),
+        "false" | "none" => Ok(false),
+        _ => Err(format!(
+            "invalid boolean value '{val}' for perturbation factor '{name}' (expected 'true' or 'false')"
+        )),
+    }
+}
+
+fn apply_factor_value(
+    req: &mut RunRequest,
+    factor: &FactorIntervention,
+    is_fail: bool,
+) -> std::result::Result<Vec<(String, String)>, String> {
     let val = if is_fail {
         &factor.fail_value
     } else {
         &factor.pass_value
     };
     let mut env_vars = Vec::new();
-    if factor.kind == "perturbation" {
-        let enabled = val != "false" && val != "none";
-        let pert = match factor.name.as_str() {
-            "clockChaos" => Some(ActivePerturbation::ClockChaos),
-            "clockEpoch" => ClockEpoch::from_str_name(val).map(ActivePerturbation::ClockEpoch),
-            "listdirShuffle" => Some(ActivePerturbation::ListdirShuffle),
-            "hermeticFs" => Some(ActivePerturbation::HermeticFs),
-            "failOnUnhermeticFs" => Some(ActivePerturbation::FailOnUnhermeticFs),
-            "scrubEnv" => Some(ActivePerturbation::ScrubEnv),
-            "gcChaos" => Some(ActivePerturbation::GcChaos),
-            "testOrderSeed" => val.parse::<u64>().ok().map(ActivePerturbation::TestOrderSeed),
-            "checkStateLeak" => Some(ActivePerturbation::CheckStateLeak),
-            "detectSubprocess" => Some(ActivePerturbation::DetectSubprocess),
-            "detectLockCycles" => Some(ActivePerturbation::DetectLockCycles),
-            "detectRaces" => Some(ActivePerturbation::DetectRaces),
-            "checkResourceLeaks" => Some(ActivePerturbation::CheckResourceLeaks),
-            "cancelChaos" => Some(ActivePerturbation::CancelChaos),
-            "seedEntropy" => Some(ActivePerturbation::SeedEntropy),
-            "spuriousWakeups" => Some(ActivePerturbation::SpuriousWakeups),
-            "staleReads" => Some(ActivePerturbation::StaleReads),
-            "timeoutChaos" => Some(ActivePerturbation::TimeoutChaos),
-            "interruptChaos" => Some(ActivePerturbation::InterruptChaos),
-            "collectionShuffle" => Some(ActivePerturbation::CollectionShuffle),
-            "checkStaticMutation" => Some(ActivePerturbation::CheckStaticMutation),
-            "detectPortLeaks" => Some(ActivePerturbation::DetectPortLeaks),
-            "detectCheckThenAct" => Some(ActivePerturbation::DetectCheckThenAct),
-            "detectFragileAsserts" => Some(ActivePerturbation::DetectFragileAsserts),
-            "shuffleClasspath" => Some(ActivePerturbation::ShuffleClasspath),
-            "stepCostNs" => val.parse::<u64>().ok().map(ActivePerturbation::StepCostNs),
-            "sleepJitterPct" => val.parse::<u32>().ok().map(ActivePerturbation::SleepJitterPct),
-            "failOnUnmanaged" => Some(ActivePerturbation::FailOnUnmanaged),
-            "failOnExternalIo" => Some(ActivePerturbation::FailOnExternalIo),
-            "faultInject" => Some(ActivePerturbation::FaultInject(factor.fail_value.clone())),
-            "unmanagedPolicy" => crate::schema::UnmanagedPolicy::from_str_name(val)
-                .map(ActivePerturbation::UnmanagedPolicy),
-            "executorDescriptors" => {
-                enabled.then(|| ActivePerturbation::ExecutorDescriptors(val.clone()))
+    match factor.kind.as_str() {
+        "perturbation" => {
+            let is_disable = val == "false" || val == "none";
+            let name = factor.name.as_str();
+            let bool_pert = match name {
+                "clockChaos" => Some(ActivePerturbation::ClockChaos),
+                "listdirShuffle" => Some(ActivePerturbation::ListdirShuffle),
+                "hermeticFs" => Some(ActivePerturbation::HermeticFs),
+                "failOnUnhermeticFs" => Some(ActivePerturbation::FailOnUnhermeticFs),
+                "scrubEnv" => Some(ActivePerturbation::ScrubEnv),
+                "gcChaos" => Some(ActivePerturbation::GcChaos),
+                "checkStateLeak" => Some(ActivePerturbation::CheckStateLeak),
+                "detectSubprocess" => Some(ActivePerturbation::DetectSubprocess),
+                "detectLockCycles" => Some(ActivePerturbation::DetectLockCycles),
+                "detectRaces" => Some(ActivePerturbation::DetectRaces),
+                "checkResourceLeaks" => Some(ActivePerturbation::CheckResourceLeaks),
+                "cancelChaos" => Some(ActivePerturbation::CancelChaos),
+                "seedEntropy" => Some(ActivePerturbation::SeedEntropy),
+                "spuriousWakeups" => Some(ActivePerturbation::SpuriousWakeups),
+                "staleReads" => Some(ActivePerturbation::StaleReads),
+                "timeoutChaos" => Some(ActivePerturbation::TimeoutChaos),
+                "interruptChaos" => Some(ActivePerturbation::InterruptChaos),
+                "collectionShuffle" => Some(ActivePerturbation::CollectionShuffle),
+                "checkStaticMutation" => Some(ActivePerturbation::CheckStaticMutation),
+                "detectPortLeaks" => Some(ActivePerturbation::DetectPortLeaks),
+                "detectCheckThenAct" => Some(ActivePerturbation::DetectCheckThenAct),
+                "detectFragileAsserts" => Some(ActivePerturbation::DetectFragileAsserts),
+                "shuffleClasspath" => Some(ActivePerturbation::ShuffleClasspath),
+                "failOnUnmanaged" => Some(ActivePerturbation::FailOnUnmanaged),
+                "failOnExternalIo" => Some(ActivePerturbation::FailOnExternalIo),
+                "sqlRowShuffle" => Some(ActivePerturbation::SqlRowShuffle),
+                "detectFsCaseMismatch" => Some(ActivePerturbation::DetectFsCaseMismatch),
+                "checkObstructionFreedom" => Some(ActivePerturbation::CheckObstructionFreedom),
+                "tzChaos" => Some(ActivePerturbation::TzChaos),
+                "localeChaos" => Some(ActivePerturbation::LocaleChaos),
+                "fsChaos" => Some(ActivePerturbation::FsChaos),
+                "dnsChaos" => Some(ActivePerturbation::DnsChaos),
+                "netRecord" => Some(ActivePerturbation::NetRecord),
+                "netReplay" => Some(ActivePerturbation::NetReplay),
+                "propagateChildren" => Some(ActivePerturbation::PropagateChildren),
+                _ => None,
+            };
+            if let Some(p) = bool_pert {
+                let enabled = parse_strict_bool(val, name)?;
+                p.set_enabled(req, enabled);
+                return Ok(env_vars);
             }
-            "queueDelayMaxMs" => val.parse::<u64>().ok().map(ActivePerturbation::QueueDelayMaxMs),
-            "faultSpecs" => parse_fault_rule_for_factor(&factor.fail_value)
-                .map(ActivePerturbation::FaultSpec),
-            "sqlRowShuffle" => Some(ActivePerturbation::SqlRowShuffle),
-            "detectFsCaseMismatch" => Some(ActivePerturbation::DetectFsCaseMismatch),
-            "checkObstructionFreedom" => Some(ActivePerturbation::CheckObstructionFreedom),
-            "tzChaos" => Some(ActivePerturbation::TzChaos),
-            "localeChaos" => Some(ActivePerturbation::LocaleChaos),
-            "fsChaos" => Some(ActivePerturbation::FsChaos),
-            "dnsChaos" => Some(ActivePerturbation::DnsChaos),
-            "netRecord" => Some(ActivePerturbation::NetRecord),
-            "netReplay" => Some(ActivePerturbation::NetReplay),
-            "propagateChildren" => Some(ActivePerturbation::PropagateChildren),
-            "sleepScaleFactor" => {
-                enabled.then(|| ActivePerturbation::SleepScaleFactor(val.clone()))
-            }
-            "sleepScaleSite" => {
-                enabled.then(|| ActivePerturbation::SleepScaleSite(val.clone()))
-            }
-            _ => None,
-        };
-        if let Some(p) = pert {
-            p.set_enabled(req, enabled);
-        } else if !enabled {
-            // Resetting option fields when pass_value is "none".
-            match factor.name.as_str() {
-                "clockEpoch" => req.perturbations.clock_epoch = None,
-                "testOrderSeed" => req.perturbations.test_order_seed = None,
-                "stepCostNs" => req.perturbations.step_cost_ns = None,
-                "sleepJitterPct" => req.perturbations.sleep_jitter_pct = None,
-                "faultInject" => req.fault_inject.clear(),
-                "unmanagedPolicy" => req.perturbations.unmanaged_policy = None,
-                "executorDescriptors" => req.perturbations.executor_descriptors = None,
-                "queueDelayMaxMs" => req.perturbations.queue_delay_max_ms = None,
-                "faultSpecs" => req.perturbations.fault_specs.clear(),
-                "sleepScaleFactor" => req.perturbations.sleep_scale_factor = None,
-                "sleepScaleSite" => req.perturbations.sleep_scale_site = None,
-                _ => {}
+            match name {
+                "clockEpoch" => {
+                    if is_disable {
+                        req.perturbations.clock_epoch = None;
+                    } else {
+                        let epoch = ClockEpoch::from_str_name(val).ok_or_else(|| {
+                            format!("invalid clockEpoch value '{val}'")
+                        })?;
+                        req.perturbations.clock_epoch = Some(epoch);
+                    }
+                }
+                "testOrderSeed" => {
+                    if is_disable {
+                        req.perturbations.test_order_seed = None;
+                    } else {
+                        let seed = val.parse::<u64>().map_err(|e| {
+                            format!("invalid testOrderSeed value '{val}': {e}")
+                        })?;
+                        req.perturbations.test_order_seed = Some(seed);
+                    }
+                }
+                "stepCostNs" => {
+                    if is_disable {
+                        req.perturbations.step_cost_ns = None;
+                    } else {
+                        let ns = val.parse::<u64>().map_err(|e| {
+                            format!("invalid stepCostNs value '{val}': {e}")
+                        })?;
+                        req.perturbations.step_cost_ns = Some(ns);
+                    }
+                }
+                "sleepJitterPct" => {
+                    if is_disable {
+                        req.perturbations.sleep_jitter_pct = None;
+                    } else {
+                        let pct = val.parse::<u32>().map_err(|e| {
+                            format!("invalid sleepJitterPct value '{val}': {e}")
+                        })?;
+                        req.perturbations.sleep_jitter_pct = Some(pct);
+                    }
+                }
+                "faultInject" => {
+                    if is_disable {
+                        req.fault_inject.retain(|f| f != &factor.fail_value);
+                    } else {
+                        if val.trim().is_empty() {
+                            return Err("faultInject value cannot be empty".to_string());
+                        }
+                        ActivePerturbation::FaultInject(val.clone()).set_enabled(req, true);
+                    }
+                }
+                "unmanagedPolicy" => {
+                    if is_disable {
+                        req.perturbations.unmanaged_policy = None;
+                    } else {
+                        let policy = crate::schema::UnmanagedPolicy::from_str_name(val)
+                            .ok_or_else(|| format!("invalid unmanagedPolicy value '{val}'"))?;
+                        req.perturbations.unmanaged_policy = Some(policy);
+                    }
+                }
+                "executorDescriptors" => {
+                    if is_disable {
+                        req.perturbations.executor_descriptors = None;
+                    } else {
+                        if val.trim().is_empty() {
+                            return Err("executorDescriptors value cannot be empty".to_string());
+                        }
+                        req.perturbations.executor_descriptors = Some(val.clone());
+                    }
+                }
+                "queueDelayMaxMs" => {
+                    if is_disable {
+                        req.perturbations.queue_delay_max_ms = None;
+                    } else {
+                        let ms = val.parse::<u64>().map_err(|e| {
+                            format!("invalid queueDelayMaxMs value '{val}': {e}")
+                        })?;
+                        req.perturbations.queue_delay_max_ms = Some(ms);
+                    }
+                }
+                "faultSpecs" => {
+                    if is_disable {
+                        if let Some(rule) = parse_fault_rule_for_factor(&factor.fail_value) {
+                            req.perturbations.fault_specs.retain(|r| r != &rule);
+                        } else {
+                            req.perturbations.fault_specs.clear();
+                        }
+                    } else {
+                        let rule = parse_fault_rule_for_factor(val).ok_or_else(|| {
+                            format!("invalid faultSpecs rule '{val}'")
+                        })?;
+                        ActivePerturbation::FaultSpec(rule).set_enabled(req, true);
+                    }
+                }
+                "sleepScaleFactor" => {
+                    if is_disable {
+                        req.perturbations.sleep_scale_factor = None;
+                    } else {
+                        if val.trim().is_empty() {
+                            return Err("sleepScaleFactor value cannot be empty".to_string());
+                        }
+                        req.perturbations.sleep_scale_factor = Some(val.clone());
+                    }
+                }
+                "sleepScaleSite" => {
+                    if is_disable {
+                        req.perturbations.sleep_scale_site = None;
+                    } else {
+                        if val.trim().is_empty() {
+                            return Err("sleepScaleSite value cannot be empty".to_string());
+                        }
+                        req.perturbations.sleep_scale_site = Some(val.clone());
+                    }
+                }
+                other => {
+                    return Err(format!("unknown perturbation factor '{other}'"));
+                }
             }
         }
-    } else {
-        match factor.name.as_str() {
+        "env" => match factor.name.as_str() {
             "timezone" => {
+                if val.trim().is_empty() {
+                    return Err("timezone factor value cannot be empty".to_string());
+                }
                 req.timezone = val.clone();
                 env_vars.push(("TZ".to_string(), val.clone()));
             }
             "locale" => {
+                if val.trim().is_empty() {
+                    return Err("locale factor value cannot be empty".to_string());
+                }
                 req.locale = val.clone();
                 env_vars.push(("LANG".to_string(), val.clone()));
                 env_vars.push(("LC_ALL".to_string(), val.clone()));
             }
             "virtualCpus" | "virtual_cpus" => {
-                req.virtual_cpus = val.parse::<u32>().unwrap_or(DEFAULT_VIRTUAL_CPUS);
+                let cpus = val.parse::<u32>().map_err(|e| {
+                    format!("invalid virtualCpus value '{val}': {e}")
+                })?;
+                if cpus == 0 {
+                    return Err("virtualCpus must be >= 1".to_string());
+                }
+                req.virtual_cpus = cpus;
                 env_vars.push(("REWIND_VIRTUAL_CPUS".to_string(), val.clone()));
             }
             "listdirShuffle" | "listdir_shuffle" => {
-                let b = val == "true";
+                let b = match val.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(format!(
+                            "invalid listdirShuffle value '{val}' (expected 'true' or 'false')"
+                        ));
+                    }
+                };
                 req.perturbations.listdir_shuffle = b;
                 env_vars.push((
                     "REWIND_LISTDIR_SHUFFLE".to_string(),
@@ -6021,26 +6390,123 @@ fn apply_factor_value(req: &mut RunRequest, factor: &FactorIntervention, is_fail
                 ));
             }
             "scrubEnv" | "scrub_env" => {
-                req.perturbations.scrub_env = val == "true";
+                let b = match val.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(format!(
+                            "invalid scrubEnv value '{val}' (expected 'true' or 'false')"
+                        ));
+                    }
+                };
+                req.perturbations.scrub_env = b;
             }
             "empty_home" => {
                 if !is_fail {
-                    // Leave default HOME
+                    if val != "default" && val != "false" {
+                        return Err(format!("invalid empty_home pass value '{val}'"));
+                    }
                 } else {
+                    if val != "<empty>" && val != "true" && !val.is_empty() {
+                        return Err(format!("invalid empty_home fail value '{val}'"));
+                    }
                     env_vars.push(("HOME".to_string(), String::new()));
                 }
             }
             "empty_path" => {
-                if is_fail {
+                if !is_fail {
+                    if val != "default" && val != "false" {
+                        return Err(format!("invalid empty_path pass value '{val}'"));
+                    }
+                } else {
+                    if val != "<empty>" && val != "true" && !val.is_empty() {
+                        return Err(format!("invalid empty_path fail value '{val}'"));
+                    }
                     env_vars.push(("PATH".to_string(), String::new()));
                 }
             }
             other => {
+                if other.trim().is_empty()
+                    || other.contains('=')
+                    || other.contains(char::is_whitespace)
+                {
+                    return Err(format!("invalid environment factor name '{other}'"));
+                }
                 env_vars.push((other.to_string(), val.clone()));
             }
+        },
+        "undeclared_input" => {
+            let name = factor.name.as_str();
+            if name.trim().is_empty()
+                || name.contains('=')
+                || name.contains(char::is_whitespace)
+            {
+                return Err(format!("invalid undeclared_input factor name '{name}'"));
+            }
+            env_vars.push((name.to_string(), val.clone()));
+        }
+        other => {
+            return Err(format!("unsupported factor kind '{other}'"));
         }
     }
-    env_vars
+    Ok(env_vars)
+}
+
+fn validate_factor_contrast(
+    factor: &FactorIntervention,
+    pass_spec: &ContrastSpec,
+    fail_spec: &ContrastSpec,
+    context_label: &str,
+) -> std::result::Result<(), String> {
+    let diff = factor_contrast_fields(pass_spec, fail_spec);
+    if diff.is_empty() {
+        return Err(format!(
+            "{context_label} pass and fail configurations for '{}' ('{}') are identical",
+            factor.name, factor.kind
+        ));
+    }
+    let valid_diff = match (factor.kind.as_str(), factor.name.as_str()) {
+        ("perturbation", name) => {
+            let expected_field = normalized_factor_field_name(name);
+            diff.iter().all(|f| f == expected_field)
+        }
+        ("env", "empty_home") => {
+            diff.iter().any(|f| f == "env:HOME") && diff.iter().all(|f| f == "env:HOME")
+        }
+        ("env", "empty_path") => {
+            diff.iter().any(|f| f == "env:PATH") && diff.iter().all(|f| f == "env:PATH")
+        }
+        (
+            "env",
+            "timezone"
+            | "locale"
+            | "virtualCpus"
+            | "virtual_cpus"
+            | "listdirShuffle"
+            | "listdir_shuffle"
+            | "scrubEnv"
+            | "scrub_env",
+        ) => {
+            let expected_field = normalized_factor_field_name(&factor.name);
+            diff.iter().any(|f| f == expected_field)
+                && diff
+                    .iter()
+                    .all(|f| f == expected_field || f.starts_with("env:"))
+        }
+        ("env" | "undeclared_input", var_name) => {
+            let expected_env = format!("env:{var_name}");
+            diff.len() == 1 && diff[0] == expected_env
+        }
+        _ => false,
+    };
+    if !valid_diff {
+        return Err(format!(
+            "{context_label} contrast differs in [{}] instead of '{}' alone",
+            diff.join(", "),
+            factor.name
+        ));
+    }
+    Ok(())
 }
 
 /// `causeKind` values only verification produces, and only for an input that was proven once, so
@@ -6055,6 +6521,7 @@ const VERIFICATION_CAUSE_KINDS: &[&str] = &[
     "verification_missing_outputs",
     "verification_sufficiency_not_proven",
     "verification_sufficiency_unverifiable",
+    "verification_policy_unreconstructible",
 ];
 
 /// The proof kind `verify_proof` re-executes.
@@ -6164,11 +6631,20 @@ fn inconclusive_verification(
 }
 
 /// The proof's twin summaries are the immutable reference: a stored run stands in for a twin only
-/// when it has the recorded status and the recorded non-empty event hash.
-fn twin_summary_matches(summary: &TwinRunSummary, rec: &RunRecord) -> bool {
-    rec.status == summary.status
-        && !summary.event_hash.is_empty()
-        && rec.event_hash == summary.event_hash
+/// when it is evidence-eligible in `role` and matches the recorded status, non-empty trace hash,
+/// and failure fingerprint.
+fn twin_summary_matches(
+    summary: &TwinRunSummary,
+    rec: &RunRecord,
+    role: crate::evidence::EvidenceRole,
+) -> bool {
+    crate::evidence::replay_summary_matches(
+        summary.status,
+        &summary.event_hash,
+        summary.failure.as_ref(),
+        role,
+        rec,
+    )
 }
 
 fn proof_failure_fingerprint(proof: &CausalProof) -> Option<crate::evidence::FailureFingerprint> {
@@ -6414,10 +6890,12 @@ fn still_failing_result(
     deciding_step: Option<u64>,
     probes: usize,
     bd: OutcomeBreakdown,
+    template_req: Option<&RunRequest>,
 ) -> Result<CausalProof> {
     let cfg = ProveConfig {
         max_probes: 24,
         deciding_step,
+        template_req: template_req.cloned(),
         ..ProveConfig::default()
     };
     let fresh = prove_schedule_causation(store, adapter, &fail_rec.run_id, &cfg)?;
@@ -6454,38 +6932,59 @@ fn verify_schedule_proof(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
     proof: &CausalProof,
+    template_req: Option<&RunRequest>,
 ) -> Result<CausalProof> {
-    use crate::evidence::read_decision_receipt;
+    use crate::evidence::{read_decision_receipt, EvidenceRole};
     let pivot = proof
         .pivot
         .as_ref()
         .context("schedule proof missing pivot")?;
     let mut probes = 0usize;
 
-    // A. Exact path: the stored twins are the proof's twins (by status and event hash) and both
-    // still replay identically, so the code under test is unchanged and the bug is present.
+    // A. Exact path: the stored twins are the proof's twins (eligible, matching status, non-empty
+    // event hash, and failure fingerprint) and both still replay identically under reconstructed policy.
     if let (Some(pt), Some(ft)) = (&proof.pass_twin, &proof.fail_twin) {
         if let (Ok((p_rec, p_dir)), Ok((f_rec, f_dir))) = (
             store.read_run_record(&pt.run_id),
             store.read_run_record(&ft.run_id),
         ) {
-            if twin_summary_matches(pt, &p_rec)
-                && twin_summary_matches(ft, &f_rec)
+            if twin_summary_matches(pt, &p_rec, EvidenceRole::PassingTwin)
+                && twin_summary_matches(ft, &f_rec, EvidenceRole::FailingTwin)
                 && p_dir.join("schedule.bin").is_file()
                 && f_dir.join("schedule.bin").is_file()
             {
-                let mut p_req = build_request_from_record_with_dir(
-                    &p_rec,
-                    &ProveConfig::default(),
-                    Some(&p_dir),
+                let mut prove_cfg = ProveConfig::default();
+                prove_cfg.template_req = template_req.cloned();
+                let mut p_req =
+                    build_request_from_record_with_dir(&p_rec, &prove_cfg, Some(&p_dir));
+                let mut f_req =
+                    build_request_from_record_with_dir(&f_rec, &prove_cfg, Some(&f_dir));
+                apply_replay_policy_to_request(
+                    &mut p_req,
+                    Some(&p_rec),
+                    proof.replay_config.as_ref(),
+                    template_req,
                 );
-                let mut f_req = build_request_from_record_with_dir(
-                    &f_rec,
-                    &ProveConfig::default(),
-                    Some(&f_dir),
+                apply_replay_policy_to_request(
+                    &mut f_req,
+                    Some(&f_rec),
+                    proof.replay_config.as_ref(),
+                    template_req,
                 );
-                apply_replay_calibration_to_request(&mut p_req, proof.replay_config.as_ref());
-                apply_replay_calibration_to_request(&mut f_req, proof.replay_config.as_ref());
+                if let Err(err) = validate_reconstructed_policy(
+                    &f_req,
+                    true,
+                    proof.replay_config.as_ref(),
+                    template_req,
+                ) {
+                    return Ok(inconclusive_verification(
+                        proof,
+                        "verification_policy_unreconstructible",
+                        format!("Schedule verification is inconclusive: {err}."),
+                        probes,
+                        OutcomeBreakdown::default(),
+                    ));
+                }
                 let p_ok = replay_run_and_verify(store, adapter, &p_rec, &p_req, &mut probes, None)?;
                 let f_ok = p_ok
                     && replay_run_and_verify(store, adapter, &f_rec, &f_req, &mut probes, None)?;
@@ -6511,7 +7010,20 @@ fn verify_schedule_proof(
 
     // B. Fresh campaign on the current code.
     let reference = proof_failure_fingerprint(proof);
-    let mut base_req = fallback_request_for_proof(Some(store), proof)?;
+    let mut base_req = match fallback_request_for_proof_with_template(Some(store), proof, template_req)
+    {
+        Ok(req) => req,
+        Err(err) => {
+            return Ok(inconclusive_verification(
+                proof,
+                "verification_policy_unreconstructible",
+                format!("Schedule verification is inconclusive: {err}."),
+                probes,
+                OutcomeBreakdown::default(),
+            ));
+        }
+    };
+    let still_failing_template = base_req.clone();
     base_req.mode = RunMode::Check;
     base_req.no_cache = true;
     base_req.pass_fast = false;
@@ -6576,6 +7088,25 @@ fn verify_schedule_proof(
         let manifest = bp_path
             .is_file()
             .then(|| read_branch_points_manifest(&bp_path));
+        // Unconditionally verify decision-manifest completeness even when anchors matched a listed point.
+        match &manifest {
+            Some(Ok(m)) => {
+                if let Err(reason) = m.completeness() {
+                    gaps.push(format!(
+                        "fresh run '{}' (seed {}) has an incomplete decision manifest ({reason})",
+                        rec.run_id, rec.seed
+                    ));
+                }
+            }
+            Some(Err(err)) => gaps.push(format!(
+                "fresh run '{}' (seed {}) has an unreadable decision manifest ({err:#})",
+                rec.run_id, rec.seed
+            )),
+            None => gaps.push(format!(
+                "fresh run '{}' (seed {}) has no decision manifest, so alternative schedules were not recorded",
+                rec.run_id, rec.seed
+            )),
+        }
         let points: &[BranchPoint] = match &manifest {
             Some(Ok(m)) => &m.points,
             _ => &[],
@@ -6599,24 +7130,12 @@ fn verify_schedule_proof(
                 }
             })
             .collect();
-        for (e, bp) in anchor_decisions {
+        for (_e, bp) in anchor_decisions {
             let Some(bp) = bp else {
-                match &manifest {
-                    Some(Ok(m)) if m.completeness().is_ok() => anchors_excluded += 1,
-                    Some(Ok(m)) => gaps.push(format!(
-                        "pivot site at step {} of run '{}' has no recorded branch point and the decision manifest is incomplete ({})",
-                        e.step,
-                        rec.run_id,
-                        m.completeness().err().unwrap_or_default()
-                    )),
-                    Some(Err(err)) => gaps.push(format!(
-                        "pivot site at step {} of run '{}': unreadable decision manifest ({err:#})",
-                        e.step, rec.run_id
-                    )),
-                    None => gaps.push(format!(
-                        "pivot site at step {} of run '{}' has no decision manifest, so the alternative order was not exercised",
-                        e.step, rec.run_id
-                    )),
+                if let Some(Ok(m)) = &manifest {
+                    if m.completeness().is_ok() {
+                        anchors_excluded += 1;
+                    }
                 }
                 continue;
             };
@@ -6624,6 +7143,7 @@ fn verify_schedule_proof(
             if !forked_steps.insert(d) {
                 continue;
             }
+            let parent_receipt = read_decision_receipt(&t_dir, d).ok().flatten();
             let mut tids = vec![bp.chosen_tid];
             for &alt in &bp.alternatives {
                 if !tids.contains(&alt) {
@@ -6646,25 +7166,39 @@ fn verify_schedule_proof(
                 probes += 1;
                 let child = execute_single_run(store, adapter, &fork_req)?;
                 bd.add_outcome(classify_outcome(&child));
-                let observed = read_decision_receipt(&store.root().join(&child.run_id), d)
-                    .ok()
-                    .flatten()
-                    .map(|r| r.observed_tid);
+                let child_receipt =
+                    read_decision_receipt(&store.root().join(&child.run_id), d)
+                        .ok()
+                        .flatten();
+                let receipt_matches = matches!(
+                    (&parent_receipt, &child_receipt),
+                    (Some(parent), Some(r))
+                        if r.observed_tid == tid && r.prefix_digest == parent.prefix_digest
+                );
                 match classify_fresh_run(&child, reference.as_ref()) {
                     FreshRunClass::MatchingFailure => {
                         still_failing = Some((child, Some(d)));
                         break 'seeds;
                     }
-                    FreshRunClass::Pass if observed == Some(tid) => {
+                    FreshRunClass::Pass if receipt_matches => {
                         forced_confirmed += 1;
                         transient.push(child.run_id);
                     }
                     FreshRunClass::Pass => {
                         exercised = false;
+                        let detail = match (&parent_receipt, &child_receipt) {
+                            (None, _) => "parent decision receipt missing".to_string(),
+                            (_, None) => "the schedule shows no decision".to_string(),
+                            (Some(_), Some(r)) if r.observed_tid != tid => {
+                                format!("the schedule shows T{}", r.observed_tid)
+                            }
+                            (Some(_), Some(_)) => {
+                                format!("child schedule prefix diverged before step {d}")
+                            }
+                        };
                         gaps.push(format!(
-                            "forced choice T{tid} at step {d} of run '{}' was not observed (the schedule shows {})",
-                            rec.run_id,
-                            observed.map_or_else(|| "no decision".to_string(), |t| format!("T{t}"))
+                            "forced choice T{tid} at step {d} of run '{}' was not observed ({detail})",
+                            rec.run_id
                         ));
                         transient.push(child.run_id);
                     }
@@ -6687,7 +7221,16 @@ fn verify_schedule_proof(
     let reference_text = describe_reference_fingerprint(reference.as_ref());
     if let Some((fail_rec, deciding_step)) = still_failing {
         delete_transient_runs(store, &transient);
-        return still_failing_result(store, adapter, proof, &fail_rec, deciding_step, probes, bd);
+        return still_failing_result(
+            store,
+            adapter,
+            proof,
+            &fail_rec,
+            deciding_step,
+            probes,
+            bd,
+            Some(&still_failing_template),
+        );
     }
     delete_transient_runs(store, &transient);
     if let Some(desc) = unexpected {
@@ -6740,10 +7283,23 @@ fn verify_deterministic_proof(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
     proof: &CausalProof,
+    template_req: Option<&RunRequest>,
 ) -> Result<CausalProof> {
     let reference = proof_failure_fingerprint(proof);
     let reference_text = describe_reference_fingerprint(reference.as_ref());
-    let mut req = fallback_request_for_proof(Some(store), proof)?;
+    let mut req = match fallback_request_for_proof_with_template(Some(store), proof, template_req)
+    {
+        Ok(req) => req,
+        Err(err) => {
+            return Ok(inconclusive_verification(
+                proof,
+                "verification_policy_unreconstructible",
+                format!("Deterministic verification is inconclusive: {err}."),
+                0,
+                OutcomeBreakdown::default(),
+            ));
+        }
+    };
     req.mode = RunMode::Check;
     req.strategy = StrategyKind::Pct;
     req.depth = 1;
@@ -6988,7 +7544,7 @@ fn reconstruct_sufficiency_contrast(
 
     let mut clean_req = if let Some((rec, dir)) = stored_suff_pass.as_ref() {
         let mut req = build_request_from_record_with_dir(rec, &ProveConfig::default(), Some(dir));
-        apply_replay_calibration_to_request(&mut req, rc_opt);
+        apply_replay_policy_to_request(&mut req, Some(rec), rc_opt, None);
         req
     } else {
         match factor.kind.as_str() {
@@ -7013,7 +7569,7 @@ fn reconstruct_sufficiency_contrast(
         clean_req = clean_env_request(&clean_req);
     }
 
-    let clean_factor_env = apply_factor_value(&mut clean_req, factor, false);
+    let clean_factor_env = apply_factor_value(&mut clean_req, factor, false)?;
     clean_req.mode = RunMode::Check;
     clean_req.no_cache = true;
     clean_req.pass_fast = false;
@@ -7031,7 +7587,7 @@ fn reconstruct_sufficiency_contrast(
     let mut clean_plus_req = if let Some(t) = rc_opt.and_then(|rc| rc.sufficiency_fail_twin.as_ref()) {
         if let Ok((rec, dir)) = store.read_run_record(&t.run_id) {
             let mut r = build_request_from_record_with_dir(&rec, &ProveConfig::default(), Some(&dir));
-            apply_replay_calibration_to_request(&mut r, rc_opt);
+            apply_replay_policy_to_request(&mut r, Some(&rec), rc_opt, None);
             if factor.kind == "perturbation" {
                 normalize_perturbation_chaos_zone_locale(&mut r);
                 for p in enumerate_active_perturbations_for_request(&r) {
@@ -7048,7 +7604,7 @@ fn reconstruct_sufficiency_contrast(
     } else {
         clean_req.clone()
     };
-    let clean_plus_factor_env = apply_factor_value(&mut clean_plus_req, factor, true);
+    let clean_plus_factor_env = apply_factor_value(&mut clean_plus_req, factor, true)?;
     clean_plus_req.mode = RunMode::Check;
     clean_plus_req.no_cache = true;
     clean_plus_req.pass_fast = false;
@@ -7084,31 +7640,7 @@ fn reconstruct_sufficiency_contrast(
         req: clean_plus_req,
         env: clean_plus_env,
     };
-    let diff = factor_contrast_fields(&clean_spec, &clean_plus_spec);
-    if diff.is_empty() {
-        return Err(format!(
-            "reconstructed clean and clean-plus-'{}' configurations are identical",
-            factor.name
-        ));
-    }
-    let expected_field = normalized_factor_field_name(&factor.name);
-    let valid_diff = match factor.kind.as_str() {
-        "perturbation" => diff.iter().all(|f| f == expected_field),
-        "env" => {
-            diff.iter().any(|f| f == expected_field || f.starts_with("env:"))
-                && diff
-                    .iter()
-                    .all(|f| f == expected_field || f.starts_with("env:"))
-        }
-        _ => diff.iter().all(|f| f == expected_field || f.starts_with("env:")),
-    };
-    if !valid_diff {
-        return Err(format!(
-            "reconstructed clean contrast differs in [{}] instead of '{}' alone",
-            diff.join(", "),
-            factor.name
-        ));
-    }
+    validate_factor_contrast(factor, &clean_spec, &clean_plus_spec, "reconstructed clean")?;
     Ok((clean_spec, clean_plus_spec))
 }
 
@@ -7133,6 +7665,7 @@ fn verify_factor_proof(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
     proof: &CausalProof,
+    template_req: Option<&RunRequest>,
 ) -> Result<CausalProof> {
     use crate::evidence::{is_evidence_eligible, EvidenceRole};
     let factor = proof
@@ -7140,12 +7673,47 @@ fn verify_factor_proof(
         .as_ref()
         .context("factor proof missing factor intervention")?;
 
-    let base_req = fallback_request_for_proof(Some(store), proof)?;
+    let claims_sufficiency = proof.sufficiency_proven || !proof.verdict.is_proven();
+    let has_stored_suff_twins = proof.replay_config.as_ref().is_some_and(|rc| {
+        rc.sufficiency_pass_twin.is_some() || rc.sufficiency_fail_twin.is_some()
+    });
+    let claims_separate_clean_baseline = proof
+        .explanation
+        .contains("clean baseline with every active factor disabled")
+        || proof
+            .explanation
+            .contains("the default-environment baseline (");
+
+    let base_req = match fallback_request_for_proof_with_template(Some(store), proof, template_req)
+    {
+        Ok(req) => req,
+        Err(err) => {
+            let cause_kind =
+                if claims_sufficiency && (has_stored_suff_twins || claims_separate_clean_baseline) {
+                    "verification_sufficiency_unverifiable"
+                } else {
+                    "verification_policy_unreconstructible"
+                };
+            return Ok(inconclusive_verification(
+                proof,
+                cause_kind,
+                format!("Factor verification is inconclusive: {err}."),
+                0,
+                OutcomeBreakdown::default(),
+            ));
+        }
+    };
     let mut pass_req = if let Some(pt) = &proof.pass_twin {
         if let Ok((rec, dir)) = store.read_run_record(&pt.run_id) {
-            let mut req =
-                build_request_from_record_with_dir(&rec, &ProveConfig::default(), Some(&dir));
-            apply_replay_calibration_to_request(&mut req, proof.replay_config.as_ref());
+            let mut prove_cfg = ProveConfig::default();
+            prove_cfg.template_req = template_req.cloned();
+            let mut req = build_request_from_record_with_dir(&rec, &prove_cfg, Some(&dir));
+            apply_replay_policy_to_request(
+                &mut req,
+                Some(&rec),
+                proof.replay_config.as_ref(),
+                template_req,
+            );
             req
         } else {
             base_req.clone()
@@ -7159,9 +7727,15 @@ fn verify_factor_proof(
 
     let mut fail_req = if let Some(ft) = &proof.fail_twin {
         if let Ok((rec, dir)) = store.read_run_record(&ft.run_id) {
-            let mut req =
-                build_request_from_record_with_dir(&rec, &ProveConfig::default(), Some(&dir));
-            apply_replay_calibration_to_request(&mut req, proof.replay_config.as_ref());
+            let mut prove_cfg = ProveConfig::default();
+            prove_cfg.template_req = template_req.cloned();
+            let mut req = build_request_from_record_with_dir(&rec, &prove_cfg, Some(&dir));
+            apply_replay_policy_to_request(
+                &mut req,
+                Some(&rec),
+                proof.replay_config.as_ref(),
+                template_req,
+            );
             req
         } else {
             base_req.clone()
@@ -7179,7 +7753,18 @@ fn verify_factor_proof(
         Vec::new()
     };
 
-    let pass_factor_env = apply_factor_value(&mut pass_req, factor, false);
+    let pass_factor_env = match apply_factor_value(&mut pass_req, factor, false) {
+        Ok(env) => env,
+        Err(why) => {
+            return Ok(inconclusive_verification(
+                proof,
+                "verification_unexpected_failure",
+                format!("Factor verification is inconclusive: {why}."),
+                0,
+                OutcomeBreakdown::default(),
+            ));
+        }
+    };
     pass_req.mode = RunMode::Check;
     pass_req.no_cache = true;
     pass_req.pass_fast = false;
@@ -7187,7 +7772,18 @@ fn verify_factor_proof(
         pass_req.seed = seed;
     }
 
-    let fail_factor_env = apply_factor_value(&mut fail_req, factor, true);
+    let fail_factor_env = match apply_factor_value(&mut fail_req, factor, true) {
+        Ok(env) => env,
+        Err(why) => {
+            return Ok(inconclusive_verification(
+                proof,
+                "verification_unexpected_failure",
+                format!("Factor verification is inconclusive: {why}."),
+                0,
+                OutcomeBreakdown::default(),
+            ));
+        }
+    };
     fail_req.mode = RunMode::Check;
     fail_req.no_cache = true;
     fail_req.pass_fast = false;
@@ -7214,6 +7810,16 @@ fn verify_factor_proof(
         req: fail_req.clone(),
         env: fail_env,
     };
+    if let Err(why) = validate_factor_contrast(factor, &pass_spec, &fail_spec, "factor verification")
+    {
+        return Ok(inconclusive_verification(
+            proof,
+            "verification_unexpected_failure",
+            format!("Factor verification is inconclusive: {why}."),
+            0,
+            OutcomeBreakdown::default(),
+        ));
+    }
 
     let pass_cand = run_contrast_spec(store, adapter, &pass_spec)?;
     let fail_cand = run_contrast_spec(store, adapter, &fail_spec)?;
@@ -7239,21 +7845,11 @@ fn verify_factor_proof(
     let pass_setting = setting(&factor.pass_value);
     let fail_setting = setting(&factor.fail_value);
 
-    let claims_sufficiency = proof.sufficiency_proven || !proof.verdict.is_proven();
-    let has_stored_suff_twins = proof.replay_config.as_ref().is_some_and(|rc| {
-        rc.sufficiency_pass_twin.is_some() || rc.sufficiency_fail_twin.is_some()
-    });
     let has_remaining_other_factors = match factor.kind.as_str() {
         "perturbation" => !enumerate_active_perturbations_for_request(&pass_req).is_empty(),
         "env" => !env_dimensions_of_request(&pass_req).is_empty(),
         _ => false,
     };
-    let claims_separate_clean_baseline = proof
-        .explanation
-        .contains("clean baseline with every active factor disabled")
-        || proof
-            .explanation
-            .contains("the default-environment baseline (");
     let is_multi_factor =
         has_remaining_other_factors || has_stored_suff_twins || claims_separate_clean_baseline;
 
@@ -7547,6 +8143,18 @@ pub fn verify_proof(
     proof: &CausalProof,
     build_eval_opt: Option<&mut dyn FnMut(&[String]) -> Result<TaskOrderEval>>,
 ) -> Result<CausalProof> {
+    verify_proof_with_template(store_opt, adapter_opt, proof, None, build_eval_opt)
+}
+
+/// Like [`verify_proof`], supplying an optional fallback/overlay [`RunRequest`] template
+/// (e.g. reconstructed by the CLI from adapter flags) when verifying runtime proofs.
+pub fn verify_proof_with_template(
+    store_opt: Option<&RunStore>,
+    adapter_opt: Option<&dyn WorkerAdapter>,
+    proof: &CausalProof,
+    template_req: Option<&RunRequest>,
+    build_eval_opt: Option<&mut dyn FnMut(&[String]) -> Result<TaskOrderEval>>,
+) -> Result<CausalProof> {
     let kind = match verification_kind(proof) {
         Ok(kind) => kind,
         Err(reason) => return Ok(verification_skipped_proof(proof, &reason)),
@@ -7559,9 +8167,9 @@ pub fn verify_proof(
             format!("WorkerAdapter is required to verify a {} proof", proof.verdict)
         })?;
         return match kind {
-            VerifyKind::Schedule => verify_schedule_proof(store, adapter, proof),
-            VerifyKind::Factor => verify_factor_proof(store, adapter, proof),
-            _ => verify_deterministic_proof(store, adapter, proof),
+            VerifyKind::Schedule => verify_schedule_proof(store, adapter, proof, template_req),
+            VerifyKind::Factor => verify_factor_proof(store, adapter, proof, template_req),
+            _ => verify_deterministic_proof(store, adapter, proof, template_req),
         };
     }
     match kind {
@@ -7640,6 +8248,7 @@ impl<'a, 'f> BuildVerifyRunner<'a, 'f> {
                 pinned_cc,
                 ..
             } => {
+                validate_real_gradle_project_dir(project_dir)?;
                 crate::bisect_tasks::clean_all_gradle_build_dirs(project_dir)?;
                 let (ev, eff_cc) = execute_gradle_with_task_control_options_with_cc(
                     project_dir,
@@ -7767,6 +8376,7 @@ fn verify_build_causal_proof(
         .pass_output_hashes
         .keys()
         .chain(evidence.fail_output_hashes.keys())
+        .chain(evidence.divergent_output_paths.iter())
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -7841,9 +8451,16 @@ fn verify_build_causal_proof(
     }
 
     let stored_fail_eval = build_stored_fail_eval(evidence);
-    let stored_was_hash_divergence = stored_fail_eval.is_none()
-        && !evidence.pass_output_hashes.is_empty()
-        && evidence.pass_output_hashes != evidence.fail_output_hashes;
+    let expected_divergent_paths = if !evidence.divergent_output_paths.is_empty() {
+        evidence.divergent_output_paths.clone()
+    } else {
+        crate::bisect_tasks::divergent_output_paths(
+            &evidence.pass_output_hashes,
+            &evidence.fail_output_hashes,
+        )
+    };
+    let stored_was_hash_divergence =
+        stored_fail_eval.is_none() && !expected_divergent_paths.is_empty();
 
     if let Some(ref orig_fail) = stored_fail_eval {
         if fail_eval.passed || !build_failure_identity_matches(orig_fail, &fail_eval) {
@@ -7872,21 +8489,40 @@ fn verify_build_causal_proof(
                 probes,
             ));
         }
-    } else if stored_was_hash_divergence && !fail_eval.passed {
-        return Ok(build_verify_inconclusive(
-            proof,
-            "verification_unexpected_failure",
-            format!(
-                "Build verification is inconclusive: swapped task order [{}] failed ({}) instead of reproducing the stored output-hash divergence.",
-                evidence.fail_order.join(", "),
-                if fail_eval.excerpt.trim().is_empty() {
-                    "<empty>".to_string()
-                } else {
-                    fail_eval.excerpt.trim().to_string()
-                }
-            ),
-            probes,
-        ));
+    } else if stored_was_hash_divergence {
+        if !fail_eval.passed {
+            return Ok(build_verify_inconclusive(
+                proof,
+                "verification_unexpected_failure",
+                format!(
+                    "Build verification is inconclusive: swapped task order [{}] failed ({}) instead of reproducing the stored output-hash divergence.",
+                    evidence.fail_order.join(", "),
+                    if fail_eval.excerpt.trim().is_empty() {
+                        "<empty>".to_string()
+                    } else {
+                        fail_eval.excerpt.trim().to_string()
+                    }
+                ),
+                probes,
+            ));
+        }
+        let actual_divergent_paths = crate::bisect_tasks::divergent_output_paths(
+            &pass_eval.output_hashes,
+            &fail_eval.output_hashes,
+        );
+        if actual_divergent_paths != expected_divergent_paths {
+            return Ok(build_verify_inconclusive(
+                proof,
+                "verification_unexpected_failure",
+                format!(
+                    "Build verification is inconclusive: swapped task order [{}] diverged on output path(s) [{}] instead of the stored affected path(s) [{}].",
+                    evidence.fail_order.join(", "),
+                    actual_divergent_paths.join(", "),
+                    expected_divergent_paths.join(", "),
+                ),
+                probes,
+            ));
+        }
     }
 
     let mut out = proof.clone();
@@ -7914,6 +8550,7 @@ fn verify_build_deterministic_proof(
         .pass_output_hashes
         .keys()
         .chain(evidence.fail_output_hashes.keys())
+        .chain(evidence.divergent_output_paths.iter())
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -8816,6 +9453,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
 
         let dir = tempdir().unwrap();
         let proj = dir.path();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
         let gradlew = proj.join("gradlew");
         let build_dir = proj.join("build");
         fs::create_dir_all(&build_dir).unwrap();
@@ -8828,6 +9466,8 @@ for arg in "$@"; do
     -Prewind.taskOrder=*) order="${arg#-Prewind.taskOrder=}" ;;
   esac
 done
+mkdir -p build/reports/rewind
+printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
 if [[ "$order" == *":sub-b:use"*":sub-a:gen"* ]]; then
   echo "Task :sub-b:use missing output of :sub-a:gen" >&2
   exit 1
@@ -8844,6 +9484,7 @@ exit 0
             tasks: vec![":sub-a:gen".into(), ":sub-b:use".into()],
             passing_order: Some(vec![":prep".into(), ":sub-a:gen".into(), ":sub-b:use".into()]),
             failing_order: Some(vec![":sub-b:use".into(), ":sub-a:gen".into(), ":prep".into()]),
+            gradle_args: vec!["--no-configuration-cache".to_string()],
             ..Default::default()
         };
 
@@ -8946,6 +9587,7 @@ exit 0
         // 4. End-to-end `prove_build_causation` forwards `snapshot` to `./gradlew`.
         let gw_dir = tempdir().unwrap();
         let gw_proj = gw_dir.path();
+        fs::write(gw_proj.join("settings.gradle.kts"), "rootProject.name = \"snap\"\n").unwrap();
         let gw = gw_proj.join("gradlew");
         let script = r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -8955,6 +9597,8 @@ for arg in "$@"; do
     -Prewind.taskOrder=*) order="${arg#-Prewind.taskOrder=}" ;;
   esac
 done
+mkdir -p build/reports/rewind
+printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
 case ",$order," in
   *",:p1,"*) mkdir -p build; printf "ok" > build/p.txt ;;
 esac
@@ -10497,6 +11141,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
 
         let dir = tempdir().unwrap();
         let proj = dir.path();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"targeted\"\n").unwrap();
         let gradlew = proj.join("gradlew");
         let calls_log = proj.join("calls.log");
         let reports_dir = proj.join("build/reports/rewind");
@@ -10527,6 +11172,8 @@ for arg in "$@"; do
     -Prewind.taskOrder=*) order="${{arg#-Prewind.taskOrder=}}" ;;
   esac
 done
+mkdir -p build/reports/rewind
+printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
 printf '%s\n' "$order" >> "{calls_log}"
 if [[ "$order" == *":sub-b:use"*":sub-a:gen"* ]]; then
   echo "Task :sub-b:use missing output of :sub-a:gen" >&2
@@ -10550,6 +11197,7 @@ exit 0
                 ":sub-b:use".into(),
                 ":pkg".into(),
             ],
+            gradle_args: vec!["--no-configuration-cache".to_string()],
             targeted: true,
             ..Default::default()
         };
@@ -11300,13 +11948,13 @@ exit 0
                 fail_value: pert.fail_value(),
             };
             let mut toggled = clean_req.clone();
-            apply_factor_value(&mut toggled, &factor, true);
+            apply_factor_value(&mut toggled, &factor, true).unwrap();
             assert!(
                 !enumerate_active_perturbations_for_request(&toggled).is_empty(),
                 "apply_factor_value failed to enable {}",
                 factor.name
             );
-            apply_factor_value(&mut toggled, &factor, false);
+            apply_factor_value(&mut toggled, &factor, false).unwrap();
             assert!(
                 enumerate_active_perturbations_for_request(&toggled).is_empty(),
                 "apply_factor_value failed to disable {}",
@@ -12558,6 +13206,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
 
             let dir = tempdir().unwrap();
             let proj = dir.path();
+            fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"auto\"\n").unwrap();
             let gradlew = proj.join("gradlew");
             let script = r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -12587,6 +13236,7 @@ exit 1
             let auto_cfg = ProveBuildConfig {
                 project_dir: proj.to_string_lossy().into_owned(),
                 tasks: s(&[":a", ":b"]),
+                gradle_args: vec!["--no-configuration-cache".to_string()],
                 check_seeds: 2,
                 ..Default::default()
             };
@@ -13277,5 +13927,444 @@ exit 0
             verify_proof(None, None, &det_legacy, Some(&mut socket_timeout_eval)).unwrap();
         assert_eq!(res_det1.verdict, ProofVerdict::Inconclusive);
         assert_eq!(res_det1.cause_kind, "verification_unexpected_failure");
+    }
+
+    #[test]
+    fn carbon_i01_replay_config_persists_policy_and_rejects_unreconstructible() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(1, "T0", EventKind::Step, "work", "app.py:4", ""),
+        ];
+        let fail_dir = write_mock_run(&store, "pol_orig", RunStatus::Fail, 1, &events, None, Some(true));
+        let (mut rec, _) = store.read_run_record("pol_orig").unwrap();
+        rec.runtime = RuntimeKind::Python;
+        rec.set_target_kind(Some("script".to_string()));
+        rec.set_preempt_on(Some("line".to_string()));
+        rec.command = vec![
+            "unshare".into(),
+            "-rn".into(),
+            "sh".into(),
+            "-c".into(),
+            "exec \"$@\"".into(),
+            "_".into(),
+            "/opt/venv/bin/python".into(),
+            "-m".into(),
+            "rewindpy.worker".into(),
+        ];
+        store.write_run_record(&fail_dir, &rec).unwrap();
+
+        let mut tmpl = build_request_from_record(&rec, &ProveConfig::default());
+        tmpl.port_isolation = true;
+        tmpl.port_range_base = Some(22_000);
+        tmpl.port_range_size = Some(16);
+        tmpl.netns = true;
+        tmpl.wall_timeout_ms = 45_000;
+        tmpl.unmanaged_block_ms = 3500;
+        tmpl.no_warm_pool = true;
+
+        let rc = ProofReplayConfig::from_request_and_record(&tmpl, Some(&rec));
+        assert_eq!(rc.target_kind, "script");
+        assert_eq!(rc.preempt_on, "line");
+        assert!(rc.port_isolation);
+        assert_eq!(rc.port_range_base, Some(22_000));
+        assert_eq!(rc.port_range_size, Some(16));
+        assert!(rc.netns);
+        assert_eq!(rc.wall_timeout_ms, Some(45_000));
+        assert_eq!(rc.unmanaged_block_ms, Some(3500));
+        assert!(rc.no_warm_pool);
+
+        let mut proof = build_inconclusive_proof(
+            "single_schedule_switch",
+            "pivot".into(),
+            Some("pol_orig".into()),
+            Some(rec.target.clone()),
+            Some(7),
+            1,
+        )
+        .with_replay_metadata(&tmpl, Some(&rec));
+        proof.verdict = ProofVerdict::ProvenCausal;
+        proof.pivot = Some(ProofPivot {
+            step: 2,
+            pass_tid: "T1".into(),
+            pass_loc: "app.py:2".into(),
+            pass_op: "write".into(),
+            fail_tid: "T0".into(),
+            fail_loc: "app.py:4".into(),
+            fail_op: "read".into(),
+        });
+        let _ = store.delete_run("pol_orig");
+
+        let restored = fallback_request_for_proof(Some(&store), &proof).unwrap();
+        assert_eq!(restored.target_kind, "script");
+        assert_eq!(restored.preempt_on, "line");
+        assert!(restored.port_isolation);
+        assert_eq!(restored.port_range_base, Some(22_000));
+        assert_eq!(restored.port_range_size, Some(16));
+        assert!(restored.netns);
+        assert_eq!(restored.wall_timeout_ms, 45_000);
+        assert_eq!(restored.unmanaged_block_ms, 3500);
+        assert!(restored.no_warm_pool);
+
+        // Stripping replay_config with no store records must yield Inconclusive, never default Python.
+        struct UnusedAdapter;
+        impl WorkerAdapter for UnusedAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                panic!("adapter must not run when execution policy cannot be reconstructed");
+            }
+        }
+        let mut bare = proof.clone();
+        bare.replay_config = None;
+        let inc = verify_proof(Some(&store), Some(&UnusedAdapter), &bare, None).unwrap();
+        assert_eq!(inc.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(inc.cause_kind, "verification_policy_unreconstructible");
+        assert_eq!(inc.probes_executed, 0);
+    }
+
+    #[test]
+    fn carbon_i02_i03_schedule_verify_checks_completeness_unconditionally_and_prefix_digest() {
+        // I-RUST-02: fresh run reaches pivot and matches a BranchPoint, but branch_points.json has
+        // truncated=true -> must return Inconclusive ("not_reproduced"), never FIXED.
+        // I-RUST-03: child fork reports right observed_tid at step D, but its schedule prefix
+        // before step D differs from the fresh parent's -> must return Inconclusive, never FIXED.
+        struct SwitchVerifyMock {
+            mode: &'static str, // "truncated" | "diverged_prefix"
+        }
+        impl WorkerAdapter for SwitchVerifyMock {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let mode = self.mode;
+                let script = format!(
+                    r#"
+import json, os, sys
+mode = "{mode}"
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+forced_step = cfg.get("forcedStep")
+forced_tid = cfg.get("forcedTid")
+chosen = forced_tid if (forced_step == 3 and forced_tid is not None) else 0
+other = 1 - chosen
+events = [
+    {{"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""}},
+    {{"step": 1, "t": 100, "tid": "T0", "kind": "THREAD_CREATE", "op": "thread.start", "loc": "r.py:5", "res": "T1", "detail": ""}},
+    {{"step": 2, "t": 200, "tid": "T0", "kind": "STEP", "op": "prep", "loc": "r.py:8", "res": "", "detail": ""}},
+    {{"step": 3, "t": 300, "tid": "T%d" % chosen, "kind": "MEM_WRITE" if chosen == 1 else "MEM_READ",
+      "op": "write" if chosen == 1 else "read", "loc": "r.py:21" if chosen == 1 else "r.py:12", "res": "x", "detail": ""}},
+    {{"step": 4, "t": 400, "tid": "T%d" % other, "kind": "MEM_READ" if chosen == 1 else "MEM_WRITE",
+      "op": "read" if chosen == 1 else "write", "loc": "r.py:12" if chosen == 1 else "r.py:21", "res": "x", "detail": ""}},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for e in events:
+        out.write(json.dumps(e, separators=(",", ":")) + "\n")
+# In diverged_prefix mode, child fork alters step 2 thread_id (1 instead of 0) before step 3!
+prefix = [0, 1] if (mode == "diverged_prefix" and forced_step == 3) else [0, 0]
+tids = prefix + [chosen, other]
+sched = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little")
+for t in tids:
+    sched += bytes([t, 0])
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(sched)
+with open(os.path.join(run_dir, "branch_points.json"), "w") as out:
+    json.dump({{
+        "schemaVersion": "rewind-branch-points/v1",
+        "totalBranchPoints": 2 if mode == "truncated" else 1,
+        "truncated": (mode == "truncated"),
+        "branchPoints": [{{"step": 3, "chosenTid": chosen, "alternatives": [other], "loc": "r.py:12", "op": "read"}}]
+    }}, out)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump({{"status": "pass", "exitCode": 0, "steps": 4, "virtualTimeNs": 400}}, out)
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "python3".into(),
+                    args: vec!["-c".into(), script, config_path.to_string_lossy().into_owned()],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![make_event(0, "T0", EventKind::RunStart, "start", "", "")];
+        write_mock_run(&store, "sw_orig", RunStatus::Fail, 4, &events, None, Some(true));
+        let (rec, _) = store.read_run_record("sw_orig").unwrap();
+        let req = build_request_from_record(&rec, &ProveConfig::default());
+        store.delete_run("sw_orig").unwrap();
+
+        let mut proof = build_inconclusive_proof(
+            "single_schedule_switch",
+            "pivot".into(),
+            Some("sw_orig".into()),
+            Some(rec.target.clone()),
+            Some(7),
+            1,
+        )
+        .with_replay_metadata(&req, Some(&rec));
+        proof.verdict = ProofVerdict::ProvenCausal;
+        proof.pivot = Some(ProofPivot {
+            step: 3,
+            pass_tid: "T1".into(),
+            pass_loc: "r.py:21".into(),
+            pass_op: "write".into(),
+            fail_tid: "T0".into(),
+            fail_loc: "r.py:12".into(),
+            fail_op: "read".into(),
+        });
+        proof.flipped_order = Some(FlippedOrder {
+            first_event: "T0 read x".into(),
+            second_event: "T1 write x".into(),
+            shared_resource: "x".into(),
+        });
+
+        let trunc_out =
+            verify_proof(Some(&store), Some(&SwitchVerifyMock { mode: "truncated" }), &proof, None)
+                .unwrap();
+        assert_eq!(trunc_out.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(trunc_out.cause_kind, "not_reproduced");
+        assert!(trunc_out.explanation.contains("truncated"), "{}", trunc_out.explanation);
+
+        let div_out = verify_proof(
+            Some(&store),
+            Some(&SwitchVerifyMock {
+                mode: "diverged_prefix",
+            }),
+            &proof,
+            None,
+        )
+        .unwrap();
+        assert_eq!(div_out.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(div_out.cause_kind, "not_reproduced");
+        assert!(
+            div_out.explanation.contains("prefix diverged"),
+            "{}",
+            div_out.explanation
+        );
+    }
+
+    #[test]
+    fn carbon_i04_i05_twin_summary_and_replay_reject_empty_trace_hash_and_ineligible() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let empty_hash = crate::events::compute_event_hash(b"");
+        let sched = Schedule::new(
+            7,
+            vec![ScheduleStep {
+                thread_id: 0,
+                kind: DecisionKind::Run,
+                clock_advance_ns: None,
+            }],
+        );
+        let p_dir = write_mock_run(&store, "tw_pass", RunStatus::Pass, 1, &[], Some(&sched), Some(true));
+        let (p_rec, _) = store.read_run_record("tw_pass").unwrap();
+        assert_eq!(p_rec.event_hash, empty_hash);
+
+        let events = vec![make_event(0, "T0", EventKind::RunStart, "start", "", "")];
+        let mut f_dir =
+            write_mock_run(&store, "tw_fail", RunStatus::Fail, 1, &events, Some(&sched), Some(true));
+        let (mut f_rec, _) = store.read_run_record("tw_fail").unwrap();
+
+        // Empty-trace SHA-256 (`compute_event_hash(b"")`) must never match twin summaries or replay.
+        let p_sum = TwinRunSummary::from_record(&p_rec);
+        assert!(!twin_summary_matches(
+            &p_sum,
+            &p_rec,
+            crate::evidence::EvidenceRole::PassingTwin
+        ));
+        assert!(replay_mismatch(&p_rec, &p_rec).is_some());
+
+        // Ineligible run (e.g. unmanaged_threads_observed > 0) must not match twin summaries.
+        f_rec.unmanaged_threads_observed = Some(1);
+        store.write_run_record(&f_dir, &f_rec).unwrap();
+        let f_sum = TwinRunSummary::from_record(&f_rec);
+        assert!(!twin_summary_matches(
+            &f_sum,
+            &f_rec,
+            crate::evidence::EvidenceRole::FailingTwin
+        ));
+        assert!(replay_mismatch(&f_rec, &f_rec).is_some());
+        let _ = (p_dir, &mut f_dir);
+    }
+
+    #[test]
+    fn carbon_i08_apply_factor_value_validates_and_verify_factor_rejects_noop_contrast() {
+        let mut req = RunRequest {
+            runtime: RuntimeKind::Python,
+            target: "t.py::test_a".into(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 1,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000,
+            debug: false,
+            inputs_hash: String::new(),
+            runtime_version: String::new(),
+            unmanaged_block_ms: 2000,
+            target_kind: "pytest".into(),
+            preempt_on: "shared-op".into(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".into(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.into(),
+            locale: DEFAULT_LOCALE.into(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: Default::default(),
+            no_warm_pool: false,
+        };
+
+        for bad in [
+            FactorIntervention {
+                kind: "bogus".into(),
+                name: "clockChaos".into(),
+                pass_value: "false".into(),
+                fail_value: "true".into(),
+            },
+            FactorIntervention {
+                kind: "perturbation".into(),
+                name: "notARealPerturbation".into(),
+                pass_value: "false".into(),
+                fail_value: "true".into(),
+            },
+            FactorIntervention {
+                kind: "perturbation".into(),
+                name: "clockEpoch".into(),
+                pass_value: "none".into(),
+                fail_value: "not_an_epoch".into(),
+            },
+            FactorIntervention {
+                kind: "env".into(),
+                name: "virtualCpus".into(),
+                pass_value: "4".into(),
+                fail_value: "0".into(),
+            },
+        ] {
+            assert!(
+                apply_factor_value(&mut req, &bad, true).is_err(),
+                "expected invalid factor {bad:?} to error"
+            );
+        }
+
+        // Identical pass/fail factor values must fail verification BEFORE running probes.
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        struct NeverAdapter;
+        impl WorkerAdapter for NeverAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                panic!("adapter must not run on invalid/no-op factor contrast");
+            }
+        }
+        let mut proof = build_inconclusive_proof(
+            "single_perturbation",
+            "factor".into(),
+            None,
+            Some("t.py::test_a".into()),
+            Some(1),
+            2,
+        )
+        .with_replay_metadata(&req, None);
+        proof.verdict = ProofVerdict::ProvenPerturbationCausal;
+        proof.factor = Some(FactorIntervention {
+            kind: "perturbation".into(),
+            name: "staleReads".into(),
+            pass_value: "false".into(),
+            fail_value: "false".into(),
+        });
+        let out = verify_proof(Some(&store), Some(&NeverAdapter), &proof, None).unwrap();
+        assert_eq!(out.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(out.cause_kind, "verification_unexpected_failure");
+        assert_eq!(out.probes_executed, 0);
+    }
+
+    #[test]
+    fn carbon_i09_build_causal_proof_requires_matching_divergent_output_paths() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let cfg = ProveBuildConfig {
+            project_dir: "/tmp/proj".into(),
+            tasks: s(&[":gen", ":use"]),
+            output_files: s(&["build/a.jar", "build/b.jar"]),
+            ..Default::default()
+        };
+        let mut hashes_clean = BTreeMap::new();
+        hashes_clean.insert("build/a.jar".to_string(), "sha256:aaa".to_string());
+        hashes_clean.insert("build/b.jar".to_string(), "sha256:bbb".to_string());
+        let mut hashes_dirty_a = hashes_clean.clone();
+        hashes_dirty_a.insert("build/a.jar".to_string(), "sha256:dirty_a".to_string());
+
+        let proof = prove_build_causation_with_eval(
+            &s(&[":gen", ":use"]),
+            &s(&[":use", ":gen"]),
+            &cfg,
+            |order| {
+                let ok = order == [":gen", ":use"];
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: if ok {
+                        hashes_clean.clone()
+                    } else {
+                        hashes_dirty_a.clone()
+                    },
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenBuildCausal);
+        let ev = proof.build_evidence.as_ref().unwrap();
+        assert_eq!(ev.divergent_output_paths, vec!["build/a.jar".to_string()]);
+
+        // Verification fails on a DIFFERENT path (`build/b.jar` instead of `build/a.jar`) -> Inconclusive.
+        let mut hashes_dirty_b = hashes_clean.clone();
+        hashes_dirty_b.insert("build/b.jar".to_string(), "sha256:dirty_b".to_string());
+        let mut unrelated_div_eval = |order: &[String]| -> Result<TaskOrderEval> {
+            let ok = order == [":gen", ":use"];
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: if ok {
+                    hashes_clean.clone()
+                } else {
+                    hashes_dirty_b.clone()
+                },
+                excerpt: String::new(),
+            })
+        };
+        let verified =
+            verify_proof(None, None, &proof, Some(&mut unrelated_div_eval)).unwrap();
+        assert_eq!(verified.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(verified.cause_kind, "verification_unexpected_failure");
+        assert!(verified.explanation.contains("build/b.jar"));
+        assert!(verified.explanation.contains("build/a.jar"));
     }
 }

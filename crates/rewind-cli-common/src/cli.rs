@@ -120,12 +120,36 @@ pub fn harden_trailing_target_args(cmd: &mut clap::Command) {
     }
 }
 
+/// Return `true` when raw CLI arguments request `--json` before `--`.
+pub fn raw_args_request_json<S: AsRef<std::ffi::OsStr>>(raw_args: &[S]) -> bool {
+    let pre_end = raw_args
+        .iter()
+        .position(|a| a.as_ref() == std::ffi::OsStr::new("--"))
+        .unwrap_or(raw_args.len());
+    raw_args[..pre_end]
+        .iter()
+        .any(|a| a.as_ref() == std::ffi::OsStr::new("--json"))
+}
+
+/// Format structured JSON CLI error payload (`{"error": {"kind", "message"}, "next": []}`).
+pub fn format_json_cli_error(exit_code: i32, message: &str) -> Option<String> {
+    let kind = if exit_code == 2 { "usage_error" } else { "error" };
+    serde_json::to_string_pretty(&serde_json::json!({
+        "error": {
+            "kind": kind,
+            "message": message.trim_end(),
+        },
+        "next": [],
+    }))
+    .ok()
+}
+
 /// Inspect matched values of any positional `trailing_var_arg` argument on the active subcommand
 /// that appeared before `--`, returning the first flag-like token (excluding bare `"-"` and `"--"`).
-pub fn find_unknown_flag_before_dashdash(
+pub fn find_unknown_flag_before_dashdash<S: AsRef<std::ffi::OsStr>>(
     cmd: &clap::Command,
     matches: &clap::ArgMatches,
-    raw_args: &[String],
+    raw_args: &[S],
 ) -> Option<String> {
     let mut cur_cmd = cmd;
     let mut cur_matches = matches;
@@ -138,7 +162,9 @@ pub fn find_unknown_flag_before_dashdash(
         }
     }
 
-    let dashdash_pos = raw_args.iter().position(|a| a == "--");
+    let dashdash_pos = raw_args
+        .iter()
+        .position(|a| a.as_ref() == std::ffi::OsStr::new("--"));
     let after_dashdash_count = dashdash_pos
         .map(|pos| raw_args.len().saturating_sub(pos + 1))
         .unwrap_or(0);
@@ -166,18 +192,61 @@ pub fn find_unknown_flag_before_dashdash(
 }
 
 impl<E: Args> RewindCli<E> {
-    /// Parse `std::env::args`, then apply defaults that depend on which flags were typed.
-    pub fn parse_with_arg_sources() -> Self {
+    /// Parse arbitrary OS arguments without panicking on non-UTF-8 paths, returning either
+    /// the parsed CLI or `(exit_code, formatted_message, is_stdout)`.
+    pub fn try_parse_from_os_args<I, T>(
+        args: I,
+    ) -> std::result::Result<Self, (i32, String, bool)>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString>,
+    {
         use clap::{CommandFactory, FromArgMatches};
+        let raw_args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
         let mut cmd = Self::command();
-        let matches = cmd.clone().get_matches();
-        let mut cli = Self::from_arg_matches(&matches)
-            .map_err(|e| e.format(&mut cmd))
-            .unwrap_or_else(|e| e.exit());
+        let matches = match cmd.clone().try_get_matches_from(&raw_args) {
+            Ok(m) => m,
+            Err(err) => {
+                let is_stdout = matches!(
+                    err.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                );
+                let formatted = err.render().to_string();
+                return Err((err.exit_code(), formatted, is_stdout));
+            }
+        };
+        let mut cli = Self::from_arg_matches(&matches).map_err(|e| {
+            let code = e.exit_code();
+            let formatted = e.format(&mut cmd).to_string();
+            (code, formatted, false)
+        })?;
         if let CliCommand::Check(c) = &mut cli.command {
             c.apply_seeds_source(subcommand_arg_from_command_line(&matches, "check", "seeds"));
         }
-        cli
+        Ok(cli)
+    }
+
+    /// Parse `std::env::args_os`, emit JSON error payloads when `--json` is passed, and apply
+    /// defaults that depend on which flags were typed.
+    pub fn parse_with_arg_sources() -> Self {
+        let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let json_mode = raw_args_request_json(&raw_args);
+        match Self::try_parse_from_os_args(raw_args) {
+            Ok(cli) => cli,
+            Err((exit_code, msg, is_stdout)) => {
+                if is_stdout {
+                    print!("{msg}");
+                } else {
+                    if json_mode {
+                        if let Some(json_str) = format_json_cli_error(exit_code, &msg) {
+                            println!("{json_str}");
+                        }
+                    }
+                    eprint!("{msg}");
+                }
+                std::process::exit(exit_code);
+            }
+        }
     }
 }
 
@@ -2878,5 +2947,67 @@ mod tests {
             "{missing_err}"
         );
         assert!(missing_err.contains("file.py:line@offset"), "{missing_err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_parse_handles_non_utf8_os_args_and_json_errors() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let non_utf8_path = OsString::from_vec(b"/tmp/proj-\xff/store".to_vec());
+        let ok = RewindCli::<EmptyExtra>::try_parse_from_os_args([
+            OsString::from("rewindpy"),
+            OsString::from("check"),
+            OsString::from("--store"),
+            non_utf8_path.clone(),
+            OsString::from("--json"),
+            OsString::from("--"),
+            OsString::from("test_mod.py::test_fn"),
+        ])
+        .unwrap();
+        assert!(raw_args_request_json(&[
+            OsString::from("rewindpy"),
+            OsString::from("--json"),
+            OsString::from("--"),
+            non_utf8_path.clone(),
+        ]));
+        assert!(!raw_args_request_json(&[
+            OsString::from("rewindpy"),
+            OsString::from("--"),
+            OsString::from("--json"),
+        ]));
+        let CliCommand::Check(c) = ok.command else {
+            panic!("expected check");
+        };
+        assert_eq!(c.store.unwrap().as_os_str(), non_utf8_path.as_os_str());
+        assert_eq!(c.target, vec!["test_mod.py::test_fn"]);
+
+        // Non-UTF-8 String-typed target yields a clean exit-2 usage error rather than panicking.
+        let utf8_err = RewindCli::<EmptyExtra>::try_parse_from_os_args([
+            OsString::from("rewindpy"),
+            OsString::from("check"),
+            OsString::from("--"),
+            non_utf8_path,
+        ])
+        .unwrap_err();
+        assert_eq!(utf8_err.0, 2);
+
+        let err = RewindCli::<EmptyExtra>::try_parse_from_os_args([
+            OsString::from("rewindpy"),
+            OsString::from("check"),
+            OsString::from("--bogus-flag"),
+            OsString::from("--json"),
+        ])
+        .unwrap_err();
+        assert_eq!(err.0, 2);
+        let rendered = format_json_cli_error(err.0, &err.1).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["error"]["kind"], "usage_error");
+        assert!(parsed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--bogus-flag"));
+        assert_eq!(parsed["next"], serde_json::json!([]));
     }
 }

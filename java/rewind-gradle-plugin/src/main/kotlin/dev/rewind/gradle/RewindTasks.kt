@@ -642,6 +642,11 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         } else {
             emptyList()
         }
+        val examinedArtifacts = if (shouldAuditOutputs) {
+            outputVariants.flatMapTo(LinkedHashSet()) { it.files.keys }.size
+        } else {
+            0
+        }
 
         val artifactDiffs = mutableListOf<RewindArtifactAuditor.NonReproducibleArtifactReport>()
         if (outputVariants.size > 1) {
@@ -690,7 +695,9 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
                 flaky = flaky,
                 conflictingPairs = conflictingPairs,
                 outputVariants = outputVariants,
-                artifactDiffs = artifactDiffs
+                artifactDiffs = artifactDiffs,
+                auditOutputsRequested = shouldAuditOutputs,
+                examinedArtifacts = examinedArtifacts
             )
         )
 
@@ -736,12 +743,18 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         logger.lifecycle(
             "[rewind] rewindCheckBuild summary: passed=${passingRuns.size}/$numSeeds, " +
                 "unenforced=${unenforcedRuns.size}/$numSeeds, " +
-                "failed=${failingRuns.size}/$numSeeds, flaky=$flaky, outputVariants=${outputVariants.size}"
+                "failed=${failingRuns.size}/$numSeeds, flaky=$flaky, outputVariants=${outputVariants.size}" +
+                if (shouldAuditOutputs) ", examinedArtifacts=$examinedArtifacts" else ""
         )
         if (unenforcedRuns.isNotEmpty() && failingRuns.isEmpty() && outputVariants.size <= 1) {
             logger.warn(
                 "[rewind] rewindCheckBuild: ${unenforcedRuns.size}/$numSeeds seeded run(s) had taskOrderEnforced=false; " +
                     "reporting status=inconclusive instead of counting unenforced runs as passing."
+            )
+        } else if (shouldAuditOutputs && examinedArtifacts <= 0 && failingRuns.isEmpty() && outputVariants.size <= 1) {
+            logger.warn(
+                "[rewind] rewindCheckBuild: output reproducibility audit examined 0 artifacts across $numSeeds run(s); " +
+                    "reporting status=inconclusive instead of clean."
             )
         }
         for (pair in conflictingPairs) {
@@ -841,16 +854,20 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         outputVariants: List<OutputVariant> = emptyList(),
         artifactDiffs: List<RewindArtifactAuditor.NonReproducibleArtifactReport> = emptyList(),
         harnessError: String? = null,
-        nestedCommand: String? = null
+        nestedCommand: String? = null,
+        auditOutputsRequested: Boolean = false,
+        examinedArtifacts: Int = 0
     ): String {
         val passedRuns = runs.filter { it.passed && it.orderEnforced }
         val unenforcedRuns = runs.filter { it.passed && !it.orderEnforced }
         val failedRuns = runs.filter { !it.passed }
+        val zeroExaminedOutputs = auditOutputsRequested && examinedArtifacts <= 0
         val status = when {
             harnessError != null -> "harness_error"
             failedRuns.isNotEmpty() -> if (flaky) "flaky" else "failed"
             outputVariants.size > 1 -> "nondeterministic_outputs"
             unenforcedRuns.isNotEmpty() -> "inconclusive"
+            zeroExaminedOutputs -> "inconclusive"
             else -> "clean"
         }
         val root = linkedMapOf<String, Any?>(
@@ -863,6 +880,7 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
             "failed" to failedRuns.size,
             "unenforced_seeds" to unenforcedRuns.map { it.seed },
             "flaky" to flaky,
+            "examined_artifacts" to examinedArtifacts,
             "conflicting_task_pairs" to conflictingPairs.map { p ->
                 linkedMapOf(
                     "earlier_in_pass" to p.earlierInPass,
@@ -883,8 +901,12 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
             root["artifact_diffs"] = RewindHermeticityAuditor.serializeArtifactReports(artifactDiffs)
         }
         if (status == "inconclusive") {
-            root["inconclusive_reason"] =
-                "${unenforcedRuns.size}/${runs.size} seeded run(s) exited 0 without task-order enforcement (taskOrderEnforced=false)."
+            root["inconclusive_reason"] = when {
+                unenforcedRuns.isNotEmpty() ->
+                    "${unenforcedRuns.size}/${runs.size} seeded run(s) exited 0 without task-order enforcement (taskOrderEnforced=false)."
+                else ->
+                    "Output reproducibility audit examined 0 artifacts across ${runs.size} seeded run(s)."
+            }
         }
         if (harnessError != null) {
             root["harness_error"] = harnessError
@@ -964,6 +986,20 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
                                 violations.add(violation)
                             }
                         }
+                        header == "cleanedStaleOutputs=unperformed" -> {
+                            explicitEnforced = false
+                            if (notEnforcedReason == null) {
+                                notEnforcedReason = "clean_stale_outputs_unperformed"
+                            }
+                        }
+                        header.startsWith("cleanStaleOutputsUnperformed=") -> {
+                            val reason = header.removePrefix("cleanStaleOutputsUnperformed=").trim()
+                            explicitEnforced = false
+                            if (reason.isNotEmpty()) {
+                                notEnforcedReason = "clean_stale_outputs_unperformed:$reason"
+                                violations.add("cleanStaleOutputs unperformed: $reason")
+                            }
+                        }
                     }
                     continue
                 }
@@ -981,16 +1017,19 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
             }
             if (taskOrder.isEmpty() && explicitEnforced != true && notEnforcedReason == null) {
                 notEnforcedReason = "empty_task_order_report"
+            } else if (explicitEnforced == null && notEnforcedReason == null) {
+                notEnforcedReason = "missing_task_order_enforced_header"
             }
-            val enforced = (taskOrder.isNotEmpty() || explicitEnforced == true) &&
-                explicitEnforced != false &&
+            val dedupedViolations = violations.distinct()
+            val enforced = explicitEnforced == true &&
+                taskOrder.isNotEmpty() &&
                 notEnforcedReason == null &&
-                violations.isEmpty() &&
+                dedupedViolations.isEmpty() &&
                 (reportedViolationCount == null || reportedViolationCount <= 0)
             return ParsedTaskOrder(
                 taskOrder = taskOrder,
                 orderEnforced = enforced,
-                orderViolations = violations,
+                orderViolations = dedupedViolations,
                 seedOrderNotEnforcedReason = notEnforcedReason
             )
         }
@@ -1737,26 +1776,13 @@ abstract class RewindDiffArtifactsTask : DefaultTask() {
             )
         }
 
-        val diffs = if (fileA.isDirectory && fileB.isDirectory) {
-            RewindArtifactAuditor.diffDirectories(
-                baselineDir = fileA,
-                comparedDir = fileB,
-                baselineLabel = fileA.name,
-                comparedLabel = fileB.name,
-                includeTestReports = includeTestReports.getOrElse(false)
-            ).differences
-        } else {
-            listOfNotNull(
-                RewindArtifactAuditor.diffArtifacts(
-                    baselineFile = fileA,
-                    comparedFile = fileB,
-                    artifactPath = fileB.name,
-                    taskPath = null,
-                    baselineLabel = fileA.name,
-                    comparedLabel = fileB.name
-                )
-            )
-        }
+        val diffs = RewindArtifactAuditor.diffRoots(
+            baseline = fileA,
+            compared = fileB,
+            baselineLabel = fileA.name,
+            comparedLabel = fileB.name,
+            includeTestReports = includeTestReports.getOrElse(false)
+        ).differences
 
         val reportFile = reportJson.get().asFile
         reportFile.parentFile.mkdirs()
@@ -2004,6 +2030,10 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
     @get:Internal
     abstract val projectDirs: ListProperty<String>
 
+    @get:Input
+    @get:Optional
+    abstract val projectBuildDirs: ListProperty<String>
+
     @get:OutputFile
     abstract val reportJson: RegularFileProperty
 
@@ -2037,9 +2067,9 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
             trustedRoot = RewindStaleOutputCleaner.selectTrustedRoot(rootDir.toPath(), buildRoot.toPath())
         )
 
-        val projDirFiles = projectDirs.getOrElse(listOf(rootDir.absolutePath))
-            .map { File(it) }
-            .distinctBy { it.canonicalFile }
+        val projDirFiles = projectDirs.getOrElse(listOf(rootDir.absolutePath)).map { File(it) }
+        val configuredBuildDirs = projectBuildDirs.orNull.orEmpty().map { File(it) }
+        val projectBuildPairs = resolveProjectBuildPairs(projDirFiles, configuredBuildDirs)
         val gradleCmd = RewindTaskSupport.resolveGradleCommand(rootDir, gradleHomeDir.orNull?.asFile)
         val startSeed = baseSeed.get()
 
@@ -2052,7 +2082,7 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
             seeds.add(seed)
 
             // Clean ONLY <proj>/build/classes and <proj>/build/generated* before each run
-            cleanCodegenDirs(projDirFiles)
+            cleanCodegenDirsWithBuildDirs(projectBuildPairs)
 
             val cmd = RewindTaskSupport.buildChildGradleBaseCommand(
                 gradleCmd = gradleCmd,
@@ -2082,7 +2112,7 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
             val errorSummary = if (passed) null else RewindTaskSupport.extractFailureLine(output)
 
             val snapDir = File(workDir, "run-$runIndex")
-            val captured = snapshotCodegenOutputs(projDirFiles, rootCanonPath, snapDir)
+            val captured = snapshotCodegenOutputsWithBuildDirs(projectBuildPairs, rootCanonPath, snapDir)
             capturedSets.add(captured)
             runRecords.add(
                 CodegenRunRecord(
@@ -2113,33 +2143,38 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
         val status = when {
             anyFailed -> "failed"
             diffs.isNotEmpty() -> "nondeterministic_codegen"
+            filesCompared == 0 -> "inconclusive"
             else -> "clean"
         }
 
         reportFile.parentFile.mkdirs()
-        reportFile.writeText(
-            RewindJson.write(
+        val reportPayload = linkedMapOf<String, Any?>(
+            "schemaVersion" to "rewind-codegen-audit/v1",
+            "status" to status,
+            "codegenTasks" to tasks,
+            "seeds" to seeds,
+            "filesCompared" to filesCompared,
+            "nondeterministicCount" to diffs.size,
+            "runs" to runRecords.map { r ->
                 linkedMapOf(
-                    "schemaVersion" to "rewind-codegen-audit/v1",
-                    "status" to status,
-                    "codegenTasks" to tasks,
-                    "seeds" to seeds,
-                    "filesCompared" to filesCompared,
-                    "nondeterministicCount" to diffs.size,
-                    "runs" to runRecords.map { r ->
-                        linkedMapOf(
-                            "runIndex" to r.runIndex,
-                            "seed" to r.seed,
-                            "passed" to r.passed,
-                            "exitCode" to r.exitCode,
-                            "filesCaptured" to r.filesCaptured,
-                            "errorSummary" to r.errorSummary
-                        )
-                    },
-                    "nondeterministicFiles" to RewindHermeticityAuditor.serializeArtifactReports(diffs)
+                    "runIndex" to r.runIndex,
+                    "seed" to r.seed,
+                    "passed" to r.passed,
+                    "exitCode" to r.exitCode,
+                    "filesCaptured" to r.filesCaptured,
+                    "errorSummary" to r.errorSummary
                 )
-            )
+            },
+            "nondeterministicFiles" to RewindHermeticityAuditor.serializeArtifactReports(diffs)
         )
+        if (status == "inconclusive") {
+            reportPayload["inconclusiveReason"] =
+                "No compiled or generated files were found under configured project build directories (filesCompared=0)."
+            logger.warn(
+                "[rewind] rewindAuditCodegen: examined 0 files (filesCompared=0); reporting status=inconclusive."
+            )
+        }
+        reportFile.writeText(RewindJson.write(reportPayload))
 
         logger.lifecycle(
             "[rewind] rewindAuditCodegen summary: status=$status, filesCompared=$filesCompared, " +
@@ -2169,49 +2204,73 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
     }
 
     internal companion object {
+        internal fun resolveProjectBuildPairs(
+            projDirs: List<File>,
+            buildDirs: List<File>
+        ): List<Pair<File, File>> {
+            val paired = if (buildDirs.size == projDirs.size && buildDirs.isNotEmpty()) {
+                projDirs.zip(buildDirs)
+            } else {
+                projDirs.map { it to File(it, "build") }
+            }
+            return paired.distinctBy { (projDir, buildDir) ->
+                projDir.canonicalFile to buildDir.canonicalFile
+            }
+        }
+
+        internal fun cleanCodegenDirs(projDirs: List<File>) {
+            cleanCodegenDirsWithBuildDirs(projDirs.map { it to File(it, "build") })
+        }
+
         /**
-         * Removes `<proj>/build/classes` and `<proj>/build/generated*` without following symlinks,
+         * Removes `<buildDir>/classes` and `<buildDir>/generated*` without following symlinks,
          * unlinking symlinks directly so external symlink targets survive cleanup.
          */
-        internal fun cleanCodegenDirs(projDirs: List<File>) {
-            for (projDir in projDirs) {
-                val buildDir = File(projDir, "build")
+        internal fun cleanCodegenDirsWithBuildDirs(projectBuildPairs: List<Pair<File, File>>) {
+            for ((projDir, buildDir) in projectBuildPairs) {
                 if (!java.nio.file.Files.isDirectory(buildDir.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                     continue
                 }
+                val trustedRoot = RewindStaleOutputCleaner.selectTrustedRoot(projDir.toPath(), buildDir.toPath())
                 buildDir.listFiles()?.forEach { child ->
                     val childPath = child.toPath()
                     val isDirOrLink = java.nio.file.Files.isDirectory(childPath, java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
                         java.nio.file.Files.isSymbolicLink(childPath)
                     if (isDirOrLink && (child.name == "classes" || child.name.startsWith("generated"))) {
-                        RewindStaleOutputCleaner.deleteWithoutFollowingLinks(childPath, projDir.toPath())
+                        RewindStaleOutputCleaner.deleteWithoutFollowingLinks(childPath, trustedRoot)
                     }
                 }
             }
         }
     }
 
-    private fun snapshotCodegenOutputs(
-        projDirs: List<File>,
+    private fun snapshotCodegenOutputsWithBuildDirs(
+        projectBuildPairs: List<Pair<File, File>>,
         rootCanonPath: java.nio.file.Path,
         destDir: File
     ): Set<String> {
         destDir.mkdirs()
         val captured = LinkedHashSet<String>()
-        for (projDir in projDirs) {
-            val buildDir = File(projDir, "build")
+        for ((projDir, buildDir) in projectBuildPairs) {
             if (!buildDir.isDirectory) continue
             val projCanonPath = projDir.canonicalFile.toPath().normalize()
+            val buildCanonPath = buildDir.canonicalFile.toPath().normalize()
             buildDir.listFiles()?.forEach { child ->
                 if (child.isDirectory && (child.name == "classes" || child.name.startsWith("generated"))) {
                     val childPath = child.canonicalFile.toPath().normalize()
                     java.nio.file.Files.walk(childPath).use { stream ->
                         stream.filter { java.nio.file.Files.isRegularFile(it) }.forEach { filePath ->
-                            val rel = if (filePath.startsWith(rootCanonPath)) {
-                                rootCanonPath.relativize(filePath).toString().replace(File.separatorChar, '/')
-                            } else {
-                                val projRel = projCanonPath.relativize(filePath).toString().replace(File.separatorChar, '/')
-                                "${projDir.name}/$projRel"
+                            val rel = when {
+                                filePath.startsWith(rootCanonPath) ->
+                                    rootCanonPath.relativize(filePath).toString().replace(File.separatorChar, '/')
+                                filePath.startsWith(projCanonPath) -> {
+                                    val projRel = projCanonPath.relativize(filePath).toString().replace(File.separatorChar, '/')
+                                    "${projDir.name}/$projRel"
+                                }
+                                else -> {
+                                    val buildRel = buildCanonPath.relativize(filePath).toString().replace(File.separatorChar, '/')
+                                    "${projDir.name}/${buildDir.name}/$buildRel"
+                                }
                             }
                             if (captured.add(rel)) {
                                 val dest = File(destDir, rel)

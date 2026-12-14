@@ -6,11 +6,13 @@ PYTEST_DONT_REWRITE
 from __future__ import annotations
 
 import base64
+import collections
 import contextlib
 import errno
 import gc
 import json
 import locale as _locale
+import operator
 import os
 import socket
 import sys
@@ -294,6 +296,13 @@ def sql_select_lacks_top_level_order_by(sql: str) -> bool:
     return True
 
 
+def _is_sqlite3_cursor(cursor: Any) -> bool:
+    return any(
+        getattr(cls, "__module__", "").split(".")[0] == "sqlite3"
+        for cls in type(cursor).__mro__
+    )
+
+
 class _ShufflingCursorProxy:
     """Transparent DB-API cursor proxy that buffers and shuffles unordered SELECT rows."""
 
@@ -343,6 +352,22 @@ class _ShufflingCursorProxy:
             return self
         return res
 
+    @property
+    def arraysize(self) -> Any:
+        return self._cursor.arraysize
+
+    @arraysize.setter
+    def arraysize(self, value: Any) -> None:
+        self._cursor.arraysize = value
+
+    @property
+    def row_factory(self) -> Any:
+        return self._cursor.row_factory
+
+    @row_factory.setter
+    def row_factory(self, value: Any) -> None:
+        self._cursor.row_factory = value
+
     def fetchone(self) -> Any:
         if not self._should_shuffle():
             return self._cursor.fetchone()
@@ -358,12 +383,30 @@ class _ShufflingCursorProxy:
             if size is None:
                 return self._cursor.fetchmany()
             return self._cursor.fetchmany(size)
-        if size is None:
-            size = int(getattr(self._cursor, "arraysize", 1))
-        if size <= 0:
-            return []
+        raw_size = getattr(self._cursor, "arraysize", 1) if size is None else size
+        effective_size = operator.index(raw_size)
+        if effective_size <= 0:
+            if self._buffered_rows is None:
+                raw = self._cursor.fetchmany() if size is None else self._cursor.fetchmany(size)
+                fetched = list(raw)
+                if not fetched:
+                    return []
+                remaining = list(self._cursor.fetchall())
+                combined = fetched + remaining
+                if self._last_sql is not None:
+                    combined = self._shuffler.shuffle_rows(self._last_sql, combined)
+                self._buffered_rows = combined
+                self._buf_idx = len(fetched)
+                return list(combined[: len(fetched)])
+            if _is_sqlite3_cursor(self._cursor) and sys.version_info < (3, 13):
+                rows = self._buffered_rows
+                rem = list(rows[self._buf_idx :])
+                self._buf_idx = len(rows)
+                return rem
+            raw = self._cursor.fetchmany() if size is None else self._cursor.fetchmany(size)
+            return list(raw) if raw else []
         rows = self._ensure_buffered()
-        end = min(len(rows), self._buf_idx + size)
+        end = min(len(rows), self._buf_idx + effective_size)
         chunk = rows[self._buf_idx : end]
         self._buf_idx = end
         return chunk
@@ -718,53 +761,72 @@ class AsyncSessionConcurrencyGuard:
 
     def __init__(self) -> None:
         self._lock = _orig.orig_Lock()
-        self._active: dict[Any, tuple[Any, str, int]] = {}
+        self._active: dict[Any, dict[Any, tuple[Any, str, int]]] = {}
         self._findings: list[SotaFinding] = []
 
     def enter_op(
         self, session_id: Any, owner_id: Any, op_name: str = "execute"
     ) -> SotaFinding | None:
         key = _hashable_key(session_id)
+        owner_key = _hashable_key(owner_id)
         with self._lock:
-            existing = self._active.get(key)
-            if existing is not None:
-                active_owner, active_op, depth = existing
-                if active_owner != owner_id:
-                    finding = SotaFinding(
-                        detector="sqlalchemy_concurrent_session",
-                        message=(
-                            f"Concurrent async session operation on {session_id!r}: "
-                            f"{op_name!r} by {owner_id!r} while {active_op!r} is active by {active_owner!r}"
-                        ),
-                        location=str(op_name),
-                        details={
-                            "session_id": repr(session_id),
-                            "owner_id": repr(owner_id),
-                            "op_name": op_name,
-                            "active_owner_id": repr(active_owner),
-                            "active_op_name": active_op,
-                        },
-                    )
-                    self._findings.append(finding)
-                    return finding
-                self._active[key] = (active_owner, active_op, depth + 1)
-                return None
+            owners = self._active.get(key)
+            if owners is None:
+                owners = {}
+                self._active[key] = owners
 
-            self._active[key] = (owner_id, op_name, 1)
+            other_entry: tuple[Any, str, int] | None = None
+            for ok, entry in owners.items():
+                if ok != owner_key:
+                    other_entry = entry
+                    break
+
+            existing = owners.get(owner_key)
+            if existing is not None:
+                orig_owner, orig_op, depth = existing
+                owners[owner_key] = (orig_owner, orig_op, depth + 1)
+            else:
+                owners[owner_key] = (owner_id, op_name, 1)
+
+            if other_entry is not None:
+                active_owner, active_op, _ = other_entry
+                finding = SotaFinding(
+                    detector="sqlalchemy_concurrent_session",
+                    message=(
+                        f"Concurrent async session operation on {session_id!r}: "
+                        f"{op_name!r} by {owner_id!r} while {active_op!r} is active by {active_owner!r}"
+                    ),
+                    location=str(op_name),
+                    details={
+                        "session_id": repr(session_id),
+                        "owner_id": repr(owner_id),
+                        "op_name": op_name,
+                        "active_owner_id": repr(active_owner),
+                        "active_op_name": active_op,
+                    },
+                )
+                self._findings.append(finding)
+                return finding
+
             return None
 
     def exit_op(self, session_id: Any, owner_id: Any) -> None:
         key = _hashable_key(session_id)
+        owner_key = _hashable_key(owner_id)
         with self._lock:
-            existing = self._active.get(key)
+            owners = self._active.get(key)
+            if owners is None:
+                return
+            existing = owners.get(owner_key)
             if existing is None:
                 return
-            active_owner, active_op, depth = existing
-            if active_owner == owner_id:
-                if depth <= 1:
+            orig_owner, orig_op, depth = existing
+            if depth <= 1:
+                del owners[owner_key]
+                if not owners:
                     del self._active[key]
-                else:
-                    self._active[key] = (active_owner, active_op, depth - 1)
+            else:
+                owners[owner_key] = (orig_owner, orig_op, depth - 1)
 
     @contextlib.contextmanager
     def guard_op(
@@ -1932,6 +1994,48 @@ class NetReplayDivergenceError(ValueError):
     """Raised when net_replay outbound traffic diverges from recorded WireFrames."""
 
 
+def validate_recv_into_args(buffer: Any, nbytes: int = 0) -> int:
+    """Validate recv_into(buffer, nbytes) arguments and return effective byte count."""
+    raw_view = memoryview(buffer)
+    try:
+        if raw_view.readonly or not raw_view.c_contiguous:
+            raise TypeError(
+                f"recv_into() argument 1 must be read-write bytes-like object, not {type(buffer).__name__}"
+            )
+        req = operator.index(nbytes)
+        if req < 0:
+            raise ValueError("negative buffersize in recv_into")
+        with raw_view.cast("B") as byte_view:
+            capacity = byte_view.nbytes
+    finally:
+        raw_view.release()
+    if req > capacity:
+        raise ValueError("buffer too small for requested bytes")
+    return capacity if req == 0 else req
+
+
+def _is_unwinding_exception() -> bool:
+    if sys.exc_info()[1] is not None:
+        return True
+    try:
+        frame: Any = sys._getframe(1)
+    except Exception:
+        return False
+    for _ in range(8):
+        if frame is None:
+            break
+        if frame.f_code.co_name == "__exit__":
+            f_locals = frame.f_locals
+            if (
+                f_locals.get("exc_val") is not None
+                or f_locals.get("orig_exc") is not None
+                or f_locals.get("exc_type") is not None
+            ):
+                return True
+        frame = frame.f_back
+    return False
+
+
 class WireFrameNetController:
     """Thread-safe recorder and replayer for capsule_v2 WireFrame payloads."""
 
@@ -1945,9 +2049,14 @@ class WireFrameNetController:
         self._conn_id_by_sock: dict[int, int] = {}
         self._next_conn_ordinal: int = 1
         self._virtual_conns: dict[int, tuple[int, Any, Any]] = {}
+        self._virtual_proto_filters: dict[int, str | None] = {}
         self._pinned_conn_ids: set[int] = set()
         self._recv_buffers: dict[int, bytearray] = {}
         self._send_buffers: dict[int, bytearray] = {}
+        self._send_frame_queues: dict[int, collections.deque[list[int]]] = {}
+        self._outbound_loaded: set[int] = set()
+        self._outbound_completed: set[int] = set()
+        self._failed_outbound_conns: set[int] = set()
         self._replay_sent: list[tuple[int, Any, bytes]] = []
         self._closed_socks: set[int] = set()
 
@@ -2036,9 +2145,14 @@ class WireFrameNetController:
             self._conn_id_by_sock.clear()
             self._next_conn_ordinal = 1
             self._virtual_conns.clear()
+            self._virtual_proto_filters.clear()
             self._pinned_conn_ids.clear()
             self._recv_buffers.clear()
             self._send_buffers.clear()
+            self._send_frame_queues.clear()
+            self._outbound_loaded.clear()
+            self._outbound_completed.clear()
+            self._failed_outbound_conns.clear()
             self._replay_sent.clear()
             self._closed_socks.clear()
 
@@ -2084,6 +2198,8 @@ class WireFrameNetController:
             final_proto = prev_proto if protocol is None else norm_proto
             entry = (mapped_conn_id, final_addr, final_proto)
             self._virtual_conns[sock_key] = entry
+            if protocol is not None:
+                self._virtual_proto_filters[sock_key] = target_proto_key
             self._recv_buffers.setdefault(sock_key, bytearray())
             return entry
 
@@ -2134,6 +2250,9 @@ class WireFrameNetController:
         self._pinned_conn_ids.add(mapped_conn_id)
         entry = (mapped_conn_id, address, norm_proto)
         self._virtual_conns[sock_key] = entry
+        self._virtual_proto_filters[sock_key] = (
+            target_proto_key if protocol is not None else None
+        )
         self._recv_buffers.setdefault(sock_key, bytearray())
         return entry
 
@@ -2151,6 +2270,33 @@ class WireFrameNetController:
         """Return True if sock is registered as a virtual replay socket."""
         with self._lock:
             return id(sock) in self._virtual_conns
+
+    @staticmethod
+    def _raise_replay_divergence(expected_str: str, actual_str: str, msg: str | None = None) -> None:
+        from .scheduler import get_active_scheduler
+
+        sched = get_active_scheduler()
+        if sched is not None and not getattr(sched, "_finished", False):
+            sched.report_divergence(expected=expected_str, actual=actual_str)
+        raise NetReplayDivergenceError(
+            msg or f"net_replay outbound payload mismatch: expected {expected_str}, got {actual_str}"
+        )
+
+    def _consume_send_queue_locked(self, sock_key: int, nbytes: int) -> None:
+        q = self._send_frame_queues.get(sock_key)
+        if q is None:
+            return
+        rem = nbytes
+        while q and rem > 0:
+            head = q[0]
+            if rem >= head[1]:
+                rem -= head[1]
+                q.popleft()
+                self._outbound_completed.add(head[0])
+                self._replay_consumed.add(head[0])
+            else:
+                head[1] -= rem
+                rem = 0
 
     def replay_send(
         self,
@@ -2192,7 +2338,11 @@ class WireFrameNetController:
 
             if not send_buf:
                 for idx, frame in enumerate(self._replay_frames):
-                    if idx in self._replay_consumed:
+                    if (
+                        idx in self._outbound_loaded
+                        or idx in self._outbound_completed
+                        or idx in self._replay_consumed
+                    ):
                         continue
                     if _is_inbound_direction(getattr(frame, "direction", None)):
                         continue
@@ -2203,45 +2353,49 @@ class WireFrameNetController:
                         or _protocol_key(getattr(frame, "protocol", None))
                         == target_proto_key
                     ):
-                        self._replay_consumed.add(idx)
+                        self._outbound_loaded.add(idx)
                         frame_bytes = bytes(getattr(frame, "payload_bytes", b""))
                         if frame_bytes:
                             send_buf.extend(frame_bytes)
+                            self._send_frame_queues.setdefault(
+                                sock_key, collections.deque()
+                            ).append([idx, len(frame_bytes)])
                             break
+                        self._outbound_completed.add(idx)
+                        self._replay_consumed.add(idx)
 
             if send_buf:
                 if len(payload) >= len(send_buf):
                     expected = bytes(send_buf)
                     actual_prefix = payload[: len(expected)]
                     if actual_prefix != expected:
+                        self._failed_outbound_conns.add(conn_id)
                         mismatch = (repr(expected), repr(actual_prefix))
                     else:
                         send_buf.clear()
+                        self._consume_send_queue_locked(sock_key, len(expected))
                         self._replay_sent.append((conn_id, norm_proto, expected))
                         return len(expected)
                 else:
                     expected_prefix = bytes(send_buf[: len(payload)])
                     if payload != expected_prefix:
+                        self._failed_outbound_conns.add(conn_id)
                         mismatch = (repr(expected_prefix), repr(payload))
                     else:
                         del send_buf[: len(payload)]
+                        self._consume_send_queue_locked(sock_key, len(payload))
                         self._replay_sent.append((conn_id, norm_proto, payload))
                         return len(payload)
             elif has_recorded_outbound:
+                self._failed_outbound_conns.add(conn_id)
                 mismatch = ("<end of recorded outbound frames>", repr(payload))
             else:
                 self._replay_sent.append((conn_id, norm_proto, payload))
                 return len(payload)
 
         expected_str, actual_str = mismatch
-        from .scheduler import get_active_scheduler
-
-        sched = get_active_scheduler()
-        if sched is not None and not getattr(sched, "_finished", False):
-            sched.report_divergence(expected=expected_str, actual=actual_str)
-        raise NetReplayDivergenceError(
-            f"net_replay outbound payload mismatch: expected {expected_str}, got {actual_str}"
-        )
+        self._raise_replay_divergence(expected_str, actual_str)
+        return 0  # unreachable
 
     def _find_next_replay_frame_locked(
         self,
@@ -2282,12 +2436,15 @@ class WireFrameNetController:
         protocol: Any = None,
     ) -> bytes:
         """Read bytes from pinned virtual replay inbound frames without OS I/O."""
+        req_bufsize = operator.index(bufsize)
+        if req_bufsize < 0:
+            raise ValueError("negative buffersize in recv")
         peek = bool(flags & getattr(socket, "MSG_PEEK", 0))
         with self._lock:
             conn_id, _, conn_proto = self._pin_virtual_socket_locked(
                 sock, None, protocol
             )
-            if bufsize <= 0:
+            if req_bufsize == 0:
                 return b""
             sock_key = id(sock)
             buf = self._recv_buffers.setdefault(sock_key, bytearray())
@@ -2299,6 +2456,8 @@ class WireFrameNetController:
                 target_proto_key = _protocol_key(conn_proto)
 
             if peek:
+                if buf:
+                    return bytes(buf[:req_bufsize])
                 matched_peek_idx, has_explicit_peeks = self._find_next_replay_frame_locked(
                     conn_id,
                     target_proto_key,
@@ -2310,7 +2469,7 @@ class WireFrameNetController:
                     peek_bytes = bytes(
                         getattr(self._replay_frames[matched_peek_idx], "payload_bytes", b"")
                     )
-                    return peek_bytes[:bufsize]
+                    return peek_bytes[:req_bufsize]
                 if has_explicit_peeks:
                     return b""
 
@@ -2332,18 +2491,100 @@ class WireFrameNetController:
             if not buf:
                 return b""
 
-            chunk = bytes(buf[:bufsize])
+            chunk = bytes(buf[:req_bufsize])
             if not peek:
-                del buf[:bufsize]
+                del buf[:req_bufsize]
             return chunk
 
-    def close_virtual_socket(self, sock: Any) -> None:
-        """Clean up virtual replay socket state and mark the socket closed."""
-        sock_key = id(sock)
+    def replay_recv_into(
+        self,
+        sock: Any,
+        buffer: Any,
+        nbytes: int = 0,
+        flags: int = 0,
+        protocol: Any = None,
+    ) -> int:
+        """Validate destination buffer and read replay bytes into it."""
+        req_n = validate_recv_into_args(buffer, nbytes)
+        data = self.replay_recv(sock, req_n, flags=flags, protocol=protocol)
+        if data:
+            with memoryview(buffer).cast("B") as view:
+                view[: len(data)] = data
+        return len(data)
+
+    def _collect_pending_outbound_locked(
+        self,
+        *,
+        conn_id: int | None = None,
+        sock_key: int | None = None,
+        proto_filter: str | None = None,
+    ) -> bytes:
+        pending_parts: list[bytes] = []
+        if sock_key is not None:
+            buf = self._send_buffers.get(sock_key)
+            if buf:
+                pending_parts.append(bytes(buf))
+        else:
+            for s_key, buf in self._send_buffers.items():
+                if not buf:
+                    continue
+                vc = self._virtual_conns.get(s_key)
+                cid = vc[0] if vc is not None else None
+                if cid is not None and cid in self._failed_outbound_conns:
+                    continue
+                if conn_id is not None and cid != conn_id:
+                    continue
+                pending_parts.append(bytes(buf))
+
+        for idx, frame in enumerate(self._replay_frames):
+            if (
+                idx in self._outbound_loaded
+                or idx in self._outbound_completed
+                or idx in self._replay_consumed
+            ):
+                continue
+            if _is_inbound_direction(getattr(frame, "direction", None)):
+                continue
+            frame_cid = int(getattr(frame, "conn_id", -1))
+            if frame_cid in self._failed_outbound_conns:
+                continue
+            if conn_id is not None and frame_cid != conn_id:
+                continue
+            if proto_filter is not None and _protocol_key(getattr(frame, "protocol", None)) != proto_filter:
+                continue
+            frame_bytes = bytes(getattr(frame, "payload_bytes", b""))
+            if frame_bytes:
+                pending_parts.append(frame_bytes)
+        return b"".join(pending_parts)
+
+    def validate_session_complete(self) -> None:
+        """Verify all required recorded outbound bytes were sent before session completion."""
+        pending = b""
         with self._lock:
-            self._virtual_conns.pop(sock_key, None)
+            if not self._replay_loaded:
+                return
+            pending = self._collect_pending_outbound_locked()
+            if pending:
+                for frame in self._replay_frames:
+                    if not _is_inbound_direction(getattr(frame, "direction", None)):
+                        self._failed_outbound_conns.add(int(getattr(frame, "conn_id", -1)))
+        if pending:
+            self._raise_replay_divergence(
+                repr(pending),
+                "<session ended before sending required outbound bytes>",
+                msg=f"net_replay missing required outbound payload at session end: {pending!r}",
+            )
+
+    def close_virtual_socket(self, sock: Any) -> None:
+        """Clean up virtual replay socket state, mark closed, and validate pending outbound bytes."""
+        sock_key = id(sock)
+        pending = b""
+        with self._lock:
+            vc = self._virtual_conns.pop(sock_key, None)
+            proto_filter = self._virtual_proto_filters.pop(sock_key, None)
             self._recv_buffers.pop(sock_key, None)
-            self._send_buffers.pop(sock_key, None)
+            send_buf = self._send_buffers.pop(sock_key, None)
+            self._send_frame_queues.pop(sock_key, None)
             self._conn_id_by_sock.pop(sock_key, None)
             if sock_key not in self._closed_socks:
                 self._closed_socks.add(sock_key)
@@ -2351,6 +2592,28 @@ class WireFrameNetController:
                     _orig.orig_weakref_finalize(sock, self._closed_socks.discard, sock_key)
                 except TypeError:
                     pass
+            if vc is not None:
+                conn_id = vc[0]
+                if conn_id not in self._failed_outbound_conns:
+                    parts: list[bytes] = []
+                    if send_buf:
+                        parts.append(bytes(send_buf))
+                    rem_frames = self._collect_pending_outbound_locked(
+                        conn_id=conn_id,
+                        sock_key=-1,
+                        proto_filter=proto_filter,
+                    )
+                    if rem_frames:
+                        parts.append(rem_frames)
+                    pending = b"".join(parts)
+                    if pending:
+                        self._failed_outbound_conns.add(conn_id)
+        if pending and not _is_unwinding_exception():
+            self._raise_replay_divergence(
+                repr(pending),
+                "<socket closed before sending required outbound bytes>",
+                msg=f"net_replay socket closed with pending required outbound bytes: {pending!r}",
+            )
 
     def next_replay_payload(
         self, conn_id: int, protocol: Any = None
@@ -2401,9 +2664,14 @@ class WireFrameNetController:
             self._conn_id_by_sock.clear()
             self._next_conn_ordinal = 1
             self._virtual_conns.clear()
+            self._virtual_proto_filters.clear()
             self._pinned_conn_ids.clear()
             self._recv_buffers.clear()
             self._send_buffers.clear()
+            self._send_frame_queues.clear()
+            self._outbound_loaded.clear()
+            self._outbound_completed.clear()
+            self._failed_outbound_conns.clear()
             self._replay_sent.clear()
             self._closed_socks.clear()
 
@@ -2435,9 +2703,21 @@ def set_sota_config(cfg: SotaRuntimeConfig | None) -> SotaRuntimeConfig:
     global _SOTA_CONFIG, _SOTA_ENABLED
     new_cfg = SotaRuntimeConfig() if cfg is None else cfg
     with _SOTA_LOCK:
+        prev_cfg = _SOTA_CONFIG
         _SOTA_CONFIG = new_cfg
         _SOTA_ENABLED = bool(new_cfg.any_enabled)
         wire = _ACTIVE_WIRE
+    if (
+        prev_cfg.net_replay
+        and not new_cfg.net_replay
+        and wire.has_replay_session
+        and not _is_unwinding_exception()
+    ):
+        try:
+            wire.validate_session_complete()
+        except BaseException:
+            wire.clear()
+            raise
     if new_cfg.net_replay:
         if new_cfg.net_replay_frames is not None:
             wire.load_replay_frames(load_net_replay_frames(new_cfg.net_replay_frames))
@@ -2462,10 +2742,26 @@ def sota_context(**kwargs: Any) -> Iterator[SotaRuntimeConfig]:
             _ACTIVE_FS_CHAOS = FsChaosController(seed=cfg.seed)
             _ACTIVE_DNS_CHAOS = DnsChaosController(seed=cfg.seed)
     set_sota_config(cfg)
+    exc_active = False
     try:
         yield cfg
+    except BaseException:
+        exc_active = True
+        raise
     finally:
-        set_sota_config(prev)
+        try:
+            if exc_active:
+                global _SOTA_CONFIG, _SOTA_ENABLED
+                with _SOTA_LOCK:
+                    _SOTA_CONFIG = prev
+                    _SOTA_ENABLED = bool(prev.any_enabled)
+                if prev.net_replay:
+                    set_sota_config(prev)
+            else:
+                set_sota_config(prev)
+        finally:
+            if cfg.net_replay and not prev.net_replay:
+                get_active_wire_controller().clear()
 
 
 def get_active_fs_case_detector() -> FsCaseMismatchDetector:

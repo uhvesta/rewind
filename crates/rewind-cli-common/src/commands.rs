@@ -50,18 +50,9 @@ pub struct ExistingRunContext {
     pub runtime_version: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RecordedLaunchPolicy {
-    pub conflict_sites: Vec<String>,
-    pub pct_horizon: Option<u64>,
-    pub first_concurrent_step: Option<u64>,
-    pub last_concurrent_step: Option<u64>,
-    pub port_isolation: bool,
-    pub port_range_base: Option<u16>,
-    pub port_range_size: Option<u16>,
-    pub netns: bool,
-    pub no_warm_pool: bool,
-}
+pub use rewind_core::runner::{
+    load_recorded_launch_policy, strip_netns_command_wrapper, RecordedLaunchPolicy,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,51 +70,6 @@ pub fn detect_inputs_drift(parent_hash: &str, current_hash: &str) -> Option<Inpu
     } else {
         None
     }
-}
-
-pub fn load_recorded_launch_policy(
-    parent: &RunRecord,
-    parent_dir: Option<&Path>,
-) -> RecordedLaunchPolicy {
-    let cal = &parent.perturbations.calibration;
-    let netns = parent.command.first().map(String::as_str) == Some("unshare")
-        && parent.command.get(1).map(String::as_str) == Some("-rn");
-    let mut policy = RecordedLaunchPolicy {
-        pct_horizon: cal.pct_horizon,
-        first_concurrent_step: cal.first_concurrent_step,
-        last_concurrent_step: cal.last_concurrent_step,
-        netns,
-        no_warm_pool: netns,
-        ..RecordedLaunchPolicy::default()
-    };
-    if let Some(dir) = parent_dir {
-        if let Ok(raw) = std::fs::read_to_string(dir.join(".worker_config.json")) {
-            if let Ok(wc) = serde_json::from_str::<rewind_core::schema::WorkerConfig>(&raw) {
-                if !wc.conflict_sites.is_empty() {
-                    policy.conflict_sites = wc.conflict_sites;
-                }
-                if wc.pct_horizon.is_some() {
-                    policy.pct_horizon = wc.pct_horizon;
-                }
-                if wc.first_concurrent_step.is_some() {
-                    policy.first_concurrent_step = wc.first_concurrent_step;
-                }
-                if wc.last_concurrent_step.is_some() {
-                    policy.last_concurrent_step = wc.last_concurrent_step;
-                }
-                if wc.port_isolation {
-                    policy.port_isolation = true;
-                }
-                if let (Some(start), Some(end)) = (wc.port_range_start, wc.port_range_end) {
-                    if end >= start {
-                        policy.port_range_base = Some(start);
-                        policy.port_range_size = Some(end.saturating_sub(start).saturating_add(1));
-                    }
-                }
-            }
-        }
-    }
-    policy
 }
 
 pub trait CliBackend {
@@ -533,7 +479,7 @@ pub fn infer_python_flag_from_records(records: &[RunRecord]) -> Option<(&'static
     let cmd0 = records
         .iter()
         .filter(|r| r.runtime == RuntimeKind::Python)
-        .find_map(|r| r.command.first())?;
+        .find_map(|r| strip_netns_command_wrapper(&r.command).0.first())?;
     let path = Path::new(cmd0);
     let file_name = path
         .file_name()
@@ -1718,28 +1664,15 @@ pub fn execute_replay_with_backend(
     })
 }
 
-/// A replay is identical only when it reproduced the parent's outcome (same status, not a
-/// divergence/error/harness error) AND both traces carry the same NON-EMPTY event hash. An
-/// empty hash on either side means no trace was observed, which is never evidence of identity.
+/// Strict replay equivalence + evidence-eligibility check delegating to
+/// [`rewind_core::evidence::is_replay_equivalent`].
 pub fn replay_is_identical(rec: &RunRecord, parent: &RunRecord) -> bool {
-    rec.status != RunStatus::Divergence
-        && rec.status != RunStatus::Error
-        && rec.status != RunStatus::HarnessError
-        && rec.status == parent.status
-        && !rec.event_hash.is_empty()
-        && !parent.event_hash.is_empty()
-        && rec.event_hash == parent.event_hash
+    rewind_core::evidence::is_replay_equivalent(parent, rec)
 }
 
 fn handle_replay(args: &ReplayArgs, backend: &dyn CliBackend) -> Result<i32> {
     let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
-    let (parent, parent_dir) = match store.read_run_record(&args.run_id) {
-        Ok(res) => res,
-        Err(e) => {
-            eprintln!("error: {e:#}");
-            return Ok(1);
-        }
-    };
+    let (parent, parent_dir) = store.read_run_record(&args.run_id)?;
 
     let outcome = execute_replay_with_backend(args, backend, &store, &parent, parent_dir)?;
     let rec = &outcome.run;
@@ -2329,13 +2262,7 @@ fn handle_events_to(args: &EventsArgs, out: &mut impl Write) -> Result<i32> {
         }
     }
     let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
-    let (_rec, run_dir) = match store.read_run_record(&args.run_id) {
-        Ok(res) => res,
-        Err(e) => {
-            eprintln!("error: {e:#}");
-            return Ok(1);
-        }
-    };
+    let (_rec, run_dir) = store.read_run_record(&args.run_id)?;
 
     let kind_filter = match &args.kind {
         Some(k) => match EventKind::from_str_name(k) {
@@ -7171,5 +7098,80 @@ EOF
         assert!(std::fs::metadata(&ev_path).unwrap().len() > 0);
         // Seed 0 fail + seed 1 pass_fast + seed 1 baseline rerun with pass_fast=false.
         assert_eq!(invocations.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn carbon_i16_i18_standalone_error_propagation_and_unshare_flag_inference() {
+        use std::ffi::OsStr;
+
+        // 1. Standalone replay / events propagate store lookup errors so run_cli --json emits JSON error.
+        let dir = TempDir::new();
+        let store_path = dir.path().join("runs");
+        std::fs::create_dir_all(&store_path).unwrap();
+
+        let replay_args = ReplayArgs {
+            run_id: "missing1234".to_string(),
+            store: Some(store_path.clone()),
+            debug: false,
+            max_steps: None,
+            timeout_virtual: None,
+            wall_timeout: None,
+            granularity: None,
+            json: true,
+        };
+        let events_args = EventsArgs {
+            run_id: "missing1234".to_string(),
+            from: None,
+            to: None,
+            thread: None,
+            kind: None,
+            limit: None,
+            json: true,
+            store: Some(store_path.clone()),
+        };
+
+        struct DummyBackend;
+        impl CliBackend for DummyBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindpy"
+            }
+            fn resolve_for_check(&self, _: &CheckArgs, _: u64) -> Result<ResolvedRunContext> {
+                unreachable!()
+            }
+            fn resolve_for_existing(
+                &self,
+                _: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                unreachable!()
+            }
+        }
+        assert!(handle_replay(&replay_args, &DummyBackend).is_err());
+        let mut sink = Vec::new();
+        assert!(handle_events_to(&events_args, &mut sink).is_err());
+
+        // 2. infer_python_flag_from_records unwraps `unshare -rn sh -c ... _` netns wrappers.
+        let venv = dir.path().join(".venv");
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let py_exe = venv.join("bin/python3");
+        std::fs::write(&py_exe, b"").unwrap();
+        let mut rec = make_test_run_record("py_netns", 0, RunStatus::Fail, 1, "sha256:x");
+        rec.runtime = RuntimeKind::Python;
+        rec.command = vec![
+            "unshare".into(),
+            "-rn".into(),
+            "sh".into(),
+            "-c".into(),
+            "exec \"$@\"".into(),
+            "_".into(),
+            py_exe.to_string_lossy().into_owned(),
+            "-m".into(),
+            "rewindpy.worker".into(),
+        ];
+        assert_eq!(
+            infer_python_flag_from_records(&[rec]),
+            Some(("--venv", venv.to_string_lossy().into_owned()))
+        );
+        let _ = OsStr::new("");
     }
 }
