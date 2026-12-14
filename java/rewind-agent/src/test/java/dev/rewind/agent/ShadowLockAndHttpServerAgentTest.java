@@ -585,36 +585,63 @@ public class ShadowLockAndHttpServerAgentTest {
 
     @Test
     void junitJupiterTimeoutWatcherDoesNotTriggerStateLeak(@TempDir Path tempDir) throws Exception {
-        Path runDir = tempDir.resolve("watcher");
-        SessionConfig cfg = new SessionConfig();
-        cfg.runDir = runDir;
-        cfg.seed = 5L;
-        cfg.checkStateLeak = true;
+        // 1) Uncorroborated user Thread merely named "junit-jupiter-timeout-watcher" MUST trigger state_leak (Wave J J-JVM-02).
+        Path spoofRunDir = tempDir.resolve("watcher-spoof");
+        SessionConfig spoofCfg = new SessionConfig();
+        spoofCfg.runDir = spoofRunDir;
+        spoofCfg.seed = 5L;
+        spoofCfg.checkStateLeak = true;
 
         final java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.CountDownLatch stop = new java.util.concurrent.CountDownLatch(1);
-        Thread watcher = new Thread(() -> {
+        Thread spoofWatcher = new Thread(() -> {
             started.countDown();
             try {
                 stop.await();
             } catch (InterruptedException ignored) {
             }
         }, "junit-jupiter-timeout-watcher");
-        watcher.setDaemon(false);
+        spoofWatcher.setDaemon(false);
 
-        SessionResult res;
+        SessionResult spoofRes;
         try {
-            res = runSession(cfg, () -> {
-                watcher.start();
+            spoofRes = runSession(spoofCfg, () -> {
+                spoofWatcher.start();
                 started.await();
             });
         } finally {
             stop.countDown();
-            watcher.join(1000L);
+            spoofWatcher.join(1000L);
+        }
+        assertEquals("fail", spoofRes.status);
+        assertNotNull(spoofRes.failure);
+        assertEquals("state_leak", spoofRes.failure.kind);
+        assertTrue(spoofRes.failure.message.contains("junit-jupiter-timeout-watcher"),
+                () -> "Unexpected failure message: " + spoofRes.failure.message);
+
+        // 2) Corroborated ScheduledThreadPoolExecutor timeout watcher (MAX_PRIORITY + ThreadPoolExecutor$Worker + TimeoutExtension present) does not trigger state_leak.
+        Path realRunDir = tempDir.resolve("watcher-real");
+        SessionConfig realCfg = new SessionConfig();
+        realCfg.runDir = realRunDir;
+        realCfg.seed = 6L;
+        realCfg.checkStateLeak = true;
+
+        java.util.concurrent.ScheduledExecutorService watcherExec =
+                java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "junit-jupiter-timeout-watcher");
+                    t.setPriority(Thread.MAX_PRIORITY);
+                    return t;
+                });
+        SessionResult realRes;
+        try {
+            realRes = runSession(realCfg, () -> watcherExec.submit(() -> {}).get());
+        } finally {
+            watcherExec.shutdownNow();
+            watcherExec.awaitTermination(2L, java.util.concurrent.TimeUnit.SECONDS);
         }
 
-        assertEquals("pass", res.status, () -> res.failure != null ? res.failure.message : "");
-        assertEquals(0, res.unmanagedThreadsObserved);
+        assertEquals("pass", realRes.status, () -> realRes.failure != null ? realRes.failure.message : "");
+        assertEquals(0, realRes.unmanagedThreadsObserved);
         assertNull(StateSnapshot.capture(null).diff(StateSnapshot.capture(null)));
     }
 

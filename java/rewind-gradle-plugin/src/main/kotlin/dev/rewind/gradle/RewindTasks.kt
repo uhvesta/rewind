@@ -1000,6 +1000,20 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
                                 violations.add("cleanStaleOutputs unperformed: $reason")
                             }
                         }
+                        header == "cleanedStaleOutputs=incomplete" -> {
+                            explicitEnforced = false
+                            if (notEnforcedReason == null) {
+                                notEnforcedReason = "clean_stale_outputs_incomplete"
+                            }
+                        }
+                        header.startsWith("cleanStaleOutputsIncomplete=") -> {
+                            val reason = header.removePrefix("cleanStaleOutputsIncomplete=").trim()
+                            explicitEnforced = false
+                            if (reason.isNotEmpty()) {
+                                notEnforcedReason = "clean_stale_outputs_incomplete:$reason"
+                                violations.add("cleanStaleOutputs incomplete: $reason")
+                            }
+                        }
                     }
                     continue
                 }
@@ -2082,7 +2096,12 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
             seeds.add(seed)
 
             // Clean ONLY <proj>/build/classes and <proj>/build/generated* before each run
-            cleanCodegenDirsWithBuildDirs(projectBuildPairs)
+            cleanCodegenDirsWithBuildDirs(
+                projectBuildPairs = projectBuildPairs,
+                rootProjectDir = rootDir
+            ) { msg ->
+                logger.warn(msg)
+            }
 
             val cmd = RewindTaskSupport.buildChildGradleBaseCommand(
                 gradleCmd = gradleCmd,
@@ -2112,7 +2131,7 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
             val errorSummary = if (passed) null else RewindTaskSupport.extractFailureLine(output)
 
             val snapDir = File(workDir, "run-$runIndex")
-            val captured = snapshotCodegenOutputsWithBuildDirs(projectBuildPairs, rootCanonPath, snapDir)
+            val captured = snapshotCodegenOutputsWithBuildDirs(projectBuildPairs, rootDir, rootCanonPath, snapDir)
             capturedSets.add(captured)
             runRecords.add(
                 CodegenRunRecord(
@@ -2214,7 +2233,9 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
                 projDirs.map { it to File(it, "build") }
             }
             return paired.distinctBy { (projDir, buildDir) ->
-                projDir.canonicalFile to buildDir.canonicalFile
+                val projKey = runCatching { projDir.canonicalFile }.getOrDefault(projDir.absoluteFile)
+                val buildKey = runCatching { buildDir.canonicalFile }.getOrDefault(buildDir.absoluteFile)
+                projKey to buildKey
             }
         }
 
@@ -2224,10 +2245,29 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
 
         /**
          * Removes `<buildDir>/classes` and `<buildDir>/generated*` without following symlinks,
-         * unlinking symlinks directly so external symlink targets survive cleanup.
+         * unlinking symlinks directly so external symlink targets survive cleanup. Refuses any
+         * build directory that fails canonical project/root safety validation (`unsafeBuildDirReason`
+         * or symlink/intermediate-path checks) before enumerating or deleting children.
          */
-        internal fun cleanCodegenDirsWithBuildDirs(projectBuildPairs: List<Pair<File, File>>) {
+        internal fun cleanCodegenDirsWithBuildDirs(
+            projectBuildPairs: List<Pair<File, File>>,
+            rootProjectDir: File? = null,
+            onSkippedProject: (String) -> Unit = {}
+        ) {
             for ((projDir, buildDir) in projectBuildPairs) {
+                val effectiveRoot = rootProjectDir ?: projDir
+                val unsafeReason = RewindStaleOutputCleaner.unsafeProjectBuildDirReason(
+                    projectDir = projDir,
+                    buildDir = buildDir,
+                    rootProjectDir = effectiveRoot
+                )
+                if (unsafeReason != null) {
+                    onSkippedProject(
+                        "[rewind] rewindAuditCodegen: skipped unsafe build directory '${buildDir.absolutePath}' " +
+                            "for project '${projDir.absolutePath}': $unsafeReason"
+                    )
+                    continue
+                }
                 if (!java.nio.file.Files.isDirectory(buildDir.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                     continue
                 }
@@ -2246,13 +2286,19 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
 
     private fun snapshotCodegenOutputsWithBuildDirs(
         projectBuildPairs: List<Pair<File, File>>,
+        rootDir: File,
         rootCanonPath: java.nio.file.Path,
         destDir: File
     ): Set<String> {
         destDir.mkdirs()
         val captured = LinkedHashSet<String>()
         for ((projDir, buildDir) in projectBuildPairs) {
-            if (!buildDir.isDirectory) continue
+            if (RewindStaleOutputCleaner.unsafeProjectBuildDirReason(projDir, buildDir, rootDir) != null) {
+                continue
+            }
+            if (!java.nio.file.Files.isDirectory(buildDir.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                continue
+            }
             val projCanonPath = projDir.canonicalFile.toPath().normalize()
             val buildCanonPath = buildDir.canonicalFile.toPath().normalize()
             buildDir.listFiles()?.forEach { child ->

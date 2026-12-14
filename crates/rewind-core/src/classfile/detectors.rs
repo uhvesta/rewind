@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::parser::{
-    ClassView, CodeView, Instruction, MethodView, Operand, ACC_FINAL, ACC_PRIVATE, ACC_STATIC,
-    ACC_SYNCHRONIZED, ACC_SYNTHETIC, ACC_VOLATILE,
+    ClassView, CodeView, Instruction, MethodView, Operand, ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE,
+    ACC_STATIC, ACC_SYNCHRONIZED, ACC_SYNTHETIC, ACC_VOLATILE,
 };
 
 /// Test-only javac-compiled fixture classes (seeded corpus + library false-positive shapes).
@@ -3809,9 +3809,113 @@ const LAOG_DEFAULT_BUDGETS: LaogBudgets = LaogBudgets {
 
 type MethodIndex<'m> = HashMap<(&'m str, &'m str, &'m str), usize>;
 
+fn is_subtype_of(prog: &ProgramIndex<'_>, sub: &str, sup: &str) -> bool {
+    if sub == sup {
+        return true;
+    }
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(sub.to_string());
+    queue.push_back(sub.to_string());
+    while let Some(cls) = queue.pop_front() {
+        if cls == sup {
+            return true;
+        }
+        if let Some(cv) = prog.class_map.get(&cls) {
+            if let Some(parent) = cv.super_class.as_deref() {
+                if visited.insert(parent.to_string()) {
+                    queue.push_back(parent.to_string());
+                }
+            }
+            for iface in &cv.interfaces {
+                if visited.insert(s(iface).to_string()) {
+                    queue.push_back(s(iface).to_string());
+                }
+            }
+        }
+    }
+    false
+}
+
+fn resolve_effective_methods(
+    prog: &ProgramIndex<'_>,
+    methods: &[AnalyzedMethod<'_>],
+    method_index: &MethodIndex<'_>,
+    start_type: &str,
+    name: &str,
+    desc: &str,
+) -> Vec<usize> {
+    let mut visited = HashSet::new();
+    let mut cur = Some(start_type.to_string());
+    let mut class_chain = Vec::new();
+    while let Some(cls) = cur.take() {
+        if !visited.insert(cls.clone()) {
+            break;
+        }
+        if let Some(&idx) = method_index.get(&(cls.as_str(), name, desc)) {
+            let flags = methods[idx].method.access_flags;
+            let is_instance = (flags & ACC_STATIC) == 0;
+            let inherited = cls == start_type || (flags & ACC_PRIVATE) == 0;
+            if is_instance && inherited {
+                return vec![idx];
+            }
+        }
+        cur = prog
+            .class_map
+            .get(&cls)
+            .and_then(|cv| cv.super_class.as_deref())
+            .map(str::to_string);
+        class_chain.push(cls);
+    }
+
+    let mut iface_visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    for cls in class_chain {
+        if let Some(cv) = prog.class_map.get(&cls) {
+            for iface in &cv.interfaces {
+                let iface_s = s(iface).to_string();
+                if iface_visited.insert(iface_s.clone()) {
+                    queue.push_back(iface_s);
+                }
+            }
+        }
+    }
+
+    let mut iface_candidates: Vec<(&str, usize)> = Vec::new();
+    while let Some(iface) = queue.pop_front() {
+        if let Some(&idx) = method_index.get(&(iface.as_str(), name, desc)) {
+            let flags = methods[idx].method.access_flags;
+            if (flags & (ACC_ABSTRACT | ACC_STATIC | ACC_PRIVATE)) == 0 {
+                iface_candidates.push((s(&methods[idx].cv.this_class), idx));
+            }
+        }
+        if let Some(cv) = prog.class_map.get(&iface) {
+            for parent in &cv.interfaces {
+                let p_s = s(parent).to_string();
+                if iface_visited.insert(p_s.clone()) {
+                    queue.push_back(p_s);
+                }
+            }
+        }
+    }
+
+    iface_candidates
+        .iter()
+        .filter(|(cls_i, _)| {
+            !iface_candidates.iter().any(|(cls_j, _)| {
+                cls_j != cls_i
+                    && is_subtype_of(prog, cls_j, cls_i)
+                    && !is_subtype_of(prog, cls_i, cls_j)
+            })
+        })
+        .map(|(_, idx)| *idx)
+        .collect()
+}
+
 /// Resolve a call site to the indices of analyzed methods it may execute.
 fn resolve_call_targets(
     prog: &ProgramIndex<'_>,
+    methods: &[AnalyzedMethod<'_>],
     method_index: &MethodIndex<'_>,
     owner: &str,
     name: &str,
@@ -3822,28 +3926,39 @@ fn resolve_call_targets(
     if opcode == OP_INVOKEDYNAMIC {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    // Statically bound implementation: the owner, or the nearest superclass declaring it.
-    let mut cur = Some(owner.to_string());
-    let mut seen = HashSet::new();
-    while let Some(cls) = cur.take() {
-        if !seen.insert(cls.clone()) {
-            break;
-        }
-        if let Some(&idx) = method_index.get(&(cls.as_str(), name, desc)) {
-            out.push(idx);
-            break;
-        }
-        cur = prog
-            .class_map
-            .get(&cls)
-            .and_then(|cv| cv.super_class.as_deref())
-            .map(str::to_string);
-    }
     if opcode == OP_INVOKESTATIC || opcode == OP_INVOKESPECIAL || name == "<init>" {
+        let mut out = Vec::new();
+        // Statically bound implementation: the owner, or the nearest superclass declaring it.
+        let mut cur = Some(owner.to_string());
+        let mut seen = HashSet::new();
+        while let Some(cls) = cur.take() {
+            if !seen.insert(cls.clone()) {
+                break;
+            }
+            if let Some(&idx) = method_index.get(&(cls.as_str(), name, desc)) {
+                out.push(idx);
+                break;
+            }
+            cur = prog
+                .class_map
+                .get(&cls)
+                .and_then(|cv| cv.super_class.as_deref())
+                .map(str::to_string);
+        }
+        if out.is_empty() && opcode == OP_INVOKESPECIAL && name != "<init>" {
+            out = resolve_effective_methods(prog, methods, method_index, owner, name, desc);
+        }
         return out;
     }
-    // Virtual / interface dispatch: overriding implementations in program subtypes.
+
+    // Virtual / interface dispatch: effective implementation on `owner` plus effective
+    // implementations across reachable subtypes, deduplicated before applying the fanout limit.
+    let mut out = Vec::new();
+    for idx in resolve_effective_methods(prog, methods, method_index, owner, name, desc) {
+        if !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
     let mut overrides = Vec::new();
     let mut work = VecDeque::new();
     let mut seen = HashSet::new();
@@ -3857,12 +3972,12 @@ fn resolve_call_targets(
             if !seen.insert(sub.clone()) {
                 continue;
             }
-            if let Some(&idx) = method_index.get(&(sub.as_str(), name, desc)) {
+            for idx in resolve_effective_methods(prog, methods, method_index, sub, name, desc) {
                 if !out.contains(&idx) && !overrides.contains(&idx) {
                     overrides.push(idx);
-                }
-                if out.len() + overrides.len() > LAOG_MAX_CHA_FANOUT {
-                    return out;
+                    if out.len() + overrides.len() > LAOG_MAX_CHA_FANOUT {
+                        return out;
+                    }
                 }
             }
             work.push_back(sub.clone());
@@ -4053,7 +4168,7 @@ fn detect_laog_cycles(
             let targets = target_cache
                 .entry(key)
                 .or_insert_with(|| {
-                    resolve_call_targets(prog, &method_index, key.0, key.1, key.2, key.3)
+                    resolve_call_targets(prog, methods, &method_index, key.0, key.1, key.2, key.3)
                 })
                 .clone();
             let recv = if targets.is_empty() {
@@ -5709,6 +5824,160 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("cycle enumeration stopped")), "{notes:?}");
         let (_, notes) = run_concurrency_detectors_with_notes(&few_cvs).unwrap();
         assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn j_stat_02_laog_resolves_inherited_superclass_and_default_interface_implementations() {
+        use super::super::parser::test_builder::ClassBuilder;
+        use super::super::parser::{ACC_INTERFACE, ACC_PUBLIC};
+
+        // Case 1: Child0..Child11 extend Parent implements Task; only Parent declares run() acquiring M.
+        // Deduplication ensures > LAOG_MAX_CHA_FANOUT subtypes sharing Parent.run() still expand!
+        const TASK: &str = "com/example/inh/Task";
+        const PARENT: &str = "com/example/inh/Parent";
+        const CALLER: &str = "com/example/inh/Caller";
+        let obj = "Ljava/lang/Object;";
+
+        let mut class_bytes = Vec::new();
+
+        let mut task = ClassBuilder::new(TASK);
+        task.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        task.add_method(ACC_PUBLIC | ACC_ABSTRACT, "run", "()V", None);
+        class_bytes.push(task.build());
+
+        let mut parent = ClassBuilder::new(PARENT);
+        parent.access_flags(ACC_PUBLIC);
+        let p_m = parent.add_fieldref(CALLER, "M", obj);
+        let mut p_code = vec![OP_GETSTATIC];
+        p_code.extend_from_slice(&u16_be(p_m));
+        p_code.push(OP_MONITORENTER);
+        p_code.push(OP_GETSTATIC);
+        p_code.extend_from_slice(&u16_be(p_m));
+        p_code.extend_from_slice(&[OP_MONITOREXIT, OP_RETURN]);
+        parent.add_method(ACC_PUBLIC, "run", "()V", Some(p_code));
+        class_bytes.push(parent.build());
+
+        for k in 0..12 {
+            let mut child = ClassBuilder::new(&format!("com/example/inh/Child{k}"));
+            child
+                .access_flags(ACC_PUBLIC)
+                .super_class(Some(PARENT))
+                .add_interface(TASK);
+            class_bytes.push(child.build());
+        }
+
+        let mut caller = ClassBuilder::new(CALLER);
+        caller.access_flags(ACC_PUBLIC);
+        caller.add_field(ACC_PUBLIC | ACC_STATIC, "L", obj);
+        caller.add_field(ACC_PUBLIC | ACC_STATIC, "M", obj);
+        let f_l = caller.add_fieldref(CALLER, "L", obj);
+        let f_m = caller.add_fieldref(CALLER, "M", obj);
+        let task_run = caller.add_interface_methodref(TASK, "run", "()V");
+        let mut a_code = vec![OP_GETSTATIC];
+        a_code.extend_from_slice(&u16_be(f_l));
+        a_code.extend_from_slice(&[OP_MONITORENTER, OP_ALOAD_0, OP_INVOKEINTERFACE]);
+        a_code.extend_from_slice(&u16_be(task_run));
+        a_code.extend_from_slice(&[1, 0, OP_GETSTATIC]);
+        a_code.extend_from_slice(&u16_be(f_l));
+        a_code.extend_from_slice(&[OP_MONITOREXIT, OP_RETURN]);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "a",
+            "(Lcom/example/inh/Task;)V",
+            Some(a_code),
+        );
+        let mut b_code = Vec::new();
+        for (f, op) in [
+            (f_m, OP_MONITORENTER),
+            (f_l, OP_MONITORENTER),
+            (f_l, OP_MONITOREXIT),
+            (f_m, OP_MONITOREXIT),
+        ] {
+            b_code.push(OP_GETSTATIC);
+            b_code.extend_from_slice(&u16_be(f));
+            b_code.push(op);
+        }
+        b_code.push(OP_RETURN);
+        caller.add_method(ACC_PUBLIC | ACC_STATIC, "b", "()V", Some(b_code));
+        class_bytes.push(caller.build());
+
+        let cvs: Vec<_> = class_bytes.iter().map(|b| parse_class(b).unwrap()).collect();
+        let findings = run_concurrency_detectors(&cvs).unwrap();
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert_eq!(findings[0].kind, ConcurrencyBugKind::LockAcquisitionOrderCycle);
+
+        // Case 2: DefaultTask (default run() acquires M) <- SubTask <- Impl; invoked via SubTask.
+        const DEF_TASK: &str = "com/example/def/DefaultTask";
+        const SUB_TASK: &str = "com/example/def/SubTask";
+        const IMPL: &str = "com/example/def/Impl";
+        const DEF_CALLER: &str = "com/example/def/DefCaller";
+
+        let mut def_task = ClassBuilder::new(DEF_TASK);
+        def_task.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        let dt_m = def_task.add_fieldref(DEF_CALLER, "M", obj);
+        let mut dt_code = vec![OP_GETSTATIC];
+        dt_code.extend_from_slice(&u16_be(dt_m));
+        dt_code.push(OP_MONITORENTER);
+        dt_code.push(OP_GETSTATIC);
+        dt_code.extend_from_slice(&u16_be(dt_m));
+        dt_code.extend_from_slice(&[OP_MONITOREXIT, OP_RETURN]);
+        def_task.add_method(ACC_PUBLIC, "run", "()V", Some(dt_code));
+
+        let mut sub_task = ClassBuilder::new(SUB_TASK);
+        sub_task
+            .access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT)
+            .add_interface(DEF_TASK);
+
+        let mut imp = ClassBuilder::new(IMPL);
+        imp.access_flags(ACC_PUBLIC).add_interface(SUB_TASK);
+
+        let mut d_caller = ClassBuilder::new(DEF_CALLER);
+        d_caller.access_flags(ACC_PUBLIC);
+        d_caller.add_field(ACC_PUBLIC | ACC_STATIC, "L", obj);
+        d_caller.add_field(ACC_PUBLIC | ACC_STATIC, "M", obj);
+        let df_l = d_caller.add_fieldref(DEF_CALLER, "L", obj);
+        let df_m = d_caller.add_fieldref(DEF_CALLER, "M", obj);
+        let sub_run = d_caller.add_interface_methodref(SUB_TASK, "run", "()V");
+        let mut da_code = vec![OP_GETSTATIC];
+        da_code.extend_from_slice(&u16_be(df_l));
+        da_code.extend_from_slice(&[OP_MONITORENTER, OP_ALOAD_0, OP_INVOKEINTERFACE]);
+        da_code.extend_from_slice(&u16_be(sub_run));
+        da_code.extend_from_slice(&[1, 0, OP_GETSTATIC]);
+        da_code.extend_from_slice(&u16_be(df_l));
+        da_code.extend_from_slice(&[OP_MONITOREXIT, OP_RETURN]);
+        d_caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "a",
+            "(Lcom/example/def/SubTask;)V",
+            Some(da_code),
+        );
+        let mut db_code = Vec::new();
+        for (f, op) in [
+            (df_m, OP_MONITORENTER),
+            (df_l, OP_MONITORENTER),
+            (df_l, OP_MONITOREXIT),
+            (df_m, OP_MONITOREXIT),
+        ] {
+            db_code.push(OP_GETSTATIC);
+            db_code.extend_from_slice(&u16_be(f));
+            db_code.push(op);
+        }
+        db_code.push(OP_RETURN);
+        d_caller.add_method(ACC_PUBLIC | ACC_STATIC, "b", "()V", Some(db_code));
+
+        let def_bytes = [
+            def_task.build(),
+            sub_task.build(),
+            imp.build(),
+            d_caller.build(),
+        ];
+        let def_cvs: Vec<_> = def_bytes.iter().map(|b| parse_class(b).unwrap()).collect();
+        let def_findings = run_concurrency_detectors(&def_cvs).unwrap();
+        assert_eq!(def_findings.len(), 1, "{def_findings:#?}");
+        assert_eq!(
+            def_findings[0].kind,
+            ConcurrencyBugKind::LockAcquisitionOrderCycle
+        );
     }
 
     #[test]

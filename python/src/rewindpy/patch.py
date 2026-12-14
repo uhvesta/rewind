@@ -263,7 +263,8 @@ def _cached_frame_loc(sched: Any, frame: Any, *, is_external: bool) -> str:
     code = frame.f_code
     lineno = frame.f_lineno
     cache = getattr(sched, "_caller_loc_cache", None) if sched is not None else None
-    key = (code, lineno, is_external)
+    # Key on co_filename rather than CodeType so structurally equal codes across files never collide.
+    key = (code.co_filename, lineno, is_external)
     if cache is not None:
         cached = cache.get(key)
         if cached is not None:
@@ -342,6 +343,7 @@ class RewindThread:
         kwargs: dict[str, Any] | None = None,
         *,
         daemon: bool | None = None,
+        context: contextvars.Context | None = None,
     ) -> None:
         if group is not None:
             raise AssertionError("group argument must be None for now")
@@ -354,6 +356,7 @@ class RewindThread:
             if daemon is not None
             else bool(threading.current_thread().daemon)
         )
+        self._context: contextvars.Context | None = context
         self._managed: ManagedThread | None = None
         self._orig_thread: _orig.orig_Thread | None = None
         self._rewind_started = False
@@ -427,7 +430,11 @@ class RewindThread:
                 del self._target, self._args, self._kwargs
 
     def _rewind_run_body(self) -> None:
-        self.run()
+        ctx = getattr(self, "_context", None)
+        if ctx is not None:
+            ctx.run(self.run)
+        else:
+            self.run()
 
     def start(self) -> None:
         if self._rewind_started:
@@ -436,14 +443,27 @@ class RewindThread:
         self._started.set()
         sched = get_active_scheduler()
         if sched is not None:
-            self._managed = sched.start_thread(self, caller_loc=_caller_loc(sched))
+            try:
+                self._managed = sched.start_thread(self, caller_loc=_caller_loc(sched))
+            except BaseException:
+                self._managed = None
+                self._rewind_started = False
+                self._started.clear()
+                raise
         else:
-            self._orig_thread = _orig.orig_Thread(
-                target=self.run,
+            orig_thread = _orig.orig_Thread(
+                target=self._rewind_run_body,
                 name=self._name,
                 daemon=self._daemon,
             )
-            self._orig_thread.start()
+            self._orig_thread = orig_thread
+            try:
+                orig_thread.start()
+            except BaseException:
+                self._orig_thread = None
+                self._rewind_started = False
+                self._started.clear()
+                raise
 
     def join(self, timeout: float | None = None) -> None:
         if not self._rewind_started:
@@ -494,14 +514,29 @@ def _patched_orig_Thread_start(self: Any) -> None:
         raise RuntimeError("thread.__init__() not called")
     if getattr(self, "_rewind_managed", None) is not None or self._started.is_set():
         raise RuntimeError("threads can only be started once")
+    prev_started = self._started
+    replaced_started = False
     # Avoid emitting a spurious scheduler event.set if self._started is a RewindEvent.
-    if isinstance(self._started, RewindEvent):
+    if isinstance(prev_started, RewindEvent):
         started_ev = _orig.orig_Event()
         started_ev.set()
         self._started = started_ev
+        replaced_started = True
     else:
-        self._started.set()
-    mt = sched.start_thread(self, caller_loc=_caller_loc(sched))
+        prev_started.set()
+    try:
+        mt = sched.start_thread(self, caller_loc=_caller_loc(sched))
+    except BaseException:
+        if replaced_started:
+            self._started = prev_started
+        else:
+            try:
+                prev_started.clear()
+            except Exception:
+                pass
+        if getattr(self, "_rewind_managed", None) is not None:
+            self._rewind_managed = None
+        raise
     self._rewind_managed = mt
 
 
@@ -820,24 +855,36 @@ class RewindCondition:
         waiter = _orig.orig_Lock()
         waiter.acquire()
         self._fallback_waiters.append(waiter)
-        saved = self._lock._release_save() if hasattr(self._lock, "_release_save") else None
-        if saved is None:
-            self._lock.release()
+        _unset = object()
+        saved: Any = _unset
+        try:
+            if hasattr(self._lock, "_release_save"):
+                saved = self._lock._release_save()
+            else:
+                self._lock.release()
+        except BaseException:
+            try:
+                self._fallback_waiters.remove(waiter)
+            except ValueError:
+                pass
+            raise
         gotit = False
         try:
-            if timeout is None:
-                waiter.acquire()
-                gotit = True
-            elif timeout > 0:
-                gotit = waiter.acquire(True, timeout)
-            else:
-                gotit = waiter.acquire(False)
-            return gotit
+            try:
+                if timeout is None:
+                    waiter.acquire()
+                    gotit = True
+                elif timeout > 0:
+                    gotit = waiter.acquire(True, timeout)
+                else:
+                    gotit = waiter.acquire(False)
+                return gotit
+            finally:
+                if saved is not _unset and hasattr(self._lock, "_acquire_restore"):
+                    self._lock._acquire_restore(saved)
+                else:
+                    self._lock.acquire()
         finally:
-            if saved is not None:
-                self._lock._acquire_restore(saved)
-            else:
-                self._lock.acquire()
             if not gotit:
                 try:
                     self._fallback_waiters.remove(waiter)

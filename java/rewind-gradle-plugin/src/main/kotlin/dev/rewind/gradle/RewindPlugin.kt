@@ -875,7 +875,8 @@ abstract class RewindPlugin @Inject constructor(
                 autoSeed = autoSeedOrder,
                 cleanedStaleOutputsToken = cleanToken,
                 cleanStaleOutputsExpected = cleanToken != null,
-                strictCleanStaleOutputs = strictCleanProp
+                strictCleanStaleOutputs = strictCleanProp,
+                taskOrderControlRequested = taskOrderControlEnabled
             )
             if (isNewRegistration) {
                 listenerRegistry.onTaskCompletion(gateProvider)
@@ -891,13 +892,19 @@ abstract class RewindPlugin @Inject constructor(
                 }
             }
             if (cleanerProvider != null) {
-                val cleanTargets = if (!isolatedProjects && project.path == ":") {
-                    selectProjectsToOrder(project)
+                if (!isolatedProjects && project.path == ":") {
+                    for (cleanProj in project.allprojects) {
+                        if (cleanProj.state.executed) {
+                            attachCleanerOnce(cleanProj, cleanerProvider)
+                        }
+                    }
+                    project.gradle.projectsEvaluated {
+                        for (cleanProj in project.allprojects) {
+                            attachCleanerOnce(cleanProj, cleanerProvider)
+                        }
+                    }
                 } else {
-                    listOf(project)
-                }
-                for (cleanProj in cleanTargets) {
-                    attachCleanerOnce(cleanProj, cleanerProvider)
+                    attachCleanerOnce(project, cleanerProvider)
                 }
             }
             RewindIsolatedOrderGateService.configureProjectIsolated(
@@ -914,7 +921,15 @@ abstract class RewindPlugin @Inject constructor(
                     doLast {
                         val service = gateProvider.get()
                         val ordered = service.effectiveOrderedTasks()
-                        if (ordered.isEmpty() && service.isSeedOrderNotEnforced()) {
+                        val resolutionErr = service.orderResolutionFailure()
+                        if (resolutionErr != null) {
+                            service.recordEnforcementViolation(rewindTaskOrderPath, resolutionErr)
+                            if (service.shouldFailOnOrderViolation()) {
+                                throw org.gradle.api.GradleException(
+                                    "[rewind] Strict task ordering could not be enforced for $rewindTaskOrderPath: $resolutionErr"
+                                )
+                            }
+                        } else if (ordered.isEmpty() && service.isSeedOrderNotEnforced()) {
                             service.recordEnforcementViolation(
                                 rewindTaskOrderPath,
                                 "seeded task order (seed=${service.activeSpec().seed}) could not be enforced: no_planned_tasks_registered"
@@ -1411,10 +1426,16 @@ abstract class RewindPlugin @Inject constructor(
                         RewindStaleOutputCleaner.install(
                             rootProject = rootProject,
                             token = cleanToken,
-                            projectsToAttach = projectsToOrder,
+                            projectsToAttach = emptyList(),
                             externalCleanPlanRef = cleanPlanRef,
                             strictClean = strictCleanProp
-                        )
+                        ).also { provider ->
+                            if (provider != null) {
+                                for (proj in rootProject.allprojects) {
+                                    attachCleanerOnce(proj, provider)
+                                }
+                            }
+                        }
                     } else {
                         null
                     }
@@ -1432,7 +1453,8 @@ abstract class RewindPlugin @Inject constructor(
                         autoSeed = true,
                         cleanedStaleOutputsToken = cleanToken,
                         cleanStaleOutputsExpected = cleanToken != null,
-                        strictCleanStaleOutputs = strictCleanProp
+                        strictCleanStaleOutputs = strictCleanProp,
+                        taskOrderControlRequested = taskOrderControlEnabled
                     )
                     listenerRegistry.onTaskCompletion(gateProvider)
                     val cliExcludedTasks = rootProject.gradle.startParameter.excludedTaskNames.toSet()
@@ -1477,15 +1499,11 @@ abstract class RewindPlugin @Inject constructor(
                     else -> null
                 }
 
-                if (useIsolatedOrderGate && !taskOrderControlEnabled && activeSeed != null && (explicitSeed != null || hasExplicitOrderOverride)) {
-                    val explicitControlFile = taskOrderControlFile?.let(::File)
-                    val controlExists = if (explicitControlFile != null) {
-                        explicitControlFile.isFile
-                    } else {
+                if (useIsolatedOrderGate && !taskOrderControlEnabled && taskOrderControlFile == null && activeSeed != null && (explicitSeed != null || hasExplicitOrderOverride)) {
+                    val controlExists =
                         File(rootProject.projectDir, RewindTaskOrderService.ACTIVE_TASK_ORDER_BIN_REL).isFile ||
                             File(rootProject.projectDir, RewindTaskOrderService.ACTIVE_TASK_ORDER_JSON_REL).isFile ||
                             File(rootProject.projectDir, ".rewind/active-task-order.txt").isFile
-                    }
                     if (!controlExists) {
                         val result = applyDeterministicTaskOrder(
                             rootProject = rootProject,
@@ -1499,21 +1517,24 @@ abstract class RewindPlugin @Inject constructor(
                             recordSyntheticMustRunAfter(rootProject.gradle, result.syntheticMustRunAfter)
                         }
                     }
-                } else if (!useIsolatedOrderGate && (activeSeed != null || taskOrderControlEnabled)) {
+                } else if (!useIsolatedOrderGate && (activeSeed != null || taskOrderControlEnabled || taskOrderControlFile != null)) {
                     val orderFile = rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt")
                     val rootProjectDirPath = rootProject.projectDir.absolutePath
                     val maxWorkersCount = rootProject.gradle.startParameter.maxWorkerCount
                     val strictOrderingProp = parseBooleanProperty(rootProject, "rewind.strictTaskOrder") == true
                     // F-BUILD-04: opt-in removal of stale declared outputs before a seeded/explicit order run.
-                    val branchCleanActive = activeSeed != null && cleanStaleOutputsRequested
+                    val branchCleanActive = (activeSeed != null || taskOrderControlEnabled || taskOrderControlFile != null) &&
+                        cleanStaleOutputsRequested
                     val cleanStaleOutputsToken = if (branchCleanActive && rerunTasks) {
                         cleanStaleOutputsTokenFor(rootProject.gradle)
                     } else {
                         null
                     }
+                    val plannedTaskPathsRef = AtomicReference<List<String>>(emptyList())
                     val plannedOrderRef = AtomicReference<List<String>>(emptyList())
                     val plannedOrderComputedRef = AtomicReference<Boolean>(false)
                     val unresolvedOrderTokensRef = AtomicReference<List<String>>(emptyList())
+                    val rejectedOrderConstraintsRef = AtomicReference<List<String>>(emptyList())
 
                     val serviceProvider = rootProject.gradle.sharedServices.registerIfAbsent(
                         "rewindTaskOrderService",
@@ -1535,9 +1556,12 @@ abstract class RewindPlugin @Inject constructor(
                         parameters.strictOrdering.set(strictOrderingProp)
                         parameters.strictCleanStaleOutputs.set(strictCleanProp)
                         parameters.taskOrderControlRequested.set(taskOrderControlEnabled)
+                        parameters.controlFileExplicit.set(taskOrderControlFile != null)
+                        parameters.plannedTaskPaths.set(rootProject.providers.provider { plannedTaskPathsRef.get() })
                         parameters.plannedTaskOrder.set(rootProject.providers.provider { plannedOrderRef.get() })
                         parameters.plannedOrderComputed.set(rootProject.providers.provider { plannedOrderComputedRef.get() })
                         parameters.unresolvedOrderTokens.set(rootProject.providers.provider { unresolvedOrderTokensRef.get() })
+                        parameters.rejectedOrderConstraints.set(rootProject.providers.provider { rejectedOrderConstraintsRef.get() })
                         if (taskOrderControlFile != null) {
                             parameters.controlFilePath.set(taskOrderControlFile)
                         }
@@ -1562,9 +1586,15 @@ abstract class RewindPlugin @Inject constructor(
                             RewindStaleOutputCleaner.install(
                                 rootProject = rootProject,
                                 token = cleanStaleOutputsToken!!,
-                                projectsToAttach = projectsToOrder,
+                                projectsToAttach = emptyList(),
                                 strictClean = strictCleanProp
-                            )
+                            ).also { provider ->
+                                if (provider != null) {
+                                    for (proj in rootProject.allprojects) {
+                                        attachCleanerOnce(proj, provider)
+                                    }
+                                }
+                            }
                         }
                     } else {
                         null
@@ -1590,22 +1620,31 @@ abstract class RewindPlugin @Inject constructor(
                     plannedOrderRef.set(deterministicResult.plannedOrder)
                     plannedOrderComputedRef.set(deterministicResult.orderComputed)
                     unresolvedOrderTokensRef.set(deterministicResult.unresolvedTokens)
+                    rejectedOrderConstraintsRef.set(deterministicResult.rejectedConstraints)
+                    if (deterministicResult.rejectedConstraints.isNotEmpty()) {
+                        rootProject.logger.warn(
+                            "[rewind] Rejected forced-order constraint(s) contradicting hard task dependencies: " +
+                                deterministicResult.rejectedConstraints.joinToString("; ")
+                        )
+                    }
                     if (deterministicResult.syntheticMustRunAfter.isNotEmpty()) {
                         recordSyntheticMustRunAfter(rootProject.gradle, deterministicResult.syntheticMustRunAfter)
                     }
 
                     val attachGateActions = taskOrderControlEnabled ||
+                        taskOrderControlFile != null ||
                         strictOrderingProp ||
                         strictCleanProp ||
-                        deterministicResult.unresolvedTokens.isNotEmpty()
-                    if (taskOrderControlEnabled) {
-                        rootProject.gradle.taskGraph.whenReady {
-                            serviceProvider.get().registerPlannedTasks(allTasks.map { it.path })
-                        }
+                        deterministicResult.unresolvedTokens.isNotEmpty() ||
+                        deterministicResult.rejectedConstraints.isNotEmpty()
+                    rootProject.gradle.taskGraph.whenReady {
+                        val allPaths = allTasks.map { it.path }
+                        plannedTaskPathsRef.set(allPaths)
+                        serviceProvider.get().registerPlannedTasks(allPaths)
                     }
                     if (attachGateActions) {
                         val cliExcludedTasks = rootProject.gradle.startParameter.excludedTaskNames.toSet()
-                        for (proj in projectsToOrder) {
+                        for (proj in rootProject.allprojects) {
                             proj.tasks.configureEach(
                                 object : org.gradle.api.Action<Task> {
                                     override fun execute(task: Task) {
@@ -1680,7 +1719,8 @@ abstract class RewindPlugin @Inject constructor(
         val plannedOrder: List<String>,
         val orderComputed: Boolean,
         val unresolvedTokens: List<String>,
-        val syntheticMustRunAfter: Map<String, Set<String>>
+        val syntheticMustRunAfter: Map<String, Set<String>>,
+        val rejectedConstraints: List<String> = emptyList()
     )
 
     private fun applyDeterministicTaskOrder(
@@ -1851,20 +1891,25 @@ abstract class RewindPlugin @Inject constructor(
         }).filterNot { t -> isTaskExcludedByCli(t.name, t.path, cliExcludedTasks) }
 
         var orderedPaths = rawToOrder.map { it.path }
+        val rejectedConstraints = ArrayList<String>()
         if (forcedPaths.isNotEmpty()) {
-            orderedPaths = RewindTaskOrderService.reorderWithForceTaskOrder(
+            val reordered = RewindTaskOrderService.reorderWithForceTaskOrderDetailed(
                 orderedPaths,
                 forcedPaths,
                 predecessors
             )
+            orderedPaths = reordered.orderedPaths
+            reordered.rejectedConstraints.forEach { rejectedConstraints.add(it.format()) }
         }
         if (resolvedSwapPair != null) {
-            orderedPaths = RewindTaskOrderService.reorderWithSwapTaskPair(
+            val reordered = RewindTaskOrderService.reorderWithSwapTaskPairDetailed(
                 orderedPaths,
                 resolvedSwapPair.first,
                 resolvedSwapPair.second,
                 predecessors
             )
+            orderedPaths = reordered.orderedPaths
+            reordered.rejectedConstraints.forEach { rejectedConstraints.add(it.format()) }
         }
         val toOrder = orderedPaths.mapNotNull { byPath[it] }
         val finalOrderedPaths = toOrder.map { it.path }
@@ -1899,7 +1944,8 @@ abstract class RewindPlugin @Inject constructor(
             plannedOrder = finalOrderedPaths,
             orderComputed = true,
             unresolvedTokens = emptyList(),
-            syntheticMustRunAfter = syntheticEdges.mapValues { it.value.toSet() }
+            syntheticMustRunAfter = syntheticEdges.mapValues { it.value.toSet() },
+            rejectedConstraints = rejectedConstraints
         )
     }
 

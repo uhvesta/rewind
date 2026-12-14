@@ -110,6 +110,7 @@ kt_jvm_library(
         ("wave2d_task_worker_and_config_cache_test", "dev.rewind.gradle.Wave2DTaskWorkerAndConfigCacheTest", "large"),
         ("wave3_isolated_order_gate_test", "dev.rewind.gradle.Wave3IsolatedOrderGateTest", "large"),
         ("wave_i_carbon_fixes_test", "dev.rewind.gradle.WaveICarbonFixesTest", "large"),
+        ("wave_j_carbon_fixes_test", "dev.rewind.gradle.WaveJCarbonFixesTest", "large"),
         ("wave34_snapshot_and_repo_audit_test", "dev.rewind.gradle.Wave34SnapshotAndRepoAuditTest", "large"),
         ("rewind_check_cli_contract_test", "dev.rewind.gradle.RewindCheckCliContractTest", "large"),
         ("rewind_check_jobs_and_binary_test", "dev.rewind.gradle.RewindCheckJobsAndBinaryTest", "large"),

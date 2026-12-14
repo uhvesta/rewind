@@ -311,6 +311,11 @@ fn parse_env_bool(name: &str) -> Option<bool> {
 }
 
 impl PythonWorker {
+    /// Deterministic `PYTHONHASHSEED` string expected for `seed`.
+    pub fn expected_python_hash_seed(seed: u64) -> String {
+        SplitMix64::python_hash_seed(seed).to_string()
+    }
+
     fn build_python_env(&self, req: &RunRequest) -> Vec<(String, String)> {
         let mut pp: Vec<PathBuf> = self.pythonpath_entries.clone();
         if let Some(existing) = env::var_os("PYTHONPATH") {
@@ -463,7 +468,7 @@ impl WorkerAdapter for PythonWorker {
         if matches!(req.snapshot.mode, SnapshotMode::Criu | SnapshotMode::Vm) {
             return Ok(None);
         }
-        if req.no_warm_pool || !self.is_fork_server_enabled() {
+        if req.no_warm_pool || req.perturbations.scrub_env || !self.is_fork_server_enabled() {
             return Ok(None);
         }
         let mut cmd = self.build_module_command(req, "rewindpy.fork_server");
@@ -1243,5 +1248,37 @@ mod tests {
                     .as_ref()
             )
         );
+    }
+
+    #[test]
+    fn python_worker_server_command_keys_pythonhashseed_by_seed_and_respects_scrub_env() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&["REWIND_FORK_SERVER", "REWIND_NO_WARM_POOL"]);
+        env::remove_var("REWIND_NO_WARM_POOL");
+        env::set_var("REWIND_FORK_SERVER", "1");
+
+        let worker = sample_worker(vec![PathBuf::from("/tmp/proj")]);
+        let mut req0 = sample_req();
+        req0.seed = 0;
+        let mut req1 = sample_req();
+        req1.seed = 1;
+
+        let srv0 = worker.build_server_command(&req0).unwrap().unwrap();
+        let srv1 = worker.build_server_command(&req1).unwrap().unwrap();
+        let hash_of = |cmd: &WorkerCommand| {
+            cmd.env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "PYTHONHASHSEED")
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        assert_eq!(hash_of(&srv0), PythonWorker::expected_python_hash_seed(0));
+        assert_eq!(hash_of(&srv1), PythonWorker::expected_python_hash_seed(1));
+        assert_ne!(hash_of(&srv0), hash_of(&srv1));
+
+        let mut scrub = req0.clone();
+        scrub.perturbations.scrub_env = true;
+        assert!(worker.build_server_command(&scrub).unwrap().is_none());
     }
 }

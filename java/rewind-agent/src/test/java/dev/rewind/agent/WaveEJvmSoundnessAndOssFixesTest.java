@@ -1463,17 +1463,23 @@ public class WaveEJvmSoundnessAndOssFixesTest {
         });
         assertEquals("pass", res.status, describe(res));
 
-        // Part 2: isJvmInternalThreadObj Logback daemon thread recognition
+        // Part 2: isJvmInternalThreadObj rejects uncorroborated plain Threads by name alone (Wave J J-JVM-02)
+        // while recognizing genuinely corroborated Log4j/JDK internal threads.
         Method isJvmInternal = RewindScheduler.class.getDeclaredMethod("isJvmInternalThreadObj", Thread.class);
         isJvmInternal.setAccessible(true);
 
         Thread logbackDaemon1 = new Thread(() -> {}, "logback-1");
         logbackDaemon1.setDaemon(true);
-        assertTrue((Boolean) isJvmInternal.invoke(null, logbackDaemon1));
+        assertFalse((Boolean) isJvmInternal.invoke(null, logbackDaemon1));
 
         Thread logbackDaemon42 = new Thread(() -> {}, "logback-42");
         logbackDaemon42.setDaemon(true);
-        assertTrue((Boolean) isJvmInternal.invoke(null, logbackDaemon42));
+        assertFalse((Boolean) isJvmInternal.invoke(null, logbackDaemon42));
+
+        org.apache.logging.log4j.core.util.Log4jThread log4jReal =
+                new org.apache.logging.log4j.core.util.Log4jThread(() -> {}, "TF-1-AsyncLogger");
+        log4jReal.setDaemon(true);
+        assertTrue((Boolean) isJvmInternal.invoke(null, log4jReal));
 
         Thread logbackNonDaemon = new Thread(() -> {}, "logback-1");
         logbackNonDaemon.setDaemon(false);

@@ -14,7 +14,7 @@ use super::zip_scan::{scan_classpath, ClasspathScanResult};
 /// Magic header for `.rewind/class-summary-v1.bin`.
 pub const SUMMARY_MAGIC: &[u8; 8] = b"RWCSUM01";
 /// Binary format version for `.rewind/class-summary-v1.bin`.
-pub const SUMMARY_VERSION: u32 = 2;
+pub const SUMMARY_VERSION: u32 = 3;
 
 pub const FLAG_READS_SHARED: u16 = 0x0001;
 pub const FLAG_WRITES_SHARED: u16 = 0x0002;
@@ -260,6 +260,7 @@ pub struct ClassHierarchy {
     pub final_classes: BTreeSet<String>,
     pub effectively_final_classes: BTreeSet<String>,
     pub interface_classes: BTreeSet<String>,
+    pub default_method_interfaces: BTreeSet<String>,
 }
 
 impl ClassHierarchy {
@@ -444,6 +445,13 @@ pub fn build_hierarchy(classes: &[ClassView<'_>]) -> ClassHierarchy {
         }
         if (cv.access_flags & ACC_INTERFACE) != 0 {
             hierarchy.interface_classes.insert(name.clone());
+            if cv.methods.iter().any(|m| {
+                (m.access_flags & (ACC_ABSTRACT | ACC_STATIC)) == 0
+                    && m.name.as_ref() != "<init>"
+                    && m.name.as_ref() != "<clinit>"
+            }) {
+                hierarchy.default_method_interfaces.insert(name.clone());
+            }
         }
         if (cv.access_flags & (ACC_INTERFACE | ACC_ABSTRACT)) == 0 {
             concrete_classes.push((name, cv.access_flags));
@@ -1371,14 +1379,66 @@ fn resolve_static_or_special_method(
         .map(|(idx, _)| idx)
 }
 
+fn collect_default_superinterfaces<I>(roots: I, hierarchy: &ClassHierarchy) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iface_queue: VecDeque<String> = roots.into_iter().collect();
+    let mut iface_visited = BTreeSet::new();
+    let mut out = Vec::new();
+    while let Some(iface) = iface_queue.pop_front() {
+        if !iface_visited.insert(iface.clone()) {
+            continue;
+        }
+        if hierarchy.default_method_interfaces.contains(&iface) {
+            out.push(iface.clone());
+        }
+        if let Some(parents) = hierarchy.interfaces_of.get(&iface) {
+            for parent in parents {
+                if !iface_visited.contains(parent) {
+                    iface_queue.push_back(parent.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn insert_clinit_if_present(
+    class_name: &str,
+    method_index: &BTreeMap<MethodId, usize>,
+    all_callees_set: &mut BTreeSet<usize>,
+) {
+    let mid = MethodId {
+        class_name: class_name.to_owned(),
+        method_name: "<clinit>".to_owned(),
+        descriptor: "()V".to_owned(),
+    };
+    if let Some(&idx) = method_index.get(&mid) {
+        all_callees_set.insert(idx);
+    }
+}
+
 fn already_initialized_classes(class_name: &str, hierarchy: &ClassHierarchy) -> BTreeSet<String> {
     let mut init = BTreeSet::new();
+    let mut iface_roots = Vec::new();
+    let is_iface = hierarchy.interface_classes.contains(class_name);
     let mut cur = Some(class_name.to_owned());
     while let Some(ty) = cur {
         if !init.insert(ty.clone()) {
             break;
         }
+        if !is_iface {
+            if let Some(ifaces) = hierarchy.interfaces_of.get(&ty) {
+                iface_roots.extend(ifaces.iter().cloned());
+            }
+        }
         cur = hierarchy.super_of.get(&ty).and_then(|s| s.clone());
+    }
+    if !is_iface {
+        for iface in collect_default_superinterfaces(iface_roots, hierarchy) {
+            init.insert(iface);
+        }
     }
     init
 }
@@ -1394,31 +1454,26 @@ fn record_clinit_callees(
         return;
     }
     if hierarchy.interface_classes.contains(decl_class) {
-        let mid = MethodId {
-            class_name: decl_class.to_owned(),
-            method_name: "<clinit>".to_owned(),
-            descriptor: "()V".to_owned(),
-        };
-        if let Some(&idx) = method_index.get(&mid) {
-            all_callees_set.insert(idx);
-        }
+        insert_clinit_if_present(decl_class, method_index, all_callees_set);
         return;
     }
     let mut visited = BTreeSet::new();
+    let mut iface_roots = Vec::new();
     let mut cur = Some(decl_class.to_owned());
     while let Some(ty) = cur {
         if !visited.insert(ty.clone()) || already_initialized.contains(&ty) {
             break;
         }
-        let mid = MethodId {
-            class_name: ty.clone(),
-            method_name: "<clinit>".to_owned(),
-            descriptor: "()V".to_owned(),
-        };
-        if let Some(&idx) = method_index.get(&mid) {
-            all_callees_set.insert(idx);
+        insert_clinit_if_present(&ty, method_index, all_callees_set);
+        if let Some(ifaces) = hierarchy.interfaces_of.get(&ty) {
+            iface_roots.extend(ifaces.iter().cloned());
         }
         cur = hierarchy.super_of.get(&ty).and_then(|s| s.clone());
+    }
+    for iface in collect_default_superinterfaces(iface_roots, hierarchy) {
+        if !already_initialized.contains(&iface) {
+            insert_clinit_if_present(&iface, method_index, all_callees_set);
+        }
     }
 }
 
@@ -10527,5 +10582,220 @@ mod tests {
         .unwrap();
         assert_eq!(scans.get(), 2, "cache hit must scan classpath once");
         assert_eq!(s1, s2);
+    }
+
+    #[test]
+    fn j_stat_01_clinit_initializes_default_superinterfaces_and_bumps_version() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        assert!(
+            SUMMARY_VERSION >= 3,
+            "SUMMARY_VERSION must be bumped to 3 to invalidate v2 persisted summaries"
+        );
+
+        // RootDefaultIface: declares a default method AND <clinit> calling System.nanoTime() -> FLAG_HAS_ENV_OR_CLOCK.
+        let mut root_iface = ClassBuilder::new("pkg/RootDefaultIface");
+        root_iface.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        root_iface.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "ROOT_VAL", "I");
+        let r_nano = root_iface.add_methodref("java/lang/System", "nanoTime", "()J");
+        let mut r_clinit = Vec::new();
+        emit_u16_op(&mut r_clinit, OP_INVOKESTATIC, r_nano);
+        r_clinit.push(OP_POP2);
+        r_clinit.push(OP_RETURN);
+        root_iface.add_method(ACC_STATIC, "<clinit>", "()V", Some(r_clinit));
+        root_iface.add_method(ACC_PUBLIC, "defaultWork", "()V", Some(vec![OP_RETURN]));
+        root_iface.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "rootStaticHelper",
+            "()V",
+            Some(vec![OP_RETURN]),
+        );
+        let root_iface_bytes = root_iface.build();
+
+        // MidAbstractIface extends RootDefaultIface: NO default methods, <clinit> synchronizes on class -> FLAG_HAS_SYNC.
+        let mut mid_iface = ClassBuilder::new("pkg/MidAbstractIface");
+        mid_iface
+            .access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT)
+            .add_interface("pkg/RootDefaultIface");
+        mid_iface.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "MID_VAL", "I");
+        let mid_cls = mid_iface.add_class("pkg/MidAbstractIface");
+        let mut m_clinit = vec![OP_LDC_W];
+        m_clinit.extend_from_slice(&mid_cls.to_be_bytes());
+        m_clinit.push(OP_DUP);
+        m_clinit.push(OP_MONITORENTER);
+        m_clinit.push(OP_MONITOREXIT);
+        m_clinit.push(OP_RETURN);
+        mid_iface.add_method(ACC_STATIC, "<clinit>", "()V", Some(m_clinit));
+        mid_iface.add_method(ACC_PUBLIC | ACC_ABSTRACT, "mustDo", "()V", None);
+        mid_iface.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "midStaticHelper",
+            "()V",
+            Some(vec![OP_RETURN]),
+        );
+        let mid_iface_bytes = mid_iface.build();
+
+        // PureNoDefaultIface: NO default methods, <clinit> writes shared static field -> FLAG_WRITES_SHARED.
+        let mut pure_iface = ClassBuilder::new("pkg/PureNoDefaultIface");
+        pure_iface.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        pure_iface.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "PURE_VAL", "I");
+        let mut sink_cls = ClassBuilder::new("pkg/ClinitSink");
+        sink_cls.access_flags(ACC_PUBLIC | ACC_FINAL);
+        sink_cls.add_field(ACC_PUBLIC | ACC_STATIC, "COUNT", "I");
+        sink_cls.add_method(ACC_PUBLIC | ACC_STATIC, "touch", "()V", Some(vec![OP_RETURN]));
+        let sink_bytes = sink_cls.build();
+        let p_sink = pure_iface.add_fieldref("pkg/ClinitSink", "COUNT", "I");
+        let mut p_clinit = vec![OP_ICONST_1];
+        emit_u16_op(&mut p_clinit, OP_PUTSTATIC, p_sink);
+        p_clinit.push(OP_RETURN);
+        pure_iface.add_method(ACC_STATIC, "<clinit>", "()V", Some(p_clinit));
+        let pure_iface_bytes = pure_iface.build();
+
+        // BaseImpl implements MidAbstractIface, PureNoDefaultIface (no <clinit> of its own).
+        let mut base_impl = ClassBuilder::new("pkg/BaseImpl");
+        base_impl
+            .access_flags(ACC_PUBLIC)
+            .add_interface("pkg/MidAbstractIface")
+            .add_interface("pkg/PureNoDefaultIface");
+        let bi_obj_init = base_impl.add_methodref("java/lang/Object", "<init>", "()V");
+        let mut bi_init = vec![OP_ALOAD_0];
+        emit_u16_op(&mut bi_init, OP_INVOKESPECIAL, bi_obj_init);
+        bi_init.push(OP_RETURN);
+        base_impl.add_method(ACC_PUBLIC, "<init>", "()V", Some(bi_init));
+        base_impl.add_method(ACC_PUBLIC, "mustDo", "()V", Some(vec![OP_RETURN]));
+        base_impl.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "baseStaticHelper",
+            "()V",
+            Some(vec![OP_RETURN]),
+        );
+        // BaseImpl.selfReadsDefaultIface(): RootDefaultIface was already initialized when BaseImpl initialized.
+        let bi_root_helper =
+            base_impl.add_methodref("pkg/RootDefaultIface", "rootStaticHelper", "()V");
+        let mut bi_self_root = Vec::new();
+        emit_u16_op(&mut bi_self_root, OP_INVOKESTATIC, bi_root_helper);
+        bi_self_root.push(OP_RETURN);
+        base_impl.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "selfReadsDefaultIface",
+            "()V",
+            Some(bi_self_root),
+        );
+        // BaseImpl.accessesMidIface(): MidAbstractIface has NO default method, so BaseImpl init did NOT initialize it.
+        let bi_mid_helper =
+            base_impl.add_methodref("pkg/MidAbstractIface", "midStaticHelper", "()V");
+        let mut bi_self_mid = Vec::new();
+        emit_u16_op(&mut bi_self_mid, OP_INVOKESTATIC, bi_mid_helper);
+        bi_self_mid.push(OP_RETURN);
+        base_impl.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "accessesMidIface",
+            "()V",
+            Some(bi_self_mid),
+        );
+        let base_impl_bytes = base_impl.build();
+
+        // SubImpl extends BaseImpl (indirect class + indirect superinterface with default method).
+        let mut sub_impl = ClassBuilder::new("pkg/SubImpl");
+        sub_impl
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("pkg/BaseImpl"));
+        let si_super_init = sub_impl.add_methodref("pkg/BaseImpl", "<init>", "()V");
+        let mut si_init = vec![OP_ALOAD_0];
+        emit_u16_op(&mut si_init, OP_INVOKESPECIAL, si_super_init);
+        si_init.push(OP_RETURN);
+        sub_impl.add_method(ACC_PUBLIC, "<init>", "()V", Some(si_init));
+        let sub_impl_bytes = sub_impl.build();
+
+        // Caller: exercises new SubImpl, SubImpl.baseStaticHelper(), and direct MidAbstractIface.midStaticHelper().
+        let mut caller = ClassBuilder::new("pkg/IfaceClinitCaller");
+        caller.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let c_new_sub = caller.add_class("pkg/SubImpl");
+        let c_sub_static = caller.add_methodref("pkg/SubImpl", "baseStaticHelper", "()V");
+        let c_mid_static = caller.add_methodref("pkg/MidAbstractIface", "midStaticHelper", "()V");
+
+        let mut c_new_code = Vec::new();
+        emit_u16_op(&mut c_new_code, OP_NEW, c_new_sub);
+        c_new_code.push(OP_POP);
+        c_new_code.push(OP_RETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "viaNewSubImpl",
+            "()V",
+            Some(c_new_code),
+        );
+
+        let mut c_static_code = Vec::new();
+        emit_u16_op(&mut c_static_code, OP_INVOKESTATIC, c_sub_static);
+        c_static_code.push(OP_RETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "viaSubStatic",
+            "()V",
+            Some(c_static_code),
+        );
+
+        let mut c_mid_code = Vec::new();
+        emit_u16_op(&mut c_mid_code, OP_INVOKESTATIC, c_mid_static);
+        c_mid_code.push(OP_RETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "directMidInterface",
+            "()V",
+            Some(c_mid_code),
+        );
+        let caller_bytes = caller.build();
+
+        let views = vec![
+            parse_class(&sink_bytes).unwrap(),
+            parse_class(&root_iface_bytes).unwrap(),
+            parse_class(&mid_iface_bytes).unwrap(),
+            parse_class(&pure_iface_bytes).unwrap(),
+            parse_class(&base_impl_bytes).unwrap(),
+            parse_class(&sub_impl_bytes).unwrap(),
+            parse_class(&caller_bytes).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [99u8; 32]).unwrap();
+
+        for name in ["viaNewSubImpl", "viaSubStatic"] {
+            let m = find_method(&summary, "pkg/IfaceClinitCaller", name);
+            assert_ne!(
+                m.flags & FLAG_HAS_ENV_OR_CLOCK,
+                0,
+                "{name} must inherit <clinit> effects of transitive superinterface with default method"
+            );
+            assert_eq!(
+                m.flags & (FLAG_HAS_SYNC | FLAG_WRITES_SHARED),
+                0,
+                "{name} must NOT initialize intermediate or pure-abstract interfaces without default methods"
+            );
+        }
+
+        // Direct interface access initializes ONLY MidAbstractIface, NOT RootDefaultIface (JVMS §5.5).
+        let direct_m = find_method(&summary, "pkg/IfaceClinitCaller", "directMidInterface");
+        assert_ne!(
+            direct_m.flags & FLAG_HAS_SYNC,
+            0,
+            "direct interface static call must initialize MidAbstractIface"
+        );
+        assert_eq!(
+            direct_m.flags & FLAG_HAS_ENV_OR_CLOCK,
+            0,
+            "direct interface static call must NOT initialize superinterface RootDefaultIface"
+        );
+
+        // Self-init exclusion for default superinterfaces vs non-default superinterfaces:
+        let self_root = find_method(&summary, "pkg/BaseImpl", "selfReadsDefaultIface");
+        assert_eq!(
+            self_root.flags & FLAG_HAS_ENV_OR_CLOCK,
+            0,
+            "BaseImpl already initialized RootDefaultIface before any method runs"
+        );
+        let self_mid = find_method(&summary, "pkg/BaseImpl", "accessesMidIface");
+        assert_ne!(
+            self_mid.flags & FLAG_HAS_SYNC,
+            0,
+            "BaseImpl did NOT initialize MidAbstractIface, so direct static call must record its <clinit>"
+        );
     }
 }

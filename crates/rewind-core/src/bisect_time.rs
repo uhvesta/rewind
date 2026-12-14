@@ -175,6 +175,7 @@ fn probe_at_epoch(
     req.pass_fast = false;
     req.no_cache = true;
     req.perturbations.clock_epoch = preset;
+    req.perturbations.clock_epoch_ms = preset.is_none().then_some(epoch_ms);
 
     let epoch_ns = i128::from(epoch_ms) * 1_000_000;
     let mut env_overrides = vec![
@@ -234,7 +235,7 @@ where
 
 fn matches_failure_signature(reference: Option<&FailureFingerprint>, rec: &RunRecord) -> bool {
     match (reference, FailureFingerprint::of(rec)) {
-        (Some(want), Some(got)) => want.matches_ignoring_lines(&got),
+        (Some(want), Some(got)) => want.matches(&got),
         (None, _) => true,
         (Some(_), None) => false,
     }
@@ -1893,5 +1894,124 @@ exit 0
             .inconclusive_reason
             .as_deref()
             .is_some_and(|r| r.contains("y2038") && r.contains("harness_error")));
+    }
+
+    #[test]
+    fn bisect_time_and_queue_delay_require_exact_line_match_in_failure_signature() {
+        struct LineShiftAdapter;
+        impl WorkerAdapter for LineShiftAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+epoch_ms="${REWIND_CLOCK_EPOCH_MS:-}"
+delay_ms="${REWIND_QUEUE_DELAY_MAX_MS:-}"
+val="${epoch_ms:-$delay_ms}"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+if [ "$val" = "0" ]; then
+  echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}' > "$run_dir/.worker_result.json"
+  exit 0
+elif [ "$val" = "100" ]; then
+  echo '{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"AssertionError: failed","step":1,"thread":"T0","location":{"file":"app.py","line":20,"function":"test_bug"},"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+  exit 1
+else
+  echo '{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"AssertionError: failed","step":1,"thread":"T0","location":{"file":"app.py","line":99,"function":"test_bug"},"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+  exit 1
+fi
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir1 = tempdir().unwrap();
+        let store1 = RunStore::new(dir1.path().to_path_buf());
+        let time_report = execute_bisect_time(
+            &store1,
+            &LineShiftAdapter,
+            &base_req(),
+            &BisectTimeConfig {
+                from_epoch_ms: 0,
+                to_epoch_ms: 100,
+                tolerance_ms: 1,
+                probe_presets: false,
+                presets: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(time_report.verdict, BisectVerdict::Inconclusive);
+        assert!(
+            time_report
+                .inconclusive_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("different failure signature")),
+            "{time_report:?}"
+        );
+
+        let dir2 = tempdir().unwrap();
+        let store2 = RunStore::new(dir2.path().to_path_buf());
+        let delay_report = execute_queue_delay_bisect(
+            &store2,
+            &LineShiftAdapter,
+            &base_req(),
+            &QueueDelayBisectConfig {
+                min_delay_ms: 0,
+                max_delay_ms: 100,
+                tolerance_ms: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(delay_report.verdict, BisectVerdict::Inconclusive);
+        assert!(
+            delay_report
+                .inconclusive_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("different failure signature")),
+            "{delay_report:?}"
+        );
+    }
+
+    #[test]
+    fn bisect_time_persists_explicit_numeric_clock_epoch_ms_without_contaminating_presets() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let cfg = BisectTimeConfig {
+            from_epoch_ms: 1_740_000_000_000,
+            to_epoch_ms: 1_760_000_000_000,
+            tolerance_ms: 86_400_000,
+            probe_presets: true,
+            presets: vec![ClockEpoch::Y2038],
+        };
+        let report = execute_bisect_time(
+            &store,
+            &TimeBombMockAdapter {
+                bomb_epoch_ms: 1_750_000_000_000,
+            },
+            &base_req(),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(report.verdict, BisectVerdict::TransitionFound);
+        let fail_id = report.first_fail_run_id.as_deref().unwrap();
+        let (fail_rec, _) = store.read_run_record(fail_id).unwrap();
+        assert_eq!(fail_rec.perturbations.clock_epoch, None);
+        assert_eq!(
+            fail_rec.perturbations.clock_epoch_ms,
+            report.first_fail_epoch_ms
+        );
+
+        let preset = report.preset_results.first().unwrap();
+        let (preset_rec, _) = store.read_run_record(&preset.run_id).unwrap();
+        assert_eq!(preset_rec.perturbations.clock_epoch, Some(ClockEpoch::Y2038));
+        assert_eq!(preset_rec.perturbations.clock_epoch_ms, None);
     }
 }

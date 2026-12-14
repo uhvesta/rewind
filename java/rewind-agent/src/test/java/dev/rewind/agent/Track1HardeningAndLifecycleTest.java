@@ -397,6 +397,42 @@ class Track1HardeningAndLifecycleTest {
         assertTrue((Boolean) isInternalMethod.invoke(null, "Signal Dispatcher"));
         assertFalse((Boolean) isInternalMethod.invoke(null, "user-worker-1"));
 
+        // Uncorroborated plain Threads merely named "process reaper" or "ByteBuddy-installer"
+        // must NOT bypass UnmanagedThreadPolicy.FAIL by name alone (Wave J J-JVM-02).
+        Object targetObj = new Object();
+        for (String spoofName : new String[]{"process reaper", "ByteBuddy-installer"}) {
+            SessionConfig spoofCfg = new SessionConfig();
+            spoofCfg.runDir = dir.resolve("spoof-" + spoofName.replace(' ', '_'));
+            spoofCfg.seed = 19L;
+            spoofCfg.unmanagedPolicy = UnmanagedThreadPolicy.FAIL;
+            spoofCfg.failOnUnmanaged = true;
+            RewindScheduler spoofSched = RewindScheduler.startSession(spoofCfg);
+            Throwable spoofErr = null;
+            AtomicReference<Throwable> spoofThreadErr = new AtomicReference<>();
+            try {
+                Thread spoof = new Thread(() -> {
+                    try {
+                        RewindHooks.onFieldAccess(targetObj, "sample/Dummy", "field", false, false, "Dummy.java", 10);
+                    } catch (Throwable t) {
+                        spoofThreadErr.compareAndSet(null, t);
+                    }
+                }, spoofName);
+                spoof.start();
+                spoof.join(5000L);
+                assertFalse(spoof.isAlive());
+                assertNotNull(spoofThreadErr.get(),
+                        "Uncorroborated thread named " + spoofName + " must fail under UnmanagedThreadPolicy.FAIL");
+            } catch (Throwable t) {
+                spoofErr = t;
+                throw t;
+            } finally {
+                SessionResult spoofRes = spoofSched.endSession(spoofErr);
+                assertEquals("unmanaged_error", spoofRes.status);
+                assertTrue(spoofRes.hadUnmanaged);
+            }
+        }
+
+        // Explicitly registered runtime-internal threads remain allowed under UnmanagedThreadPolicy.FAIL.
         SessionConfig cfg = new SessionConfig();
         cfg.runDir = dir.resolve("internal-threads-fail-policy");
         cfg.seed = 19L;
@@ -406,7 +442,6 @@ class Track1HardeningAndLifecycleTest {
         Throwable err = null;
         AtomicReference<Throwable> threadErr = new AtomicReference<>();
         try {
-            Object targetObj = new Object();
             Thread reaper = new Thread(() -> {
                 try {
                     RewindHooks.onFieldAccess(targetObj, "sample/Dummy", "field", false, false, "Dummy.java", 10);
@@ -418,6 +453,7 @@ class Track1HardeningAndLifecycleTest {
                     threadErr.compareAndSet(null, t);
                 }
             }, "process reaper");
+            RewindScheduler.registerRuntimeInternalThread(reaper);
 
             Thread byteBuddy = new Thread(() -> {
                 try {
@@ -430,6 +466,7 @@ class Track1HardeningAndLifecycleTest {
                     threadErr.compareAndSet(null, t);
                 }
             }, "ByteBuddy-installer");
+            RewindScheduler.registerRuntimeInternalThread(byteBuddy);
 
             reaper.start();
             byteBuddy.start();
@@ -437,7 +474,7 @@ class Track1HardeningAndLifecycleTest {
             byteBuddy.join(5000L);
             assertFalse(reaper.isAlive());
             assertFalse(byteBuddy.isAlive());
-            assertNull(threadErr.get(), "JVM internal threads must not abort under UnmanagedThreadPolicy.FAIL");
+            assertNull(threadErr.get(), "Registered internal threads must not abort under UnmanagedThreadPolicy.FAIL");
         } catch (Throwable t) {
             err = t;
             throw t;

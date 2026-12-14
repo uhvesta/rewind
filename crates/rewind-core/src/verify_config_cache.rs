@@ -279,7 +279,8 @@ pub fn parse_config_cache_stdout(
     let mut in_problems_section = false;
 
     for raw_line in stdout.lines().chain(stderr.lines()) {
-        let line = raw_line.trim();
+        let cleaned = strip_ansi_escapes(raw_line);
+        let line = cleaned.trim();
         if line.is_empty() {
             in_problems_section = false;
             continue;
@@ -2646,5 +2647,40 @@ mod tests {
             parse_problem_count_line("Configuration cache entry reused with 1 problem."),
             Some(1)
         );
+    }
+
+    #[test]
+    fn j_stat_08_strips_ansi_escapes_in_parse_config_cache_stdout() {
+        let stdout = "\x1b[1m> Task :build\x1b[0m\n\
+            1 actionable task: 1 executed\n\
+            - Task \x1b[33m`:build`\x1b[0m of type `org.gradle.api.DefaultTask`: invocation of 'Task.project' at execution time is unsupported.\n\
+            Configuration cache entry stored with \x1b[31m1\x1b[0m problem.\n";
+        let (summary, findings) = parse_config_cache_stdout(stdout, "");
+        assert!(summary.cache_stored);
+        assert_eq!(summary.reported_problem_count, 1);
+        assert_eq!(summary.executed_tasks, Some(1));
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind, ConfigCacheFindingKind::TaskProjectAccess);
+        assert_eq!(findings[0].location.as_deref(), Some(":build"));
+
+        // Summary-only ANSI-colored problem count must fail end-to-end verification.
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            problems_mode: ConfigCacheProblemsMode::Warn,
+            ..Default::default()
+        };
+        let report = two_run_report(
+            &cfg,
+            "\x1b[1m> Task :build\x1b[0m\n1 actionable task: 1 executed\nConfiguration cache entry stored with \x1b[31m1\x1b[0m problem.",
+            "Reusing configuration cache.\nConfiguration cache entry reused with \x1b[31m1\x1b[0m problem.",
+        );
+        assert!(!report.passed);
+        assert_eq!(report.cold_run.reported_problem_count, 1);
+        assert_eq!(report.warm_run.reported_problem_count, 1);
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.message.contains("1 configuration cache problem(s)")));
     }
 }

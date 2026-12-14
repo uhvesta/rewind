@@ -553,13 +553,7 @@ fn infer_goodlock_cycles(events: &[CanonicalEvent]) -> Vec<CandidatePair> {
 }
 
 fn lock_cycle_key(cand: &CandidatePair) -> (BTreeSet<String>, String, String) {
-    let locks: BTreeSet<String> = cand
-        .resource
-        .split("->")
-        .flat_map(|part| part.split("<->"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let locks = normalize_lock_resources(&cand.resource);
     let (t1, t2) = if cand.tid_a <= cand.tid_b {
         (cand.tid_a.clone(), cand.tid_b.clone())
     } else {
@@ -680,52 +674,182 @@ enum ObservedOrder {
     BBeforeA,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MemAccessKind {
+    Read,
+    Write,
+}
+
+fn classify_mem_op_name(op: &str) -> Option<MemAccessKind> {
+    let lower = op.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if matches!(
+        lower.as_str(),
+        "read"
+            | "mem_read"
+            | "mem.read"
+            | "load"
+            | "getfield"
+            | "getstatic"
+            | "array_load"
+            | "field_read"
+            | "volatile_read"
+            | "atomic_read"
+    ) {
+        return Some(MemAccessKind::Read);
+    }
+    if matches!(
+        lower.as_str(),
+        "write"
+            | "mem_write"
+            | "mem.write"
+            | "store"
+            | "putfield"
+            | "putstatic"
+            | "array_store"
+            | "field_write"
+            | "volatile_write"
+            | "atomic_write"
+    ) {
+        return Some(MemAccessKind::Write);
+    }
+    None
+}
+
+fn event_matches_mem_op(e: &CanonicalEvent, expected_op: &str) -> bool {
+    if !matches!(e.kind, EventKind::MemRead | EventKind::MemWrite) {
+        return false;
+    }
+    let trimmed = expected_op.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let ev_kind_access = match e.kind {
+        EventKind::MemRead => MemAccessKind::Read,
+        EventKind::MemWrite => MemAccessKind::Write,
+        _ => return false,
+    };
+    if let Some(expected_access) = classify_mem_op_name(trimmed) {
+        if ev_kind_access != expected_access {
+            return false;
+        }
+        if let Some(actual_access) = classify_mem_op_name(&e.op) {
+            return actual_access == expected_access;
+        }
+        return true;
+    }
+    e.op.trim().eq_ignore_ascii_case(trimmed)
+}
+
+fn normalize_lock_resources(raw: &str) -> BTreeSet<String> {
+    raw.split("<->")
+        .flat_map(|part| part.split("->"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn find_endpoint_pos(
     events: &[CanonicalEvent],
     kind: CandidateKind,
     resource: &str,
     tid: &str,
     loc: &str,
+    expected_op: &str,
 ) -> Option<usize> {
-    let is_target_kind = |k: EventKind| match kind {
-        CandidateKind::DataRace => matches!(k, EventKind::MemRead | EventKind::MemWrite),
-        CandidateKind::LockCycle => matches!(
-            k,
-            EventKind::SyncAcquire | EventKind::SyncTry | EventKind::SyncBlock
-        ),
-    };
-
-    if !loc.is_empty() {
-        if let Some(pos) = events
-            .iter()
-            .position(|e| e.tid == tid && e.loc == loc && is_target_kind(e.kind))
-        {
-            return Some(pos);
+    if tid.trim().is_empty() {
+        return None;
+    }
+    match kind {
+        CandidateKind::DataRace => {
+            if resource.trim().is_empty() {
+                return None;
+            }
+            events.iter().position(|e| {
+                e.tid == tid
+                    && e.res == resource
+                    && (loc.is_empty() || e.loc == loc)
+                    && event_matches_mem_op(e, expected_op)
+            })
         }
-        if let Some(pos) = events
-            .iter()
-            .position(|e| e.tid == tid && e.loc == loc && e.op != "diag.data_race" && e.op != "diag.lock_cycle")
-        {
-            return Some(pos);
+        CandidateKind::LockCycle => {
+            let expected_locks = normalize_lock_resources(resource);
+            if expected_locks.is_empty() {
+                return None;
+            }
+            events.iter().position(|e| {
+                if e.tid != tid
+                    || !matches!(
+                        e.kind,
+                        EventKind::SyncAcquire | EventKind::SyncTry | EventKind::SyncBlock
+                    )
+                    || (!loc.is_empty() && e.loc != loc)
+                {
+                    return false;
+                }
+                let actual_locks = normalize_lock_resources(&e.res);
+                if actual_locks.is_empty() {
+                    return false;
+                }
+                if e.res.contains("->") || e.res.contains("<->") {
+                    actual_locks == expected_locks
+                } else {
+                    actual_locks.is_subset(&expected_locks)
+                }
+            })
         }
     }
-
-    if !resource.is_empty() {
-        if let Some(pos) = events.iter().position(|e| {
-            e.tid == tid
-                && is_target_kind(e.kind)
-                && (e.res == resource || (kind == CandidateKind::LockCycle && resource.contains(&e.res)))
-        }) {
-            return Some(pos);
-        }
-    }
-
-    None
 }
 
 fn observed_order(events: &[CanonicalEvent], cand: &CandidatePair) -> Option<ObservedOrder> {
-    let pos_a = find_endpoint_pos(events, cand.kind, &cand.resource, &cand.tid_a, &cand.loc_a)?;
-    let pos_b = find_endpoint_pos(events, cand.kind, &cand.resource, &cand.tid_b, &cand.loc_b)?;
+    let pos_a = find_endpoint_pos(
+        events,
+        cand.kind,
+        &cand.resource,
+        &cand.tid_a,
+        &cand.loc_a,
+        &cand.op_a,
+    )?;
+    let pos_b = find_endpoint_pos(
+        events,
+        cand.kind,
+        &cand.resource,
+        &cand.tid_b,
+        &cand.loc_b,
+        &cand.op_b,
+    )?;
+    if cand.kind == CandidateKind::LockCycle {
+        let expected_locks = normalize_lock_resources(&cand.resource);
+        let locks_a = normalize_lock_resources(&events[pos_a].res);
+        let locks_b = normalize_lock_resources(&events[pos_b].res);
+        let mut endpoint_locks = locks_a;
+        endpoint_locks.extend(locks_b);
+        if expected_locks.len() <= 2 {
+            if endpoint_locks != expected_locks {
+                return None;
+            }
+        } else {
+            let mut trace_locks = BTreeSet::new();
+            for ev in events.iter().filter(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::SyncAcquire | EventKind::SyncTry | EventKind::SyncBlock
+                )
+            }) {
+                for lock in normalize_lock_resources(&ev.res) {
+                    if expected_locks.contains(&lock) {
+                        trace_locks.insert(lock);
+                    }
+                }
+            }
+            if trace_locks != expected_locks {
+                return None;
+            }
+        }
+    }
     if pos_a < pos_b {
         Some(ObservedOrder::ABeforeB)
     } else if pos_b < pos_a {
@@ -818,7 +942,13 @@ fn build_fork_request(
         virtual_cpus,
         timezone,
         locale,
-        perturbations: parent.perturbations.clone(),
+        perturbations: {
+            let mut p = parent.perturbations.clone();
+            if p.clock_epoch_ms.is_none() {
+                p.clock_epoch_ms = policy.clock_epoch_ms;
+            }
+            p
+        },
         pct_horizon: policy.pct_horizon,
         conflict_sites: merged_sites.into_iter().collect(),
         first_concurrent_step: policy.first_concurrent_step,
@@ -1820,5 +1950,90 @@ exit 0
         assert!(fork_req.port_isolation);
         assert_eq!(fork_req.port_range_base, Some(22000));
         assert_eq!(fork_req.port_range_size, Some(32));
+    }
+
+    #[test]
+    fn confirm_endpoint_matching_requires_exact_resource_op_and_normalized_lock_set() {
+        let race_cand = CandidatePair {
+            id: "data_race:shared:T0@App.java:10|T1@App.java:20".to_string(),
+            kind: CandidateKind::DataRace,
+            resource: "shared".to_string(),
+            tid_a: "T0".to_string(),
+            op_a: "WRITE".to_string(),
+            loc_a: "App.java:10".to_string(),
+            step_a: 2,
+            tid_b: "T1".to_string(),
+            op_b: "READ".to_string(),
+            loc_b: "App.java:20".to_string(),
+            step_b: 3,
+        };
+
+        // Non-memory event at exact (tid, loc) must NOT match.
+        let non_mem = vec![
+            make_ev(1, "T0", EventKind::Step, "step", "App.java:10", "shared", ""),
+            make_ev(2, "T1", EventKind::MemRead, "read", "App.java:20", "shared", ""),
+        ];
+        assert!(observed_order(&non_mem, &race_cand).is_none());
+
+        // Different resource at exact (tid, loc) must NOT match.
+        let wrong_res = vec![
+            make_ev(1, "T0", EventKind::MemWrite, "write", "App.java:10", "other", ""),
+            make_ev(2, "T1", EventKind::MemRead, "read", "App.java:20", "shared", ""),
+        ];
+        assert!(observed_order(&wrong_res, &race_cand).is_none());
+
+        // Incompatible memory operation (read vs expected WRITE) must NOT match.
+        let wrong_op = vec![
+            make_ev(1, "T0", EventKind::MemRead, "read", "App.java:10", "shared", ""),
+            make_ev(2, "T1", EventKind::MemRead, "read", "App.java:20", "shared", ""),
+        ];
+        assert!(observed_order(&wrong_op, &race_cand).is_none());
+
+        // Exact matching (tid, res, loc, op) observes order cleanly.
+        let matched_race = vec![
+            make_ev(1, "T1", EventKind::MemRead, "read", "App.java:20", "shared", ""),
+            make_ev(2, "T0", EventKind::MemWrite, "write", "App.java:10", "shared", ""),
+        ];
+        assert!(observed_order(&matched_race, &race_cand).is_some());
+
+        // Lock cycle matching rejects substring / empty / partial lock sets and accepts
+        // normalized exact lock-set matches regardless of cycle rotation.
+        let lock_cand = CandidatePair {
+            id: "lock_cycle:L1->L2->L1:T0@App.java:50|T1@App.java:60".to_string(),
+            kind: CandidateKind::LockCycle,
+            resource: "L1->L2->L1".to_string(),
+            tid_a: "T0".to_string(),
+            op_a: "L1->L2".to_string(),
+            loc_a: "App.java:50".to_string(),
+            step_a: 6,
+            tid_b: "T1".to_string(),
+            op_b: "L2->L1".to_string(),
+            loc_b: "App.java:60".to_string(),
+            step_b: 7,
+        };
+
+        let substr_or_empty = vec![
+            make_ev(1, "T0", EventKind::SyncAcquire, "lock", "", "L", ""),
+            make_ev(2, "T1", EventKind::SyncAcquire, "lock", "", "", ""),
+        ];
+        assert!(observed_order(&substr_or_empty, &lock_cand).is_none());
+
+        let partial_only_l1 = vec![
+            make_ev(1, "T0", EventKind::SyncAcquire, "lock", "App.java:50", "L1", ""),
+            make_ev(2, "T1", EventKind::SyncAcquire, "lock", "App.java:60", "L1", ""),
+        ];
+        assert!(observed_order(&partial_only_l1, &lock_cand).is_none());
+
+        let mismatched_cycle = vec![
+            make_ev(1, "T0", EventKind::SyncAcquire, "lock", "App.java:50", "L1->L3->L1", ""),
+            make_ev(2, "T1", EventKind::SyncAcquire, "lock", "App.java:60", "L2", ""),
+        ];
+        assert!(observed_order(&mismatched_cycle, &lock_cand).is_none());
+
+        let rotated_cycle = vec![
+            make_ev(1, "T1", EventKind::SyncAcquire, "lock", "App.java:60", "L2<->L1", ""),
+            make_ev(2, "T0", EventKind::SyncAcquire, "lock", "App.java:50", "L1<->L2", ""),
+        ];
+        assert!(observed_order(&rotated_cycle, &lock_cand).is_some());
     }
 }

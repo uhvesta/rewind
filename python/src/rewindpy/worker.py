@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import contextvars
 import functools
 import importlib.util
 import inspect
@@ -215,6 +216,124 @@ def _is_unsupported_coroutine_call_failure(
     return first_line
 
 
+_UNSUPPORTED_UNITTEST_PREFIX = "Synchronous unittest.TestCase method"
+_STDLIB_TESTCASE_CALL_METHOD = unittest.TestCase._callTestMethod
+_UNITTEST_GUARD_LOCK = _orig.orig_Lock()
+_UNITTEST_GUARD_DEPTH = 0
+_ORIG_TESTCASE_CALL_METHOD: Any = None
+_UNITTEST_GUARD_SINK: contextvars.ContextVar[list[tuple[str, str]] | None] = (
+    contextvars.ContextVar("_UNITTEST_GUARD_SINK", default=None)
+)
+
+
+class _UnsupportedUnittestMethodError(RuntimeError):
+    """Raised when synchronous unittest.TestCase._callTestMethod gets coroutine/generator/asyncgen."""
+
+
+def _unwrap_callable_target(fn: Any) -> Any:
+    target = getattr(fn, "__func__", fn)
+    while isinstance(target, functools.partial):
+        target = target.func
+    try:
+        target = inspect.unwrap(target)
+    except Exception:
+        pass
+    while isinstance(target, functools.partial):
+        target = target.func
+    return target
+
+
+def _is_unsupported_sync_unittest_callable(method: Any) -> str | None:
+    target = _unwrap_callable_target(method)
+    if inspect.iscoroutinefunction(target):
+        return "coroutine function"
+    if inspect.isasyncgenfunction(target):
+        return "async generator function"
+    if inspect.isgeneratorfunction(target):
+        return "generator function"
+    return None
+
+
+def _is_unsupported_sync_unittest_return(val: Any) -> str | None:
+    if inspect.iscoroutine(val):
+        try:
+            val.close()
+        except Exception:
+            pass
+        return "coroutine"
+    if inspect.isasyncgen(val):
+        return "async_generator"
+    if inspect.isgenerator(val):
+        try:
+            val.close()
+        except Exception:
+            pass
+        return "generator"
+    if inspect.isawaitable(val):
+        return type(val).__name__
+    return None
+
+
+def _record_guarded_unittest_rejection(test_id: str, msg: str) -> None:
+    sink = _UNITTEST_GUARD_SINK.get()
+    if sink is not None:
+        sink.append((test_id, msg))
+
+
+def _guarded_call_test_method(test_self: unittest.TestCase, method: Any) -> Any:
+    test_id = test_self.id() if hasattr(test_self, "id") else repr(test_self)
+    callable_kind = _is_unsupported_sync_unittest_callable(method)
+    if callable_kind is not None:
+        msg = (
+            f"{_UNSUPPORTED_UNITTEST_PREFIX} {test_id} is a {callable_kind} and cannot be "
+            f"driven by unittest.TestCase._callTestMethod; use unittest.IsolatedAsyncioTestCase "
+            f"or a custom async TestCase runner"
+        )
+        _record_guarded_unittest_rejection(test_id, msg)
+        raise _UnsupportedUnittestMethodError(msg)
+    orig_fn = _ORIG_TESTCASE_CALL_METHOD
+    if orig_fn is None or orig_fn is _STDLIB_TESTCASE_CALL_METHOD:
+        ret = method()
+    else:
+        ret = orig_fn(test_self, method)
+    ret_kind = _is_unsupported_sync_unittest_return(ret)
+    if ret_kind is not None:
+        msg = (
+            f"{_UNSUPPORTED_UNITTEST_PREFIX} {test_id} returned an unconsumed {ret_kind} "
+            f"that unittest.TestCase._callTestMethod discards; use "
+            f"unittest.IsolatedAsyncioTestCase or drive it synchronously"
+        )
+        _record_guarded_unittest_rejection(test_id, msg)
+        raise _UnsupportedUnittestMethodError(msg)
+    return ret
+
+
+@contextlib.contextmanager
+def _guard_sync_unittest_methods(
+    sink: list[tuple[str, str]] | None = None,
+) -> Iterator[None]:
+    """Reject async/generator/asyncgen test methods only on ordinary sync unittest.TestCase."""
+    global _UNITTEST_GUARD_DEPTH, _ORIG_TESTCASE_CALL_METHOD
+    sink_token = _UNITTEST_GUARD_SINK.set(sink) if sink is not None else None
+    with _UNITTEST_GUARD_LOCK:
+        if _UNITTEST_GUARD_DEPTH == 0:
+            _ORIG_TESTCASE_CALL_METHOD = unittest.TestCase._callTestMethod
+            unittest.TestCase._callTestMethod = _guarded_call_test_method  # type: ignore[method-assign]
+        _UNITTEST_GUARD_DEPTH += 1
+    try:
+        yield
+    finally:
+        try:
+            with _UNITTEST_GUARD_LOCK:
+                _UNITTEST_GUARD_DEPTH -= 1
+                if _UNITTEST_GUARD_DEPTH == 0:
+                    unittest.TestCase._callTestMethod = _ORIG_TESTCASE_CALL_METHOD  # type: ignore[method-assign]
+                    _ORIG_TESTCASE_CALL_METHOD = None
+        finally:
+            if sink_token is not None:
+                _UNITTEST_GUARD_SINK.reset(sink_token)
+
+
 def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -> None:
     """Invoke pytest.main; the target counts as reached only when a test body ran to an outcome.
 
@@ -236,6 +355,10 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             self.unsupported_coro = 0
             self.first_unsupported_coro: str | None = None
             self._unsupported_coro_reports: set[int] = set()
+            self.unsupported_unittest_errors: list[str] = []
+            self._unsupported_unittest_reports: set[int] = set()
+            self._guard_rejected: list[tuple[str, str]] = []
+            self._seen_guard_rejected: int = 0
             self.selected: int | None = None
             self.deselected = 0
             self.not_found: str | None = None
@@ -274,6 +397,21 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 begin(getattr(item, "nodeid", None) or self.fallback_name)
 
         def pytest_runtest_logreport(self, report: Any) -> None:
+            if id(report) in self._unsupported_unittest_reports:
+                return
+            wasxfail_msg = str(getattr(report, "wasxfail", "") or "")
+            longrepr_msg = str(
+                getattr(report, "longreprtext", "") or getattr(report, "longrepr", "") or ""
+            )
+            if report.when == "call" and (
+                _UNSUPPORTED_UNITTEST_PREFIX in wasxfail_msg
+                or _UNSUPPORTED_UNITTEST_PREFIX in longrepr_msg
+            ):
+                self._unsupported_unittest_reports.add(id(report))
+                nodeid = getattr(report, "nodeid", None) or self.fallback_name
+                detail = wasxfail_msg or longrepr_msg.strip().splitlines()[-1]
+                self.unsupported_unittest_errors.append(f"{nodeid}: {detail}")
+                return
             if report.when == "call" and getattr(report, "failed", False):
                 if id(report) in self._unsupported_coro_reports:
                     return
@@ -302,6 +440,32 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             outcome = yield
             rep = outcome.get_result()
             self._stop_after_abort(getattr(item, "session", None))
+            excinfo = getattr(call, "excinfo", None)
+            exc_val = getattr(excinfo, "value", None) if excinfo is not None else None
+            wasxfail_msg = str(getattr(rep, "wasxfail", "") or "")
+            longrepr_msg = str(
+                getattr(rep, "longreprtext", "") or getattr(rep, "longrepr", "") or ""
+            )
+            if getattr(rep, "when", None) == "call" and (
+                len(self._guard_rejected) > self._seen_guard_rejected
+                or isinstance(exc_val, _UnsupportedUnittestMethodError)
+                or _UNSUPPORTED_UNITTEST_PREFIX in wasxfail_msg
+                or _UNSUPPORTED_UNITTEST_PREFIX in longrepr_msg
+            ):
+                self._unsupported_unittest_reports.add(id(rep))
+                nodeid = getattr(item, "nodeid", None) or self.fallback_name
+                if len(self._guard_rejected) > self._seen_guard_rejected:
+                    new_msgs = self._guard_rejected[self._seen_guard_rejected :]
+                    self._seen_guard_rejected = len(self._guard_rejected)
+                    detail = new_msgs[-1][1]
+                else:
+                    detail = (
+                        str(exc_val)
+                        if isinstance(exc_val, _UnsupportedUnittestMethodError)
+                        else (wasxfail_msg or longrepr_msg.strip().splitlines()[-1])
+                    )
+                self.unsupported_unittest_errors.append(f"{nodeid}: {detail}")
+                return
             if getattr(rep, "failed", False):
                 nodeid = getattr(item, "nodeid", None) or self.fallback_name
                 if getattr(rep, "when", None) == "call":
@@ -318,7 +482,6 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                             self.first_unsupported_coro = f"{nodeid}: {coro_diag}"
                         return
                 if self.first_failure is None:
-                    excinfo = getattr(call, "excinfo", None)
                     if excinfo is not None:
                         typename = getattr(excinfo, "typename", None) or type(excinfo.value).__name__
                         msg = str(excinfo.value).strip().splitlines()
@@ -326,7 +489,7 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                         summary = f"{typename}: {first_line}" if first_line else str(typename)
                         self.first_failure = f"{nodeid}: {summary}"
                     else:
-                        longrepr = str(getattr(rep, "longreprtext", "") or getattr(rep, "longrepr", "")).strip()
+                        longrepr = longrepr_msg.strip()
                         tail = longrepr.splitlines()[-1] if longrepr else "failed"
                         self.first_failure = f"{nodeid}: {tail}"
 
@@ -345,14 +508,21 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
     plugin = _TargetReachedPlugin(fallback_name)
     saved_streams = _save_std_streams()
     try:
-        rc = pytest.main(
-            [*base_args, *pytest_args],
-            plugins=[plugin],
-        )
+        with _guard_sync_unittest_methods(sink=plugin._guard_rejected):
+            rc = pytest.main(
+                [*base_args, *pytest_args],
+                plugins=[plugin],
+            )
     finally:
         _restore_std_streams(saved_streams)
     if plugin.aborted:
         return  # the scheduler's latched abort is the run's one result
+    if plugin.unsupported_unittest_errors:
+        if plugin.executed == 0:
+            mark_active_target_not_reached(
+                f"{fallback_name} (not run: {plugin.unsupported_unittest_errors[0]})"
+            )
+        raise RuntimeError("\n".join(plugin.unsupported_unittest_errors))
     not_found = rc == 4 and plugin.not_found is not None
     unsupported_coro_only = (
         rc != 0
@@ -491,6 +661,16 @@ class _TargetTrackingTestResult(unittest.TextTestResult):
         super().__init__(*args, **kwargs)
         self.executed: int = 0
         self._executed_test_ids: set[int] = set()
+        self.unsupported_errors: list[tuple[Any, str]] = []
+
+    @staticmethod
+    def _is_unsupported_err(err: Any) -> bool:
+        return bool(
+            isinstance(err, tuple)
+            and len(err) >= 1
+            and isinstance(err[0], type)
+            and issubclass(err[0], _UnsupportedUnittestMethodError)
+        )
 
     def _record_executed(self, test: Any) -> None:
         if isinstance(test, unittest.TestCase) and id(test) not in self._executed_test_ids:
@@ -507,10 +687,20 @@ class _TargetTrackingTestResult(unittest.TextTestResult):
         super().addFailure(test, err)
 
     def addError(self, test: Any, err: Any) -> None:
+        if self._is_unsupported_err(err):
+            msg = str(err[1]) if len(err) >= 2 and err[1] is not None else "unsupported unittest method"
+            self.unsupported_errors.append((test, msg))
+            super().addError(test, err)
+            return
         self._record_executed(test)
         super().addError(test, err)
 
     def addExpectedFailure(self, test: unittest.TestCase, err: Any) -> None:
+        if self._is_unsupported_err(err):
+            msg = str(err[1]) if len(err) >= 2 and err[1] is not None else "unsupported unittest method"
+            self.unsupported_errors.append((test, msg))
+            super().addExpectedFailure(test, err)
+            return
         self._record_executed(test)
         super().addExpectedFailure(test, err)
 
@@ -529,6 +719,14 @@ def _finalize_unittest_result(result: _TargetTrackingTestResult | None, target: 
         sys.stderr.write(f"rewindpy.worker: target not reached for {target}: {why}\n")
         mark_active_target_not_reached(f"{target} (not run: {why})")
         return
+    if result.unsupported_errors:
+        if result.executed == 0:
+            first_msg = result.unsupported_errors[0][1]
+            mark_active_target_not_reached(f"{target} (not run: {first_msg})")
+        details = "\n".join(f"{test}: {msg}" for test, msg in result.unsupported_errors)
+        raise RuntimeError(
+            f"unsupported async/generator unittest method(s) for {target}:\n{details}"
+        )
     if not result.wasSuccessful():
         parts = [f"{test}: {tb}" for test, tb in result.failures + result.errors]
         parts.extend(f"{test}: unexpected success" for test in result.unexpectedSuccesses)
@@ -569,14 +767,15 @@ def _run_unittest_cli(unittest_args: list[str], project_root: Path, target: str)
 
     with _temporary_chdir_root(project_root):
         try:
-            prog = unittest.main(
-                module=None,
-                argv=["unittest", *unittest_args],
-                testRunner=_Runner,
-                testLoader=loader,
-                verbosity=2,
-                exit=False,
-            )
+            with _guard_sync_unittest_methods():
+                prog = unittest.main(
+                    module=None,
+                    argv=["unittest", *unittest_args],
+                    testRunner=_Runner,
+                    testLoader=loader,
+                    verbosity=2,
+                    exit=False,
+                )
         except SystemExit as exc:
             code = exc.code
             if code not in (None, 0):
@@ -622,11 +821,12 @@ def _run_unittest_target(target: str, project_root: Path) -> None:
     if not suite.countTestCases():
         raise RuntimeError(f"No unittest tests discovered for {target}")
 
-    result = unittest.TextTestRunner(
-        stream=sys.stdout,
-        verbosity=2,
-        resultclass=_TargetTrackingTestResult,
-    ).run(suite)
+    with _guard_sync_unittest_methods():
+        result = unittest.TextTestRunner(
+            stream=sys.stdout,
+            verbosity=2,
+            resultclass=_TargetTrackingTestResult,
+        ).run(suite)
     _finalize_unittest_result(result, target)
 
 

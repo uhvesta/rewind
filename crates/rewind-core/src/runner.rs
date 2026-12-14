@@ -250,6 +250,7 @@ pub struct RecordedLaunchPolicy {
     pub pct_horizon: Option<u64>,
     pub first_concurrent_step: Option<u64>,
     pub last_concurrent_step: Option<u64>,
+    pub clock_epoch_ms: Option<i64>,
     pub port_isolation: bool,
     pub port_range_base: Option<u16>,
     pub port_range_size: Option<u16>,
@@ -327,6 +328,7 @@ pub fn load_recorded_launch_policy(
         pct_horizon: cal.pct_horizon,
         first_concurrent_step: cal.first_concurrent_step,
         last_concurrent_step: cal.last_concurrent_step,
+        clock_epoch_ms: parent.perturbations.clock_epoch_ms,
         port_isolation: false,
         port_range_base: None,
         port_range_size: None,
@@ -335,6 +337,11 @@ pub fn load_recorded_launch_policy(
     };
     if let Some(dir) = parent_dir {
         if let Ok(raw) = fs::read_to_string(dir.join(".worker_config.json")) {
+            if policy.clock_epoch_ms.is_none() {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    policy.clock_epoch_ms = val.get("clockEpochMs").and_then(|c| c.as_i64());
+                }
+            }
             if let Ok(wc) = serde_json::from_str::<WorkerConfig>(&raw) {
                 if policy.target_kind.is_none() && !wc.target_kind.trim().is_empty() {
                     policy.target_kind = Some(wc.target_kind.trim().to_string());
@@ -815,6 +822,12 @@ pub(crate) fn build_worker_env_map(
     }
     if let Some(ref site) = req.perturbations.sleep_scale_site {
         env.insert("REWIND_SLEEP_SITE".to_string(), site.clone());
+    }
+    if let Some(epoch_ms) = req.perturbations.clock_epoch_ms {
+        let epoch_ns = i128::from(epoch_ms) * 1_000_000;
+        env.insert("REWIND_CLOCK_EPOCH_MS".to_string(), epoch_ms.to_string());
+        env.insert("REWIND_CLOCK_EPOCH_NS".to_string(), epoch_ns.to_string());
+        env.insert("REWIND_VIRTUAL_EPOCH_MS".to_string(), epoch_ms.to_string());
     }
 
     env
@@ -1583,6 +1596,7 @@ pub(crate) fn check_result_cache(
         || req.forced_tid.is_some()
         || req.record_branch_points
         || !req.perturbations.fault_specs.is_empty()
+        || req.perturbations.clock_epoch_ms.is_some()
     {
         return Ok((None, None));
     }
@@ -1730,11 +1744,56 @@ pub(crate) fn prepare_run(store: &RunStore, req: &RunRequest) -> Result<Prepared
     prepare_run_with_port_range(store, req, None)
 }
 
+/// Resolve a fork parent's step count for `from_step` bounds validation.
+///
+/// Uses `run.json`'s explicit `"steps"` field unconditionally whenever present (even when `0`).
+/// Only derives the count from `schedule.bin` when legacy `run.json` metadata omits `"steps"`.
+pub fn resolve_fork_parent_steps(parent: Option<&RunRecord>, parent_dir: &Path) -> Option<u64> {
+    let run_json_path = parent_dir.join("run.json");
+    if let Ok(raw) = fs::read_to_string(&run_json_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(steps) = val.get("steps").and_then(|v| v.as_u64()) {
+                return Some(steps);
+            }
+            let sched_path = parent_dir.join("schedule.bin");
+            let from_sched = if sched_path.is_file() {
+                crate::schedule::Schedule::read_from_file(&sched_path)
+                    .map(|s| s.steps.len() as u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            return Some(from_sched);
+        }
+    }
+    parent.map(|p| p.steps)
+}
+
+/// Validate that `from_step` does not exceed the fork parent's total recorded steps.
+pub fn validate_fork_from_step(parent_run_id: &str, from_step: u64, total_steps: u64) -> Result<()> {
+    if from_step > total_steps {
+        anyhow::bail!(
+            "fork step {from_step} exceeds parent run {parent_run_id}'s total steps ({total_steps})"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_run_with_port_range(
     store: &RunStore,
     req: &RunRequest,
     allocated_range: Option<PortRange>,
 ) -> Result<PreparedRun> {
+    if let RunMode::Fork {
+        parent_run_id,
+        parent_dir,
+        from_step,
+    } = &req.mode
+    {
+        if let Some(total_steps) = resolve_fork_parent_steps(None, parent_dir) {
+            validate_fork_from_step(parent_run_id, *from_step, total_steps)?;
+        }
+    }
     // Refuse unimplemented snapshot modes (criu, vm) and invalid explicit turbo prefixes before a
     // run directory is allocated or anything is launched.
     crate::snapshot::ensure_mode_supported(req.snapshot.mode)?;
@@ -1963,6 +2022,60 @@ fn is_assertion_or_timeout_failure(f: &FailureInfo) -> bool {
     false
 }
 
+pub(crate) fn worker_result_pass_contradiction(
+    wr: &WorkerResult,
+) -> Option<(&'static str, String)> {
+    if wr.status != RunStatus::Pass {
+        return None;
+    }
+    if wr.target_reached == Some(false) {
+        return Some((
+            "target_not_reached",
+            "worker reported status='pass' with targetReached=false".to_string(),
+        ));
+    }
+    if wr.target_entry == Some(false) {
+        return Some((
+            "target_not_reached",
+            "worker reported status='pass' with targetEntry=false".to_string(),
+        ));
+    }
+    if wr.valid_completion == Some(false) {
+        return Some((
+            "target_not_reached",
+            "worker reported status='pass' with validCompletion=false".to_string(),
+        ));
+    }
+    if let Some(blocker) = wr.first_blocker.as_ref() {
+        return Some((
+            "contradictory_pass",
+            format!(
+                "worker reported status='pass' with firstBlocker ({}): {}",
+                blocker.phase, blocker.message
+            ),
+        ));
+    }
+    if let Some(f) = wr.failure.as_ref() {
+        return Some((
+            "contradictory_pass",
+            format!(
+                "worker reported status='pass' with failure {}: {}",
+                f.kind, f.message
+            ),
+        ));
+    }
+    if wr.exit_code != 0 {
+        return Some((
+            "nonzero_exit",
+            format!(
+                "worker reported status='pass' with non-zero exitCode {}",
+                wr.exit_code
+            ),
+        ));
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_worker_run(
     store: &RunStore,
@@ -1987,6 +2100,7 @@ pub(crate) fn finalize_worker_run(
         locale,
     } = prepared;
 
+    let pass_contradiction = worker_result_pass_contradiction(&worker_result);
     let mut status = worker_result.status;
     let mut exit_code = worker_result.exit_code;
     let mut steps = worker_result.steps;
@@ -1999,6 +2113,25 @@ pub(crate) fn finalize_worker_run(
         match read_and_validate_events(&events_path) {
             Ok((evs, hash)) => {
                 let count = evs.len() as u64;
+                if status == RunStatus::Pass && evs.is_empty() && !is_wall_timeout {
+                    status = RunStatus::Error;
+                    if exit_code == 0 {
+                        exit_code = 1;
+                    }
+                    steps = 0;
+                    if failure.is_none() {
+                        failure = Some(FailureInfo {
+                            kind: "empty_trace".to_string(),
+                            message: "worker reported status='pass' with an empty events.jsonl trace"
+                                .to_string(),
+                            step: None,
+                            thread: None,
+                            location: None,
+                            deadlock: None,
+                            divergence: None,
+                        });
+                    }
+                }
                 (evs, count, hash, true)
             }
             Err(e) => {
@@ -2021,16 +2154,20 @@ pub(crate) fn finalize_worker_run(
                 }
             }
         }
-    } else if let (true, RunStatus::Pass, None, Some(h), Some(cnt)) = (
-        effective_pass_fast,
-        status,
-        &failure,
-        worker_result
+    } else if effective_pass_fast
+        && status == RunStatus::Pass
+        && pass_contradiction.is_none()
+        && worker_result
             .event_hash
             .as_deref()
-            .filter(|h| !h.trim().is_empty()),
-        worker_result.event_count,
-    ) {
+            .is_some_and(crate::evidence::has_non_empty_trace_hash)
+        && worker_result.event_count.is_some_and(|cnt| cnt > 0)
+    {
+        let h = worker_result
+            .event_hash
+            .as_deref()
+            .expect("checked by is_some_and");
+        let cnt = worker_result.event_count.expect("checked by is_some_and");
         (Vec::new(), cnt, h.to_string(), false)
     } else if is_wall_timeout {
         steps = 0;
@@ -2094,6 +2231,53 @@ pub(crate) fn finalize_worker_run(
                 exit_code = 1;
             }
             steps = 0;
+        } else if status == RunStatus::Pass && pass_contradiction.is_some() {
+            let (kind, msg) = pass_contradiction
+                .as_ref()
+                .expect("checked by is_some");
+            status = if failure
+                .as_ref()
+                .is_some_and(crate::schema::is_harness_error_failure)
+            {
+                RunStatus::HarnessError
+            } else {
+                RunStatus::Error
+            };
+            if exit_code == 0 {
+                exit_code = 1;
+            }
+            steps = 0;
+            if failure.is_none() {
+                failure = Some(FailureInfo {
+                    kind: (*kind).to_string(),
+                    message: msg.clone(),
+                    step: None,
+                    thread: None,
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                });
+            }
+        } else if status == RunStatus::Pass
+            && effective_pass_fast
+            && (worker_result.event_hash.is_some() || worker_result.event_count.is_some())
+        {
+            status = RunStatus::Error;
+            if exit_code == 0 {
+                exit_code = 1;
+            }
+            steps = 0;
+            if failure.is_none() {
+                failure = Some(FailureInfo {
+                    kind: "empty_trace".to_string(),
+                    message: "worker reported status='pass' in pass-fast mode without a non-empty trace hash and positive event count".to_string(),
+                    step: None,
+                    thread: None,
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                });
+            }
         } else {
             status = RunStatus::Error;
             if exit_code == 0 {
@@ -2120,6 +2304,33 @@ pub(crate) fn finalize_worker_run(
         }
         (Vec::new(), 0, compute_event_hash(b""), false)
     };
+
+    if status == RunStatus::Pass {
+        if let Some((kind, msg)) = pass_contradiction {
+            status = if failure
+                .as_ref()
+                .is_some_and(crate::schema::is_harness_error_failure)
+            {
+                RunStatus::HarnessError
+            } else {
+                RunStatus::Error
+            };
+            if exit_code == 0 {
+                exit_code = 1;
+            }
+            if failure.is_none() {
+                failure = Some(FailureInfo {
+                    kind: kind.to_string(),
+                    message: msg,
+                    step: None,
+                    thread: None,
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                });
+            }
+        }
+    }
 
     if req.debug {
         let sched_bin = abs_run_dir.join("schedule.bin");
@@ -2346,13 +2557,20 @@ pub(crate) fn finalize_worker_run(
 fn serialize_worker_config_json(
     worker_config: &WorkerConfig,
     replay_reseed_after_step: Option<u64>,
+    clock_epoch_ms: Option<i64>,
 ) -> Result<String> {
     let mut val = serde_json::to_value(worker_config)?;
-    if let Some(step) = replay_reseed_after_step {
-        if let Some(obj) = val.as_object_mut() {
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(step) = replay_reseed_after_step {
             obj.insert(
                 "replayReseedAfterStep".to_string(),
                 serde_json::Value::from(step),
+            );
+        }
+        if let Some(epoch_ms) = clock_epoch_ms {
+            obj.insert(
+                "clockEpochMs".to_string(),
+                serde_json::Value::from(epoch_ms),
             );
         }
     }
@@ -2375,7 +2593,11 @@ fn execute_single_run_once(
     let config_path = prepared.abs_run_dir.join(".worker_config.json");
     fs::write(
         &config_path,
-        serialize_worker_config_json(&prepared.worker_config, prepared.replay_reseed_after_step)?,
+        serialize_worker_config_json(
+            &prepared.worker_config,
+            prepared.replay_reseed_after_step,
+            req.perturbations.clock_epoch_ms,
+        )?,
     )
     .with_context(|| format!("failed to write {}", config_path.display()))?;
 
@@ -2486,8 +2708,39 @@ fn execute_single_run_once(
             instrumentation_gaps: None,
         },
         Ok(WaitOutcome::Exited(status)) => match fs::read_to_string(&result_path) {
-            Ok(result_text) => match serde_json::from_str(&result_text) {
-                Ok(parsed) => parsed,
+            Ok(result_text) => match serde_json::from_str::<WorkerResult>(&result_text) {
+                Ok(mut parsed) => {
+                    if parsed.status == RunStatus::Pass && !status.success() {
+                        if is_watchdog_wall_timeout_exit(status.code(), duration_ms, wall_timeout_ms)
+                        {
+                            watchdog_wall_timeout_worker_result(wall_timeout_ms)
+                        } else {
+                            let exit_desc = status
+                                .code()
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "signal".to_string());
+                            let code = status.code().filter(|&c| c != 0).unwrap_or(1);
+                            parsed.status = RunStatus::Error;
+                            parsed.exit_code = code;
+                            if parsed.failure.is_none() {
+                                parsed.failure = Some(FailureInfo {
+                                    kind: "nonzero_exit".to_string(),
+                                    message: format!(
+                                        "worker reported status='pass' in .worker_result.json but process exited with {exit_desc}"
+                                    ),
+                                    step: None,
+                                    thread: None,
+                                    location: None,
+                                    deadlock: None,
+                                    divergence: None,
+                                });
+                            }
+                            parsed
+                        }
+                    } else {
+                        parsed
+                    }
+                }
                 Err(e) => harness_error_worker_result(
                     1,
                     "harness_protocol_error",
@@ -3441,12 +3694,44 @@ pub fn execute_check_batch_report(
         .count();
     let has_prior = plan.iter().any(|(_, _, p)| p.is_some());
 
-    let warm_pool = create_warm_pool_if_available(
-        adapter,
-        template_req,
-        (plan.len() + n_aux) as u64,
-        jobs,
-    )?;
+    let use_batch_warm_pool = match adapter.build_server_command(template_req) {
+        Ok(Some(ref cmd)) => {
+            let binds_hash_seed = template_req.runtime == RuntimeKind::Python
+                && cmd.env.iter().any(|(k, _)| k == "PYTHONHASHSEED");
+            if binds_hash_seed {
+                // Only keep a warm Python fork server alive for the batch when >= 2 planned runs
+                // share `template_req`'s startup PYTHONHASHSEED; cross-seed runs cannot reuse it.
+                let tmpl_hs = SplitMix64::python_hash_seed(template_req.seed);
+                let planned_matching = plan
+                    .iter()
+                    .filter(|&&(s, _, _)| SplitMix64::python_hash_seed(s) == tmpl_hs)
+                    .count();
+                let extra_matching = cal_strategies
+                    .iter()
+                    .filter(|&&cs| {
+                        !plan
+                            .iter()
+                            .any(|&(s, st, _)| s == CALIBRATION_SEED && st == cs)
+                            && SplitMix64::python_hash_seed(CALIBRATION_SEED) == tmpl_hs
+                    })
+                    .count();
+                planned_matching + extra_matching > 1
+            } else {
+                true
+            }
+        }
+        _ => false,
+    };
+    let warm_pool = if use_batch_warm_pool {
+        create_warm_pool_if_available(
+            adapter,
+            template_req,
+            (plan.len() + n_aux) as u64,
+            jobs,
+        )?
+    } else {
+        None
+    };
 
     let mut provenance = CheckBatchProvenance::default();
     let mut calibrations: Vec<BatchCalibration> = Vec::with_capacity(cal_strategies.len());
@@ -8700,5 +8985,339 @@ EOF
         let policy2 = load_recorded_launch_policy(&rec, None);
         assert!(!policy2.netns);
         assert!(!policy2.no_warm_pool);
+    }
+
+    #[test]
+    fn clock_epoch_ms_is_exported_cached_safely_and_loaded_into_launch_policy() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let mut req_default = test_req(RunMode::Check, 42);
+        req_default.no_cache = false;
+        let mut req_epoch = req_default.clone();
+        req_epoch.perturbations.clock_epoch_ms = Some(1_750_000_000_000);
+
+        struct EnvCheckAdapter;
+        impl WorkerAdapter for EnvCheckAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cp "$cfg" "$run_dir/captured_config.json"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}' > "$run_dir/events.jsonl"
+if [ -n "${REWIND_CLOCK_EPOCH_MS:-}" ] && [ "${REWIND_CLOCK_EPOCH_MS}" -ge 1750000000000 ]; then
+  echo "REWIND_CLOCK_EPOCH_MS=${REWIND_CLOCK_EPOCH_MS} REWIND_VIRTUAL_EPOCH_MS=${REWIND_VIRTUAL_EPOCH_MS}" > "$run_dir/seen_epoch.txt"
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"expired cert","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+fi
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        // Cache a passing baseline without clock_epoch_ms, then ensure clock_epoch_ms bypasses the
+        // pass cache and runs with both env vars and .worker_config.json clockEpochMs.
+        let base_rec = execute_single_run(&store, &EnvCheckAdapter, &req_default).unwrap();
+        assert_eq!(base_rec.status, RunStatus::Pass);
+
+        let epoch_rec = execute_single_run(&store, &EnvCheckAdapter, &req_epoch).unwrap();
+        assert_eq!(epoch_rec.status, RunStatus::Fail);
+        assert_eq!(
+            epoch_rec.perturbations.clock_epoch_ms,
+            Some(1_750_000_000_000)
+        );
+        let (_, epoch_dir) = store.resolve_run(&epoch_rec.run_id).unwrap();
+        let wc_raw = fs::read_to_string(epoch_dir.join("captured_config.json")).unwrap();
+        let wc: serde_json::Value = serde_json::from_str(&wc_raw).unwrap();
+        assert_eq!(wc["clockEpochMs"], 1_750_000_000_000_i64);
+        let seen = fs::read_to_string(epoch_dir.join("seen_epoch.txt")).unwrap();
+        assert!(seen.contains("REWIND_CLOCK_EPOCH_MS=1750000000000"));
+        assert!(seen.contains("REWIND_VIRTUAL_EPOCH_MS=1750000000000"));
+
+        let policy = load_recorded_launch_policy(&epoch_rec, Some(&epoch_dir));
+        assert_eq!(policy.clock_epoch_ms, Some(1_750_000_000_000));
+
+        // Legacy fallback when run.json lacked clockEpochMs but .worker_config.json kept it.
+        fs::write(epoch_dir.join(".worker_config.json"), &wc_raw).unwrap();
+        let mut legacy_rec = epoch_rec.clone();
+        legacy_rec.perturbations.clock_epoch_ms = None;
+        let legacy_policy = load_recorded_launch_policy(&legacy_rec, Some(&epoch_dir));
+        assert_eq!(legacy_policy.clock_epoch_ms, Some(1_750_000_000_000));
+    }
+
+    #[test]
+    fn resolve_and_validate_fork_from_step_handles_zero_and_legacy_metadata() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        // 1. Modern run.json with explicit steps: 0 rejects from_step > 0 even if schedule.bin has steps.
+        let parent_zero_dir = dir.path().join("parent_zero");
+        fs::create_dir_all(&parent_zero_dir).unwrap();
+        Schedule::new(
+            0,
+            vec![
+                crate::schedule::ScheduleStep {
+                    thread_id: 0,
+                    kind: crate::schedule::DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+                crate::schedule::ScheduleStep {
+                    thread_id: 1,
+                    kind: crate::schedule::DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+            ],
+        )
+        .write_to_file(&parent_zero_dir.join("schedule.bin"))
+        .unwrap();
+        let rec_zero = RunRecord {
+            format_version: 1,
+            run_id: "rz".to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.12".to_string(),
+            target: "t.py::test_a".to_string(),
+            command: vec!["python".to_string()],
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 1,
+            depth: 2,
+            max_steps: 100,
+            timeout_virtual_ns: 1000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 0,
+            virtual_time_ns: 0,
+            event_count: 0,
+            event_hash: "sha256:aa".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: None,
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        };
+        store.write_run_record(&parent_zero_dir, &rec_zero).unwrap();
+
+        let err = prepare_run(
+            &store,
+            &test_req(
+                RunMode::Fork {
+                    parent_run_id: "rz".to_string(),
+                    parent_dir: parent_zero_dir,
+                    from_step: 1,
+                },
+                2,
+            ),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("exceeds parent run rz's total steps (0)"), "{err}");
+
+        // 2. Legacy run.json missing the "steps" key falls back to schedule.bin step count.
+        let parent_legacy_dir = dir.path().join("parent_legacy");
+        fs::create_dir_all(&parent_legacy_dir).unwrap();
+        Schedule::new(
+            0,
+            vec![
+                crate::schedule::ScheduleStep {
+                    thread_id: 0,
+                    kind: crate::schedule::DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+                crate::schedule::ScheduleStep {
+                    thread_id: 1,
+                    kind: crate::schedule::DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+                crate::schedule::ScheduleStep {
+                    thread_id: 0,
+                    kind: crate::schedule::DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+            ],
+        )
+        .write_to_file(&parent_legacy_dir.join("schedule.bin"))
+        .unwrap();
+        let mut legacy_json = serde_json::to_value(&rec_zero).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("steps");
+        legacy_json["runId"] = serde_json::Value::String("rleg".to_string());
+        fs::write(
+            parent_legacy_dir.join("run.json"),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(resolve_fork_parent_steps(None, &parent_legacy_dir), Some(3));
+        assert!(prepare_run(
+            &store,
+            &test_req(
+                RunMode::Fork {
+                    parent_run_id: "rleg".to_string(),
+                    parent_dir: parent_legacy_dir.clone(),
+                    from_step: 3,
+                },
+                2,
+            ),
+        )
+        .is_ok());
+        let err_leg = prepare_run(
+            &store,
+            &test_req(
+                RunMode::Fork {
+                    parent_run_id: "rleg".to_string(),
+                    parent_dir: parent_legacy_dir,
+                    from_step: 4,
+                },
+                2,
+            ),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            err_leg.contains("exceeds parent run rleg's total steps (3)"),
+            "{err_leg}"
+        );
+    }
+
+    #[test]
+    fn finalize_and_execute_reject_contradictory_passing_worker_results() {
+        let _no_cache_guard = lock_clear_no_cache();
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        struct ContradictoryPassAdapter {
+            mode: &'static str,
+        }
+        impl WorkerAdapter for ContradictoryPassAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let empty_hash = compute_event_hash(b"");
+                let script = match self.mode {
+                    "os_nonzero_after_pass_result" => r#"
+cfg="$1"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"targetReached":true,"validCompletion":true}' > "$run_dir/.worker_result.json"
+exit 2
+"#.to_string(),
+                    "result_nonzero_exit_code" => r#"
+cfg="$1"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+echo '{"status":"pass","exitCode":1,"steps":1,"virtualTimeNs":10,"targetReached":true,"validCompletion":true}' > "$run_dir/.worker_result.json"
+exit 0
+"#.to_string(),
+                    "result_with_failure" => r#"
+cfg="$1"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":{"kind":"exception","message":"boom","step":1}}' > "$run_dir/.worker_result.json"
+exit 0
+"#.to_string(),
+                    "result_with_blocker" => r#"
+cfg="$1"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"firstBlocker":{"phase":"before_each","message":"setup failed"}}' > "$run_dir/.worker_result.json"
+exit 0
+"#.to_string(),
+                    "empty_events_file" => r#"
+cfg="$1"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+: > "$run_dir/events.jsonl"
+echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"targetReached":true}' > "$run_dir/.worker_result.json"
+exit 0
+"#.to_string(),
+                    "pass_fast_empty_hash" => format!(
+                        r#"
+cfg="$1"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+echo '{{"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"eventCount":0,"eventHash":"{empty_hash}","targetReached":true}}' > "$run_dir/.worker_result.json"
+exit 0
+"#
+                    ),
+                    _ => unreachable!(),
+                };
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script,
+                        "_".to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        for (seed, mode) in [
+            (1, "os_nonzero_after_pass_result"),
+            (2, "result_nonzero_exit_code"),
+            (3, "result_with_failure"),
+            (4, "result_with_blocker"),
+            (5, "empty_events_file"),
+            (6, "pass_fast_empty_hash"),
+        ] {
+            let mut req = test_req(RunMode::Check, seed);
+            req.no_cache = true;
+            req.pass_fast = mode == "pass_fast_empty_hash";
+            let rec = execute_single_run(&store, &ContradictoryPassAdapter { mode }, &req).unwrap();
+            assert_ne!(
+                rec.status,
+                RunStatus::Pass,
+                "{mode} must never finalize as Pass: {rec:?}"
+            );
+            assert_ne!(rec.exit_code, 0, "{mode} must have non-zero exit_code");
+            assert!(rec.failure.is_some(), "{mode} must attach failure info");
+            assert_ne!(
+                classify_outcome(&rec),
+                OutcomeClass::TargetPass,
+                "{mode} must not classify as TargetPass"
+            );
+        }
     }
 }

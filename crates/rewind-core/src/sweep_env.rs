@@ -2,7 +2,7 @@
 
 use crate::manifest::InputManifest;
 use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
-use crate::schema::RunStatus;
+use crate::schema::{classify_outcome, OutcomeBreakdown, OutcomeClass, RunStatus};
 use crate::sleep_sweep::EnvOverlayAdapter;
 use crate::store::RunStore;
 use anyhow::Result;
@@ -50,6 +50,8 @@ pub struct EnvFactorResult {
     pub observed_in_manifest: bool,
     pub run_id: String,
     pub status: RunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_class: Option<OutcomeClass>,
     pub flipped: bool,
     pub failure_message: Option<String>,
 }
@@ -60,10 +62,18 @@ pub struct EnvFactorResult {
 pub struct SweepEnvReport {
     pub baseline_run_id: String,
     pub baseline_status: RunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_outcome: Option<OutcomeClass>,
     pub manifest_used: bool,
     pub factors_tested: Vec<EnvFactorResult>,
     pub flipping_factors: Vec<EnvFactorResult>,
     pub retained_run_ids: Vec<String>,
+    #[serde(default)]
+    pub inconclusive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inconclusive_reason: Option<String>,
+    #[serde(default)]
+    pub outcome_breakdown: OutcomeBreakdown,
 }
 
 fn manifest_is_empty(m: &InputManifest) -> bool {
@@ -222,7 +232,31 @@ pub fn execute_sweep_env(
     baseline_req.no_cache = true;
 
     let baseline_rec = execute_single_run(store, adapter, &baseline_req)?;
+    let baseline_class = classify_outcome(&baseline_rec);
     let baseline_dir = store.root().join(&baseline_rec.run_id);
+
+    let mut outcome_breakdown = OutcomeBreakdown::default();
+    outcome_breakdown.add_outcome(baseline_class);
+    let retained_run_ids = vec![baseline_rec.run_id.clone()];
+
+    if !baseline_class.is_valid_run() {
+        let reason = format!(
+            "baseline probe ended with {} instead of a valid target outcome",
+            baseline_class
+        );
+        return Ok(SweepEnvReport {
+            baseline_run_id: baseline_rec.run_id,
+            baseline_status: baseline_rec.status,
+            baseline_outcome: Some(baseline_class),
+            manifest_used: false,
+            factors_tested: Vec::new(),
+            flipping_factors: Vec::new(),
+            retained_run_ids,
+            inconclusive: true,
+            inconclusive_reason: Some(reason),
+            outcome_breakdown,
+        });
+    }
 
     let manifest = if let Some(path) = manifest_override {
         Some(InputManifest::read_from_file(path)?)
@@ -240,7 +274,8 @@ pub fn execute_sweep_env(
 
     let mut factors_tested = Vec::new();
     let mut flipping_factors = Vec::new();
-    let mut retained_run_ids = vec![baseline_rec.run_id.clone()];
+    let mut retained_run_ids = retained_run_ids;
+    let mut first_invalid_reason: Option<String> = None;
 
     for (factor, value, observed_in_manifest) in planned {
         let mut req = template_req.clone();
@@ -281,10 +316,20 @@ pub fn execute_sweep_env(
             env_overrides,
         };
         let probe_rec = execute_single_run(store, &overlay, &req)?;
-        let flipped = probe_rec.status.is_pass() != baseline_rec.status.is_pass();
+        let probe_class = classify_outcome(&probe_rec);
+        outcome_breakdown.add_outcome(probe_class);
+
+        let flipped = probe_class.is_valid_run() && probe_class != baseline_class;
+        if !probe_class.is_valid_run() && first_invalid_reason.is_none() {
+            let val_disp = if value.is_empty() { "<empty>" } else { &value };
+            first_invalid_reason = Some(format!(
+                "factor {}={val_disp} probe ended with {} instead of a valid target outcome",
+                factor, probe_class
+            ));
+        }
         let failure_message = probe_rec.failure.as_ref().map(|f| f.message.clone());
 
-        if flipped || !probe_rec.status.is_pass() {
+        if flipped || probe_class != OutcomeClass::TargetPass {
             retained_run_ids.push(probe_rec.run_id.clone());
         } else {
             let _ = store.delete_run(&probe_rec.run_id);
@@ -296,6 +341,7 @@ pub fn execute_sweep_env(
             observed_in_manifest,
             run_id: probe_rec.run_id,
             status: probe_rec.status,
+            outcome_class: Some(probe_class),
             flipped,
             failure_message,
         };
@@ -306,13 +352,20 @@ pub fn execute_sweep_env(
         factors_tested.push(entry);
     }
 
+    let inconclusive = outcome_breakdown.invalid_runs() > 0;
+    let inconclusive_reason = if inconclusive { first_invalid_reason } else { None };
+
     Ok(SweepEnvReport {
         baseline_run_id: baseline_rec.run_id,
         baseline_status: baseline_rec.status,
+        baseline_outcome: Some(baseline_class),
         manifest_used,
         factors_tested,
         flipping_factors,
         retained_run_ids,
+        inconclusive,
+        inconclusive_reason,
+        outcome_breakdown,
     })
 }
 
@@ -560,5 +613,149 @@ exit 0
                 .seed,
             42
         );
+    }
+
+    #[test]
+    fn execute_sweep_env_rejects_invalid_baseline_and_excludes_invalid_probes_from_flips() {
+        struct InvalidSweepAdapter {
+            mode: &'static str,
+        }
+
+        impl WorkerAdapter for InvalidSweepAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = match (self.mode, req.locale == DEFAULT_LOCALE) {
+                    ("invalid_baseline_tnr", true) => r#"
+run_dir="$1"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+echo '{"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"targetReached":false,"failure":null}' > "$run_dir/.worker_result.json"
+exit 0
+"#,
+                    ("invalid_probe_harness_error", true) => r#"
+run_dir="$1"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+echo '{"status":"harness_error","exitCode":1,"steps":0,"virtualTimeNs":0,"failure":{"kind":"agent","message":"broken probe","step":0,"thread":"T0","location":null,"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+exit 1
+"#,
+                    ("invalid_probe_harness_error", false) => r#"
+run_dir="$1"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+if [ "$LC_ALL" = "tr_TR.UTF-8" ]; then
+  echo '{"status":"harness_error","exitCode":1,"steps":0,"virtualTimeNs":0,"failure":{"kind":"agent","message":"broken probe","step":0,"thread":"T0","location":null,"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+  exit 1
+else
+  echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}' > "$run_dir/.worker_result.json"
+  exit 0
+fi
+"#,
+                    _ => r#"
+run_dir="$1"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}' > "$run_dir/.worker_result.json"
+exit 0
+"#,
+                };
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        "sh".to_string(),
+                        run_dir.display().to_string(),
+                    ],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        // 1. Baseline Pass with targetReached=false is invalid -> skip probes & report inconclusive.
+        let dir1 = tempdir().unwrap();
+        let store1 = RunStore::new(dir1.path().to_path_buf());
+        let bad_base = execute_sweep_env(
+            &store1,
+            &InvalidSweepAdapter {
+                mode: "invalid_baseline_tnr",
+            },
+            &base_req(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(bad_base.inconclusive);
+        assert_eq!(bad_base.baseline_outcome, Some(OutcomeClass::TargetNotReached));
+        assert!(bad_base.factors_tested.is_empty());
+        assert!(bad_base.flipping_factors.is_empty());
+        assert_eq!(bad_base.outcome_breakdown.invalid_runs(), 1);
+
+        // 2. Valid passing baseline + HarnessError factor probe:
+        //    must classify HarnessError, exclude from flipping_factors, and mark inconclusive.
+        struct ProbeHarnessOnlyAdapter;
+        impl WorkerAdapter for ProbeHarnessOnlyAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let is_probe = req.locale != DEFAULT_LOCALE || req.timezone != DEFAULT_TIMEZONE || req.virtual_cpus != DEFAULT_VIRTUAL_CPUS || req.perturbations.listdir_shuffle;
+                let script = if !is_probe {
+                    r#"
+run_dir="$1"
+if [ "$HOME" = "" ] || [ "$PATH" = "" ]; then
+  echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+  echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}' > "$run_dir/.worker_result.json"
+  exit 0
+fi
+printf '%s\n' '{"schemaVersion":"rewind-manifest/v1","envRead":{"LC_ALL":"en_US.UTF-8"}}' > "$run_dir/manifest.json"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}' > "$run_dir/.worker_result.json"
+exit 0
+"#
+                } else {
+                    r#"
+run_dir="$1"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+echo '{"status":"harness_error","exitCode":1,"steps":0,"virtualTimeNs":0,"failure":{"kind":"agent","message":"broken probe","step":0,"thread":"T0","location":null,"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+exit 1
+"#
+                };
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        "sh".to_string(),
+                        run_dir.display().to_string(),
+                    ],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir2 = tempdir().unwrap();
+        let store2 = RunStore::new(dir2.path().to_path_buf());
+        let bad_probe = execute_sweep_env(
+            &store2,
+            &ProbeHarnessOnlyAdapter,
+            &base_req(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(bad_probe.inconclusive);
+        assert_eq!(bad_probe.baseline_outcome, Some(OutcomeClass::TargetPass));
+        assert!(bad_probe.flipping_factors.is_empty());
+        assert_eq!(bad_probe.factors_tested.len(), 2);
+        assert!(bad_probe
+            .factors_tested
+            .iter()
+            .all(|f| !f.flipped && f.outcome_class == Some(OutcomeClass::HarnessError)));
+        assert_eq!(bad_probe.outcome_breakdown.harness_error, 2);
     }
 }

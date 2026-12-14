@@ -20,8 +20,25 @@ fn is_agent_entry(entry: &Path, agent_jar: &Path) -> bool {
     false
 }
 
-/// Deterministically shuffle non-agent classpath entries for `seed` while keeping `agent_jar` intact.
-pub fn shuffle_classpath_for_seed(classpath: &str, agent_jar: &Path, seed: u64) -> String {
+fn classpath_shuffle_swaps(len: usize, seed: u64) -> Vec<(usize, usize)> {
+    let mut swaps = Vec::new();
+    if len > 1 {
+        let mut rng = SplitMix64::new(seed ^ CLASSPATH_SHUFFLE_SALT);
+        for i in (1..len).rev() {
+            let j = rng.next_bound((i + 1) as u64) as usize;
+            swaps.push((i, j));
+        }
+    }
+    swaps
+}
+
+fn permute_classpath_for_seed(
+    classpath: &str,
+    agent_jar: &Path,
+    recorded_agent: Option<&Path>,
+    seed: u64,
+    inverse: bool,
+) -> String {
     let entries: Vec<PathBuf> = env::split_paths(classpath)
         .filter(|p| !p.as_os_str().is_empty())
         .collect();
@@ -32,7 +49,9 @@ pub fn shuffle_classpath_for_seed(classpath: &str, agent_jar: &Path, seed: u64) 
     let mut is_agent = Vec::with_capacity(entries.len());
     let mut non_agent = Vec::new();
     for entry in &entries {
-        if is_agent_entry(entry, agent_jar) {
+        let is_agent_jar = is_agent_entry(entry, agent_jar)
+            || recorded_agent.is_some_and(|ra| is_agent_entry(entry, ra));
+        if is_agent_jar {
             is_agent.push(true);
         } else {
             is_agent.push(false);
@@ -40,10 +59,13 @@ pub fn shuffle_classpath_for_seed(classpath: &str, agent_jar: &Path, seed: u64) 
         }
     }
 
-    if non_agent.len() > 1 {
-        let mut rng = SplitMix64::new(seed ^ CLASSPATH_SHUFFLE_SALT);
-        for i in (1..non_agent.len()).rev() {
-            let j = rng.next_bound((i + 1) as u64) as usize;
+    let swaps = classpath_shuffle_swaps(non_agent.len(), seed);
+    if inverse {
+        for (i, j) in swaps.into_iter().rev() {
+            non_agent.swap(i, j);
+        }
+    } else {
+        for (i, j) in swaps {
             non_agent.swap(i, j);
         }
     }
@@ -63,6 +85,27 @@ pub fn shuffle_classpath_for_seed(classpath: &str, agent_jar: &Path, seed: u64) 
         .unwrap_or_else(|_| classpath.to_string())
 }
 
+/// Deterministically shuffle non-agent classpath entries for `seed` while keeping `agent_jar` intact.
+pub fn shuffle_classpath_for_seed(classpath: &str, agent_jar: &Path, seed: u64) -> String {
+    permute_classpath_for_seed(classpath, agent_jar, None, seed, false)
+}
+
+/// Invert [`shuffle_classpath_for_seed`] for `seed`, restoring the original unshuffled classpath
+/// order while keeping `agent_jar` (and optional `recorded_agent` alias) intact.
+pub fn unshuffle_classpath_for_seed_with_agent(
+    classpath: &str,
+    agent_jar: &Path,
+    recorded_agent: Option<&Path>,
+    seed: u64,
+) -> String {
+    permute_classpath_for_seed(classpath, agent_jar, recorded_agent, seed, true)
+}
+
+/// Invert [`shuffle_classpath_for_seed`] for `seed`.
+pub fn unshuffle_classpath_for_seed(classpath: &str, agent_jar: &Path, seed: u64) -> String {
+    unshuffle_classpath_for_seed_with_agent(classpath, agent_jar, None, seed)
+}
+
 #[derive(Clone, Debug)]
 pub struct JvmWorker {
     pub java_exe: PathBuf,
@@ -72,6 +115,7 @@ pub struct JvmWorker {
     pub environment: Vec<(String, String)>,
     pub junit_mode: bool,
     pub work_dir: PathBuf,
+    pub classpath_already_shuffled: bool,
 }
 
 /// Keep the classpath one quoted token even for spaces, quotes and Windows paths.
@@ -610,7 +654,7 @@ impl JvmWorker {
         run_dir: &Path,
         allow_argfile: bool,
     ) -> Result<WorkerCommand> {
-        let effective_cp = if req.perturbations.shuffle_classpath {
+        let effective_cp = if req.perturbations.shuffle_classpath && !self.classpath_already_shuffled {
             shuffle_classpath_for_seed(&self.classpath, &self.agent_jar, req.seed)
         } else {
             self.classpath.clone()
@@ -803,6 +847,7 @@ mod tests {
             environment: Vec::new(),
             junit_mode: false,
             work_dir: PathBuf::from("/tmp/proj"),
+            classpath_already_shuffled: false,
         }
     }
 
@@ -1090,6 +1135,7 @@ mod tests {
             environment: Vec::new(),
             junit_mode: false,
             work_dir: PathBuf::from("/tmp/proj"),
+            classpath_already_shuffled: false,
         };
 
         let mut req = sample_req();
@@ -1617,5 +1663,46 @@ mod tests {
         assert!(!override_cmd
             .args
             .contains(&"-XX:AOTCache=/tmp/app.aot".to_string()));
+    }
+
+    #[test]
+    fn unshuffle_and_classpath_already_shuffled_prevent_double_shuffling() {
+        let agent = PathBuf::from("/opt/rewind-agent-all.jar");
+        let orig_cp = env::join_paths([
+            Path::new("/tmp/one.jar"),
+            Path::new("/tmp/two.jar"),
+            Path::new("/tmp/three.jar"),
+            Path::new("/tmp/four.jar"),
+            agent.as_path(),
+        ])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+        for seed in [0_u64, 1, 7, 42, 999] {
+            let shuffled = shuffle_classpath_for_seed(&orig_cp, &agent, seed);
+            let recovered = unshuffle_classpath_for_seed(&shuffled, &agent, seed);
+            assert_eq!(recovered, orig_cp, "seed={seed}");
+        }
+
+        let shuffled_7 = shuffle_classpath_for_seed(&orig_cp, &agent, 7);
+        let worker_marked = JvmWorker {
+            java_exe: PathBuf::from("/usr/bin/java"),
+            agent_jar: agent,
+            classpath: shuffled_7.clone(),
+            jvm_args: Vec::new(),
+            environment: Vec::new(),
+            junit_mode: false,
+            work_dir: PathBuf::from("/tmp/proj"),
+            classpath_already_shuffled: true,
+        };
+        let mut req = sample_req();
+        req.seed = 7;
+        req.perturbations.shuffle_classpath = true;
+        let cmd = worker_marked
+            .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        let cp_idx = cmd.args.iter().position(|a| a == "-cp").unwrap() + 1;
+        assert_eq!(cmd.args[cp_idx], shuffled_7);
     }
 }

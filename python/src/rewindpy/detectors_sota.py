@@ -2057,6 +2057,7 @@ class WireFrameNetController:
         self._outbound_loaded: set[int] = set()
         self._outbound_completed: set[int] = set()
         self._failed_outbound_conns: set[int] = set()
+        self._deferred_outbound_mismatches: list[tuple[str, str, str]] = []
         self._replay_sent: list[tuple[int, Any, bytes]] = []
         self._closed_socks: set[int] = set()
 
@@ -2153,6 +2154,7 @@ class WireFrameNetController:
             self._outbound_loaded.clear()
             self._outbound_completed.clear()
             self._failed_outbound_conns.clear()
+            self._deferred_outbound_mismatches.clear()
             self._replay_sent.clear()
             self._closed_socks.clear()
 
@@ -2560,6 +2562,7 @@ class WireFrameNetController:
     def validate_session_complete(self) -> None:
         """Verify all required recorded outbound bytes were sent before session completion."""
         pending = b""
+        deferred: tuple[str, str, str] | None = None
         with self._lock:
             if not self._replay_loaded:
                 return
@@ -2568,17 +2571,25 @@ class WireFrameNetController:
                 for frame in self._replay_frames:
                     if not _is_inbound_direction(getattr(frame, "direction", None)):
                         self._failed_outbound_conns.add(int(getattr(frame, "conn_id", -1)))
+                self._deferred_outbound_mismatches.clear()
+            elif self._deferred_outbound_mismatches:
+                deferred = self._deferred_outbound_mismatches[0]
+                self._deferred_outbound_mismatches.clear()
         if pending:
             self._raise_replay_divergence(
                 repr(pending),
                 "<session ended before sending required outbound bytes>",
                 msg=f"net_replay missing required outbound payload at session end: {pending!r}",
             )
+        if deferred is not None:
+            exp_str, act_str, err_msg = deferred
+            self._raise_replay_divergence(exp_str, act_str, msg=err_msg)
 
     def close_virtual_socket(self, sock: Any) -> None:
         """Clean up virtual replay socket state, mark closed, and validate pending outbound bytes."""
         sock_key = id(sock)
         pending = b""
+        unwinding = _is_unwinding_exception()
         with self._lock:
             vc = self._virtual_conns.pop(sock_key, None)
             proto_filter = self._virtual_proto_filters.pop(sock_key, None)
@@ -2608,7 +2619,15 @@ class WireFrameNetController:
                     pending = b"".join(parts)
                     if pending:
                         self._failed_outbound_conns.add(conn_id)
-        if pending and not _is_unwinding_exception():
+                        if unwinding:
+                            self._deferred_outbound_mismatches.append(
+                                (
+                                    repr(pending),
+                                    "<socket closed before sending required outbound bytes>",
+                                    f"net_replay socket closed with pending required outbound bytes: {pending!r}",
+                                )
+                            )
+        if pending and not unwinding:
             self._raise_replay_divergence(
                 repr(pending),
                 "<socket closed before sending required outbound bytes>",
@@ -2672,6 +2691,7 @@ class WireFrameNetController:
             self._outbound_loaded.clear()
             self._outbound_completed.clear()
             self._failed_outbound_conns.clear()
+            self._deferred_outbound_mismatches.clear()
             self._replay_sent.clear()
             self._closed_socks.clear()
 
@@ -2702,10 +2722,15 @@ def set_sota_config(cfg: SotaRuntimeConfig | None) -> SotaRuntimeConfig:
     """Set the active SotaRuntimeConfig and update the O(1) enabled flag."""
     global _SOTA_CONFIG, _SOTA_ENABLED
     new_cfg = SotaRuntimeConfig() if cfg is None else cfg
+    # Load and validate replay frames BEFORE publishing new_cfg globally.
+    loaded_frames: list[Any] | None = None
+    if new_cfg.net_replay:
+        if new_cfg.net_replay_frames is not None:
+            loaded_frames = load_net_replay_frames(new_cfg.net_replay_frames)
+        elif new_cfg.net_replay_path is not None:
+            loaded_frames = load_net_replay_frames(new_cfg.net_replay_path)
     with _SOTA_LOCK:
         prev_cfg = _SOTA_CONFIG
-        _SOTA_CONFIG = new_cfg
-        _SOTA_ENABLED = bool(new_cfg.any_enabled)
         wire = _ACTIVE_WIRE
     if (
         prev_cfg.net_replay
@@ -2716,13 +2741,16 @@ def set_sota_config(cfg: SotaRuntimeConfig | None) -> SotaRuntimeConfig:
         try:
             wire.validate_session_complete()
         except BaseException:
+            with _SOTA_LOCK:
+                _SOTA_CONFIG = new_cfg
+                _SOTA_ENABLED = bool(new_cfg.any_enabled)
             wire.clear()
             raise
-    if new_cfg.net_replay:
-        if new_cfg.net_replay_frames is not None:
-            wire.load_replay_frames(load_net_replay_frames(new_cfg.net_replay_frames))
-        elif new_cfg.net_replay_path is not None:
-            wire.load_replay_frames(load_net_replay_frames(new_cfg.net_replay_path))
+    with _SOTA_LOCK:
+        _SOTA_CONFIG = new_cfg
+        _SOTA_ENABLED = bool(new_cfg.any_enabled)
+    if loaded_frames is not None:
+        wire.load_replay_frames(loaded_frames)
     return new_cfg
 
 
@@ -2734,14 +2762,25 @@ def is_sota_enabled() -> bool:
 @contextlib.contextmanager
 def sota_context(**kwargs: Any) -> Iterator[SotaRuntimeConfig]:
     """Context manager temporarily activating a SotaRuntimeConfig and restoring the prior one."""
-    prev = get_sota_config()
+    global _ACTIVE_FS_CHAOS, _ACTIVE_DNS_CHAOS, _SOTA_CONFIG, _SOTA_ENABLED
     cfg = SotaRuntimeConfig(**kwargs)
-    if "seed" in kwargs:
+    with _SOTA_LOCK:
+        prev = _SOTA_CONFIG
+        prev_fs = _ACTIVE_FS_CHAOS
+        prev_dns = _ACTIVE_DNS_CHAOS
+    try:
+        set_sota_config(cfg)
+        if "seed" in kwargs:
+            with _SOTA_LOCK:
+                _ACTIVE_FS_CHAOS = FsChaosController(seed=cfg.seed)
+                _ACTIVE_DNS_CHAOS = DnsChaosController(seed=cfg.seed)
+    except BaseException:
         with _SOTA_LOCK:
-            global _ACTIVE_FS_CHAOS, _ACTIVE_DNS_CHAOS
-            _ACTIVE_FS_CHAOS = FsChaosController(seed=cfg.seed)
-            _ACTIVE_DNS_CHAOS = DnsChaosController(seed=cfg.seed)
-    set_sota_config(cfg)
+            _ACTIVE_FS_CHAOS = prev_fs
+            _ACTIVE_DNS_CHAOS = prev_dns
+            _SOTA_CONFIG = prev
+            _SOTA_ENABLED = bool(prev.any_enabled)
+        raise
     exc_active = False
     try:
         yield cfg
@@ -2750,15 +2789,19 @@ def sota_context(**kwargs: Any) -> Iterator[SotaRuntimeConfig]:
         raise
     finally:
         try:
-            if exc_active:
-                global _SOTA_CONFIG, _SOTA_ENABLED
-                with _SOTA_LOCK:
-                    _SOTA_CONFIG = prev
-                    _SOTA_ENABLED = bool(prev.any_enabled)
-                if prev.net_replay:
+            try:
+                if exc_active:
+                    with _SOTA_LOCK:
+                        _SOTA_CONFIG = prev
+                        _SOTA_ENABLED = bool(prev.any_enabled)
+                    if prev.net_replay:
+                        set_sota_config(prev)
+                else:
                     set_sota_config(prev)
-            else:
-                set_sota_config(prev)
+            finally:
+                with _SOTA_LOCK:
+                    _ACTIVE_FS_CHAOS = prev_fs
+                    _ACTIVE_DNS_CHAOS = prev_dns
         finally:
             if cfg.net_replay and not prev.net_replay:
                 get_active_wire_controller().clear()

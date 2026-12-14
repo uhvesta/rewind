@@ -153,9 +153,14 @@ def _rewind_py_runner_impl(ctx):
     rewindpy_srcs = ctx.files._rewindpy_src
     init_rloc = ""
     for f in rewindpy_srcs:
-        if f.basename == "__init__.py":
+        if f.short_path.endswith("/rewindpy/__init__.py") or f.short_path == "rewindpy/__init__.py":
             init_rloc = _rlocation_path(f, ctx.workspace_name)
             break
+    if not init_rloc:
+        for f in rewindpy_srcs:
+            if f.basename == "__init__.py":
+                init_rloc = _rlocation_path(f, ctx.workspace_name)
+                break
     if not init_rloc and rewindpy_srcs:
         init_rloc = _rlocation_path(rewindpy_srcs[0], ctx.workspace_name)
 

@@ -181,8 +181,11 @@ fn classify_entry_path(raw_name: &str) -> Option<(u16, String)> {
 
     let (version, rel_path) = if let Some(after) = trimmed.strip_prefix("META-INF/versions/") {
         let (ver_str, rest) = after.split_once('/')?;
+        if ver_str.is_empty() || !ver_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let ver = ver_str.parse::<u16>().ok()?;
-        if rest.is_empty() {
+        if ver < 9 || rest.is_empty() {
             return None;
         }
         (ver, rest)
@@ -1491,5 +1494,110 @@ mod tests {
         assert_eq!(classes_entry.len(), 1);
         assert_eq!(classes_entry[0].bytes, base_foo);
         assert_eq!(skipped_entry, 1);
+    }
+
+    #[test]
+    fn rejects_sub_java9_multi_release_version_directories() {
+        let v0 = make_class_bytes("com/example/OnlyV0", 52);
+        let v8 = make_class_bytes("com/example/OnlyV8", 52);
+        let base_bar = make_class_bytes("com/example/Bar", 52);
+        let bad_v8_bar = make_class_bytes("com/example/Bar", 55);
+        let valid_v9_bar = make_class_bytes("com/example/Bar", 53);
+        let plus9 = make_class_bytes("com/example/Plus9", 53);
+
+        // Non-MR JAR containing versions/0/... must not promote it to a base class.
+        let non_mr_jar = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "META-INF/versions/0/com/example/OnlyV0.class".to_string(),
+                    data: v0.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Bar.class".to_string(),
+                    data: base_bar.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        let (non_mr_classes, non_mr_skipped) =
+            scan_jar_class_entries(&non_mr_jar, "non-mr.jar", Some(21)).unwrap();
+        assert_eq!(
+            non_mr_classes
+                .iter()
+                .map(|c| c.internal_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["com/example/Bar"]
+        );
+        assert_eq!(non_mr_skipped, 0);
+
+        // MR JAR with versions/0..=8 and +9 rejects all versions < 9 while keeping valid >= 9.
+        let mr_jar = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "META-INF/MANIFEST.MF".to_string(),
+                    data: b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n".to_vec(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/0/com/example/OnlyV0.class".to_string(),
+                    data: v0,
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/1/com/example/OnlyV8.class".to_string(),
+                    data: v8.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/8/com/example/OnlyV8.class".to_string(),
+                    data: v8,
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/+9/com/example/Plus9.class".to_string(),
+                    data: plus9,
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Bar.class".to_string(),
+                    data: base_bar.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/8/com/example/Bar.class".to_string(),
+                    data: bad_v8_bar,
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/9/com/example/Bar.class".to_string(),
+                    data: valid_v9_bar.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        let (mr_classes, mr_skipped) =
+            scan_jar_class_entries(&mr_jar, "mr.jar", Some(21)).unwrap();
+        assert_eq!(mr_classes.len(), 1);
+        assert_eq!(mr_classes[0].internal_name, "com/example/Bar");
+        assert_eq!(mr_classes[0].bytes, valid_v9_bar);
+        assert_eq!(mr_skipped, 1);
+
+        // Target release 8 selects base Bar, never versions/8 or versions/9.
+        let (mr8_classes, _) = scan_jar_class_entries(&mr_jar, "mr.jar", Some(8)).unwrap();
+        assert_eq!(mr8_classes.len(), 1);
+        assert_eq!(mr8_classes[0].bytes, base_bar);
     }
 }

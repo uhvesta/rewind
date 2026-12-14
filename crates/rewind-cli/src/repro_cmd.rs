@@ -354,6 +354,7 @@ impl JvmReproExecutor {
             environment: Vec::new(),
             junit_mode: true,
             work_dir,
+            classpath_already_shuffled: false,
         };
 
         let req = RunRequest {

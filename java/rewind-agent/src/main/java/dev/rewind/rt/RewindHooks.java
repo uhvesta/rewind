@@ -350,6 +350,11 @@ public final class RewindHooks {
             TIMER_TASKS.clear();
             expungeStaleTimerTasksLocked();
         }
+        synchronized (FUTURE_COMPLETION_HB) {
+            drainFutureQueue();
+            FUTURE_COMPLETION_HB.clear();
+        }
+        clearCfHubWaitersForSession();
         CURRENT_FJ_EXECUTOR.remove();
         WORKER_TASK_TLS.remove();
         LOOP_TICKS.remove();
@@ -398,7 +403,7 @@ public final class RewindHooks {
     }
 
     public static void onFieldAccess(String owner, String name, boolean isWrite, String sourceFile, int line) {
-        onFieldAccess(owner, owner, name, isWrite, false, sourceFile, line);
+        onFieldAccess(owner, owner, name, "", false, isWrite, false, sourceFile, line);
     }
 
     public static void onFieldAccess(
@@ -410,13 +415,48 @@ public final class RewindHooks {
             String sourceFile,
             int line
     ) {
+        onFieldAccess(target, owner, name, "", false, isWrite, isVolatile, sourceFile, line);
+    }
+
+    public static void onFieldAccess(
+            Object target,
+            String owner,
+            String name,
+            String descriptor,
+            boolean isWrite,
+            boolean isVolatile,
+            String sourceFile,
+            int line
+    ) {
+        onFieldAccess(target, owner, name, descriptor, false, isWrite, isVolatile, sourceFile, line);
+    }
+
+    public static void onFieldAccess(
+            Object target,
+            String owner,
+            String name,
+            String descriptor,
+            boolean ownerCanonical,
+            boolean isWrite,
+            boolean isVolatile,
+            String sourceFile,
+            int line
+    ) {
         if (Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD) return;
         if (!RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null || sched.canFastSkipSingleThreadFieldAccess()) {
             return;
         }
-        sched.onFieldAccess(target, owner, name, isWrite, isVolatile, normalizeLoc(owner, sourceFile, line));
+        sched.onFieldAccess(
+                target,
+                owner,
+                name,
+                descriptor,
+                ownerCanonical,
+                isWrite,
+                isVolatile,
+                normalizeLoc(owner, sourceFile, line));
     }
 
     // --- Reflective field invalidation bitmap/set ---
@@ -517,11 +557,14 @@ public final class RewindHooks {
         }
         String owner = field.getDeclaringClass().getName().replace('.', '/');
         String name = field.getName();
+        String descriptor = RewindVarHandles.fieldDescriptor(field.getType());
         invalidateField(owner, name);
         onFieldAccess(
                 target != null ? target : owner,
                 owner,
                 name,
+                descriptor,
+                true,
                 true,
                 Modifier.isVolatile(field.getModifiers()),
                 sourceFile,
@@ -732,10 +775,45 @@ public final class RewindHooks {
             String sourceFile,
             int line
     ) {
+        recordNonVolatileWrite(target, owner, name, "", false, oldVal, newVal, sourceFile, line);
+    }
+
+    public static void recordNonVolatileWrite(
+            Object target,
+            String owner,
+            String name,
+            String descriptor,
+            Object oldVal,
+            Object newVal,
+            String sourceFile,
+            int line
+    ) {
+        recordNonVolatileWrite(target, owner, name, descriptor, false, oldVal, newVal, sourceFile, line);
+    }
+
+    public static void recordNonVolatileWrite(
+            Object target,
+            String owner,
+            String name,
+            String descriptor,
+            boolean ownerCanonical,
+            Object oldVal,
+            Object newVal,
+            String sourceFile,
+            int line
+    ) {
         if (!STALE_READS_ACTIVE || !RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
-            sched.recordNonVolatileWrite(target, owner, name, oldVal, newVal, normalizeLoc(owner, sourceFile, line));
+            sched.recordNonVolatileWrite(
+                    target,
+                    owner,
+                    name,
+                    descriptor,
+                    ownerCanonical,
+                    oldVal,
+                    newVal,
+                    normalizeLoc(owner, sourceFile, line));
         }
     }
 
@@ -747,52 +825,188 @@ public final class RewindHooks {
             String sourceFile,
             int line
     ) {
+        return maybeStaleReadObject(target, owner, name, "", false, actualVal, sourceFile, line);
+    }
+
+    public static Object maybeStaleReadObject(
+            Object target,
+            String owner,
+            String name,
+            String descriptor,
+            Object actualVal,
+            String sourceFile,
+            int line
+    ) {
+        return maybeStaleReadObject(target, owner, name, descriptor, false, actualVal, sourceFile, line);
+    }
+
+    public static Object maybeStaleReadObject(
+            Object target,
+            String owner,
+            String name,
+            String descriptor,
+            boolean ownerCanonical,
+            Object actualVal,
+            String sourceFile,
+            int line
+    ) {
         if (!STALE_READS_ACTIVE || !RewindScheduler.isActive()) return actualVal;
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
-            return sched.maybeStaleRead(target, owner, name, actualVal, normalizeLoc(owner, sourceFile, line));
+            return sched.maybeStaleRead(
+                    target,
+                    owner,
+                    name,
+                    descriptor,
+                    ownerCanonical,
+                    actualVal,
+                    normalizeLoc(owner, sourceFile, line));
         }
         return actualVal;
     }
 
     public static boolean maybeStaleReadBoolean(
             Object target, String owner, String name, boolean actualVal, String sourceFile, int line) {
-        return (Boolean) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+        return maybeStaleReadBoolean(target, owner, name, "", false, actualVal, sourceFile, line);
+    }
+
+    public static boolean maybeStaleReadBoolean(
+            Object target, String owner, String name, String descriptor,
+            boolean actualVal, String sourceFile, int line) {
+        return maybeStaleReadBoolean(target, owner, name, descriptor, false, actualVal, sourceFile, line);
+    }
+
+    public static boolean maybeStaleReadBoolean(
+            Object target, String owner, String name, String descriptor, boolean ownerCanonical,
+            boolean actualVal, String sourceFile, int line) {
+        return (Boolean) maybeStaleReadObject(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
     }
 
     public static byte maybeStaleReadByte(
             Object target, String owner, String name, byte actualVal, String sourceFile, int line) {
-        return (Byte) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+        return maybeStaleReadByte(target, owner, name, "", false, actualVal, sourceFile, line);
+    }
+
+    public static byte maybeStaleReadByte(
+            Object target, String owner, String name, String descriptor,
+            byte actualVal, String sourceFile, int line) {
+        return maybeStaleReadByte(target, owner, name, descriptor, false, actualVal, sourceFile, line);
+    }
+
+    public static byte maybeStaleReadByte(
+            Object target, String owner, String name, String descriptor, boolean ownerCanonical,
+            byte actualVal, String sourceFile, int line) {
+        return (Byte) maybeStaleReadObject(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
     }
 
     public static char maybeStaleReadChar(
             Object target, String owner, String name, char actualVal, String sourceFile, int line) {
-        return (Character) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+        return maybeStaleReadChar(target, owner, name, "", false, actualVal, sourceFile, line);
+    }
+
+    public static char maybeStaleReadChar(
+            Object target, String owner, String name, String descriptor,
+            char actualVal, String sourceFile, int line) {
+        return maybeStaleReadChar(target, owner, name, descriptor, false, actualVal, sourceFile, line);
+    }
+
+    public static char maybeStaleReadChar(
+            Object target, String owner, String name, String descriptor, boolean ownerCanonical,
+            char actualVal, String sourceFile, int line) {
+        return (Character) maybeStaleReadObject(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
     }
 
     public static short maybeStaleReadShort(
             Object target, String owner, String name, short actualVal, String sourceFile, int line) {
-        return (Short) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+        return maybeStaleReadShort(target, owner, name, "", false, actualVal, sourceFile, line);
+    }
+
+    public static short maybeStaleReadShort(
+            Object target, String owner, String name, String descriptor,
+            short actualVal, String sourceFile, int line) {
+        return maybeStaleReadShort(target, owner, name, descriptor, false, actualVal, sourceFile, line);
+    }
+
+    public static short maybeStaleReadShort(
+            Object target, String owner, String name, String descriptor, boolean ownerCanonical,
+            short actualVal, String sourceFile, int line) {
+        return (Short) maybeStaleReadObject(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
     }
 
     public static int maybeStaleReadInt(
             Object target, String owner, String name, int actualVal, String sourceFile, int line) {
-        return (Integer) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+        return maybeStaleReadInt(target, owner, name, "", false, actualVal, sourceFile, line);
+    }
+
+    public static int maybeStaleReadInt(
+            Object target, String owner, String name, String descriptor,
+            int actualVal, String sourceFile, int line) {
+        return maybeStaleReadInt(target, owner, name, descriptor, false, actualVal, sourceFile, line);
+    }
+
+    public static int maybeStaleReadInt(
+            Object target, String owner, String name, String descriptor, boolean ownerCanonical,
+            int actualVal, String sourceFile, int line) {
+        return (Integer) maybeStaleReadObject(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
     }
 
     public static long maybeStaleReadLong(
             Object target, String owner, String name, long actualVal, String sourceFile, int line) {
-        return (Long) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+        return maybeStaleReadLong(target, owner, name, "", false, actualVal, sourceFile, line);
+    }
+
+    public static long maybeStaleReadLong(
+            Object target, String owner, String name, String descriptor,
+            long actualVal, String sourceFile, int line) {
+        return maybeStaleReadLong(target, owner, name, descriptor, false, actualVal, sourceFile, line);
+    }
+
+    public static long maybeStaleReadLong(
+            Object target, String owner, String name, String descriptor, boolean ownerCanonical,
+            long actualVal, String sourceFile, int line) {
+        return (Long) maybeStaleReadObject(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
     }
 
     public static float maybeStaleReadFloat(
             Object target, String owner, String name, float actualVal, String sourceFile, int line) {
-        return (Float) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+        return maybeStaleReadFloat(target, owner, name, "", false, actualVal, sourceFile, line);
+    }
+
+    public static float maybeStaleReadFloat(
+            Object target, String owner, String name, String descriptor,
+            float actualVal, String sourceFile, int line) {
+        return maybeStaleReadFloat(target, owner, name, descriptor, false, actualVal, sourceFile, line);
+    }
+
+    public static float maybeStaleReadFloat(
+            Object target, String owner, String name, String descriptor, boolean ownerCanonical,
+            float actualVal, String sourceFile, int line) {
+        return (Float) maybeStaleReadObject(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
     }
 
     public static double maybeStaleReadDouble(
             Object target, String owner, String name, double actualVal, String sourceFile, int line) {
-        return (Double) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+        return maybeStaleReadDouble(target, owner, name, "", false, actualVal, sourceFile, line);
+    }
+
+    public static double maybeStaleReadDouble(
+            Object target, String owner, String name, String descriptor,
+            double actualVal, String sourceFile, int line) {
+        return maybeStaleReadDouble(target, owner, name, descriptor, false, actualVal, sourceFile, line);
+    }
+
+    public static double maybeStaleReadDouble(
+            Object target, String owner, String name, String descriptor, boolean ownerCanonical,
+            double actualVal, String sourceFile, int line) {
+        return (Double) maybeStaleReadObject(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
     }
 
     public static void onAtomicAccess(String owner, String methodName, String sourceFile, int line) {
@@ -3216,17 +3430,255 @@ public final class RewindHooks {
         }
     }
 
+    private static final int CF_OVERRIDE_GET = 1;
+    private static final int CF_OVERRIDE_GET_TIMED = 2;
+    private static final int CF_OVERRIDE_JOIN = 4;
+
+    private static final ClassValue<Integer> CF_OVERRIDES = new ClassValue<Integer>() {
+        @Override
+        protected Integer computeValue(Class<?> cls) {
+            if (cls == CompletableFuture.class || RewindCompletableFuture.class.isAssignableFrom(cls)) {
+                return Integer.valueOf(0);
+            }
+            int mask = 0;
+            try {
+                if (cls.getMethod("get").getDeclaringClass() != CompletableFuture.class) {
+                    mask |= CF_OVERRIDE_GET;
+                }
+            } catch (Throwable t) {
+                mask |= CF_OVERRIDE_GET;
+            }
+            try {
+                if (cls.getMethod("get", long.class, TimeUnit.class).getDeclaringClass() != CompletableFuture.class) {
+                    mask |= CF_OVERRIDE_GET_TIMED;
+                }
+            } catch (Throwable t) {
+                mask |= CF_OVERRIDE_GET_TIMED;
+            }
+            try {
+                if (cls.getMethod("join").getDeclaringClass() != CompletableFuture.class) {
+                    mask |= CF_OVERRIDE_JOIN;
+                }
+            } catch (Throwable t) {
+                mask |= CF_OVERRIDE_JOIN;
+            }
+            return Integer.valueOf(mask);
+        }
+    };
+
+    private static boolean overridesCompletableFutureWait(CompletableFuture<?> cf, int flag) {
+        if (cf == null) {
+            return false;
+        }
+        Class<?> cls = cf.getClass();
+        if (cls == CompletableFuture.class) {
+            return false;
+        }
+        return (CF_OVERRIDES.get(cls).intValue() & flag) != 0;
+    }
+
+    private static final class CfWaiterRegistration {
+        volatile RewindScheduler sched;
+        volatile Thread waiter;
+        volatile CompletableFuture<?> cf;
+        volatile boolean active = true;
+
+        CfWaiterRegistration(RewindScheduler sched, Thread waiter, CompletableFuture<?> cf) {
+            this.sched = sched;
+            this.waiter = waiter;
+            this.cf = cf;
+        }
+
+        void wake() {
+            if (!active) {
+                return;
+            }
+            RewindScheduler s = this.sched;
+            Thread w = this.waiter;
+            CompletableFuture<?> targetCf = this.cf;
+            if (!active || s == null || w == null || targetCf == null) {
+                return;
+            }
+            s.wakeCfWaiter(w, targetCf);
+        }
+
+        void cancelAndClear() {
+            active = false;
+            sched = null;
+            waiter = null;
+            cf = null;
+        }
+    }
+
+    private static final class CfWaitHub {
+        final WeakReference<CompletableFuture<?>> cfRef;
+        final Object lock = new Object();
+        final Set<CfWaiterRegistration> waiters =
+                Collections.newSetFromMap(new IdentityHashMap<CfWaiterRegistration, Boolean>());
+        boolean completed = false;
+        boolean listenerAttached = false;
+
+        CfWaitHub(CompletableFuture<?> cf) {
+            this.cfRef = new WeakReference<CompletableFuture<?>>(cf);
+        }
+
+        void unregister(CfWaiterRegistration reg) {
+            synchronized (lock) {
+                waiters.remove(reg);
+            }
+        }
+
+        void clearWaiters() {
+            CfWaiterRegistration[] snapshot;
+            synchronized (lock) {
+                if (waiters.isEmpty()) {
+                    return;
+                }
+                snapshot = waiters.toArray(new CfWaiterRegistration[0]);
+                waiters.clear();
+            }
+            for (int i = 0; i < snapshot.length; i++) {
+                snapshot[i].cancelAndClear();
+            }
+        }
+
+        void onComplete() {
+            CompletableFuture<?> targetCf = cfRef.get();
+            if (targetCf != null) {
+                recordFutureCompletionHb(targetCf);
+            }
+            CfWaiterRegistration[] snapshot;
+            synchronized (lock) {
+                completed = true;
+                if (waiters.isEmpty()) {
+                    snapshot = null;
+                } else {
+                    snapshot = waiters.toArray(new CfWaiterRegistration[0]);
+                    waiters.clear();
+                }
+            }
+            removeCfWaitHub(targetCf, this);
+            if (snapshot != null) {
+                for (int i = 0; i < snapshot.length; i++) {
+                    snapshot[i].wake();
+                }
+            }
+        }
+    }
+
+    private static final ReferenceQueue<Object> CF_HUB_QUEUE = new ReferenceQueue<>();
+    private static final Map<WeakIdentityKey, CfWaitHub> CF_HUBS = new HashMap<>();
+
+    private static void drainCfHubQueueLocked() {
+        WeakIdentityKey key;
+        while ((key = (WeakIdentityKey) CF_HUB_QUEUE.poll()) != null) {
+            CF_HUBS.remove(key);
+        }
+    }
+
+    private static CfWaitHub getOrCreateCfWaitHub(CompletableFuture<?> cf) {
+        synchronized (CF_HUBS) {
+            drainCfHubQueueLocked();
+            WeakIdentityKey lookup = new WeakIdentityKey(cf, null);
+            CfWaitHub hub = CF_HUBS.get(lookup);
+            if (hub == null) {
+                hub = new CfWaitHub(cf);
+                CF_HUBS.put(new WeakIdentityKey(cf, CF_HUB_QUEUE), hub);
+            }
+            return hub;
+        }
+    }
+
+    private static void removeCfWaitHub(CompletableFuture<?> cf, CfWaitHub hub) {
+        synchronized (CF_HUBS) {
+            drainCfHubQueueLocked();
+            if (cf != null) {
+                CF_HUBS.remove(new WeakIdentityKey(cf, null), hub);
+            }
+        }
+    }
+
+    private static void clearCfHubWaitersForSession() {
+        CfWaitHub[] hubs;
+        synchronized (CF_HUBS) {
+            drainCfHubQueueLocked();
+            if (CF_HUBS.isEmpty()) {
+                return;
+            }
+            hubs = CF_HUBS.values().toArray(new CfWaitHub[0]);
+        }
+        for (int i = 0; i < hubs.length; i++) {
+            hubs[i].clearWaiters();
+        }
+    }
+
+    private static boolean awaitPlainCompletableFuture(
+            RewindScheduler sched,
+            CompletableFuture<?> cf,
+            boolean timed,
+            long timeoutNs,
+            boolean interruptible,
+            String sourceFile,
+            int line
+    ) throws InterruptedException {
+        CfWaitHub hub = getOrCreateCfWaitHub(cf);
+        CfWaiterRegistration reg = new CfWaiterRegistration(sched, Thread.currentThread(), cf);
+        boolean attachListener = false;
+        boolean alreadyCompleted = false;
+        synchronized (hub.lock) {
+            if (hub.completed || cf.isDone()) {
+                hub.completed = true;
+                alreadyCompleted = true;
+            } else {
+                hub.waiters.add(reg);
+                if (!hub.listenerAttached) {
+                    hub.listenerAttached = true;
+                    attachListener = true;
+                }
+            }
+        }
+        if (alreadyCompleted) {
+            reg.cancelAndClear();
+            return true;
+        }
+        if (attachListener) {
+            boolean attached = false;
+            try {
+                final CfWaitHub hubRef = hub;
+                cf.whenComplete((v, ex) -> hubRef.onComplete());
+                attached = true;
+            } finally {
+                if (!attached) {
+                    synchronized (hub.lock) {
+                        hub.listenerAttached = false;
+                        hub.waiters.remove(reg);
+                    }
+                    reg.cancelAndClear();
+                }
+            }
+        }
+        try {
+            return sched.awaitCompletableFuture(cf, timed, timeoutNs, interruptible, fileLoc(sourceFile, line));
+        } finally {
+            hub.unregister(reg);
+            reg.cancelAndClear();
+        }
+    }
+
     public static <T> T cfGet(CompletableFuture<T> cf) throws InterruptedException, ExecutionException {
         return cfGet(cf, "", 0);
     }
 
     public static <T> T cfGet(CompletableFuture<T> cf, String sourceFile, int line)
             throws InterruptedException, ExecutionException {
-        if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture || isMockitoMock(cf)) {
+        if (!RewindScheduler.isActive()
+                || cf instanceof RewindCompletableFuture
+                || isMockitoMock(cf)
+                || overridesCompletableFutureWait(cf, CF_OVERRIDE_GET)) {
             return completedGet(cf);
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork())) {
+        if (sched == null) {
             return completedGet(cf);
         }
         if (cf.isDone()) {
@@ -3235,12 +3687,7 @@ public final class RewindHooks {
         if (Thread.interrupted()) {
             throw new InterruptedException();
         }
-        final Thread waiter = Thread.currentThread();
-        cf.whenComplete((v, ex) -> {
-            recordFutureCompletionHb(cf);
-            sched.wakeCfWaiter(waiter);
-        });
-        sched.awaitCompletableFuture(cf, false, 0L, true, fileLoc(sourceFile, line));
+        awaitPlainCompletableFuture(sched, cf, false, 0L, true, sourceFile, line);
         return completedGet(cf);
     }
 
@@ -3251,12 +3698,14 @@ public final class RewindHooks {
 
     public static <T> T cfGet(CompletableFuture<T> cf, long timeout, TimeUnit unit, String sourceFile, int line)
             throws InterruptedException, ExecutionException, TimeoutException {
-        if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture || isMockitoMock(cf)) {
+        if (!RewindScheduler.isActive()
+                || cf instanceof RewindCompletableFuture
+                || isMockitoMock(cf)
+                || overridesCompletableFutureWait(cf, CF_OVERRIDE_GET_TIMED)) {
             return completedGet(cf, timeout, unit);
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null
-                || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork() && !sched.isTimeoutChaosEnabled())) {
+        if (sched == null) {
             return completedGet(cf, timeout, unit);
         }
         long timeoutNs = unit.toNanos(timeout);
@@ -3269,12 +3718,7 @@ public final class RewindHooks {
         if (timeoutNs <= 0L) {
             throw new TimeoutException();
         }
-        final Thread waiter = Thread.currentThread();
-        cf.whenComplete((v, ex) -> {
-            recordFutureCompletionHb(cf);
-            sched.wakeCfWaiter(waiter);
-        });
-        boolean done = sched.awaitCompletableFuture(cf, true, timeoutNs, true, fileLoc(sourceFile, line));
+        boolean done = awaitPlainCompletableFuture(sched, cf, true, timeoutNs, true, sourceFile, line);
         if (!done && !cf.isDone()) {
             throw new TimeoutException();
         }
@@ -3286,23 +3730,21 @@ public final class RewindHooks {
     }
 
     public static <T> T cfJoin(CompletableFuture<T> cf, String sourceFile, int line) {
-        if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture || isMockitoMock(cf)) {
+        if (!RewindScheduler.isActive()
+                || cf instanceof RewindCompletableFuture
+                || isMockitoMock(cf)
+                || overridesCompletableFutureWait(cf, CF_OVERRIDE_JOIN)) {
             return completedJoin(cf);
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork())) {
+        if (sched == null) {
             return completedJoin(cf);
         }
         if (cf.isDone()) {
             return completedJoin(cf);
         }
-        final Thread waiter = Thread.currentThread();
-        cf.whenComplete((v, ex) -> {
-            recordFutureCompletionHb(cf);
-            sched.wakeCfWaiter(waiter);
-        });
         try {
-            sched.awaitCompletableFuture(cf, false, 0L, false, fileLoc(sourceFile, line));
+            awaitPlainCompletableFuture(sched, cf, false, 0L, false, sourceFile, line);
         } catch (InterruptedException impossible) {
             // interruptible=false never throws InterruptedException
         }

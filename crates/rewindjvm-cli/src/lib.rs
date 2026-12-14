@@ -365,6 +365,7 @@ impl CliBackend for JvmBackend {
             environment: env_info.environment,
             junit_mode: self.extra.junit,
             work_dir: env_info.work_dir,
+            classpath_already_shuffled: false,
         };
 
         Ok(ResolvedRunContext {
@@ -426,9 +427,21 @@ impl CliBackend for JvmBackend {
         } else {
             self.extra.jvm_args.clone()
         };
+        let effective_rec_cp = rec_cp.as_deref().map(|raw| {
+            if record.perturbations.shuffle_classpath {
+                worker::unshuffle_classpath_for_seed_with_agent(
+                    raw,
+                    &agent_jar,
+                    rec_agent.as_deref(),
+                    record.seed,
+                )
+            } else {
+                raw.to_string()
+            }
+        });
         let cp = self.extra.cp.as_deref().or_else(|| {
             if task.is_none() {
-                rec_cp.as_deref()
+                effective_rec_cp.as_deref()
             } else {
                 None
             }
@@ -470,7 +483,7 @@ impl CliBackend for JvmBackend {
         let mut used_recorded_cp = false;
         if meta.classpath.is_empty() && self.extra.gradle_task.is_none() && self.extra.cp.is_none()
         {
-            if let Some(cp) = rec_cp {
+            if let Some(cp) = effective_rec_cp {
                 classpath = cp;
                 classpath_entries = std::env::split_paths(&classpath)
                     .filter(|p| !p.as_os_str().is_empty())
@@ -564,6 +577,7 @@ impl CliBackend for JvmBackend {
             junit_mode,
             environment: meta.environment.into_iter().collect(),
             work_dir,
+            classpath_already_shuffled: false,
         };
 
         Ok(ExistingRunContext {
@@ -1636,5 +1650,244 @@ mod tests {
                 "java.base/java.util=ALL-UNNAMED",
             ]
         );
+    }
+
+    #[test]
+    fn resolve_for_existing_under_shuffle_classpath_does_not_double_shuffle_on_replay() {
+        use crate::agent::tests::{write_executable_java_stub, write_fake_file, TestTempDir};
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, ReplayArgs, RewindCli};
+        use rewind_cli_common::commands::execute_replay_with_backend;
+        use rewind_core::runner::RunRequest;
+        use rewind_core::schema::RunStatus;
+        use rewind_core::store::RunStore;
+        use std::path::Path;
+
+        let root = TestTempDir::new("shuffle-cp-replay");
+        let java_exe = root.path().join("jdk/bin/java");
+        write_executable_java_stub(&java_exe, "21.0.5");
+        let agent_jar = root.path().join("agent.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+
+        let mut cp_entries = Vec::new();
+        for name in ["a.jar", "b.jar", "c.jar", "d.jar"] {
+            let p = root.path().join(name);
+            write_fake_file(&p, name.as_bytes());
+            cp_entries.push(p);
+        }
+        cp_entries.push(agent_jar.clone());
+        let orig_cp = std::env::join_paths(&cp_entries)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let argv = vec![
+            "rewindjvm",
+            "check",
+            "--cp",
+            &orig_cp,
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--shuffle-classpath",
+            "--seed",
+            "42",
+            "com.example.Test#m",
+        ];
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from(argv).unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let backend = JvmBackend { extra: cli.extra };
+        let resolved = backend.resolve_for_check(&check_args, 1_000_000).unwrap();
+
+        let mut req = dummy_run_request("com.example.Test#m");
+        req.seed = 42;
+        req.perturbations.shuffle_classpath = true;
+
+        // First launch: shuffles orig_cp once for seed 42.
+        let first_cmd = resolved
+            .adapter
+            .build_command(&req, root.path(), &root.path().join(".worker_config.json"))
+            .unwrap();
+        let first_cp_idx = first_cmd.args.iter().position(|a| a == "-cp").unwrap() + 1;
+        let first_cp = first_cmd.args[first_cp_idx].clone();
+        assert_ne!(first_cp, orig_cp);
+
+        // Simulate recorded command from first run, recover via resolve_for_existing_detailed,
+        // and verify replay command emits the EXACT same 1x shuffled CP (never double-shuffled)
+        // while clean baseline (--shuffle-classpath=false) recovers the exact unshuffled orig_cp.
+        let mut rec = dummy_run_record(&java_exe, &agent_jar);
+        rec.seed = 42;
+        rec.perturbations.shuffle_classpath = true;
+        rec.command = std::iter::once(first_cmd.program.clone())
+            .chain(first_cmd.args.clone())
+            .collect();
+
+        let plain_backend = JvmBackend {
+            extra: JvmCliExtra::default(),
+        };
+        let existing = plain_backend.resolve_for_existing_detailed(&rec).unwrap();
+        let replay_cmd = existing
+            .adapter
+            .build_command(&req, root.path(), &root.path().join(".worker_config.json"))
+            .unwrap();
+        let replay_cp_idx = replay_cmd.args.iter().position(|a| a == "-cp").unwrap() + 1;
+        assert_eq!(
+            replay_cmd.args[replay_cp_idx], first_cp,
+            "JVM replay under --shuffle-classpath must keep exact first-run shuffled classpath without double-shuffling"
+        );
+
+        let mut clean_req = req.clone();
+        clean_req.perturbations.shuffle_classpath = false;
+        let clean_cmd = existing
+            .adapter
+            .build_command(&clean_req, root.path(), &root.path().join(".worker_config.json"))
+            .unwrap();
+        let clean_cp_idx = clean_cmd.args.iter().position(|a| a == "-cp").unwrap() + 1;
+        assert_eq!(clean_cmd.args[clean_cp_idx], orig_cp);
+
+        // Also test fallback recorded CP when a gradleTask is present in record.command.
+        let mut gradle_fallback_rec = rec.clone();
+        gradle_fallback_rec
+            .command
+            .insert(2, "-Drewind.gradleTask=:missing:test".to_string());
+        let existing_fallback = plain_backend
+            .resolve_for_existing_detailed(&gradle_fallback_rec)
+            .unwrap();
+        let fallback_replay_cmd = existing_fallback
+            .adapter
+            .build_command(&req, root.path(), &root.path().join(".worker_config.json"))
+            .unwrap();
+        let fb_cp_idx = fallback_replay_cmd.args.iter().position(|a| a == "-cp").unwrap() + 1;
+        assert_eq!(fallback_replay_cmd.args[fb_cp_idx], first_cp);
+
+        // Exercise execute_replay_with_backend end-to-end with a wrapper backend returning existing.
+        let store = RunStore::new(root.path().join("runs"));
+        let parent_dir = store.root().join("parent_shuf");
+        std::fs::create_dir_all(&parent_dir).unwrap();
+        let ev_bytes = b"{\"step\":0,\"t\":0,\"tid\":\"T0\",\"kind\":\"RUN_START\",\"op\":\"start\",\"loc\":\"\",\"res\":\"\",\"detail\":\"ok\"}\n";
+        std::fs::write(parent_dir.join("events.jsonl"), ev_bytes).unwrap();
+        rewind_core::schedule::Schedule::new(42, Vec::new())
+            .write_to_file(&parent_dir.join("schedule.bin"))
+            .unwrap();
+        rec.run_id = "parent_shuf".to_string();
+        rec.status = RunStatus::Pass;
+        rec.steps = 0;
+        rec.event_count = 1;
+        rec.event_hash = rewind_core::events::compute_event_hash(ev_bytes);
+        store.write_run_record(&parent_dir, &rec).unwrap();
+
+        struct CaptureCpAdapter {
+            inner: JvmWorker,
+        }
+        impl WorkerAdapter for CaptureCpAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> anyhow::Result<rewind_core::runner::WorkerCommand> {
+                let inner_cmd = self.inner.build_command(req, run_dir, config_path)?;
+                let cp_idx = inner_cmd.args.iter().position(|a| a == "-cp").unwrap() + 1;
+                let seen_cp = inner_cmd.args[cp_idx].clone();
+                let script = r#"
+import json, os, sys
+seen_cp = sys.argv[1]
+with open(os.environ["REWIND_CONFIG"]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+with open(os.path.join(run_dir, "seen_cp.txt"), "w") as f:
+    f.write(seen_cp)
+with open(os.path.join(run_dir, "events.jsonl"), "w") as f:
+    f.write('{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}\n')
+data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little") + bytes([0, 0])
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(data)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
+    json.dump({"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"failure":None}, f)
+"#;
+                Ok(rewind_core::runner::WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec!["-c".to_string(), script.to_string(), seen_cp],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+        struct CaptureBackend {
+            orig_cp: String,
+            first_cp: String,
+            agent_jar: PathBuf,
+            java_exe: PathBuf,
+            work_dir: PathBuf,
+        }
+        impl rewind_cli_common::commands::CliBackend for CaptureBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+            fn resolve_for_check(
+                &self,
+                _: &rewind_cli_common::cli::CheckArgs,
+                _: u64,
+            ) -> anyhow::Result<rewind_cli_common::commands::ResolvedRunContext> {
+                unreachable!()
+            }
+            fn resolve_for_existing(
+                &self,
+                record: &RunRecord,
+            ) -> anyhow::Result<(Box<dyn WorkerAdapter>, String, String)> {
+                let unshuffled = if record.perturbations.shuffle_classpath {
+                    worker::unshuffle_classpath_for_seed(&self.first_cp, &self.agent_jar, record.seed)
+                } else {
+                    self.orig_cp.clone()
+                };
+                assert_eq!(unshuffled, self.orig_cp);
+                Ok((
+                    Box::new(CaptureCpAdapter {
+                        inner: JvmWorker {
+                            java_exe: self.java_exe.clone(),
+                            agent_jar: self.agent_jar.clone(),
+                            classpath: unshuffled,
+                            jvm_args: Vec::new(),
+                            environment: Vec::new(),
+                            junit_mode: false,
+                            work_dir: self.work_dir.clone(),
+                            classpath_already_shuffled: false,
+                        },
+                    }),
+                    "method".to_string(),
+                    "line".to_string(),
+                ))
+            }
+        }
+
+        let replay_args = ReplayArgs {
+            run_id: "parent_shuf".to_string(),
+            store: Some(store.root().to_path_buf()),
+            debug: false,
+            max_steps: None,
+            timeout_virtual: None,
+            wall_timeout: None,
+            granularity: None,
+            json: false,
+        };
+        let replay_out = execute_replay_with_backend(
+            &replay_args,
+            &CaptureBackend {
+                orig_cp,
+                first_cp: first_cp.clone(),
+                agent_jar,
+                java_exe,
+                work_dir: root.path().to_path_buf(),
+            },
+            &store,
+            &rec,
+            parent_dir,
+        )
+        .unwrap();
+        let (_, child_dir) = store.resolve_run(&replay_out.run.run_id).unwrap();
+        let seen_cp = std::fs::read_to_string(child_dir.join("seen_cp.txt")).unwrap();
+        assert_eq!(seen_cp, first_cp);
+        assert!(replay_out.run.perturbations.shuffle_classpath);
     }
 }

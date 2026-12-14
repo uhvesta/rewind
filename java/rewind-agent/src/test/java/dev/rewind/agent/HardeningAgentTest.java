@@ -1144,9 +1144,14 @@ class HardeningAgentTest {
                     public void visitMethodInsn(int opcode, String owner, String mName, String desc, boolean isInterface) {
                         if ("dev/rewind/rt/RewindHooks".equals(owner)) {
                             if ("onFieldAccess".equals(mName) && ldcStrings.size() >= 2) {
-                                // Arguments pushed before onFieldAccess: owner, name, isWrite, sourceFile, line
-                                String fieldName = ldcStrings.get(ldcStrings.size() - 2);
-                                calls.add("onFieldAccess:" + fieldName);
+                                // Arguments pushed before onFieldAccess: owner, name[, descriptor, ownerCanonical], isWrite, isVolatile, sourceFile, line
+                                int backOffset = desc.contains("Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZZ")
+                                        ? 3
+                                        : 2;
+                                if (ldcStrings.size() >= backOffset) {
+                                    String fieldName = ldcStrings.get(ldcStrings.size() - backOffset);
+                                    calls.add("onFieldAccess:" + fieldName);
+                                }
                             } else {
                                 calls.add(mName);
                             }

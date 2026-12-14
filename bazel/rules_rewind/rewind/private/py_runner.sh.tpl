@@ -17,31 +17,139 @@ abs_path() {
   fi
 }
 
-resolve_runfile() {
-  local rpath="$1"
-  if [[ -n "${RUNFILES_DIR:-}" && -e "$RUNFILES_DIR/$rpath" ]]; then
-    abs_path "$RUNFILES_DIR/$rpath"
+MANIFEST_RUNFILES_ROOT=""
+cleanup() {
+  if [[ -n "$MANIFEST_RUNFILES_ROOT" && -d "$MANIFEST_RUNFILES_ROOT" ]]; then
+    rm -rf "$MANIFEST_RUNFILES_ROOT"
+  fi
+}
+trap cleanup EXIT
+
+find_runfiles_manifest() {
+  if [[ -n "${RUNFILES_MANIFEST_FILE:-}" && -f "$RUNFILES_MANIFEST_FILE" ]]; then
+    printf '%s\n' "$RUNFILES_MANIFEST_FILE"
     return 0
   fi
-  if [[ -n "${TEST_SRCDIR:-}" && -e "$TEST_SRCDIR/$rpath" ]]; then
-    abs_path "$TEST_SRCDIR/$rpath"
+  if [[ -n "${RUNFILES_DIR:-}" && -f "$RUNFILES_DIR/MANIFEST" ]]; then
+    printf '%s\n' "$RUNFILES_DIR/MANIFEST"
     return 0
   fi
-  if [[ -e "$0.runfiles/$rpath" ]]; then
-    abs_path "$0.runfiles/$rpath"
+  if [[ -n "${TEST_SRCDIR:-}" && -f "$TEST_SRCDIR/MANIFEST" ]]; then
+    printf '%s\n' "$TEST_SRCDIR/MANIFEST"
+    return 0
+  fi
+  if [[ -f "$0.runfiles_manifest" ]]; then
+    printf '%s\n' "$0.runfiles_manifest"
+    return 0
+  fi
+  if [[ -f "$0.runfiles/MANIFEST" ]]; then
+    printf '%s\n' "$0.runfiles/MANIFEST"
     return 0
   fi
   local self_dir
   self_dir="$(cd "$(dirname "$0")" && pwd -P)"
-  if [[ -e "$self_dir/$(basename "$0").runfiles/$rpath" ]]; then
-    abs_path "$self_dir/$(basename "$0").runfiles/$rpath"
+  if [[ -f "$self_dir/$(basename "$0").runfiles_manifest" ]]; then
+    printf '%s\n' "$self_dir/$(basename "$0").runfiles_manifest"
     return 0
+  fi
+  if [[ -f "$self_dir/$(basename "$0").runfiles/MANIFEST" ]]; then
+    printf '%s\n' "$self_dir/$(basename "$0").runfiles/MANIFEST"
+    return 0
+  fi
+  return 1
+}
+
+lookup_runfile_in_manifest() {
+  local manifest="$1"
+  local rpath="$2"
+  REWIND_RLOC_KEY="$rpath" awk '
+    function unesc(s,   out, i, n, c, nx) {
+      if (index(s, "\\") == 0) return s
+      out = ""
+      n = length(s)
+      i = 1
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == "\\" && i < n) {
+          nx = substr(s, i + 1, 1)
+          if (nx == "s") out = out " "
+          else if (nx == "n") out = out "\n"
+          else if (nx == "b") out = out "\\"
+          else out = out "\\" nx
+          i += 2
+        } else {
+          out = out c
+          i += 1
+        }
+      }
+      return out
+    }
+    BEGIN {
+      target = ENVIRON["REWIND_RLOC_KEY"]
+      found = 0
+    }
+    {
+      sub(/\r$/, "", $0)
+      if ($0 == "") next
+      if (substr($0, 1, 1) == " ") {
+        rest = substr($0, 2)
+        sp = index(rest, " ")
+        if (sp == 0) next
+        k = unesc(substr(rest, 1, sp - 1))
+        if (k == target) {
+          print unesc(substr(rest, sp + 1))
+          found = 1
+          exit 0
+        }
+      } else {
+        sp = index($0, " ")
+        if (sp == 0) next
+        k = substr($0, 1, sp - 1)
+        if (k == target) {
+          print substr($0, sp + 1)
+          found = 1
+          exit 0
+        }
+      }
+    }
+    END { if (!found) exit 1 }
+  ' "$manifest"
+}
+
+resolve_runfile() {
+  local rpath="$1"
+  if [[ "${RUNFILES_MANIFEST_ONLY:-}" != "1" ]]; then
+    if [[ -n "${RUNFILES_DIR:-}" && -e "$RUNFILES_DIR/$rpath" ]]; then
+      abs_path "$RUNFILES_DIR/$rpath"
+      return 0
+    fi
+    if [[ -n "${TEST_SRCDIR:-}" && -e "$TEST_SRCDIR/$rpath" ]]; then
+      abs_path "$TEST_SRCDIR/$rpath"
+      return 0
+    fi
+    if [[ -e "$0.runfiles/$rpath" ]]; then
+      abs_path "$0.runfiles/$rpath"
+      return 0
+    fi
+    local self_dir
+    self_dir="$(cd "$(dirname "$0")" && pwd -P)"
+    if [[ -e "$self_dir/$(basename "$0").runfiles/$rpath" ]]; then
+      abs_path "$self_dir/$(basename "$0").runfiles/$rpath"
+      return 0
+    fi
+  fi
+  local manifest mapped=""
+  if manifest="$(find_runfiles_manifest)"; then
+    if mapped="$(lookup_runfile_in_manifest "$manifest" "$rpath")" && [[ -n "$mapped" && -e "$mapped" ]]; then
+      abs_path "$mapped"
+      return 0
+    fi
   fi
   echo "rewind: unable to locate runfile: $rpath" >&2
   return 1
 }
 
-runfiles_root() {
+find_physical_runfiles_root() {
   if [[ -n "${RUNFILES_DIR:-}" && -d "$RUNFILES_DIR" ]]; then
     abs_path "$RUNFILES_DIR"
     return 0
@@ -60,15 +168,166 @@ runfiles_root() {
     abs_path "$self_dir/$(basename "$0").runfiles"
     return 0
   fi
-  echo "rewind: unable to locate runfiles root" >&2
   return 1
 }
 
+unescape_manifest_field() {
+  local s="$1"
+  if [[ "$s" != *\\* ]]; then
+    printf '%s' "$s"
+    return 0
+  fi
+  local out="" i=0 len=${#s} ch next
+  while (( i < len )); do
+    ch="${s:i:1}"
+    if [[ "$ch" == "\\" && $(( i + 1 )) -lt len ]]; then
+      next="${s:i+1:1}"
+      case "$next" in
+        s) out+=" " ;;
+        n) out+=$'\n' ;;
+        b) out+="\\" ;;
+        *) out+="\\$next" ;;
+      esac
+      i=$(( i + 2 ))
+    else
+      out+="$ch"
+      i=$(( i + 1 ))
+    fi
+  done
+  printf '%s' "$out"
+}
+
+materialize_manifest_runfiles() {
+  local manifest="$1"
+  local py_helper="${2:-}"
+  MANIFEST_RUNFILES_ROOT="$(mktemp -d "${TEST_TMPDIR:-${TMPDIR:-/tmp}}/rewind-runfiles.XXXXXX")"
+
+  if [[ -n "$py_helper" ]]; then
+    local py_ok
+    py_ok="$("$py_helper" -c 'import os,sys; print("OK")' 2>/dev/null || true)"
+    if [[ "$py_ok" == "OK" ]]; then
+      "$py_helper" - "$manifest" "$MANIFEST_RUNFILES_ROOT" "$CALLER_PWD" <<'PYEOF'
+import os
+import posixpath
+import sys
+
+manifest_path, root, caller_pwd = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def unesc(s: str) -> str:
+    if "\\" not in s:
+        return s
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n:
+            nx = s[i + 1]
+            if nx == "s":
+                out.append(" ")
+            elif nx == "n":
+                out.append("\n")
+            elif nx == "b":
+                out.append("\\")
+            else:
+                out.append("\\" + nx)
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+created_dirs = set()
+with open(manifest_path, "r", encoding="utf-8", errors="surrogateescape") as fh:
+    for raw in fh:
+        line = raw.rstrip("\r\n")
+        if not line:
+            continue
+        if line.startswith(" "):
+            rest = line[1:]
+            sp = rest.find(" ")
+            if sp <= 0:
+                continue
+            key = unesc(rest[:sp])
+            val = unesc(rest[sp + 1:])
+        else:
+            sp = line.find(" ")
+            if sp <= 0:
+                continue
+            key = line[:sp]
+            val = line[sp + 1:]
+        if not key or key.startswith("/") or "\0" in key:
+            continue
+        parts = [p for p in key.split("/") if p and p != "."]
+        if not parts or any(p == ".." for p in parts):
+            continue
+        dst = os.path.join(root, *parts)
+        parent = os.path.dirname(dst)
+        if parent not in created_dirs:
+            os.makedirs(parent, exist_ok=True)
+            created_dirs.add(parent)
+        if os.path.lexists(dst):
+            continue
+        if not val:
+            open(dst, "ab").close()
+        else:
+            src = val if os.path.isabs(val) else os.path.abspath(os.path.join(caller_pwd, val))
+            os.symlink(src, dst)
+PYEOF
+      return 0
+    fi
+  fi
+
+  local line rest key val parent dst src last_parent=""
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" ]] && continue
+    if [[ "${line:0:1}" == " " ]]; then
+      rest="${line# }"
+      [[ "$rest" != *" "* ]] && continue
+      key="$(unescape_manifest_field "${rest%% *}")"
+      val="$(unescape_manifest_field "${rest#* }")"
+    else
+      [[ "$line" != *" "* ]] && continue
+      key="${line%% *}"
+      val="${line#* }"
+    fi
+    [[ -z "$key" || "$key" == /* || "/$key/" == *"/../"* ]] && continue
+    dst="$MANIFEST_RUNFILES_ROOT/$key"
+    parent="$(dirname "$dst")"
+    if [[ "$parent" != "$last_parent" ]]; then
+      mkdir -p "$parent"
+      last_parent="$parent"
+    fi
+    if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+      if [[ -z "$val" ]]; then
+        : > "$dst"
+      else
+        if [[ "$val" != /* ]]; then
+          src="$CALLER_PWD/$val"
+        else
+          src="$val"
+        fi
+        ln -s "$src" "$dst"
+      fi
+    fi
+  done < "$manifest"
+}
+
 CALLER_PWD="$(pwd -P)"
-RUNFILES_ROOT="$(runfiles_root)"
+if [[ -n "${RUNFILES_MANIFEST_FILE:-}" && "$RUNFILES_MANIFEST_FILE" != /* ]]; then
+  export RUNFILES_MANIFEST_FILE="$CALLER_PWD/$RUNFILES_MANIFEST_FILE"
+fi
+if [[ -n "${RUNFILES_DIR:-}" && "$RUNFILES_DIR" != /* ]]; then
+  export RUNFILES_DIR="$CALLER_PWD/$RUNFILES_DIR"
+fi
+if [[ -n "${TEST_SRCDIR:-}" && "$TEST_SRCDIR" != /* ]]; then
+  export TEST_SRCDIR="$CALLER_PWD/$TEST_SRCDIR"
+fi
+
 REWINDPY_BIN="$(resolve_runfile %%REWINDPY_RLOCATION%%)"
-REWINDPY_INIT="$(resolve_runfile %%REWINDPY_INIT_RLOCATION%%)"
-REWINDPY_SRC_DIR="$(cd "$(dirname "$(dirname "$REWINDPY_INIT")")" && pwd -P)"
+REWINDPY_INIT_RLOC=%%REWINDPY_INIT_RLOCATION%%
+REWINDPY_INIT="$(resolve_runfile "$REWINDPY_INIT_RLOC")"
 
 PY_BIN_RLOC=%%PYTHON_BIN_RLOCATION%%
 PY_BIN_ABS=%%PYTHON_BIN_ABS%%
@@ -88,6 +347,34 @@ else
 fi
 
 WORKSPACE_NAME=%%WORKSPACE_NAME%%
+RUNFILES_ROOT=""
+if [[ "${RUNFILES_MANIFEST_ONLY:-}" != "1" ]] && phys_root="$(find_physical_runfiles_root)"; then
+  if [[ -d "$phys_root/$WORKSPACE_NAME" ]]; then
+    RUNFILES_ROOT="$phys_root"
+  elif manifest="$(find_runfiles_manifest)"; then
+    materialize_manifest_runfiles "$manifest" "$PYTHON_BIN"
+    RUNFILES_ROOT="$MANIFEST_RUNFILES_ROOT"
+    export RUNFILES_DIR="$RUNFILES_ROOT"
+    export TEST_SRCDIR="$RUNFILES_ROOT"
+  else
+    RUNFILES_ROOT="$phys_root"
+  fi
+elif manifest="$(find_runfiles_manifest)"; then
+  materialize_manifest_runfiles "$manifest" "$PYTHON_BIN"
+  RUNFILES_ROOT="$MANIFEST_RUNFILES_ROOT"
+  export RUNFILES_DIR="$RUNFILES_ROOT"
+  export TEST_SRCDIR="$RUNFILES_ROOT"
+else
+  echo "rewind: unable to locate runfiles root" >&2
+  exit 1
+fi
+
+if [[ -e "$RUNFILES_ROOT/$REWINDPY_INIT_RLOC" ]]; then
+  REWINDPY_SRC_DIR="$(cd "$(dirname "$(dirname "$RUNFILES_ROOT/$REWINDPY_INIT_RLOC")")" && pwd -P)"
+else
+  REWINDPY_SRC_DIR="$(cd "$(dirname "$(dirname "$REWINDPY_INIT")")" && pwd -P)"
+fi
+
 MAIN_ROOT="$RUNFILES_ROOT/$WORKSPACE_NAME"
 if [[ -d "$MAIN_ROOT" ]]; then
   cd "$MAIN_ROOT"
@@ -330,14 +617,6 @@ else
   run_offset="0"
 fi
 
-if [[ -n "${TEST_SHARD_STATUS_FILE:-}" ]]; then
-  shard_status_file="$TEST_SHARD_STATUS_FILE"
-  if [[ "$shard_status_file" != /* ]]; then
-    shard_status_file="$CALLER_PWD/$shard_status_file"
-  fi
-  touch "$shard_status_file"
-fi
-
 shard_idx="$(normalize_uint_dec "TEST_SHARD_INDEX" "${TEST_SHARD_INDEX:-0}")"
 total_shards="$(normalize_uint_dec "TEST_TOTAL_SHARDS" "${TEST_TOTAL_SHARDS:-1}")"
 if [[ "$total_shards" == "0" ]]; then
@@ -346,6 +625,18 @@ fi
 if ! dec_le "$shard_idx" "9223372036854775807" || ! dec_le "$total_shards" "9223372036854775807"; then
   echo "rewind: shard parameters out of range" >&2
   exit 1
+fi
+if (( shard_idx >= total_shards )); then
+  echo "rewind: TEST_SHARD_INDEX ($shard_idx) must be < TEST_TOTAL_SHARDS ($total_shards)" >&2
+  exit 1
+fi
+
+if [[ -n "${TEST_SHARD_STATUS_FILE:-}" ]]; then
+  shard_status_file="$TEST_SHARD_STATUS_FILE"
+  if [[ "$shard_status_file" != /* ]]; then
+    shard_status_file="$CALLER_PWD/$shard_status_file"
+  fi
+  touch "$shard_status_file"
 fi
 if (( total_shards > 1 )); then
   q=$(( total_seeds / total_shards ))

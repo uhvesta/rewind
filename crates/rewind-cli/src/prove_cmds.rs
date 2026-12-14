@@ -339,6 +339,9 @@ fn apply_proof_replay_config(rec: &mut RunRecord, proof: &CausalProof) {
             rec.perturbations.preempt_on = po;
         }
     }
+    if rec.perturbations.clock_epoch_ms.is_none() && rc.perturbations.clock_epoch_ms.is_some() {
+        rec.perturbations.clock_epoch_ms = rc.perturbations.clock_epoch_ms;
+    }
     if let Some(h) = rc
         .pct_horizon
         .or(rc.perturbations.calibration.pct_horizon)
@@ -373,6 +376,9 @@ impl WorkerAdapter for UnreconstructibleVerifyAdapter {
 }
 
 fn overlay_proof_replay_config_on_request(req: &mut RunRequest, rc: &ProofReplayConfig) {
+    if req.perturbations.clock_epoch_ms.is_none() && rc.perturbations.clock_epoch_ms.is_some() {
+        req.perturbations.clock_epoch_ms = rc.perturbations.clock_epoch_ms;
+    }
     if req.pct_horizon.is_none() {
         req.pct_horizon = rc.pct_horizon.or(rc.perturbations.calibration.pct_horizon);
     }
@@ -450,6 +456,9 @@ fn build_prove_template_req_with_dir(
     });
 
     let mut perturbations = rec.perturbations.clone();
+    if perturbations.clock_epoch_ms.is_none() {
+        perturbations.clock_epoch_ms = policy.clock_epoch_ms;
+    }
     if let Some(policy) = args.unmanaged {
         perturbations.unmanaged_policy = Some(policy.into());
     }

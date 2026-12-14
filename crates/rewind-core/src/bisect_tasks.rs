@@ -1443,12 +1443,10 @@ fn execute_gradle_with_task_control_roots(
         && (opts.configuration_cache == Some(true)
             || gradle_args.iter().any(|a| a == "--configuration-cache")
             || (opts.configuration_cache.is_none() && is_real_gradle_project));
-    // On a real Gradle project the executed order is read back afterwards; drop the previous
-    // run's record first so it cannot stand in for this one.
+    // On a real Gradle project the executed order is read back afterwards; drop any previous
+    // run's record immediately before every Gradle attempt (including daemon-crash and CC-fallback
+    // retries) so a stale report cannot stand in for the retry.
     let verify_order = explicit_non_empty.filter(|_| is_real_gradle_project && swap_pair.is_none());
-    if verify_order.is_some() {
-        let _ = fs::remove_file(project_dir.join(TASK_ORDER_REPORT_REL));
-    }
 
     let run_once = |cc_mode: bool, no_daemon_flag: bool, force_no_cc: bool| -> Result<std::process::Output> {
         // Always clean stale outputs across root, buildSrc, and all subprojects before spawning
@@ -1457,6 +1455,9 @@ fn execute_gradle_with_task_control_roots(
         if is_real_gradle_project {
             validate_real_gradle_project_dir(project_dir)?;
             clean_all_gradle_build_dirs(project_dir)?;
+        }
+        if verify_order.is_some() {
+            clear_stale_task_order_report(project_dir)?;
         }
 
         let mut cmd = Command::new(gradlew);
@@ -1578,6 +1579,20 @@ fn execute_gradle_with_task_control_roots(
 
 /// `build/reports/rewind/task-order.txt`, written by the rewind plugin for every ordered run.
 const TASK_ORDER_REPORT_REL: &str = "build/reports/rewind/task-order.txt";
+
+fn clear_stale_task_order_report(project_dir: &Path) -> Result<()> {
+    let report_path = project_dir.join(TASK_ORDER_REPORT_REL);
+    match fs::remove_file(&report_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "failed to remove stale task-order report '{}'",
+                report_path.display()
+            )
+        }),
+    }
+}
 
 /// An explicit-order run executed the requested tasks in another order: its pass/fail result says
 /// nothing about the requested order (inconclusive, never evidence for or against it).
@@ -1768,10 +1783,17 @@ pub fn execute_gradle_task_order_with_snapshot_control(
         auto_rewind_init_script_with(project_dir, &cfg.gradle_args, &InitScriptLookupRoots::from_env())
     };
 
+    let verify_order = !tasks_to_run.is_empty()
+        && is_real_gradle_project_dir(project_dir)
+        && !matches!(cfg.snapshot.mode, SnapshotMode::Criu | SnapshotMode::Vm);
+
     let run_once = |no_daemon_flag: bool| -> Result<std::process::Output> {
         if reset_clean_before_run && is_real_gradle_project_dir(project_dir) {
             validate_real_gradle_project_dir(project_dir)?;
             clean_all_gradle_build_dirs(project_dir)?;
+        }
+        if verify_order {
+            clear_stale_task_order_report(project_dir)?;
         }
 
         let mut args = Vec::new();
@@ -1833,13 +1855,6 @@ pub fn execute_gradle_task_order_with_snapshot_control(
             )
         })
     };
-
-    let verify_order = !tasks_to_run.is_empty()
-        && is_real_gradle_project_dir(project_dir)
-        && !matches!(cfg.snapshot.mode, SnapshotMode::Criu | SnapshotMode::Vm);
-    if verify_order {
-        let _ = fs::remove_file(project_dir.join(TASK_ORDER_REPORT_REL));
-    }
 
     let mut output = run_once(use_no_daemon)?;
     if !output.status.success()
@@ -3904,5 +3919,118 @@ exit 0
         };
         assert!(matches_original_build_failure(&e_fail, &e_pass, &e_fail));
         assert!(!matches_original_build_failure(&e_other, &e_pass, &e_fail));
+    }
+
+    #[test]
+    fn task_order_report_cleared_before_every_retry_and_propagates_non_not_found_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Daemon-crash / CC-fallback retry must not inherit a stale task-order report from an
+        //    earlier failed attempt (both when clean is disabled and during retry transitions).
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        fs::write(proj.join("build.gradle.kts"), "").unwrap();
+
+        let attempts_file = proj.join("attempts.txt");
+        let gradlew = proj.join("gradlew");
+        fs::write(
+            &gradlew,
+            format!(
+                r#"#!/bin/sh
+n=$(cat "{attempts}" 2>/dev/null || echo 0)
+n=$((n + 1))
+printf '%s' "$n" > "{attempts}"
+if [ "$n" -eq 1 ]; then
+  mkdir -p build/reports/rewind
+  printf ':a\n:b\n' > build/reports/rewind/task-order.txt
+  echo "Gradle build daemon disappeared unexpectedly" >&2
+  exit 1
+fi
+# Retry passes without running the rewind plugin or writing task-order.txt
+exit 0
+"#,
+                attempts = attempts_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let cfg = BisectTasksConfig {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: s(&[":a", ":b"]),
+            passing_order: Some(s(&[":a", ":b"])),
+            failing_order: Some(s(&[":b", ":a"])),
+            ..Default::default()
+        };
+        let err = execute_gradle_task_order_with_snapshot_control(
+            proj,
+            &gradlew,
+            &cfg,
+            &cfg.tasks,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<OrderNotVerified>().is_some(),
+            "retry must fail as OrderNotVerified rather than reading stale attempt report: {err:#}"
+        );
+        assert_eq!(fs::read_to_string(&attempts_file).unwrap(), "2");
+
+        // 2. Also verify CC-fallback retry in `execute_gradle_with_task_control_options`.
+        fs::write(&attempts_file, "0").unwrap();
+        fs::write(
+            &gradlew,
+            format!(
+                r#"#!/bin/sh
+n=$(cat "{attempts}" 2>/dev/null || echo 0)
+n=$((n + 1))
+printf '%s' "$n" > "{attempts}"
+if [ "$n" -eq 1 ]; then
+  mkdir -p build/reports/rewind
+  printf ':a\n:b\n' > build/reports/rewind/task-order.txt
+  echo "Configuration cache problems found in this build" >&2
+  exit 1
+fi
+exit 0
+"#,
+                attempts = attempts_file.display()
+            ),
+        )
+        .unwrap();
+        let err_cc = execute_gradle_with_task_control(
+            proj,
+            &gradlew,
+            &cfg.tasks,
+            &["--configuration-cache".to_string()],
+            &[],
+            Some(&cfg.tasks),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err_cc.downcast_ref::<OrderNotVerified>().is_some(),
+            "CC fallback retry must not inherit stale report: {err_cc:#}"
+        );
+
+        // 3. Non-NotFound error removing TASK_ORDER_REPORT_REL must propagate cleanly.
+        fs::create_dir_all(proj.join(TASK_ORDER_REPORT_REL)).unwrap();
+        let err_perm = execute_gradle_task_order_with_snapshot_control(
+            proj,
+            &gradlew,
+            &cfg,
+            &cfg.tasks,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_perm
+                .to_string()
+                .contains("failed to remove stale task-order report"),
+            "unexpected error for non-NotFound remove_file failure: {err_perm:#}"
+        );
     }
 }

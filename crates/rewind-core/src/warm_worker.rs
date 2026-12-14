@@ -224,6 +224,7 @@ enum StdoutLine {
     OversizedNoise(String),
 }
 
+#[cfg(test)]
 fn is_valid_ping_json(val: &serde_json::Value) -> bool {
     is_valid_ping_json_with_legacy(val, false)
 }
@@ -256,6 +257,25 @@ fn is_valid_ping_json_with_legacy(val: &serde_json::Value, allow_legacy: bool) -
                 || s.eq_ignore_ascii_case("ready")
                 || s.eq_ignore_ascii_case("ok")
         })
+}
+
+fn worker_cmd_env_value<'a>(cmd: &'a WorkerCommand, key: &str) -> Option<&'a str> {
+    cmd.env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn is_python_fork_server_command(cmd_spec: &WorkerCommand) -> bool {
+    cmd_spec
+        .args
+        .windows(2)
+        .any(|w| w[0] == "-m" && w[1] == "rewindpy.fork_server")
+        || cmd_spec
+            .args
+            .iter()
+            .any(|a| a == "rewindpy.fork_server" || a.ends_with("fork_server.py"))
 }
 
 fn is_jvm_warm_server_command(cmd_spec: &WorkerCommand) -> bool {
@@ -418,6 +438,8 @@ pub struct WarmWorkerClient {
     supports_request_id: bool,
     allow_legacy_handshake: bool,
     require_ping_request_id: bool,
+    cmd_python_hash_seed: Option<String>,
+    reported_python_hash_seed: Option<Option<String>>,
 }
 
 impl WarmWorkerClient {
@@ -529,6 +551,9 @@ impl WarmWorkerClient {
             supports_request_id: false,
             allow_legacy_handshake,
             require_ping_request_id,
+            cmd_python_hash_seed: worker_cmd_env_value(cmd_spec, "PYTHONHASHSEED")
+                .map(str::to_string),
+            reported_python_hash_seed: None,
         };
         client.ping()?;
         Ok(client)
@@ -538,6 +563,28 @@ impl WarmWorkerClient {
     /// `supportsRequestId: true` in its `pong` response).
     pub fn supports_request_id(&self) -> bool {
         self.supports_request_id
+    }
+
+    /// Startup `PYTHONHASHSEED` reported by `pong["pythonHashSeed"]` (if key was present) or the
+    /// spawn command's `PYTHONHASHSEED` env var.
+    pub fn startup_python_hash_seed(&self) -> Option<&str> {
+        match &self.reported_python_hash_seed {
+            Some(opt) => opt.as_deref(),
+            None => self.cmd_python_hash_seed.as_deref(),
+        }
+    }
+
+    fn mismatches_python_hash_seed(&self, requested: Option<&str>) -> bool {
+        let Some(expected) = requested else {
+            return false;
+        };
+        if let Some(reported) = &self.reported_python_hash_seed {
+            return reported.as_deref() != Some(expected);
+        }
+        if let Some(cmd_seed) = &self.cmd_python_hash_seed {
+            return cmd_seed != expected;
+        }
+        false
     }
 
     fn send_request_with_deadline(
@@ -651,6 +698,7 @@ impl WarmWorkerClient {
     /// Send `{"op":"ping","requestId":...}` and validate the matching `pong` handshake reply.
     pub fn ping(&mut self) -> Result<()> {
         self.supports_request_id = false;
+        self.reported_python_hash_seed = None;
         let ping_req_id = generate_request_id();
         let ping_timeout_ms = self
             .wall_timeout_ms
@@ -724,6 +772,12 @@ impl WarmWorkerClient {
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
                             self.supports_request_id = proto_ver >= 2 || supports_req;
+                            self.reported_python_hash_seed = val.get("pythonHashSeed").map(|v| {
+                                v.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            });
                             return Ok(());
                         }
                         if is_protocol_error_json(&val) {
@@ -1142,6 +1196,29 @@ impl WarmWorkerPool {
         self.execute_run_with_port_range(store, adapter, req, run_index, None)
     }
 
+    fn requested_python_hash_seed(
+        adapter: &dyn WorkerAdapter,
+        req: &RunRequest,
+        server_cmd: &WorkerCommand,
+        client: Option<&WarmWorkerClient>,
+    ) -> Option<String> {
+        if req.runtime != crate::schema::RuntimeKind::Python {
+            return None;
+        }
+        let binds_hash_seed = worker_cmd_env_value(server_cmd, "PYTHONHASHSEED").is_some()
+            || is_python_fork_server_command(server_cmd)
+            || client.is_some_and(|c| c.reported_python_hash_seed.is_some());
+        if !binds_hash_seed {
+            return None;
+        }
+        if let Ok(Some(req_server_cmd)) = adapter.build_server_command(req) {
+            if let Some(seed) = worker_cmd_env_value(&req_server_cmd, "PYTHONHASHSEED") {
+                return Some(seed.to_string());
+            }
+        }
+        Some(SplitMix64::python_hash_seed(req.seed).to_string())
+    }
+
     /// Execute a single run via the warm worker pool using an optional pre-allocated [`PortRange`].
     pub fn execute_run_with_port_range(
         &self,
@@ -1157,6 +1234,20 @@ impl WarmWorkerPool {
             return Ok(outcome);
         }
 
+        if let Some(cmd_seed) = worker_cmd_env_value(&self.server_cmd, "PYTHONHASHSEED") {
+            let req_seed = Self::requested_python_hash_seed(adapter, req, &self.server_cmd, None);
+            if req_seed.as_deref().is_some_and(|s| s != cmd_seed) {
+                self.fallback_runs.fetch_add(1, Ordering::Relaxed);
+                return execute_single_run_with_options(
+                    store,
+                    adapter,
+                    req,
+                    allocated_range,
+                    false,
+                );
+            }
+        }
+
         let mut client = match self.checkout_client() {
             CheckoutOutcome::Client(c) => c,
             CheckoutOutcome::Fallback => {
@@ -1170,6 +1261,20 @@ impl WarmWorkerPool {
                 );
             }
         };
+
+        let req_seed =
+            Self::requested_python_hash_seed(adapter, req, &self.server_cmd, Some(&client));
+        if client.mismatches_python_hash_seed(req_seed.as_deref()) {
+            self.release_slot(Some(client));
+            self.fallback_runs.fetch_add(1, Ordering::Relaxed);
+            return execute_single_run_with_options(
+                store,
+                adapter,
+                req,
+                allocated_range,
+                false,
+            );
+        }
 
         let prepared = match prepare_run_with_port_range(store, req, allocated_range) {
             Ok(p) => p,
@@ -1366,7 +1471,9 @@ impl WarmWorkerPool {
         worker_result: WorkerResult,
     ) -> Result<SingleRunOutcome> {
         let is_non_pass = self.config.verify_non_pass
-            && (worker_result.status != RunStatus::Pass || worker_result.failure.is_some());
+            && (worker_result.status != RunStatus::Pass
+                || worker_result.failure.is_some()
+                || crate::runner::worker_result_pass_contradiction(&worker_result).is_some());
         let interval_due = self
             .config
             .verify_sample_interval
@@ -3647,5 +3754,270 @@ run_dir = pathlib.Path(cfg["runDir"])
             assert_eq!(pool.stats().verification_mismatches, 1);
             assert!(pool.is_disabled());
         }
+    }
+
+    #[test]
+    fn python_fork_server_pool_bypasses_cross_seed_pythonhashseed_mismatch() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let warm_seeds_log = dir.path().join("warm_seeds.log");
+        let cold_seeds_log = dir.path().join("cold_seeds.log");
+        let warm_log_str = warm_seeds_log.to_string_lossy().replace('\\', "\\\\");
+        let cold_log_str = cold_seeds_log.to_string_lossy().replace('\\', "\\\\");
+
+        // Server mirrors rewindpy.fork_server: announces startup PYTHONHASHSEED in pong["pythonHashSeed"]
+        // and records actual runtime PYTHONHASHSEED when a run arrives.
+        let fork_server_stub = format!(
+            r#"
+import sys, json, os, pathlib, hashlib
+startup = os.environ.get("PYTHONHASHSEED")
+log = pathlib.Path("{warm_log_str}")
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    op = msg.get("op")
+    if op == "ping":
+        print(json.dumps({{"op": "pong", "type": "pong", "ok": True, "pythonHashSeed": startup}}), flush=True)
+    elif op == "run":
+        cfg = msg["config"]
+        run_dir = pathlib.Path(cfg["runDir"])
+        with log.open("a") as f:
+            f.write(f"{{cfg['seed']}}:{{startup}}\n")
+        ev = json.dumps({{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"hs=" + str(startup),"detail":"ok"}}, separators=(",", ":")) + "\n"
+        h = "sha256:" + hashlib.sha256(ev.encode("utf-8")).hexdigest()
+        (run_dir / "events.jsonl").write_text(ev, encoding="utf-8")
+        print(json.dumps({{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"eventCount":1,"eventHash":h,"failure":None}}), flush=True)
+    elif op == "shutdown":
+        break
+"#
+        );
+
+        let cold_script = format!(
+            r#"
+import json, os, pathlib, hashlib
+cfg = json.loads(pathlib.Path(os.environ["REWIND_CONFIG"]).read_text())
+run_dir = pathlib.Path(cfg["runDir"])
+hs = os.environ.get("PYTHONHASHSEED")
+log = pathlib.Path("{cold_log_str}")
+with log.open("a") as f:
+    f.write(f"{{cfg['seed']}}:{{hs}}\n")
+ev = json.dumps({{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"hs=" + str(hs),"detail":"ok"}}, separators=(",", ":")) + "\n"
+h = "sha256:" + hashlib.sha256(ev.encode("utf-8")).hexdigest()
+(run_dir / "events.jsonl").write_text(ev, encoding="utf-8")
+(run_dir / ".worker_result.json").write_text(json.dumps({{
+    "status": "pass",
+    "exitCode": 0,
+    "steps": 1,
+    "virtualTimeNs": 0,
+    "eventCount": 1,
+    "eventHash": h,
+    "failure": None,
+}}), encoding="utf-8")
+"#
+        );
+
+        struct SeededPyAdapter {
+            py: String,
+            server_script: String,
+            cold_script: String,
+            include_env_on_server: bool,
+        }
+        impl WorkerAdapter for SeededPyAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                Ok(WorkerCommand {
+                    program: self.py.clone(),
+                    args: vec!["-c".to_string(), self.cold_script.clone()],
+                    env: vec![(
+                        "PYTHONHASHSEED".to_string(),
+                        SplitMix64::python_hash_seed(req.seed).to_string(),
+                    )],
+                    cwd: None,
+                })
+            }
+
+            fn build_server_command(&self, req: &RunRequest) -> Result<Option<WorkerCommand>> {
+                let mut env = Vec::new();
+                if self.include_env_on_server {
+                    env.push((
+                        "PYTHONHASHSEED".to_string(),
+                        SplitMix64::python_hash_seed(req.seed).to_string(),
+                    ));
+                }
+                Ok(Some(WorkerCommand {
+                    program: self.py.clone(),
+                    args: vec![
+                        "-u".to_string(),
+                        "-c".to_string(),
+                        self.server_script.clone(),
+                        "-m".to_string(),
+                        "rewindpy.fork_server".to_string(),
+                    ],
+                    env,
+                    cwd: None,
+                }))
+            }
+        }
+
+        // 1. Server command with startup PYTHONHASHSEED for seed 0:
+        //    - Seed 0 matches -> runs warm
+        //    - Seed 1 differs -> bypasses cross-seed pooling cleanly to cold worker with seed 1's PYTHONHASHSEED
+        //    - Seed 0 again -> reuses warm pool
+        let adapter = SeededPyAdapter {
+            py: py.clone(),
+            server_script: fork_server_stub.clone(),
+            cold_script: cold_script.clone(),
+            include_env_on_server: true,
+        };
+        let server_cmd = adapter.build_server_command(&sample_req(0)).unwrap().unwrap();
+        let pool = WarmWorkerPool::new(
+            server_cmd,
+            WarmWorkerPoolConfig {
+                max_workers: 1,
+                verify_sample_interval: None,
+                ..WarmWorkerPoolConfig::default()
+            },
+        );
+        for (idx, seed) in [0_u64, 1, 0].into_iter().enumerate() {
+            let mut req = sample_req(seed);
+            req.no_cache = true;
+            let out = pool.execute_run(&store, &adapter, &req, idx).unwrap();
+            assert_eq!(out.record.status, RunStatus::Pass);
+        }
+        let stats = pool.stats();
+        assert_eq!(stats.warm_runs, 2);
+        assert_eq!(stats.fallback_runs, 1);
+        assert!(!pool.is_disabled());
+
+        let expected0 = SplitMix64::python_hash_seed(0).to_string();
+        let expected1 = SplitMix64::python_hash_seed(1).to_string();
+        assert_eq!(
+            fs::read_to_string(&warm_seeds_log).unwrap(),
+            format!("0:{expected0}\n0:{expected0}\n")
+        );
+        assert_eq!(
+            fs::read_to_string(&cold_seeds_log).unwrap(),
+            format!("1:{expected1}\n")
+        );
+
+        // 2. Even if server_cmd.env omitted PYTHONHASHSEED, pong["pythonHashSeed"]: null mismatches
+        //    requested PYTHONHASHSEED and bypasses to cold execution.
+        let _ = fs::remove_file(&warm_seeds_log);
+        let _ = fs::remove_file(&cold_seeds_log);
+        let adapter_no_env = SeededPyAdapter {
+            py,
+            server_script: fork_server_stub,
+            cold_script,
+            include_env_on_server: false,
+        };
+        let server_cmd2 = adapter_no_env
+            .build_server_command(&sample_req(0))
+            .unwrap()
+            .unwrap();
+        let pool2 = WarmWorkerPool::new(
+            server_cmd2,
+            WarmWorkerPoolConfig {
+                max_workers: 1,
+                verify_sample_interval: None,
+                ..WarmWorkerPoolConfig::default()
+            },
+        );
+        let mut req0 = sample_req(0);
+        req0.no_cache = true;
+        let out_null = pool2.execute_run(&store, &adapter_no_env, &req0, 0).unwrap();
+        assert_eq!(out_null.record.status, RunStatus::Pass);
+        assert_eq!(pool2.stats().warm_runs, 0);
+        assert_eq!(pool2.stats().fallback_runs, 1);
+        assert!(!warm_seeds_log.exists());
+        assert_eq!(
+            fs::read_to_string(&cold_seeds_log).unwrap(),
+            format!("0:{expected0}\n")
+        );
+    }
+
+    #[test]
+    fn warm_worker_contradictory_pass_recovered_on_teardown_exit_is_rejected() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let ev_text = "{\"step\":0,\"t\":0,\"tid\":\"T0\",\"kind\":\"RUN_START\",\"op\":\"start\",\"loc\":\"\",\"res\":\"\",\"detail\":\"ok\"}\n";
+        let shared_hash = compute_event_hash(ev_text.as_bytes());
+        let server_script = format!(
+            r#"
+import sys, json, pathlib
+ev = {ev_lit}
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg["op"] == "ping":
+        print(json.dumps({{"op": "pong"}}), flush=True)
+    elif msg["op"] == "run":
+        cfg = msg["config"]
+        run_dir = pathlib.Path(cfg["runDir"])
+        (run_dir / "events.jsonl").write_text(ev, encoding="utf-8")
+        # Write a contradictory Pass result with non-zero exitCode, then die before RPC reply
+        # so the warm teardown recovery path reads .worker_result.json.
+        (run_dir / ".worker_result.json").write_text(json.dumps({{
+            "status": "pass",
+            "exitCode": 2,
+            "steps": 1,
+            "virtualTimeNs": 100,
+            "eventCount": 1,
+            "eventHash": "{shared_hash}",
+            "failure": None,
+        }}), encoding="utf-8")
+        sys.exit(0)
+"#,
+            ev_lit = serde_json::to_string(ev_text).unwrap(),
+        );
+        let cold_script = format!(
+            r#"
+import json, os, pathlib
+cfg = json.loads(pathlib.Path(os.environ["REWIND_CONFIG"]).read_text())
+run_dir = pathlib.Path(cfg["runDir"])
+(run_dir / "events.jsonl").write_text({ev_lit}, encoding="utf-8")
+(run_dir / ".worker_result.json").write_text(json.dumps({{
+    "status": "error",
+    "exitCode": 2,
+    "steps": 0,
+    "virtualTimeNs": 0,
+    "failure": {{"kind": "nonzero_exit", "message": "teardown crashed"}}
+}}), encoding="utf-8")
+"#,
+            ev_lit = serde_json::to_string(ev_text).unwrap(),
+        );
+        let adapter = MockWarmAdapter {
+            python: py,
+            server_script,
+            oneshot_script: cold_script,
+            enable_server: true,
+        };
+        let server_cmd = adapter.build_server_command(&sample_req(0)).unwrap().unwrap();
+        let pool = WarmWorkerPool::new(
+            server_cmd,
+            WarmWorkerPoolConfig {
+                max_workers: 1,
+                verify_sample_interval: None,
+                verify_non_pass: true,
+                ..WarmWorkerPoolConfig::default()
+            },
+        );
+        let mut req = sample_req(0);
+        req.no_cache = true;
+        let out = pool.execute_run(&store, &adapter, &req, 0).unwrap();
+        assert_ne!(out.record.status, RunStatus::Pass);
+        assert_ne!(out.record.exit_code, 0);
+        assert_ne!(
+            crate::schema::classify_outcome(&out.record),
+            crate::schema::OutcomeClass::TargetPass
+        );
+        assert_eq!(pool.stats().retired_workers, 1);
     }
 }

@@ -669,7 +669,7 @@ class RewindSession:
             self._gc_was_enabled = False
             gc.enable()
         try:
-            self._restore_sota_config()
+            self._restore_sota_config(skip_wire_validation=True)
         finally:
             try:
                 self._restore_chaos_controllers()
@@ -848,14 +848,16 @@ class RewindSession:
         """Restore timezone and locale chaos perturbations cleanly."""
         loc_ctrl = self._locale_chaos_ctrl
         self._locale_chaos_ctrl = None
-        if loc_ctrl is not None:
-            loc_ctrl.restore()
         tz_ctrl = self._tz_chaos_ctrl
         self._tz_chaos_ctrl = None
-        if tz_ctrl is not None:
-            tz_ctrl.restore()
+        try:
+            if loc_ctrl is not None:
+                loc_ctrl.restore()
+        finally:
+            if tz_ctrl is not None:
+                tz_ctrl.restore()
 
-    def _restore_sota_config(self) -> None:
+    def _restore_sota_config(self, *, skip_wire_validation: bool = False) -> None:
         """Restore the previous SOTA config and clear wire replay state when leaving replay/record."""
         if (
             self._prev_sota_config is not None
@@ -868,22 +870,32 @@ class RewindSession:
             prev_dns = self._prev_dns_chaos
             self._prev_fs_chaos = None
             self._prev_dns_chaos = None
-            with _sota._SOTA_LOCK:
-                if prev_fs is not None:
-                    _sota._ACTIVE_FS_CHAOS = prev_fs
-                if prev_dns is not None:
-                    _sota._ACTIVE_DNS_CHAOS = prev_dns
-            if self._prev_sota_config is not None:
-                prev_cfg = self._prev_sota_config
-                self._prev_sota_config = None
-                _sota.set_sota_config(prev_cfg)
-                if (
+            prev_cfg = self._prev_sota_config
+            self._prev_sota_config = None
+            should_clear_wire = bool(
+                (
                     self.net_replay
                     or self.net_record
                     or self.net_replay_path is not None
                     or self.net_replay_frames is not None
-                ) and not getattr(prev_cfg, "net_replay", False):
-                    _sota.get_active_wire_controller().clear()
+                )
+                and not getattr(prev_cfg, "net_replay", False)
+            )
+            try:
+                if prev_cfg is not None:
+                    if skip_wire_validation and should_clear_wire:
+                        _sota.get_active_wire_controller().clear()
+                    try:
+                        _sota.set_sota_config(prev_cfg)
+                    finally:
+                        if should_clear_wire:
+                            _sota.get_active_wire_controller().clear()
+            finally:
+                with _sota._SOTA_LOCK:
+                    if prev_fs is not None:
+                        _sota._ACTIVE_FS_CHAOS = prev_fs
+                    if prev_dns is not None:
+                        _sota._ACTIVE_DNS_CHAOS = prev_dns
 
     def mark_target_reached(self, name: str | None = None) -> None:
         """Record that execution reached the requested target."""
@@ -939,6 +951,8 @@ class RewindSession:
     def __exit__(self, exc_type: Any, exc_val: BaseException | None, exc_tb: Any) -> bool:
         leak_exc: AssertionError | None = None
         static_exc: AssertionError | None = None
+        replay_exc: BaseException | None = None
+        replay_validated = False
         orig_exc = exc_val
         try:
             if self.check_state_leak and self._state_snapshot is not None and self.scheduler is not None:
@@ -1004,6 +1018,40 @@ class RewindSession:
                 if self.monitor is not None:
                     self.monitor.stop()
             finally:
+                if (
+                    exc_val is None
+                    and self.net_replay
+                    and (
+                        self.scheduler is None
+                        or (
+                            not getattr(self.scheduler, "_abort_requested", False)
+                            and getattr(self.scheduler, "_uncaught_thread_error", None) is None
+                            and getattr(self.scheduler, "result_status", None) is None
+                        )
+                    )
+                ):
+                    from . import detectors_sota as _sota
+
+                    prev_net_replay = bool(getattr(self._prev_sota_config, "net_replay", False))
+                    if (
+                        self._prev_sota_config is None or not prev_net_replay
+                    ) and _sota.get_active_wire_controller().has_replay_session:
+                        replay_validated = True
+                        try:
+                            _sota.get_active_wire_controller().validate_session_complete()
+                        except RewindAbortError as r_exc:
+                            exc_val = r_exc
+                            sched_msg = getattr(
+                                getattr(self.scheduler, "failure_info", None),
+                                "message",
+                                None,
+                            )
+                            replay_exc = _sota.NetReplayDivergenceError(
+                                sched_msg or "net_replay divergence"
+                            )
+                        except BaseException as r_exc:
+                            exc_val = r_exc
+                            replay_exc = r_exc
                 if self.scheduler is not None:
                     self.scheduler.set_monitor(None)
                 if exc_val is not None and not isinstance(exc_val, RewindAbortError) and exc_tb is not None:
@@ -1052,24 +1100,36 @@ class RewindSession:
                     )
                     self._apply_completion_metadata(self.result, exc_val=exc_val)
         finally:
-            if self._gc_was_enabled:
-                self._gc_was_enabled = False
-                gc.enable()
-            with _ACTIVE_SESSION_LOCK:
-                if _ACTIVE_SESSION_STACK and _ACTIVE_SESSION_STACK[-1] is self:
-                    _ACTIVE_SESSION_STACK.pop()
-                elif self in _ACTIVE_SESSION_STACK:
-                    _ACTIVE_SESSION_STACK.remove(self)
-            self._restore_sota_config()
-            self._restore_chaos_controllers()
-            if self._tz_state is not None:
-                had_tz, prev_tz = self._tz_state
-                self._tz_state = None
-                restore_session_timezone(had_tz, prev_tz)
+            try:
+                try:
+                    try:
+                        if self._gc_was_enabled:
+                            self._gc_was_enabled = False
+                            gc.enable()
+                    finally:
+                        with _ACTIVE_SESSION_LOCK:
+                            if _ACTIVE_SESSION_STACK and _ACTIVE_SESSION_STACK[-1] is self:
+                                _ACTIVE_SESSION_STACK.pop()
+                            elif self in _ACTIVE_SESSION_STACK:
+                                _ACTIVE_SESSION_STACK.remove(self)
+                finally:
+                    self._restore_sota_config(
+                        skip_wire_validation=(exc_val is not None or replay_validated)
+                    )
+            finally:
+                try:
+                    self._restore_chaos_controllers()
+                finally:
+                    if self._tz_state is not None:
+                        had_tz, prev_tz = self._tz_state
+                        self._tz_state = None
+                        restore_session_timezone(had_tz, prev_tz)
         if leak_exc is not None and orig_exc is None and not self.suppress_exceptions:
             raise leak_exc
         if static_exc is not None and orig_exc is None and not self.suppress_exceptions:
             raise static_exc
+        if replay_exc is not None and orig_exc is None and not self.suppress_exceptions:
+            raise replay_exc
         if exc_val is not None:
             if isinstance(exc_val, RewindAbortError) or self.suppress_exceptions:
                 return True

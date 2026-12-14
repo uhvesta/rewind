@@ -979,9 +979,58 @@ fn dotted(internal: &str) -> String {
     internal.replace('/', ".")
 }
 
+fn resolve_static_field<'a>(
+    owner: &'a str,
+    name: &str,
+    desc: &str,
+    super_of: &'a BTreeMap<String, Option<String>>,
+    interfaces_of: &'a BTreeMap<String, Vec<String>>,
+    index_fields: &'a BTreeMap<(String, String, String), FieldFacts>,
+) -> (&'a str, Option<&'a FieldFacts>) {
+    let mut visited_classes = BTreeSet::new();
+    let mut cur = Some(owner);
+    while let Some(cls) = cur {
+        if !visited_classes.insert(cls) {
+            break;
+        }
+        if let Some(ff) =
+            index_fields.get(&(cls.to_string(), name.to_string(), desc.to_string()))
+        {
+            return (cls, Some(ff));
+        }
+        let mut iface_visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        if let Some(ifaces) = interfaces_of.get(cls) {
+            for iface in ifaces {
+                if iface_visited.insert(iface.as_str()) {
+                    queue.push_back(iface.as_str());
+                }
+            }
+        }
+        while let Some(iface) = queue.pop_front() {
+            if let Some(ff) =
+                index_fields.get(&(iface.to_string(), name.to_string(), desc.to_string()))
+            {
+                return (iface, Some(ff));
+            }
+            if let Some(parents) = interfaces_of.get(iface) {
+                for p in parents {
+                    if iface_visited.insert(p.as_str()) {
+                        queue.push_back(p.as_str());
+                    }
+                }
+            }
+        }
+        cur = super_of.get(cls).and_then(|s| s.as_deref());
+    }
+    (owner, None)
+}
+
 fn compute_facts(
     cv: &ClassView<'_>,
-    index_fields: &BTreeMap<(String, String), FieldFacts>,
+    index_fields: &BTreeMap<(String, String, String), FieldFacts>,
+    super_of: &BTreeMap<String, Option<String>>,
+    interfaces_of: &BTreeMap<String, Vec<String>>,
     is_project: &dyn Fn(&str) -> bool,
 ) -> ClassFacts {
     let mut facts = ClassFacts {
@@ -1038,8 +1087,15 @@ fn compute_facts(
                     if !is_project(&*mr.owner) {
                         continue;
                     }
-                    let key = format!("{}.{}", dotted(&mr.owner), mr.name);
-                    let field = index_fields.get(&(mr.owner.to_string(), mr.name.to_string()));
+                    let (decl_owner, field) = resolve_static_field(
+                        &mr.owner,
+                        &mr.name,
+                        &mr.descriptor,
+                        super_of,
+                        interfaces_of,
+                        index_fields,
+                    );
+                    let key = format!("{}.{}", dotted(decl_owner), mr.name);
                     let is_final = field.map(|f| f.is_final).unwrap_or(false);
                     let desc = field
                         .map(|f| f.descriptor.as_str())
@@ -1144,7 +1200,7 @@ impl ClassFactsTable {
                     for f in &cv.fields {
                         if (f.access_flags & ACC_STATIC) != 0 {
                             fields.insert(
-                                (name.clone(), f.name.to_string()),
+                                (name.clone(), f.name.to_string(), f.descriptor.to_string()),
                                 FieldFacts {
                                     is_final: (f.access_flags & ACC_FINAL) != 0,
                                     descriptor: f.descriptor.to_string(),
@@ -1160,12 +1216,24 @@ impl ClassFactsTable {
             }
         }
         let is_project = |n: &str| index.contains(n);
+        let mut super_of: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut interfaces_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, cv) in &views {
+            super_of.insert(name.clone(), cv.super_class.as_ref().map(|s| s.to_string()));
+            interfaces_of.insert(
+                name.clone(),
+                cv.interfaces.iter().map(|i| i.to_string()).collect(),
+            );
+        }
         let mut parsed = BTreeMap::new();
         let mut facts = BTreeMap::new();
         let mut subtypes: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (name, cv) in &views {
             parsed.insert(name.clone(), parse_summary(cv));
-            facts.insert(name.clone(), compute_facts(cv, &fields, &is_project));
+            facts.insert(
+                name.clone(),
+                compute_facts(cv, &fields, &super_of, &interfaces_of, &is_project),
+            );
             if let Some(sup) = cv.super_class.as_ref() {
                 if sup.as_ref() != name.as_str() && is_project(sup.as_ref()) {
                     subtypes.entry(sup.to_string()).or_default().push(name.clone());
@@ -2465,5 +2533,112 @@ mod tests {
             "inherited interface default test risk must be profiled: {:?}",
             c.profile.risk
         );
+    }
+
+    #[test]
+    fn j_stat_10_resolves_inherited_static_fields_to_declaring_class_with_descriptor() {
+        // Base declares `static int state`, `static final int CONST`, and `static int overloaded`.
+        let mut base = ClassBuilder::new("fx/BaseState");
+        base.add_field(ACC_PUBLIC | ACC_STATIC, "state", "I");
+        base.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "CONST", "I");
+        base.add_field(ACC_PUBLIC | ACC_STATIC, "overloaded", "I");
+
+        // Sub extends Base: does NOT redeclare `state` or `CONST`, but declares `static String overloaded`.
+        let mut sub = ClassBuilder::new("fx/SubState");
+        sub.super_class(Some("fx/BaseState"));
+        sub.add_field(ACC_PUBLIC | ACC_STATIC, "overloaded", "Ljava/lang/String;");
+
+        // WriterTest writes SubState.state = 1 (resolved via SubState in CP).
+        let mut writer = ClassBuilder::new("fx/SubWriterTest");
+        let w_state = writer.add_fieldref("fx/SubState", "state", "I");
+        let w_code = vec![0x04, 0xb3, (w_state >> 8) as u8, w_state as u8, 0xb1]; // iconst_1; putstatic; return
+        add_annotated_test_method(
+            &mut writer,
+            "mutatesViaSub",
+            "Lorg/junit/jupiter/api/Test;",
+            w_code,
+        );
+
+        // ReaderTest reads BaseState.state (and BaseState.overloaded:I via SubState).
+        let mut reader = ClassBuilder::new("fx/BaseReaderTest");
+        let r_state = reader.add_fieldref("fx/BaseState", "state", "I");
+        let r_over_i = reader.add_fieldref("fx/SubState", "overloaded", "I");
+        let r_over_s = reader.add_fieldref("fx/SubState", "overloaded", "Ljava/lang/String;");
+        let mut r_code = Vec::new();
+        r_code.extend_from_slice(&op_u16(0xb2, r_state));
+        r_code.push(0x57); // pop
+        r_code.extend_from_slice(&op_u16(0xb2, r_over_i));
+        r_code.push(0x57); // pop
+        r_code.extend_from_slice(&op_u16(0xb2, r_over_s));
+        r_code.push(0x57); // pop
+        r_code.push(0xb1); // return
+        add_annotated_test_method(
+            &mut reader,
+            "readsViaBase",
+            "Lorg/junit/jupiter/api/Test;",
+            r_code,
+        );
+
+        // ConstReaderTest reads SubState.CONST (inherited static final int -> must NOT count as mutable read).
+        let mut const_reader = ClassBuilder::new("fx/SubConstReaderTest");
+        let c_const = const_reader.add_fieldref("fx/SubState", "CONST", "I");
+        let mut c_code = Vec::new();
+        c_code.extend_from_slice(&op_u16(0xb2, c_const));
+        c_code.push(0x57);
+        c_code.push(0xb1);
+        add_annotated_test_method(
+            &mut const_reader,
+            "readsConstViaSub",
+            "Lorg/junit/jupiter/api/Test;",
+            c_code,
+        );
+
+        let mut idx = ClassIndex::default();
+        idx.insert_bytes("", base.build());
+        idx.insert_bytes("", sub.build());
+        idx.insert_bytes("", writer.build());
+        idx.insert_bytes("", reader.build());
+        idx.insert_bytes("", const_reader.build());
+
+        let table = ClassFactsTable::build(&idx);
+        let names: BTreeSet<String> = idx.class_names().cloned().collect();
+        let classes = enumerate_test_classes(&table, &names, "m");
+        let by_name: BTreeMap<&str, &TestClassInfo> =
+            classes.iter().map(|c| (c.class_name.as_str(), c)).collect();
+
+        let w = by_name["fx.SubWriterTest"];
+        let r = by_name["fx.BaseReaderTest"];
+        let cr = by_name["fx.SubConstReaderTest"];
+
+        assert_eq!(
+            w.profile.static_written_keys,
+            BTreeSet::from(["fx.BaseState.state".to_string()])
+        );
+        assert!(r.profile.static_read_keys.contains("fx.BaseState.state"));
+        assert!(r
+            .profile
+            .static_read_keys
+            .contains("fx.BaseState.overloaded"));
+        assert!(r.profile.static_read_keys.contains("fx.SubState.overloaded"));
+        assert_eq!(cr.profile.risk.static_reads, 0);
+        assert!(cr.profile.static_read_keys.is_empty());
+
+        let prune = prune_pure_tests(&[w.profile.clone(), r.profile.clone(), cr.profile.clone()]);
+        assert_eq!(
+            prune.pruned_pure_tests,
+            vec!["fx.SubConstReaderTest".to_string()]
+        );
+        assert!(
+            prune
+                .retained_for_order_pollution
+                .contains(&"fx.BaseReaderTest".to_string()),
+            "victim reading BaseState.state must not be pruned when writer mutates SubState.state: {:?}",
+            prune
+        );
+        assert!(prune.pollution_edges.iter().any(|e| {
+            e.writer_test == "fx.SubWriterTest"
+                && e.reader_test == "fx.BaseReaderTest"
+                && e.resource_key == "fx.BaseState.state"
+        }));
     }
 }

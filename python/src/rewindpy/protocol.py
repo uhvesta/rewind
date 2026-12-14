@@ -60,12 +60,12 @@ def decode_uleb128(buf: bytes | memoryview, offset: int) -> tuple[int, int]:
     while pos < length:
         byte = buf[pos]
         pos += 1
+        if shift == 63 and byte > 0x01:
+            raise ValueError("ULEB128 overflow (>64 bits)")
         result |= (byte & 0x7F) << shift
         if not (byte & 0x80):
             return result, pos
         shift += 7
-        if shift > 63:
-            raise ValueError("ULEB128 overflow (>64 bits)")
     raise EOFError("Truncated ULEB128 varint")
 
 

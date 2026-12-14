@@ -17,6 +17,7 @@ import org.gradle.tooling.events.task.TaskFinishEvent
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.TreeMap
@@ -40,6 +41,7 @@ abstract class RewindTaskOrderService :
         val forceTaskOrder: Property<String>
         val projectDirPath: Property<String>
         val controlFilePath: Property<String>
+        val controlFileExplicit: Property<Boolean>
         val maxWorkers: Property<Int>
         val controlTimeoutMs: Property<Long>
         /** Per-build key of the `rewind.cleanStaleOutputs` count recorded by [RewindStaleOutputCleaner]. */
@@ -48,9 +50,11 @@ abstract class RewindTaskOrderService :
         val strictCleanStaleOutputs: Property<Boolean>
         val strictOrdering: Property<Boolean>
         val taskOrderControlRequested: Property<Boolean>
+        val plannedTaskPaths: ListProperty<String>
         val plannedTaskOrder: ListProperty<String>
         val plannedOrderComputed: Property<Boolean>
         val unresolvedOrderTokens: ListProperty<String>
+        val rejectedOrderConstraints: ListProperty<String>
     }
 
     private val executedOrder = ArrayList<String>()
@@ -62,6 +66,7 @@ abstract class RewindTaskOrderService :
     private val gateLock = ReentrantLock()
     private val gateCond = gateLock.newCondition()
     private var controlLoaded = false
+    private var plannedLoadedFromParams = false
     private var activeControl: ActiveTaskOrderControl? = null
     private var activeOrder: List<String> = emptyList()
     private val activeRankByPath = HashMap<String, Int>()
@@ -78,20 +83,54 @@ abstract class RewindTaskOrderService :
 
     fun registerPlannedTasks(taskPaths: Collection<String>) {
         gateLock.withLock {
+            plannedLoadedFromParams = true
             plannedTasks.clear()
             plannedTasks.addAll(taskPaths)
+            if (controlLoaded) {
+                controlLoaded = false
+                activeControl = null
+                activeOrder = emptyList()
+                activeRankByPath.clear()
+                controlResolutionError = null
+            }
             gateCond.signalAll()
         }
     }
 
+    private fun ensurePlannedLoadedLocked() {
+        if (plannedLoadedFromParams) return
+        plannedLoadedFromParams = true
+        if (plannedTasks.isNotEmpty()) return
+        val paramPaths = parameters.plannedTaskPaths.getOrElse(emptyList())
+        if (paramPaths.isEmpty()) return
+        plannedTasks.addAll(paramPaths)
+    }
+
     private fun ensureControlLoadedLocked() {
+        ensurePlannedLoadedLocked()
         if (controlLoaded) return
         controlLoaded = true
         val projPath = parameters.projectDirPath.orNull?.trim()?.takeIf { it.isNotEmpty() }
         val overridePath = parameters.controlFilePath.orNull?.trim()?.takeIf { it.isNotEmpty() }
-        if (projPath == null && overridePath == null) return
+        val explicitControl = parameters.controlFileExplicit.getOrElse(false)
+        if (projPath == null && overridePath == null) {
+            if (explicitControl) {
+                controlResolutionError = "missing_control_file"
+                notEnforcedReason = notEnforcedReason ?: "missing_control_file"
+                recordViolationLocked("controlFile", "explicitly requested control file path is missing")
+            }
+            return
+        }
         val baseDir = File(projPath ?: ".")
-        val loaded = runCatching { readActiveTaskOrderControl(baseDir, overridePath) }.getOrNull() ?: return
+        val outcome = readActiveTaskOrderControlOutcome(baseDir, overridePath, explicitControl)
+        if (outcome.error != null) {
+            controlResolutionError = outcome.error
+            notEnforcedReason = notEnforcedReason ?: outcome.error
+            recordViolationLocked("controlFile", outcome.detail ?: outcome.error)
+            activeOrder = emptyList()
+            return
+        }
+        val loaded = outcome.control ?: return
         activeControl = loaded
         val resolution = resolveConfiguredOrder(
             orderedTokens = loaded.taskOrder,
@@ -134,7 +173,11 @@ abstract class RewindTaskOrderService :
     fun shouldFailOnCleanViolation(): Boolean = parameters.strictCleanStaleOutputs.getOrElse(false)
 
     fun isOrderEnforced(): Boolean = gateLock.withLock {
-        orderEnforced && notEnforcedReason == null && orderViolations.isEmpty()
+        orderEnforced &&
+            notEnforcedReason == null &&
+            controlResolutionError == null &&
+            orderViolations.isEmpty() &&
+            parameters.rejectedOrderConstraints.getOrElse(emptyList()).isEmpty()
     }
 
     fun recordedViolations(): List<String> = gateLock.withLock {
@@ -143,6 +186,7 @@ abstract class RewindTaskOrderService :
 
     fun awaitTurn(taskPath: String): Boolean {
         gateLock.withLock {
+            ensurePlannedLoadedLocked()
             ensureControlLoadedLocked()
             val cleanToken = parameters.cleanedStaleOutputsToken.orNull?.trim()?.takeIf { it.isNotEmpty() }
             val cleanUnperformed = cleanToken?.let { RewindStaleOutputCleaner.peekUnperformedReason(it) }
@@ -154,8 +198,28 @@ abstract class RewindTaskOrderService :
                 )
                 return false
             }
+            val cleanIncomplete = cleanToken?.let { RewindStaleOutputCleaner.peekIncompleteReason(it) }
+            if (cleanIncomplete != null) {
+                notEnforcedReason = notEnforcedReason ?: "clean_stale_outputs_incomplete:$cleanIncomplete"
+                recordViolationLocked(
+                    taskPath,
+                    "cleanStaleOutputs incomplete: $cleanIncomplete"
+                )
+                return false
+            }
             if (controlResolutionError != null) {
                 recordViolationLocked(taskPath, "control order resolution failed: $controlResolutionError")
+                return false
+            }
+            val rejectedConstraints = parameters.rejectedOrderConstraints.getOrElse(emptyList())
+            if (rejectedConstraints.isNotEmpty()) {
+                notEnforcedReason = notEnforcedReason ?: "conflicting_forced_task_order"
+                for (constraint in rejectedConstraints) {
+                    recordViolationLocked(
+                        "forcedOrderConstraint:$constraint",
+                        "rejected forced-order constraint contradicting hard task dependency: $constraint"
+                    )
+                }
                 return false
             }
             val unresolved = parameters.unresolvedOrderTokens.getOrElse(emptyList())
@@ -329,6 +393,25 @@ abstract class RewindTaskOrderService :
             val sourcePath: String? = null
         )
 
+        internal data class ControlLoadOutcome(
+            val control: ActiveTaskOrderControl? = null,
+            val error: String? = null,
+            val detail: String? = null
+        )
+
+        internal data class ForcedOrderConstraintRejection(
+            val earlierTask: String,
+            val laterTask: String,
+            val reason: String
+        ) {
+            fun format(): String = "$earlierTask -> $laterTask ($reason)"
+        }
+
+        internal data class ReorderedTaskOrderResult(
+            val orderedPaths: List<String>,
+            val rejectedConstraints: List<ForcedOrderConstraintRejection> = emptyList()
+        )
+
         internal data class ResolvedTaskOrderSpec(
             val resolvedOrder: List<String>,
             val unresolvedTokens: List<String>,
@@ -456,9 +539,104 @@ abstract class RewindTaskOrderService :
                 }
                 val strBytes = ByteArray(len)
                 buf.get(strBytes)
-                tasks.add(String(strBytes, StandardCharsets.UTF_8))
+                tasks.add(decodeStrictUtf8(strBytes))
+            }
+            if (buf.hasRemaining()) {
+                throw IllegalArgumentException(
+                    "Unexpected trailing ${buf.remaining()} byte(s) in active task order binary"
+                )
             }
             return ActiveTaskOrderControl(seed = seed, taskOrder = tasks)
+        }
+
+        internal fun decodeStrictUtf8(bytes: ByteArray): String {
+            val decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            return decoder.decode(ByteBuffer.wrap(bytes)).toString()
+        }
+
+        internal fun readActiveTaskOrderControlOutcome(
+            projectDir: File,
+            overridePath: String? = null,
+            explicitControlRequested: Boolean = false
+        ): ControlLoadOutcome {
+            val explicitFile = overridePath
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { raw ->
+                    val f = File(raw)
+                    if (f.isAbsolute || f.isFile) f else File(projectDir, raw)
+                }
+            if (explicitFile != null) {
+                if (!explicitFile.isFile) {
+                    return ControlLoadOutcome(
+                        error = "missing_control_file",
+                        detail = "explicitly requested control file does not exist: ${explicitFile.absolutePath}"
+                    )
+                }
+                if (explicitFile.length() == 0L) {
+                    return ControlLoadOutcome(
+                        error = "empty_control_file",
+                        detail = "explicitly requested control file is empty: ${explicitFile.absolutePath}"
+                    )
+                }
+                return runCatching { decodeControlFile(explicitFile) }.fold(
+                    onSuccess = { ControlLoadOutcome(control = it) },
+                    onFailure = { ex ->
+                        ControlLoadOutcome(
+                            error = "invalid_control_file",
+                            detail = "malformed or unsupported control file '${explicitFile.absolutePath}': " +
+                                (ex.message ?: ex.javaClass.simpleName)
+                        )
+                    }
+                )
+            }
+            if (explicitControlRequested) {
+                return ControlLoadOutcome(
+                    error = "missing_control_file",
+                    detail = "controlFileExplicit set without controlFilePath"
+                )
+            }
+            val binFile = File(projectDir, ACTIVE_TASK_ORDER_BIN_REL)
+            if (binFile.exists()) {
+                if (!binFile.isFile || binFile.length() == 0L) {
+                    return ControlLoadOutcome(
+                        error = "empty_control_file",
+                        detail = "control file is empty or unreadable: ${binFile.absolutePath}"
+                    )
+                }
+                return runCatching { decodeControlFile(binFile) }.fold(
+                    onSuccess = { ControlLoadOutcome(control = it) },
+                    onFailure = { ex ->
+                        ControlLoadOutcome(
+                            error = "invalid_control_file",
+                            detail = "malformed or unsupported control file '${binFile.absolutePath}': " +
+                                (ex.message ?: ex.javaClass.simpleName)
+                        )
+                    }
+                )
+            }
+            val jsonFile = File(projectDir, ACTIVE_TASK_ORDER_JSON_REL)
+            if (jsonFile.exists()) {
+                if (!jsonFile.isFile || jsonFile.length() == 0L) {
+                    return ControlLoadOutcome(
+                        error = "empty_control_file",
+                        detail = "control file is empty or unreadable: ${jsonFile.absolutePath}"
+                    )
+                }
+                return runCatching { decodeControlFile(jsonFile) }.fold(
+                    onSuccess = { ControlLoadOutcome(control = it) },
+                    onFailure = { ex ->
+                        ControlLoadOutcome(
+                            error = "invalid_control_file",
+                            detail = "malformed or unsupported control file '${jsonFile.absolutePath}': " +
+                                (ex.message ?: ex.javaClass.simpleName)
+                        )
+                    }
+                )
+            }
+            return ControlLoadOutcome()
         }
 
         internal fun readActiveTaskOrderControl(
@@ -486,32 +664,58 @@ abstract class RewindTaskOrderService :
             return null
         }
 
-        private fun decodeControlFile(file: File): ActiveTaskOrderControl {
-            val bytes = file.readBytes()
-            val hasMagic = bytes.size >= 8 &&
-                String(bytes, 0, 8, StandardCharsets.US_ASCII) == ACTIVE_TASK_ORDER_MAGIC
-            if (hasMagic || file.name.endsWith(".bin", ignoreCase = true)) {
-                return decodeActiveTaskOrderBin(bytes).copy(sourcePath = file.absolutePath)
+        internal fun decodeJsonControlMap(text: String): ActiveTaskOrderControl {
+            val parsed = RewindJson.parse(text)
+            val obj = parsed as? Map<*, *>
+                ?: throw IllegalArgumentException("Active task order JSON root must be an object")
+            val rawSeed = obj["seed"]
+            if (rawSeed != null && rawSeed !is Number) {
+                throw IllegalArgumentException("Invalid 'seed' in active task order JSON")
             }
-            val obj = RewindJson.asObject(RewindJson.parse(String(bytes, StandardCharsets.UTF_8)))
-            val seed = RewindJson.asLong(obj["seed"], 0L)
-            val order = if (obj.containsKey("order")) {
-                RewindJson.asStringList(obj["order"])
+            val seed = (rawSeed as? Number)?.toLong() ?: 0L
+            val rawOrder = if (obj.containsKey("order")) obj["order"] else obj["taskOrder"]
+            val order = if (rawOrder != null) {
+                val list = rawOrder as? List<*>
+                    ?: throw IllegalArgumentException("Invalid 'order' array in active task order JSON")
+                list.map { item ->
+                    item as? String
+                        ?: throw IllegalArgumentException("Non-string task entry in active task order JSON")
+                }
             } else {
-                RewindJson.asStringList(obj["taskOrder"])
+                emptyList()
             }
-            val swapList = RewindJson.asStringList(obj["swapPair"])
-            val swapPair = if (swapList.size == 2 && swapList[0] != swapList[1]) {
-                swapList[0] to swapList[1]
+            val rawSwap = obj["swapPair"]
+            val swapPair = if (rawSwap != null) {
+                val list = rawSwap as? List<*>
+                    ?: throw IllegalArgumentException("Invalid 'swapPair' array in active task order JSON")
+                if (list.size != 2 || list.any { it !is String || it.isBlank() } || list[0] == list[1]) {
+                    throw IllegalArgumentException("Invalid 'swapPair' entries in active task order JSON")
+                }
+                (list[0] as String) to (list[1] as String)
             } else {
                 null
             }
             return ActiveTaskOrderControl(
                 seed = seed,
                 taskOrder = order,
-                swapPair = swapPair,
-                sourcePath = file.absolutePath
+                swapPair = swapPair
             )
+        }
+
+        private fun decodeControlFile(file: File): ActiveTaskOrderControl {
+            val bytes = file.readBytes()
+            if (bytes.isEmpty()) {
+                throw IllegalArgumentException("Active task order control file is empty: ${file.absolutePath}")
+            }
+            val hasRwtoPrefix = bytes.size >= 4 &&
+                bytes[0] == 'R'.code.toByte() &&
+                bytes[1] == 'W'.code.toByte() &&
+                bytes[2] == 'T'.code.toByte() &&
+                bytes[3] == 'O'.code.toByte()
+            if (hasRwtoPrefix || file.name.endsWith(".bin", ignoreCase = true)) {
+                return decodeActiveTaskOrderBin(bytes).copy(sourcePath = file.absolutePath)
+            }
+            return decodeJsonControlMap(decodeStrictUtf8(bytes)).copy(sourcePath = file.absolutePath)
         }
 
         internal fun formatTaskOrderEntry(taskPath: String, resultClassSimpleName: String): String {
@@ -761,11 +965,17 @@ abstract class RewindTaskOrderService :
             baseOrder: List<String>,
             forcedOrder: List<String>,
             predecessors: Map<String, Set<String>>
-        ): List<String> {
-            if (baseOrder.size <= 1) return baseOrder
+        ): List<String> = reorderWithForceTaskOrderDetailed(baseOrder, forcedOrder, predecessors).orderedPaths
+
+        internal fun reorderWithForceTaskOrderDetailed(
+            baseOrder: List<String>,
+            forcedOrder: List<String>,
+            predecessors: Map<String, Set<String>>
+        ): ReorderedTaskOrderResult {
+            if (baseOrder.size <= 1) return ReorderedTaskOrderResult(baseOrder)
             val baseSet = baseOrder.toHashSet()
             val effectiveForced = forcedOrder.filter { it in baseSet }.distinct()
-            if (effectiveForced.size <= 1) return baseOrder
+            if (effectiveForced.size <= 1) return ReorderedTaskOrderResult(baseOrder)
 
             val augPredecessors = HashMap<String, MutableSet<String>>(baseOrder.size)
             for (t in baseOrder) {
@@ -785,12 +995,23 @@ abstract class RewindTaskOrderService :
                 }
                 augPredecessors[t] = predsInBase
             }
+            val hardPredecessors = augPredecessors.mapValues { it.value.toSet() }
+            val rejectedConstraints = ArrayList<ForcedOrderConstraintRejection>()
 
             for (i in 0 until effectiveForced.size - 1) {
                 val u = effectiveForced[i]
                 val v = effectiveForced[i + 1]
-                if (u != v && !reachesTask(augPredecessors, u, v)) {
-                    augPredecessors.getValue(v).add(u)
+                if (u != v) {
+                    if (!reachesTask(augPredecessors, u, v)) {
+                        augPredecessors.getValue(v).add(u)
+                    } else {
+                        val reason = if (reachesTask(hardPredecessors, u, v)) {
+                            "contradicts hard task dependency ($v -> ... -> $u)"
+                        } else {
+                            "contradicts prior constraint/dependency ($v -> ... -> $u)"
+                        }
+                        rejectedConstraints.add(ForcedOrderConstraintRejection(u, v, reason))
+                    }
                 }
             }
 
@@ -838,7 +1059,7 @@ abstract class RewindTaskOrderService :
                     }
                 }
             }
-            return result
+            return ReorderedTaskOrderResult(result, rejectedConstraints)
         }
 
         internal fun reorderWithSwapTaskPair(
@@ -846,13 +1067,20 @@ abstract class RewindTaskOrderService :
             firstTask: String,
             secondTask: String,
             predecessors: Map<String, Set<String>>
-        ): List<String> {
-            if (firstTask == secondTask) return baseOrder
+        ): List<String> = reorderWithSwapTaskPairDetailed(baseOrder, firstTask, secondTask, predecessors).orderedPaths
+
+        internal fun reorderWithSwapTaskPairDetailed(
+            baseOrder: List<String>,
+            firstTask: String,
+            secondTask: String,
+            predecessors: Map<String, Set<String>>
+        ): ReorderedTaskOrderResult {
+            if (firstTask == secondTask) return ReorderedTaskOrderResult(baseOrder)
             val idxFirst = baseOrder.indexOf(firstTask)
             val idxSecond = baseOrder.indexOf(secondTask)
-            if (idxFirst < 0 || idxSecond < 0) return baseOrder
+            if (idxFirst < 0 || idxSecond < 0) return ReorderedTaskOrderResult(baseOrder)
             if (reachesTask(predecessors, firstTask, secondTask)) {
-                return reorderWithForceTaskOrder(baseOrder, listOf(firstTask, secondTask), predecessors)
+                return reorderWithForceTaskOrderDetailed(baseOrder, listOf(firstTask, secondTask), predecessors)
             }
 
             val others = baseOrder.filter { it != firstTask && it != secondTask }
@@ -866,7 +1094,7 @@ abstract class RewindTaskOrderService :
             val maxSlotRaw = others.indexOfFirst { it in descendantsOfPair }
             val maxSlot = if (maxSlotRaw < 0) others.size else maxSlotRaw
             if (minSlot > maxSlot) {
-                return reorderWithForceTaskOrder(baseOrder, listOf(firstTask, secondTask), predecessors)
+                return reorderWithForceTaskOrderDetailed(baseOrder, listOf(firstTask, secondTask), predecessors)
             }
 
             val preferredSlot = minOf(idxFirst, idxSecond).coerceIn(minSlot, maxSlot)
@@ -875,7 +1103,7 @@ abstract class RewindTaskOrderService :
             out.add(firstTask)
             out.add(secondTask)
             out.addAll(others.subList(preferredSlot, others.size))
-            return out
+            return ReorderedTaskOrderResult(out)
         }
 
         /**
@@ -907,15 +1135,21 @@ abstract class RewindTaskOrderService :
 
     override fun close() {
         val ctrl: ActiveTaskOrderControl?
+        val resolvedActiveOrder: List<String>
+        val ctrlResError: String?
         val recordedViolations: List<String>
         val recordedEnforced: Boolean
         val recordedReason: String?
         val observedPaths: List<String>
         val executedSnapshot: List<String>
         gateLock.withLock {
+            ensurePlannedLoadedLocked()
+            ensureControlLoadedLocked()
             closed.set(true)
             gateCond.signalAll()
             ctrl = activeControl
+            resolvedActiveOrder = activeOrder.toList()
+            ctrlResError = controlResolutionError
             recordedViolations = orderViolations.toList()
             recordedEnforced = orderEnforced
             recordedReason = notEnforcedReason
@@ -932,10 +1166,11 @@ abstract class RewindTaskOrderService :
         val cleanToken = parameters.cleanedStaleOutputsToken.orNull?.trim()?.takeIf { it.isNotEmpty() }
         val cleanedCount = cleanToken?.let { RewindStaleOutputCleaner.takeCleanedCount(it) }
         val cleanUnperformedReason = cleanToken?.let { RewindStaleOutputCleaner.takeUnperformedReason(it) }
+        val cleanIncompleteReason = cleanToken?.let { RewindStaleOutputCleaner.takeIncompleteReason(it) }
         val cleanExpected = parameters.cleanStaleOutputsExpected.getOrElse(false)
         val effectiveCleanUnperformed = when {
             cleanUnperformedReason != null -> cleanUnperformedReason
-            cleanExpected && cleanedCount == null -> "cleanup_not_executed"
+            cleanExpected && cleanIncompleteReason == null && cleanedCount == null -> "cleanup_not_executed"
             else -> null
         }
 
@@ -947,6 +1182,26 @@ abstract class RewindTaskOrderService :
             finalEnforced = false
             finalReason = finalReason ?: "clean_stale_outputs_unperformed:$effectiveCleanUnperformed"
             allViolations.add("cleanStaleOutputs: unperformed ($effectiveCleanUnperformed)")
+        } else if (cleanIncompleteReason != null) {
+            finalEnforced = false
+            finalReason = finalReason ?: "clean_stale_outputs_incomplete:$cleanIncompleteReason"
+            allViolations.add("cleanStaleOutputs: incomplete ($cleanIncompleteReason)")
+        }
+
+        if (ctrlResError != null) {
+            finalEnforced = false
+            finalReason = finalReason ?: ctrlResError
+        }
+
+        val rejectedConstraints = parameters.rejectedOrderConstraints.getOrElse(emptyList())
+        if (rejectedConstraints.isNotEmpty()) {
+            finalEnforced = false
+            finalReason = finalReason ?: "conflicting_forced_task_order"
+            for (c in rejectedConstraints) {
+                allViolations.add(
+                    "forcedOrderConstraint: rejected forced-order constraint contradicting hard task dependency: $c"
+                )
+            }
         }
 
         val unresolvedTokens = parameters.unresolvedOrderTokens.getOrElse(emptyList())
@@ -966,6 +1221,7 @@ abstract class RewindTaskOrderService :
         }
 
         val expectedOrder = when {
+            resolvedActiveOrder.isNotEmpty() -> resolvedActiveOrder
             ctrl != null && ctrl.taskOrder.isNotEmpty() -> ctrl.taskOrder
             plannedComputed && plannedOrder.isNotEmpty() -> plannedOrder
             else -> emptyList()
@@ -1000,13 +1256,17 @@ abstract class RewindTaskOrderService :
             if (effectiveCleanUnperformed != null) {
                 add("# rewind cleanedStaleOutputs=unperformed")
                 add("# rewind cleanStaleOutputsUnperformed=$effectiveCleanUnperformed")
+            } else if (cleanIncompleteReason != null) {
+                add("# rewind cleanedStaleOutputs=incomplete")
+                add("# rewind cleanStaleOutputsIncomplete=$cleanIncompleteReason")
             } else if (cleanedCount != null) {
                 add("# rewind cleanedStaleOutputs=$cleanedCount")
             }
             if (ctrl != null) {
                 ctrl.sourcePath?.let { add("# rewind activeTaskOrderSource=$it") }
-                if (ctrl.taskOrder.isNotEmpty()) {
-                    add("# rewind activeTaskOrder=${ctrl.taskOrder.joinToString(",")}")
+                val activeDisplay = resolvedActiveOrder.ifEmpty { ctrl.taskOrder }
+                if (activeDisplay.isNotEmpty()) {
+                    add("# rewind activeTaskOrder=${activeDisplay.joinToString(",")}")
                 }
             } else if (plannedOrder.isNotEmpty()) {
                 add("# rewind seededTaskOrder=${plannedOrder.joinToString(",")}")

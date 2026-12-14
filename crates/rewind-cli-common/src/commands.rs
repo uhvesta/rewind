@@ -12,9 +12,9 @@ use rewind_core::exhaustive::{execute_exhaustive_check, ExhaustiveConfig, Exhaus
 use rewind_core::fork_sweep::{execute_fork_sweep, ForkSweepConfig, ForkSweepResult};
 use rewind_core::guided::{execute_guided_check, GuidedReport};
 use rewind_core::runner::{
-    execute_check_batch_report, execute_single_run, find_prior_failing_runs, write_junit_xml,
-    CheckBatchProvenance, CheckBatchResult, RunMode, RunRequest,
-    WorkerAdapter, DETERMINISTIC_PORTFOLIO,
+    execute_check_batch_report, execute_single_run, find_prior_failing_runs,
+    resolve_fork_parent_steps, validate_fork_from_step, write_junit_xml, CheckBatchProvenance,
+    CheckBatchResult, RunMode, RunRequest, WorkerAdapter, DETERMINISTIC_PORTFOLIO,
 };
 use rewind_core::schema::{
     classify_outcome, CanonicalEvent, EventKind, OutcomeBreakdown, OutcomeClass,
@@ -1625,7 +1625,13 @@ pub fn execute_replay_with_backend(
         } else {
             parent.locale.clone()
         },
-        perturbations: parent.perturbations.clone(),
+        perturbations: {
+            let mut p = parent.perturbations.clone();
+            if p.clock_epoch_ms.is_none() {
+                p.clock_epoch_ms = policy.clock_epoch_ms;
+            }
+            p
+        },
         pct_horizon: policy.pct_horizon,
         conflict_sites: policy.conflict_sites,
         first_concurrent_step: policy.first_concurrent_step,
@@ -1788,6 +1794,20 @@ fn write_replay_output(
     flush_ignoring_broken_pipe(out)
 }
 
+/// Compute CLI exit code for `fork`:
+/// - `2` for `RunStatus::Divergence`
+/// - `0` ONLY for `OutcomeClass::TargetPass`
+/// - `1` for failures, `TargetNotReached`, instrumentation aborts, environment/harness errors, or step budget exhaustion.
+pub fn fork_exit_code(rec: &RunRecord) -> i32 {
+    if rec.status == RunStatus::Divergence {
+        2
+    } else if classify_outcome(rec) == OutcomeClass::TargetPass {
+        0
+    } else {
+        1
+    }
+}
+
 pub fn execute_fork_with_backend(
     args: &ForkArgs,
     backend: &dyn CliBackend,
@@ -1796,13 +1816,8 @@ pub fn execute_fork_with_backend(
     parent_dir: PathBuf,
     from_step: u64,
 ) -> Result<ForkOutcome> {
-    if parent.steps > 0 && from_step > parent.steps {
-        anyhow::bail!(
-            "fork step {from_step} exceeds parent run {}'s total steps ({})",
-            parent.run_id,
-            parent.steps
-        );
-    }
+    let total_steps = resolve_fork_parent_steps(Some(parent), &parent_dir).unwrap_or(parent.steps);
+    validate_fork_from_step(&parent.run_id, from_step, total_steps)?;
     if let Some(strategy) = args.strategy {
         crate::cli::validate_cli_strategy(strategy, None)?;
     }
@@ -1886,7 +1901,13 @@ pub fn execute_fork_with_backend(
         } else {
             parent.locale.clone()
         },
-        perturbations: parent.perturbations.clone(),
+        perturbations: {
+            let mut p = parent.perturbations.clone();
+            if p.clock_epoch_ms.is_none() {
+                p.clock_epoch_ms = policy.clock_epoch_ms;
+            }
+            p
+        },
         pct_horizon: policy.pct_horizon,
         conflict_sites: policy.conflict_sites,
         first_concurrent_step: policy.first_concurrent_step,
@@ -1935,11 +1956,7 @@ fn handle_fork(args: &ForkArgs, backend: &dyn CliBackend) -> Result<i32> {
         )?;
     }
 
-    Ok(match outcome.run.status {
-        RunStatus::Pass => 0,
-        RunStatus::Divergence => 2,
-        _ => 1,
-    })
+    Ok(fork_exit_code(&outcome.run))
 }
 
 fn write_fork_output(
@@ -7173,5 +7190,103 @@ EOF
             Some(("--venv", venv.to_string_lossy().into_owned()))
         );
         let _ = OsStr::new("");
+    }
+
+    #[test]
+    fn fork_exit_code_requires_target_pass_and_rejects_out_of_bounds_on_zero_steps() {
+        let mut pass_rec = make_test_run_record("fpass", 0, RunStatus::Pass, 0, "sha256:fp");
+        assert_eq!(fork_exit_code(&pass_rec), 0);
+
+        let mut not_reached = pass_rec.clone();
+        not_reached.target_reached = Some(false);
+        assert_ne!(fork_exit_code(&not_reached), 0);
+
+        let mut target_entry_false = pass_rec.clone();
+        target_entry_false.target_entry = Some(false);
+        assert_ne!(fork_exit_code(&target_entry_false), 0);
+
+        let mut invalid_completion = pass_rec.clone();
+        invalid_completion.valid_completion = Some(false);
+        assert_ne!(fork_exit_code(&invalid_completion), 0);
+
+        let mut div_rec = pass_rec.clone();
+        div_rec.status = RunStatus::Divergence;
+        assert_eq!(fork_exit_code(&div_rec), 2);
+
+        let mut fail_rec = pass_rec.clone();
+        fail_rec.status = RunStatus::Fail;
+        assert_eq!(fork_exit_code(&fail_rec), 1);
+
+        // J-RUST-08: parent.steps == 0 must reject from_step > 0 unconditionally, and only fall
+        // back to schedule.bin when legacy run.json lacks "steps".
+        let dir = TempDir::new();
+        let store = RunStore::new(dir.path().join("runs"));
+        let pzero = store.root().join("pzero");
+        std::fs::create_dir_all(&pzero).unwrap();
+        pass_rec.run_id = "pzero".to_string();
+        pass_rec.steps = 0;
+        store.write_run_record(&pzero, &pass_rec).unwrap();
+        rewind_core::schedule::Schedule::new(
+            0,
+            vec![
+                rewind_core::schedule::ScheduleStep {
+                    thread_id: 0,
+                    kind: rewind_core::schedule::DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+                rewind_core::schedule::ScheduleStep {
+                    thread_id: 1,
+                    kind: rewind_core::schedule::DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+            ],
+        )
+        .write_to_file(&pzero.join("schedule.bin"))
+        .unwrap();
+
+        struct NeverBackend;
+        impl CliBackend for NeverBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindpy"
+            }
+            fn resolve_for_check(&self, _: &CheckArgs, _: u64) -> Result<ResolvedRunContext> {
+                unreachable!()
+            }
+            fn resolve_for_existing(
+                &self,
+                _: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                unreachable!()
+            }
+        }
+
+        let fork_args = ForkArgs {
+            run_id: "pzero".to_string(),
+            step_pos: Some(1),
+            from_flag: None,
+            seed: Some(1),
+            strategy: None,
+            depth: None,
+            max_steps: None,
+            timeout_virtual: None,
+            wall_timeout: None,
+            granularity: None,
+            debug: false,
+            snapshot: SnapshotCliArgs::default(),
+            store: Some(store.root().to_path_buf()),
+            json: false,
+        };
+        let err = execute_fork_with_backend(
+            &fork_args,
+            &NeverBackend,
+            &store,
+            &pass_rec,
+            pzero.clone(),
+            1,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("total steps (0)"), "{err}");
     }
 }

@@ -386,12 +386,41 @@ fn is_manifest_path(raw_name: &str) -> bool {
         .eq_ignore_ascii_case("META-INF/MANIFEST.MF")
 }
 
+/// Splits a JAR manifest into physical lines on `\r\n`, `\n`, and standalone `\r`.
+fn split_manifest_lines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            lines.push(&text[start..i]);
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else if bytes[i] == b'\n' {
+            lines.push(&text[start..i]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
 /// Checks whether a JAR `META-INF/MANIFEST.MF` main section declares `Multi-Release: true`
-/// per JEP 238, handling CRLF/LF line endings and RFC-style continuation lines.
+/// per JEP 238, handling CRLF/LF/CR line endings and RFC-style continuation lines.
 fn manifest_declares_multi_release(bytes: &[u8]) -> bool {
     let text = String::from_utf8_lossy(bytes);
     let mut logical_lines: Vec<String> = Vec::new();
-    for raw_line in text.lines() {
+    for raw_line in split_manifest_lines(&text) {
         if raw_line.is_empty() {
             if !logical_lines.is_empty() {
                 break;
@@ -984,6 +1013,58 @@ fn is_valid_jvm_method_descriptor_or_prefix(raw: &str) -> bool {
     parse_jvm_field_type(bytes, &mut pos) && pos == bytes.len()
 }
 
+fn is_valid_jvm_field_descriptor(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    parse_jvm_field_type(bytes, &mut pos) && pos == bytes.len()
+}
+
+fn field_type_to_descriptor(ty: &str) -> String {
+    let trimmed = ty.trim();
+    if (trimmed.starts_with('[') || (trimmed.starts_with('L') && trimmed.ends_with(';')))
+        && is_valid_jvm_field_descriptor(trimmed)
+    {
+        return trimmed.to_string();
+    }
+    java_type_to_descriptor(trimmed)
+}
+
+fn strip_java_field_modifiers(mut ty: &str) -> &str {
+    loop {
+        let trimmed = ty.trim_start();
+        let Some((first, rest)) = trimmed.split_once(char::is_whitespace) else {
+            return trimmed;
+        };
+        if matches!(
+            first,
+            "public" | "protected" | "private" | "static" | "final" | "volatile" | "transient"
+        ) {
+            ty = rest;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn split_qualified_field_token(token: &str) -> Option<(String, String, Option<String>)> {
+    let (member_token, desc) = if let Some((lhs, rhs)) = token.rsplit_once(':') {
+        if !lhs.is_empty() && is_valid_jvm_field_descriptor(rhs) {
+            (lhs, Some(rhs.to_string()))
+        } else {
+            (token, None)
+        }
+    } else {
+        (token, None)
+    };
+    let (cls, field) = member_token.rsplit_once('.')?;
+    let cls_norm = normalize_binary_class_name(cls);
+    let field_clean = field.trim_end_matches([',', ')']);
+    if cls_norm.is_empty() || field_clean.is_empty() {
+        return None;
+    }
+    Some((cls_norm, field_clean.to_string(), desc))
+}
+
 fn java_type_to_descriptor(ty: &str) -> String {
     let mut t = ty.trim();
     let mut array_dims = 0usize;
@@ -1058,24 +1139,81 @@ fn parse_method_target(target: &str) -> Option<(String, String, Option<String>)>
     ))
 }
 
-fn parse_field_target(target: &str) -> Option<(String, String)> {
+fn parse_field_target(target: &str) -> Option<(String, String, Option<String>)> {
     let trimmed = target.trim();
     if let Some(rest) = trimmed.strip_prefix("Class ") {
         if let Some((cls_part, field_part)) = rest.split_once(" does not have member field ") {
             let cls = cls_part.trim().trim_matches('\'');
-            let field_raw = field_part.trim().trim_matches('\'');
-            let field_name = field_raw
-                .split_whitespace()
-                .last()
-                .unwrap_or(field_raw)
-                .to_string();
-            return Some((normalize_binary_class_name(cls), field_name));
+            let field_raw = {
+                let fp = field_part.trim();
+                if let Some(after_quote) = fp.strip_prefix('\'') {
+                    after_quote
+                        .split_once('\'')
+                        .map(|(inside, _)| inside.trim())
+                        .unwrap_or_else(|| fp.trim_matches('\'').trim())
+                } else {
+                    fp.trim_matches('\'').trim()
+                }
+            };
+            if cls.is_empty() || field_raw.is_empty() {
+                return None;
+            }
+            let (field_name, field_desc) =
+                if let Some((ty_part, name_part)) = field_raw.rsplit_once(char::is_whitespace) {
+                    let ty_clean = strip_java_field_modifiers(ty_part.trim());
+                    let name = name_part.trim().trim_end_matches(['.', ',', ';', ')']);
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let desc = (!ty_clean.is_empty()).then(|| field_type_to_descriptor(ty_clean));
+                    (name.to_string(), desc)
+                } else {
+                    let name = field_raw.trim_end_matches(['.', ',', ';', ')']);
+                    if name.is_empty() {
+                        return None;
+                    }
+                    (name.to_string(), None)
+                };
+            return Some((normalize_binary_class_name(cls), field_name, field_desc));
+        }
+    }
+
+    if let Some(unquoted) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .map(str::trim)
+    {
+        if let Some((ty_part, rest_token)) = unquoted.rsplit_once(char::is_whitespace) {
+            if let Some((cls, field, explicit_desc)) =
+                split_qualified_field_token(rest_token.trim())
+            {
+                let ty_clean = strip_java_field_modifiers(ty_part.trim());
+                let desc = explicit_desc.or_else(|| {
+                    (!ty_clean.is_empty()).then(|| field_type_to_descriptor(ty_clean))
+                });
+                return Some((cls, field, desc));
+            }
+        }
+        return split_qualified_field_token(unquoted);
+    }
+
+    if let Some((ty_part, rest_token)) = trimmed.rsplit_once(char::is_whitespace) {
+        let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+        if !first_tok.contains('.') && !first_tok.contains('/') {
+            if let Some((cls, field, explicit_desc)) =
+                split_qualified_field_token(rest_token.trim().trim_matches('\''))
+            {
+                let ty_clean = strip_java_field_modifiers(ty_part.trim());
+                let desc = explicit_desc.or_else(|| {
+                    (!ty_clean.is_empty()).then(|| field_type_to_descriptor(ty_clean))
+                });
+                return Some((cls, field, desc));
+            }
         }
     }
 
     let token = trimmed.split_whitespace().next()?.trim_matches('\'');
-    let (cls, field) = token.rsplit_once('.')?;
-    Some((normalize_binary_class_name(cls), field.to_string()))
+    split_qualified_field_token(token)
 }
 
 fn after_marker<'a>(raw: &'a str, marker: &str) -> Option<&'a str> {
@@ -1102,13 +1240,13 @@ pub fn parse_linkage_error(raw: &str) -> Option<LinkageQuery> {
     }
 
     if let Some(rest) = after_marker(trimmed, "NoSuchFieldError:") {
-        let (class_name, member_name) = parse_field_target(rest)?;
+        let (class_name, member_name, member_descriptor) = parse_field_target(rest)?;
         return Some(LinkageQuery {
             raw: trimmed.to_string(),
             kind: LinkageErrorKind::NoSuchFieldError,
             class_name,
             member_name: Some(member_name),
-            member_descriptor: None,
+            member_descriptor,
         });
     }
 
@@ -1180,6 +1318,14 @@ pub fn parse_linkage_error(raw: &str) -> Option<LinkageQuery> {
                 desc_raw.to_string()
             };
             (name, Some(desc))
+        } else if let Some((name_part, desc_part)) = member_clean.split_once(':') {
+            let name_clean = name_part.trim();
+            let desc_clean = desc_part.trim();
+            if !name_clean.is_empty() && is_valid_jvm_field_descriptor(desc_clean) {
+                (name_clean.to_string(), Some(desc_clean.to_string()))
+            } else {
+                (member_clean.to_string(), None)
+            }
         } else {
             (member_clean.to_string(), None)
         };
@@ -1512,9 +1658,15 @@ fn match_member_in_class_filtered(
             if !direct_on_queried && (f.access_flags & ACC_PRIVATE) != 0 {
                 continue;
             }
-            if f.name == member_name {
-                matches.push(format!("{}:{}", f.name, f.descriptor));
+            if f.name != member_name {
+                continue;
             }
+            if let Some(desc) = member_desc {
+                if f.descriptor != desc {
+                    continue;
+                }
+            }
+            matches.push(format!("{}:{}", f.name, f.descriptor));
         }
     }
 
@@ -1743,7 +1895,8 @@ fn resolve_query(
 
     let winner_entry = copies.first().map(|c| c.classpath_entry.clone());
     let member_label = match (&query.member_name, &query.member_descriptor) {
-        (Some(name), Some(desc)) => format!("{name}{desc}"),
+        (Some(name), Some(desc)) if desc.starts_with('(') => format!("{name}{desc}"),
+        (Some(name), Some(desc)) => format!("{name}:{desc}"),
         (Some(name), None) => name.clone(),
         (None, _) => String::new(),
     };
@@ -2450,6 +2603,7 @@ mod tests {
         assert_eq!(q3.kind, LinkageErrorKind::NoSuchFieldError);
         assert_eq!(q3.class_name, "com.example.Service");
         assert_eq!(q3.member_name.as_deref(), Some("FLAG"));
+        assert_eq!(q3.member_descriptor, None);
 
         let q4 = parse_linkage_error(
             "java.lang.NoSuchFieldError: Class com.example.Service does not have member field 'int FLAG'",
@@ -2458,6 +2612,7 @@ mod tests {
         assert_eq!(q4.kind, LinkageErrorKind::NoSuchFieldError);
         assert_eq!(q4.class_name, "com.example.Service");
         assert_eq!(q4.member_name.as_deref(), Some("FLAG"));
+        assert_eq!(q4.member_descriptor.as_deref(), Some("I"));
 
         let q5 = parse_linkage_error("java.lang.ClassNotFoundException: com.example.Missing")
             .unwrap();
@@ -3612,5 +3767,196 @@ mod tests {
         assert!(meta_paths.contains(&"META-INF/versions/17/mr-resource.txt"), "{meta_paths:?}");
         assert!(meta_paths.contains(&"com/acme/Foo.class"), "{meta_paths:?}");
         assert!(meta_paths.contains(&"shared.properties"), "{meta_paths:?}");
+    }
+
+    #[test]
+    fn j_stat_03_parses_field_descriptor_and_enforces_descriptor_equality() {
+        let q_int = parse_linkage_error(
+            "java.lang.NoSuchFieldError: Class com.acme.Sample does not have member field 'int value'",
+        )
+        .unwrap();
+        assert_eq!(q_int.kind, LinkageErrorKind::NoSuchFieldError);
+        assert_eq!(q_int.class_name, "com.acme.Sample");
+        assert_eq!(q_int.member_name.as_deref(), Some("value"));
+        assert_eq!(q_int.member_descriptor.as_deref(), Some("I"));
+
+        let q_arr = parse_linkage_error(
+            "java.lang.NoSuchFieldError: Class com.acme.Sample does not have member field 'java.lang.String[] items'",
+        )
+        .unwrap();
+        assert_eq!(q_arr.member_name.as_deref(), Some("items"));
+        assert_eq!(
+            q_arr.member_descriptor.as_deref(),
+            Some("[Ljava/lang/String;")
+        );
+
+        let q_untyped = parse_linkage_error(
+            "java.lang.NoSuchFieldError: Class com.acme.Sample does not have member field 'value'",
+        )
+        .unwrap();
+        assert_eq!(q_untyped.member_name.as_deref(), Some("value"));
+        assert_eq!(q_untyped.member_descriptor, None);
+
+        let q_lookup = parse_linkage_error("com.acme.Sample#value:J").unwrap();
+        assert_eq!(q_lookup.kind, LinkageErrorKind::MemberLookup);
+        assert_eq!(q_lookup.member_name.as_deref(), Some("value"));
+        assert_eq!(q_lookup.member_descriptor.as_deref(), Some("J"));
+
+        let dir = tempdir().unwrap();
+        let sample_v1 = build_minimal_class(
+            "com/acme/Sample",
+            "java/lang/Object",
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "value",
+                descriptor: "I",
+            }],
+            &[],
+            false,
+        );
+        let sample_v2 = build_minimal_class(
+            "com/acme/Sample",
+            "java/lang/Object",
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "value",
+                descriptor: "J",
+            }],
+            &[],
+            false,
+        );
+        let jar_v1 = dir.path().join("sample-v1.jar");
+        let jar_v2 = dir.path().join("sample-v2.jar");
+        fs::write(
+            &jar_v1,
+            build_stored_jar(&[("com/acme/Sample.class", &sample_v1)]),
+        )
+        .unwrap();
+        fs::write(
+            &jar_v2,
+            build_stored_jar(&[("com/acme/Sample.class", &sample_v2)]),
+        )
+        .unwrap();
+
+        let report = audit_classpath(
+            &[jar_v1.clone(), jar_v2.clone()],
+            &[
+                "java.lang.NoSuchFieldError: Class com.acme.Sample does not have member field 'long value'".to_string(),
+                "java.lang.NoSuchFieldError: Class com.acme.Sample does not have member field 'int value'".to_string(),
+                "java.lang.NoSuchFieldError: com.acme.Sample.value".to_string(),
+                "com.acme.Sample#value:J".to_string(),
+            ],
+        )
+        .unwrap();
+
+        // Querying 'long value' must NOT match 'int value' in winner jar_v1!
+        let r_long = &report.resolutions[0];
+        assert_eq!(r_long.winner_has_member, Some(false));
+        assert_eq!(r_long.entries_with_member, vec![jar_v2.to_string_lossy()]);
+        assert_eq!(r_long.entries_without_member, vec![jar_v1.to_string_lossy()]);
+        assert!(r_long.diagnosis.contains("Shadowing conflict"));
+        assert!(r_long.diagnosis.contains("value:J"));
+
+        // Querying 'int value' matches only jar_v1.
+        let r_int = &report.resolutions[1];
+        assert_eq!(r_int.winner_has_member, Some(true));
+        assert_eq!(r_int.entries_with_member, vec![jar_v1.to_string_lossy()]);
+        assert_eq!(r_int.entries_without_member, vec![jar_v2.to_string_lossy()]);
+
+        // Untyped query matches both.
+        let r_untyped = &report.resolutions[2];
+        assert_eq!(r_untyped.winner_has_member, Some(true));
+        assert_eq!(r_untyped.entries_with_member.len(), 2);
+
+        // Typed MemberLookup com.acme.Sample#value:J also enforces descriptor equality.
+        let r_lookup_long = &report.resolutions[3];
+        assert_eq!(r_lookup_long.winner_has_member, Some(false));
+        assert_eq!(r_lookup_long.entries_with_member, vec![jar_v2.to_string_lossy()]);
+        assert_eq!(report.compute_verdict(false), ClasspathAuditVerdict::Conflict);
+    }
+
+    #[test]
+    fn j_stat_12_cr_only_manifest_line_endings_handle_multi_release_and_section_boundaries() {
+        let dir = tempdir().unwrap();
+        let foo_v8 = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "baseOnly",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let foo_v17 = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "baseOnly",
+                    descriptor: "()V",
+                },
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "v17Method",
+                    descriptor: "()V",
+                },
+            ],
+            false,
+        );
+
+        // 1. CR-only `\r` line endings enable Multi-Release: true.
+        let cr_jar = dir.path().join("mr-cr.jar");
+        fs::write(
+            &cr_jar,
+            build_stored_jar(&[
+                ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\rMulti-Release: true\r"),
+                ("com/acme/Foo.class", &foo_v8),
+                ("META-INF/versions/17/com/acme/Foo.class", &foo_v17),
+            ]),
+        )
+        .unwrap();
+        let cr_rep = audit_classpath(&[cr_jar], &["com.acme.Foo#v17Method()V".to_string()]).unwrap();
+        assert_eq!(cr_rep.resolutions[0].winner_has_member, Some(true));
+
+        // 2. CR-only continuation unfolding (`\r  true\r`) enables Multi-Release: true.
+        let cr_fold_jar = dir.path().join("mr-cr-fold.jar");
+        fs::write(
+            &cr_fold_jar,
+            build_stored_jar(&[
+                ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\rMulti-Release:\r  true\r"),
+                ("com/acme/Foo.class", &foo_v8),
+                ("META-INF/versions/17/com/acme/Foo.class", &foo_v17),
+            ]),
+        )
+        .unwrap();
+        let cr_fold_rep =
+            audit_classpath(&[cr_fold_jar], &["com.acme.Foo#v17Method()V".to_string()]).unwrap();
+        assert_eq!(cr_fold_rep.resolutions[0].winner_has_member, Some(true));
+
+        // 3. Consecutive CR (`\r\r`) terminates the main section, so per-entry Multi-Release is ignored.
+        let cr_sec_jar = dir.path().join("mr-cr-section.jar");
+        fs::write(
+            &cr_sec_jar,
+            build_stored_jar(&[
+                (
+                    "META-INF/MANIFEST.MF",
+                    b"Manifest-Version: 1.0\rCreated-By: test\r\rName: com/acme/Foo.class\rMulti-Release: true\r",
+                ),
+                ("com/acme/Foo.class", &foo_v8),
+                ("META-INF/versions/17/com/acme/Foo.class", &foo_v17),
+            ]),
+        )
+        .unwrap();
+        let cr_sec_rep =
+            audit_classpath(&[cr_sec_jar], &["com.acme.Foo#v17Method()V".to_string()]).unwrap();
+        assert_eq!(cr_sec_rep.resolutions[0].winner_has_member, Some(false));
     }
 }

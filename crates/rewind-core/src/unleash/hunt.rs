@@ -303,12 +303,25 @@ impl ProbeOutcome {
     }
 
     fn evidence(&self, module: Option<String>) -> RunEvidence {
+        let mut passed_tests = BTreeSet::new();
+        let mut failed_tests = BTreeSet::new();
+        for r in &self.test_results {
+            if r.failed {
+                failed_tests.insert(r.test_id.as_str());
+            } else {
+                passed_tests.insert(r.test_id.clone());
+            }
+        }
+        for failed in failed_tests {
+            passed_tests.remove(failed);
+        }
         RunEvidence {
             outcome: self.outcome,
             event_hash: self.event_hash.clone(),
             target: self.target.clone(),
             module,
             inputs_hash: None,
+            passed_tests,
         }
     }
 }
@@ -1221,6 +1234,49 @@ impl Hunt<'_> {
             );
             return false;
         }
+        if test_id.contains('#') {
+            let pass_targets_method = pass_spec.targets.iter().any(|t| t == test_id);
+            let method_passed = pass_out
+                .test_results
+                .iter()
+                .any(|r| r.test_id == test_id && !r.failed)
+                && !pass_out
+                    .test_results
+                    .iter()
+                    .any(|r| r.test_id == test_id && r.failed);
+            if !pass_targets_method && !method_passed {
+                self.mark_unconfirmed(
+                    test_id,
+                    arm,
+                    fail_spec,
+                    fail_out,
+                    Some(pass_out),
+                    format!(
+                        "no passing counterfactual: class-level run ({}) did not record {test_id} passing",
+                        pass_spec.variant
+                    ),
+                    category,
+                    None,
+                );
+                return false;
+            }
+            if !pass_out.test_results.is_empty() && !method_passed {
+                self.mark_unconfirmed(
+                    test_id,
+                    arm,
+                    fail_spec,
+                    fail_out,
+                    Some(pass_out),
+                    format!(
+                        "no passing counterfactual: run ({}) did not record {test_id} passing",
+                        pass_spec.variant
+                    ),
+                    category,
+                    None,
+                );
+                return false;
+            }
+        }
         if pass_out.event_hash == fail_out.event_hash {
             self.mark_unconfirmed(
                 test_id,
@@ -1601,7 +1657,13 @@ impl Hunt<'_> {
                             let mut ps2 = ps.clone();
                             ps2.seed = s;
                             let po2 = self.verify_one(&ps2);
-                            if po2.is_pass() {
+                            if po2.is_pass()
+                                && (po2.test_results.is_empty()
+                                    || po2
+                                        .test_results
+                                        .iter()
+                                        .any(|r| r.test_id == t && !r.failed))
+                            {
                                 ps = ps2;
                                 po = po2;
                                 break;
@@ -1756,7 +1818,13 @@ impl Hunt<'_> {
                     }
                     let ps = self.unperturbed(&spec.module, vec![s.clone(), v.clone()]);
                     let po = self.verify_one(&ps);
-                    if po.is_pass() {
+                    if po.is_pass()
+                        && (po.test_results.is_empty()
+                            || po
+                                .test_results
+                                .iter()
+                                .any(|r| r.test_id == v && !r.failed))
+                    {
                         pass_pair = Some((ps, po, s.clone()));
                         break;
                     }
@@ -3643,5 +3711,263 @@ mod tests {
             .log
             .iter()
             .any(|s| s.targets == vec!["p.UnknownRisk".to_string()] && s.perturbations.clock_chaos));
+    }
+
+    #[test]
+    fn j_stat_06_class_level_counterfactual_requires_explicit_per_method_pass_evidence() {
+        struct ClassCounterfactualExec {
+            run_seq: usize,
+            baseline_results: Vec<TestResult>,
+            order_mode: bool,
+        }
+
+        impl ProbeExecutor for ClassCounterfactualExec {
+            fn run_batch(&mut self, specs: &[ProbeSpec]) -> Vec<ProbeOutcome> {
+                specs
+                    .iter()
+                    .map(|spec| {
+                        self.run_seq += 1;
+                        let run_id = format!("run{:04}", self.run_seq);
+                        if !self.order_mode {
+                            // Perturbation mode (NonDexShuffle):
+                            // - p.Ctx class fails p.Ctx#flaky under collection_shuffle
+                            // - p.Ctx#flaky alone passes (forcing class-level counterfactual fallback)
+                            // - unperturbed p.Ctx passes with configurable test_results
+                            if spec.perturbations.collection_shuffle
+                                && spec.targets == vec!["p.Ctx".to_string()]
+                            {
+                                ProbeOutcome {
+                                    run_id,
+                                    outcome: OutcomeClass::TargetFailure,
+                                    event_hash: format!("sha256:fail-{}", spec.seed),
+                                    target: spec.target_string(),
+                                    failure_kind: Some("assertion".to_string()),
+                                    failure_message: Some("AssertionError".to_string()),
+                                    failure_location: None,
+                                    location_is_framework: true,
+                                    test_results: vec![
+                                        TestResult {
+                                            test_id: "p.Ctx#setup".to_string(),
+                                            failed: false,
+                                        },
+                                        TestResult {
+                                            test_id: "p.Ctx#flaky".to_string(),
+                                            failed: true,
+                                        },
+                                    ],
+                                    cost_ms: 10.0,
+                                }
+                            } else if spec.targets == vec!["p.Ctx#flaky".to_string()] {
+                                ProbeOutcome {
+                                    run_id,
+                                    outcome: OutcomeClass::TargetPass,
+                                    event_hash: "sha256:pass-method".to_string(),
+                                    target: spec.target_string(),
+                                    failure_kind: None,
+                                    failure_message: None,
+                                    failure_location: None,
+                                    location_is_framework: false,
+                                    test_results: vec![TestResult {
+                                        test_id: "p.Ctx#flaky".to_string(),
+                                        failed: false,
+                                    }],
+                                    cost_ms: 10.0,
+                                }
+                            } else {
+                                ProbeOutcome {
+                                    run_id,
+                                    outcome: OutcomeClass::TargetPass,
+                                    event_hash: format!("sha256:pass-class-{}", spec.seed),
+                                    target: spec.target_string(),
+                                    failure_kind: None,
+                                    failure_message: None,
+                                    failure_location: None,
+                                    location_is_framework: false,
+                                    test_results: self.baseline_results.clone(),
+                                    cost_ms: 10.0,
+                                }
+                            }
+                        } else {
+                            // Order mode (TuscanOrder):
+                            // - p.BrCtx#brittle fails alone and after any single setter
+                            // - p.BrCtx class passes in baseline and fails in shuffled order
+                            if spec.targets == vec!["p.BrCtx".to_string()]
+                                && spec.perturbations.test_order_seed.is_none()
+                            {
+                                ProbeOutcome {
+                                    run_id,
+                                    outcome: OutcomeClass::TargetPass,
+                                    event_hash: "sha256:pass-br-base".to_string(),
+                                    target: spec.target_string(),
+                                    failure_kind: None,
+                                    failure_message: None,
+                                    failure_location: None,
+                                    location_is_framework: false,
+                                    test_results: self.baseline_results.clone(),
+                                    cost_ms: 10.0,
+                                }
+                            } else if spec.targets == vec!["p.BrCtx".to_string()]
+                                && spec.perturbations.test_order_seed.is_some()
+                            {
+                                ProbeOutcome {
+                                    run_id,
+                                    outcome: OutcomeClass::TargetFailure,
+                                    event_hash: "sha256:fail-br-order".to_string(),
+                                    target: spec.target_string(),
+                                    failure_kind: Some("assertion".to_string()),
+                                    failure_message: Some("AssertionError".to_string()),
+                                    failure_location: None,
+                                    location_is_framework: true,
+                                    test_results: vec![TestResult {
+                                        test_id: "p.BrCtx#brittle".to_string(),
+                                        failed: true,
+                                    }],
+                                    cost_ms: 10.0,
+                                }
+                            } else {
+                                ProbeOutcome {
+                                    run_id,
+                                    outcome: OutcomeClass::TargetFailure,
+                                    event_hash: format!("sha256:fail-br-{}", spec.target_string()),
+                                    target: spec.target_string(),
+                                    failure_kind: Some("assertion".to_string()),
+                                    failure_message: Some("AssertionError".to_string()),
+                                    failure_location: None,
+                                    location_is_framework: true,
+                                    test_results: vec![TestResult {
+                                        test_id: "p.BrCtx#brittle".to_string(),
+                                        failed: true,
+                                    }],
+                                    cost_ms: 10.0,
+                                }
+                            }
+                        }
+                    })
+                    .collect()
+            }
+
+            fn elapsed_ms(&self) -> u64 {
+                0
+            }
+        }
+
+        // 1. Class-level baseline with empty test_results must NOT admit method-level candidate.
+        let classes = vec![class("p.Ctx", &["setup", "flaky"], rng_risk())];
+        let mut exec_empty = ClassCounterfactualExec {
+            run_seq: 0,
+            baseline_results: Vec::new(),
+            order_mode: false,
+        };
+        let r_empty = run_hunt(
+            &classes,
+            &HuntConfig {
+                seeds_per_probe: 1,
+                ..cfg_with(&[ProbeArm::NonDexShuffle])
+            },
+            &mut exec_empty,
+        );
+        assert!(r_empty.candidates.is_empty(), "{:?}", r_empty.candidates);
+        assert!(
+            r_empty
+                .unconfirmed
+                .iter()
+                .any(|u| u.test_id == "p.Ctx#flaky"
+                    && u.reason.contains("did not record p.Ctx#flaky passing")),
+            "{:?}",
+            r_empty.unconfirmed
+        );
+        assert_eq!(verdict_of(&r_empty), HuntVerdict::Inconclusive);
+
+        // 2. Class-level baseline recording only sibling method must NOT admit p.Ctx#flaky.
+        let mut exec_sibling = ClassCounterfactualExec {
+            run_seq: 0,
+            baseline_results: vec![TestResult {
+                test_id: "p.Ctx#setup".to_string(),
+                failed: false,
+            }],
+            order_mode: false,
+        };
+        let r_sibling = run_hunt(
+            &classes,
+            &HuntConfig {
+                seeds_per_probe: 1,
+                ..cfg_with(&[ProbeArm::NonDexShuffle])
+            },
+            &mut exec_sibling,
+        );
+        assert!(r_sibling.candidates.is_empty(), "{:?}", r_sibling.candidates);
+        assert!(
+            r_sibling
+                .unconfirmed
+                .iter()
+                .any(|u| u.test_id == "p.Ctx#flaky"
+                    && u.reason.contains("did not record p.Ctx#flaky passing")),
+            "{:?}",
+            r_sibling.unconfirmed
+        );
+
+        // 3. Class-level baseline explicitly recording p.Ctx#flaky passing IS admitted.
+        let mut exec_ok = ClassCounterfactualExec {
+            run_seq: 0,
+            baseline_results: vec![
+                TestResult {
+                    test_id: "p.Ctx#setup".to_string(),
+                    failed: false,
+                },
+                TestResult {
+                    test_id: "p.Ctx#flaky".to_string(),
+                    failed: false,
+                },
+            ],
+            order_mode: false,
+        };
+        let r_ok = run_hunt(
+            &classes,
+            &HuntConfig {
+                seeds_per_probe: 1,
+                ..cfg_with(&[ProbeArm::NonDexShuffle])
+            },
+            &mut exec_ok,
+        );
+        assert_eq!(r_ok.candidates.len(), 1, "{:?}", r_ok.unconfirmed);
+        assert_eq!(r_ok.candidates[0].test_id, "p.Ctx#flaky");
+
+        // 4. Order arm class-level baseline fallback without per-method pass evidence stays unconfirmed.
+        let order_classes = vec![class(
+            "p.BrCtx",
+            &["s1", "s2", "brittle"],
+            RiskVector {
+                static_writes: 1,
+                static_reads: 1,
+                ..RiskVector::default()
+            },
+        )];
+        let mut exec_order_missing = ClassCounterfactualExec {
+            run_seq: 0,
+            baseline_results: vec![TestResult {
+                test_id: "p.BrCtx#s1".to_string(),
+                failed: false,
+            }],
+            order_mode: true,
+        };
+        let r_order = run_hunt(
+            &order_classes,
+            &HuntConfig {
+                seeds_per_probe: 1,
+                ..cfg_with(&[ProbeArm::TuscanOrder])
+            },
+            &mut exec_order_missing,
+        );
+        assert!(r_order.candidates.is_empty(), "{:?}", r_order.candidates);
+        assert!(
+            r_order
+                .unconfirmed
+                .iter()
+                .any(|u| u.test_id == "p.BrCtx#brittle"
+                    && u.reason.contains("did not record p.BrCtx#brittle passing")),
+            "{:?}",
+            r_order.unconfirmed
+        );
+        assert_eq!(verdict_of(&r_order), HuntVerdict::Inconclusive);
     }
 }

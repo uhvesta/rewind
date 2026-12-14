@@ -9,8 +9,8 @@ use rewind_cli_common::commands::{
     apply_events_limit, compact_exhaustive_json, compact_run_record_json, compact_run_slice_json,
     execute_check_with_backend_for_signature, execute_fork_sweep_with_backend,
     execute_fork_with_backend, execute_replay_with_backend, flush_ignoring_broken_pipe,
-    write_line_ignoring_broken_pipe, CheckOutcome, CliBackend, ForkOutcome, ForkSweepOutcome,
-    ReplayOutcome, CHECK_JSON_MAX_RUNS,
+    fork_exit_code, write_line_ignoring_broken_pipe, CheckOutcome, CliBackend, ForkOutcome,
+    ForkSweepOutcome, ReplayOutcome, CHECK_JSON_MAX_RUNS,
 };
 use rewind_core::cluster::cluster_runs;
 use rewind_core::events::format_event_summary;
@@ -2402,11 +2402,7 @@ fn finish_fork(outcome: &ForkOutcome, store_arg: Option<&Path>, json_mode: bool)
     }
     flush_ignoring_broken_pipe(&mut out)?;
 
-    Ok(match rec.status {
-        RunStatus::Pass => 0,
-        RunStatus::Divergence => 2,
-        _ => 1,
-    })
+    Ok(fork_exit_code(rec))
 }
 
 pub fn handle_fork_sweep_unified(args: &UnifiedForkSweepArgs) -> Result<i32> {
@@ -5326,5 +5322,38 @@ mod tests {
                 "expected forwarded surgical validation error for {mode_flag}: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn finish_fork_uses_shared_fork_exit_code_for_target_not_reached_and_divergence() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_outcome = |status: RunStatus, target_reached: Option<bool>| {
+            let mut rec = make_test_record("rf1", 0, status, 1);
+            rec.target_reached = target_reached;
+            ForkOutcome {
+                parent_run_id: "rp".to_string(),
+                from_step: 1,
+                run: rec,
+                store_dir: dir.path().to_path_buf(),
+                inputs_drift: None,
+            }
+        };
+
+        assert_eq!(
+            finish_fork(&make_outcome(RunStatus::Pass, Some(true)), None, true).unwrap(),
+            0
+        );
+        assert_ne!(
+            finish_fork(&make_outcome(RunStatus::Pass, Some(false)), None, true).unwrap(),
+            0
+        );
+        assert_eq!(
+            finish_fork(&make_outcome(RunStatus::Divergence, Some(true)), None, true).unwrap(),
+            2
+        );
+        assert_eq!(
+            finish_fork(&make_outcome(RunStatus::Fail, Some(true)), None, true).unwrap(),
+            1
+        );
     }
 }

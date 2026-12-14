@@ -559,6 +559,23 @@ static int parse_u32_arg(PyObject *obj, uint32_t *out) {
     return 0;
 }
 
+static int parse_optional_expected_session_id(
+    PyObject *slot,
+    int *has_expected,
+    uint64_t *expected_sid
+) {
+    if (slot == NULL || slot == Py_None) {
+        *has_expected = 0;
+        *expected_sid = 0u;
+        return 0;
+    }
+    if (parse_u64_arg(slot, expected_sid) < 0) {
+        return -1;
+    }
+    *has_expected = 1;
+    return 0;
+}
+
 static PyObject *make_event_tuple(const RewindMemEvent *ev) {
     PyObject *tup = PyTuple_New(8);
     if (tup == NULL) {
@@ -828,9 +845,10 @@ static PyObject *py_record_mem_event(
         "offset",
         "kind",
         "flags",
+        "expected_session_id",
     };
-    PyObject *slots[8];
-    if (resolve_kw_slots(args, nargs, kwnames, kw_names, 8, 7, slots, "record_mem_event") < 0) {
+    PyObject *slots[9];
+    if (resolve_kw_slots(args, nargs, kwnames, kw_names, 9, 7, slots, "record_mem_event") < 0) {
         return NULL;
     }
 
@@ -842,6 +860,8 @@ static PyObject *py_record_mem_event(
     uint32_t offset = 0;
     uint32_t kind = 0;
     uint32_t flags = 0;
+    int has_expected = 0;
+    uint64_t expected_sid = 0;
 
     if (parse_u64_arg(slots[0], &obj_id) < 0 ||
         parse_u64_arg(slots[1], &key_hash) < 0 ||
@@ -855,11 +875,19 @@ static PyObject *py_record_mem_event(
     if (slots[7] != NULL && parse_u32_arg(slots[7], &flags) < 0) {
         return NULL;
     }
+    if (parse_optional_expected_session_id(slots[8], &has_expected, &expected_sid) < 0) {
+        return NULL;
+    }
 
     uint64_t gen = 0;
     uint64_t seq = 0;
     for (;;) {
         cursor_lock();
+        if (has_expected &&
+            atomic_load_explicit(&g_ring_session_id, memory_order_relaxed) != expected_sid) {
+            cursor_unlock();
+            Py_RETURN_NONE;
+        }
         gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
         if ((gen & 1u) == 0u) {
             seq = atomic_load_explicit(&g_ring_write_seq, memory_order_relaxed);
@@ -900,9 +928,9 @@ static PyObject *py_drain_events(
     PyObject *kwnames
 ) {
     (void)self;
-    static const char *const kw_names[] = {"max_events"};
-    PyObject *slots[1];
-    if (resolve_kw_slots(args, nargs, kwnames, kw_names, 1, 0, slots, "drain_events") < 0) {
+    static const char *const kw_names[] = {"max_events", "expected_session_id"};
+    PyObject *slots[2];
+    if (resolve_kw_slots(args, nargs, kwnames, kw_names, 2, 0, slots, "drain_events") < 0) {
         return NULL;
     }
 
@@ -913,11 +941,22 @@ static PyObject *py_drain_events(
             return NULL;
         }
     }
+    int has_expected = 0;
+    uint64_t expected_sid = 0;
+    if (parse_optional_expected_session_id(slots[1], &has_expected, &expected_sid) < 0) {
+        return NULL;
+    }
 
     for (;;) {
         /* Phase 1: snapshot records under short spinlock, without Python allocations. */
         drain_lock();
         cursor_lock();
+        if (has_expected &&
+            atomic_load_explicit(&g_ring_session_id, memory_order_relaxed) != expected_sid) {
+            cursor_unlock();
+            drain_unlock();
+            Py_RETURN_NONE;
+        }
         uint64_t gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
         if ((gen & 1u) != 0u) {
             cursor_unlock();
@@ -986,6 +1025,15 @@ static PyObject *py_drain_events(
             if (items_buf != stack_buf) {
                 free(items_buf);
             }
+            if (has_expected) {
+                cursor_lock();
+                int mismatch =
+                    atomic_load_explicit(&g_ring_session_id, memory_order_relaxed) != expected_sid;
+                cursor_unlock();
+                if (mismatch) {
+                    Py_RETURN_NONE;
+                }
+            }
             return PyList_New(0);
         }
 
@@ -1022,6 +1070,16 @@ static PyObject *py_drain_events(
         for (;;) {
             drain_lock();
             cursor_lock();
+            if (has_expected &&
+                atomic_load_explicit(&g_ring_session_id, memory_order_relaxed) != expected_sid) {
+                cursor_unlock();
+                drain_unlock();
+                if (items_buf != stack_buf) {
+                    free(items_buf);
+                }
+                Py_DECREF(list);
+                Py_RETURN_NONE;
+            }
             uint64_t cur_gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
             if (cur_gen != gen) {
                 cursor_unlock();
@@ -1089,9 +1147,9 @@ static PyObject *py_peek_events(
     PyObject *kwnames
 ) {
     (void)self;
-    static const char *const kw_names[] = {"limit"};
-    PyObject *slots[1];
-    if (resolve_kw_slots(args, nargs, kwnames, kw_names, 1, 0, slots, "peek_events") < 0) {
+    static const char *const kw_names[] = {"limit", "expected_session_id"};
+    PyObject *slots[2];
+    if (resolve_kw_slots(args, nargs, kwnames, kw_names, 2, 0, slots, "peek_events") < 0) {
         return NULL;
     }
 
@@ -1102,25 +1160,35 @@ static PyObject *py_peek_events(
             return NULL;
         }
     }
-
-    PyObject *list = PyList_New(0);
-    if (list == NULL) {
+    int has_expected = 0;
+    uint64_t expected_sid = 0;
+    if (parse_optional_expected_session_id(slots[1], &has_expected, &expected_sid) < 0) {
         return NULL;
-    }
-    if (limit <= 0) {
-        return list;
     }
 
     cursor_lock();
+    if (has_expected &&
+        atomic_load_explicit(&g_ring_session_id, memory_order_relaxed) != expected_sid) {
+        cursor_unlock();
+        Py_RETURN_NONE;
+    }
+    if (limit <= 0) {
+        cursor_unlock();
+        return PyList_New(0);
+    }
     uint64_t gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
     if ((gen & 1u) != 0u) {
         cursor_unlock();
-        return list;
+        return PyList_New(0);
     }
     uint64_t w = atomic_load_explicit(&g_ring_write_seq, memory_order_relaxed);
     uint64_t r = atomic_load_explicit(&g_ring_read_seq, memory_order_relaxed);
     cursor_unlock();
 
+    PyObject *list = PyList_New(0);
+    if (list == NULL) {
+        return NULL;
+    }
     if (w <= r) {
         return list;
     }
@@ -1139,6 +1207,16 @@ static PyObject *py_peek_events(
         slot_lock(idx);
         if (atomic_load_explicit(&g_ring_gen, memory_order_acquire) != gen) {
             slot_unlock(idx);
+            if (has_expected) {
+                cursor_lock();
+                int mismatch =
+                    atomic_load_explicit(&g_ring_session_id, memory_order_relaxed) != expected_sid;
+                cursor_unlock();
+                if (mismatch) {
+                    Py_DECREF(list);
+                    Py_RETURN_NONE;
+                }
+            }
             break;
         }
         uint64_t slot_seq = atomic_load_explicit(&g_ring_slot_seq[idx], memory_order_relaxed);
@@ -1165,15 +1243,29 @@ static PyObject *py_peek_events(
     return list;
 }
 
-static uint64_t clear_ring_impl(int bump_session) {
+static uint64_t clear_ring_checked_impl(
+    int bump_session,
+    int has_expected,
+    uint64_t expected_sid,
+    int *did_clear
+) {
     clear_lock();
     drain_lock();
     cursor_lock();
+    uint64_t sid = atomic_load_explicit(&g_ring_session_id, memory_order_relaxed);
+    if (has_expected && sid != expected_sid) {
+        cursor_unlock();
+        drain_unlock();
+        clear_unlock();
+        if (did_clear != NULL) {
+            *did_clear = 0;
+        }
+        return sid;
+    }
     uint64_t base_gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
     atomic_store_explicit(&g_ring_gen, base_gen + 1u, memory_order_release);
     atomic_store_explicit(&g_ring_write_seq, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_ring_read_seq, 0u, memory_order_relaxed);
-    uint64_t sid = atomic_load_explicit(&g_ring_session_id, memory_order_relaxed);
     if (bump_session) {
         sid += 1u;
         atomic_store_explicit(&g_ring_session_id, sid, memory_order_relaxed);
@@ -1192,20 +1284,45 @@ static uint64_t clear_ring_impl(int bump_session) {
     cursor_unlock();
     drain_unlock();
     clear_unlock();
+    if (did_clear != NULL) {
+        *did_clear = 1;
+    }
     return sid;
 }
 
-static PyObject *py_clear_ring(PyObject *self, PyObject *ignored) {
+static PyObject *py_clear_ring(
+    PyObject *self,
+    PyObject *const *args,
+    Py_ssize_t nargs,
+    PyObject *kwnames
+) {
     (void)self;
-    (void)ignored;
-    clear_ring_impl(0);
-    Py_RETURN_NONE;
+    static const char *const kw_names[] = {"expected_session_id"};
+    PyObject *slots[1];
+    if (resolve_kw_slots(args, nargs, kwnames, kw_names, 1, 0, slots, "clear_ring") < 0) {
+        return NULL;
+    }
+    int has_expected = 0;
+    uint64_t expected_sid = 0;
+    if (parse_optional_expected_session_id(slots[0], &has_expected, &expected_sid) < 0) {
+        return NULL;
+    }
+    int did_clear = 0;
+    clear_ring_checked_impl(0, has_expected, expected_sid, &did_clear);
+    if (!has_expected) {
+        Py_RETURN_NONE;
+    }
+    if (did_clear) {
+        Py_RETURN_TRUE;
+    }
+    Py_RETURN_FALSE;
 }
 
 static PyObject *py_reset_ring(PyObject *self, PyObject *ignored) {
     (void)self;
     (void)ignored;
-    uint64_t sid = clear_ring_impl(1);
+    int did_clear = 0;
+    uint64_t sid = clear_ring_checked_impl(1, 0, 0u, &did_clear);
     return PyLong_FromUnsignedLongLong((unsigned long long)sid);
 }
 
@@ -1218,10 +1335,29 @@ static PyObject *py_ring_session_id(PyObject *self, PyObject *ignored) {
     return PyLong_FromUnsignedLongLong((unsigned long long)sid);
 }
 
-static PyObject *py_ring_stats(PyObject *self, PyObject *ignored) {
+static PyObject *py_ring_stats(
+    PyObject *self,
+    PyObject *const *args,
+    Py_ssize_t nargs,
+    PyObject *kwnames
+) {
     (void)self;
-    (void)ignored;
+    static const char *const kw_names[] = {"expected_session_id"};
+    PyObject *slots[1];
+    if (resolve_kw_slots(args, nargs, kwnames, kw_names, 1, 0, slots, "ring_stats") < 0) {
+        return NULL;
+    }
+    int has_expected = 0;
+    uint64_t expected_sid = 0;
+    if (parse_optional_expected_session_id(slots[0], &has_expected, &expected_sid) < 0) {
+        return NULL;
+    }
     cursor_lock();
+    if (has_expected &&
+        atomic_load_explicit(&g_ring_session_id, memory_order_relaxed) != expected_sid) {
+        cursor_unlock();
+        Py_RETURN_NONE;
+    }
     uint64_t gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
     uint64_t w = 0u;
     uint64_t r = 0u;
@@ -1361,9 +1497,9 @@ static PyMethodDef rewindpy_native_methods[] = {
     },
     {
         "clear_ring",
-        py_clear_ring,
-        METH_NOARGS,
-        "Reset the ring buffer cursors and slots.",
+        (PyCFunction)(void (*)(void))py_clear_ring,
+        METH_FASTCALL | METH_KEYWORDS,
+        "Reset the ring buffer cursors and slots when expected_session_id matches.",
     },
     {
         "reset_ring",
@@ -1379,9 +1515,9 @@ static PyMethodDef rewindpy_native_methods[] = {
     },
     {
         "ring_stats",
-        py_ring_stats,
-        METH_NOARGS,
-        "Return (write_seq, read_seq, capacity).",
+        (PyCFunction)(void (*)(void))py_ring_stats,
+        METH_FASTCALL | METH_KEYWORDS,
+        "Return (write_seq, read_seq, capacity) when expected_session_id matches.",
     },
     {
         "set_tls_state",

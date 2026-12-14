@@ -10,7 +10,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
-import java.util.Set;
 import java.util.TimeZone;
 import java.util.TreeMap;
 
@@ -19,9 +18,6 @@ import java.util.TreeMap;
  * working directory, and live non-daemon user threads) for leak detection.
  */
 public final class StateSnapshot {
-    private static final Set<String> INTERNAL_THREAD_NAMES = Collections.singleton(
-            "junit-jupiter-timeout-watcher"
-    );
     public final Map<String, String> sysProps;
     public final String timeZoneId;
     public final String localeTag;
@@ -89,7 +85,7 @@ public final class StateSnapshot {
         if (t == null || !t.isAlive() || t.isDaemon()) {
             return false;
         }
-        if (isIgnoredNonUserThread(t)) {
+        if (isIgnoredNonUserThread(t, stack)) {
             return false;
         }
         if (isExitingThread(t, stack, sched)) {
@@ -98,20 +94,11 @@ public final class StateSnapshot {
         return true;
     }
 
-    private static boolean isIgnoredNonUserThread(Thread t) {
-        String name = t.getName();
-        if (RewindScheduler.isJvmInternalThread(name)
-                || (name != null && (INTERNAL_THREAD_NAMES.contains(name)
-                || name.startsWith("junit-jupiter-timeout-watcher")))) {
-            return true;
-        }
-        if (RewindScheduler.isRewindInternalBypassThread(t)) {
-            return true;
-        }
-        if (RewindExecutor.isIdleWorker(t)) {
-            return true;
-        }
-        if (RewindAsyncBoundary.isIdleExternalWorker(t)) {
+    private static boolean isIgnoredNonUserThread(Thread t, StackTraceElement[] stack) {
+        if (RewindScheduler.isRewindInternalBypassThread(t)
+                || RewindScheduler.isJvmInternalThreadObj(t, stack)
+                || RewindExecutor.isIdleWorker(t)
+                || RewindAsyncBoundary.isIdleExternalWorker(t)) {
             return true;
         }
         return false;
@@ -183,7 +170,7 @@ public final class StateSnapshot {
             if (baseline != null && baseline.liveUserThreads.containsKey(Long.valueOf(t.getId()))) {
                 continue;
             }
-            if (isIgnoredNonUserThread(t)) {
+            if (isIgnoredNonUserThread(t, entry.getValue())) {
                 continue;
             }
             if (!isExitingThread(t, entry.getValue(), sched)) {

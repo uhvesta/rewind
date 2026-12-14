@@ -688,12 +688,12 @@ public class WaveIJvmFixesTest {
         Path classesDir = dir.resolve("classes-ijvm03");
         String targetSrc = ""
                 + "package wavei;\n"
-                + "import java.util.concurrent.CountDownLatch;\n"
+                + "import java.util.concurrent.atomic.AtomicBoolean;\n"
                 + "public class PlainWatchdogSpoofTarget {\n"
                 + "    public static void main(String[] args) throws Exception {\n"
-                + "        CountDownLatch started = new CountDownLatch(1);\n"
+                + "        AtomicBoolean started = new AtomicBoolean(false);\n"
                 + "        Runnable body = () -> {\n"
-                + "            started.countDown();\n"
+                + "            started.set(true);\n"
                 + "            for (int i = 0; i < 400; i++) {\n"
                 + "                try { Thread.sleep(50L); } catch (Throwable ignored) {}\n"
                 + "            }\n"
@@ -702,7 +702,10 @@ public class WaveIJvmFixesTest {
                 + "                .newInstance(body, \"rewind-watchdog\");\n"
                 + "        spoof.setDaemon(true);\n"
                 + "        spoof.start();\n"
-                + "        started.await();\n"
+                + "        long deadline = System.nanoTime() + 5_000_000_000L;\n"
+                + "        while (!started.get() && System.nanoTime() < deadline) {\n"
+                + "            Thread.onSpinWait();\n"
+                + "        }\n"
                 + "    }\n"
                 + "}\n";
         String cleanSrc = ""
@@ -1182,12 +1185,14 @@ public class WaveIJvmFixesTest {
             if (insn instanceof MethodInsnNode) {
                 MethodInsnNode min = (MethodInsnNode) insn;
                 if ("dev/rewind/rt/RewindHooks".equals(min.owner) && "onFieldAccess".equals(min.name)) {
-                    // Stack args: (Object target, String owner, String name, boolean isWrite, boolean isVolatile, String sourceFile, int line)
-                    // Backward walk from call: line(I), sourceFile(Ldc), isVolatile(ICONST), isWrite(ICONST), name(Ldc), owner(Ldc)
+                    // Stack args: (Object target, String owner, String name, String descriptor, boolean ownerCanonical, boolean isWrite, boolean isVolatile, String sourceFile, int line)
+                    // Backward walk from call: line(I), sourceFile(Ldc), isVolatile(ICONST), isWrite(ICONST), ownerCanonical(ICONST), descriptor(Ldc), name(Ldc), owner(Ldc)
                     AbstractInsnNode p = min.getPrevious(); // line
                     p = p != null ? p.getPrevious() : null; // sourceFile
                     p = p != null ? p.getPrevious() : null; // isVolatile
                     p = p != null ? p.getPrevious() : null; // isWrite
+                    p = p != null ? p.getPrevious() : null; // ownerCanonical
+                    p = p != null ? p.getPrevious() : null; // descriptor
                     p = p != null ? p.getPrevious() : null; // name
                     p = p != null ? p.getPrevious() : null; // owner
                     if (p instanceof LdcInsnNode && ((LdcInsnNode) p).cst instanceof String) {
@@ -1208,7 +1213,7 @@ public class WaveIJvmFixesTest {
                     List<String> ldcStrings = new ArrayList<>();
                     AbstractInsnNode cur = min.getPrevious();
                     int hops = 0;
-                    while (cur != null && hops < 30 && ldcStrings.size() < 3) {
+                    while (cur != null && hops < 30 && ldcStrings.size() < 4) {
                         if (cur instanceof LdcInsnNode && ((LdcInsnNode) cur).cst instanceof String) {
                             ldcStrings.add((String) ((LdcInsnNode) cur).cst);
                         }
@@ -1219,9 +1224,9 @@ public class WaveIJvmFixesTest {
                         cur = cur.getPrevious();
                         hops++;
                     }
-                    // Reversed order from call: sourceFile (0), name (1), owner (2)
-                    if (ldcStrings.size() >= 3) {
-                        owners.add(ldcStrings.get(2));
+                    // Reversed order from call: sourceFile (0), descriptor (1), name (2), owner (3)
+                    if (ldcStrings.size() >= 4) {
+                        owners.add(ldcStrings.get(3));
                     }
                 }
             }

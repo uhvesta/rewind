@@ -9,13 +9,15 @@ import collections
 from dataclasses import dataclass, field
 from enum import IntEnum
 import hashlib
+import json
 import locale as _locale
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 import traceback
-from typing import Iterable
+from typing import Any, Iterable
 
 from . import _orig
 
@@ -148,6 +150,59 @@ class FailureAnchor:
     sampled_threads: list[SampledThread] = field(default_factory=list)
 
 
+_SURROGATE_PREFIX: str = "__rewind_surrogate_v1__:"
+_SURROGATE_RE = re.compile(f"[{chr(0xD800)}-{chr(0xDFFF)}]")
+
+
+def escape_surrogate_str(value: str) -> str:
+    """Deterministically and reversibly escape lone UTF-16 surrogates for valid UTF-8 encoding."""
+    if not value:
+        return value
+    if not value.startswith(_SURROGATE_PREFIX) and _SURROGATE_RE.search(value) is None:
+        return value
+    out: list[str] = [_SURROGATE_PREFIX]
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif 0xD800 <= code <= 0xDFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def unescape_surrogate_str(value: str) -> str:
+    """Reverse :func:`escape_surrogate_str` losslessly."""
+    if not value.startswith(_SURROGATE_PREFIX):
+        return value
+    body = value[len(_SURROGATE_PREFIX) :]
+    out: list[str] = []
+    idx = 0
+    n = len(body)
+    while idx < n:
+        ch = body[idx]
+        if ch == "\\" and idx + 1 < n:
+            nxt = body[idx + 1]
+            if nxt == "\\":
+                out.append("\\")
+                idx += 2
+                continue
+            if nxt == "u" and idx + 6 <= n:
+                hex_part = body[idx + 2 : idx + 6]
+                try:
+                    cp = int(hex_part, 16)
+                except ValueError:
+                    cp = -1
+                if 0xD800 <= cp <= 0xDFFF:
+                    out.append(chr(cp))
+                    idx += 6
+                    continue
+        out.append(ch)
+        idx += 1
+    return "".join(out)
+
+
 def _write_u32(buf: bytearray, length: int) -> None:
     if length < 0 or length > _MASK32:
         raise ValueError(f"capsule-v2 u32 length out of range: {length}")
@@ -160,7 +215,7 @@ def _write_bytes(buf: bytearray, raw: bytes) -> None:
 
 
 def _write_str(buf: bytearray, s: str) -> None:
-    _write_bytes(buf, s.encode("utf-8"))
+    _write_bytes(buf, escape_surrogate_str(s).encode("utf-8"))
 
 
 def _write_str_slice(buf: bytearray, items: Iterable[str]) -> None:
@@ -172,9 +227,17 @@ def _write_str_slice(buf: bytearray, items: Iterable[str]) -> None:
 
 def _write_btree_map(buf: bytearray, mapping: dict[str, str]) -> None:
     _write_u32(buf, len(mapping))
-    for k, v in sorted(mapping.items(), key=lambda kv: kv[0].encode("utf-8")):
-        _write_str(buf, k)
-        _write_str(buf, v)
+    encoded_items = [
+        (
+            escape_surrogate_str(k).encode("utf-8"),
+            escape_surrogate_str(v).encode("utf-8"),
+        )
+        for k, v in mapping.items()
+    ]
+    encoded_items.sort(key=lambda kv: kv[0])
+    for ek_bytes, ev_bytes in encoded_items:
+        _write_bytes(buf, ek_bytes)
+        _write_bytes(buf, ev_bytes)
 
 
 def _write_slab(out: bytearray, tag: int, payload: bytes | bytearray) -> None:
@@ -255,7 +318,7 @@ class _BinaryReader:
     def read_string(self) -> str:
         raw = self.read_len_bytes()
         try:
-            return raw.decode("utf-8")
+            return unescape_surrogate_str(raw.decode("utf-8"))
         except UnicodeDecodeError as exc:
             raise ValueError("invalid UTF-8 string in capsule-v2") from exc
 
@@ -720,10 +783,234 @@ class CapsuleV2:
             else ""
         )
         return (
-            f"{self.failure_anchor.exception_class.strip()}:"
-            f"{self.failure_anchor.message.strip()}:"
-            f"{top_frame.strip()}"
+            f"{escape_surrogate_str(self.failure_anchor.exception_class.strip())}:"
+            f"{escape_surrogate_str(self.failure_anchor.message.strip())}:"
+            f"{escape_surrogate_str(top_frame.strip())}"
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to a UTF-8 JSON-safe camelCase dict with deterministic ordering and escaped surrogates."""
+        eh = self.entropy_header
+        ef = self.env_file_table
+        fa = self.failure_anchor
+        payload: dict[str, Any] = {
+            "syncRing": [
+                {
+                    "threadId": int(e.thread_id) & _MASK64,
+                    "lamportClock": int(e.lamport_clock) & _MASK64,
+                    "opKind": SyncOpKind(e.op_kind).name.lower(),
+                    "resourceId": int(e.resource_id) & _MASK64,
+                    "siteId": int(e.site_id) & _MASK32,
+                }
+                for e in self.sync_ring
+            ],
+            "entropyHeader": {
+                "masterEntropySeed": int(eh.master_entropy_seed) & _MASK64,
+                "salt32l": int(eh.salt32l) if eh.salt32l is not None else None,
+                "pythonHashSeed": (
+                    int(eh.python_hash_seed) & _MASK32
+                    if eh.python_hash_seed is not None
+                    else None
+                ),
+                "virtualClockEpochNs": int(eh.virtual_clock_epoch_ns),
+                "timezone": escape_surrogate_str(eh.timezone),
+                "locale": escape_surrogate_str(eh.locale),
+            },
+            "clockRngEntries": [
+                {
+                    "seq": int(c.seq) & _MASK64,
+                    "threadId": int(c.thread_id) & _MASK64,
+                    "kind": ClockRngKind(c.kind).name.lower(),
+                    "siteId": int(c.site_id) & _MASK32,
+                    "valueU64": int(c.value_u64) & _MASK64,
+                    "valueI64": int(c.value_i64),
+                }
+                for c in self.clock_rng_entries
+            ],
+            "wireFrames": [
+                {
+                    "connId": int(f.conn_id) & _MASK64,
+                    "protocol": WireProtocol(f.protocol).name.lower(),
+                    "direction": WireDirection(f.direction).name.lower(),
+                    "seq": int(f.seq) & _MASK64,
+                    "payloadBytes": list(bytes(f.payload_bytes)),
+                    **({"peek": True} if f.peek else {}),
+                }
+                for f in self.wire_frames
+            ],
+            "envFileTable": {
+                "envVars": {
+                    ek: escape_surrogate_str(v)
+                    for ek, v in sorted(
+                        ((escape_surrogate_str(k), val) for k, val in ef.env_vars.items()),
+                        key=lambda kv: kv[0],
+                    )
+                },
+                "sysProps": {
+                    ek: escape_surrogate_str(v)
+                    for ek, v in sorted(
+                        ((escape_surrogate_str(k), val) for k, val in ef.sys_props.items()),
+                        key=lambda kv: kv[0],
+                    )
+                },
+                "workspaceFilesRead": [
+                    escape_surrogate_str(p) for p in ef.workspace_files_read
+                ],
+                "workerPrefixTests": [
+                    escape_surrogate_str(t) for t in ef.worker_prefix_tests
+                ],
+            },
+            "failureAnchor": {
+                "targetId": escape_surrogate_str(fa.target_id),
+                "exceptionClass": escape_surrogate_str(fa.exception_class),
+                "message": escape_surrogate_str(fa.message),
+                "stackFrames": [escape_surrogate_str(sf) for sf in fa.stack_frames],
+                "frozenBeforeTeardown": bool(fa.frozen_before_teardown),
+                "sampledThreads": [
+                    {
+                        "threadId": int(t.thread_id) & _MASK64,
+                        "name": escape_surrogate_str(t.name),
+                        "state": escape_surrogate_str(t.state),
+                        "stackFrames": [
+                            escape_surrogate_str(tf) for tf in t.stack_frames
+                        ],
+                    }
+                    for t in fa.sampled_threads
+                ],
+            },
+        }
+        if self.site_table:
+            payload["siteTable"] = {
+                str(int(sid) & _MASK32): escape_surrogate_str(sym)
+                for sid, sym in sorted(
+                    self.site_table.items(), key=lambda kv: int(kv[0]) & _MASK32
+                )
+            }
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CapsuleV2:
+        """Reconstruct CapsuleV2 from :meth:`to_dict`, restoring escaped surrogates."""
+        sync_ring = [
+            SyncRingEntry(
+                thread_id=int(e["threadId"]),
+                lamport_clock=int(e["lamportClock"]),
+                op_kind=SyncOpKind[str(e["opKind"]).upper()],
+                resource_id=int(e["resourceId"]),
+                site_id=int(e["siteId"]),
+            )
+            for e in data.get("syncRing", [])
+        ]
+        eh_raw = data.get("entropyHeader", {})
+        entropy_header = EntropyHeader(
+            master_entropy_seed=int(eh_raw.get("masterEntropySeed", 0)),
+            salt32l=int(eh_raw["salt32l"]) if eh_raw.get("salt32l") is not None else None,
+            python_hash_seed=(
+                int(eh_raw["pythonHashSeed"])
+                if eh_raw.get("pythonHashSeed") is not None
+                else None
+            ),
+            virtual_clock_epoch_ns=int(eh_raw.get("virtualClockEpochNs", 0)),
+            timezone=unescape_surrogate_str(str(eh_raw.get("timezone", "UTC"))),
+            locale=unescape_surrogate_str(str(eh_raw.get("locale", "C"))),
+        )
+        clock_rng_entries = [
+            ClockRngEntry(
+                seq=int(c["seq"]),
+                thread_id=int(c["threadId"]),
+                kind=ClockRngKind[str(c["kind"]).upper()],
+                site_id=int(c["siteId"]),
+                value_u64=int(c["valueU64"]),
+                value_i64=int(c["valueI64"]),
+            )
+            for c in data.get("clockRngEntries", [])
+        ]
+        wire_frames = [
+            WireFrame(
+                conn_id=int(f["connId"]),
+                protocol=WireProtocol[str(f["protocol"]).upper()],
+                direction=WireDirection[str(f["direction"]).upper()],
+                seq=int(f["seq"]),
+                payload_bytes=bytes(int(b) for b in f.get("payloadBytes", [])),
+                peek=bool(f.get("peek", False)),
+            )
+            for f in data.get("wireFrames", [])
+        ]
+        eft_raw = data.get("envFileTable", {})
+        env_file_table = EnvFileTable(
+            env_vars={
+                unescape_surrogate_str(str(k)): unescape_surrogate_str(str(v))
+                for k, v in dict(eft_raw.get("envVars", {})).items()
+            },
+            sys_props={
+                unescape_surrogate_str(str(k)): unescape_surrogate_str(str(v))
+                for k, v in dict(eft_raw.get("sysProps", {})).items()
+            },
+            workspace_files_read=[
+                unescape_surrogate_str(str(p))
+                for p in eft_raw.get("workspaceFilesRead", [])
+            ],
+            worker_prefix_tests=[
+                unescape_surrogate_str(str(t))
+                for t in eft_raw.get("workerPrefixTests", [])
+            ],
+        )
+        fa_raw = data.get("failureAnchor", {})
+        sampled_threads = [
+            SampledThread(
+                thread_id=int(t["threadId"]),
+                name=unescape_surrogate_str(str(t.get("name", ""))),
+                state=unescape_surrogate_str(str(t.get("state", ""))),
+                stack_frames=[
+                    unescape_surrogate_str(str(sf)) for sf in t.get("stackFrames", [])
+                ],
+            )
+            for t in fa_raw.get("sampledThreads", [])
+        ]
+        failure_anchor = FailureAnchor(
+            target_id=unescape_surrogate_str(str(fa_raw.get("targetId", ""))),
+            exception_class=unescape_surrogate_str(str(fa_raw.get("exceptionClass", ""))),
+            message=unescape_surrogate_str(str(fa_raw.get("message", ""))),
+            stack_frames=[
+                unescape_surrogate_str(str(sf)) for sf in fa_raw.get("stackFrames", [])
+            ],
+            frozen_before_teardown=bool(fa_raw.get("frozenBeforeTeardown", False)),
+            sampled_threads=sampled_threads,
+        )
+        site_table = {
+            int(k): unescape_surrogate_str(str(v))
+            for k, v in dict(data.get("siteTable", {})).items()
+        }
+        return cls(
+            sync_ring=sync_ring,
+            entropy_header=entropy_header,
+            clock_rng_entries=clock_rng_entries,
+            wire_frames=wire_frames,
+            env_file_table=env_file_table,
+            failure_anchor=failure_anchor,
+            site_table=site_table,
+        )
+
+    def encode_json(self, *, indent: int | None = None) -> bytes:
+        """Encode this capsule deterministically to UTF-8 JSON with escaped surrogates."""
+        text = json.dumps(
+            self.to_dict(),
+            indent=indent,
+            separators=(",", ":") if indent is None else None,
+            ensure_ascii=False,
+        )
+        if indent is not None:
+            text += "\n"
+        return text.encode("utf-8")
+
+    @classmethod
+    def decode_json(cls, data: bytes | str) -> CapsuleV2:
+        """Decode a UTF-8 JSON capsule created by :meth:`encode_json`."""
+        text = data.decode("utf-8") if isinstance(data, (bytes, bytearray, memoryview)) else data
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("capsule-v2 JSON payload must be an object")
+        return cls.from_dict(parsed)
 
 
 def _capture_default_locale() -> str:
@@ -1264,6 +1551,8 @@ __all__ = [
     "WireDirection",
     "WireFrame",
     "WireProtocol",
+    "escape_surrogate_str",
     "get_active_capsule_recorder",
     "set_active_capsule_recorder",
+    "unescape_surrogate_str",
 ]

@@ -493,25 +493,39 @@ fn strip_ansi_escapes(s: &str) -> String {
 }
 
 fn is_valid_gradle_task_path(tok: &str) -> bool {
-    tok.strip_prefix(':')
-        .is_some_and(|rest| !rest.is_empty() && rest.split(':').all(|seg| !seg.is_empty()))
+    tok.strip_prefix(':').is_some_and(|rest| {
+        !rest.is_empty() && rest.split(':').all(|seg| !seg.trim().is_empty())
+    })
 }
 
-/// Parse task paths marked `FROM-CACHE` in Gradle console output.
-pub(crate) fn parse_from_cache_tasks(stdout: &str, stderr: &str) -> Vec<String> {
-    let mut tasks = BTreeSet::new();
-    for line in stdout.lines().chain(stderr.lines()) {
-        let cleaned = strip_ansi_escapes(line);
-        let trimmed = cleaned.trim();
-        let Some(rest) = trimmed.strip_prefix("> Task ") else {
-            continue;
-        };
-        let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() == 2 && parts[1] == "FROM-CACHE" && is_valid_gradle_task_path(parts[0]) {
-            tasks.insert(parts[0].to_string());
-        }
+const RECOGNIZED_TASK_OUTCOMES: [&str; 5] =
+    ["FROM-CACHE", "UP-TO-DATE", "NO-SOURCE", "SKIPPED", "FAILED"];
+
+/// Parse a single Gradle `> Task <path> [OUTCOME]` console line into `(task_path, outcome)`.
+/// Recognized outcomes are stripped from the right so task names containing spaces parse cleanly.
+/// An empty outcome (`""`) denotes `EXECUTED`.
+fn parse_gradle_task_line(raw_line: &str) -> Option<(String, String)> {
+    let cleaned = strip_ansi_escapes(raw_line);
+    let trimmed = cleaned.trim();
+    let rest = trimmed.strip_prefix("> Task ")?.trim_start();
+    if rest.is_empty() {
+        return None;
     }
-    tasks.into_iter().collect()
+
+    let (task_path, outcome) = if let Some((prefix, last)) = rest.rsplit_once(char::is_whitespace) {
+        if RECOGNIZED_TASK_OUTCOMES.contains(&last) {
+            (prefix.trim_end(), last)
+        } else {
+            (rest, "")
+        }
+    } else {
+        (rest, "")
+    };
+
+    if !is_valid_gradle_task_path(task_path) {
+        return None;
+    }
+    Some((task_path.to_string(), outcome.to_string()))
 }
 
 /// Parse per-task execution outcomes from `> Task :path [OUTCOME]` console lines.
@@ -519,18 +533,19 @@ pub(crate) fn parse_from_cache_tasks(stdout: &str, stderr: &str) -> Vec<String> 
 pub(crate) fn parse_gradle_task_outcomes(stdout: &str, stderr: &str) -> BTreeMap<String, String> {
     let mut outcomes = BTreeMap::new();
     for line in stdout.lines().chain(stderr.lines()) {
-        let cleaned = strip_ansi_escapes(line);
-        let trimmed = cleaned.trim();
-        if let Some(rest) = trimmed.strip_prefix("> Task ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if let Some(&task_path) = parts.first() {
-                if is_valid_gradle_task_path(task_path) {
-                    outcomes.insert(task_path.to_string(), parts[1..].join(" "));
-                }
-            }
+        if let Some((task_path, outcome)) = parse_gradle_task_line(line) {
+            outcomes.insert(task_path, outcome);
         }
     }
     outcomes
+}
+
+/// Parse task paths marked `FROM-CACHE` in Gradle console output.
+pub(crate) fn parse_from_cache_tasks(stdout: &str, stderr: &str) -> Vec<String> {
+    parse_gradle_task_outcomes(stdout, stderr)
+        .into_iter()
+        .filter_map(|(task_path, outcome)| (outcome == "FROM-CACHE").then_some(task_path))
+        .collect()
 }
 
 fn is_console_suppressing_flag(tok: &str) -> bool {
@@ -2739,7 +2754,7 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
 > Task :sub: FROM-CACHE\n\
 > Task ::bad FROM-CACHE\n\
 > Task jar FROM-CACHE\n\
-> Task :jar extra FROM-CACHE\n\
+> Task :jar FROM-CACHE extra\n\
 > Task :jar FROM-CACHE\n\
 \x1b[1m> Task :sub:compileJava FROM-CACHE\x1b[m\n";
         let stderr = "error: FROM-CACHE mentioned on stderr\n> Task :app:test FROM-CACHE\n";
@@ -2962,5 +2977,81 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
             report_b_suppressed.verdict,
             CacheRelocationVerdict::Inconclusive
         );
+    }
+
+    #[test]
+    fn j_stat_13_parses_task_names_with_spaces_across_all_outcomes() {
+        let stdout = "\
+> Task :make output\n\
+> Task :sub:pack output FROM-CACHE\n\
+> Task :check style UP-TO-DATE\n\
+> Task :gen docs NO-SOURCE\n\
+> Task :deploy artifact SKIPPED\n\
+\x1b[31m> Task :verify step FAILED\x1b[0m\n";
+        let outcomes = parse_gradle_task_outcomes(stdout, "");
+        assert_eq!(outcomes.get(":make output").map(String::as_str), Some(""));
+        assert_eq!(
+            outcomes.get(":sub:pack output").map(String::as_str),
+            Some("FROM-CACHE")
+        );
+        assert_eq!(
+            outcomes.get(":check style").map(String::as_str),
+            Some("UP-TO-DATE")
+        );
+        assert_eq!(
+            outcomes.get(":gen docs").map(String::as_str),
+            Some("NO-SOURCE")
+        );
+        assert_eq!(
+            outcomes.get(":deploy artifact").map(String::as_str),
+            Some("SKIPPED")
+        );
+        assert_eq!(
+            outcomes.get(":verify step").map(String::as_str),
+            Some("FAILED")
+        );
+        assert_eq!(
+            parse_from_cache_tasks(stdout, ""),
+            vec![":sub:pack output".to_string()]
+        );
+
+        // End-to-end cache verification with a task name containing spaces.
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["make output".to_string()],
+            output_paths: vec!["build/libs/out.txt".to_string()],
+            gradle_args: Vec::new(),
+            max_diff_entries: 16,
+        };
+        let mut call = 0usize;
+        let report = verify_build_cache_with_runner(&cfg, |inv| {
+            call += 1;
+            write_out(&inv.work_dir, "build/libs/out.txt", b"ok\n")?;
+            if call == 1 {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-space"), b"cached")?;
+                return Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :make output\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                });
+            }
+            let stdout = if call == 2 {
+                "> Task :make output FROM-CACHE\nBUILD SUCCESSFUL\n"
+            } else {
+                "> Task :make output\nBUILD SUCCESSFUL\n"
+            };
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(report.verdict, CacheRelocationVerdict::Relocatable);
+        assert!(report.from_cache_observed);
+        assert_eq!(report.runs[1].from_cache_tasks, vec![":make output".to_string()]);
     }
 }

@@ -406,7 +406,7 @@ static void rewind_register_atfork(void) {
 
 static uint32_t rewind_parse_slot_count(void) {
     const char *env = getenv(REWIND_TRACE_ENV_SLOTS);
-    if (env == NULL || env[0] == '\0') {
+    if (env == NULL || env[0] < '0' || env[0] > '9') {
         return REWIND_TRACE_DEFAULT_SLOTS;
     }
     char *end = NULL;
@@ -415,7 +415,9 @@ static uint32_t rewind_parse_slot_count(void) {
     if (errno != 0 || end == env || *end != '\0') {
         return REWIND_TRACE_DEFAULT_SLOTS;
     }
-    if (val < 64ul || val > (1ul << 24) || (val & (val - 1ul)) != 0ul) {
+    if (val < (unsigned long)REWIND_TRACE_MIN_SLOTS ||
+        val > (unsigned long)REWIND_TRACE_MAX_SLOTS ||
+        (val & (val - 1ul)) != 0ul) {
         return REWIND_TRACE_DEFAULT_SLOTS;
     }
     return (uint32_t)val;
@@ -444,7 +446,8 @@ static bool rewind_validate_shm_header(const RewindTraceRingHeader *hdr,
         return false;
     }
     uint32_t slots = hdr->slot_count;
-    if (slots < 64u || slots > (1u << 24) || (slots & (slots - 1u)) != 0u) {
+    if (slots < REWIND_TRACE_MIN_SLOTS || slots > REWIND_TRACE_MAX_SLOTS ||
+        (slots & (slots - 1u)) != 0u) {
         return false;
     }
     if ((size_t)slots > (SIZE_MAX - sizeof(RewindTraceRingHeader)) / sizeof(RewindTraceSlot)) {
@@ -895,17 +898,20 @@ static bool rewind_shm_acquire_slots(RewindTraceRingHeader *hdr,
     return true;
 }
 
-static void rewind_trace_emit(uint8_t opcode, const char *path) {
-    if (path == NULL || path[0] == '\0') {
-        return;
-    }
-
+static bool rewind_trace_sink_ready(void) {
     if (atomic_load_explicit(&g_init_state, memory_order_acquire) == 0) {
         rewind_ensure_init();
     }
     if (g_shm_ring == NULL &&
         (atomic_load_explicit(&g_trace_sink_error, memory_order_acquire) ||
          atomic_load_explicit(&g_trace_fd, memory_order_acquire) < 0)) {
+        return false;
+    }
+    return true;
+}
+
+static void rewind_trace_emit_resolved(uint8_t opcode, const char *path) {
+    if (path == NULL || path[0] == '\0') {
         return;
     }
 
@@ -1015,6 +1021,75 @@ static void rewind_trace_emit(uint8_t opcode, const char *path) {
     }
 }
 
+static const char *rewind_join_dir_path(const char *dir_buf,
+                                        const char *path,
+                                        char *buf,
+                                        size_t buf_cap) {
+    char dir_copy[4096];
+    size_t dlen = strnlen(dir_buf, sizeof(dir_copy));
+    if (dlen == 0u || dlen >= sizeof(dir_copy) || dir_buf[0] != '/') {
+        return NULL;
+    }
+    memcpy(dir_copy, dir_buf, dlen);
+    dir_copy[dlen] = '\0';
+    while (dlen > 1u && dir_copy[dlen - 1u] == '/') {
+        dlen--;
+        dir_copy[dlen] = '\0';
+    }
+
+    const char *rel = path;
+    while (rel[0] == '.' && rel[1] == '/') {
+        rel += 2;
+        while (rel[0] == '/') {
+            rel++;
+        }
+    }
+
+    int n;
+    if (rel[0] == '\0' || strcmp(rel, ".") == 0) {
+        n = snprintf(buf, buf_cap, "%s", dir_copy);
+    } else if (dlen == 1u && dir_copy[0] == '/') {
+        n = snprintf(buf, buf_cap, "/%s", rel);
+    } else {
+        n = snprintf(buf, buf_cap, "%s/%s", dir_copy, rel);
+    }
+    if (n > 0) {
+        return buf;
+    }
+    return NULL;
+}
+
+static const char *rewind_resolve_cwd_path(const char *path,
+                                           char *buf,
+                                           size_t buf_cap) {
+    if (path == NULL || path[0] == '\0') {
+        return NULL;
+    }
+    if (path[0] == '/') {
+        return path;
+    }
+    if (buf == NULL || buf_cap < 32u) {
+        return NULL;
+    }
+
+    char cwd_buf[4096];
+    int saved_errno = errno;
+    if (getcwd(cwd_buf, sizeof(cwd_buf)) != NULL && cwd_buf[0] == '/') {
+        const char *joined = rewind_join_dir_path(cwd_buf, path, buf, buf_cap);
+        if (joined != NULL) {
+            errno = saved_errno;
+            return joined;
+        }
+    }
+    errno = saved_errno;
+
+    int n = snprintf(buf, buf_cap, "<unresolved-cwd>/%s", path);
+    if (n > 0) {
+        return buf;
+    }
+    return NULL;
+}
+
 static const char *rewind_resolve_at_path(int dirfd,
                                           const char *path,
                                           char *buf,
@@ -1027,18 +1102,18 @@ static const char *rewind_resolve_at_path(int dirfd,
     }
 #ifdef AT_FDCWD
     if (dirfd == AT_FDCWD) {
-        return path;
+        return rewind_resolve_cwd_path(path, buf, buf_cap);
     }
 #endif
     if (buf == NULL || buf_cap < 32u) {
-        return path;
+        return NULL;
     }
 
     char dir_buf[4096];
     bool dir_ok = false;
 
 #if defined(__APPLE__)
-    if (dirfd >= 0 && fcntl(dirfd, F_GETPATH, dir_buf) != -1 && dir_buf[0] != '\0') {
+    if (dirfd >= 0 && fcntl(dirfd, F_GETPATH, dir_buf) != -1 && dir_buf[0] == '/') {
         dir_ok = true;
     }
 #elif defined(__linux__)
@@ -1049,7 +1124,7 @@ static const char *rewind_resolve_at_path(int dirfd,
             ssize_t rlen = readlink(proc_fd, dir_buf, sizeof(dir_buf) - 1u);
             if (rlen > 0 && (size_t)rlen < sizeof(dir_buf) - 1u) {
                 dir_buf[rlen] = '\0';
-                if (dir_buf[0] != '\0') {
+                if (dir_buf[0] == '/') {
                     dir_ok = true;
                 }
             }
@@ -1058,21 +1133,9 @@ static const char *rewind_resolve_at_path(int dirfd,
 #endif
 
     if (dir_ok) {
-        size_t dlen = strlen(dir_buf);
-        while (dlen > 1u && dir_buf[dlen - 1u] == '/') {
-            dlen--;
-            dir_buf[dlen] = '\0';
-        }
-        int n;
-        if (strcmp(path, ".") == 0) {
-            n = snprintf(buf, buf_cap, "%s", dir_buf);
-        } else if (dlen == 1u && dir_buf[0] == '/') {
-            n = snprintf(buf, buf_cap, "/%s", path);
-        } else {
-            n = snprintf(buf, buf_cap, "%s/%s", dir_buf, path);
-        }
-        if (n > 0) {
-            return buf;
+        const char *joined = rewind_join_dir_path(dir_buf, path, buf, buf_cap);
+        if (joined != NULL) {
+            return joined;
         }
     }
 
@@ -1083,11 +1146,31 @@ static const char *rewind_resolve_at_path(int dirfd,
     return NULL;
 }
 
+static void rewind_trace_emit(uint8_t opcode, const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return;
+    }
+    if (!rewind_trace_sink_ready()) {
+        return;
+    }
+    char resolved[4096];
+    const char *effective = rewind_resolve_cwd_path(path, resolved, sizeof(resolved));
+    if (effective != NULL) {
+        rewind_trace_emit_resolved(opcode, effective);
+    }
+}
+
 static void rewind_trace_emit_at(uint8_t opcode, int dirfd, const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return;
+    }
+    if (!rewind_trace_sink_ready()) {
+        return;
+    }
     char resolved[4096];
     const char *effective = rewind_resolve_at_path(dirfd, path, resolved, sizeof(resolved));
     if (effective != NULL) {
-        rewind_trace_emit(opcode, effective);
+        rewind_trace_emit_resolved(opcode, effective);
     }
 }
 

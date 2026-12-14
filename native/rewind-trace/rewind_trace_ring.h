@@ -18,7 +18,9 @@
 #define REWIND_TRACE_HEADER_SIZE 64u
 #define REWIND_TRACE_SLOT_SIZE 64u
 #define REWIND_TRACE_SLOT_PATH_CAP 48u
+#define REWIND_TRACE_MIN_SLOTS 64u
 #define REWIND_TRACE_DEFAULT_SLOTS 65536u
+#define REWIND_TRACE_MAX_SLOTS 524288u
 #define REWIND_TRACE_MAX_PATH_LEN 1024u
 
 #define REWIND_TRACE_ENV_SHM "REWIND_TRACE_SHM"
@@ -70,6 +72,17 @@ typedef struct RewindTraceSlot {
 #if !defined(__cplusplus)
 _Static_assert(sizeof(RewindTraceRingHeader) == 64, "RewindTraceRingHeader must be 64 bytes");
 _Static_assert(sizeof(RewindTraceSlot) == 64, "RewindTraceSlot must be 64 bytes");
+_Static_assert((REWIND_TRACE_MIN_SLOTS & (REWIND_TRACE_MIN_SLOTS - 1u)) == 0u,
+               "REWIND_TRACE_MIN_SLOTS must be a power of two");
+_Static_assert((REWIND_TRACE_MAX_SLOTS & (REWIND_TRACE_MAX_SLOTS - 1u)) == 0u,
+               "REWIND_TRACE_MAX_SLOTS must be a power of two");
+_Static_assert(REWIND_TRACE_DEFAULT_SLOTS >= REWIND_TRACE_MIN_SLOTS &&
+                   REWIND_TRACE_DEFAULT_SLOTS <= REWIND_TRACE_MAX_SLOTS,
+               "REWIND_TRACE_DEFAULT_SLOTS must be within [MIN, MAX]");
+_Static_assert((size_t)REWIND_TRACE_HEADER_SIZE +
+                   (size_t)REWIND_TRACE_MAX_SLOTS * (size_t)REWIND_TRACE_SLOT_SIZE <=
+                   (size_t)(64u * 1024u * 1024u),
+               "Max SHM ring size must not exceed 64 MiB");
 #endif
 
 static inline size_t rewind_trace_ring_byte_size(uint32_t slot_count) {

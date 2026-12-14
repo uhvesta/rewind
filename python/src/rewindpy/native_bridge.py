@@ -7,7 +7,7 @@ import struct
 import types
 import weakref
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Generic, Iterator, TypeVar
 
 from . import _orig
 from .bytecode_engine import (
@@ -60,6 +60,132 @@ _WRITE_KINDS = frozenset(
 _FNV_OFFSET_BASIS = 0xCBF29CE484222325
 _FNV_PRIME = 0x100000001B3
 _MASK64 = 0xFFFFFFFFFFFFFFFF
+_CACHE_MISSING = object()
+_KT = TypeVar("_KT")
+_VT = TypeVar("_VT")
+
+
+class _IdentityWeakCache(Generic[_KT, _VT]):
+    """Identity-keyed weak cache avoiding structural CodeType.__eq__/__hash__ collisions."""
+
+    __slots__ = ("_entries", "__weakref__")
+
+    def __init__(self) -> None:
+        self._entries: dict[int, tuple[weakref.ref[_KT], _VT]] = {}
+
+    def get(self, key: _KT, default: Any = None) -> Any:
+        entry = self._entries.get(id(key))
+        if entry is None:
+            return default
+        ref, val = entry
+        if ref() is key:
+            return val
+        return default
+
+    def __getitem__(self, key: _KT) -> _VT:
+        val = self.get(key, _CACHE_MISSING)
+        if val is _CACHE_MISSING:
+            raise KeyError(key)
+        return val  # type: ignore[return-value]
+
+    def __setitem__(self, key: _KT, value: _VT) -> None:
+        obj_id = id(key)
+        entries = self._entries
+        existing = entries.get(obj_id)
+        if existing is not None and existing[0]() is key:
+            entries[obj_id] = (existing[0], value)
+            return
+
+        cache_ref = weakref.ref(self)
+
+        def _evict(
+            dead_ref: weakref.ref[_KT],
+            _oid: int = obj_id,
+            _cref: weakref.ref[_IdentityWeakCache[_KT, _VT]] = cache_ref,
+        ) -> None:
+            cache = _cref()
+            if cache is not None:
+                cur = cache._entries.get(_oid)
+                if cur is not None and cur[0] is dead_ref:
+                    cache._entries.pop(_oid, None)
+
+        entries[obj_id] = (weakref.ref(key, _evict), value)
+
+    def __contains__(self, key: object) -> bool:
+        entry = self._entries.get(id(key))
+        return entry is not None and entry[0]() is key
+
+    def pop(self, key: _KT, *args: Any) -> Any:
+        if len(args) > 1:
+            raise TypeError(f"pop expected at most 2 arguments, got {1 + len(args)}")
+        obj_id = id(key)
+        entry = self._entries.get(obj_id)
+        if entry is not None and entry[0]() is key:
+            removed = self._entries.pop(obj_id, None)
+            if removed is not None and removed[0] is entry[0]:
+                return removed[1]
+        if args:
+            return args[0]
+        raise KeyError(key)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return sum(1 for ref, _ in list(self._entries.values()) if ref() is not None)
+
+
+class _IdentityWeakSet(Generic[_KT]):
+    """Identity-keyed weak set avoiding structural CodeType.__eq__/__hash__ collisions."""
+
+    __slots__ = ("_entries", "__weakref__")
+
+    def __init__(self) -> None:
+        self._entries: dict[int, weakref.ref[_KT]] = {}
+
+    def add(self, item: _KT) -> None:
+        obj_id = id(item)
+        entries = self._entries
+        existing = entries.get(obj_id)
+        if existing is not None and existing() is item:
+            return
+
+        set_ref = weakref.ref(self)
+
+        def _evict(
+            dead_ref: weakref.ref[_KT],
+            _oid: int = obj_id,
+            _sref: weakref.ref[_IdentityWeakSet[_KT]] = set_ref,
+        ) -> None:
+            wset = _sref()
+            if wset is not None and wset._entries.get(_oid) is dead_ref:
+                wset._entries.pop(_oid, None)
+
+        entries[obj_id] = weakref.ref(item, _evict)
+
+    def discard(self, item: _KT) -> None:
+        obj_id = id(item)
+        existing = self._entries.get(obj_id)
+        if existing is not None and existing() is item:
+            self._entries.pop(obj_id, None)
+
+    def __contains__(self, item: object) -> bool:
+        existing = self._entries.get(id(item))
+        return existing is not None and existing() is item
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __iter__(self) -> Iterator[_KT]:
+        live: list[_KT] = []
+        for ref in list(self._entries.values()):
+            obj = ref()
+            if obj is not None:
+                live.append(obj)
+        return iter(live)
+
+    def __len__(self) -> int:
+        return sum(1 for ref in list(self._entries.values()) if ref() is not None)
 
 __all__ = [
     "ACTION_DISABLE",
@@ -225,13 +351,11 @@ class MemEvent:
 
 
 class CodeActionTable:
-    """Per-code 2-bit action bitmap table backed by native C11 or WeakKeyDictionary."""
+    """Per-code 2-bit action bitmap table backed by native C11 or identity weak cache."""
 
     def __init__(self, *, prefer_native: bool = True) -> None:
         self._use_native = bool(prefer_native and HAS_NATIVE)
-        self._bitmaps: weakref.WeakKeyDictionary[types.CodeType, bytes] = (
-            weakref.WeakKeyDictionary()
-        )
+        self._bitmaps: _IdentityWeakCache[types.CodeType, bytes] = _IdentityWeakCache()
         self._lock = _orig.orig_Lock()
 
     @property
@@ -359,19 +483,20 @@ class NativeRingBuffer:
         loc: str = "",
     ) -> int:
         """Record a memory event and return its assigned monotonic sequence number."""
-        if self._is_active_native_session() and _native_mod is not None:
-            return int(
-                _native_mod.record_mem_event(
-                    obj_id,
-                    key_hash,
-                    tid,
-                    step,
-                    code_id,
-                    offset,
-                    kind,
-                    flags,
-                )
+        if self._use_native and _native_mod is not None:
+            seq = _native_mod.record_mem_event(
+                obj_id,
+                key_hash,
+                tid,
+                step,
+                code_id,
+                offset,
+                kind,
+                flags,
+                expected_session_id=self._native_session_id,
             )
+            if seq is not None:
+                return int(seq)
         with self._lock:
             if not self._ring:
                 self._ring = [None] * self._capacity
@@ -394,9 +519,13 @@ class NativeRingBuffer:
 
     def drain_events(self, max_events: int = 0) -> list[MemEvent]:
         """Drain up to ``max_events`` (0 = all) unread events, advancing read cursor."""
-        if self._is_active_native_session() and _native_mod is not None:
-            raw = _native_mod.drain_events(max_events)
-            return [MemEvent(*t) for t in raw]
+        if self._use_native and _native_mod is not None:
+            raw = _native_mod.drain_events(
+                max_events,
+                expected_session_id=self._native_session_id,
+            )
+            if raw is not None:
+                return [MemEvent(*t) for t in raw]
         with self._lock:
             if not self._ring:
                 return []
@@ -421,9 +550,13 @@ class NativeRingBuffer:
         """Return up to ``limit`` most-recent unread events without advancing read cursor."""
         if limit <= 0:
             return []
-        if self._is_active_native_session() and _native_mod is not None:
-            raw = _native_mod.peek_events(limit)
-            return [MemEvent(*t) for t in raw]
+        if self._use_native and _native_mod is not None:
+            raw = _native_mod.peek_events(
+                limit,
+                expected_session_id=self._native_session_id,
+            )
+            if raw is not None:
+                return [MemEvent(*t) for t in raw]
         with self._lock:
             if not self._ring:
                 return []
@@ -465,23 +598,34 @@ class NativeRingBuffer:
 
     def clear_ring(self) -> None:
         """Reset the ring buffer cursors and clear stored events."""
-        if self._use_native and _native_mod is not None:
-            with self._lock:
+        with self._lock:
+            if self._use_native and _native_mod is not None:
+                cleared = _native_mod.clear_ring(
+                    expected_session_id=self._native_session_id,
+                )
+                if cleared is False:
+                    # Stale handle: reset only per-instance fallback storage without disturbing active native session.
+                    self._ring = [None] * self._capacity
+                    self._write_seq = 0
+                    self._read_seq = 0
+                    return
                 self._ring = []
                 self._write_seq = 0
                 self._read_seq = 0
-                self._reset_native_ring()
-        else:
-            with self._lock:
-                self._ring = [None] * self._capacity
-                self._write_seq = 0
-                self._read_seq = 0
+                return
+            self._ring = [None] * self._capacity
+            self._write_seq = 0
+            self._read_seq = 0
 
     def ring_stats(self) -> tuple[int, int, int]:
         """Return ``(write_seq, read_seq, capacity)``."""
-        if self._is_active_native_session() and _native_mod is not None:
-            w, r, cap = _native_mod.ring_stats()
-            return (int(w), int(r), int(cap))
+        if self._use_native and _native_mod is not None:
+            stats = _native_mod.ring_stats(
+                expected_session_id=self._native_session_id,
+            )
+            if stats is not None:
+                w, r, cap = stats
+                return (int(w), int(r), int(cap))
         with self._lock:
             return (self._write_seq, self._read_seq, self._capacity)
 

@@ -893,11 +893,13 @@ fn build_bisect_time_next_pointers(
         vec![
             format!("rewind inspect where {run_id}{sflag}"),
             format!("rewind replay {run_id}{sflag}"),
+            format!("rewind prove {run_id}{sflag}"),
         ]
     } else if let Some(preset) = report.preset_results.iter().find(|p| !p.passed) {
         vec![
             format!("rewind inspect where {}{sflag}", preset.run_id),
             format!("rewind replay {}{sflag}", preset.run_id),
+            format!("rewind prove {}{sflag}", preset.run_id),
         ]
     } else {
         vec![format!("rewind inspect ls{sflag}")]
@@ -1274,14 +1276,23 @@ fn write_sweep_env_output(
     let mut keep = write_line_ignoring_broken_pipe(
         out,
         format_args!(
-            "sweep-env: baseline={} status={} manifest_found={} tested={} flipping={}",
+            "sweep-env: baseline={} status={} manifest_found={} tested={} flipping={} inconclusive={}",
             report.baseline_run_id,
             report.baseline_status,
             report.manifest_used,
             report.factors_tested.len(),
-            report.flipping_factors.len()
+            report.flipping_factors.len(),
+            report.inconclusive
         ),
     )?;
+    if keep {
+        if let Some(reason) = report.inconclusive_reason.as_deref() {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("  inconclusive_reason: {reason}"),
+            )?;
+        }
+    }
 
     if keep && !report.factors_tested.is_empty() {
         keep = write_line_ignoring_broken_pipe(
@@ -1347,6 +1358,18 @@ fn write_sweep_env_output(
     flush_ignoring_broken_pipe(out)
 }
 
+pub(crate) fn sweep_env_exit_code(report: &SweepEnvReport) -> i32 {
+    if report.baseline_outcome.is_some_and(|c| !c.is_valid_run()) {
+        2
+    } else if !report.flipping_factors.is_empty() {
+        1
+    } else if report.inconclusive || report.outcome_breakdown.invalid_runs() > 0 {
+        2
+    } else {
+        0
+    }
+}
+
 /// Handler for `rewind check --sweep-env`.
 pub(crate) fn handle_sweep_env(args: &SweepEnvParams<'_>) -> Result<i32> {
     let setup = resolve_target_execution_from_check_args(
@@ -1368,11 +1391,7 @@ pub(crate) fn handle_sweep_env(args: &SweepEnvParams<'_>) -> Result<i32> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write_sweep_env_output(&report, &setup.store_dir, &next, args.check.json, &mut out)?;
-    Ok(if !report.flipping_factors.is_empty() {
-        1
-    } else {
-        0
-    })
+    Ok(sweep_env_exit_code(&report))
 }
 
 // ============================================================================
@@ -2412,5 +2431,257 @@ public class TimerTest {
         assert_eq!(policy.port_range_size, Some(32));
         assert!(policy.netns);
         assert!(policy.no_warm_pool);
+    }
+
+    #[test]
+    fn sweep_env_exit_code_returns_2_when_execution_is_invalid() {
+        use rewind_core::schema::{OutcomeBreakdown, OutcomeClass};
+        use rewind_core::sweep_env::{EnvFactorKind, EnvFactorResult};
+
+        let mut ok_report = SweepEnvReport {
+            baseline_run_id: "b1".into(),
+            baseline_status: RunStatus::Pass,
+            baseline_outcome: Some(OutcomeClass::TargetPass),
+            manifest_used: true,
+            factors_tested: Vec::new(),
+            flipping_factors: Vec::new(),
+            retained_run_ids: vec!["b1".into()],
+            inconclusive: false,
+            inconclusive_reason: None,
+            outcome_breakdown: OutcomeBreakdown {
+                target_pass: 1,
+                ..Default::default()
+            },
+        };
+        assert_eq!(sweep_env_exit_code(&ok_report), 0);
+
+        let flip = EnvFactorResult {
+            factor: EnvFactorKind::Locale,
+            value: "tr_TR.UTF-8".into(),
+            observed_in_manifest: true,
+            run_id: "p1".into(),
+            status: RunStatus::Fail,
+            outcome_class: Some(OutcomeClass::TargetFailure),
+            flipped: true,
+            failure_message: Some("boom".into()),
+        };
+        ok_report.flipping_factors.push(flip);
+        assert_eq!(sweep_env_exit_code(&ok_report), 1);
+
+        let invalid_baseline = SweepEnvReport {
+            baseline_run_id: "b2".into(),
+            baseline_status: RunStatus::Pass,
+            baseline_outcome: Some(OutcomeClass::TargetNotReached),
+            manifest_used: false,
+            factors_tested: Vec::new(),
+            flipping_factors: Vec::new(),
+            retained_run_ids: vec!["b2".into()],
+            inconclusive: true,
+            inconclusive_reason: Some("baseline failed".into()),
+            outcome_breakdown: OutcomeBreakdown {
+                target_not_reached: 1,
+                ..Default::default()
+            },
+        };
+        assert_eq!(sweep_env_exit_code(&invalid_baseline), 2);
+
+        // Confirmed valid flip takes exit 1 even if an unrelated factor probe was invalid, while
+        // any invalid execution with no confirmed flip returns inconclusive exit 2 (never 0).
+        ok_report.inconclusive = true;
+        ok_report.outcome_breakdown.harness_error = 1;
+        assert_eq!(sweep_env_exit_code(&ok_report), 1);
+
+        ok_report.flipping_factors.clear();
+        assert_eq!(sweep_env_exit_code(&ok_report), 2);
+    }
+
+    #[test]
+    fn bisect_time_persists_clock_epoch_ms_for_replay_fork_and_prove() {
+        use clap::Parser;
+        use rewind_cli_common::commands::{
+            execute_fork_with_backend, execute_replay_with_backend,
+        };
+        use rewind_core::prove::{prove_perturbation_causation, ProofVerdict, ProveConfig};
+        use rewind_core::runner::{WorkerAdapter, WorkerCommand};
+
+        #[derive(Parser)]
+        struct WrapFork {
+            #[command(flatten)]
+            args: rewind_cli_common::cli::ForkArgs,
+        }
+        #[derive(Parser)]
+        struct WrapReplay {
+            #[command(flatten)]
+            args: rewind_cli_common::cli::ReplayArgs,
+        }
+
+        let dir = tempdir().unwrap();
+        let store_dir = dir.path().join("runs");
+        let store = RunStore::new(store_dir.clone());
+
+        struct ThresholdEpochAdapter;
+        impl WorkerAdapter for ThresholdEpochAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+import json, os, sys
+with open(os.environ["REWIND_CONFIG"]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+seed = int(cfg["seed"])
+ev = json.dumps({"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}, separators=(",", ":")) + "\n"
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    out.write(ev)
+data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + seed.to_bytes(8, "little") + bytes([0, 0])
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(data)
+epoch_ms = int(os.environ.get("REWIND_CLOCK_EPOCH_MS", "0") or "0")
+if epoch_ms >= 1750000000000:
+    with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+        json.dump({"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"expired cert","step":1,"thread":"T0","location":None,"deadlock":None,"divergence":None}}, out)
+    sys.exit(1)
+else:
+    with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+        json.dump({"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":None}, out)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        struct AdapterBackend;
+        impl CliBackend for AdapterBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewind"
+            }
+            fn resolve_for_check(
+                &self,
+                _args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                unreachable!()
+            }
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                Ok((
+                    Box::new(ThresholdEpochAdapter),
+                    "script".to_string(),
+                    "line".to_string(),
+                ))
+            }
+        }
+
+        let base_req = RunRequest {
+            runtime: RuntimeKind::Python,
+            target: "cert.py::test_expiry".to_string(),
+            mode: rewind_core::runner::RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 30_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:00".to_string(),
+            runtime_version: "3.12.0".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "script".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: rewind_core::schema::PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: 30_000,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: Default::default(),
+            no_warm_pool: true,
+        };
+        let cfg = BisectTimeConfig {
+            from_epoch_ms: 1_700_000_000_000,
+            to_epoch_ms: 1_800_000_000_000,
+            tolerance_ms: 86_400_000,
+            probe_presets: false,
+            presets: Vec::new(),
+        };
+        let bt = execute_bisect_time(&store, &ThresholdEpochAdapter, &base_req, &cfg).unwrap();
+        assert_eq!(bt.verdict, BisectVerdict::TransitionFound);
+        let fail_id = bt.first_fail_run_id.clone().unwrap();
+        let next = build_bisect_time_next_pointers(&bt, Some(&store_dir));
+        assert!(next.iter().any(|n| n.starts_with(&format!("rewind prove {fail_id}"))));
+
+        let (fail_rec, fail_dir) = store.read_run_record(&fail_id).unwrap();
+        assert!(fail_rec.perturbations.clock_epoch_ms.is_some());
+        assert_eq!(
+            fail_rec.perturbations.clock_epoch_ms,
+            bt.first_fail_epoch_ms
+        );
+
+        let replay_args = WrapReplay::try_parse_from(["replay", &fail_id]).unwrap().args;
+        let replay_out = execute_replay_with_backend(
+            &replay_args,
+            &AdapterBackend,
+            &store,
+            &fail_rec,
+            fail_dir.clone(),
+        )
+        .unwrap();
+        assert_eq!(replay_out.run.status, RunStatus::Fail);
+        assert_eq!(
+            replay_out.run.perturbations.clock_epoch_ms,
+            fail_rec.perturbations.clock_epoch_ms
+        );
+
+        let fork_args = WrapFork::try_parse_from(["fork", &fail_id, "0", "--seed", "9"])
+            .unwrap()
+            .args;
+        let fork_out = execute_fork_with_backend(
+            &fork_args,
+            &AdapterBackend,
+            &store,
+            &fail_rec,
+            fail_dir,
+            0,
+        )
+        .unwrap();
+        assert_eq!(fork_out.run.status, RunStatus::Fail);
+        assert_eq!(
+            fork_out.run.perturbations.clock_epoch_ms,
+            fail_rec.perturbations.clock_epoch_ms
+        );
+
+        let proof = prove_perturbation_causation(
+            &store,
+            &ThresholdEpochAdapter,
+            &fail_id,
+            &ProveConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenPerturbationCausal, "{}", proof.explanation);
+        assert_eq!(proof.factor.as_ref().unwrap().name, "clockEpochMs");
     }
 }

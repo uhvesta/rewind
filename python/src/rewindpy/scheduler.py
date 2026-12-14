@@ -817,9 +817,18 @@ def _validate_lock_acquire_args(blocking: bool, timeout: float) -> None:
 
 
 @dataclass(slots=True)
+class _CondWaitTicket:
+    tid: int
+    active: bool = True
+    blocked: bool = False
+    notified: bool = False
+    wakeup_vc: list[int] | None = None
+
+
+@dataclass(slots=True)
 class ConditionState:
     res_id: str
-    waiters: deque[int] = field(default_factory=deque)
+    waiters: deque[_CondWaitTicket] = field(default_factory=deque)
     notify_vc: list[int] = field(default_factory=list)
     wakeup_vcs: dict[int, list[int]] = field(default_factory=dict)
 
@@ -3129,7 +3138,13 @@ class RewindScheduler:
                 raise RewindAbortError()
 
             tid = self._next_tid
+            prev_next_tid = tid
             self._next_tid += 1
+            prev_caller_vc = list(caller.vc)
+            has_prev_managed = hasattr(thread_obj, "_managed")
+            prev_managed = getattr(thread_obj, "_managed", None)
+            creator_actor: tuple[int, int] | None = None
+            prev_creator_actor_seq: int | None = None
             prio = (
                 (0, self._sched_rng.next_u64())
                 if (
@@ -3160,7 +3175,8 @@ class RewindScheduler:
                             if val > child_actor_vc.get(k, 0):
                                 child_actor_vc[k] = val
                     self._actor_vcs[(tid, 0)] = child_actor_vc
-                    creator_actor_vc[creator_actor] = creator_actor_vc.get(creator_actor, 0) + 1
+                    prev_creator_actor_seq = creator_actor_vc.get(creator_actor)
+                    creator_actor_vc[creator_actor] = (prev_creator_actor_seq or 0) + 1
                 self._vc_inc(caller.vc, caller.tid)
             mt = ManagedThread(
                 tid=tid,
@@ -3182,7 +3198,42 @@ class RewindScheduler:
             thread_obj._managed = mt
             self.live_thread_count += 1
             self._worker_done_events.append(done_event)
-            _orig.orig_start_new_thread(self._child_thread_entry, (mt, thread_obj, ready_event, done_event))
+            try:
+                _orig.orig_start_new_thread(self._child_thread_entry, (mt, thread_obj, ready_event, done_event))
+            except BaseException:
+                mt.state = "finished"
+                self._threads.pop(tid, None)
+                if self._threads_ordered and self._threads_ordered[-1] is mt:
+                    self._threads_ordered.pop()
+                else:
+                    try:
+                        self._threads_ordered.remove(mt)
+                    except ValueError:
+                        pass
+                try:
+                    self._worker_done_events.remove(done_event)
+                except ValueError:
+                    pass
+                self._actor_vcs.pop((tid, 0), None)
+                if creator_actor is not None:
+                    creator_vc_map = self._actor_vcs.get(creator_actor)
+                    if creator_vc_map is not None:
+                        if prev_creator_actor_seq is None:
+                            creator_vc_map.pop(creator_actor, None)
+                        else:
+                            creator_vc_map[creator_actor] = prev_creator_actor_seq
+                caller.vc = prev_caller_vc
+                self.live_thread_count = max(0, self.live_thread_count - 1)
+                if self._next_tid == tid + 1:
+                    self._next_tid = prev_next_tid
+                if has_prev_managed:
+                    thread_obj._managed = prev_managed
+                else:
+                    try:
+                        delattr(thread_obj, "_managed")
+                    except AttributeError:
+                        pass
+                raise
 
         self._update_concurrency_epoch()
         # Wait outside _sched_lock for child OS thread to register ident
@@ -3284,7 +3335,11 @@ class RewindScheduler:
                 if run_body is not None:
                     run_body()
                 else:
-                    thread_obj.run()
+                    ctx = getattr(thread_obj, "_context", None)
+                    if ctx is not None:
+                        ctx.run(thread_obj.run)
+                    else:
+                        thread_obj.run()
             finally:
                 if trace_fn is not None:
                     sys.settrace(None)
@@ -7868,36 +7923,20 @@ class RewindScheduler:
     ) -> bool:
         if self._should_bypass_sync():
             return False
+        has_release_save = hasattr(lock_obj, "_release_save")
+        _unset = object()
+        saved_state: Any = _unset
+        inline_rewind_lock = False
+        ticket: _CondWaitTicket | None = None
+
         with self._sched_lock:
             caller = self._require_caller_locked()
             cst = self._get_cond_state(cond_obj)
             eff_loc = self._turbo_eff_loc_locked(loc, caller.loc)
-
-        has_release_save = hasattr(lock_obj, "_release_save")
-        saved_state = None
-        inline_rewind_lock = False
-        if has_release_save:
-            saved_state = lock_obj._release_save()
-        elif timeout is not None and timeout <= 0:
-            lock_obj.release()
-        else:
-            with self._sched_lock:
+            if not has_release_save and not (timeout is not None and timeout <= 0):
                 st = self._lock_states.get(id(lock_obj))
                 if st is not None and not st.is_reentrant:
                     inline_rewind_lock = True
-                else:
-                    inline_rewind_lock = False
-            if not inline_rewind_lock:
-                lock_obj.release()
-
-        notified = False
-        try:
-            if timeout is not None and timeout <= 0:
-                return False
-            with self._sched_lock:
-                caller = self._require_caller_locked()
-                if inline_rewind_lock:
-                    st = self._lock_states[id(lock_obj)]
                     if st.owner is None:
                         raise RuntimeError("release unlocked lock")
                     st.count = 0
@@ -7932,13 +7971,63 @@ class RewindScheduler:
                         res=st.res_id,
                         detail=f"woke=T{woke_tid}" if woke_tid is not None else "",
                     )
-                if (
+            ticket = _CondWaitTicket(tid=caller.tid)
+            cst.waiters.append(ticket)
+
+        if not inline_rewind_lock:
+            try:
+                if has_release_save:
+                    saved_state = lock_obj._release_save()
+                else:
+                    lock_obj.release()
+            except BaseException:
+                with self._sched_lock:
+                    ticket.active = False
+                    try:
+                        cst.waiters.remove(ticket)
+                    except ValueError:
+                        pass
+                raise
+
+        notified = False
+        try:
+            with self._sched_lock:
+                caller = self._require_caller_locked()
+                if ticket.notified:
+                    ticket.active = False
+                    try:
+                        cst.waiters.remove(ticket)
+                    except ValueError:
+                        pass
+                    self._spurious_streaks[(caller.tid, cst.res_id)] = 0
+                    cst_vc = cst.wakeup_vcs.pop(caller.tid, None)
+                    wvc = ticket.wakeup_vc if ticket.wakeup_vc is not None else cst_vc
+                    if (
+                        (self.detect_races or self.detect_check_then_act)
+                        and not self._in_turbo_prefix
+                        and wvc
+                    ):
+                        self._merge_vc(caller.vc, wvc)
+                    notified = True
+                elif timeout is not None and timeout <= 0:
+                    ticket.active = False
+                    try:
+                        cst.waiters.remove(ticket)
+                    except ValueError:
+                        pass
+                    notified = False
+                elif (
                     timeout is not None
                     and timeout > 0
                     and self._should_timeout_chaos_locked(
                         caller, op="cond.wait", res=cst.res_id, loc=eff_loc
                     )
                 ):
+                    ticket.active = False
+                    try:
+                        cst.waiters.remove(ticket)
+                    except ValueError:
+                        pass
                     self._schedule_decision_locked(
                         caller=caller,
                         decision_kind=DECISION_YIELD,
@@ -7946,8 +8035,13 @@ class RewindScheduler:
                         loc=eff_loc,
                         res=cst.res_id,
                     )
-                    return False
-                if allow_spurious and self._should_spurious_wakeup_locked(caller.tid, cst.res_id):
+                    notified = False
+                elif allow_spurious and self._should_spurious_wakeup_locked(caller.tid, cst.res_id):
+                    ticket.active = False
+                    try:
+                        cst.waiters.remove(ticket)
+                    except ValueError:
+                        pass
                     eff_loc = self._emit_event_locked(
                         step=self.current_step,
                         t=self.virtual_time_ns,
@@ -7965,49 +8059,56 @@ class RewindScheduler:
                         loc=eff_loc,
                         res=cst.res_id,
                     )
-                    return True
-                self._spurious_streaks[(caller.tid, cst.res_id)] = 0
-                deadline_ns = self._deadline_ns(timeout)
-                caller.state = "blocked"
-                caller.blocked_res = cst.res_id
-                caller.deadline_ns = deadline_ns
-                caller.timed_out = False
-                cst.waiters.append(caller.tid)
-
-                eff_loc = self._emit_event_locked(
-                    step=self.current_step,
-                    t=self.virtual_time_ns,
-                    tid=caller.name,
-                    kind="SYNC_BLOCK",
-                    op="cond.wait",
-                    loc=eff_loc,
-                    res=cst.res_id,
-                    detail="",
-                )
-                self._schedule_decision_locked(
-                    caller=caller,
-                    decision_kind=DECISION_YIELD,
-                    op="cond.wait",
-                    loc=eff_loc,
-                    res=cst.res_id,
-                )
-                if caller.timed_out:
-                    caller.timed_out = False
-                    if caller.tid in cst.waiters:
-                        cst.waiters.remove(caller.tid)
-                    cst.wakeup_vcs.pop(caller.tid, None)
-                    notified = False
-                else:
                     notified = True
-                    ticket = cst.wakeup_vcs.pop(caller.tid, None)
-                    if (
-                        (self.detect_races or self.detect_check_then_act)
-                        and not self._in_turbo_prefix
-                        and ticket
-                    ):
-                        self._merge_vc(caller.vc, ticket)
+                else:
+                    self._spurious_streaks[(caller.tid, cst.res_id)] = 0
+                    deadline_ns = self._deadline_ns(timeout)
+                    caller.state = "blocked"
+                    caller.blocked_res = cst.res_id
+                    caller.deadline_ns = deadline_ns
+                    caller.timed_out = False
+                    ticket.blocked = True
+                    try:
+                        eff_loc = self._emit_event_locked(
+                            step=self.current_step,
+                            t=self.virtual_time_ns,
+                            tid=caller.name,
+                            kind="SYNC_BLOCK",
+                            op="cond.wait",
+                            loc=eff_loc,
+                            res=cst.res_id,
+                            detail="",
+                        )
+                        self._schedule_decision_locked(
+                            caller=caller,
+                            decision_kind=DECISION_YIELD,
+                            op="cond.wait",
+                            loc=eff_loc,
+                            res=cst.res_id,
+                        )
+                    finally:
+                        ticket.active = False
+                        ticket.blocked = False
+                        try:
+                            cst.waiters.remove(ticket)
+                        except ValueError:
+                            pass
+                    if caller.timed_out:
+                        caller.timed_out = False
+                        cst.wakeup_vcs.pop(caller.tid, None)
+                        notified = False
+                    else:
+                        notified = True
+                        cst_vc = cst.wakeup_vcs.pop(caller.tid, None)
+                        wvc = ticket.wakeup_vc if ticket.wakeup_vc is not None else cst_vc
+                        if (
+                            (self.detect_races or self.detect_check_then_act)
+                            and not self._in_turbo_prefix
+                            and wvc
+                        ):
+                            self._merge_vc(caller.vc, wvc)
         finally:
-            if hasattr(lock_obj, "_acquire_restore") and saved_state is not None:
+            if saved_state is not _unset and hasattr(lock_obj, "_acquire_restore"):
                 lock_obj._acquire_restore(saved_state)
             else:
                 lock_obj.acquire()
@@ -8023,15 +8124,35 @@ class RewindScheduler:
             cst = self._get_cond_state(cond_obj)
             woke: list[str] = []
             woken_tids: list[int] = []
+            notified_tickets: list[_CondWaitTicket] = []
             while n > 0 and cst.waiters:
-                wtid = cst.waiters.popleft()
+                ticket = cst.waiters.popleft()
+                if not ticket.active:
+                    continue
+                wtid = ticket.tid
                 w = self._threads.get(wtid)
-                if w is not None and w.state == "blocked" and w.blocked_res == cst.res_id:
-                    w.state = "runnable"
-                    w.blocked_res = ""
-                    w.deadline_ns = None
+                if w is None or w.state == "finished":
+                    ticket.active = False
+                    continue
+                if ticket.blocked:
+                    if w.state == "blocked" and w.blocked_res == cst.res_id:
+                        ticket.active = False
+                        ticket.notified = True
+                        w.state = "runnable"
+                        w.blocked_res = ""
+                        w.deadline_ns = None
+                        woke.append(w.name)
+                        woken_tids.append(wtid)
+                        notified_tickets.append(ticket)
+                        n -= 1
+                else:
+                    # Waiter registered ticket before releasing an external/wrapped lock and
+                    # has not yet re-entered _sched_lock to block.
+                    ticket.active = False
+                    ticket.notified = True
                     woke.append(w.name)
                     woken_tids.append(wtid)
+                    notified_tickets.append(ticket)
                     n -= 1
             eff_loc = self._turbo_eff_loc_locked(loc, caller.loc)
             eff_loc = self._emit_event_locked(
@@ -8047,8 +8168,9 @@ class RewindScheduler:
             if woke:
                 if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
                     snap = list(caller.vc)
-                    for wtid in woken_tids:
-                        cst.wakeup_vcs[wtid] = list(snap)
+                    for t in notified_tickets:
+                        t.wakeup_vc = list(snap)
+                        cst.wakeup_vcs[t.tid] = list(snap)
                     self._vc_inc(caller.vc, caller.tid)
                 self._record_wakeup_locked(woken_tids)
                 did_yield = True

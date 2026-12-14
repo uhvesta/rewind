@@ -341,6 +341,8 @@ pub struct PerturbationConfig {
     pub clock_chaos: bool,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "clockEpochPreset")]
     pub clock_epoch: Option<ClockEpoch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_epoch_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub listdir_shuffle: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -484,6 +486,7 @@ impl PerturbationConfig {
     pub fn is_default(&self) -> bool {
         !self.clock_chaos
             && self.clock_epoch.is_none()
+            && self.clock_epoch_ms.is_none()
             && !self.listdir_shuffle
             && !self.hermetic_fs
             && !self.fail_on_unhermetic_fs
@@ -1049,6 +1052,7 @@ pub struct RunRecord {
     pub fork_from_step: Option<u64>,
     pub status: RunStatus,
     pub exit_code: i32,
+    #[serde(default)]
     pub steps: u64,
     pub virtual_time_ns: u64,
     pub event_count: u64,
@@ -1276,6 +1280,7 @@ pub struct WorkerConfig {
 pub struct WorkerResult {
     pub status: RunStatus,
     pub exit_code: i32,
+    #[serde(default)]
     pub steps: u64,
     pub virtual_time_ns: u64,
     pub event_count: Option<u64>,
@@ -1512,7 +1517,7 @@ pub(crate) fn looks_like_harness_bootstrap_failure(text: &str) -> bool {
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
-fn is_harness_error_failure(f: &FailureInfo) -> bool {
+pub(crate) fn is_harness_error_failure(f: &FailureInfo) -> bool {
     let kind_lower = f.kind.to_ascii_lowercase();
     kind_lower.starts_with("harness_")
         || matches!(
@@ -1829,6 +1834,9 @@ fn is_target_not_reached_failure(f: &FailureInfo) -> bool {
         "no tests found",
     ];
     let kind_lower = f.kind.to_ascii_lowercase();
+    if kind_lower.trim() == "target_not_reached" {
+        return true;
+    }
     let msg_lower = f.message.to_ascii_lowercase();
     PHRASES
         .iter()
@@ -1899,7 +1907,7 @@ pub fn classify_outcome(record: &RunRecord) -> OutcomeClass {
     }
 
     if record.status == RunStatus::HarnessError
-        || (record.status == RunStatus::Error
+        || ((record.status == RunStatus::Error || record.status == RunStatus::Pass)
             && record.failure.as_ref().is_some_and(is_harness_error_failure))
     {
         return OutcomeClass::HarnessError;
@@ -1915,11 +1923,15 @@ pub fn classify_outcome(record: &RunRecord) -> OutcomeClass {
         return OutcomeClass::InstrumentationAbort;
     }
 
-    if !record.status.is_pass() && is_environment_failure(record) {
+    if (!record.status.is_pass() || record.exit_code != 0 || record.failure.is_some())
+        && is_environment_failure(record)
+    {
         return OutcomeClass::EnvironmentFailure;
     }
 
     if record.target_reached == Some(false)
+        || (matches!(record.status, RunStatus::Pass | RunStatus::Error)
+            && (record.target_entry == Some(false) || record.valid_completion == Some(false)))
         || record
             .failure
             .as_ref()
@@ -1944,6 +1956,9 @@ pub fn classify_outcome(record: &RunRecord) -> OutcomeClass {
     if record.status == RunStatus::Pass {
         if record.target_entry == Some(false) || record.valid_completion == Some(false) {
             return OutcomeClass::TargetNotReached;
+        }
+        if record.exit_code != 0 || record.failure.is_some() {
+            return OutcomeClass::InstrumentationAbort;
         }
         return OutcomeClass::TargetPass;
     }
@@ -2025,6 +2040,9 @@ pub fn evidence_eligibility(record: &RunRecord) -> Result<EvidenceKind, Evidence
         OutcomeClass::TargetNotReached => return Err(EvidenceIneligible::TargetNotReached),
         OutcomeClass::StepBudgetExhausted => return Err(EvidenceIneligible::StepBudgetExhausted),
     };
+    if kind == EvidenceKind::Pass && (record.exit_code != 0 || record.failure.is_some()) {
+        return Err(EvidenceIneligible::InvalidCompletion);
+    }
     if record.target_reached == Some(false) {
         return Err(EvidenceIneligible::TargetNotReached);
     }
@@ -2264,6 +2282,7 @@ mod tests {
         for key in [
             "clockChaos",
             "clockEpoch",
+            "clockEpochMs",
             "listdirShuffle",
             "hermeticFs",
             "failOnUnhermeticFs",
@@ -2335,6 +2354,7 @@ mod tests {
         rec.perturbations = PerturbationConfig {
             clock_chaos: true,
             clock_epoch: Some(ClockEpoch::LeapDay),
+            clock_epoch_ms: Some(1_750_000_000_123),
             listdir_shuffle: true,
             hermetic_fs: true,
             fail_on_unhermetic_fs: true,
@@ -2379,6 +2399,7 @@ mod tests {
         assert_eq!(val["targetKind"], "junit");
         assert_eq!(val["clockChaos"], true);
         assert_eq!(val["clockEpoch"], "leap_day");
+        assert_eq!(val["clockEpochMs"], 1_750_000_000_123i64);
         assert_eq!(val["listdirShuffle"], true);
         assert_eq!(val["hermeticFs"], true);
         assert_eq!(val["failOnUnhermeticFs"], true);
@@ -3991,5 +4012,57 @@ mod tests {
         let mut rec_wrong_line = rec_loc.clone();
         rec_wrong_line.failure.as_mut().unwrap().location.as_mut().unwrap().line = Some(420);
         assert!(!sig.matches_run(&rec_wrong_line));
+    }
+
+    #[test]
+    fn contradictory_passing_records_are_never_classified_as_target_pass() {
+        let mut bad_exit = base_test_record(RunStatus::Pass);
+        bad_exit.exit_code = 2;
+        assert_eq!(classify_outcome(&bad_exit), OutcomeClass::InstrumentationAbort);
+        assert_eq!(
+            evidence_eligibility(&bad_exit),
+            Err(EvidenceIneligible::InstrumentationAbort)
+        );
+
+        let mut env_exit_137 = base_test_record(RunStatus::Pass);
+        env_exit_137.exit_code = 137;
+        assert_eq!(
+            classify_outcome(&env_exit_137),
+            OutcomeClass::EnvironmentFailure
+        );
+        assert_eq!(
+            evidence_eligibility(&env_exit_137),
+            Err(EvidenceIneligible::EnvironmentFailure)
+        );
+
+        let mut pass_with_harness_err = base_test_record(RunStatus::Pass);
+        pass_with_harness_err.failure =
+            Some(make_failure("agent_bootstrap_error", "agent failed"));
+        assert_eq!(
+            classify_outcome(&pass_with_harness_err),
+            OutcomeClass::HarnessError
+        );
+        assert_eq!(
+            evidence_eligibility(&pass_with_harness_err),
+            Err(EvidenceIneligible::HarnessError)
+        );
+
+        let mut pass_with_failure = base_test_record(RunStatus::Pass);
+        pass_with_failure.failure = Some(make_failure("nonzero_exit", "failed in shutdown"));
+        assert_eq!(
+            classify_outcome(&pass_with_failure),
+            OutcomeClass::InstrumentationAbort
+        );
+        assert_eq!(
+            evidence_eligibility(&pass_with_failure),
+            Err(EvidenceIneligible::InstrumentationAbort)
+        );
+
+        let mut err_not_entered = base_test_record(RunStatus::Error);
+        err_not_entered.target_entry = Some(false);
+        assert_eq!(
+            classify_outcome(&err_not_entered),
+            OutcomeClass::TargetNotReached
+        );
     }
 }

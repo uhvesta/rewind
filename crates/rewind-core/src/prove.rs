@@ -1654,7 +1654,13 @@ fn build_request_from_record_with_dir(
         } else {
             rec.locale.clone()
         },
-        perturbations: effective_rec.perturbations,
+        perturbations: {
+            let mut p = effective_rec.perturbations;
+            if p.clock_epoch_ms.is_none() {
+                p.clock_epoch_ms = policy.clock_epoch_ms;
+            }
+            p
+        },
         pct_horizon,
         conflict_sites,
         first_concurrent_step,
@@ -2888,7 +2894,7 @@ pub fn prove_schedule_causation(
             let decisions = recorded_decision_count(&det_dir);
             let det_events = read_events_or_empty(&det_dir)?;
             let asyncio_choices = det_events.iter().filter(|e| is_asyncio_ready_choice(e)).count();
-            if matches!(decisions, Ok(0)) && asyncio_choices == 0 {
+            if matches!(decisions, Ok(0)) && asyncio_choices == 0 && !det_events.is_empty() {
                 let explanation = format!(
                     "The failure reproduces with 0 preemptions (PCT depth 1, seed {}) and replays identically ({}); that run's complete decision manifest shows no decision with two or more runnable threads and its trace no asyncio ready-queue choice, so exactly one schedule exists: a deterministic, non-scheduling bug.",
                     det_rec.seed, det_rec.status
@@ -3047,6 +3053,7 @@ pub fn prove_schedule_causation(
 enum ActivePerturbation {
     ClockChaos,
     ClockEpoch(ClockEpoch),
+    ClockEpochMs(i64),
     ListdirShuffle,
     HermeticFs,
     FailOnUnhermeticFs,
@@ -3098,6 +3105,7 @@ impl ActivePerturbation {
         match self {
             ActivePerturbation::ClockChaos => "clockChaos",
             ActivePerturbation::ClockEpoch(_) => "clockEpoch",
+            ActivePerturbation::ClockEpochMs(_) => "clockEpochMs",
             ActivePerturbation::ListdirShuffle => "listdirShuffle",
             ActivePerturbation::HermeticFs => "hermeticFs",
             ActivePerturbation::FailOnUnhermeticFs => "failOnUnhermeticFs",
@@ -3148,6 +3156,7 @@ impl ActivePerturbation {
     fn pass_value(&self) -> String {
         match self {
             ActivePerturbation::ClockEpoch(_)
+            | ActivePerturbation::ClockEpochMs(_)
             | ActivePerturbation::TestOrderSeed(_)
             | ActivePerturbation::StepCostNs(_)
             | ActivePerturbation::SleepJitterPct(_)
@@ -3165,6 +3174,7 @@ impl ActivePerturbation {
     fn fail_value(&self) -> String {
         match self {
             ActivePerturbation::ClockEpoch(e) => e.to_string(),
+            ActivePerturbation::ClockEpochMs(ms) => ms.to_string(),
             ActivePerturbation::TestOrderSeed(s) => s.to_string(),
             ActivePerturbation::StepCostNs(ns) => ns.to_string(),
             ActivePerturbation::SleepJitterPct(pct) => pct.to_string(),
@@ -3184,6 +3194,7 @@ impl ActivePerturbation {
         match self {
             ActivePerturbation::ClockChaos => p.clock_chaos = enabled,
             ActivePerturbation::ClockEpoch(e) => p.clock_epoch = enabled.then_some(*e),
+            ActivePerturbation::ClockEpochMs(ms) => p.clock_epoch_ms = enabled.then_some(*ms),
             ActivePerturbation::ListdirShuffle => p.listdir_shuffle = enabled,
             ActivePerturbation::HermeticFs => p.hermetic_fs = enabled,
             ActivePerturbation::FailOnUnhermeticFs => p.fail_on_unhermetic_fs = enabled,
@@ -3381,6 +3392,7 @@ fn enumerate_active_perturbations_parts(
         preempt_on: _,  // launch metadata, not a perturbation
         clock_chaos,
         clock_epoch,
+        clock_epoch_ms,
         listdir_shuffle,
         hermetic_fs,
         fail_on_unhermetic_fs,
@@ -3489,6 +3501,9 @@ fn enumerate_active_perturbations_parts(
     }
     if let Some(e) = clock_epoch {
         active.push(ActivePerturbation::ClockEpoch(e));
+    }
+    if let Some(ms) = clock_epoch_ms {
+        active.push(ActivePerturbation::ClockEpochMs(ms));
     }
     if let Some(s) = test_order_seed {
         active.push(ActivePerturbation::TestOrderSeed(s));
@@ -4858,7 +4873,7 @@ pub fn prove_env_causation(
             guard.track_and_discard(id.clone());
         }
 
-        if sweep.baseline_status.is_pass() {
+        if sweep.baseline_outcome == Some(OutcomeClass::TargetPass) {
             for ff in flipping {
                 if probes_executed >= config.max_probes {
                     break;
@@ -6239,6 +6254,16 @@ fn apply_factor_value(
                         req.perturbations.clock_epoch = Some(epoch);
                     }
                 }
+                "clockEpochMs" => {
+                    if is_disable {
+                        req.perturbations.clock_epoch_ms = None;
+                    } else {
+                        let ms = val.parse::<i64>().map_err(|e| {
+                            format!("invalid clockEpochMs value '{val}': {e}")
+                        })?;
+                        req.perturbations.clock_epoch_ms = Some(ms);
+                    }
+                }
                 "testOrderSeed" => {
                     if is_disable {
                         req.perturbations.test_order_seed = None;
@@ -6729,17 +6754,101 @@ fn split_loc_line(loc: &str) -> Option<(&str, u64)> {
     (!file.is_empty()).then_some((file, line))
 }
 
+fn normalize_res_identity(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '@' && chars.peek().is_some_and(|n| n.is_ascii_hexdigit()) {
+            out.push('@');
+            while chars.peek().is_some_and(|n| n.is_ascii_hexdigit()) {
+                chars.next();
+            }
+            out.push_str("...");
+        } else if c == '0' && chars.peek().is_some_and(|&n| n == 'x' || n == 'X') {
+            out.push(c);
+            let x = chars.next().expect("checked");
+            if chars.peek().is_some_and(|n| n.is_ascii_hexdigit()) {
+                out.push(x);
+                while chars.peek().is_some_and(|n| n.is_ascii_hexdigit()) {
+                    chars.next();
+                }
+                out.push_str("...");
+            } else {
+                out.push(x);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn resources_compatible(event_res: &str, shared_res: &str) -> bool {
+    let ev_r = event_res.trim();
+    let sh_r = shared_res.trim();
+    if ev_r.is_empty() || sh_r.is_empty() {
+        return false;
+    }
+    ev_r == sh_r || normalize_res_identity(ev_r) == normalize_res_identity(sh_r)
+}
+
+fn tid_mismatch_rank(ev: &CanonicalEvent, expected_tid: &str) -> u8 {
+    let want = expected_tid.trim();
+    if want.is_empty() || ev.tid.trim() == want {
+        0
+    } else {
+        1
+    }
+}
+
+fn is_read_only_event(ev: &CanonicalEvent) -> bool {
+    ev.kind == EventKind::MemRead
+        || matches!(
+            ev.op.trim().to_ascii_lowercase().as_str(),
+            "read" | "mem_read" | "load"
+        )
+}
+
+fn is_conflict_capable_event(ev: &CanonicalEvent) -> bool {
+    !matches!(
+        ev.kind,
+        EventKind::RunStart
+            | EventKind::RunEnd
+            | EventKind::ThreadCreate
+            | EventKind::ThreadStart
+            | EventKind::ThreadEnd
+    )
+}
+
+fn events_have_conflict_evidence(ev_fail: &CanonicalEvent, ev_pass: &CanonicalEvent) -> bool {
+    ev_fail.step != ev_pass.step
+        && !ev_fail.tid.trim().is_empty()
+        && !ev_pass.tid.trim().is_empty()
+        && ev_fail.tid.trim() != ev_pass.tid.trim()
+        && is_conflict_capable_event(ev_fail)
+        && is_conflict_capable_event(ev_pass)
+        && !(is_read_only_event(ev_fail) && is_read_only_event(ev_pass))
+}
+
 struct PivotAnchorCoverage<'a> {
     anchors: Vec<&'a CanonicalEvent>,
     uncovered_sites: Vec<(String, String)>,
+    diagnostic_notes: Vec<String>,
+    conflict_gap: Option<String>,
 }
 
 /// Events of a fresh trace at the proof's pivot sites, tracked separately per original pivot side
 /// (`fail` and `pass`) so two matches at only one site can never satisfy coverage for both,
-/// including when one or both pivot locations are empty. Tiers (first non-empty per site):
-/// (i) exact `(loc, op)` for that pivot side (when `loc` is non-empty); (ii) the flipped order's
-/// shared resource with that side's op (when `op` is non-empty); (iii) same file and op as that
-/// side, line within +-8.
+/// including when one or both pivot locations are empty.
+///
+/// Sufficient anchors require:
+/// (i) exact `(loc, op)` + compatible thread role (and `resources_compatible` with
+///     `flipped.shared_resource` when present); or
+/// (ii) when `loc` is empty and `shared_resource` is present, `(shared_resource, op)` + compatible
+///     thread role.
+/// When both sides match, distinct conflicting thread roles (and conflict evidence under
+/// `shared_resource`) are required. Location-only and nearby-line (`+-8`) matches are collected as
+/// diagnostic candidates only and never suffice for `FIXED`.
 fn pivot_anchor_events<'a>(
     events: &'a [CanonicalEvent],
     pivot: &ProofPivot,
@@ -6750,25 +6859,53 @@ fn pivot_anchor_events<'a>(
             .iter()
             .filter(|e| e.step > 0 && !matches!(e.kind, EventKind::RunStart | EventKind::RunEnd))
     };
-    let sites: [(&str, &str); 2] = [
-        (pivot.fail_loc.as_str(), pivot.fail_op.as_str()),
-        (pivot.pass_loc.as_str(), pivot.pass_op.as_str()),
+    let sites: [(&str, &str, &str); 2] = [
+        (pivot.fail_loc.as_str(), pivot.fail_op.as_str(), pivot.fail_tid.as_str()),
+        (pivot.pass_loc.as_str(), pivot.pass_op.as_str(), pivot.pass_tid.as_str()),
     ];
 
-    let distinct_sites = sites[0] != sites[1];
+    let distinct_sites = (sites[0].0, sites[0].1) != (sites[1].0, sites[1].1);
+    let distinct_tids_required = sites[0].2.trim() != sites[1].2.trim();
+    let shared_res = flipped
+        .map(|f| f.shared_resource.trim())
+        .filter(|r| !r.is_empty());
+
     let mut matched: [Option<&'a CanonicalEvent>; 2] = [None, None];
     let mut used_steps: BTreeSet<u64> = BTreeSet::new();
     let mut claimed_locs: Vec<(&str, &str)> = Vec::new();
 
-    // Pass 1 — Tier (i): exact `(loc, op)` per site when `loc` is non-empty.
-    for (idx, &(loc, op)) in sites.iter().enumerate() {
+    // Pass 1 — Tier (i): exact `(loc, op)` + non-empty thread + compatible resource (if any)
+    // when `loc` is non-empty. Prefers matching original thread role and distinct threads across
+    // the pair while allowing thread-number drift (e.g. T0/T1 renumbering after refactor).
+    for (idx, &(loc, op, expected_tid)) in sites.iter().enumerate() {
         if loc.is_empty() {
             continue;
         }
+        let other_tid = matched[1 - idx].map(|e| e.tid.trim());
         let mut exact: Vec<&CanonicalEvent> = candidates()
-            .filter(|e| !used_steps.contains(&e.step) && e.loc == loc && e.op == op)
+            .filter(|e| {
+                !used_steps.contains(&e.step)
+                    && !e.tid.trim().is_empty()
+                    && e.loc == loc
+                    && e.op == op
+                    && shared_res.is_none_or(|res| resources_compatible(&e.res, res))
+            })
             .collect();
-        exact.sort_by_key(|e| (e.step.abs_diff(pivot.step), e.step));
+        exact.sort_by_key(|e| {
+            let same_tid_penalty = if (distinct_tids_required || shared_res.is_some())
+                && other_tid.is_some_and(|t| t == e.tid.trim())
+            {
+                1u8
+            } else {
+                0u8
+            };
+            (
+                same_tid_penalty,
+                tid_mismatch_rank(e, expected_tid),
+                e.step.abs_diff(pivot.step),
+                e.step,
+            )
+        });
         if let Some(ev) = exact.into_iter().next() {
             used_steps.insert(ev.step);
             if distinct_sites && !ev.loc.is_empty() {
@@ -6778,89 +6915,140 @@ fn pivot_anchor_events<'a>(
         }
     }
 
-    let shared_res = flipped
-        .map(|f| f.shared_resource.as_str())
-        .filter(|r| !r.is_empty());
-
-    // Pass 2 — Tier (ii) shared resource + site op, then Tier (iii) shifted +-8 lines.
-    for (idx, &(loc, op)) in sites.iter().enumerate() {
-        if matched[idx].is_some() {
-            continue;
-        }
-        let is_excluded = |e: &CanonicalEvent| -> bool {
-            if used_steps.contains(&e.step) {
-                return true;
+    // Pass 2 — Tier (ii): empty pivot locations matched via compatible shared resource + op.
+    if let Some(res) = shared_res {
+        for (idx, &(loc, op, expected_tid)) in sites.iter().enumerate() {
+            if matched[idx].is_some() || !loc.is_empty() || op.is_empty() {
+                continue;
             }
-            if !distinct_sites {
-                return false;
-            }
+            let other_tid = matched[1 - idx].map(|e| e.tid.trim());
             let other = sites[1 - idx];
-            if e.loc == other.0 && e.op == other.1 {
-                return true;
-            }
-            claimed_locs
-                .iter()
-                .any(|&(cloc, cop)| e.loc == cloc && e.op == cop)
-        };
-        let matches_shifted = |target_loc: &str, target_op: &str, e: &CanonicalEvent| -> bool {
-            e.op == target_op
-                && split_loc_line(target_loc).is_some_and(|(sf, sl)| {
-                    split_loc_line(&e.loc)
-                        .is_some_and(|(file, line)| file == sf && line.abs_diff(sl) <= 8)
-                })
-        };
-        let other_unmatched_prefers = |e: &CanonicalEvent| -> bool {
-            if !distinct_sites || matched[1 - idx].is_some() {
-                return false;
-            }
-            let other = sites[1 - idx];
-            !matches_shifted(loc, op, e) && matches_shifted(other.0, other.1, e)
-        };
-
-        if let Some(res) = shared_res {
-            if !op.is_empty() {
-                let mut shared: Vec<&CanonicalEvent> = candidates()
-                    .filter(|e| {
-                        e.res == res
-                            && e.op == op
-                            && !is_excluded(e)
-                            && !other_unmatched_prefers(e)
-                    })
-                    .collect();
-                shared.sort_by_key(|e| (e.step.abs_diff(pivot.step), e.step));
-                if let Some(ev) = shared.into_iter().next() {
-                    used_steps.insert(ev.step);
-                    if distinct_sites && !ev.loc.is_empty() {
-                        claimed_locs.push((ev.loc.as_str(), ev.op.as_str()));
-                    }
-                    matched[idx] = Some(ev);
-                    continue;
+            let is_excluded = |e: &CanonicalEvent| -> bool {
+                if used_steps.contains(&e.step) {
+                    return true;
                 }
-            }
-        }
-
-        if let Some((sf, sl)) = split_loc_line(loc) {
-            let mut shifted: Vec<&CanonicalEvent> = candidates()
+                if !distinct_sites {
+                    return false;
+                }
+                if e.loc == other.0 && e.op == other.1 {
+                    return true;
+                }
+                claimed_locs
+                    .iter()
+                    .any(|&(cloc, cop)| e.loc == cloc && e.op == cop)
+            };
+            let mut shared: Vec<&CanonicalEvent> = candidates()
                 .filter(|e| {
-                    !is_excluded(e)
-                        && !other_unmatched_prefers(e)
+                    !e.tid.trim().is_empty()
+                        && resources_compatible(&e.res, res)
                         && e.op == op
-                        && split_loc_line(&e.loc)
-                            .is_some_and(|(file, line)| file == sf && line.abs_diff(sl) <= 8)
+                        && !is_excluded(e)
                 })
                 .collect();
-            shifted.sort_by_key(|e| {
-                let line_diff = split_loc_line(&e.loc)
-                    .map(|(_, line)| line.abs_diff(sl))
-                    .unwrap_or(u64::MAX);
-                (line_diff, e.step.abs_diff(pivot.step), e.step)
+            shared.sort_by_key(|e| {
+                let same_tid_penalty = if (distinct_tids_required || shared_res.is_some())
+                    && other_tid.is_some_and(|t| t == e.tid.trim())
+                {
+                    1u8
+                } else {
+                    0u8
+                };
+                (
+                    same_tid_penalty,
+                    tid_mismatch_rank(e, expected_tid),
+                    e.step.abs_diff(pivot.step),
+                    e.step,
+                )
             });
-            if let Some(ev) = shifted.into_iter().next() {
+            if let Some(ev) = shared.into_iter().next() {
                 used_steps.insert(ev.step);
                 if distinct_sites && !ev.loc.is_empty() {
                     claimed_locs.push((ev.loc.as_str(), ev.op.as_str()));
                 }
                 matched[idx] = Some(ev);
+            }
+        }
+    }
+
+    // Pass 3 — Diagnostic candidates only (location-only, wrong resource/thread, or nearby +-8 lines):
+    // surfaced in explanations, never sufficient for `FIXED`.
+    let mut diagnostic_notes: Vec<String> = Vec::new();
+    for (idx, &(loc, op, expected_tid)) in sites.iter().enumerate() {
+        if matched[idx].is_some() || loc.is_empty() {
+            continue;
+        }
+        let other = sites[1 - idx];
+        let is_other_claimed_loc = |e: &CanonicalEvent| -> bool {
+            distinct_sites
+                && ((e.loc == other.0 && e.op == other.1)
+                    || claimed_locs
+                        .iter()
+                        .any(|&(cloc, cop)| e.loc == cloc && e.op == cop))
+        };
+        if let Some(ev) = candidates()
+            .filter(|e| !used_steps.contains(&e.step) && !is_other_claimed_loc(e) && e.loc == loc && e.op == op)
+            .min_by_key(|e| (e.step.abs_diff(pivot.step), e.step))
+        {
+            diagnostic_notes.push(format!(
+                "diagnostic candidate at '{loc}' ({op}) had incompatible resource {:?} / thread '{}' (expected resource {:?}, thread '{}')",
+                ev.res,
+                ev.tid,
+                shared_res.unwrap_or(""),
+                if expected_tid.is_empty() { "*" } else { expected_tid }
+            ));
+        } else if let Some(ev) = candidates()
+            .filter(|e| !used_steps.contains(&e.step) && e.loc == loc)
+            .min_by_key(|e| (e.step.abs_diff(pivot.step), e.step))
+        {
+            diagnostic_notes.push(format!(
+                "diagnostic location-only candidate at '{loc}' (observed op='{}', res={:?}, tid='{}')",
+                ev.op, ev.res, ev.tid
+            ));
+        } else if let Some((sf, sl)) = split_loc_line(loc) {
+            let mut nearby: Vec<&CanonicalEvent> = candidates()
+                .filter(|e| {
+                    !used_steps.contains(&e.step)
+                        && !is_other_claimed_loc(e)
+                        && split_loc_line(&e.loc)
+                            .is_some_and(|(file, line)| file == sf && line.abs_diff(sl) <= 8)
+                })
+                .collect();
+            nearby.sort_by_key(|e| {
+                let op_mismatch = u8::from(e.op != op);
+                let res_mismatch = u8::from(
+                    shared_res.is_some_and(|res| !resources_compatible(&e.res, res)),
+                );
+                let line_diff = split_loc_line(&e.loc)
+                    .map(|(_, line)| line.abs_diff(sl))
+                    .unwrap_or(u64::MAX);
+                (op_mismatch, res_mismatch, line_diff, e.step.abs_diff(pivot.step), e.step)
+            });
+            if let Some(ev) = nearby.into_iter().next() {
+                diagnostic_notes.push(format!(
+                    "diagnostic nearby-line candidate near '{loc}' at '{}' (op='{}', res={:?}, tid='{}') is not sufficient for FIXED",
+                    ev.loc, ev.op, ev.res, ev.tid
+                ));
+            }
+        }
+    }
+
+    let mut conflict_gap = None;
+    if let [Some(ev_fail), Some(ev_pass)] = matched {
+        if (distinct_tids_required || shared_res.is_some())
+            && ev_fail.tid.trim() == ev_pass.tid.trim()
+        {
+            conflict_gap = Some(format!(
+                "both pivot anchors executed on '{}' instead of distinct conflicting threads",
+                ev_fail.tid
+            ));
+        } else if let Some(res) = shared_res {
+            if !events_have_conflict_evidence(ev_fail, ev_pass) {
+                conflict_gap = Some(format!(
+                    "matched anchors on shared resource '{}' lack conflicting access/sync evidence ({} vs {})",
+                    res,
+                    format_event_summary(ev_fail),
+                    format_event_summary(ev_pass)
+                ));
             }
         }
     }
@@ -6877,6 +7065,8 @@ fn pivot_anchor_events<'a>(
     PivotAnchorCoverage {
         anchors,
         uncovered_sites,
+        diagnostic_notes,
+        conflict_gap,
     }
 }
 
@@ -7064,6 +7254,18 @@ fn verify_schedule_proof(
         transient.push(rec.run_id.clone());
         let events = read_events_or_empty(&t_dir)?;
         let coverage = pivot_anchor_events(&events, pivot, proof.flipped_order.as_ref());
+        for note in &coverage.diagnostic_notes {
+            gaps.push(format!(
+                "fresh run '{}' (seed {}): {note}",
+                rec.run_id, rec.seed
+            ));
+        }
+        if let Some(conflict_gap) = &coverage.conflict_gap {
+            gaps.push(format!(
+                "fresh run '{}' (seed {}): {conflict_gap}",
+                rec.run_id, rec.seed
+            ));
+        }
         if coverage.anchors.is_empty() {
             gaps.push(format!(
                 "fresh run '{}' (seed {}) never reached the pivot sites",
@@ -7071,7 +7273,10 @@ fn verify_schedule_proof(
             ));
             continue;
         }
-        if coverage.uncovered_sites.is_empty() && coverage.anchors.len() == 2 {
+        if coverage.uncovered_sites.is_empty()
+            && coverage.anchors.len() == 2
+            && coverage.conflict_gap.is_none()
+        {
             runs_reaching += 1;
         } else {
             for (loc, op) in &coverage.uncovered_sites {
@@ -7324,6 +7529,9 @@ fn verify_deterministic_proof(
             return Err(format!("{decisions} decision point(s) recorded"));
         }
         let events = read_events_or_empty(&dir).map_err(|e| format!("trace unreadable: {e:#}"))?;
+        if events.is_empty() {
+            return Err("trace is empty (no events recorded)".to_string());
+        }
         let ready = events.iter().filter(|e| is_asyncio_ready_choice(e)).count();
         if ready > 0 {
             return Err(format!("{ready} asyncio ready-queue choice(s) recorded"));
@@ -11805,6 +12013,7 @@ exit 0
         let p = PerturbationConfig {
             clock_chaos: true,
             clock_epoch: Some(ClockEpoch::Dst),
+            clock_epoch_ms: Some(1_750_000_000_000),
             listdir_shuffle: true,
             hermetic_fs: true,
             fail_on_unhermetic_fs: true,
@@ -11866,6 +12075,7 @@ exit 0
         let active = enumerate_active_perturbations(&rec);
         let active_names: BTreeSet<&str> = active.iter().map(ActivePerturbation::name).collect();
         for expected in [
+            "clockEpochMs",
             "sqlRowShuffle",
             "detectFsCaseMismatch",
             "checkObstructionFreedom",
@@ -14260,6 +14470,12 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
                 fail_value: "not_an_epoch".into(),
             },
             FactorIntervention {
+                kind: "perturbation".into(),
+                name: "clockEpochMs".into(),
+                pass_value: "none".into(),
+                fail_value: "not_an_epoch_ms".into(),
+            },
+            FactorIntervention {
                 kind: "env".into(),
                 name: "virtualCpus".into(),
                 pass_value: "4".into(),
@@ -14366,5 +14582,279 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         assert_eq!(verified.cause_kind, "verification_unexpected_failure");
         assert!(verified.explanation.contains("build/b.jar"));
         assert!(verified.explanation.contains("build/a.jar"));
+    }
+
+    #[test]
+    fn j_rust_01_prove_and_verify_reject_contradictory_passing_worker_results() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(1, "T0", EventKind::ThreadCreate, "thread.start", "race.py:5", "T1"),
+            make_event(2, "T0", EventKind::Step, "prep", "race.py:8", ""),
+            make_event(3, "T0", EventKind::MemRead, "read", "race.py:12", "shared_x"),
+            make_event(4, "T1", EventKind::MemWrite, "write", "race.py:21", "shared_x"),
+        ];
+        let sched = Schedule::new(
+            7,
+            vec![
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+            ],
+        );
+        let fail_dir = write_mock_run(&store, "j01_fail", RunStatus::Fail, 4, &events, Some(&sched), Some(true));
+        let (rec, _) = store.read_run_record("j01_fail").unwrap();
+        let req = build_request_from_record(&rec, &ProveConfig::default());
+
+        // Worker emits status="pass" alongside a contradiction (non-zero exitCode).
+        struct ContradictoryPassVerifyAdapter;
+        impl WorkerAdapter for ContradictoryPassVerifyAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+events = [
+    {"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""},
+    {"step": 1, "t": 100, "tid": "T0", "kind": "STEP", "op": "compute", "loc": "race.py:4", "res": "", "detail": ""},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little") + bytes([0, 0])
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(data)
+with open(os.path.join(run_dir, "branch_points.json"), "w") as out:
+    json.dump({"schemaVersion": "rewind-branch-points/v1", "totalBranchPoints": 0, "truncated": False, "branchPoints": []}, out)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump({"status": "pass", "exitCode": 2, "steps": 1, "virtualTimeNs": 100, "targetReached": True, "validCompletion": True}, out)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".into(),
+                    args: vec!["-c".into(), script.into(), config_path.to_string_lossy().into_owned()],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        // 1. Deterministic proof verification cannot accept a contradictory pass as FIXED.
+        let mut det_proof = build_inconclusive_proof(
+            "deterministic_bug",
+            "det".into(),
+            Some("j01_fail".into()),
+            Some(rec.target.clone()),
+            Some(7),
+            1,
+        )
+        .with_replay_metadata(&req, Some(&rec));
+        det_proof.verdict = ProofVerdict::ProvenDeterministic;
+        det_proof.fail_twin = Some(TwinRunSummary::from_record(&rec));
+        store.delete_run("j01_fail").unwrap();
+        let det_out = verify_proof(Some(&store), Some(&ContradictoryPassVerifyAdapter), &det_proof, None).unwrap();
+        assert_eq!(det_out.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(det_out.cause_kind, "verification_unexpected_failure");
+        let _ = fail_dir;
+
+        // 2. Deterministic certify rejects empty trace even if record status was forged.
+        let p_empty_dir = write_mock_run(&store, "j01_empty", RunStatus::Pass, 0, &[], Some(&sched), Some(true));
+        let (p_empty_rec, _) = store.read_run_record("j01_empty").unwrap();
+        assert!(!crate::evidence::is_evidence_eligible(
+            &p_empty_rec,
+            crate::evidence::EvidenceRole::PassingTwin
+        ));
+        let _ = p_empty_dir;
+    }
+
+    #[test]
+    fn j_rust_05_schedule_verify_requires_resource_thread_and_conflict_compatible_anchors() {
+        let pivot = ProofPivot {
+            step: 3,
+            pass_tid: "T1".into(),
+            pass_loc: "race.py:21".into(),
+            pass_op: "write".into(),
+            fail_tid: "T0".into(),
+            fail_loc: "race.py:12".into(),
+            fail_op: "read".into(),
+        };
+        let flipped = FlippedOrder {
+            first_event: "T0 read shared_x".into(),
+            second_event: "T1 write shared_x".into(),
+            shared_resource: "shared_x".into(),
+        };
+
+        // 1. Exact locations + ops on incompatible/local resource -> diagnostic only, not sufficient!
+        let local_events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(2, "T0", EventKind::MemRead, "read", "race.py:12", "local_y"),
+            make_event(3, "T1", EventKind::MemWrite, "write", "race.py:21", "other_z"),
+        ];
+        let cov_local = pivot_anchor_events(&local_events, &pivot, Some(&flipped));
+        assert!(cov_local.anchors.is_empty());
+        assert_eq!(cov_local.uncovered_sites.len(), 2);
+        assert_eq!(cov_local.diagnostic_notes.len(), 2);
+        assert!(cov_local
+            .diagnostic_notes
+            .iter()
+            .all(|n| n.contains("diagnostic candidate")));
+
+        // 2. Nearby-line match (+2 lines) is diagnostic only (both with and without shared_resource).
+        let nearby_events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(2, "T0", EventKind::MemRead, "read", "race.py:14", "shared_x"),
+            make_event(3, "T1", EventKind::MemWrite, "write", "race.py:23", "shared_x"),
+        ];
+        let cov_nearby = pivot_anchor_events(&nearby_events, &pivot, Some(&flipped));
+        assert!(cov_nearby.anchors.is_empty());
+        assert_eq!(cov_nearby.uncovered_sites.len(), 2);
+        assert!(cov_nearby
+            .diagnostic_notes
+            .iter()
+            .all(|n| n.contains("nearby-line candidate")));
+        let cov_nearby_no_res = pivot_anchor_events(&nearby_events, &pivot, None);
+        assert!(cov_nearby_no_res.anchors.is_empty());
+        assert_eq!(cov_nearby_no_res.uncovered_sites.len(), 2);
+
+        // 3. Compatible identity-scrubbed object resource (`Buf@deadbeef` vs `Buf@cafebabe`) -> sufficient!
+        let obj_flipped = FlippedOrder {
+            first_event: "T0 read Buf@deadbeef".into(),
+            second_event: "T1 write Buf@deadbeef".into(),
+            shared_resource: "Buf@deadbeef".into(),
+        };
+        let obj_events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(2, "T0", EventKind::MemRead, "read", "race.py:12", "Buf@cafebabe"),
+            make_event(3, "T1", EventKind::MemWrite, "write", "race.py:21", "Buf@cafebabe"),
+        ];
+        let cov_obj = pivot_anchor_events(&obj_events, &pivot, Some(&obj_flipped));
+        assert_eq!(cov_obj.anchors.len(), 2);
+        assert!(cov_obj.uncovered_sites.is_empty());
+        assert!(cov_obj.conflict_gap.is_none());
+
+        // 4. Both sites are MemRead (non-conflicting read-only) on shared_x -> conflict_gap rejected!
+        let ro_events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(2, "T0", EventKind::MemRead, "read", "race.py:12", "shared_x"),
+            make_event(3, "T1", EventKind::MemRead, "write", "race.py:21", "shared_x"),
+        ];
+        let cov_ro = pivot_anchor_events(&ro_events, &pivot, Some(&flipped));
+        assert!(cov_ro.conflict_gap.is_some());
+
+        // 5. Collapsed to single thread -> conflict gap rejects FIXED!
+        let collapsed_events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(2, "T0", EventKind::MemRead, "read", "race.py:12", "shared_x"),
+            make_event(3, "T0", EventKind::MemWrite, "write", "race.py:21", "shared_x"),
+        ];
+        let cov_collapsed = pivot_anchor_events(&collapsed_events, &pivot, Some(&flipped));
+        assert!(cov_collapsed.conflict_gap.is_some());
+
+        // 6. End-to-end verify_schedule_proof with local_y / nearby-line / collapsed-thread -> INCONCLUSIVE!
+        struct NonConflictingAdapter {
+            mode: &'static str,
+        }
+        impl WorkerAdapter for NonConflictingAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let mode = self.mode;
+                let script = format!(
+                    r#"
+import json, os, sys
+mode = "{mode}"
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+events = [
+    {{"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""}},
+    {{"step": 1, "t": 100, "tid": "T0", "kind": "THREAD_CREATE", "op": "thread.start", "loc": "race.py:5", "res": "T1", "detail": ""}},
+    {{"step": 2, "t": 200, "tid": "T0", "kind": "STEP", "op": "prep", "loc": "race.py:8", "res": "", "detail": ""}},
+]
+if mode == "wrong_res":
+    events.append({{"step": 3, "t": 300, "tid": "T0", "kind": "MEM_READ", "op": "read", "loc": "race.py:12", "res": "local_y", "detail": ""}})
+    events.append({{"step": 4, "t": 400, "tid": "T1", "kind": "MEM_WRITE", "op": "write", "loc": "race.py:21", "res": "other_z", "detail": ""}})
+elif mode == "nearby":
+    events.append({{"step": 3, "t": 300, "tid": "T0", "kind": "MEM_READ", "op": "read", "loc": "race.py:14", "res": "shared_x", "detail": ""}})
+    events.append({{"step": 4, "t": 400, "tid": "T1", "kind": "MEM_WRITE", "op": "write", "loc": "race.py:23", "res": "shared_x", "detail": ""}})
+elif mode == "single_tid":
+    events.append({{"step": 3, "t": 300, "tid": "T0", "kind": "MEM_READ", "op": "read", "loc": "race.py:12", "res": "shared_x", "detail": ""}})
+    events.append({{"step": 4, "t": 400, "tid": "T0", "kind": "MEM_WRITE", "op": "write", "loc": "race.py:21", "res": "shared_x", "detail": ""}})
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for e in events:
+        out.write(json.dumps(e, separators=(",", ":")) + "\n")
+sched = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little") + bytes([0, 0, 0, 0, 0, 0, 1, 0])
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(sched)
+with open(os.path.join(run_dir, "branch_points.json"), "w") as out:
+    json.dump({{"schemaVersion": "rewind-branch-points/v1", "totalBranchPoints": 0, "truncated": False, "branchPoints": []}}, out)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump({{"status": "pass", "exitCode": 0, "steps": 4, "virtualTimeNs": 400}}, out)
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "python3".into(),
+                    args: vec!["-c".into(), script, config_path.to_string_lossy().into_owned()],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![make_event(0, "T0", EventKind::RunStart, "start", "", "")];
+        write_mock_run(&store, "j05_orig", RunStatus::Fail, 4, &events, None, Some(true));
+        let (rec, _) = store.read_run_record("j05_orig").unwrap();
+        let req = build_request_from_record(&rec, &ProveConfig::default());
+        store.delete_run("j05_orig").unwrap();
+
+        let mut proof = build_inconclusive_proof(
+            "single_schedule_switch",
+            "pivot".into(),
+            Some("j05_orig".into()),
+            Some(rec.target.clone()),
+            Some(7),
+            1,
+        )
+        .with_replay_metadata(&req, Some(&rec));
+        proof.verdict = ProofVerdict::ProvenCausal;
+        proof.pivot = Some(pivot);
+        proof.flipped_order = Some(flipped);
+
+        for mode in ["wrong_res", "nearby", "single_tid"] {
+            let out = verify_proof(
+                Some(&store),
+                Some(&NonConflictingAdapter { mode }),
+                &proof,
+                None,
+            )
+            .unwrap();
+            assert_eq!(out.verdict, ProofVerdict::Inconclusive, "{mode}: {}", out.explanation);
+            assert_eq!(out.cause_kind, "not_reproduced", "{mode}: {}", out.explanation);
+            if mode == "single_tid" {
+                assert!(
+                    out.explanation.contains("distinct conflicting threads"),
+                    "{mode} should explain single-thread collapse: {}",
+                    out.explanation
+                );
+            } else {
+                assert!(
+                    out.explanation.contains("diagnostic"),
+                    "{mode} should surface diagnostic candidate note: {}",
+                    out.explanation
+                );
+            }
+        }
     }
 }

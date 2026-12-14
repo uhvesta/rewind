@@ -174,7 +174,7 @@ class TrackBAtomicsAgentTest {
 
         assertEquals(6, descs.size());
         for (String d : descs) {
-            assertEquals("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;ZZLjava/lang/String;I)V", d);
+            assertEquals("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZZLjava/lang/String;I)V", d);
         }
 
         Class<?> cls = defineTransformed(binName, transformed);

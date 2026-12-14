@@ -17,25 +17,125 @@ abs_path() {
   fi
 }
 
-resolve_runfile() {
-  local rpath="$1"
-  if [[ -n "${RUNFILES_DIR:-}" && -e "$RUNFILES_DIR/$rpath" ]]; then
-    abs_path "$RUNFILES_DIR/$rpath"
+find_runfiles_manifest() {
+  if [[ -n "${RUNFILES_MANIFEST_FILE:-}" && -f "$RUNFILES_MANIFEST_FILE" ]]; then
+    printf '%s\n' "$RUNFILES_MANIFEST_FILE"
     return 0
   fi
-  if [[ -n "${TEST_SRCDIR:-}" && -e "$TEST_SRCDIR/$rpath" ]]; then
-    abs_path "$TEST_SRCDIR/$rpath"
+  if [[ -n "${RUNFILES_DIR:-}" && -f "$RUNFILES_DIR/MANIFEST" ]]; then
+    printf '%s\n' "$RUNFILES_DIR/MANIFEST"
     return 0
   fi
-  if [[ -e "$0.runfiles/$rpath" ]]; then
-    abs_path "$0.runfiles/$rpath"
+  if [[ -n "${TEST_SRCDIR:-}" && -f "$TEST_SRCDIR/MANIFEST" ]]; then
+    printf '%s\n' "$TEST_SRCDIR/MANIFEST"
+    return 0
+  fi
+  if [[ -f "$0.runfiles_manifest" ]]; then
+    printf '%s\n' "$0.runfiles_manifest"
+    return 0
+  fi
+  if [[ -f "$0.runfiles/MANIFEST" ]]; then
+    printf '%s\n' "$0.runfiles/MANIFEST"
     return 0
   fi
   local self_dir
   self_dir="$(cd "$(dirname "$0")" && pwd -P)"
-  if [[ -e "$self_dir/$(basename "$0").runfiles/$rpath" ]]; then
-    abs_path "$self_dir/$(basename "$0").runfiles/$rpath"
+  if [[ -f "$self_dir/$(basename "$0").runfiles_manifest" ]]; then
+    printf '%s\n' "$self_dir/$(basename "$0").runfiles_manifest"
     return 0
+  fi
+  if [[ -f "$self_dir/$(basename "$0").runfiles/MANIFEST" ]]; then
+    printf '%s\n' "$self_dir/$(basename "$0").runfiles/MANIFEST"
+    return 0
+  fi
+  return 1
+}
+
+lookup_runfile_in_manifest() {
+  local manifest="$1"
+  local rpath="$2"
+  REWIND_RLOC_KEY="$rpath" awk '
+    function unesc(s,   out, i, n, c, nx) {
+      if (index(s, "\\") == 0) return s
+      out = ""
+      n = length(s)
+      i = 1
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == "\\" && i < n) {
+          nx = substr(s, i + 1, 1)
+          if (nx == "s") out = out " "
+          else if (nx == "n") out = out "\n"
+          else if (nx == "b") out = out "\\"
+          else out = out "\\" nx
+          i += 2
+        } else {
+          out = out c
+          i += 1
+        }
+      }
+      return out
+    }
+    BEGIN {
+      target = ENVIRON["REWIND_RLOC_KEY"]
+      found = 0
+    }
+    {
+      sub(/\r$/, "", $0)
+      if ($0 == "") next
+      if (substr($0, 1, 1) == " ") {
+        rest = substr($0, 2)
+        sp = index(rest, " ")
+        if (sp == 0) next
+        k = unesc(substr(rest, 1, sp - 1))
+        if (k == target) {
+          print unesc(substr(rest, sp + 1))
+          found = 1
+          exit 0
+        }
+      } else {
+        sp = index($0, " ")
+        if (sp == 0) next
+        k = substr($0, 1, sp - 1)
+        if (k == target) {
+          print substr($0, sp + 1)
+          found = 1
+          exit 0
+        }
+      }
+    }
+    END { if (!found) exit 1 }
+  ' "$manifest"
+}
+
+resolve_runfile() {
+  local rpath="$1"
+  if [[ "${RUNFILES_MANIFEST_ONLY:-}" != "1" ]]; then
+    if [[ -n "${RUNFILES_DIR:-}" && -e "$RUNFILES_DIR/$rpath" ]]; then
+      abs_path "$RUNFILES_DIR/$rpath"
+      return 0
+    fi
+    if [[ -n "${TEST_SRCDIR:-}" && -e "$TEST_SRCDIR/$rpath" ]]; then
+      abs_path "$TEST_SRCDIR/$rpath"
+      return 0
+    fi
+    if [[ -e "$0.runfiles/$rpath" ]]; then
+      abs_path "$0.runfiles/$rpath"
+      return 0
+    fi
+    local self_dir
+    self_dir="$(cd "$(dirname "$0")" && pwd -P)"
+    if [[ -e "$self_dir/$(basename "$0").runfiles/$rpath" ]]; then
+      abs_path "$self_dir/$(basename "$0").runfiles/$rpath"
+      return 0
+    fi
+  fi
+  local manifest mapped=""
+  if manifest="$(find_runfiles_manifest)"; then
+    if mapped="$(lookup_runfile_in_manifest "$manifest" "$rpath")" && [[ -n "$mapped" && -e "$mapped" ]]; then
+      abs_path "$mapped"
+      return 0
+    fi
   fi
   echo "rewind: unable to locate runfile: $rpath" >&2
   return 1
@@ -273,10 +373,6 @@ else
   run_offset="0"
 fi
 
-if [[ -n "${TEST_SHARD_STATUS_FILE:-}" ]]; then
-  touch "$TEST_SHARD_STATUS_FILE"
-fi
-
 shard_idx="$(normalize_uint_dec "TEST_SHARD_INDEX" "${TEST_SHARD_INDEX:-0}")"
 total_shards="$(normalize_uint_dec "TEST_TOTAL_SHARDS" "${TEST_TOTAL_SHARDS:-1}")"
 if [[ "$total_shards" == "0" ]]; then
@@ -285,6 +381,14 @@ fi
 if ! dec_le "$shard_idx" "9223372036854775807" || ! dec_le "$total_shards" "9223372036854775807"; then
   echo "rewind: shard parameters out of range" >&2
   exit 1
+fi
+if (( shard_idx >= total_shards )); then
+  echo "rewind: TEST_SHARD_INDEX ($shard_idx) must be < TEST_TOTAL_SHARDS ($total_shards)" >&2
+  exit 1
+fi
+
+if [[ -n "${TEST_SHARD_STATUS_FILE:-}" ]]; then
+  touch "$TEST_SHARD_STATUS_FILE"
 fi
 if (( total_shards > 1 )); then
   q=$(( total_seeds / total_shards ))

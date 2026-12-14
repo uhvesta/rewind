@@ -177,7 +177,7 @@ fn parse_gradle_includes(content: &str) -> Vec<String> {
             continue;
         }
         // Check for standalone `include` keyword (not `includeBuild`)
-        if content[i..].starts_with("include") {
+        if bytes[i..].starts_with(b"include") {
             let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let after = i + "include".len();
             let next_ok =
@@ -266,7 +266,7 @@ fn parse_bazel_test_targets(content: &str) -> Vec<(String, &'static str)> {
 
         let mut matched_rule: Option<(&str, &str)> = None;
         for &(rule, runtime) in rules {
-            if content[i..].starts_with(rule) {
+            if bytes[i..].starts_with(rule.as_bytes()) {
                 let prev_ok =
                     i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
                 let after = i + rule.len();
@@ -358,7 +358,7 @@ fn extract_bazel_name_attr(block: &str) -> Option<String> {
             }
             continue;
         }
-        if block[i..].starts_with("name") {
+        if bytes[i..].starts_with(b"name") {
             let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let mut j = i + 4;
             let after_ok = j < len && !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
@@ -1374,6 +1374,8 @@ pub struct RunEvidence {
     pub target: String,
     pub module: Option<String>,
     pub inputs_hash: Option<String>,
+    /// Test methods explicitly recorded as passing (`ASSERTION_ENTRY` with empty detail) in this run.
+    pub passed_tests: BTreeSet<String>,
 }
 
 /// Source of [`RunEvidence`] (normally the run store).
@@ -1393,10 +1395,26 @@ impl RunEvidenceSource for RunStore {
         if id.is_empty() {
             return None;
         }
-        let (record, _) = self.read_run_record(id).ok()?;
+        let (record, run_dir) = self.read_run_record(id).ok()?;
         // A prefix match is not evidence for the claimed id.
         if record.run_id != id {
             return None;
+        }
+        let mut passed_tests = BTreeSet::new();
+        let mut failed_tests = BTreeSet::new();
+        if let Ok((events, _)) = self.read_run_events(&run_dir) {
+            for ev in events {
+                if ev.op == "ASSERTION_ENTRY" && !ev.res.is_empty() {
+                    if ev.detail.is_empty() {
+                        passed_tests.insert(ev.res);
+                    } else {
+                        failed_tests.insert(ev.res);
+                    }
+                }
+            }
+        }
+        for failed in failed_tests {
+            passed_tests.remove(&failed);
         }
         Some(RunEvidence {
             outcome: classify_outcome(&record),
@@ -1404,6 +1422,7 @@ impl RunEvidenceSource for RunStore {
             target: record.target.clone(),
             module: None,
             inputs_hash: (!record.inputs_hash.trim().is_empty()).then(|| record.inputs_hash.clone()),
+            passed_tests,
         })
     }
 }
@@ -1491,6 +1510,24 @@ fn verify_run_evidence(
         OutcomeClass::TargetPass,
         non_empty_trimmed(&candidate.pass_twin_hash),
     )?;
+    if candidate.test_id.contains('#') {
+        let explicit_method_target = pass_ev
+            .target
+            .split_whitespace()
+            .any(|part| part == candidate.test_id);
+        if !explicit_method_target && !pass_ev.passed_tests.contains(&candidate.test_id) {
+            return Err(format!(
+                "no_run_evidence: pass twin run {pass_id} target '{}' is class-level and lacks passing execution evidence for {}",
+                pass_ev.target, candidate.test_id
+            ));
+        }
+        if !pass_ev.passed_tests.is_empty() && !pass_ev.passed_tests.contains(&candidate.test_id) {
+            return Err(format!(
+                "no_run_evidence: pass twin run {pass_id} did not record passing execution of {}",
+                candidate.test_id
+            ));
+        }
+    }
     let replay_ev = check(
         replay_id,
         "replay",
@@ -1569,12 +1606,7 @@ pub fn evaluate_quarantine_gate(
     let o = &candidate.outcomes;
     // A flake needs at least one observed pass AND one observed failure, and no run whose
     // outcome is invalid (it neither passed nor failed the target).
-    let purity_passed = o.target_pass >= 1
-        && o.target_failure >= 1
-        && o.harness_error == 0
-        && o.instrumentation_abort == 0
-        && o.environment_failure == 0
-        && o.target_not_reached == 0;
+    let purity_passed = o.target_pass >= 1 && o.target_failure >= 1 && o.invalid_runs() == 0;
     let purity_detail = if purity_passed {
         format!(
             "target_pass={} target_failure={} with zero invalid outcomes",
@@ -1582,13 +1614,14 @@ pub fn evaluate_quarantine_gate(
         )
     } else {
         format!(
-            "invalid outcome breakdown: target_pass={} target_failure={} harness_error={} instrumentation_abort={} environment_failure={} target_not_reached={}",
+            "invalid outcome breakdown: target_pass={} target_failure={} harness_error={} instrumentation_abort={} environment_failure={} target_not_reached={} step_budget_exhausted={}",
             o.target_pass,
             o.target_failure,
             o.harness_error,
             o.instrumentation_abort,
             o.environment_failure,
-            o.target_not_reached
+            o.target_not_reached,
+            o.step_budget_exhausted
         )
     };
 
@@ -1804,6 +1837,7 @@ mod tests {
                         target: target.clone(),
                         module: c.module.clone(),
                         inputs_hash: None,
+                        passed_tests: BTreeSet::new(),
                     },
                 );
             }
@@ -1816,6 +1850,7 @@ mod tests {
                         target: target.clone(),
                         module: c.module.clone(),
                         inputs_hash: None,
+                        passed_tests: BTreeSet::new(),
                     },
                 );
             }
@@ -1828,6 +1863,7 @@ mod tests {
                         target,
                         module: c.module.clone(),
                         inputs_hash: None,
+                        passed_tests: BTreeSet::new(),
                     },
                 );
             }
@@ -2394,5 +2430,242 @@ py_test(
         let d_hash = evaluate_quarantine_gate(&cand, &ev_hash);
         assert!(!d_hash.admitted);
         assert_eq!(failed_gates(&d_hash), vec!["run_evidence"]);
+    }
+
+    #[test]
+    fn j_stat_07_quarantine_gate_rejects_step_budget_exhausted_with_diagnostic() {
+        let mut cand = make_passing_candidate("exhausted_cand", 9.0);
+        cand.outcomes.step_budget_exhausted = 2;
+        let ev = evidence_for(&[&cand]);
+        let d = evaluate_quarantine_gate(&cand, &ev);
+        assert!(!d.admitted);
+        assert_eq!(failed_gates(&d), vec!["outcome_class_purity"]);
+        assert_eq!(d.reject_reason.as_deref(), Some("outcome_class_purity"));
+        let purity_gate = d
+            .gates
+            .iter()
+            .find(|g| g.gate_name == "outcome_class_purity")
+            .unwrap();
+        assert!(
+            purity_gate.detail.contains("step_budget_exhausted=2"),
+            "detail={}",
+            purity_gate.detail
+        );
+    }
+
+    #[test]
+    fn j_stat_06_quarantine_gate_requires_per_method_pass_evidence_for_class_level_pass_twin() {
+        let cand = make_passing_candidate("com.acme.Suite#flakyMethod", 8.5);
+
+        // 1. Class-level pass twin without passed_tests must be rejected.
+        let mut ev_missing = evidence_for(&[&cand]);
+        ev_missing
+            .get_mut("com.acme.Suite#flakyMethod-pass")
+            .unwrap()
+            .target = "com.acme.Suite".to_string();
+        let d_missing = evaluate_quarantine_gate(&cand, &ev_missing);
+        assert!(!d_missing.admitted);
+        assert_eq!(failed_gates(&d_missing), vec!["run_evidence"]);
+        assert_eq!(d_missing.reject_reason.as_deref(), Some("no_run_evidence"));
+
+        // 2. Class-level pass twin recording only a sibling method must be rejected.
+        let mut ev_sibling = ev_missing.clone();
+        ev_sibling
+            .get_mut("com.acme.Suite#flakyMethod-pass")
+            .unwrap()
+            .passed_tests
+            .insert("com.acme.Suite#otherMethod".to_string());
+        let d_sibling = evaluate_quarantine_gate(&cand, &ev_sibling);
+        assert!(!d_sibling.admitted);
+        assert_eq!(failed_gates(&d_sibling), vec!["run_evidence"]);
+
+        // 3. Class-level pass twin explicitly recording flakyMethod passing is admitted.
+        let mut ev_ok = ev_sibling;
+        ev_ok
+            .get_mut("com.acme.Suite#flakyMethod-pass")
+            .unwrap()
+            .passed_tests
+            .insert("com.acme.Suite#flakyMethod".to_string());
+        let d_ok = evaluate_quarantine_gate(&cand, &ev_ok);
+        assert!(d_ok.admitted, "{:?}", d_ok.gates);
+
+        // 4. Real RunStore: class-level pass twin with ASSERTION_ENTRY for flakyMethod vs omitted.
+        use crate::schema::{
+            CanonicalEvent, EventKind, PerturbationConfig, RunRecord, RunStatus, RuntimeKind,
+            StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+        };
+        let store_dir = tempdir().unwrap();
+        let store = RunStore::new(store_dir.path().to_path_buf());
+        let assertion_line = |step: u64, res: &str, detail: &str| -> String {
+            let ev = CanonicalEvent {
+                step,
+                t: step,
+                tid: "T0".to_string(),
+                kind: EventKind::Step,
+                op: "ASSERTION_ENTRY".to_string(),
+                loc: String::new(),
+                res: res.to_string(),
+                detail: detail.to_string(),
+            };
+            format!("{}\n", serde_json::to_string(&ev).unwrap())
+        };
+        let write_run = |run_id: &str,
+                         target: &str,
+                         status: RunStatus,
+                         hash: &str,
+                         events_jsonl: &str| {
+            let dir = store.root().join(run_id);
+            fs::create_dir_all(&dir).unwrap();
+            let rec = RunRecord {
+                format_version: 1,
+                run_id: run_id.to_string(),
+                runtime: RuntimeKind::Jvm,
+                runtime_version: "21".to_string(),
+                target: target.to_string(),
+                command: vec!["java".to_string()],
+                inputs_hash: String::new(),
+                strategy: StrategyKind::Pct,
+                seed: 7,
+                depth: 3,
+                max_steps: 1000,
+                timeout_virtual_ns: 30_000_000_000,
+                parent_run_id: None,
+                fork_from_step: None,
+                status,
+                exit_code: 0,
+                steps: 10,
+                virtual_time_ns: 0,
+                event_count: 1,
+                event_hash: hash.to_string(),
+                failure: None,
+                started_at_utc: "2026-01-01T00:00:00Z".to_string(),
+                duration_ms: 5,
+                detect_external_io: false,
+                fail_on_external_io: false,
+                fault_inject: Vec::new(),
+                granularity: "full".to_string(),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                replayable: Some(true),
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached: None,
+                target_name: None,
+                target_entry: None,
+                assertion_entry: None,
+                causal_boundary_reached: None,
+                valid_completion: None,
+                first_blocker: None,
+                fault_telemetry: None,
+                perturbation_induced: None,
+                perturbation_kind: None,
+                signature_matched: None,
+                matched_signature: None,
+                perturbations: PerturbationConfig::default(),
+            };
+            store.write_run_record(&dir, &rec).unwrap();
+            fs::write(dir.join("events.jsonl"), events_jsonl).unwrap();
+        };
+        let mut store_cand = make_passing_candidate("com.acme.Suite#flakyMethod", 8.5);
+        store_cand.fail_twin_run_id = Some("runfail000000001".to_string());
+        store_cand.replay_run_id = Some("runrepl000000001".to_string());
+        store_cand.pass_twin_run_id = Some("runpass000000001".to_string());
+        write_run(
+            "runfail000000001",
+            "com.acme.Suite#flakyMethod",
+            RunStatus::Fail,
+            "hash-fail-bbb",
+            &assertion_line(0, "com.acme.Suite#flakyMethod", "AssertionError"),
+        );
+        write_run(
+            "runrepl000000001",
+            "com.acme.Suite#flakyMethod",
+            RunStatus::Fail,
+            "hash-fail-bbb",
+            &assertion_line(0, "com.acme.Suite#flakyMethod", "AssertionError"),
+        );
+        // Pass run targets the class without ASSERTION_ENTRY for flakyMethod -> rejected.
+        write_run(
+            "runpass000000001",
+            "com.acme.Suite",
+            RunStatus::Pass,
+            "hash-pass-aaa",
+            &assertion_line(0, "com.acme.Suite#otherMethod", ""),
+        );
+        let d_store_bad = evaluate_quarantine_gate(&store_cand, &store);
+        assert!(!d_store_bad.admitted);
+        assert_eq!(failed_gates(&d_store_bad), vec!["run_evidence"]);
+
+        // With ASSERTION_ENTRY recording flakyMethod passing -> admitted.
+        let mut pass_events = assertion_line(0, "com.acme.Suite#otherMethod", "");
+        pass_events.push_str(&assertion_line(1, "com.acme.Suite#flakyMethod", ""));
+        write_run(
+            "runpass000000001",
+            "com.acme.Suite",
+            RunStatus::Pass,
+            "hash-pass-aaa",
+            &pass_events,
+        );
+        let d_store_ok = evaluate_quarantine_gate(&store_cand, &store);
+        assert!(d_store_ok.admitted, "{:?}", d_store_ok.gates);
+    }
+
+    #[test]
+    fn j_stat_09_gradle_and_bazel_scanners_handle_multibyte_utf8_without_panicking() {
+        let gradle = r#"
+// Comment with café and 🚀
+rootProject.name = "café-app"
+val note = "naïve-impl"
+include(":core", ":app-café")
+include(":extra")
+"#;
+        assert_eq!(
+            parse_gradle_includes(gradle),
+            vec![":core", ":app-café", ":extra"]
+        );
+
+        let bazel = r#"
+# Comment with café and 日本語
+BANNER = "café ☕"
+java_test(
+    # inner café comment
+    tags = ["café"],
+    name = "café_race_test",
+    srcs = ["CaféTest.java"],
+)
+kt_jvm_test(
+    doc = "über",
+    name = "kt_utf8_test",
+)
+py_test(
+    name = "py_café_test",
+)
+"#;
+        assert_eq!(
+            parse_bazel_test_targets(bazel),
+            vec![
+                ("café_race_test".to_string(), "jvm"),
+                ("kt_utf8_test".to_string(), "jvm"),
+                ("py_café_test".to_string(), "python"),
+            ]
+        );
+
+        let dir = tempdir().unwrap();
+        write_file(dir.path(), "settings.gradle.kts", gradle);
+        write_file(dir.path(), "core/build.gradle.kts", "plugins { java }");
+        write_file(dir.path(), "app-café/build.gradle.kts", "plugins { java }");
+        write_file(dir.path(), "extra/build.gradle.kts", "plugins { java }");
+        write_file(dir.path(), "MODULE.bazel", "module(name = \"café\")");
+        write_file(dir.path(), "pkg/BUILD.bazel", bazel);
+        let manifest = discover_project(dir.path()).unwrap();
+        let tasks: Vec<&str> = manifest
+            .suites
+            .iter()
+            .map(|s| s.task_or_target.as_str())
+            .collect();
+        assert!(tasks.contains(&":core:test"), "tasks={tasks:?}");
+        assert!(tasks.contains(&":app-café:test"), "tasks={tasks:?}");
+        assert!(tasks.contains(&"//pkg:café_race_test"), "tasks={tasks:?}");
     }
 }

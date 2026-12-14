@@ -1000,7 +1000,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             RewindSurgicalStrategy.TargetSpec surgicalSpec
     ) {
         boolean surgicalMode = isSurgicalModeActive(surgicalSpec);
-        return "v10|gran=" + (granProp != null ? granProp : "field")
+        return "v11|gran=" + (granProp != null ? granProp : "field")
                 + "|sync=" + syncGranularity
                 + "|ls=" + lineStepsEnabled
                 + "|sr=" + staleReadsProp
@@ -3031,9 +3031,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     && !isRewindInternal(owner)) {
                 FieldMetaCache.ClassFieldInfo declaringMeta =
                         fieldMetaCache.findDeclaringClassInfo(loader, owner, name, descriptor);
-                String hookOwner = (declaringMeta != null && declaringMeta.getInternalName() != null)
-                        ? declaringMeta.getInternalName()
-                        : owner;
+                boolean ownerCanonical = declaringMeta != null && declaringMeta.getInternalName() != null;
+                String hookOwner = ownerCanonical ? declaringMeta.getInternalName() : owner;
                 boolean isVolatile = declaringMeta != null && declaringMeta.isVolatileField(name, descriptor);
                 boolean shouldSkip = declaringMeta != null && declaringMeta.isSkipField(name, descriptor);
                 boolean isEffectivelyFinal = (summaryIndex != null
@@ -3053,7 +3052,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if (instrumentField) {
                     if (opcode == Opcodes.GETSTATIC) {
                         super.visitLdcInsn(hookOwner);
-                        emitOnFieldAccess(hookOwner, name, false, isVolatile);
+                        emitOnFieldAccess(hookOwner, name, descriptor, ownerCanonical, false, isVolatile);
                         super.visitFieldInsn(opcode, owner, name, descriptor);
                         if (staleReadsEnabled && !isVolatile) {
                             Label skipStale = new Label();
@@ -3065,6 +3064,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             super.visitLdcInsn(hookOwner);
                             super.visitLdcInsn(hookOwner);
                             super.visitLdcInsn(name);
+                            super.visitLdcInsn(descriptor);
+                            super.visitInsn(ownerCanonical ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
                             loadLocal(valLocal);
                             pushFileLine();
                             emitMaybeStaleReadCall(fieldType, descriptor);
@@ -3073,7 +3074,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         return;
                     } else if (opcode == Opcodes.PUTSTATIC) {
                         super.visitLdcInsn(hookOwner);
-                        emitOnFieldAccess(hookOwner, name, true, isVolatile);
+                        emitOnFieldAccess(hookOwner, name, descriptor, ownerCanonical, true, isVolatile);
                         if (staleReadsEnabled && !isVolatile) {
                             Label skipStale = new Label();
                             super.visitFieldInsn(Opcodes.GETSTATIC, HOOKS, "STALE_READS_ACTIVE", "Z");
@@ -3084,6 +3085,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             super.visitLdcInsn(hookOwner);
                             super.visitLdcInsn(hookOwner);
                             super.visitLdcInsn(name);
+                            super.visitLdcInsn(descriptor);
+                            super.visitInsn(ownerCanonical ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
                             super.visitFieldInsn(Opcodes.GETSTATIC, owner, name, descriptor);
                             box(fieldType);
                             loadLocal(newValLocal);
@@ -3093,7 +3096,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                                     Opcodes.INVOKESTATIC,
                                     HOOKS,
                                     "recordNonVolatileWrite",
-                                    "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;I)V",
+                                    "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/Object;Ljava/lang/Object;Ljava/lang/String;I)V",
                                     false
                             );
                             loadLocal(newValLocal);
@@ -3101,7 +3104,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         }
                     } else if (opcode == Opcodes.GETFIELD) {
                         super.visitInsn(Opcodes.DUP);
-                        emitOnFieldAccess(hookOwner, name, false, isVolatile);
+                        emitOnFieldAccess(hookOwner, name, descriptor, ownerCanonical, false, isVolatile);
                         if (staleReadsEnabled && !isVolatile) {
                             Label fastPath = new Label();
                             Label doneLabel = new Label();
@@ -3117,6 +3120,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             loadLocal(objLocal);
                             super.visitLdcInsn(hookOwner);
                             super.visitLdcInsn(name);
+                            super.visitLdcInsn(descriptor);
+                            super.visitInsn(ownerCanonical ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
                             loadLocal(valLocal);
                             pushFileLine();
                             emitMaybeStaleReadCall(fieldType, descriptor);
@@ -3131,7 +3136,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         int tmpVal = newLocal(valType);
                         storeLocal(tmpVal);
                         super.visitInsn(Opcodes.DUP);
-                        emitOnFieldAccess(hookOwner, name, true, isVolatile);
+                        emitOnFieldAccess(hookOwner, name, descriptor, ownerCanonical, true, isVolatile);
                         if (staleReadsEnabled && !isVolatile) {
                             Label skipStale = new Label();
                             super.visitFieldInsn(Opcodes.GETSTATIC, HOOKS, "STALE_READS_ACTIVE", "Z");
@@ -3144,6 +3149,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             loadLocal(objLocal);
                             super.visitLdcInsn(hookOwner);
                             super.visitLdcInsn(name);
+                            super.visitLdcInsn(descriptor);
+                            super.visitInsn(ownerCanonical ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
                             loadLocal(objLocal);
                             super.visitFieldInsn(Opcodes.GETFIELD, owner, name, descriptor);
                             box(valType);
@@ -3154,7 +3161,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                                     Opcodes.INVOKESTATIC,
                                     HOOKS,
                                     "recordNonVolatileWrite",
-                                    "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;I)V",
+                                    "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/Object;Ljava/lang/Object;Ljava/lang/String;I)V",
                                     false
                             );
                             super.visitLabel(skipStale);
@@ -3235,39 +3242,39 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             switch (fieldType.getSort()) {
                 case Type.BOOLEAN:
                     methodName = "maybeStaleReadBoolean";
-                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;I)Z";
+                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZLjava/lang/String;I)Z";
                     break;
                 case Type.BYTE:
                     methodName = "maybeStaleReadByte";
-                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;BLjava/lang/String;I)B";
+                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZBLjava/lang/String;I)B";
                     break;
                 case Type.CHAR:
                     methodName = "maybeStaleReadChar";
-                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;CLjava/lang/String;I)C";
+                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZCLjava/lang/String;I)C";
                     break;
                 case Type.SHORT:
                     methodName = "maybeStaleReadShort";
-                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;SLjava/lang/String;I)S";
+                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZSLjava/lang/String;I)S";
                     break;
                 case Type.INT:
                     methodName = "maybeStaleReadInt";
-                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;I)I";
+                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZILjava/lang/String;I)I";
                     break;
                 case Type.LONG:
                     methodName = "maybeStaleReadLong";
-                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;JLjava/lang/String;I)J";
+                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZJLjava/lang/String;I)J";
                     break;
                 case Type.FLOAT:
                     methodName = "maybeStaleReadFloat";
-                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;FLjava/lang/String;I)F";
+                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZFLjava/lang/String;I)F";
                     break;
                 case Type.DOUBLE:
                     methodName = "maybeStaleReadDouble";
-                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;DLjava/lang/String;I)D";
+                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZDLjava/lang/String;I)D";
                     break;
                 default:
                     methodName = "maybeStaleReadObject";
-                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/String;I)Ljava/lang/Object;";
+                    methodDesc = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/Object;Ljava/lang/String;I)Ljava/lang/Object;";
                     needCheckcast = !"Ljava/lang/Object;".equals(descriptor);
                     break;
             }
@@ -3277,9 +3284,18 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
         }
 
-        private void emitOnFieldAccess(String owner, String name, boolean isWrite, boolean isVolatile) {
+        private void emitOnFieldAccess(
+                String owner,
+                String name,
+                String descriptor,
+                boolean ownerCanonical,
+                boolean isWrite,
+                boolean isVolatile
+        ) {
             super.visitLdcInsn(owner);
             super.visitLdcInsn(name);
+            super.visitLdcInsn(descriptor);
+            super.visitInsn(ownerCanonical ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
             super.visitInsn(isWrite ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
             super.visitInsn(isVolatile ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
             pushFileLine();
@@ -3287,7 +3303,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     Opcodes.INVOKESTATIC,
                     HOOKS,
                     "onFieldAccess",
-                    "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;ZZLjava/lang/String;I)V",
+                    "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZZLjava/lang/String;I)V",
                     false
             );
         }
@@ -6069,9 +6085,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     super.visitInsn(Opcodes.DUP);
                     loadLocal(recvLocal);
                     loadLocal(nameLocal);
+                    loadLocal(typeLocal);
                     push("findStaticVarHandle".equals(name));
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "registerFieldHandle",
-                            "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;Z)V", false);
+                            "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;Z)V", false);
                     return true;
                 }
                 if ("unreflectVarHandle".equals(name)

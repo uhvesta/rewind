@@ -38,6 +38,8 @@ from .native_bridge import (
     KIND_SUBSCR_WRITE,
     CodeActionTable,
     NativeRingBuffer,
+    _IdentityWeakCache,
+    _IdentityWeakSet,
     stable_key_hash,
 )
 from .protocol import normalize_loc, normalize_preempt_on
@@ -314,9 +316,7 @@ _PURE_GETTER_ALLOWED_OPS = frozenset(
         "RETURN_VALUE",
     }
 )
-_PURE_GETTER_CACHE: weakref.WeakKeyDictionary[types.CodeType, bool] = (
-    weakref.WeakKeyDictionary()
-)
+_PURE_GETTER_CACHE: _IdentityWeakCache[types.CodeType, bool] = _IdentityWeakCache()
 
 
 def _is_pure_property_getter(fget: Any) -> bool:
@@ -347,8 +347,8 @@ def _rptr(addr: int) -> int:
     return ctypes.c_size_t.from_address(addr).value
 
 
-_CODE_SLOT_CACHE: weakref.WeakKeyDictionary[types.CodeType, tuple[dict[str, int], int]] = (
-    weakref.WeakKeyDictionary()
+_CODE_SLOT_CACHE: _IdentityWeakCache[types.CodeType, tuple[dict[str, int], int]] = (
+    _IdentityWeakCache()
 )
 
 
@@ -641,15 +641,15 @@ class RewindMonitor:
         self._tool_id: int | None = None
         self._local_event_flag: int = 0
         self._ignored_file_cache: dict[str, bool] = {}
-        self._ignored_code_cache: weakref.WeakKeyDictionary[types.CodeType, bool] = weakref.WeakKeyDictionary()
+        self._ignored_code_cache: _IdentityWeakCache[types.CodeType, bool] = _IdentityWeakCache()
         self._loc_cache: dict[tuple[str, int], str] = {}
         self._offset_loc_cache: dict[tuple[int, int], str] = {}
         self._line_loc_cache: dict[tuple[int, int], str] = {}
-        self._code_loc_keys: weakref.WeakKeyDictionary[types.CodeType, tuple[int, set[int], set[int]]] = weakref.WeakKeyDictionary()
-        self._code_rmw_commits = weakref.WeakKeyDictionary()
-        self._closure_mutated_cells = weakref.WeakKeyDictionary()
-        self._tracked_user_codes = weakref.WeakSet()
-        self._armed_codes = weakref.WeakSet()
+        self._code_loc_keys: _IdentityWeakCache[types.CodeType, tuple[int, set[int], set[int]]] = _IdentityWeakCache()
+        self._code_rmw_commits: _IdentityWeakCache[types.CodeType, frozenset[int]] = _IdentityWeakCache()
+        self._closure_mutated_cells: _IdentityWeakCache[types.CodeType, frozenset[Any]] = _IdentityWeakCache()
+        self._tracked_user_codes: _IdentityWeakSet[types.CodeType] = _IdentityWeakSet()
+        self._armed_codes: _IdentityWeakSet[types.CodeType] = _IdentityWeakSet()
         self._watchdog_probe_code: Any = None
         self._seen_dynamic_conflict_count = 0
         self._concurrent_epoch = self._is_concurrent_now()
@@ -660,17 +660,17 @@ class RewindMonitor:
             )
         except (AttributeError, TypeError, ValueError):
             self._yield_supports_rmw_commit = False
-        self._instr_line_cache: weakref.WeakKeyDictionary[types.CodeType, list[tuple[int, int, int]]] = weakref.WeakKeyDictionary()
-        self._code_mem_ops: weakref.WeakKeyDictionary[types.CodeType, dict[int, tuple[str, Any, Any]]] = weakref.WeakKeyDictionary()
-        self._code_pure_local: weakref.WeakKeyDictionary[types.CodeType, tuple[frozenset[int], frozenset[int]]] = weakref.WeakKeyDictionary()
-        self._code_shared_ops: weakref.WeakKeyDictionary[types.CodeType, frozenset[int]] = weakref.WeakKeyDictionary()
+        self._instr_line_cache: _IdentityWeakCache[types.CodeType, list[tuple[int, int, int]]] = _IdentityWeakCache()
+        self._code_mem_ops: _IdentityWeakCache[types.CodeType, dict[int, tuple[str, Any, Any]]] = _IdentityWeakCache()
+        self._code_pure_local: _IdentityWeakCache[types.CodeType, tuple[frozenset[int], frozenset[int]]] = _IdentityWeakCache()
+        self._code_shared_ops: _IdentityWeakCache[types.CodeType, frozenset[int]] = _IdentityWeakCache()
         self._in_callback: set[int] = set()
         self._sched_lock = getattr(scheduler, "_sched_lock", None)
         self._os_to_managed = getattr(scheduler, "_os_to_managed", None)
         self._action_table = CodeActionTable()
         self._mem_ring = NativeRingBuffer()
-        self._code_action_bitmaps: weakref.WeakKeyDictionary[types.CodeType, CodeActionBitmap] = (
-            weakref.WeakKeyDictionary()
+        self._code_action_bitmaps: _IdentityWeakCache[types.CodeType, CodeActionBitmap] = (
+            _IdentityWeakCache()
         )
         self._target_bci_set: tuple[str, ...] = tuple(
             dict.fromkeys(str(s).strip() for s in (target_bci_set or ()) if str(s).strip())
@@ -822,8 +822,18 @@ class RewindMonitor:
             self._code_loc_keys[code] = entry
             off_cache = self._offset_loc_cache
             line_cache = self._line_loc_cache
+            loc_keys = self._code_loc_keys
 
-            def _evict(_cid: int = cid, _ok: set[int] = off_keys, _lk: set[int] = line_keys) -> None:
+            def _evict(
+                _cid: int = cid,
+                _ok: set[int] = off_keys,
+                _lk: set[int] = line_keys,
+                _entry: tuple[int, set[int], set[int]] = entry,
+                _loc_keys: _IdentityWeakCache[types.CodeType, tuple[int, set[int], set[int]]] = loc_keys,
+            ) -> None:
+                cur = _loc_keys._entries.get(_cid)
+                if cur is not None and cur[0]() is not None and cur[1] is not _entry:
+                    return
                 for k in _ok:
                     off_cache.pop((_cid, k), None)
                 for k in _lk:

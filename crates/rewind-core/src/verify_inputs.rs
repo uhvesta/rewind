@@ -2019,12 +2019,25 @@ pub const TRACE_RING_VERSION: u32 = 1;
 pub const TRACE_RING_HEADER_SIZE: usize = 64;
 pub const TRACE_RING_SLOT_SIZE: usize = 64;
 pub const TRACE_RING_SLOT_PATH_CAP: usize = 48;
+pub const TRACE_RING_MIN_SLOTS: u32 = 64;
+pub const TRACE_RING_DEFAULT_SLOTS: u32 = 65_536;
+pub const TRACE_RING_MAX_SLOTS: u32 = 524_288;
+pub const TRACE_RING_MAX_SHM_BYTES: usize = 64 * 1024 * 1024;
 pub const TRACE_FLAG_MORE: u8 = 0x01;
 pub const TRACE_FLAG_TRUNCATED: u8 = 0x02;
 pub const TRACE_FLAG_COMMITTED: u8 = 0x04;
 pub const TRACE_OP_CONT: u8 = 7;
 pub const TRACE_HDR_FLAG_INCOMPLETE: u32 = 0x01;
 pub const TRACE_HDR_FLAG_SINK_ERROR: u32 = 0x02;
+
+const _: () = assert!(TRACE_RING_MIN_SLOTS.is_power_of_two());
+const _: () = assert!(TRACE_RING_MAX_SLOTS.is_power_of_two());
+const _: () = assert!(TRACE_RING_DEFAULT_SLOTS >= TRACE_RING_MIN_SLOTS);
+const _: () = assert!(TRACE_RING_DEFAULT_SLOTS <= TRACE_RING_MAX_SLOTS);
+const _: () = assert!(
+    TRACE_RING_HEADER_SIZE + (TRACE_RING_MAX_SLOTS as usize) * TRACE_RING_SLOT_SIZE
+        <= TRACE_RING_MAX_SHM_BYTES
+);
 
 /// Filesystem/process operation captured in a trace ring slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -2153,6 +2166,11 @@ impl TraceRingReader {
             );
         }
         let slot_count = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        if slot_count > TRACE_RING_MAX_SLOTS {
+            bail!(
+                "unsupported trace ring slot_count {slot_count} (exceeds max {TRACE_RING_MAX_SLOTS})"
+            );
+        }
         let flags = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
         let head = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
         let dropped = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
@@ -2171,11 +2189,18 @@ impl TraceRingReader {
 
     /// Decode a linear trace file (`slot_count == 0`) or SHM ring buffer (`slot_count > 0`).
     pub fn decode_bytes(bytes: &[u8]) -> Result<(TraceRingHeader, Vec<TraceEvent>)> {
-        let header = Self::parse_header(bytes)?;
+        let mut header = Self::parse_header(bytes)?;
         let mut slot_offsets: Vec<usize> = Vec::new();
 
         if header.slot_count == 0 {
-            let num_slots = (bytes.len() - TRACE_RING_HEADER_SIZE) / TRACE_RING_SLOT_SIZE;
+            let payload_len = bytes.len() - TRACE_RING_HEADER_SIZE;
+            if payload_len % TRACE_RING_SLOT_SIZE != 0 {
+                bail!(
+                    "misaligned linear trace file length {}: payload {payload_len} is not a multiple of {TRACE_RING_SLOT_SIZE}",
+                    bytes.len()
+                );
+            }
+            let num_slots = payload_len / TRACE_RING_SLOT_SIZE;
             slot_offsets.reserve(num_slots);
             for i in 0..num_slots {
                 slot_offsets.push(TRACE_RING_HEADER_SIZE + i * TRACE_RING_SLOT_SIZE);
@@ -2232,11 +2257,15 @@ impl TraceRingReader {
                     if let Some(entry) = pending.get_mut(&(pid, event_id)) {
                         entry.path_bytes.extend_from_slice(chunk);
                         entry.truncated |= is_truncated;
+                    } else if header.slot_count == 0 {
+                        header.flags |= TRACE_HDR_FLAG_INCOMPLETE;
                     }
                 } else if let Some(mut entry) = pending.remove(&(pid, event_id)) {
                     entry.path_bytes.extend_from_slice(chunk);
                     entry.truncated |= is_truncated;
                     events.push(entry.finalize());
+                } else if header.slot_count == 0 {
+                    header.flags |= TRACE_HDR_FLAG_INCOMPLETE;
                 }
                 continue;
             }
@@ -2244,7 +2273,9 @@ impl TraceRingReader {
             let Some(opcode) = TraceOpcode::from_u8(opcode_raw) else {
                 continue;
             };
-            if let Some(prev) = pending.remove(&(pid, event_id)) {
+            if let Some(mut prev) = pending.remove(&(pid, event_id)) {
+                prev.truncated = true;
+                header.flags |= TRACE_HDR_FLAG_INCOMPLETE;
                 events.push(prev.finalize());
             }
 
@@ -2270,7 +2301,9 @@ impl TraceRingReader {
             }
         }
 
-        for (_, leftover) in pending {
+        for (_, mut leftover) in pending {
+            leftover.truncated = true;
+            header.flags |= TRACE_HDR_FLAG_INCOMPLETE;
             events.push(leftover.finalize());
         }
 
@@ -2364,6 +2397,8 @@ impl TraceRingReader {
     /// Read and decode a POSIX shared-memory `RWTR0001` ring buffer via safe two-stage `mmap`.
     #[cfg(unix)]
     pub fn read_shm(shm_name: &str) -> Result<Vec<TraceEvent>> {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
         mod unix_shm {
             use std::ffi::{c_char, c_int, c_void};
 
@@ -2383,16 +2418,6 @@ impl TraceRingReader {
                     offset: i64,
                 ) -> *mut c_void;
                 pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
-                pub fn close(fd: c_int) -> c_int;
-            }
-        }
-
-        struct FdGuard(std::ffi::c_int);
-        impl Drop for FdGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    unix_shm::close(self.0);
-                }
             }
         }
 
@@ -2415,7 +2440,17 @@ impl TraceRingReader {
             let err = std::io::Error::last_os_error();
             bail!("shm_open('{normalized}') failed: {err}");
         }
-        let fd_guard = FdGuard(fd);
+        let shm_file = unsafe { fs::File::from_raw_fd(fd) };
+
+        let hdr_meta = shm_file
+            .metadata()
+            .with_context(|| format!("fstat('{normalized}') before header mmap failed"))?;
+        let hdr_avail = hdr_meta.len();
+        if hdr_avail > i64::MAX as u64 || hdr_avail < TRACE_RING_HEADER_SIZE as u64 {
+            bail!(
+                "SHM trace ring '{normalized}' too small for header: expected at least {TRACE_RING_HEADER_SIZE} bytes, got {hdr_avail}"
+            );
+        }
 
         let hdr_ptr = unsafe {
             unix_shm::mmap(
@@ -2423,7 +2458,7 @@ impl TraceRingReader {
                 TRACE_RING_HEADER_SIZE,
                 unix_shm::PROT_READ,
                 unix_shm::MAP_SHARED,
-                fd_guard.0,
+                shm_file.as_raw_fd(),
                 0,
             )
         };
@@ -2445,16 +2480,37 @@ impl TraceRingReader {
         if header.slot_count == 0 {
             bail!("SHM trace ring '{normalized}' has slot_count == 0");
         }
+        if !header.slot_count.is_power_of_two() {
+            bail!(
+                "SHM trace ring '{normalized}' slot_count {} is not a power of two",
+                header.slot_count
+            );
+        }
+        if header.slot_count > TRACE_RING_MAX_SLOTS {
+            bail!(
+                "SHM trace ring '{normalized}' slot_count {} exceeds max {TRACE_RING_MAX_SLOTS}",
+                header.slot_count
+            );
+        }
         let slots_bytes = (header.slot_count as usize)
             .checked_mul(TRACE_RING_SLOT_SIZE)
             .context("SHM trace ring size overflow")?;
         let total_size = TRACE_RING_HEADER_SIZE
             .checked_add(slots_bytes)
             .context("SHM trace ring total size overflow")?;
-        const MAX_SHM_MAP_BYTES: usize = 64 * 1024 * 1024;
-        if total_size > MAX_SHM_MAP_BYTES {
+        if total_size > TRACE_RING_MAX_SHM_BYTES {
             bail!(
                 "SHM trace ring '{normalized}' size {total_size} exceeds 64 MiB safety cap"
+            );
+        }
+
+        let full_meta = shm_file
+            .metadata()
+            .with_context(|| format!("fstat('{normalized}') before full mmap failed"))?;
+        let full_avail = full_meta.len();
+        if full_avail > i64::MAX as u64 || full_avail < total_size as u64 {
+            bail!(
+                "SHM trace ring '{normalized}' truncated: expected at least {total_size} bytes, got {full_avail}"
             );
         }
 
@@ -2464,7 +2520,7 @@ impl TraceRingReader {
                 total_size,
                 unix_shm::PROT_READ,
                 unix_shm::MAP_SHARED,
-                fd_guard.0,
+                shm_file.as_raw_fd(),
                 0,
             )
         };
@@ -2478,9 +2534,15 @@ impl TraceRingReader {
             std::ptr::copy_nonoverlapping(full_ptr as *const u8, buf.as_mut_ptr(), total_size);
             unix_shm::munmap(full_ptr, total_size);
         }
-        drop(fd_guard);
+        drop(shm_file);
 
-        let (_, events) = Self::decode_bytes(&buf)?;
+        let (decoded_header, events) = Self::decode_bytes(&buf)?;
+        if decoded_header.has_sink_error() || decoded_header.is_incomplete() {
+            bail!(
+                "SHM trace ring '{normalized}' marked incomplete/sink_error (flags=0x{:x})",
+                decoded_header.flags
+            );
+        }
         Ok(events)
     }
 
@@ -2508,7 +2570,7 @@ pub fn find_undeclared_traced_reads(
         if !ev.opcode.is_read_access() || ev.path.is_empty() {
             continue;
         }
-        if ev.path.starts_with("<unresolved-dirfd:") {
+        if ev.path.starts_with("<unresolved-dirfd:") || ev.path.starts_with("<unresolved-cwd>/") {
             continue;
         }
         let raw_path = Path::new(&ev.path);
@@ -4483,5 +4545,248 @@ mod tests {
             report.missing_inputs[0].missing_path,
             "build/generated/secret.txt"
         );
+    }
+
+    #[test]
+    fn trace_ring_reader_rejects_misaligned_linear_file_and_oversized_slot_count() {
+        // 1. Misaligned linear trace file lengths (e.g., header + 1 byte, header + slot + 17 bytes) must fail.
+        let mut misaligned_hdr = build_trace_header(0, 0, 1, 0, 1).to_vec();
+        misaligned_hdr.push(0xAA);
+        let err = TraceRingReader::decode_bytes(&misaligned_hdr).unwrap_err();
+        assert!(err.to_string().contains("misaligned"), "{err}");
+
+        let mut misaligned_slot = Vec::new();
+        misaligned_slot.extend_from_slice(&build_trace_header(0, 0, 1, 0, 1));
+        misaligned_slot.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            42,
+            1,
+            b"/proj/a.txt",
+        ));
+        misaligned_slot.extend_from_slice(&[0u8; 17]);
+        let dir = tempfile::tempdir().unwrap();
+        let bad_file = dir.path().join("misaligned.rwtr");
+        fs::write(&bad_file, &misaligned_slot).unwrap();
+        let err_file = TraceRingReader::read_file(&bad_file).unwrap_err();
+        assert!(err_file.to_string().contains("misaligned"), "{err_file}");
+
+        // 2. Shared slot cap: TRACE_RING_MAX_SLOTS (524_288) fits within 64 MiB and parses cleanly,
+        //    while anything above TRACE_RING_MAX_SLOTS (e.g. 1_048_576) is rejected in parse_header & decode_bytes.
+        let max_hdr_bytes = build_trace_header(TRACE_RING_MAX_SLOTS, 0, 0, 0, 0);
+        let parsed_max = TraceRingReader::parse_header(&max_hdr_bytes).unwrap();
+        assert_eq!(parsed_max.slot_count, TRACE_RING_MAX_SLOTS);
+        assert!(
+            TRACE_RING_HEADER_SIZE + (TRACE_RING_MAX_SLOTS as usize) * TRACE_RING_SLOT_SIZE
+                <= TRACE_RING_MAX_SHM_BYTES
+        );
+
+        let over_cap_hdr = build_trace_header(TRACE_RING_MAX_SLOTS * 2, 0, 0, 0, 0);
+        let err_hdr = TraceRingReader::parse_header(&over_cap_hdr).unwrap_err();
+        assert!(err_hdr.to_string().contains("exceeds max"), "{err_hdr}");
+        let err_dec = TraceRingReader::decode_bytes(&over_cap_hdr).unwrap_err();
+        assert!(err_dec.to_string().contains("exceeds max"), "{err_dec}");
+    }
+
+    #[test]
+    fn trace_ring_reader_marks_unfinished_more_chains_truncated_and_incomplete() {
+        // Case A: Starter with MORE at EOF (no terminating CONT slot).
+        let mut eof_more = Vec::new();
+        eof_more.extend_from_slice(&build_trace_header(0, 0, 2, 0, 2));
+        eof_more.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED | TRACE_FLAG_MORE,
+            77,
+            10,
+            b"/proj/very/long/partial/",
+        ));
+        eof_more.extend_from_slice(&build_trace_slot(
+            TRACE_OP_CONT,
+            TRACE_FLAG_COMMITTED | TRACE_FLAG_MORE,
+            77,
+            10,
+            b"still_unfinished_",
+        ));
+
+        let (hdr_a, events_a) = TraceRingReader::decode_bytes(&eof_more).unwrap();
+        assert!(hdr_a.is_incomplete(), "unfinished MORE must mark header incomplete");
+        assert_eq!(events_a.len(), 1);
+        assert!(events_a[0].truncated, "unfinished MORE event must be marked truncated");
+        assert_eq!(events_a[0].path, "/proj/very/long/partial/still_unfinished_");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("unfinished_eof.rwtr");
+        fs::write(&file_a, &eof_more).unwrap();
+        let err_a = TraceRingReader::read_file(&file_a).unwrap_err();
+        assert!(err_a.to_string().contains("incomplete"), "{err_a}");
+
+        // Case B: Unfinished MORE preempted mid-chain by a new non-CONT event for same (pid, event_id).
+        let mut preempt_more = Vec::new();
+        preempt_more.extend_from_slice(&build_trace_header(0, 0, 2, 0, 2));
+        preempt_more.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED | TRACE_FLAG_MORE,
+            88,
+            5,
+            b"/proj/partial_part/",
+        ));
+        preempt_more.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Stat as u8,
+            TRACE_FLAG_COMMITTED,
+            88,
+            5,
+            b"/proj/complete.txt",
+        ));
+
+        let (hdr_b, events_b) = TraceRingReader::decode_bytes(&preempt_more).unwrap();
+        assert!(hdr_b.is_incomplete());
+        assert_eq!(events_b.len(), 2);
+        assert!(events_b[0].truncated);
+        assert_eq!(events_b[0].path, "/proj/partial_part/");
+        assert!(!events_b[1].truncated);
+        assert_eq!(events_b[1].path, "/proj/complete.txt");
+
+        let file_b = dir.path().join("unfinished_preempt.rwtr");
+        fs::write(&file_b, &preempt_more).unwrap();
+        let err_b = TraceRingReader::read_file(&file_b).unwrap_err();
+        assert!(err_b.to_string().contains("incomplete"), "{err_b}");
+
+        // Case C: <unresolved-cwd>/... tag is preserved by TraceRingReader and ignored by undeclared check.
+        let mut cwd_tag = Vec::new();
+        cwd_tag.extend_from_slice(&build_trace_header(0, 0, 2, 0, 2));
+        cwd_tag.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            99,
+            1,
+            b"<unresolved-cwd>/secret.txt",
+        ));
+        cwd_tag.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            99,
+            2,
+            b"/proj/src/real_read.txt",
+        ));
+        let (hdr_c, events_c) = TraceRingReader::decode_bytes(&cwd_tag).unwrap();
+        assert!(!hdr_c.is_incomplete());
+        assert_eq!(events_c[0].path, "<unresolved-cwd>/secret.txt");
+        let undeclared = find_undeclared_traced_reads(&events_c, Path::new("/proj"), &BTreeSet::new());
+        assert_eq!(undeclared, vec!["src/real_read.txt".to_string()]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn trace_ring_reader_shm_fstats_undersized_and_rejects_oversized_and_unfinished_more() {
+        use std::ffi::{c_char, c_int, c_void, CString};
+
+        const O_RDWR: c_int = 0x2;
+        #[cfg(target_os = "macos")]
+        const O_CREAT: c_int = 0x200;
+        #[cfg(target_os = "macos")]
+        const O_EXCL: c_int = 0x800;
+        #[cfg(target_os = "linux")]
+        const O_CREAT: c_int = 0x40;
+        #[cfg(target_os = "linux")]
+        const O_EXCL: c_int = 0x80;
+
+        const PROT_RW: c_int = 3;
+        const MAP_SHARED: c_int = 1;
+        const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+
+        extern "C" {
+            fn shm_open(name: *const c_char, oflag: c_int, ...) -> c_int;
+            fn shm_unlink(name: *const c_char) -> c_int;
+            fn ftruncate(fd: c_int, length: i64) -> c_int;
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: c_int,
+                flags: c_int,
+                fd: c_int,
+                offset: i64,
+            ) -> *mut c_void;
+            fn munmap(addr: *mut c_void, len: usize) -> c_int;
+            fn close(fd: c_int) -> c_int;
+        }
+
+        struct ShmGuard(CString);
+        impl Drop for ShmGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    shm_unlink(self.0.as_ptr());
+                }
+            }
+        }
+
+        let create_shm = |tag: &str, size: usize, payload: &[u8]| -> (String, ShmGuard) {
+            let name = format!("/rw_t_{}_{}", std::process::id(), tag);
+            assert!(name.len() < 31, "macOS SHM name too long: {name}");
+            let cname = CString::new(name.as_str()).unwrap();
+            unsafe {
+                shm_unlink(cname.as_ptr());
+                let fd = shm_open(cname.as_ptr(), O_RDWR | O_CREAT | O_EXCL, 0o600 as c_int);
+                assert!(fd >= 0, "shm_open({name}) failed: {}", std::io::Error::last_os_error());
+                if size > 0 {
+                    assert_eq!(ftruncate(fd, size as i64), 0);
+                }
+                if !payload.is_empty() && size > 0 {
+                    let map_len = size.max(payload.len());
+                    let ptr = mmap(std::ptr::null_mut(), map_len, PROT_RW, MAP_SHARED, fd, 0);
+                    assert_ne!(ptr, MAP_FAILED, "mmap failed: {}", std::io::Error::last_os_error());
+                    std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr as *mut u8, payload.len().min(size));
+                    munmap(ptr, map_len);
+                }
+                close(fd);
+            }
+            (name, ShmGuard(cname))
+        };
+
+        // 1. Undersized for header (0 bytes before ftruncate < 64) -> rejected before header mmap (no SIGBUS).
+        let (name_small_hdr, _g1) = create_shm("h", 0, &[]);
+        let err1 = TraceRingReader::read_shm(&name_small_hdr).unwrap_err();
+        assert!(err1.to_string().contains("too small for header"), "{err1}");
+
+        // 2. Undersized for full ring (64..=64KiB backed while header claims 4096 slots = 262208 bytes) -> rejected before full mmap.
+        //    (4096 slots > 64 KiB handles page-size rounding on 4K/16K/64K kernels like macOS arm64.)
+        let hdr_4096 = build_trace_header(4096, 0, 0, 0, 0);
+        let (name_small_ring, _g2) = create_shm("r", 128, &hdr_4096);
+        let err2 = TraceRingReader::read_shm(&name_small_ring).unwrap_err();
+        assert!(err2.to_string().contains("truncated"), "{err2}");
+
+        // 3. Header claiming > TRACE_RING_MAX_SLOTS -> rejected cleanly.
+        let hdr_over = build_trace_header(TRACE_RING_MAX_SLOTS * 2, 0, 0, 0, 0);
+        let (name_over, _g3) = create_shm("o", 64, &hdr_over);
+        let err3 = TraceRingReader::read_shm(&name_over).unwrap_err();
+        assert!(err3.to_string().contains("exceeds max"), "{err3}");
+
+        // 4. Validly sized SHM ring with unfinished MORE continuation chain -> rejected as incomplete.
+        let mut ring_unfinished = vec![0u8; TRACE_RING_HEADER_SIZE + 64 * TRACE_RING_SLOT_SIZE];
+        ring_unfinished[0..64].copy_from_slice(&build_trace_header(64, 0, 1, 0, 1));
+        ring_unfinished[64..128].copy_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED | TRACE_FLAG_MORE,
+            12,
+            0,
+            b"/proj/truncated_shm_prefix/",
+        ));
+        let (name_inc, _g4) = create_shm("i", ring_unfinished.len(), &ring_unfinished);
+        let err4 = TraceRingReader::read_shm(&name_inc).unwrap_err();
+        assert!(err4.to_string().contains("incomplete"), "{err4}");
+
+        // 5. Validly sized SHM ring with complete event -> succeeds.
+        let mut ring_ok = vec![0u8; TRACE_RING_HEADER_SIZE + 64 * TRACE_RING_SLOT_SIZE];
+        ring_ok[0..64].copy_from_slice(&build_trace_header(64, 0, 1, 0, 1));
+        ring_ok[64..128].copy_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            12,
+            0,
+            b"/proj/shm_ok.txt",
+        ));
+        let (name_ok, _g5) = create_shm("ok", ring_ok.len(), &ring_ok);
+        let events = TraceRingReader::read_shm(&name_ok).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].path, "/proj/shm_ok.txt");
     }
 }

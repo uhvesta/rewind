@@ -11,6 +11,8 @@ INSTALL_PLUGINS=false
 TMP_DIR=""
 PY_STAGE=""
 PY_BACKUP=""
+PY_TOML_TMP=""
+PY_MARKER_TMP=""
 ENV_TMP=""
 BIN_TMP=""
 WARNINGS=0
@@ -80,14 +82,20 @@ cleanup() {
   if [[ -n "$ENV_TMP" && -f "$ENV_TMP" ]]; then
     rm -f "$ENV_TMP"
   fi
+  if [[ -n "$PY_TOML_TMP" && -f "$PY_TOML_TMP" ]]; then
+    rm -f "$PY_TOML_TMP"
+  fi
+  if [[ -n "$PY_MARKER_TMP" && -f "$PY_MARKER_TMP" ]]; then
+    rm -f "$PY_MARKER_TMP"
+  fi
   if [[ -n "$PY_STAGE" && ! -L "$PY_STAGE" && -d "$PY_STAGE" ]]; then
     rm -rf "$PY_STAGE"
   fi
   if [[ -n "$PY_BACKUP" && ! -L "$PY_BACKUP" && -d "$PY_BACKUP" ]]; then
-    if [[ -n "${REWIND_HOME:-}" && ! -e "$REWIND_HOME/python" && -d "$PY_BACKUP/python" ]]; then
-      mv "$PY_BACKUP/python" "$REWIND_HOME/python" 2>/dev/null || true
+    if [[ -n "${REWIND_HOME:-}" && ! -e "$REWIND_HOME/python/src/rewindpy" && -d "$PY_BACKUP/rewindpy" ]]; then
+      mv "$PY_BACKUP/rewindpy" "$REWIND_HOME/python/src/rewindpy" 2>/dev/null || true
     fi
-    if [[ ! -e "$PY_BACKUP/python" ]]; then
+    if [[ ! -e "$PY_BACKUP/rewindpy" ]]; then
       rm -rf "$PY_BACKUP"
     fi
   fi
@@ -120,11 +128,24 @@ canonical_path() {
   if [[ -d "$cur" ]]; then
     local base
     base="$(cd "$cur" 2>/dev/null && pwd -P)" || return 1
-    if [[ "$base" == "/" ]]; then
-      printf '/%s\n' "${suffix#/}"
-    else
-      printf '%s%s\n' "$base" "$suffix"
-    fi
+    local resolved="$base"
+    local part
+    local IFS='/'
+    for part in $suffix; do
+      if [[ -z "$part" || "$part" == "." ]]; then
+        continue
+      elif [[ "$part" == ".." ]]; then
+        if [[ "$resolved" != "/" ]]; then
+          resolved="${resolved%/*}"
+          [[ -z "$resolved" ]] && resolved="/"
+        fi
+      elif [[ "$resolved" == "/" ]]; then
+        resolved="/$part"
+      else
+        resolved="$resolved/$part"
+      fi
+    done
+    printf '%s\n' "$resolved"
     return 0
   fi
   printf '%s\n' "$target"
@@ -219,13 +240,46 @@ verify_rewind_home_layout() {
   verify_install_subpath "$REWIND_HOME" "python/src" true
   verify_install_subpath "$REWIND_HOME" "python/src/rewindpy" true
   verify_install_subpath "$REWIND_HOME" "python/pyproject.toml" false
+  verify_install_subpath "$REWIND_HOME" "python/.rewind-installed" false
   verify_install_subpath "$REWIND_HOME" "env.sh" false
 }
 
 check_install_paths_safe() {
-  local canon_src canon_src_py_src dest canon_dest
+  local canon_src canon_src_py_src canon_home canon_bin dest canon_dest
   canon_src="$(canonical_path "$SRC_DIR")"
   canon_src_py_src="$(canonical_path "$canon_src/python/src")"
+  canon_home="$(canonical_path "$REWIND_HOME")"
+  canon_bin="$(canonical_path "$BIN_DIR")"
+
+  local canon_py_dest canon_lib_dest canon_gradle_dest canon_env_dest
+  canon_py_dest="$(canonical_path "$REWIND_HOME/python")"
+  canon_lib_dest="$(canonical_path "$REWIND_HOME/lib")"
+  canon_gradle_dest="$(canonical_path "$REWIND_HOME/gradle")"
+  canon_env_dest="$(canonical_path "$REWIND_HOME/env.sh")"
+
+  if [[ "$canon_bin" == "$canon_py_dest" || "$canon_bin" == "$canon_py_dest/"* || "$canon_py_dest" == "/" ]]; then
+    echo "Error: REWIND_BIN_DIR ($BIN_DIR -> $canon_bin) must not overlap or lie inside $REWIND_HOME/python ($canon_py_dest)" >&2
+    exit 1
+  fi
+  local protected
+  for protected in "$canon_lib_dest" "$canon_gradle_dest" "$canon_env_dest"; do
+    if [[ "$canon_bin" == "$protected" || "$canon_bin" == "$protected/"* ]]; then
+      echo "Error: REWIND_BIN_DIR ($BIN_DIR -> $canon_bin) overlaps protected directory $protected" >&2
+      exit 1
+    fi
+  done
+  local bin canon_bin_target
+  for bin in $BINS; do
+    canon_bin_target="$(canonical_path "$BIN_DIR/$bin")"
+    if paths_overlap "$canon_bin_target" "$canon_py_dest" || \
+       paths_overlap "$canon_bin_target" "$canon_lib_dest" || \
+       paths_overlap "$canon_bin_target" "$canon_gradle_dest" || \
+       paths_overlap "$canon_bin_target" "$canon_env_dest" || \
+       [[ "$canon_bin_target" == "$canon_home" || "$canon_home" == "$canon_bin_target/"* ]]; then
+      echo "Error: binary destination $BIN_DIR/$bin ($canon_bin_target) overlaps REWIND_HOME layout under $canon_home" >&2
+      exit 1
+    fi
+  done
 
   for dest in \
     "$REWIND_HOME" \
@@ -233,7 +287,9 @@ check_install_paths_safe() {
     "$REWIND_HOME/gradle" \
     "$REWIND_HOME/python" \
     "$REWIND_HOME/python/src" \
+    "$REWIND_HOME/python/src/rewindpy" \
     "$REWIND_HOME/python/pyproject.toml" \
+    "$REWIND_HOME/python/.rewind-installed" \
     "$REWIND_HOME/env.sh"; do
     canon_dest="$(canonical_path "$dest")"
     if paths_overlap "$canon_dest" "$canon_src"; then
@@ -242,6 +298,20 @@ check_install_paths_safe() {
     fi
     if paths_overlap "$canon_dest" "$canon_src_py_src"; then
       echo "Error: destination $dest ($canon_dest) overlaps source directory $canon_src_py_src" >&2
+      exit 1
+    fi
+  done
+}
+
+verify_bin_destinations() {
+  local bin
+  for bin in $BINS; do
+    if [[ -d "$BIN_DIR/$bin" ]]; then
+      if [[ -L "$BIN_DIR/$bin" ]]; then
+        echo "Error: refusing to install binary over directory symlink at $BIN_DIR/$bin" >&2
+      else
+        echo "Error: refusing to install binary over existing directory at $BIN_DIR/$bin" >&2
+      fi
       exit 1
     fi
   done
@@ -281,6 +351,7 @@ REWIND_HOME="$(cd "$REWIND_HOME" && pwd -P)"
 BIN_DIR="$(cd "$BIN_DIR" && pwd -P)"
 check_install_paths_safe
 verify_rewind_home_layout
+verify_bin_destinations
 
 # 1. JVM jars first: the Rust build scripts (crates/rewind-cli/build.rs,
 #    crates/rewindjvm-cli/build.rs) embed whatever jars exist at cargo build time.
@@ -328,11 +399,23 @@ for bin in $BINS; do
     echo "Error: cargo did not produce $TARGET_DIR/$PROFILE_DIR/$bin" >&2
     exit 1
   fi
+  if [[ -d "$BIN_DIR/$bin" ]]; then
+    if [[ -L "$BIN_DIR/$bin" ]]; then
+      echo "Error: refusing to install binary over directory symlink at $BIN_DIR/$bin" >&2
+    else
+      echo "Error: refusing to install binary over existing directory at $BIN_DIR/$bin" >&2
+    fi
+    exit 1
+  fi
   BIN_TMP="$(mktemp "$BIN_DIR/.$bin.tmp.XXXXXX")"
   cp "$TARGET_DIR/$PROFILE_DIR/$bin" "$BIN_TMP"
   chmod +x "$BIN_TMP"
   mv -f "$BIN_TMP" "$BIN_DIR/$bin"
   BIN_TMP=""
+  if [[ -L "$BIN_DIR/$bin" || ! -f "$BIN_DIR/$bin" || ! -x "$BIN_DIR/$bin" || ! -s "$BIN_DIR/$bin" ]]; then
+    echo "Error: installed binary $BIN_DIR/$bin is not a regular executable file" >&2
+    exit 1
+  fi
   echo "Installed $BIN_DIR/$bin"
 done
 
@@ -365,41 +448,92 @@ if [[ "$HAVE_JAVA" == "true" ]]; then
 fi
 
 # 4. Python runtime. rewindpy falls back to $REWIND_HOME/python/src when the
-#    target interpreter cannot import rewindpy itself.
+#    target interpreter cannot import rewindpy itself. Only installer-owned
+#    paths inside $REWIND_HOME/python are managed/replaced so unrelated files
+#    there are never erased.
 check_install_paths_safe
 verify_rewind_home_layout
-PY_DEST="$REWIND_HOME/python"
-PY_STAGE="$(mktemp -d "$REWIND_HOME/.python.staging.XXXXXX")"
-chmod 0755 "$PY_STAGE"
-mkdir -p "$PY_STAGE/src"
-cp -R "$SRC_DIR/python/src/rewindpy" "$PY_STAGE/src/rewindpy"
-cp "$SRC_DIR/python/pyproject.toml" "$PY_STAGE/pyproject.toml"
-find "$PY_STAGE/src" -name __pycache__ -type d -prune -exec rm -rf {} +
+PY_ROOT="$REWIND_HOME/python"
+PY_SRC="$PY_ROOT/src"
+PY_PKG_DEST="$PY_SRC/rewindpy"
+PY_TOML_DEST="$PY_ROOT/pyproject.toml"
+PY_MARKER="$PY_ROOT/.rewind-installed"
+PY_OWNER_ID="rewind-installer-owner=python-runtime-v1"
 
-verify_install_subpath "$REWIND_HOME" "python" true
-verify_install_subpath "$REWIND_HOME" "python/src" true
-verify_install_subpath "$REWIND_HOME" "python/src/rewindpy" true
-verify_install_subpath "$REWIND_HOME" "python/pyproject.toml" false
-
-if [[ -e "$PY_DEST" ]]; then
-  PY_BACKUP="$(mktemp -d "$REWIND_HOME/.python.backup.XXXXXX")"
-  mv "$PY_DEST" "$PY_BACKUP/python"
-fi
-if ! mv "$PY_STAGE" "$PY_DEST"; then
-  if [[ -n "$PY_BACKUP" && -d "$PY_BACKUP/python" && ! -e "$PY_DEST" ]]; then
-    mv "$PY_BACKUP/python" "$PY_DEST" || true
-  fi
-  echo "Error: failed to replace $PY_DEST from staging directory" >&2
+if [[ -e "$PY_TOML_DEST" && -d "$PY_TOML_DEST" ]]; then
+  echo "Error: expected file at $PY_TOML_DEST, found directory" >&2
   exit 1
 fi
+if [[ -e "$PY_MARKER" && -d "$PY_MARKER" ]]; then
+  echo "Error: expected file at $PY_MARKER, found directory" >&2
+  exit 1
+fi
+if [[ -e "$PY_PKG_DEST" && ! -d "$PY_PKG_DEST" ]]; then
+  echo "Error: expected directory at $PY_PKG_DEST, found non-directory" >&2
+  exit 1
+fi
+
+has_py_ownership_marker() {
+  [[ -f "$PY_MARKER" && ! -L "$PY_MARKER" ]] && grep -qx "$PY_OWNER_ID" "$PY_MARKER" 2>/dev/null
+}
+
+if [[ -e "$PY_MARKER" || -L "$PY_MARKER" ]]; then
+  if ! has_py_ownership_marker; then
+    echo "Error: invalid ownership marker at $PY_MARKER; refusing to modify $PY_ROOT" >&2
+    exit 1
+  fi
+fi
+if [[ -e "$PY_PKG_DEST" || -L "$PY_PKG_DEST" || -e "$PY_TOML_DEST" || -L "$PY_TOML_DEST" ]]; then
+  if ! has_py_ownership_marker; then
+    echo "Error: refusing to overwrite existing Python files in $PY_ROOT without ownership marker ($PY_MARKER)" >&2
+    exit 1
+  fi
+fi
+
+mkdir -p "$PY_SRC"
+verify_rewind_home_layout
+
+PY_STAGE="$(mktemp -d "$PY_SRC/.rewindpy.staging.XXXXXX")"
+chmod 0755 "$PY_STAGE"
+cp -R "$SRC_DIR/python/src/rewindpy" "$PY_STAGE/rewindpy"
+find "$PY_STAGE/rewindpy" -name __pycache__ -type d -prune -exec rm -rf {} +
+
+PY_TOML_TMP="$(mktemp "$PY_ROOT/.pyproject.toml.tmp.XXXXXX")"
+cp "$SRC_DIR/python/pyproject.toml" "$PY_TOML_TMP"
+chmod 0644 "$PY_TOML_TMP"
+
+PY_MARKER_TMP="$(mktemp "$PY_ROOT/.rewind-installed.tmp.XXXXXX")"
+{
+  printf '%s\n' "$PY_OWNER_ID"
+  printf 'owned=src/rewindpy\n'
+  printf 'owned=pyproject.toml\n'
+} > "$PY_MARKER_TMP"
+chmod 0644 "$PY_MARKER_TMP"
+
+if [[ -e "$PY_PKG_DEST" ]]; then
+  PY_BACKUP="$(mktemp -d "$PY_SRC/.rewindpy.backup.XXXXXX")"
+  mv "$PY_PKG_DEST" "$PY_BACKUP/rewindpy"
+fi
+if ! mv "$PY_STAGE/rewindpy" "$PY_PKG_DEST"; then
+  if [[ -n "$PY_BACKUP" && -d "$PY_BACKUP/rewindpy" && ! -e "$PY_PKG_DEST" ]]; then
+    mv "$PY_BACKUP/rewindpy" "$PY_PKG_DEST" || true
+  fi
+  echo "Error: failed to replace $PY_PKG_DEST from staging directory" >&2
+  exit 1
+fi
+rmdir "$PY_STAGE" 2>/dev/null || rm -rf "$PY_STAGE"
 PY_STAGE=""
 if [[ -n "$PY_BACKUP" ]]; then
-  if [[ ! -L "$PY_BACKUP" && -d "$PY_BACKUP" && "$(canonical_path "$(dirname "$PY_BACKUP")")" == "$REWIND_HOME" ]]; then
+  if [[ ! -L "$PY_BACKUP" && -d "$PY_BACKUP" && "$(canonical_path "$(dirname "$PY_BACKUP")")" == "$PY_SRC" ]]; then
     rm -rf "$PY_BACKUP"
   fi
   PY_BACKUP=""
 fi
-echo "Installed Python runtime to $REWIND_HOME/python/src/rewindpy"
+mv -f "$PY_TOML_TMP" "$PY_TOML_DEST"
+PY_TOML_TMP=""
+mv -f "$PY_MARKER_TMP" "$PY_MARKER"
+PY_MARKER_TMP=""
+echo "Installed Python runtime to $PY_PKG_DEST"
 
 verify_install_subpath "$REWIND_HOME" "env.sh" false
 if [[ -d "$REWIND_HOME/env.sh" ]]; then

@@ -226,15 +226,22 @@ public class WaveFJvmRuntimeFixesTest {
         RewindThread poolWorker = new RewindThread(() -> {}, "rewind-pool-1");
         assertFalse((Boolean) isJvmInternalObj.invoke(null, poolWorker));
 
-        Thread logbackDaemon = new Thread(() -> {}, "logback-7");
-        logbackDaemon.setDaemon(true);
-        assertTrue((Boolean) isJvmInternalObj.invoke(null, logbackDaemon),
-                "Non-RewindThread logback daemon must remain exempted");
+        Thread logbackSpoof = new Thread(() -> {}, "logback-7");
+        logbackSpoof.setDaemon(true);
+        assertFalse((Boolean) isJvmInternalObj.invoke(null, logbackSpoof),
+                "Uncorroborated plain Thread named logback-7 must not be exempted by name alone (Wave J J-JVM-02)");
 
-        Thread log4jDaemon = new Thread(() -> {}, "Log4j2-TF-1-AsyncLogger");
-        log4jDaemon.setDaemon(true);
-        assertTrue((Boolean) isJvmInternalObj.invoke(null, log4jDaemon),
-                "Non-RewindThread Log4j2 daemon must remain exempted");
+        Thread log4jSpoof = new Thread(() -> {}, "Log4j2-TF-1-AsyncLogger");
+        log4jSpoof.setDaemon(true);
+        assertFalse((Boolean) isJvmInternalObj.invoke(null, log4jSpoof),
+                "Uncorroborated plain Thread named Log4j2-TF-1-AsyncLogger must not be exempted by name alone (Wave J J-JVM-02)");
+
+        org.apache.logging.log4j.core.util.Log4jThread log4jReal =
+                new org.apache.logging.log4j.core.util.Log4jThread(() -> {}, "TF-1-AsyncLogger");
+        log4jReal.setDaemon(true);
+        assertEquals("Log4j2-TF-1-AsyncLogger", log4jReal.getName());
+        assertTrue((Boolean) isJvmInternalObj.invoke(null, log4jReal),
+                "Corroborated Log4jThread daemon must remain exempted");
 
         // User-constructed RewindThread named "Cleaner-worker" is actually scheduled & managed
         Path runDir = dir.resolve("cleaner-worker-managed");

@@ -46,6 +46,8 @@ pub enum Ineligibility {
     IncompleteExecution,
     /// A `first_blocker` (and, for a failure, not a scheduler-abort echo).
     Blocker,
+    /// Passing evidence has zero recorded events or no non-empty trace hash.
+    EmptyTrace,
 }
 
 impl Ineligibility {
@@ -59,6 +61,7 @@ impl Ineligibility {
             Ineligibility::UnmanagedThreads(_) => "unmanaged_threads",
             Ineligibility::IncompleteExecution => "incomplete_execution",
             Ineligibility::Blocker => "blocker",
+            Ineligibility::EmptyTrace => "empty_trace",
         }
     }
 }
@@ -71,7 +74,8 @@ impl fmt::Display for Ineligibility {
 
 /// Whether `rec` may serve as evidence in `role`. Checks, in order: the outcome class matches the
 /// role; `target_reached` / `target_entry` not `Some(false)`; replayable; no unmanaged threads;
-/// then (pass) `valid_completion != Some(false)` and no blocker, or (failure) the same unless
+/// then (pass) `exit_code == 0`, `failure.is_none()`, non-empty trace/hash,
+/// `valid_completion != Some(false)` and no blocker, or (failure) the same unless
 /// [`crate::schema::is_schedule_verdict_failure`] identifies the scheduler-abort echo. `None`
 /// (unreported) is acceptable everywhere; only an explicit `false` disqualifies.
 pub fn evidence_eligibility(rec: &RunRecord, role: EvidenceRole) -> Result<(), Ineligibility> {
@@ -84,7 +88,17 @@ pub fn evidence_eligibility(rec: &RunRecord, role: EvidenceRole) -> Result<(), I
         return Err(Ineligibility::WrongOutcome(class));
     }
     match shared_evidence_eligibility(rec) {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            if role == EvidenceRole::PassingTwin {
+                if rec.exit_code != 0 || rec.failure.is_some() {
+                    return Err(Ineligibility::IncompleteExecution);
+                }
+                if rec.event_count == 0 || !has_non_empty_trace_hash(&rec.event_hash) {
+                    return Err(Ineligibility::EmptyTrace);
+                }
+            }
+            Ok(())
+        }
         Err(reason) => Err(match reason {
             EvidenceIneligible::TargetNotReached => Ineligibility::TargetNotReached,
             EvidenceIneligible::TargetNotEntered => Ineligibility::TargetNotEntered,
@@ -233,6 +247,11 @@ pub fn replay_equivalence_mismatch(expected: &RunRecord, actual: &RunRecord) -> 
             actual.status
         ));
     }
+    if (expected.status.is_pass() && (expected.exit_code != 0 || expected.failure.is_some()))
+        || (actual.status.is_pass() && (actual.exit_code != 0 || actual.failure.is_some()))
+    {
+        return Some("a passing run carried a non-zero exit code or failure payload".to_string());
+    }
     let role = if expected.status.is_pass() {
         EvidenceRole::PassingTwin
     } else {
@@ -299,6 +318,12 @@ pub fn replay_summary_matches(
             | RunStatus::HarnessError
             | RunStatus::UnmanagedError
     ) {
+        return false;
+    }
+    if expected_status.is_pass() && expected_failure.is_some() {
+        return false;
+    }
+    if actual.status.is_pass() && (actual.exit_code != 0 || actual.failure.is_some()) {
         return false;
     }
     if actual.status != expected_status || !is_evidence_eligible(actual, expected_role) {
@@ -747,6 +772,31 @@ mod tests {
             f1.failure.as_ref(),
             EvidenceRole::FailingTwin,
             &f2,
+        ));
+
+        // Contradictory PassingTwin checks: non-zero exitCode, failure payload, event_count==0,
+        // or empty trace hash must all be rejected for PassingTwin and replay_summary_matches.
+        let mut p_empty_count = record("pass");
+        p_empty_count.event_count = 0;
+        assert_eq!(
+            evidence_eligibility(&p_empty_count, EvidenceRole::PassingTwin),
+            Err(Ineligibility::EmptyTrace)
+        );
+        let mut p_empty_hash = record("pass");
+        p_empty_hash.event_hash = crate::events::compute_event_hash(b"");
+        assert_eq!(
+            evidence_eligibility(&p_empty_hash, EvidenceRole::PassingTwin),
+            Err(Ineligibility::EmptyTrace)
+        );
+        let mut p_bad_exit = record("pass");
+        p_bad_exit.exit_code = 1;
+        assert!(!is_evidence_eligible(&p_bad_exit, EvidenceRole::PassingTwin));
+        assert!(!replay_summary_matches(
+            RunStatus::Pass,
+            &p_pass.event_hash,
+            Some(&f1.failure.as_ref().unwrap().clone()),
+            EvidenceRole::PassingTwin,
+            &p_pass,
         ));
     }
 }

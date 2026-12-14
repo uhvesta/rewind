@@ -98,6 +98,8 @@ pub struct ClassAbiFingerprint {
     pub signature: Option<String>,
     pub permitted_subclasses: Vec<String>,
     pub record_components: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_method: Option<(String, Option<(String, String)>)>,
     pub has_kotlin_metadata: bool,
     pub kotlin_metadata_sha256: Option<String>,
     pub fields: Vec<CanonicalField>,
@@ -524,6 +526,16 @@ impl ConstantPool {
         }
     }
 
+    fn resolve_name_and_type(&self, index: u16) -> Result<(String, String)> {
+        match self.get(index)? {
+            CpEntry::NameAndType(name_idx, desc_idx) => Ok((
+                self.resolve_utf8(*name_idx)?.to_string(),
+                self.resolve_utf8(*desc_idx)?.to_string(),
+            )),
+            other => bail!("expected CONSTANT_NameAndType at #{index}, found {other:?}"),
+        }
+    }
+
     fn resolve_name_and_type_hash_tokens(&self, index: u16) -> Result<(String, String)> {
         match self.get(index)? {
             CpEntry::NameAndType(name_idx, desc_idx) => Ok((
@@ -709,6 +721,8 @@ struct ClassAttributes {
     signature: Option<String>,
     permitted_subclasses: Vec<String>,
     record_components: Vec<String>,
+    enclosing_method: Option<(String, Option<(String, String)>)>,
+    hash_enclosing_method: Option<(String, Option<(String, String)>)>,
     nest_host: Option<String>,
     nest_members: Vec<String>,
     inner_classes: Vec<(String, String, String, u16)>,
@@ -982,7 +996,7 @@ fn parse_module_attr(payload: &[u8], cp: &ConstantPool) -> Result<CanonicalModul
         for _ in 0..with_count {
             with_classes.push(cp.resolve_class_name(cursor.read_u16()?)?);
         }
-        with_classes.sort();
+        // Preserve declaration order of `with` implementations (ServiceLoader iteration order).
         provides.push((svc, with_classes));
     }
     provides.sort();
@@ -1653,6 +1667,28 @@ fn parse_class_attributes(
             "Record" => {
                 attrs.record_components = parse_record_attribute(payload, cp)?;
             }
+            "EnclosingMethod" => {
+                if payload.len() != 4 {
+                    bail!("invalid EnclosingMethod attribute length {}", payload.len());
+                }
+                if attrs.enclosing_method.is_some() {
+                    bail!("duplicate EnclosingMethod attribute");
+                }
+                let class_idx = u16::from_be_bytes([payload[0], payload[1]]);
+                let method_idx = u16::from_be_bytes([payload[2], payload[3]]);
+                let enclosing_class = cp.resolve_class_name(class_idx)?;
+                let hash_enclosing_class = cp.resolve_class_hash_token(class_idx)?;
+                let (method, hash_method) = if method_idx == 0 {
+                    (None, None)
+                } else {
+                    (
+                        Some(cp.resolve_name_and_type(method_idx)?),
+                        Some(cp.resolve_name_and_type_hash_tokens(method_idx)?),
+                    )
+                };
+                attrs.enclosing_method = Some((enclosing_class, method));
+                attrs.hash_enclosing_method = Some((hash_enclosing_class, hash_method));
+            }
             "NestHost" => {
                 if payload.len() != 2 {
                     bail!("invalid NestHost attribute length {}", payload.len());
@@ -2183,6 +2219,21 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
     feed_opt_str(&mut abi_hasher, class_attrs.signature.as_deref());
     feed_str_slice(&mut abi_hasher, &class_attrs.permitted_subclasses);
     feed_str_slice(&mut abi_hasher, &class_attrs.record_components);
+    match &class_attrs.hash_enclosing_method {
+        None => abi_hasher.update([0]),
+        Some((cls, method)) => {
+            abi_hasher.update([1]);
+            feed_str(&mut abi_hasher, cls);
+            match method {
+                None => abi_hasher.update([0]),
+                Some((name, desc)) => {
+                    abi_hasher.update([1]);
+                    feed_str(&mut abi_hasher, name);
+                    feed_str(&mut abi_hasher, desc);
+                }
+            }
+        }
+    }
     feed_opt_str(&mut abi_hasher, class_attrs.nest_host.as_deref());
     feed_str_slice(&mut abi_hasher, &class_attrs.nest_members);
 
@@ -2326,6 +2377,7 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
         signature: class_attrs.signature,
         permitted_subclasses: class_attrs.permitted_subclasses,
         record_components: class_attrs.record_components,
+        enclosing_method: class_attrs.enclosing_method,
         has_kotlin_metadata,
         kotlin_metadata_sha256,
         fields,
@@ -2438,6 +2490,13 @@ pub fn compare_class_fingerprints(
         details.push(format!(
             "Record components differ: incremental {:?} vs clean {:?}",
             inc.record_components, clean.record_components
+        ));
+    }
+    if inc.enclosing_method != clean.enclosing_method {
+        has_jvm_abi_diff = true;
+        details.push(format!(
+            "EnclosingMethod differs: incremental {:?} vs clean {:?}",
+            inc.enclosing_method, clean.enclosing_method
         ));
     }
 
@@ -2591,7 +2650,7 @@ pub fn compare_class_fingerprints(
     {
         has_jvm_abi_diff = true;
         details.push(
-            "class attributes (NestHost/NestMembers/InnerClasses/Annotations/Module/ScalaSig) or raw MUTF-8 strings differ"
+            "class attributes (NestHost/NestMembers/InnerClasses/EnclosingMethod/Annotations/Module/ScalaSig) or raw MUTF-8 strings differ"
                 .to_string(),
         );
     }
@@ -5751,5 +5810,192 @@ mod tests {
         ))
         .unwrap();
         assert_ne!(base.abi_sha256, reflagged.abi_sha256);
+    }
+
+    #[test]
+    fn j_stat_04_enclosing_method_resolved_symbolically_in_fingerprint_and_diff() {
+        let build_with_enclosing =
+            |reorder_cp: bool, enc: Option<(&str, Option<(&str, &str)>)>| -> Vec<u8> {
+                let mut b = TestClassBuilder::new();
+                if reorder_cp {
+                    let _ = b.add_utf8("com/acme/CpPadding");
+                }
+                let u_this = b.add_utf8("com/acme/Outer$1Local");
+                let u_sup = b.add_utf8("java/lang/Object");
+                b.this_class_idx = b.add_class(u_this);
+                b.super_class_idx = b.add_class(u_sup);
+
+                if let Some((enc_cls, enc_method)) = enc {
+                    let u_attr = b.add_utf8("EnclosingMethod");
+                    let u_enc_cls = b.add_utf8(enc_cls);
+                    let cls_idx = b.add_class(u_enc_cls);
+                    let method_idx = match enc_method {
+                        Some((m_name, m_desc)) => {
+                            let u_mn = b.add_utf8(m_name);
+                            let u_md = b.add_utf8(m_desc);
+                            b.add_name_and_type(u_mn, u_md)
+                        }
+                        None => 0,
+                    };
+                    let mut payload = Vec::with_capacity(4);
+                    payload.extend_from_slice(&cls_idx.to_be_bytes());
+                    payload.extend_from_slice(&method_idx.to_be_bytes());
+                    b.class_attrs.push((u_attr, payload));
+                }
+                b.build()
+            };
+
+        let base = fingerprint_class_bytes(&build_with_enclosing(
+            false,
+            Some(("com/acme/Outer", Some(("compute", "(I)V")))),
+        ))
+        .unwrap();
+        assert_eq!(
+            base.enclosing_method,
+            Some((
+                "com/acme/Outer".to_string(),
+                Some(("compute".to_string(), "(I)V".to_string()))
+            ))
+        );
+
+        // Reordered CP indices for identical EnclosingMethod produce the exact same ABI hash.
+        let reordered = fingerprint_class_bytes(&build_with_enclosing(
+            true,
+            Some(("com/acme/Outer", Some(("compute", "(I)V")))),
+        ))
+        .unwrap();
+        assert_ne!(base.raw_sha256, reordered.raw_sha256);
+        assert_eq!(base.abi_sha256, reordered.abi_sha256);
+        assert!(compare_class_fingerprints("Outer$1Local.class", "java", &reordered, &base).is_none());
+
+        // Different enclosing method name/descriptor -> AbiMismatch with EnclosingMethod detail.
+        let diff_method = fingerprint_class_bytes(&build_with_enclosing(
+            false,
+            Some(("com/acme/Outer", Some(("other", "(I)V")))),
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, diff_method.abi_sha256);
+        let d_m =
+            compare_class_fingerprints("Outer$1Local.class", "java", &diff_method, &base).unwrap();
+        assert_eq!(d_m.kind, IcDiscrepancyKind::AbiMismatch);
+        assert!(d_m.details.iter().any(|d| d.contains("EnclosingMethod")));
+
+        // Class-only EnclosingMethod (method_index == 0) vs method-enclosed -> AbiMismatch.
+        let class_only =
+            fingerprint_class_bytes(&build_with_enclosing(false, Some(("com/acme/Outer", None))))
+                .unwrap();
+        assert_eq!(
+            class_only.enclosing_method,
+            Some(("com/acme/Outer".to_string(), None))
+        );
+        assert_ne!(base.abi_sha256, class_only.abi_sha256);
+        let d_c =
+            compare_class_fingerprints("Outer$1Local.class", "java", &class_only, &base).unwrap();
+        assert_eq!(d_c.kind, IcDiscrepancyKind::AbiMismatch);
+        assert!(d_c.details.iter().any(|d| d.contains("EnclosingMethod")));
+
+        // Different enclosing class -> AbiMismatch.
+        let diff_cls =
+            fingerprint_class_bytes(&build_with_enclosing(false, Some(("com/acme/Other", None))))
+                .unwrap();
+        assert_ne!(class_only.abi_sha256, diff_cls.abi_sha256);
+
+        // Absent vs present EnclosingMethod -> AbiMismatch.
+        let absent = fingerprint_class_bytes(&build_with_enclosing(false, None)).unwrap();
+        assert_eq!(absent.enclosing_method, None);
+        assert_ne!(base.abi_sha256, absent.abi_sha256);
+        let d_abs =
+            compare_class_fingerprints("Outer$1Local.class", "java", &absent, &base).unwrap();
+        assert_eq!(d_abs.kind, IcDiscrepancyKind::AbiMismatch);
+        assert!(d_abs.details.iter().any(|d| d.contains("EnclosingMethod")));
+
+        // Malformed EnclosingMethod length -> Err.
+        let mut bad = TestClassBuilder::new();
+        let u_this = bad.add_utf8("com/acme/Bad");
+        let u_sup = bad.add_utf8("java/lang/Object");
+        let u_attr = bad.add_utf8("EnclosingMethod");
+        bad.this_class_idx = bad.add_class(u_this);
+        bad.super_class_idx = bad.add_class(u_sup);
+        bad.class_attrs.push((u_attr, vec![0, 1]));
+        assert!(fingerprint_class_bytes(&bad.build()).is_err());
+    }
+
+    #[test]
+    fn j_stat_05_module_provides_preserves_with_classes_declaration_order() {
+        let build_module_provides =
+            |reorder_cp: bool, directives: &[(&str, &[&str])]| -> Vec<u8> {
+                let mut b = TestClassBuilder::new();
+                if reorder_cp {
+                    let _ = b.add_utf8("com/acme/CpPadding");
+                }
+                b.access_flags = 0x8000; // ACC_MODULE
+                let u_this = b.add_utf8("module-info");
+                let u_mod_attr = b.add_utf8("Module");
+                let u_self_mod = b.add_utf8("com.acme.mod");
+                b.this_class_idx = b.add_class(u_this);
+                b.super_class_idx = 0;
+                let m_self = b.add_module(u_self_mod);
+
+                let mut mod_payload = Vec::new();
+                mod_payload.extend_from_slice(&m_self.to_be_bytes());
+                mod_payload.extend_from_slice(&0u16.to_be_bytes()); // module_flags
+                mod_payload.extend_from_slice(&0u16.to_be_bytes()); // module_version_index
+                mod_payload.extend_from_slice(&0u16.to_be_bytes()); // requires_count
+                mod_payload.extend_from_slice(&0u16.to_be_bytes()); // exports_count
+                mod_payload.extend_from_slice(&0u16.to_be_bytes()); // opens_count
+                mod_payload.extend_from_slice(&0u16.to_be_bytes()); // uses_count
+                mod_payload.extend_from_slice(&(directives.len() as u16).to_be_bytes());
+                for (svc, withs) in directives {
+                    let u_svc = b.add_utf8(svc);
+                    let c_svc = b.add_class(u_svc);
+                    mod_payload.extend_from_slice(&c_svc.to_be_bytes());
+                    mod_payload.extend_from_slice(&(withs.len() as u16).to_be_bytes());
+                    for w in *withs {
+                        let u_w = b.add_utf8(w);
+                        let c_w = b.add_class(u_w);
+                        mod_payload.extend_from_slice(&c_w.to_be_bytes());
+                    }
+                }
+                b.class_attrs.push((u_mod_attr, mod_payload));
+                b.build()
+            };
+
+        let base = fingerprint_class_bytes(&build_module_provides(
+            false,
+            &[
+                ("com/acme/SvcA", &["com/acme/ZImpl", "com/acme/AImpl"]),
+                ("com/acme/SvcB", &["com/acme/BImpl"]),
+            ],
+        ))
+        .unwrap();
+
+        // Reordering independent `provides` directives + shifting CP indices preserves ABI hash.
+        let reordered_directives = fingerprint_class_bytes(&build_module_provides(
+            true,
+            &[
+                ("com/acme/SvcB", &["com/acme/BImpl"]),
+                ("com/acme/SvcA", &["com/acme/ZImpl", "com/acme/AImpl"]),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(base.abi_sha256, reordered_directives.abi_sha256);
+        assert!(
+            compare_class_fingerprints("module-info.class", "java", &reordered_directives, &base)
+                .is_none()
+        );
+
+        // Reordering `with` implementation classes within a single `provides` directive MUST diverge.
+        let swapped_with = fingerprint_class_bytes(&build_module_provides(
+            false,
+            &[
+                ("com/acme/SvcA", &["com/acme/AImpl", "com/acme/ZImpl"]),
+                ("com/acme/SvcB", &["com/acme/BImpl"]),
+            ],
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, swapped_with.abi_sha256);
+        let diff = compare_class_fingerprints("module-info.class", "java", &swapped_with, &base)
+            .expect("expected AbiMismatch when provides with_classes order differs");
+        assert_eq!(diff.kind, IcDiscrepancyKind::AbiMismatch);
     }
 }

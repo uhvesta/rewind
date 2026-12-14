@@ -48,13 +48,19 @@ public final class RewindVarHandles {
         /** Owner internal name for field handles, null for array element handles. */
         final String owner;
         final String fieldId;
+        final String descriptor;
         /** Interned owner name: the target the plain static-field hooks use ({@code ldc owner}). */
         final Object staticTarget;
 
         Location(int kind, String owner, String fieldName) {
+            this(kind, owner, fieldName, "");
+        }
+
+        Location(int kind, String owner, String fieldName, String descriptor) {
             this.kind = kind;
             this.owner = owner;
             this.fieldId = owner != null ? owner + "#" + fieldName : null;
+            this.descriptor = descriptor != null ? descriptor : "";
             this.staticTarget = kind == KIND_STATIC_FIELD && owner != null ? owner.intern() : null;
         }
 
@@ -107,13 +113,41 @@ public final class RewindVarHandles {
     // Registration (emitted right after the program's own factory call; never changes its result)
     // ---------------------------------------------------------------------------------------------------------
 
+    static String fieldDescriptor(Class<?> type) {
+        if (type == null) {
+            return "";
+        }
+        if (type.isPrimitive()) {
+            if (type == int.class) return "I";
+            if (type == boolean.class) return "Z";
+            if (type == long.class) return "J";
+            if (type == double.class) return "D";
+            if (type == float.class) return "F";
+            if (type == byte.class) return "B";
+            if (type == char.class) return "C";
+            if (type == short.class) return "S";
+            if (type == void.class) return "V";
+            return "";
+        }
+        if (type.isArray()) {
+            return type.getName().replace('.', '/');
+        }
+        return "L" + type.getName().replace('.', '/') + ";";
+    }
+
     /** After {@code Lookup.findVarHandle} / {@code findStaticVarHandle}. */
     public static void registerFieldHandle(Object vh, Class<?> recv, String name, boolean isStatic) {
+        registerFieldHandle(vh, recv, name, null, isStatic);
+    }
+
+    /** After {@code Lookup.findVarHandle} / {@code findStaticVarHandle}, recording field type descriptor. */
+    public static void registerFieldHandle(
+            Object vh, Class<?> recv, String name, Class<?> fieldType, boolean isStatic) {
         if (vh == null || recv == null || name == null) {
             return;
         }
         put(vh, new Location(isStatic ? KIND_STATIC_FIELD : KIND_INSTANCE_FIELD,
-                recv.getName().replace('.', '/'), name));
+                recv.getName().replace('.', '/'), name, fieldDescriptor(fieldType)));
     }
 
     /** After {@code Lookup.unreflectVarHandle}. */
@@ -123,7 +157,9 @@ public final class RewindVarHandles {
         }
         boolean isStatic = Modifier.isStatic(field.getModifiers());
         put(vh, new Location(isStatic ? KIND_STATIC_FIELD : KIND_INSTANCE_FIELD,
-                field.getDeclaringClass().getName().replace('.', '/'), field.getName()));
+                field.getDeclaringClass().getName().replace('.', '/'),
+                field.getName(),
+                fieldDescriptor(field.getType())));
     }
 
     /** After {@code MethodHandles.arrayElementVarHandle}. */
@@ -185,11 +221,13 @@ public final class RewindVarHandles {
     static final class Resolved {
         final Object target;
         final String fieldId;
+        final String descriptor;
         final boolean stale;
 
-        Resolved(Object target, String fieldId, boolean stale) {
+        Resolved(Object target, String fieldId, String descriptor, boolean stale) {
             this.target = target;
             this.fieldId = fieldId;
+            this.descriptor = descriptor != null ? descriptor : "";
             this.stale = stale;
         }
     }
@@ -203,13 +241,13 @@ public final class RewindVarHandles {
         if (loc != null) {
             switch (loc.kind) {
                 case KIND_STATIC_FIELD:
-                    return new Resolved(loc.staticTarget, loc.fieldId, loc.staleEligible());
+                    return new Resolved(loc.staticTarget, loc.fieldId, loc.descriptor, loc.staleEligible());
                 case KIND_INSTANCE_FIELD:
-                    return new Resolved(c0, loc.fieldId, loc.staleEligible());
+                    return new Resolved(c0, loc.fieldId, loc.descriptor, loc.staleEligible());
                 case KIND_ARRAY_ELEMENT: {
                     Integer index = arrayIndex(c1);
                     if (c0 != null && index != null) {
-                        return new Resolved(c0, "[" + index + "]", true);
+                        return new Resolved(c0, "[" + index + "]", "", true);
                     }
                     break;
                 }
@@ -220,7 +258,7 @@ public final class RewindVarHandles {
         reportUnknown(vh, sourceFile, line);
         // Unknown location: happens-before edges keyed by handle identity (as before), no stale substitution.
         Object target = c0 != null ? c0 : vh;
-        return new Resolved(target, "vh#" + RewindHooks.identityHashCode(vh), false);
+        return new Resolved(target, "vh#" + RewindHooks.identityHashCode(vh), "", false);
     }
 
     /** An int index coordinate as the access converts it ({@code asType} widening of byte/short/char). */
@@ -328,7 +366,7 @@ public final class RewindVarHandles {
             if (sched != null) {
                 Resolved r = resolve(vh, c0, c1, sourceFile, line);
                 if (r.target != null) {
-                    sched.recordWeakWrite(r.target, r.fieldId, oldVal, newVal, establishHb,
+                    sched.recordWeakWrite(r.target, r.fieldId, r.descriptor, oldVal, newVal, establishHb,
                             RewindHooks.fileLoc(sourceFile, line), r.stale);
                 }
             }
@@ -357,7 +395,7 @@ public final class RewindVarHandles {
         if (r.target == null) {
             return actualVal;
         }
-        return sched.maybeStaleWeakRead(r.target, r.fieldId, actualVal, establishHb,
+        return sched.maybeStaleWeakRead(r.target, r.fieldId, r.descriptor, actualVal, establishHb,
                 RewindHooks.fileLoc(sourceFile, line), r.stale);
     }
 
