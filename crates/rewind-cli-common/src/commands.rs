@@ -581,7 +581,7 @@ fn rewrite_next_command_flags(
     python_flag: Option<(&str, &str)>,
 ) -> String {
     let is_check = cmd.starts_with("rewind check ");
-    let is_why = cmd.starts_with("rewind why-no-repro");
+    let is_why = cmd.starts_with("rewind inspect why-no-repro");
     let is_triage = cmd.starts_with("rewind triage");
     if !is_check && !is_why && !is_triage {
         return cmd.to_string();
@@ -1368,7 +1368,12 @@ pub fn write_check_output_with_store(
                     .as_ref()
                     .and(an.passing_fork_step)
             }) {
-                next.push(format!("{tool_name} fork {} --from {pstep}", fail_rec.run_id));
+                let fork_cmd = if tool_name == "rewind" {
+                    "replay fork"
+                } else {
+                    "fork"
+                };
+                next.push(format!("{tool_name} {fork_cmd} {} --from {pstep}", fail_rec.run_id));
             }
         } else if let Some(why) = &why_no_repro {
             next.extend(why.next_commands.iter().cloned());
@@ -1495,10 +1500,15 @@ pub fn write_check_output_with_store(
                     if let (Some(pid), Some(pstep)) =
                         (&an.passing_fork_run_id, an.passing_fork_step)
                     {
+                        let fork_cmd = if tool_name == "rewind" {
+                            "replay fork"
+                        } else {
+                            "fork"
+                        };
                         keep_writing = write_line_ignoring_broken_pipe(
                             out,
                             format_args!(
-                                "passing fork at step {pstep}: run {pid} ({} fork {} --from {pstep})",
+                                "passing fork at step {pstep}: run {pid} ({} {fork_cmd} {} --from {pstep})",
                                 tool_name, fail_rec.run_id
                             ),
                         )?;
@@ -2392,7 +2402,7 @@ fn write_audit_bytecode_output(
         .map_or(0, |g| g.findings.len());
     let next_cmds: Vec<String> = if !report.concurrency_findings.is_empty() || gradle_findings > 0 {
         vec![
-            "rewind slice-crash --classpath <CLASSES> --stack-trace-file <TRACE> --output-bci-set target-bci.json"
+            "rewind inspect slice --classpath <CLASSES> --stack-trace-file <TRACE> --output-bci-set target-bci.json"
                 .to_string(),
         ]
     } else {
@@ -2512,7 +2522,7 @@ fn write_audit_bytecode_output(
             let _ = write_line_ignoring_broken_pipe(
                 out,
                 format_args!(
-                    "next: rewind slice-crash --classpath <CLASSES> --stack-trace-file <TRACE> --output-bci-set target-bci.json"
+                    "next: rewind inspect slice --classpath <CLASSES> --stack-trace-file <TRACE> --output-bci-set target-bci.json"
                 ),
             )?;
         }
@@ -6774,7 +6784,7 @@ EOF
         );
         report.next_commands = vec![
             "rewind check --seeds 200 -- tests/test_app.py::test_ok".to_string(),
-            "rewind why-no-repro --target tests/test_app.py::test_ok".to_string(),
+            "rewind inspect why-no-repro --target tests/test_app.py::test_ok".to_string(),
             "rewind triage -- tests/test_app.py::test_ok".to_string(),
         ];
 
@@ -6804,7 +6814,7 @@ EOF
         );
         assert_eq!(
             report.next_commands[1],
-            "rewind why-no-repro --target tests/test_app.py::test_ok --store /tmp/s"
+            "rewind inspect why-no-repro --target tests/test_app.py::test_ok --store /tmp/s"
         );
         assert_eq!(
             report.next_commands[2],

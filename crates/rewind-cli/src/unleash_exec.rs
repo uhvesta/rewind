@@ -580,7 +580,7 @@ fn render_text(
             .filter(|u| u.reason.starts_with("not eligible"))
             .count();
         lines.push(format!(
-            "  not eligible (class, arm) pairs: {ne}; surgical_schedule is never scheduled (it needs a crash trace: use `rewind slice-crash`)"
+            "  not eligible (class, arm) pairs: {ne}; surgical_schedule is never scheduled (it needs a crash trace: use `rewind inspect slice`)"
         ));
         for c in &report.classes {
             let r = &c.profile.risk;
@@ -680,7 +680,7 @@ fn build_next(args: &UnleashArgs, report: &Report, repro: &ReproContext, store: 
                         let tests: Vec<String> =
                             order.iter().take(60).map(|t| shell_quote_arg(t)).collect();
                         push(format!(
-                            "{}rewind bisect-order --runtime jvm{} --junit{} --victim {} -- {}",
+                            "{}rewind bisect order --runtime jvm{} --junit{} --victim {} -- {}",
                             repro.cd_prefix,
                             repro.cp_flag,
                             repro.extra_flags,
@@ -692,18 +692,18 @@ fn build_next(args: &UnleashArgs, report: &Report, repro: &ReproContext, store: 
                 Some(FlakeCategory::Concurrency) => {
                     push(repro.check(None, &[], std::slice::from_ref(&c.test_id), 200));
                     if let Some(id) = &c.fail_twin_run_id {
-                        push(format!("rewind where {id} --store {store_q}"));
+                        push(format!("rewind inspect where {id} --store {store_q}"));
                     }
                 }
                 _ => {}
             }
         }
         for b in h.execution.baseline_failures.iter().take(3) {
-            push(format!("rewind why-no-repro {} --store {store_q}", b.run_id));
+            push(format!("rewind inspect why-no-repro {} --store {store_q}", b.run_id));
         }
         if p.admitted_flakes.is_empty() && h.execution.valid_probe_executions > 0 {
             push(format!(
-                "rewind unleash --dir {} --seeds-per-probe {} --time-budget 60m{}",
+                "rewind hunt --dir {} --seeds-per-probe {} --time-budget 60m{}",
                 shell_quote_arg(&args.dir.to_string_lossy()),
                 args.seeds_per_probe.max(1) * 3,
                 repro.cp_flag
@@ -715,7 +715,7 @@ fn build_next(args: &UnleashArgs, report: &Report, repro: &ReproContext, store: 
     }
     if report.verdict == Some(HuntVerdict::PlanOnly) {
         push(format!(
-            "rewind unleash --dir {}{}",
+            "rewind hunt --dir {}{}",
             shell_quote_arg(&args.dir.to_string_lossy()),
             repro.cp_flag
         ));
@@ -829,7 +829,7 @@ fn parse_arms(raw: &[String]) -> Result<Vec<ProbeArm>> {
         })?;
         if arm == ProbeArm::SurgicalSchedule {
             anyhow::bail!(
-                "--arms surgical_schedule is not supported by unleash: it needs a crash trace (use `rewind slice-crash` + `rewind check --strategy surgical`)"
+                "--arms surgical_schedule is not supported by unleash: it needs a crash trace (use `rewind inspect slice` + `rewind check --strategy surgical`)"
             );
         }
         if !arms.contains(&arm) {

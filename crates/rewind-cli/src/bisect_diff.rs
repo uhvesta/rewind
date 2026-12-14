@@ -307,7 +307,7 @@ fn build_bisect_next_pointers(
     let sflag = store_flag(store);
     if let Some(ref run_id) = report.minimal_failing_run_id {
         let mut next = vec![
-            format!("rewind where {run_id}{sflag}"),
+            format!("rewind inspect where {run_id}{sflag}"),
             format!("rewind replay {run_id}{sflag}"),
         ];
         if !report.minimal_order.is_empty() && report.status != "all_passed" {
@@ -329,11 +329,11 @@ fn build_bisect_next_pointers(
         next
     } else if let Some(ref run_id) = report.invalid_run_id {
         vec![
-            format!("rewind where {run_id}{sflag}"),
-            format!("rewind ls{sflag}"),
+            format!("rewind inspect where {run_id}{sflag}"),
+            format!("rewind inspect ls{sflag}"),
         ]
     } else {
-        vec![format!("rewind ls{sflag}")]
+        vec![format!("rewind inspect ls{sflag}")]
     }
 }
 
@@ -488,15 +488,14 @@ fn diff_category_label(cat: DiffCategory) -> &'static str {
 
 fn build_diff_next_pointers(report: &ArtifactDiffReport) -> Vec<String> {
     match report.kind {
-        ArtifactDiffKind::Identical => vec!["rewind ls".to_string()],
+        ArtifactDiffKind::Identical => vec!["rewind inspect ls".to_string()],
         ArtifactDiffKind::TimestampOnly
         | ArtifactDiffKind::OrderOnly
         | ArtifactDiffKind::MetadataOnly
         | ArtifactDiffKind::ContentDiff => vec![
-            "rewind why-failed".to_string(),
-            "rewind verify-cache".to_string(),
-            "rewind suggest-task-annotations".to_string(),
-            "rewind check-build --seeds 10".to_string(),
+            "rewind build diagnose".to_string(),
+            "rewind build verify cache".to_string(),
+            "rewind build check --seeds 10".to_string(),
         ],
     }
 }
@@ -1002,8 +1001,8 @@ mod tests {
         assert_eq!(
             next,
             vec![
-                "rewind where run_invalid_99".to_string(),
-                "rewind ls".to_string(),
+                "rewind inspect where run_invalid_99".to_string(),
+                "rewind inspect ls".to_string(),
             ]
         );
 
@@ -1016,7 +1015,7 @@ mod tests {
         let text = String::from_utf8(buf).unwrap();
         assert!(text.contains("status=inconclusive"));
         assert!(text.contains("invalid probe: outcome=harness_error run=run_invalid_99"));
-        assert!(text.contains("next: rewind where run_invalid_99"));
+        assert!(text.contains("next: rewind inspect where run_invalid_99"));
     }
 
     fn build_test_stored_zip(entries: &[(&str, &[u8], u16, u16)]) -> Vec<u8> {
@@ -1137,10 +1136,9 @@ mod tests {
         assert!(text_out.contains("[embedded_absolute_path]"));
         assert!(text_out.contains("writer=:processResources"));
         assert!(text_out.contains("remediation:"));
-        assert!(text_out.contains("next: rewind why-failed"));
-        assert!(text_out.contains("next: rewind verify-cache"));
-        assert!(text_out.contains("next: rewind suggest-task-annotations"));
-        assert!(text_out.contains("next: rewind check-build --seeds 10"));
+        assert!(text_out.contains("next: rewind build diagnose"));
+        assert!(text_out.contains("next: rewind build verify cache"));
+        assert!(text_out.contains("next: rewind build check --seeds 10"));
 
         let mut json_buf = Vec::new();
         write_diff_output(&report, &next, true, &mut json_buf).unwrap();
@@ -1150,7 +1148,7 @@ mod tests {
             parsed["writerAttribution"]["META-INF/build.properties"],
             ":processResources"
         );
-        assert!(parsed["next"].as_array().unwrap().len() >= 4);
+        assert!(parsed["next"].as_array().unwrap().len() >= 3);
     }
 
     #[test]

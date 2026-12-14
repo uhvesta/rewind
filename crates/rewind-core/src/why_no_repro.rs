@@ -318,7 +318,7 @@ pub struct WhyNoReproReport {
 /// this long before the newest one belong to its batch.
 pub const WHY_NO_REPRO_BATCH_WINDOW_SECS: i64 = 600;
 
-/// How `rewind why-no-repro --target` chose the runs it reports on.
+/// How `rewind inspect why-no-repro --target` chose the runs it reports on.
 ///
 /// Default rule: the newest stored run of the target (by `startedAtUtc`) anchors the report and
 /// only runs with the same `inputsHash` are considered (`rule = "inputsHash"`); runs built from
@@ -439,12 +439,12 @@ impl WhyNoReproReport {
             .next_commands
             .first()
             .cloned()
-            .unwrap_or_else(|| format!("rewind why-no-repro --target {}", self.target));
+            .unwrap_or_else(|| format!("rewind inspect why-no-repro --target {}", self.target));
         lines.push(format!("next: {next}"));
         lines
     }
 
-    /// Render all 7 structured diagnostic lines with concrete `next:` pointers for `rewind why-no-repro`.
+    /// Render all 7 structured diagnostic lines with concrete `next:` pointers for `rewind inspect why-no-repro`.
     pub fn render_human_lines(&self) -> Vec<String> {
         let mut lines = Vec::with_capacity(self.diagnostics.len() + 2);
         match &self.run_id {
@@ -1215,10 +1215,10 @@ pub fn build_why_no_repro_from_batch(
     let line2_next = if threads.unmanaged_or_ignored > 0 {
         format!("rewind check --fail-on-unmanaged{preempt} -- {target}")
     } else {
-        format!("rewind audit-blindspots -- {target}")
+        format!("rewind check --unmanaged adopt{preempt} -- {target}")
     };
     let line3_next = if callbacks.uncontrolled > 0 {
-        format!("rewind audit-blindspots -- {target}")
+        format!("rewind check --queue-delay-max-ms 200{preempt} -- {target}")
     } else {
         format!("rewind check{preempt} --seeds 20 -- {target}")
     };
@@ -1227,23 +1227,23 @@ pub fn build_why_no_repro_from_batch(
     {
         format!("rewind check --detect-external-io --fail-on-external-io --seeds 1 -- {target}")
     } else {
-        format!("rewind audit-blindspots -- {target}")
+        format!("rewind check --detect-port-leaks --port-isolation --seeds 1 -- {target}")
     };
     let line5_next = if !clock.virtual_clock_active || (clock.clock_reads > 0 && clock.clock_jumps == 0)
     {
         format!("rewind check --clock-chaos --seeds 50 -- {target}")
     } else {
-        format!("rewind sleep-sweep -- {target}")
+        format!("rewind check --sleep-sweep -- {target}")
     };
     let line6_next = if environment.matched == Some(false) || !environment.capsule_provided {
-        format!("rewind sweep-env -- {target}")
+        format!("rewind check --sweep-env -- {target}")
     } else {
-        format!("rewind verify-inputs -- {target}")
+        format!("rewind build verify inputs -- {target}")
     };
     let line7_next = if distinct_schedules <= 1 || valid_runs < 200 {
         format!("rewind check --all-deterministic --seeds 200 -- {target}")
     } else {
-        format!("rewind guided --seeds 100 -- {target}")
+        format!("rewind check --strategy guided --seeds 100 -- {target}")
     };
 
     let stage_flags = format!(
@@ -1460,7 +1460,7 @@ pub fn build_why_no_repro_from_batch(
                 missing_prerequisites.len(),
                 kinds.join(", ")
             ),
-            next: "rewind fault-spec create --help".to_string(),
+            next: "rewind check --help".to_string(),
         });
     }
 
@@ -1751,7 +1751,7 @@ pub fn inspect_why_no_repro_with(
     }
     if scope.ignored_older_runs > 0 {
         scope.include_ignored = Some(format!(
-            "rewind why-no-repro --target {} --all-runs",
+            "rewind inspect why-no-repro --target {} --all-runs",
             crate::why_failed::shell_quote(&full_target)
         ));
     }
@@ -2413,7 +2413,7 @@ mod tests {
         assert!(report.target_executed.first_blocker.is_none());
         assert_eq!(report.schedule_diversity.valid_runs, 2);
         assert!(!report.summary.contains("ClassNotFoundException"), "{}", report.summary);
-        let include = "rewind why-no-repro --target 'com.acme.RaceTest#testTransfer' --all-runs";
+        let include = "rewind inspect why-no-repro --target 'com.acme.RaceTest#testTransfer' --all-runs";
         assert_eq!(scope.include_ignored.as_deref(), Some(include));
         assert!(report.next_commands.iter().any(|c| c == include));
         let human = report.render_human_lines();

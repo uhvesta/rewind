@@ -9,7 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Wire-format contract between the Rust CLI (`rewind slice-crash` / `--target-bci-set`) and the
+ * Wire-format contract between the Rust CLI (`rewind inspect slice` / `--target-bci-set`) and the
  * agent's {@link RewindSurgicalStrategy#parse(String)}.
  */
 class SurgicalTargetSpecParseTest {
@@ -24,7 +24,7 @@ class SurgicalTargetSpecParseTest {
             "CONFLICT_WRITE",
     };
 
-    /** Verbatim `slice-crash --output-bci-set` output (PREEMPT seedflake corpus, 769bed2). */
+    /** Verbatim `inspect slice --output-bci-set` output (PREEMPT seedflake corpus, 769bed2). */
     private static final String SLICE_CRASH_OUTPUT = "{\n"
             + "  \"breakpoints\": [\n"
             + "    {\n"

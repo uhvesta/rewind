@@ -172,11 +172,11 @@ fi
 
 # 3. `rewind --help` lists the subcommands.
 missing_cmds=""
-for sub in check replay where repro triage diagnose check-build install-gradle; do
+for sub in check hunt repro inspect replay prove bisect build triage setup; do
   grep -Eq "^  $sub( |$)" "$LOGS/rewind-help.txt" 2>/dev/null || missing_cmds="$missing_cmds $sub"
 done
 if [[ -z "$missing_cmds" ]]; then
-  pass "rewind --help lists subcommands (check, replay, where, repro, triage, diagnose, check-build, install-gradle)"
+  pass "rewind --help lists subcommands (check, hunt, repro, inspect, replay, prove, bisect, build, triage, setup)"
 else
   fail "rewind --help is missing subcommands:$missing_cmds"
 fi
@@ -199,23 +199,23 @@ if [[ -z "$ARCHIVE" ]]; then
   fi
 fi
 
-# 5. `rewind install-gradle` writes its init scripts and the embedded jars.
+# 5. `rewind setup gradle` writes its init scripts and the embedded jars.
 IG="$WORK/install-gradle-out"
-if clean 60 rewind install-gradle --dir "$IG" >"$LOGS/install-gradle.log" 2>&1; then
-  pass "rewind install-gradle --dir <tmp> exits 0"
+if clean 60 rewind setup gradle --dir "$IG" >"$LOGS/install-gradle.log" 2>&1; then
+  pass "rewind setup gradle --dir <tmp> exits 0"
   ig_ok=true
   for s in rewind-init.gradle.kts rewind-diagnose-init.gradle.kts rewind-profile-init.gradle.kts; do
-    [[ -s "$IG/gradle/$s" ]] || { ig_ok=false; fail "install-gradle did not write gradle/$s"; }
+    [[ -s "$IG/gradle/$s" ]] || { ig_ok=false; fail "setup gradle did not write gradle/$s"; }
   done
   for j in rewind-agent-all.jar rewind-gradle-plugin.jar rewind-diagnose-plugin.jar; do
     if ! cmp -s "$IG/lib/$j" "$RH/lib/$j"; then
       ig_ok=false
-      fail "install-gradle lib/$j is missing or differs from $RH/lib/$j"
+      fail "setup gradle lib/$j is missing or differs from $RH/lib/$j"
     fi
   done
-  $ig_ok && pass "install-gradle wrote 3 init scripts and 3 jars identical to the installed ones"
+  $ig_ok && pass "setup gradle wrote 3 init scripts and 3 jars identical to the installed ones"
 else
-  fail "rewind install-gradle failed (see $LOGS/install-gradle.log)"
+  fail "rewind setup gradle failed (see $LOGS/install-gradle.log)"
 fi
 
 # 6. The JVM agent resolves on a clean host: 1 seed of a trivial 2-thread main.

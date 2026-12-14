@@ -254,14 +254,30 @@ fn extract_jdbc_hint(line: &str) -> Option<String> {
 }
 
 fn build_http_replay_snippet(authority: &str, path: Option<&str>, body: &str) -> String {
-    match path {
-        Some(p) if !p.is_empty() => format!(
-            "rewind fault-spec create --boundary http --authority {authority} --path {p} --http-status 200 --body '{body}' --out replay.json"
-        ),
-        _ => format!(
-            "rewind fault-spec create --boundary http --authority {authority} --http-status 200 --body '{body}' --out replay.json"
-        ),
-    }
+    let spec = crate::fault_spec::FaultSpecV1 {
+        schema_version: crate::fault_spec::FAULT_SPEC_SCHEMA_VERSION.to_string(),
+        description: None,
+        rules: vec![crate::fault_spec::FaultRule {
+            boundary: crate::fault_spec::FaultBoundary::Http,
+            authority: Some(authority.to_string()),
+            path_or_method: path.filter(|p| !p.is_empty()).map(str::to_string),
+            nth_call: None,
+            seed: None,
+            action: crate::fault_spec::FaultAction::ReplayResponse {
+                http_status: Some(200),
+                headers: Default::default(),
+                body: Some(body.to_string()),
+                body_base64: false,
+                grpc_status: None,
+                grpc_payload: None,
+                grpc_payload_base64: false,
+                delay_ms: None,
+            },
+        }],
+    };
+    let json = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".to_string());
+    let quoted = format!("'{}'", json.replace('\'', "'\\''"));
+    format!("rewind check --fault-spec {quoted} -- <TARGET>")
 }
 
 fn detect_service_discovery(
@@ -780,17 +796,17 @@ io.etcd.jetcd.common.exception.EtcdException: failed to connect to http://etcd.i
         assert!(found.iter().all(|p| p.occurred_before_target_call));
 
         assert_eq!(found[0].service_hint, "api.internal");
-        assert_eq!(
-            found[0].replay_spec_snippet.as_deref(),
-            Some("rewind fault-spec create --boundary http --authority api.internal --http-status 200 --body '{}' --out replay.json")
-        );
+        let api_snippet = found[0].replay_spec_snippet.as_deref().unwrap();
+        assert!(api_snippet.starts_with("rewind check --fault-spec '"));
+        assert!(api_snippet.contains("\"authority\":\"api.internal\""));
+        assert!(api_snippet.contains("\"httpStatus\":200"));
 
         assert_eq!(found[1].service_hint, "orders.prod.svc.cluster.local");
         assert!(found[1]
             .replay_spec_snippet
             .as_deref()
             .unwrap()
-            .contains("--authority orders.prod.svc.cluster.local"));
+            .contains("\"authority\":\"orders.prod.svc.cluster.local\""));
 
         assert_eq!(found[2].service_hint, "localhost:8500");
         assert_eq!(found[3].service_hint, "eureka.internal:8761");
@@ -838,12 +854,11 @@ javax.security.auth.login.LoginException: KrbException: Cannot locate default re
         assert!(found.iter().all(|p| p.kind == PrerequisiteKind::AuthConfig));
 
         assert_eq!(found[0].service_hint, "auth.example.com");
-        assert_eq!(
-            found[0].replay_spec_snippet.as_deref(),
-            Some(
-                r#"rewind fault-spec create --boundary http --authority auth.example.com --path /oauth2/token --http-status 200 --body '{"access_token":"test-token","token_type":"Bearer","expires_in":3600}' --out replay.json"#
-            )
-        );
+        let oauth_snippet = found[0].replay_spec_snippet.as_deref().unwrap();
+        assert!(oauth_snippet.starts_with("rewind check --fault-spec '"));
+        assert!(oauth_snippet.contains("\"authority\":\"auth.example.com\""));
+        assert!(oauth_snippet.contains("\"pathOrMethod\":\"/oauth2/token\""));
+        assert!(oauth_snippet.contains("access_token"));
 
         assert_eq!(found[1].service_hint, "gcp-credentials");
         assert_eq!(found[2].service_hint, "aws-credentials");

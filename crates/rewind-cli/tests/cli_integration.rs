@@ -39,56 +39,56 @@ fn help_displays_four_step_workflow_and_subcommands() {
         .expect("run rewind --help");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("diagnose"));
-    assert!(stdout.contains("check"));
-    assert!(stdout.contains("where"));
-    assert!(stdout.contains("why-no-repro"));
-    assert!(stdout.contains("replay"));
-    assert!(stdout.contains("fork"));
-    assert!(stdout.contains("fork-sweep"));
-    assert!(stdout.contains("jvm"));
-    assert!(stdout.contains("py"));
-    assert!(stdout.contains("bisect-order"));
-    assert!(stdout.contains("bisect-parallel"));
-    assert!(stdout.contains("minimize"));
-    assert!(stdout.contains("diff-runs"));
-    assert!(stdout.contains("diff-artifacts"));
-    assert!(stdout.contains("install-skills"));
-    assert!(stdout.contains("uninstall-plugin"));
-    assert!(stdout.contains("install-gradle"));
-    for sub in [
-        "confirm",
-        "sleep-sweep",
-        "bisect-time",
-        "sweep-queue-delay",
-        "fault-spec",
-        "sweep-env",
-        "replay-fork",
+    let commands_block = stdout
+        .split("Commands:\n")
+        .nth(1)
+        .and_then(|s| s.split("\nOptions:").next())
+        .unwrap_or_else(|| panic!("expected Commands block in `rewind --help`:\n{stdout}"));
+    let visible_cmds: Vec<&str> = commands_block
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if line.starts_with("  ") && !trimmed.is_empty() {
+                trimmed.split_whitespace().next()
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        visible_cmds,
+        vec![
+            "check", "hunt", "repro", "inspect", "replay", "prove", "bisect", "build", "triage",
+            "setup", "help",
+        ],
+        "unexpected top-level commands in `rewind --help`:\n{stdout}"
+    );
+    assert!(!visible_cmds.contains(&"bazel-wrap"));
+    for removed in [
+        "jvm",
+        "py",
         "cluster",
-        "scan",
-        "audit-blindspots",
-        "why-failed",
-        "audit-classpath",
-        "bisect-tasks",
-        "verify-cache",
-        "verify-inputs",
-        "verify-normalizers",
+        "fault-spec",
         "fuzz-inputs",
+        "install-maven",
+        "replay-fork",
         "audit-relocatability",
+        "verify-normalizers",
         "diff-build-inputs",
         "suggest-task-annotations",
-        "bisect-change",
         "check-history",
-        "prove",
-        "prove-build",
-        "audit-build-syscalls",
-        "snapshot-doctor",
-        "jdk-fetch",
+        "audit-blindspots",
     ] {
         assert!(
-            stdout.contains(sub),
-            "rewind --help missing `{sub}`:\n{stdout}"
+            !visible_cmds.contains(&removed),
+            "rewind --help still lists removed command `{removed}`:\n{stdout}"
         );
+        if removed.len() > 3 {
+            assert!(
+                !stdout.contains(removed),
+                "rewind --help still mentions removed command `{removed}`:\n{stdout}"
+            );
+        }
     }
 }
 
@@ -96,9 +96,9 @@ fn help_displays_four_step_workflow_and_subcommands() {
 fn install_and_uninstall_skills_refuse_non_tty_with_exit_code_2() {
     let fake_home = tempdir().unwrap();
 
-    for subcmd in ["install-skills", "install-plugin", "uninstall-plugin"] {
+    for argv in [&["setup", "skills"][..], &["setup", "skills", "--uninstall"][..]] {
         let out = Command::new(rewind_bin())
-            .arg(subcmd)
+            .args(argv)
             .env("HOME", fake_home.path())
             .stdin(Stdio::null())
             .output()
@@ -106,14 +106,14 @@ fn install_and_uninstall_skills_refuse_non_tty_with_exit_code_2() {
         assert_eq!(
             out.status.code(),
             Some(2),
-            "expected exit code 2 for `{subcmd}`, got {:?}, stderr={}",
+            "expected exit code 2 for `{argv:?}`, got {:?}, stderr={}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("rewind install-skills must be run interactively by a human in a terminal (refusing non-TTY / agent invocation)."),
-            "unexpected stderr for `{subcmd}`: {stderr}"
+            stderr.contains("rewind setup skills must be run interactively by a human in a terminal (refusing non-TTY / agent invocation)."),
+            "unexpected stderr for `{argv:?}`: {stderr}"
         );
     }
 
@@ -147,7 +147,7 @@ fn diagnose_emits_next_pointers_in_text_and_json() {
     .unwrap();
 
     let text_out = Command::new(rewind_bin())
-        .args(["diagnose", "--dir"])
+        .args(["build", "diagnose", "--dir"])
         .arg(proj.path())
         .output()
         .unwrap();
@@ -156,32 +156,31 @@ fn diagnose_emits_next_pointers_in_text_and_json() {
     // Complete command: run from the project with the Test task resolving the classpath.
     assert!(text.contains(
         " && rewind check --runtime jvm --junit --gradle-task :app:test --seeds 50 -- com.example.RaceTest#flaky"
-    ));
-    assert!(text.contains("next: rewind why-failed --dir"));
-    assert!(text.contains("next: rewind check-build --dir"));
-    assert!(text.contains(":gen:buildArtifact"));
+    ), "text={text}");
+    assert!(text.contains("next: rewind build check --dir"), "text={text}");
+    assert!(text.contains(":gen:buildArtifact"), "text={text}");
 
     let json_out = Command::new(rewind_bin())
-        .args(["diagnose", "--json", "--dir"])
+        .args(["build", "diagnose", "--json", "--dir"])
         .arg(proj.path())
         .output()
         .unwrap();
     assert!(json_out.status.success());
     let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
-    let next = parsed["next"].as_array().unwrap();
-    assert_eq!(next.len(), 3);
-    assert!(next[0]
-        .as_str()
+    let next: Vec<&str> = parsed["next"]
+        .as_array()
         .unwrap()
-        .contains("com.example.RaceTest#flaky"));
-    assert!(next[1]
-        .as_str()
-        .unwrap()
-        .starts_with("rewind why-failed --dir"));
-    assert!(next[2]
-        .as_str()
-        .unwrap()
-        .starts_with("rewind check-build --dir"));
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        next.iter().any(|s| s.contains("com.example.RaceTest#flaky")),
+        "next={next:?}"
+    );
+    assert!(
+        next.iter().any(|s| s.starts_with("rewind build check --dir")),
+        "next={next:?}"
+    );
 }
 
 #[test]
@@ -283,9 +282,9 @@ fn ls_where_and_events_auto_resolve_gradle_store_and_emit_pointers() {
     store.write_run_record(&run_dir, &rec).unwrap();
     fs::write(run_dir.join("events.jsonl"), serialize_events(&events).unwrap()).unwrap();
 
-    // `rewind ls` discovers `.rewind/runs`
+    // `rewind inspect ls` discovers `.rewind/runs`
     let ls_out = Command::new(rewind_bin())
-        .args(["ls", "--json"])
+        .args(["inspect", "ls", "--json"])
         .current_dir(proj.path())
         .output()
         .unwrap();
@@ -293,30 +292,30 @@ fn ls_where_and_events_auto_resolve_gradle_store_and_emit_pointers() {
     let ls_json: Value = serde_json::from_slice(&ls_out.stdout).unwrap();
     assert_eq!(ls_json["count"], 1);
     assert_eq!(ls_json["runs"][0]["runId"], "cafe1234");
-    assert_eq!(ls_json["next"][0], "rewind where cafe1234 --step 2");
+    assert_eq!(ls_json["next"][0], "rewind inspect where cafe1234 --step 2");
 
-    // `rewind where` defaults to failure step 2 and prints next pointers
+    // `rewind inspect where` defaults to failure step 2 and prints next pointers
     let where_out = Command::new(rewind_bin())
-        .args(["where", "cafe1234"])
+        .args(["inspect", "where", "cafe1234"])
         .current_dir(proj.path())
         .output()
         .unwrap();
     assert!(where_out.status.success());
     let where_txt = String::from_utf8_lossy(&where_out.stdout);
     assert!(where_txt.contains("holds=[lock:1] waiting_on=lock:2"));
-    assert!(where_txt.contains("next: rewind events cafe1234 --from 0 --to 12"));
-    assert!(where_txt.contains("next: rewind fork cafe1234 2"));
+    assert!(where_txt.contains("next: rewind inspect events cafe1234 --from 0 --to 12"));
+    assert!(where_txt.contains("next: rewind replay fork cafe1234 2"));
 
-    // `rewind events --tid T1 --json` filters by tid and emits next pointer
+    // `rewind inspect events --tid T1 --json` filters by tid and emits next pointer
     let ev_out = Command::new(rewind_bin())
-        .args(["events", "cafe1234", "--tid", "T1", "--json"])
+        .args(["inspect", "events", "cafe1234", "--tid", "T1", "--json"])
         .current_dir(proj.path())
         .output()
         .unwrap();
     assert!(ev_out.status.success());
     let ev_json: Value = serde_json::from_slice(&ev_out.stdout).unwrap();
     assert_eq!(ev_json["count"], 2);
-    assert_eq!(ev_json["next"][0], "rewind where cafe1234 --step 2");
+    assert_eq!(ev_json["next"][0], "rewind inspect where cafe1234 --step 2");
 }
 
 fn build_stored_zip(entries: &[(&str, &[u8], u16, u16)]) -> Vec<u8> {
@@ -429,7 +428,7 @@ fn diff_artifacts_cli_reports_identical_timestamp_order_and_content_diffs() {
 
     // Identical: exit 0
     let ident_txt = Command::new(rewind_bin())
-        .arg("diff-artifacts")
+        .args(["build", "diff"])
         .arg(&jar_a)
         .arg(&jar_same)
         .output()
@@ -437,10 +436,10 @@ fn diff_artifacts_cli_reports_identical_timestamp_order_and_content_diffs() {
     assert_eq!(ident_txt.status.code(), Some(0));
     let txt = String::from_utf8_lossy(&ident_txt.stdout);
     assert!(txt.contains("kind=identical"));
-    assert!(txt.contains("next: rewind ls"));
+    assert!(txt.contains("next: rewind inspect ls"));
 
     let ident_json = Command::new(rewind_bin())
-        .arg("diff-artifacts")
+        .args(["build", "diff"])
         .arg(&jar_a)
         .arg(&jar_same)
         .arg("--json")
@@ -453,7 +452,7 @@ fn diff_artifacts_cli_reports_identical_timestamp_order_and_content_diffs() {
 
     // Timestamp-only: exit 1
     let ts_txt = Command::new(rewind_bin())
-        .arg("diff-artifacts")
+        .args(["build", "diff"])
         .arg(&jar_a)
         .arg(&jar_ts)
         .output()
@@ -462,7 +461,7 @@ fn diff_artifacts_cli_reports_identical_timestamp_order_and_content_diffs() {
     assert!(String::from_utf8_lossy(&ts_txt.stdout).contains("kind=timestamp_only"));
 
     let ts_json = Command::new(rewind_bin())
-        .arg("diff-artifacts")
+        .args(["build", "diff"])
         .arg(&jar_a)
         .arg(&jar_ts)
         .arg("--json")
@@ -476,7 +475,7 @@ fn diff_artifacts_cli_reports_identical_timestamp_order_and_content_diffs() {
 
     // Order-only: exit 1
     let order_json = Command::new(rewind_bin())
-        .arg("diff-artifacts")
+        .args(["build", "diff"])
         .arg(&jar_a)
         .arg(&jar_order)
         .arg("--json")
@@ -489,7 +488,7 @@ fn diff_artifacts_cli_reports_identical_timestamp_order_and_content_diffs() {
 
     // Content-diff: exit 1
     let content_txt = Command::new(rewind_bin())
-        .arg("diff-artifacts")
+        .args(["build", "diff"])
         .arg(&jar_a)
         .arg(&jar_content)
         .output()
@@ -497,10 +496,10 @@ fn diff_artifacts_cli_reports_identical_timestamp_order_and_content_diffs() {
     assert_eq!(content_txt.status.code(), Some(1));
     let content_s = String::from_utf8_lossy(&content_txt.stdout);
     assert!(content_s.contains("kind=content_diff"));
-    assert!(content_s.contains("next: rewind check-build"));
+    assert!(content_s.contains("next: rewind build check"));
 
     let content_json = Command::new(rewind_bin())
-        .arg("diff-artifacts")
+        .args(["build", "diff"])
         .arg(&jar_a)
         .arg(&jar_content)
         .arg("--json")
@@ -515,9 +514,9 @@ fn diff_artifacts_cli_reports_identical_timestamp_order_and_content_diffs() {
 #[test]
 fn bisect_order_help_succeeds() {
     let out = Command::new(rewind_bin())
-        .args(["bisect-order", "--help"])
+        .args(["bisect", "order", "--help"])
         .output()
-        .expect("run rewind bisect-order --help");
+        .expect("run rewind bisect order --help");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("--victim"));
@@ -528,9 +527,9 @@ fn bisect_order_help_succeeds() {
 #[test]
 fn fork_sweep_help_succeeds() {
     let out = Command::new(rewind_bin())
-        .args(["fork-sweep", "--help"])
+        .args(["replay", "fork-sweep", "--help"])
         .output()
-        .expect("run rewind fork-sweep --help");
+        .expect("run rewind replay fork-sweep --help");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     for flag in [
@@ -706,6 +705,7 @@ fi
     // Text mode with early stop (steps 1 -> pass, 2 -> fail, stops at 2)
     let text_out = Command::new(rewind_bin())
         .args([
+            "replay",
             "fork-sweep",
             "dead",
             "--from",
@@ -723,13 +723,14 @@ fi
     assert_eq!(text_out.status.code(), Some(1));
     let txt = String::from_utf8_lossy(&text_out.stdout);
     assert!(txt.contains("fork-sweep deadbeef [1..=4 stride=1]: 2 executed, 1 passed, 1 failed"));
-    assert!(txt.contains("next: rewind where "));
+    assert!(txt.contains("next: rewind inspect where "));
     assert!(txt.contains("next: rewind replay "));
-    assert!(txt.contains("next: rewind events "));
+    assert!(txt.contains("next: rewind inspect events "));
 
     // JSON mode with --keep-going and --strategy pct-sync (collects steps 2 and 4)
     let json_out = Command::new(rewind_bin())
         .args([
+            "replay",
             "fork-sweep",
             "deadbeef",
             "--from",
@@ -758,9 +759,9 @@ fi
     assert_eq!(parsed["firstFailure"]["strategy"], "pct-sync");
     let next = parsed["next"].as_array().unwrap();
     assert_eq!(next.len(), 3);
-    assert!(next[0].as_str().unwrap().starts_with("rewind where "));
+    assert!(next[0].as_str().unwrap().starts_with("rewind inspect where "));
     assert!(next[1].as_str().unwrap().starts_with("rewind replay "));
-    assert!(next[2].as_str().unwrap().starts_with("rewind events "));
+    assert!(next[2].as_str().unwrap().starts_with("rewind inspect events "));
 }
 
 #[test]
@@ -933,7 +934,7 @@ fn diff_runs_cli_auto_resolves_cross_store_and_emits_context_and_pointers() {
 
     // Diverged text mode across `.rewind-rt/runs` and `.rewind/runs`
     let text_out = Command::new(rewind_bin())
-        .args(["diff-runs", "abcd", "efgh", "--context", "1"])
+        .args(["inspect", "diff", "abcd", "efgh", "--context", "1"])
         .current_dir(proj.path())
         .output()
         .unwrap();
@@ -946,12 +947,14 @@ fn diff_runs_cli_auto_resolves_cross_store_and_emits_context_and_pointers() {
     assert!(txt.contains("only_blocked_in_b=[lockOnlyB]"));
     assert!(txt.contains("field Counter.n"));
     assert!(txt.contains("clock: a=200ns b=300ns delta=100ns"));
-    assert!(txt.contains("next: rewind where efgh2222 --step 2"));
-    assert!(txt.contains("next: rewind events efgh2222 --from 1 --to 3"));
+    assert!(txt.contains("next: rewind inspect where efgh2222 --step 2"));
+    assert!(txt.contains("next: rewind inspect events efgh2222 --from 1 --to 3"));
 
     // Diverged JSON mode
     let json_out = Command::new(rewind_bin())
-        .args(["diff-runs", "abcd1111", "efgh2222", "--context", "1", "--json"])
+        .args([
+            "inspect", "diff", "abcd1111", "efgh2222", "--context", "1", "--json",
+        ])
         .current_dir(proj.path())
         .output()
         .unwrap();
@@ -962,20 +965,20 @@ fn diff_runs_cli_auto_resolves_cross_store_and_emits_context_and_pointers() {
     assert_eq!(parsed["contextRows"].as_array().unwrap().len(), 3);
     assert!(parsed["storeDirA"].as_str().unwrap().ends_with(".rewind-rt/runs"));
     assert!(parsed["storeDirB"].as_str().unwrap().ends_with(".rewind/runs"));
-    assert_eq!(parsed["next"][0], "rewind where efgh2222 --step 2");
-    assert_eq!(parsed["next"][1], "rewind events efgh2222 --from 1 --to 3");
+    assert_eq!(parsed["next"][0], "rewind inspect where efgh2222 --step 2");
+    assert_eq!(parsed["next"][1], "rewind inspect events efgh2222 --from 1 --to 3");
 
     // Identical self-diff JSON mode
     let ident_out = Command::new(rewind_bin())
-        .args(["diff-runs", "abcd", "abcd", "--json"])
+        .args(["inspect", "diff", "abcd", "abcd", "--json"])
         .current_dir(proj.path())
         .output()
         .unwrap();
     assert_eq!(ident_out.status.code(), Some(0));
     let ident: Value = serde_json::from_slice(&ident_out.stdout).unwrap();
     assert_eq!(ident["identical"], true);
-    assert_eq!(ident["next"][0], "rewind where abcd1111");
-    assert_eq!(ident["next"][1], "rewind events abcd1111");
+    assert_eq!(ident["next"][0], "rewind inspect where abcd1111");
+    assert_eq!(ident["next"][1], "rewind inspect events abcd1111");
 }
 
 #[cfg(unix)]
@@ -1134,7 +1137,7 @@ fi
 
     // Text mode
     let text_out = Command::new(rewind_bin())
-        .args(["minimize", "dead", "--max-runs", "50", "--python"])
+        .args(["replay", "minimize", "dead", "--max-runs", "50", "--python"])
         .arg(&mock_py)
         .current_dir(proj.path())
         .output()
@@ -1144,12 +1147,14 @@ fi
     assert!(txt.contains("minimize deadface -> "));
     assert!(txt.contains(": 4 -> 1 switches (status=minimized,"));
     assert!(txt.contains("T1 -> T2"));
-    assert!(txt.contains("next: rewind where "));
-    assert!(txt.contains("next: rewind diff-runs deadface "));
+    assert!(txt.contains("next: rewind inspect where "));
+    assert!(txt.contains("next: rewind inspect diff deadface "));
 
     // JSON mode
     let json_out = Command::new(rewind_bin())
-        .args(["minimize", "deadface", "--max-runs", "50", "--json", "--python"])
+        .args([
+            "replay", "minimize", "deadface", "--max-runs", "50", "--json", "--python",
+        ])
         .arg(&mock_py)
         .current_dir(proj.path())
         .output()
@@ -1165,16 +1170,16 @@ fi
     assert!(parsed["storeDir"].as_str().unwrap().ends_with(".rewind-rt/runs"));
     let next = parsed["next"].as_array().unwrap();
     assert_eq!(next.len(), 2);
-    assert!(next[0].as_str().unwrap().starts_with("rewind where "));
-    assert!(next[1].as_str().unwrap().starts_with("rewind diff-runs deadface "));
+    assert!(next[0].as_str().unwrap().starts_with("rewind inspect where "));
+    assert!(next[1].as_str().unwrap().starts_with("rewind inspect diff deadface "));
 }
 
 #[test]
 fn bisect_parallel_cli_help_and_mock_python_collision_end_to_end() {
     let help_out = Command::new(rewind_bin())
-        .args(["bisect-parallel", "--help"])
+        .args(["bisect", "parallel", "--help"])
         .output()
-        .expect("run rewind bisect-parallel --help");
+        .expect("run rewind bisect parallel --help");
     assert!(help_out.status.success());
     let help_txt = String::from_utf8_lossy(&help_out.stdout);
     for flag in ["--jobs", "--max-runs", "--strategy", "--json", "--store"] {
@@ -1237,7 +1242,8 @@ fi
 
         let json_out = Command::new(rewind_bin())
             .args([
-                "bisect-parallel",
+                "bisect",
+                "parallel",
                 "--runtime",
                 "python",
                 "--python",
@@ -1278,7 +1284,7 @@ fi
             .collect();
         assert!(!failing_ids.is_empty());
         let next = parsed["next"].as_array().unwrap();
-        assert!(next[0].as_str().unwrap().starts_with("rewind where "));
+        assert!(next[0].as_str().unwrap().starts_with("rewind inspect where "));
         assert!(next[1].as_str().unwrap().starts_with("rewind replay "));
         assert!(next[2]
             .as_str()
@@ -1375,7 +1381,7 @@ fn diagnose_classifies_infra_lock_timeout_and_code_nosuchmethod_with_log() {
     .unwrap();
 
     let infra_txt = Command::new(rewind_bin())
-        .args(["diagnose", "--dir"])
+        .args(["build", "diagnose", "--dir"])
         .arg(proj.path())
         .arg("--log")
         .arg(&log_infra)
@@ -1385,7 +1391,7 @@ fn diagnose_classifies_infra_lock_timeout_and_code_nosuchmethod_with_log() {
     let txt = String::from_utf8_lossy(&infra_txt.stdout);
     assert!(txt.contains("[infra] Gradle Lock Timeout"), "txt={txt}");
     assert!(txt.contains("next: ./gradlew --stop"), "txt={txt}");
-    assert!(txt.contains("next: rewind why-failed"), "txt={txt}");
+    assert!(txt.contains("next: rewind build diagnose"), "txt={txt}");
 
     let log_code = proj.path().join("code.log");
     fs::write(
@@ -1395,7 +1401,7 @@ fn diagnose_classifies_infra_lock_timeout_and_code_nosuchmethod_with_log() {
     .unwrap();
 
     let code_json = Command::new(rewind_bin())
-        .args(["diagnose", "--dir"])
+        .args(["build", "diagnose", "--dir"])
         .arg(proj.path())
         .args(["--log"])
         .arg(&log_code)
@@ -1412,7 +1418,7 @@ fn diagnose_classifies_infra_lock_timeout_and_code_nosuchmethod_with_log() {
     let next = parsed["next"].as_array().unwrap();
     assert!(next
         .iter()
-        .any(|v| v.as_str().unwrap().contains("rewind audit-classpath")));
+        .any(|v| v.as_str().unwrap().contains("rewind build classpath")));
 }
 
 #[test]
@@ -1431,7 +1437,7 @@ fn diagnose_configuration_failure_points_at_script_line_and_rerun() {
     .unwrap();
 
     let out = Command::new(rewind_bin())
-        .args(["diagnose", "--dir"])
+        .args(["build", "diagnose", "--dir"])
         .arg(proj.path())
         .arg("--log")
         .arg(&log)
@@ -1445,7 +1451,7 @@ fn diagnose_configuration_failure_points_at_script_line_and_rerun() {
         next.iter().any(|n| n.ends_with("./gradlew help --stacktrace")),
         "txt={txt}"
     );
-    assert!(!next.contains(&"rewind ls"), "txt={txt}");
+    assert!(!next.contains(&"rewind inspect ls"), "txt={txt}");
 }
 
 #[test]
@@ -1520,7 +1526,7 @@ fn diff_artifacts_classifies_properties_lambda_reordered_abs_path_and_writers() 
     .unwrap();
 
     let txt_out = Command::new(rewind_bin())
-        .arg("diff-artifacts")
+        .args(["build", "diff"])
         .arg(&jar_a)
         .arg(&jar_b)
         .arg("--writers")
@@ -1536,7 +1542,7 @@ fn diff_artifacts_classifies_properties_lambda_reordered_abs_path_and_writers() 
     assert!(txt.contains("writer=:generateManifest"), "txt={txt}");
 
     let json_out = Command::new(rewind_bin())
-        .arg("diff-artifacts")
+        .args(["build", "diff"])
         .arg(&jar_a)
         .arg(&jar_b)
         .arg("--writers")
@@ -1593,7 +1599,7 @@ fn scan_cli_reports_java_kotlin_and_python_smells_and_next_pointers() {
     .unwrap();
 
     let out = Command::new(rewind_bin())
-        .args(["scan", "--dir"])
+        .args(["hunt", "scan", "--dir"])
         .arg(dir.path())
         .args(["--json"])
         .output()
@@ -1644,7 +1650,8 @@ fn audit_classpath_cli_resolves_nosuchmethoderror_across_two_jars() {
 
     let out = Command::new(rewind_bin())
         .args([
-            "audit-classpath",
+            "build",
+            "classpath",
             "--cp",
             &cp,
             "--error",
@@ -1663,11 +1670,11 @@ fn audit_classpath_cli_resolves_nosuchmethoderror_across_two_jars() {
         .unwrap()
         .ends_with("old.jar"));
     let next = parsed["next"].as_array().unwrap();
-    assert!(next[0].as_str().unwrap().starts_with("rewind diff-artifacts "));
+    assert!(next[0].as_str().unwrap().starts_with("rewind build diff "));
 }
 
 #[test]
-fn why_failed_diff_build_inputs_and_suggest_task_annotations_cli_end_to_end() {
+fn build_diagnose_causal_why_failed_cli_end_to_end() {
     let proj = tempdir().unwrap();
     let reports = proj.path().join("build/reports/rewind");
     fs::create_dir_all(&reports).unwrap();
@@ -1773,9 +1780,9 @@ fn why_failed_diff_build_inputs_and_suggest_task_annotations_cli_end_to_end() {
     )
     .unwrap();
 
-    // why-failed
+    // `rewind build diagnose` includes causal why-failed synthesis
     let wf_out = Command::new(rewind_bin())
-        .args(["why-failed", "--dir"])
+        .args(["build", "diagnose", "--dir"])
         .arg(proj.path())
         .arg("--json")
         .output()
@@ -1787,258 +1794,9 @@ fn why_failed_diff_build_inputs_and_suggest_task_annotations_cli_end_to_end() {
         String::from_utf8_lossy(&wf_out.stderr)
     );
     let wf: Value = serde_json::from_slice(&wf_out.stdout).unwrap();
-    assert_eq!(wf["failedTasks"], json!([":app:compileJava"]));
+    assert_eq!(wf["failed_tasks"][0]["task_path"], ":app:compileJava");
     assert_eq!(wf["missingProducers"][0]["producerTask"], ":gen:generate");
     assert!(!wf["next"].as_array().unwrap().is_empty());
-
-    // diff-build-inputs
-    let db_out = Command::new(rewind_bin())
-        .args(["diff-build-inputs", "--dir"])
-        .arg(proj.path())
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert_eq!(db_out.status.code(), Some(0));
-    let db: Value = serde_json::from_slice(&db_out.stdout).unwrap();
-    assert_eq!(db["tasksWithChanges"], 1);
-    assert_eq!(db["absolutePathLeaksCount"], 1);
-    assert!(!db["next"].as_array().unwrap().is_empty());
-
-    // suggest-task-annotations
-    let st_out = Command::new(rewind_bin())
-        .args(["suggest-task-annotations", "--dir"])
-        .arg(proj.path())
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert_eq!(st_out.status.code(), Some(0));
-    let st: Value = serde_json::from_slice(&st_out.stdout).unwrap();
-    assert!(st["totalSuggestions"].as_u64().unwrap() >= 2);
-    assert!(!st["next"].as_array().unwrap().is_empty());
-}
-
-#[test]
-fn cluster_replay_fork_and_audit_blindspots_cli_end_to_end() {
-    let proj = tempdir().unwrap();
-
-    // 1. cluster
-    let store_dir = proj.path().join(".rewind-rt/runs");
-    let store = RunStore::new(store_dir);
-    let make_rec = |id: &str, seed: u64, status: RunStatus, msg: Option<&str>| RunRecord {
-        format_version: 1,
-        run_id: id.to_string(),
-        runtime: RuntimeKind::Jvm,
-        runtime_version: "21".to_string(),
-        target: "com.example.RaceTest#test".to_string(),
-        command: vec!["java".to_string()],
-        inputs_hash: "sha256:00".to_string(),
-        strategy: StrategyKind::Pct,
-        seed,
-        depth: 3,
-        max_steps: 100,
-        timeout_virtual_ns: 1_000_000_000,
-        parent_run_id: None,
-        fork_from_step: None,
-        status,
-        exit_code: if status.is_pass() { 0 } else { 1 },
-        steps: 3,
-        virtual_time_ns: 0,
-        event_count: 3,
-        event_hash: format!("sha256:{id}"),
-        failure: msg.map(|m| FailureInfo {
-            kind: "exception".to_string(),
-            message: m.to_string(),
-            step: Some(2),
-            thread: Some("T1".to_string()),
-            location: None,
-            deadlock: None,
-            divergence: None,
-        }),
-        started_at_utc: "2026-12-10T00:00:00Z".to_string(),
-        duration_ms: 1,
-        detect_external_io: false,
-        fail_on_external_io: false,
-        fault_inject: Vec::new(),
-        granularity: "full".to_string(),
-        virtual_cpus: DEFAULT_VIRTUAL_CPUS,
-        timezone: DEFAULT_TIMEZONE.to_string(),
-        locale: DEFAULT_LOCALE.to_string(),
-        replayable: Some(true),
-        unmanaged_threads_observed: None,
-        unmanaged_thread_names: None,
-        target_reached: None,
-        target_name: None,
-        target_entry: None,
-        assertion_entry: None,
-        causal_boundary_reached: None,
-        valid_completion: None,
-        first_blocker: None,
-        fault_telemetry: None,
-        perturbation_induced: None,
-        perturbation_kind: None,
-        signature_matched: None,
-        matched_signature: None,
-        perturbations: Default::default(),
-    };
-    let fail_evs = serialize_events(&[
-        CanonicalEvent {
-            step: 0,
-            t: 0,
-            tid: "T0".to_string(),
-            kind: EventKind::RunStart,
-            op: "start".to_string(),
-            loc: String::new(),
-            res: String::new(),
-            detail: String::new(),
-        },
-        CanonicalEvent {
-            step: 1,
-            t: 10,
-            tid: "T1".to_string(),
-            kind: EventKind::MemWrite,
-            op: "put".to_string(),
-            loc: "App.java:20".to_string(),
-            res: "x".to_string(),
-            detail: String::new(),
-        },
-        CanonicalEvent {
-            step: 2,
-            t: 20,
-            tid: "T2".to_string(),
-            kind: EventKind::MemRead,
-            op: "get".to_string(),
-            loc: "App.java:10".to_string(),
-            res: "x".to_string(),
-            detail: String::new(),
-        },
-    ])
-    .unwrap();
-    let pass_evs = serialize_events(&[
-        CanonicalEvent {
-            step: 0,
-            t: 0,
-            tid: "T0".to_string(),
-            kind: EventKind::RunStart,
-            op: "start".to_string(),
-            loc: String::new(),
-            res: String::new(),
-            detail: String::new(),
-        },
-        CanonicalEvent {
-            step: 1,
-            t: 10,
-            tid: "T2".to_string(),
-            kind: EventKind::MemRead,
-            op: "get".to_string(),
-            loc: "App.java:10".to_string(),
-            res: "x".to_string(),
-            detail: String::new(),
-        },
-        CanonicalEvent {
-            step: 2,
-            t: 20,
-            tid: "T1".to_string(),
-            kind: EventKind::MemWrite,
-            op: "put".to_string(),
-            loc: "App.java:20".to_string(),
-            res: "x".to_string(),
-            detail: String::new(),
-        },
-    ])
-    .unwrap();
-
-    let (f1, d1) = store.allocate_run_dir("fail1111").unwrap();
-    fs::write(d1.join("events.jsonl"), &fail_evs).unwrap();
-    store
-        .write_run_record(&d1, &make_rec(&f1, 1, RunStatus::Fail, Some("AssertionError: bad")))
-        .unwrap();
-    let (p1, d2) = store.allocate_run_dir("pass1111").unwrap();
-    fs::write(d2.join("events.jsonl"), &pass_evs).unwrap();
-    store
-        .write_run_record(&d2, &make_rec(&p1, 2, RunStatus::Pass, None))
-        .unwrap();
-
-    let cl_out = Command::new(rewind_bin())
-        .args(["cluster", "--json"])
-        .current_dir(proj.path())
-        .output()
-        .unwrap();
-    assert!(cl_out.status.success());
-    let cl: Value = serde_json::from_slice(&cl_out.stdout).unwrap();
-    assert_eq!(cl["distinctBugs"], 1);
-    assert_eq!(cl["failingRuns"], 1);
-    assert_eq!(
-        cl["orderingPredicates"][0]["predicate"],
-        "App.java:10 before App.java:20"
-    );
-    assert!(!cl["next"].as_array().unwrap().is_empty());
-
-    // 2. replay-fork --dry-run --json
-    let xml_dir = proj.path().join("test-results");
-    fs::create_dir_all(&xml_dir).unwrap();
-    fs::write(
-        xml_dir.join("TEST-com.acme.FirstTest.xml"),
-        r#"<testsuite name="com.acme.FirstTest" tests="1" failures="0" errors="0" time="0.1" timestamp="2026-12-10T01:00:01Z" hostname="worker-a"/>"#,
-    )
-    .unwrap();
-    fs::write(
-        xml_dir.join("TEST-com.acme.SecondTest.xml"),
-        r#"<testsuite name="com.acme.SecondTest" tests="1" failures="1" errors="0" time="0.1" timestamp="2026-12-10T01:00:02Z" hostname="worker-a"/>"#,
-    )
-    .unwrap();
-
-    let rf_out = Command::new(rewind_bin())
-        .args(["replay-fork", "--junit-xml-dir"])
-        .arg(&xml_dir)
-        .args(["--dry-run", "--json"])
-        .output()
-        .unwrap();
-    assert!(rf_out.status.success());
-    let rf: Value = serde_json::from_slice(&rf_out.stdout).unwrap();
-    assert_eq!(rf["dryRun"], true);
-    assert_eq!(
-        rf["plan"]["orderedClasses"],
-        json!(["com.acme.FirstTest", "com.acme.SecondTest"])
-    );
-
-    // 3. audit-blindspots --manifest ... --syscall-log ... --json
-    let manifest_path = proj.path().join("manifest.json");
-    let syscall_log = proj.path().join("trace.log");
-    fs::write(
-        &manifest_path,
-        serde_json::to_string_pretty(&json!({
-            "filesRead": {
-                "config/app.yml": null
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        &syscall_log,
-        format!(
-            "openat(AT_FDCWD, \"{}/config/app.yml\", O_RDONLY) = 3\n\
-             openat(AT_FDCWD, \"{}/native/secret.so\", O_RDONLY) = 4\n",
-            proj.path().display(),
-            proj.path().display()
-        ),
-    )
-    .unwrap();
-
-    let ab_out = Command::new(rewind_bin())
-        .args(["audit-blindspots", "--manifest"])
-        .arg(&manifest_path)
-        .arg("--syscall-log")
-        .arg(&syscall_log)
-        .arg("--project-root")
-        .arg(proj.path())
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert_eq!(ab_out.status.code(), Some(1));
-    let ab: Value = serde_json::from_slice(&ab_out.stdout).unwrap();
-    assert_eq!(ab["coveragePct"], 50.0);
-    assert_eq!(ab["unobservedNativeOpens"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -2081,7 +1839,7 @@ fn bisect_change_cli_finds_first_bad_commit_in_temp_git_repo() {
     git(&["commit", "-m", "c4: unrelated"]);
 
     let out = Command::new(rewind_bin())
-        .args(["bisect-change", "--dir"])
+        .args(["bisect", "change", "--dir"])
         .arg(repo.path())
         .args(["--good", &c1, "--bad", "HEAD", "--json", "--", "grep", "-q", "good", "status.txt"])
         .output()
@@ -2188,8 +1946,8 @@ fi
     assert!(ex_txt.contains("exhaustive: max_preemptions=1"), "ex_txt={ex_txt}");
     assert!(ex_txt.contains("pruned_preemption_bound="), "ex_txt={ex_txt}");
     assert!(ex_txt.contains("clustering: 1 distinct bugs across"), "ex_txt={ex_txt}");
-    assert!(ex_txt.contains("next: rewind confirm "), "ex_txt={ex_txt}");
-    assert!(ex_txt.contains("next: rewind cluster"), "ex_txt={ex_txt}");
+    assert!(ex_txt.contains("next: rewind check --confirm "), "ex_txt={ex_txt}");
+    assert!(!ex_txt.contains("next: rewind cluster"), "ex_txt={ex_txt}");
 
     let gd_out = Command::new(rewind_bin())
         .args([
@@ -2218,8 +1976,8 @@ fi
     assert!(gd_json["guided"]["corpusSize"].as_u64().unwrap() >= 1);
     assert_eq!(gd_json["clustering"]["distinctBugs"], 1);
     let gd_next = gd_json["next"].as_array().unwrap();
-    assert!(gd_next.iter().any(|v| v.as_str().unwrap().starts_with("rewind confirm ")));
-    assert!(gd_next.iter().any(|v| v.as_str().unwrap() == "rewind cluster"));
+    assert!(gd_next.iter().any(|v| v.as_str().unwrap().starts_with("rewind check --confirm ")));
+    assert!(!gd_next.iter().any(|v| v.as_str().unwrap().contains("rewind cluster")));
 
     // 2. confirm on a seeded parent run with candidate race
     let store = RunStore::new(proj.path().join(".rewind-rt/runs"));
@@ -2304,7 +2062,7 @@ fi
         .unwrap();
 
     let conf_out = Command::new(rewind_bin())
-        .args(["confirm", &conf_id, "--attempts", "4", "--python"])
+        .args(["check", "--confirm", &conf_id, "--attempts", "4", "--python"])
         .arg(&mock_search)
         .arg("--json")
         .current_dir(proj.path())
@@ -2350,7 +2108,7 @@ fi
     fs::set_permissions(&mock_sleep, perms).unwrap();
 
     let ss_out = Command::new(rewind_bin())
-        .args(["sleep-sweep", "--runtime", "python", "--python"])
+        .args(["check", "--sleep-sweep", "--runtime", "python", "--python"])
         .arg(&mock_sleep)
         .args(["--json", "--", "timing.py::test_wait"])
         .current_dir(proj.path())
@@ -2397,7 +2155,8 @@ fi
 
     let bt_out = Command::new(rewind_bin())
         .args([
-            "bisect-time",
+            "bisect",
+            "time",
             "--from-epoch",
             "2024-01-01",
             "--to-epoch",
@@ -2452,7 +2211,14 @@ fi
     fs::set_permissions(&mock_env, perms).unwrap();
 
     let se_out = Command::new(rewind_bin())
-        .args(["sweep-env", "--all-factors", "--runtime", "python", "--python"])
+        .args([
+            "check",
+            "--sweep-env",
+            "--all-factors",
+            "--runtime",
+            "python",
+            "--python",
+        ])
         .arg(&mock_env)
         .args(["--json", "--", "locale.py::test_upper"])
         .current_dir(proj.path())
@@ -3011,7 +2777,7 @@ exit 0
     fs::set_permissions(&gradlew, perms).unwrap();
 
     let pb_out = Command::new(rewind_bin())
-        .args(["prove-build", "--dir"])
+        .args(["prove", "build", "--dir"])
         .arg(proj.path())
         .args([
             "--passing-order",
@@ -3163,7 +2929,7 @@ fi
         .as_array()
         .unwrap()
         .iter()
-        .any(|v| v.as_str().unwrap().starts_with("rewind bisect-order")));
+        .any(|v| v.as_str().unwrap().starts_with("rewind bisect order")));
 
     // 4. `rewind check` when worker crashes before `.worker_result.json` -> harness_error (never failed bug)
     let crash_py = dir.path().join("mock_crash_py.sh");
@@ -3351,7 +3117,7 @@ fn why_no_repro_cli_supports_capsule_match_mismatch_and_seven_diagnostics() {
     .unwrap();
 
     let match_out = Command::new(rewind_bin())
-        .args(["why-no-repro", run_id, "--store"])
+        .args(["inspect", "why-no-repro", run_id, "--store"])
         .arg(&store_dir)
         .arg("--capsule")
         .arg(&match_capsule)
@@ -3398,7 +3164,7 @@ fn why_no_repro_cli_supports_capsule_match_mismatch_and_seven_diagnostics() {
     .unwrap();
 
     let mismatch_out = Command::new(rewind_bin())
-        .args(["why-no-repro", run_id, "--store"])
+        .args(["inspect", "why-no-repro", run_id, "--store"])
         .arg(&store_dir)
         .arg("--capsule")
         .arg(&mismatch_capsule)
@@ -3415,7 +3181,7 @@ fn why_no_repro_cli_supports_capsule_match_mismatch_and_seven_diagnostics() {
         .is_empty());
 
     let human_out = Command::new(rewind_bin())
-        .args(["why-no-repro", "--store"])
+        .args(["inspect", "why-no-repro", "--store"])
         .arg(&store_dir)
         .output()
         .unwrap();
@@ -3745,98 +3511,6 @@ fn triage_cli_classifies_statistical_hypothesis_and_bind_collision_fixtures() {
 }
 
 #[test]
-fn fault_spec_cli_extracts_from_trace_and_capsule_and_emits_next_pointer() {
-    let dir = tempdir().unwrap();
-    let trace_path = dir.path().join("trace.log");
-    let capsule_path = dir.path().join("capsule-v1.json");
-    let out_path = dir.path().join("fault-spec.json");
-
-    fs::write(
-        &trace_path,
-        "java.net.http.HttpTimeoutException: request timed out after 750ms calling https://api.example.com/v1/orders\n",
-    )
-    .unwrap();
-    fs::write(
-        &capsule_path,
-        serde_json::to_string_pretty(&json!({
-            "schemaVersion": "rewind-capsule/v1",
-            "createdAt": "2026-12-11T00:00:00Z",
-            "host": { "os": "macOS" },
-            "testRuns": [{
-                "order": 0,
-                "taskPath": ":test",
-                "className": "com.example.OrderClientTest",
-                "methodName": "testRetry",
-                "displayName": "testRetry()",
-                "outcome": "FAILED",
-                "failureMessage": "HTTP/2 503 Service Unavailable"
-            }]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let json_out = Command::new(rewind_bin())
-        .args(["fault-spec", "--from-trace"])
-        .arg(&trace_path)
-        .arg("--from-capsule")
-        .arg(&capsule_path)
-        .arg("--out")
-        .arg(&out_path)
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert!(
-        json_out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&json_out.stderr)
-    );
-    let val: Value = serde_json::from_slice(&json_out.stdout).unwrap();
-    assert_eq!(val["schemaVersion"], "rewind-fault-spec/v1");
-    assert_eq!(val["outPath"], out_path.to_string_lossy().as_ref());
-    assert_eq!(val["rules"].as_array().unwrap().len(), 2);
-    let next = val["next"].as_array().unwrap();
-    assert_eq!(next.len(), 1);
-    let next_cmd = next[0].as_str().unwrap();
-    assert!(next_cmd.starts_with("rewind check --fault-spec "), "next={next_cmd}");
-    assert!(next_cmd.contains("fault-spec.json"), "next={next_cmd}");
-    assert!(
-        next_cmd.ends_with(" --runtime jvm --junit -- com.example.OrderClientTest#testRetry"),
-        "next={next_cmd}"
-    );
-    let written: Value =
-        serde_json::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
-    assert_eq!(written["schemaVersion"], "rewind-fault-spec/v1");
-    assert_eq!(written["rules"].as_array().unwrap().len(), 2);
-
-    // Also verify stdin (`--from-trace -`) in human-readable text mode without `--out`.
-    let mut child = Command::new(rewind_bin())
-        .args(["fault-spec", "--from-trace", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        use std::io::Write;
-        let stdin = child.stdin.as_mut().unwrap();
-        stdin
-            .write_all(b"io.grpc.StatusRuntimeException: UNAVAILABLE: /pkg.Svc/Call\n")
-            .unwrap();
-    }
-    let text_out = child.wait_with_output().unwrap();
-    assert!(
-        text_out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&text_out.stderr)
-    );
-    let txt = String::from_utf8_lossy(&text_out.stdout);
-    assert!(txt.contains("fault-spec: extracted 1 rule(s) (schemaVersion=rewind-fault-spec/v1)"), "txt={txt}");
-    assert!(txt.contains("next: rewind check --fault-spec "), "txt={txt}");
-    assert!(txt.contains("status_code:UNAVAILABLE"), "txt={txt}");
-}
-
-#[test]
 fn where_cli_renders_connection_reuse_and_async_chains_in_text_and_json() {
     let proj = tempdir().unwrap();
     let store_dir = proj.path().join(".rewind/runs");
@@ -3976,7 +3650,7 @@ fn where_cli_renders_connection_reuse_and_async_chains_in_text_and_json() {
     store.write_run_record(&run_dir, &rec).unwrap();
 
     let text_out = Command::new(rewind_bin())
-        .args(["where", &run_id, "--store"])
+        .args(["inspect", "where", &run_id, "--store"])
         .arg(&store_dir)
         .output()
         .unwrap();
@@ -3992,7 +3666,7 @@ fn where_cli_renders_connection_reuse_and_async_chains_in_text_and_json() {
     assert!(txt.contains("cf#1: state=running stage_op=thenApplyAsync registered=(loc=Service.java:20 thread=T0 step=4) completed=(loc=Service.java:30 thread=T1 step=5) executed=(loc=Service.java:40 thread=T2 step=6)"), "txt={txt}");
 
     let json_out = Command::new(rewind_bin())
-        .args(["where", &run_id, "--store"])
+        .args(["inspect", "where", &run_id, "--store"])
         .arg(&store_dir)
         .arg("--json")
         .output()
@@ -4026,6 +3700,12 @@ fn check_prove_and_bisect_time_help_expose_network_and_async_flags() {
         "--port-range-base",
         "--port-range-size",
         "--netns",
+        "--confirm",
+        "--sleep-sweep",
+        "--sweep-queue-delay",
+        "--queue-delay-min-ms",
+        "--tolerance-ms",
+        "--sweep-env",
     ] {
         assert!(
             check_txt.contains(flag),
@@ -4052,7 +3732,7 @@ fn check_prove_and_bisect_time_help_expose_network_and_async_flags() {
     }
 
     let bisect_help = Command::new(rewind_bin())
-        .args(["bisect-time", "--help"])
+        .args(["bisect", "time", "--help"])
         .output()
         .unwrap();
     assert!(bisect_help.status.success());
@@ -4064,43 +3744,7 @@ fn check_prove_and_bisect_time_help_expose_network_and_async_flags() {
     ] {
         assert!(
             bisect_txt.contains(flag),
-            "`rewind bisect-time --help` missing `{flag}`:\n{bisect_txt}"
-        );
-    }
-
-    let sweep_help = Command::new(rewind_bin())
-        .args(["sweep-queue-delay", "--help"])
-        .output()
-        .unwrap();
-    assert!(sweep_help.status.success());
-    let sweep_txt = String::from_utf8_lossy(&sweep_help.stdout);
-    for flag in [
-        "--queue-delay-min-ms",
-        "--queue-delay-max-ms",
-        "--tolerance-ms",
-    ] {
-        assert!(
-            sweep_txt.contains(flag),
-            "`rewind sweep-queue-delay --help` missing `{flag}`:\n{sweep_txt}"
-        );
-    }
-
-    let alias_help = Command::new(rewind_bin())
-        .args(["queue-delay-sweep", "--help"])
-        .output()
-        .unwrap();
-    assert!(alias_help.status.success());
-
-    let fault_spec_help = Command::new(rewind_bin())
-        .args(["fault-spec", "--help"])
-        .output()
-        .unwrap();
-    assert!(fault_spec_help.status.success());
-    let fs_txt = String::from_utf8_lossy(&fault_spec_help.stdout);
-    for flag in ["--from-trace", "--from-capsule", "--out"] {
-        assert!(
-            fs_txt.contains(flag),
-            "`rewind fault-spec --help` missing `{flag}`:\n{fs_txt}"
+            "`rewind bisect time --help` missing `{flag}`:\n{bisect_txt}"
         );
     }
 }
@@ -4125,13 +3769,13 @@ fn check_netns_rejects_gracefully_on_non_linux() {
 fn snapshot_doctor_json_outputs_capabilities_and_next_pointers() {
     let toolchains_dir = tempdir().unwrap();
     let out = Command::new(rewind_bin())
-        .args(["snapshot-doctor", "--json"])
+        .args(["setup", "doctor", "--json"])
         .env("REWIND_TOOLCHAINS_DIR", toolchains_dir.path())
         .output()
-        .expect("run rewind snapshot-doctor --json");
+        .expect("run rewind setup doctor --json");
     assert!(
         out.status.success(),
-        "snapshot-doctor failed: exit={:?}, stderr={}",
+        "setup doctor failed: exit={:?}, stderr={}",
         out.status.code(),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -4179,13 +3823,13 @@ fn snapshot_doctor_json_outputs_capabilities_and_next_pointers() {
 fn jdk_fetch_list_json_outputs_all_vendors_and_versions() {
     let toolchains_dir = tempdir().unwrap();
     let out = Command::new(rewind_bin())
-        .args(["jdk-fetch", "--list", "--json"])
+        .args(["setup", "jdk", "--list", "--json"])
         .env("REWIND_TOOLCHAINS_DIR", toolchains_dir.path())
         .output()
-        .expect("run rewind jdk-fetch --list --json");
+        .expect("run rewind setup jdk --list --json");
     assert!(
         out.status.success(),
-        "jdk-fetch --list --json failed: exit={:?}, stderr={}",
+        "setup jdk --list --json failed: exit={:?}, stderr={}",
         out.status.code(),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -4272,7 +3916,8 @@ fn audit_build_syscalls_offline_trace_flags_undeclared_io_and_passes_when_declar
     // 1. Undeclared openat/rename/unlink -> exit code 1 with findings and next pointers.
     let fail_out = Command::new(rewind_bin())
         .args([
-            "audit-build-syscalls",
+            "build",
+            "syscalls",
             "--dir",
             proj.path().to_str().unwrap(),
             "--syscall-log",
@@ -4280,7 +3925,7 @@ fn audit_build_syscalls_offline_trace_flags_undeclared_io_and_passes_when_declar
             "--json",
         ])
         .output()
-        .expect("run audit-build-syscalls (undeclared)");
+        .expect("run build syscalls (undeclared)");
     assert_eq!(
         fail_out.status.code(),
         Some(1),
@@ -4334,7 +3979,8 @@ fn audit_build_syscalls_offline_trace_flags_undeclared_io_and_passes_when_declar
 
     let pass_out = Command::new(rewind_bin())
         .args([
-            "audit-build-syscalls",
+            "build",
+            "syscalls",
             "--dir",
             proj.path().to_str().unwrap(),
             "--syscall-log",
@@ -4342,7 +3988,7 @@ fn audit_build_syscalls_offline_trace_flags_undeclared_io_and_passes_when_declar
             "--json",
         ])
         .output()
-        .expect("run audit-build-syscalls (declared)");
+        .expect("run build syscalls (declared)");
     assert_eq!(
         pass_out.status.code(),
         Some(0),
@@ -4360,13 +4006,13 @@ fn audit_build_syscalls_offline_trace_flags_undeclared_io_and_passes_when_declar
 
 #[test]
 fn new_snapshot_and_vm_flags_appear_in_subcommand_help() {
-    let checks: &[(&str, &[&str])] = &[
+    let checks: &[(&[&str], &[&str])] = &[
         (
-            "prove",
+            &["prove"],
             &["--snapshot-mode", "--criu-vm", "--snapshot-threshold-steps"],
         ),
         (
-            "fork",
+            &["replay", "fork"],
             &[
                 "--snapshot-mode",
                 "--criu-vm",
@@ -4376,7 +4022,7 @@ fn new_snapshot_and_vm_flags_appear_in_subcommand_help() {
             ],
         ),
         (
-            "fork-sweep",
+            &["replay", "fork-sweep"],
             &[
                 "--snapshot-mode",
                 "--criu-vm",
@@ -4386,7 +4032,7 @@ fn new_snapshot_and_vm_flags_appear_in_subcommand_help() {
             ],
         ),
         (
-            "minimize",
+            &["replay", "minimize"],
             &[
                 "--snapshot-mode",
                 "--criu-vm",
@@ -4396,15 +4042,15 @@ fn new_snapshot_and_vm_flags_appear_in_subcommand_help() {
             ],
         ),
         (
-            "bisect-tasks",
+            &["bisect", "tasks"],
             &["--snapshot-mode", "--criu-vm", "--snapshot-threshold-steps"],
         ),
         (
-            "prove-build",
+            &["prove", "build"],
             &["--snapshot-mode", "--criu-vm", "--snapshot-threshold-steps"],
         ),
         (
-            "check-build",
+            &["build", "check"],
             &[
                 "--snapshot-mode",
                 "--criu-vm",
@@ -4414,10 +4060,9 @@ fn new_snapshot_and_vm_flags_appear_in_subcommand_help() {
                 "--jdk-version",
             ],
         ),
-        ("verify-inputs", &["--vm", "--vm-offline", "--criu-vm"]),
-        ("audit-relocatability", &["--vm-matrix", "--criu-vm"]),
+        (&["build", "verify", "inputs"], &["--vm", "--vm-offline", "--criu-vm"]),
         (
-            "audit-build-syscalls",
+            &["build", "syscalls"],
             &[
                 "--dir",
                 "--fingerprints",
@@ -4429,7 +4074,7 @@ fn new_snapshot_and_vm_flags_appear_in_subcommand_help() {
             ],
         ),
         (
-            "jdk-fetch",
+            &["setup", "jdk"],
             &[
                 "--version",
                 "--vendor",
@@ -4439,24 +4084,27 @@ fn new_snapshot_and_vm_flags_appear_in_subcommand_help() {
                 "--json",
             ],
         ),
-        ("snapshot-doctor", &["--criu-vm", "--json"]),
+        (&["setup", "doctor"], &["--criu-vm", "--json"]),
     ];
 
     for (subcmd, expected_flags) in checks {
         let out = Command::new(rewind_bin())
-            .args([subcmd, "--help"])
+            .args(*subcmd)
+            .arg("--help")
             .output()
-            .unwrap_or_else(|e| panic!("failed running `rewind {subcmd} --help`: {e}"));
+            .unwrap_or_else(|e| panic!("failed running `rewind {} --help`: {e}", subcmd.join(" ")));
         assert!(
             out.status.success(),
-            "`rewind {subcmd} --help` exited with {:?}",
+            "`rewind {} --help` exited with {:?}",
+            subcmd.join(" "),
             out.status.code()
         );
         let help = String::from_utf8_lossy(&out.stdout);
         for flag in *expected_flags {
             assert!(
                 help.contains(flag),
-                "`rewind {subcmd} --help` missing `{flag}`:\n{help}"
+                "`rewind {} --help` missing `{flag}`:\n{help}",
+                subcmd.join(" ")
             );
         }
     }

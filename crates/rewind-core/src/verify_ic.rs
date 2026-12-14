@@ -2777,7 +2777,7 @@ where
             findings: Vec::new(),
             truncated: false,
             remediations: vec![
-                "Remove `--rerun-tasks`, `--dry-run`, and `-m` from `--gradle-arg` and re-run `rewind verify-ic`."
+                "Remove `--rerun-tasks`, `--dry-run`, and `-m` from `--gradle-arg` and re-run `rewind build verify ic`."
                     .to_string(),
             ],
             summary: format!("Inconclusive: {reason}."),

@@ -576,7 +576,7 @@ fn run_criu_command(args: &[String]) -> Result<()> {
     let output = Command::new("criu").args(args).output().map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
             anyhow!(
-                "criu binary not found in PATH; install CRIU (e.g. `sudo apt-get install -y criu`) and run `rewind snapshot-doctor`"
+                "criu binary not found in PATH; install CRIU (e.g. `sudo apt-get install -y criu`) and run `rewind setup doctor`"
             )
         } else {
             anyhow!("failed to invoke criu: {err}")
@@ -822,7 +822,7 @@ pub fn select_linux_jdk_for_vm(
             return Ok(found);
         }
         bail!(
-            "no cached Linux JDK matching vendor={} version={} os=linux arch={} in {}; run: rewind jdk-fetch --vendor zulu-crac --version 21 --os linux --arch {}",
+            "no cached Linux JDK matching vendor={} version={} os=linux arch={} in {}; run: rewind setup jdk --vendor zulu-crac --version 21 --os linux --arch {}",
             vendor,
             version_override.map_or_else(|| "any".to_string(), |v| v.to_string()),
             host_arch,
@@ -848,7 +848,7 @@ pub fn select_linux_jdk_for_vm(
     }
 
     bail!(
-        "no cached Linux JDK found for linux-{} in {}; run: rewind jdk-fetch --vendor zulu-crac --version 21 --os linux --arch {}",
+        "no cached Linux JDK found for linux-{} in {}; run: rewind setup jdk --vendor zulu-crac --version 21 --os linux --arch {}",
         host_arch,
         toolchains_root.display(),
         host_arch
@@ -1311,7 +1311,7 @@ impl CriuSnapshotBackend {
             let cap = report.capability_snapshot();
             let runtime = select_macos_vm_runtime_from_probe(&cap).ok_or_else(|| {
                 anyhow!(
-                    "no license-friendly macOS Linux VM runtime found (checked limactl, container, vfkit, colima); install Lima (`brew install lima`) and run `rewind snapshot-doctor`"
+                    "no license-friendly macOS Linux VM runtime found (checked limactl, container, vfkit, colima); install Lima (`brew install lima`) and run `rewind setup doctor`"
                 )
             })?;
             let vm_name = cfg
@@ -1351,7 +1351,7 @@ impl CriuSnapshotBackend {
         } else {
             if !report.criu.available {
                 bail!(
-                    "criu binary not found on Linux host; install CRIU (`sudo apt-get install -y criu`) and run `rewind snapshot-doctor`"
+                    "criu binary not found on Linux host; install CRIU (`sudo apt-get install -y criu`) and run `rewind setup doctor`"
                 );
             }
             Ok(cmd.clone())
@@ -1734,14 +1734,14 @@ fn ensure_vm_hypervisor_available(
             Ok("limactl")
         } else {
             bail!(
-                "neither `vfkit` nor `limactl` found on macOS host; run `brew install vfkit` or `brew install lima` and `rewind snapshot-doctor`"
+                "neither `vfkit` nor `limactl` found on macOS host; run `brew install vfkit` or `brew install lima` and `rewind setup doctor`"
             );
         }
     } else if report.firecracker.available {
         Ok("firecracker")
     } else {
         bail!(
-            "`firecracker` MicroVM binary not found on Linux host; install firecracker and run `rewind snapshot-doctor`"
+            "`firecracker` MicroVM binary not found on Linux host; install firecracker and run `rewind setup doctor`"
         );
     }
 }
@@ -2372,21 +2372,21 @@ pub fn probe_snapshot_capabilities_with(
 
     // `criu` and `vm` snapshot modes are refused by this build (see `ensure_mode_supported`), so
     // they are never recommended and no install hint is given for them. The macOS Lima/JDK hints
-    // below serve `check-build --vm-offline`, which runs Gradle in a Linux guest.
+    // below serve `build check --vm-offline`, which runs Gradle in a Linux guest.
     if is_macos_os(&normalized_os) {
         if selected_macos_vm_runtime.is_none() {
             push_unique_cmd(&mut next_commands, "brew install lima".to_string());
             diagnostics.push(
-                "No open-source macOS Linux VM runtime found (only `check-build --vm-offline` needs one)".to_string(),
+                "No open-source macOS Linux VM runtime found (only `build check --vm-offline` needs one)".to_string(),
             );
         }
         if !linux_jdk_ready {
             push_unique_cmd(
                 &mut next_commands,
-                format!("rewind jdk-fetch --vendor zulu-crac --version 21 --os linux --arch {host_arch}"),
+                format!("rewind setup jdk --vendor zulu-crac --version 21 --os linux --arch {host_arch}"),
             );
             diagnostics.push(
-                "No cached Linux JDK (only `check-build --vm-offline` needs one)".to_string(),
+                "No cached Linux JDK (only `build check --vm-offline` needs one)".to_string(),
             );
         }
         if selected_macos_vm_runtime == Some(MacosVmRuntime::Lima) {
@@ -2394,7 +2394,7 @@ pub fn probe_snapshot_capabilities_with(
             if !lima_instances.iter().any(|inst| inst == target_vm) {
                 push_unique_cmd(&mut next_commands, format!("limactl start --name {target_vm}"));
                 diagnostics.push(format!(
-                    "Lima instance '{target_vm}' not yet initialized; start it before `check-build --vm-offline` runs"
+                    "Lima instance '{target_vm}' not yet initialized; start it before `build check --vm-offline` runs"
                 ));
             }
         }
@@ -2946,7 +2946,7 @@ mod tests {
         let miss_err = select_linux_jdk_for_vm(tc_dir.path(), JdkArch::Arm64, None, None)
             .unwrap_err()
             .to_string();
-        assert!(miss_err.contains("rewind jdk-fetch --vendor zulu-crac --version 21 --os linux --arch arm64"));
+        assert!(miss_err.contains("rewind setup jdk --vendor zulu-crac --version 21 --os linux --arch arm64"));
 
         // Install macOS JDK (must be ignored) + Linux Temurin fallback
         create_mock_cached_jdk(
@@ -3109,7 +3109,7 @@ mod tests {
             )
             .unwrap_err()
             .to_string();
-        assert!(err.contains("rewind snapshot-doctor"));
+        assert!(err.contains("rewind setup doctor"));
     }
 
     #[test]
@@ -3304,7 +3304,7 @@ mod tests {
         assert!(!rep_empty.next_commands.iter().any(|c| c.contains("vfkit")));
         assert!(rep_empty
             .next_commands
-            .contains(&"rewind jdk-fetch --vendor zulu-crac --version 21 --os linux --arch arm64".to_string()));
+            .contains(&"rewind setup jdk --vendor zulu-crac --version 21 --os linux --arch arm64".to_string()));
         assert!(criu_line(&rep_empty).contains("detected tools: none; mode not implemented in this build"));
 
         // 2. macOS with Lima + vfkit + cached Linux ZuluCrac: still turbo (criu/vm are refused),

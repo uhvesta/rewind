@@ -363,10 +363,10 @@ def _write_mock_rewind(
             print(json.dumps(payload))
             raise SystemExit(0 if identical else 2)
 
-        if subcmd == "where":
+        if subcmd == "inspect" and len(argv) >= 3 and argv[1] == "where":
             step = int(flag_val("--step", "0"))
             payload = {{
-                "run_id": argv[1],
+                "run_id": argv[2],
                 "step": step,
                 "max_step": 14,
                 "event_at_step": {{"step": step, "loc": "tests/test_py_http_server_async_wait.py:52"}},
@@ -577,8 +577,12 @@ class ProbeSuiteTests(unittest.TestCase):
                 self.assertIn("--agent-jar", argv)
                 self.assertIn(str(fake_jar.resolve()), argv)
 
-            # Verify Probe 2 invoked replay and where at target step
-            where_calls = [c["argv"] for c in calls if c["argv"][0] == "where"]
+            # Verify Probe 2 invoked replay and inspect where at target step
+            where_calls = [
+                c["argv"]
+                for c in calls
+                if len(c["argv"]) >= 2 and c["argv"][0] == "inspect" and c["argv"][1] == "where"
+            ]
             self.assertEqual(len(where_calls), 1)
             self.assertIn("--step", where_calls[0])
             self.assertEqual(where_calls[0][where_calls[0].index("--step") + 1], "4")

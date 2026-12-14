@@ -2,7 +2,7 @@
 //!
 //! `rewind-capsule/v1` capsules go straight to the 6-stage pipeline; `rewind-bazel-capsule/v1`
 //! capsules are replayed through the local Bazel (`super::bazel`, F-TRUST-05). A binary
-//! `capsule-v2.bin` from `rewind import-failure` is only a failure anchor (target id,
+//! `capsule-v2.bin` from `rewind repro import` is only a failure anchor (target id,
 //! exception, message, frames): it records no launch inputs. For a JVM test target whose
 //! launch resolves locally (`--cp`, or the same Gradle/Maven/heuristic resolution
 //! `rewind check` uses under `--dir`, plus the local JDK) it is converted into a local
@@ -1024,7 +1024,7 @@ fn diagnosis_next(
                 "{cd_prefix}rewind check --seeds 200{sig_flag_cd} -- {t}"
             ));
             next.push(format!(
-                "{cd_prefix}rewind why-no-repro --target {t} --capsule {cap_cd}"
+                "{cd_prefix}rewind inspect why-no-repro --target {t} --capsule {cap_cd}"
             ));
         }
         (Missing::Launch(_), Some(t)) => {
@@ -2611,7 +2611,7 @@ pub(crate) fn run_python_v2_repro_to(
             summary: first_err,
         };
         report.next_commands = vec![format!(
-            "{cd_prefix}rewind why-failed --dir {}",
+            "{cd_prefix}rewind build diagnose --dir {}",
             shell_quote_arg(&args.dir.to_string_lossy())
         )];
         return finish(&report, out);
@@ -2635,7 +2635,7 @@ pub(crate) fn run_python_v2_repro_to(
         report.verdict = ReproVerdict::Inconclusive { reason };
         report.culprit_ranges = build_python_culprit_ranges(plan, None, false);
         report.next_commands = vec![
-            format!("{cd_prefix}rewind why-no-repro --target {quoted_target}"),
+            format!("{cd_prefix}rewind inspect why-no-repro --target {quoted_target}"),
             format!("{cd_prefix}rewind check --seeds 200 -- {quoted_target}"),
         ];
         return finish(&report, out);
@@ -2773,7 +2773,7 @@ pub(crate) fn run_python_v2_repro_to(
                 .collect::<Vec<_>>()
                 .join(" ");
             report.next_commands = vec![
-                format!("{cd_prefix}rewind bisect-order --victim {quoted_target} -- {order_args}"),
+                format!("{cd_prefix}rewind bisect order --victim {quoted_target} -- {order_args}"),
                 format!("{cd_prefix}rewind check --seeds 200 -- {quoted_target}"),
             ];
             return finish(&report, out);
@@ -2977,7 +2977,7 @@ pub(crate) fn run_python_v2_repro_to(
         report.guided_outcome = Some(guided_outcome);
         report.culprit_ranges = build_python_culprit_ranges(plan, None, false);
         report.next_commands = vec![
-            format!("{cd_prefix}rewind why-no-repro --target {quoted_target}{store_flag_str}"),
+            format!("{cd_prefix}rewind inspect why-no-repro --target {quoted_target}{store_flag_str}"),
             format!(
                 "{cd_prefix}rewind check --seeds {}{store_flag_str} -- {quoted_target}",
                 seeds.max(200)
@@ -3021,7 +3021,7 @@ pub(crate) fn run_python_v2_repro_to(
             .flat_map(|id| {
                 [
                     format!("rewind prove {id}{store_flag_str}"),
-                    format!("rewind where {id}{store_flag_str}"),
+                    format!("rewind inspect where {id}{store_flag_str}"),
                 ]
             })
             .chain(std::iter::once(format!(
@@ -3082,8 +3082,8 @@ pub(crate) fn run_python_v2_repro_to(
     report.failing_run_id = Some(failing_run_id.clone());
     let where_step = proof.pivot.as_ref().map(|p| p.step).or(deciding_step);
     let where_cmd = match where_step {
-        Some(s) => format!("rewind where {failing_run_id} --step {s}{store_flag_str}"),
-        None => format!("rewind where {failing_run_id}{store_flag_str}"),
+        Some(s) => format!("rewind inspect where {failing_run_id} --step {s}{store_flag_str}"),
+        None => format!("rewind inspect where {failing_run_id}{store_flag_str}"),
     };
     report.next_commands = vec![
         where_cmd,
@@ -3488,7 +3488,7 @@ mod tests {
         );
         assert_eq!(next.len(), 2);
         assert!(next[0].starts_with("cd sub/py-proj && rewind check --seeds 200 --signature-file .rewind-rt/runs/imported/v2.expected-signature.json -- tests/test_x.py::test_y"), "{next:?}");
-        assert!(next[1].starts_with("cd sub/py-proj && rewind why-no-repro --target tests/test_x.py::test_y --capsule capsule-v2.bin"), "{next:?}");
+        assert!(next[1].starts_with("cd sub/py-proj && rewind inspect why-no-repro --target tests/test_x.py::test_y --capsule capsule-v2.bin"), "{next:?}");
         assert_next_commands_parse(&next);
 
         let local_next = diagnosis_next(

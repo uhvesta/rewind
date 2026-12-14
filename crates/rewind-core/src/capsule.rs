@@ -309,7 +309,7 @@ impl CapsuleV1 {
 /// Human-readable list of the capsule formats [`load_capsule_file`] accepts.
 pub const ACCEPTED_CAPSULE_FORMATS: &str = "rewind-capsule/v1 JSON (Gradle profile capsule), \
 rewind-bazel-capsule/v1 JSON (`rewind bazel-wrap`), rewind-capsule-v2 binary (magic RWCAP002, \
-`rewind import-failure --out-capsule`)";
+`rewind repro import --out-capsule`)";
 
 /// A capsule decoded by [`load_capsule_file`], tagged with the on-disk format it came from.
 #[derive(Clone, Debug, PartialEq)]

@@ -1,5 +1,5 @@
-//! Wave-3 unified CLI subcommand handlers (`unleash`, `bazel-wrap`, `install-maven`,
-//! `install-pytest`, `verify-config-cache`, `verify-ic`, `import-failure`, `classify-diff`).
+//! Wave-3 unified CLI subcommand handlers (`hunt`, `bazel-wrap`,
+//! `setup pytest`, `build verify config-cache`, `build verify ic`, `repro import`, `triage diff`).
 
 use crate::pointers::{attach_next_json, print_next_pointers, shell_quote_arg};
 use anyhow::{bail, Context, Result};
@@ -13,10 +13,9 @@ use rewind_core::classify_diff::{
     classify_failures_batch, parse_unified_diff, DiffClassification, DiffImpactVerdict,
     DiffSummary, TestCoverageProfile,
 };
-use rewind_core::import_failure::{import_from_file, import_from_log, ImportedFailure};
-use rewind_core::maven_runner::{
-    install_maven_always_on, maven_install_status, uninstall_maven_always_on, MavenInstallConfig,
-    MavenInstallResult, MavenInstallStatus, DEFAULT_MAVEN_EXTENSION_VERSION,
+use rewind_core::import_failure::{
+    detect_ci_log_format, import_from_file, import_from_junit_xml, import_from_log, CiLogFormat,
+    ImportedFailure,
 };
 use rewind_core::verify_config_cache::{
     verify_config_cache, ConfigCacheProblemsMode, VerifyConfigCacheConfig, VerifyConfigCacheReport,
@@ -355,85 +354,8 @@ fn render_bazel_wrap_lines(report: &BazelWrapReport) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// 3. install-maven
+// 3. setup pytest
 // ---------------------------------------------------------------------------
-
-/// CLI arguments for `rewind install-maven`.
-#[derive(Clone, Debug, Args)]
-pub struct InstallMavenArgs {
-    /// Maven project root directory containing `pom.xml`.
-    #[arg(long, default_value = ".", value_name = "PATH")]
-    pub dir: PathBuf,
-
-    /// Configure always-on failure-only profiling in `.mvn/extensions.xml` and `.mvn/jvm.config`.
-    /// Requires `pom.xml` and the `dev.rewind:rewind-maven-extension` jar in the local Maven
-    /// repository; that extension is not shipped with this release, so this refuses (exit 1,
-    /// nothing written) unless you have the jar. Without any operation flag, install-maven only
-    /// prints the status and exits 2. Mutually exclusive with `--uninstall` and `--status`.
-    #[arg(long)]
-    pub always_on: bool,
-
-    /// Remove Rewind's managed entries from `.mvn/extensions.xml` and `.mvn/jvm.config`.
-    /// Mutually exclusive with `--always-on` and `--status`.
-    #[arg(long, conflicts_with = "always_on")]
-    pub uninstall: bool,
-
-    /// Read-only: inspect whether always-on Maven profiling is configured (`installed`) and whether
-    /// the extension resolves from the local Maven repository (`resolvable`); always exits 0.
-    /// Mutually exclusive with `--always-on` and `--uninstall`.
-    #[arg(long, conflicts_with_all = ["always_on", "uninstall"])]
-    pub status: bool,
-
-    /// Profiling tier (`tier0`, `tier1`, `tier2`); install only.
-    #[arg(long, default_value = "tier0", value_name = "TIER", conflicts_with_all = ["uninstall", "status"])]
-    pub profile_tier: String,
-
-    /// Explicit path to `rewind-agent-all.jar`; install only.
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["uninstall", "status"])]
-    pub agent_jar: Option<PathBuf>,
-
-    /// Version of `dev.rewind:rewind-maven-extension` to configure; install only.
-    #[arg(long, default_value = DEFAULT_MAVEN_EXTENSION_VERSION, value_name = "VER", conflicts_with_all = ["uninstall", "status"])]
-    pub extension_version: String,
-
-    /// Emit machine-readable JSON including `"next"` pointers.
-    #[arg(long)]
-    pub json: bool,
-}
-
-fn format_maven_status_lines(status: &MavenInstallStatus) -> Vec<String> {
-    vec![
-        format!(
-            "install-maven: installed={} resolvable={} extensions_xml={} jvm_config={} tier={} version={}",
-            status.installed,
-            status.resolvable,
-            status.extensions_xml_configured,
-            status.jvm_config_configured,
-            status.profile_tier.as_deref().unwrap_or("none"),
-            status.extension_version.as_deref().unwrap_or("none")
-        ),
-        format!("  extensions.xml: {}", status.extensions_xml_path.display()),
-        format!("  jvm.config: {}", status.jvm_config_path.display()),
-    ]
-    .into_iter()
-    .chain(status.warnings.iter().map(|w| format!("  warning: {w}")))
-    .collect()
-}
-
-fn format_maven_result_lines(res: &MavenInstallResult) -> Vec<String> {
-    let mut lines = vec![format!(
-        "install-maven: action={} installed={} tier={} modified_files={}",
-        res.action,
-        res.status.installed,
-        res.status.profile_tier.as_deref().unwrap_or("none"),
-        res.modified_files.len()
-    )];
-    lines.extend(format_maven_status_lines(&res.status).into_iter().skip(1));
-    for path in &res.modified_files {
-        lines.push(format!("  modified: {}", path.display()));
-    }
-    lines
-}
 
 /// Rejects more than one of `--always-on`, `--uninstall`, `--status` (clap enforces this on the
 /// command line; this guards direct callers).
@@ -444,77 +366,7 @@ fn ensure_single_installer_op(always_on: bool, uninstall: bool, status: bool) ->
     Ok(())
 }
 
-/// CLI handler for `rewind install-maven`.
-pub fn handle_install_maven(args: &InstallMavenArgs) -> Result<i32> {
-    ensure_single_installer_op(args.always_on, args.uninstall, args.status)?;
-
-    let dir_arg = shell_quote_arg(&args.dir.to_string_lossy());
-    let next = if args.uninstall {
-        vec![format!("rewind install-maven --dir {dir_arg} --status")]
-    } else {
-        vec![
-            format!("rewind install-maven --dir {dir_arg} --status"),
-            format!("rewind repro --last --dir {dir_arg}"),
-            format!("rewind install-maven --dir {dir_arg} --uninstall"),
-        ]
-    };
-
-    let bare = !args.always_on && !args.uninstall && !args.status;
-    if args.status || bare {
-        let status = maven_install_status(&args.dir)?;
-        let status_next = if status.extensions_xml_configured && !status.resolvable {
-            vec![format!("rewind install-maven --dir {dir_arg} --uninstall")]
-        } else if status.installed {
-            vec![
-                format!("rewind repro --last --dir {dir_arg}"),
-                format!("rewind install-maven --dir {dir_arg} --uninstall"),
-            ]
-        } else {
-            vec![format!("rewind install-maven --dir {dir_arg} --always-on")]
-        };
-        if args.json {
-            emit_json_with_next(serde_json::to_value(&status)?, status_next)?;
-        } else {
-            emit_text_with_next(&format_maven_status_lines(&status), &status_next)?;
-        }
-        if bare {
-            // Never mutate `.mvn/` without an explicit `--always-on`.
-            eprintln!(
-                "install-maven: no action requested; pass --always-on, --status, or --uninstall (nothing was changed)"
-            );
-            return Ok(2);
-        }
-        return Ok(0);
-    }
-
-    let result = if args.uninstall {
-        uninstall_maven_always_on(&args.dir)?
-    } else {
-        let cfg = MavenInstallConfig {
-            project_dir: args.dir.clone(),
-            agent_jar: args.agent_jar.clone(),
-            profile_tier: args.profile_tier.clone(),
-            extension_version: args.extension_version.clone(),
-            always_on: true,
-            ..MavenInstallConfig::default()
-        };
-        install_maven_always_on(&cfg)?
-    };
-
-    if args.json {
-        emit_json_with_next(serde_json::to_value(&result)?, next)?;
-    } else {
-        emit_text_with_next(&format_maven_result_lines(&result), &next)?;
-    }
-
-    Ok(0)
-}
-
-// ---------------------------------------------------------------------------
-// 4. install-pytest
-// ---------------------------------------------------------------------------
-
-/// CLI arguments for `rewind install-pytest`.
+/// CLI arguments for `rewind setup pytest`.
 #[derive(Clone, Debug, Args)]
 pub struct InstallPytestArgs {
     /// Python project root directory.
@@ -828,14 +680,14 @@ fn format_pytest_result_lines(res: &PytestInstallResult) -> Vec<String> {
     lines
 }
 
-/// CLI handler for `rewind install-pytest`.
+/// CLI handler for `rewind setup pytest`.
 pub fn handle_install_pytest(args: &InstallPytestArgs) -> Result<i32> {
     ensure_single_installer_op(args.always_on, args.uninstall, args.status)?;
 
     let dir_arg = shell_quote_arg(&args.dir.to_string_lossy());
-    let status_cmd = format!("rewind install-pytest --dir {dir_arg} --status");
+    let status_cmd = format!("rewind setup pytest --dir {dir_arg} --status");
     let check_cmd = "rewind check --runtime python -- <TEST_TARGET>".to_string();
-    let uninstall_cmd = format!("rewind install-pytest --dir {dir_arg} --uninstall");
+    let uninstall_cmd = format!("rewind setup pytest --dir {dir_arg} --uninstall");
     let next = if args.uninstall {
         vec![status_cmd]
     } else {
@@ -847,7 +699,7 @@ pub fn handle_install_pytest(args: &InstallPytestArgs) -> Result<i32> {
         let next = if status.installed {
             vec![check_cmd, uninstall_cmd]
         } else {
-            vec![format!("rewind install-pytest --dir {dir_arg} --always-on")]
+            vec![format!("rewind setup pytest --dir {dir_arg} --always-on")]
         };
         if args.json {
             emit_json_with_next(serde_json::to_value(&status)?, next)?;
@@ -992,13 +844,10 @@ pub fn handle_verify_config_cache(args: &VerifyConfigCacheArgs) -> Result<i32> {
     let report = verify_config_cache(&cfg)?;
 
     let dir_arg = shell_quote_arg(&args.dir.to_string_lossy());
-    let mut next = vec![
-        format!("rewind audit-bytecode --project-dir {dir_arg} --gradle"),
-        format!("rewind suggest-task-annotations --dir {dir_arg}"),
-    ];
+    let mut next = vec![format!("rewind hunt bytecode --project-dir {dir_arg} --gradle")];
     if !args.rerun_tasks && report.skipped_tasks.is_some_and(|s| s > 0) {
         // Skipped tasks never ran their actions: check their execution-time problems too.
-        let mut rerun = format!("rewind verify-config-cache --dir {dir_arg} --rerun-tasks");
+        let mut rerun = format!("rewind build verify config-cache --dir {dir_arg} --rerun-tasks");
         for ga in &args.gradle_args {
             rerun.push_str(&format!(" --gradle-arg={}", shell_quote_arg(ga)));
         }
@@ -1116,8 +965,8 @@ pub fn handle_verify_ic(args: &VerifyIcArgs) -> Result<i32> {
 
     let dir_arg = shell_quote_arg(&args.dir.to_string_lossy());
     let next = vec![
-        format!("rewind verify-cache --dir {dir_arg}"),
-        format!("rewind audit-bytecode --project-dir {dir_arg} --gradle"),
+        format!("rewind build verify cache --dir {dir_arg}"),
+        format!("rewind hunt bytecode --project-dir {dir_arg} --gradle"),
     ];
 
     if args.json {
@@ -1176,10 +1025,155 @@ pub struct ImportFailureArgs {
     pub json: bool,
 }
 
-/// Only commands that run as printed: `repro` for a JVM (or unknown, with a marked
-/// `--target` placeholder) anchor, `check` for a known JVM/pytest test id.
-fn build_import_failure_next(
+pub(crate) fn format_flake_axis_display(axis: Option<FlakeAxis>) -> &'static str {
+    match axis {
+        None => "none",
+        Some(FlakeAxis::TestOrderPollution) => "test_order_pollution",
+        Some(FlakeAxis::BrittleTest) => "brittle_test",
+        Some(FlakeAxis::CollectionHashOrder) => "collection_hash_order",
+        Some(FlakeAxis::UnseededRandomness) => "unseeded_randomness",
+        Some(FlakeAxis::StatisticalHypothesis) => "statistical_hypothesis",
+        Some(FlakeAxis::TimeOrDeadlineMargin) => "time_or_deadline_margin",
+        Some(FlakeAxis::ThreadOrAsyncScheduleRace) => "thread_or_async_schedule_race",
+        Some(FlakeAxis::JmmMemoryVisibility) => "jmm_memory_visibility",
+        Some(FlakeAxis::ExternalIoOrNetworkFault) => "external_io_or_network_fault",
+    }
+}
+
+fn is_import_framework_frame(cls: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "org.junit.",
+        "junit.",
+        "org.opentest4j.",
+        "java.",
+        "javax.",
+        "jdk.",
+        "sun.",
+        "org.gradle.",
+        "worker.org.gradle.",
+        "org.assertj.",
+        "org.hamcrest.",
+        "org.mockito.",
+    ];
+    PREFIXES.iter().any(|p| cls.starts_with(p))
+}
+
+fn recover_fqcn_target_from_frames(target_id: &str, stack_frames: &[String]) -> Option<String> {
+    let (cls, method) = target_id.split_once('#')?;
+    if cls.is_empty() || method.is_empty() || cls.starts_with(':') || cls.contains('.') {
+        return None;
+    }
+    let dot_suffix = format!(".{cls}");
+    let dollar_suffix = format!("${cls}");
+    for frame in stack_frames {
+        let frame = frame.trim();
+        let frame = frame
+            .strip_prefix("at ")
+            .map(str::trim_start)
+            .unwrap_or(frame);
+        let before_paren = frame.split('(').next().unwrap_or(frame).trim();
+        let clean = before_paren
+            .split_once("//")
+            .or_else(|| before_paren.split_once('/'))
+            .map(|(_, after)| after)
+            .unwrap_or(before_paren);
+        let Some((frame_cls, _frame_method)) = clean.rsplit_once('.') else {
+            continue;
+        };
+        if is_import_framework_frame(frame_cls) {
+            continue;
+        }
+        if frame_cls.ends_with(&dot_suffix) || frame_cls.ends_with(&dollar_suffix) {
+            return Some(format!("{frame_cls}#{method}"));
+        }
+    }
+    None
+}
+
+fn normalize_volatile_assertion_text(s: &str) -> Option<String> {
+    let lower = s.to_ascii_lowercase();
+    let has_expected_was = (lower.contains("expected:") && lower.contains("but was:"))
+        || (lower.contains("expected ") && lower.contains("but was "))
+        || (lower.contains("expected ") && lower.contains("actual "));
+    if has_expected_was {
+        if let Some(idx) = lower.find("expected") {
+            let tail = &s[idx..];
+            if tail.bytes().any(|b| b.is_ascii_digit()) {
+                let prefix = s[..idx]
+                    .trim()
+                    .trim_end_matches(|c: char| c == ':' || c == '-' || c.is_whitespace());
+                if prefix.is_empty() {
+                    return None;
+                }
+                return Some(prefix.to_string());
+            }
+        }
+    }
+    Some(s.to_string())
+}
+
+pub(crate) fn sanitize_imported_failure(item: &mut ImportedFailure) {
+    if let Some(fqcn) = recover_fqcn_target_from_frames(
+        &item.capsule.failure_anchor.target_id,
+        &item.capsule.failure_anchor.stack_frames,
+    ) {
+        item.capsule.failure_anchor.target_id = fqcn;
+    }
+
+    for flag in &mut item.recommended_flags {
+        if flag == "--queue-delay" {
+            *flag = "--queue-delay-max-ms".to_string();
+        }
+    }
+
+    if item.detected_format == CiLogFormat::JunitXml
+        && item.inferred_axis == Some(FlakeAxis::TestOrderPollution)
+        && item.recommended_flags == ["--test-order-seed", "1"]
+    {
+        let summary_lower = item.summary.to_ascii_lowercase();
+        let msg_lower = item.capsule.failure_anchor.message.to_ascii_lowercase();
+        let mentions_order = summary_lower.contains("order")
+            || summary_lower.contains("pollut")
+            || summary_lower.contains("leak")
+            || msg_lower.contains("order")
+            || msg_lower.contains("pollut")
+            || msg_lower.contains("leak")
+            || item.expected_signature.assertion_contains.iter().any(|a| {
+                let al = a.to_ascii_lowercase();
+                al.contains("order") || al.contains("pollut") || al.contains("leak")
+            });
+        if !mentions_order {
+            item.inferred_axis = None;
+            item.recommended_flags.clear();
+        }
+    }
+
+    let exc = item.expected_signature.exception_type.as_deref();
+    let mut normalized_assertions = Vec::new();
+    for entry in std::mem::take(&mut item.expected_signature.assertion_contains) {
+        if let Some(norm) = normalize_volatile_assertion_text(&entry) {
+            let is_bare_exc = exc.is_some_and(|e| {
+                e == norm || e.rsplit('.').next().is_some_and(|short| short == norm)
+            });
+            if !is_bare_exc && !normalized_assertions.contains(&norm) {
+                normalized_assertions.push(norm);
+            }
+        }
+    }
+    item.expected_signature.assertion_contains = normalized_assertions;
+
+    let target_trimmed = item.capsule.failure_anchor.target_id.trim();
+    if target_trimmed.is_empty() || target_trimmed == "unknown_target" {
+        item.recommended_flags.clear();
+    }
+}
+
+/// Only commands that run as printed: `repro` for a JVM (or unknown with `--out-capsule`,
+/// carrying a marked `--target` placeholder) anchor, `check` for a known JVM/pytest test id,
+/// or `build diagnose` / `build check` for Gradle task failures.
+pub(crate) fn build_import_failure_next(
     selected: Option<&ImportedFailure>,
+    input_path: Option<&Path>,
     capsule_path: Option<&Path>,
     signature_path: Option<&Path>,
 ) -> Vec<String> {
@@ -1187,11 +1181,33 @@ fn build_import_failure_next(
     let Some(item) = selected else {
         return next;
     };
-    let target = item.capsule.failure_anchor.target_id.trim();
-    let target = (!target.is_empty()
-        && target != "unknown_target"
-        && crate::repro_cmd::v2::validate_target(target).is_ok())
-    .then_some(target);
+    let raw_target = item.capsule.failure_anchor.target_id.trim();
+    if raw_target.starts_with(':') {
+        if let Some(inp) = input_path {
+            push_unique_next(
+                &mut next,
+                format!(
+                    "rewind build diagnose --log {}",
+                    shell_quote_arg(&inp.to_string_lossy())
+                ),
+            );
+        } else {
+            push_unique_next(&mut next, "rewind build diagnose --dir .".to_string());
+        }
+        let leaf_task = raw_target.rsplit(':').next().unwrap_or(raw_target);
+        if !leaf_task.starts_with("compile") {
+            push_unique_next(
+                &mut next,
+                format!("rewind build check --seeds 10 -- {}", shell_quote_arg(raw_target)),
+            );
+        }
+        return next;
+    }
+
+    let target = (!raw_target.is_empty()
+        && raw_target != "unknown_target"
+        && crate::repro_cmd::v2::validate_target(raw_target).is_ok())
+    .then_some(raw_target);
     let is_python = target.is_some_and(crate::repro_cmd::v2::is_pytest_target);
     let is_jvm = target.is_some_and(crate::repro_cmd::v2::is_jvm_test_target);
     if let Some(cap) = capsule_path {
@@ -1222,7 +1238,7 @@ fn build_import_failure_next(
     next
 }
 
-fn render_import_failure_lines(
+pub(crate) fn render_import_failure_lines(
     imported: &[ImportedFailure],
     capsule_path: Option<&Path>,
     signature_path: Option<&Path>,
@@ -1231,14 +1247,14 @@ fn render_import_failure_lines(
     let mut lines = vec![format!("import-failure: count={}", imported.len())];
     for (idx, item) in imported.iter().enumerate() {
         lines.push(format!(
-            "  [{idx}] format={} target={} axis={:?} flags=[{}]",
+            "  [{idx}] format={} target={} axis={} flags=[{}]",
             item.detected_format,
             if item.capsule.failure_anchor.target_id.is_empty() {
                 "unknown"
             } else {
                 item.capsule.failure_anchor.target_id.as_str()
             },
-            item.inferred_axis,
+            format_flake_axis_display(item.inferred_axis),
             item.recommended_flags.join(" ")
         ));
         if !item.summary.is_empty() {
@@ -1257,22 +1273,24 @@ fn render_import_failure_lines(
     lines
 }
 
-/// CLI handler for `rewind import-failure`.
+/// CLI handler for `rewind repro import` (formerly `import-failure`).
 pub fn handle_import_failure(args: &ImportFailureArgs) -> Result<i32> {
-    let imported: Vec<ImportedFailure> = match (&args.input, &args.log) {
-        (Some(_), Some(_)) => bail!("import-failure takes --input <PATH> or --log <TEXT>, not both"),
+    let mut imported: Vec<ImportedFailure> = match (&args.input, &args.log) {
+        (Some(_), Some(_)) => bail!("repro import takes --input <PATH> or --log <TEXT>, not both"),
         (Some(path), None) => import_from_file(path)?,
         (None, Some(text)) => {
-            if rewind_core::import_failure::detect_ci_log_format(text)
-                == rewind_core::import_failure::CiLogFormat::JunitXml
-            {
-                rewind_core::import_failure::import_from_junit_xml(text)?
+            if detect_ci_log_format(text) == CiLogFormat::JunitXml {
+                import_from_junit_xml(text)?
             } else {
                 vec![import_from_log(text)?]
             }
         }
-        (None, None) => bail!("import-failure requires either --input <PATH> or --log <TEXT>"),
+        (None, None) => bail!("repro import requires either --input <PATH> or --log <TEXT>"),
     };
+
+    for item in &mut imported {
+        sanitize_imported_failure(item);
+    }
 
     let selected_index = match args.select.as_deref().map(str::trim) {
         None => 0,
@@ -1355,6 +1373,7 @@ pub fn handle_import_failure(args: &ImportFailureArgs) -> Result<i32> {
 
     let next = build_import_failure_next(
         imported.get(selected_index),
+        args.input.as_deref(),
         capsule_path.as_deref(),
         signature_path.as_deref(),
     );
@@ -1463,7 +1482,7 @@ fn load_diff_text(args: &ClassifyDiffArgs) -> Result<String> {
         }
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
-    bail!("classify-diff requires --diff <PATH>, --diff-text <TEXT>, or --git-range <RANGE>");
+    bail!("triage diff requires --diff <PATH>, --diff-text <TEXT>, or --git-range <RANGE>");
 }
 
 fn parse_flake_axis_arg(raw: Option<&str>) -> Result<Option<FlakeAxis>> {
@@ -1763,105 +1782,8 @@ print("ok")
     }
 
     #[test]
-    fn install_maven_install_status_and_uninstall_on_minimal_pom() {
-        let tmp = tempdir().expect("tempdir");
-        let root = tmp.path();
-        fs::write(
-            root.join("pom.xml"),
-            "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>demo</artifactId><version>1.0.0</version></project>\n",
-        )
-        .expect("write pom.xml");
-        // Point Maven (and therefore Rewind's resolution check) at an isolated local repository.
-        let repo = tempdir().expect("repo tempdir");
-        fs::create_dir_all(root.join(".mvn")).expect("mkdir .mvn");
-        fs::write(
-            root.join(".mvn/maven.config"),
-            format!("-Dmaven.repo.local={}\n", repo.path().display()),
-        )
-        .expect("write maven.config");
-
-        let install_args = InstallMavenArgs {
-            dir: root.to_path_buf(),
-            always_on: true,
-            uninstall: false,
-            status: false,
-            profile_tier: "tier0".to_string(),
-            agent_jar: None,
-            extension_version: DEFAULT_MAVEN_EXTENSION_VERSION.to_string(),
-            json: true,
-        };
-        // The extension is not in the repository: refuse and write nothing.
-        let err = handle_install_maven(&install_args).expect_err("unresolvable extension");
-        assert!(format!("{err:#}").contains("not shipped with this release"));
-        assert!(!root.join(".mvn/extensions.xml").exists());
-        assert!(!root.join(".mvn/jvm.config").exists());
-
-        // A bare invocation never mutates `.mvn/`.
-        let bare_args = InstallMavenArgs {
-            always_on: false,
-            json: false,
-            ..install_args.clone()
-        };
-        assert_eq!(handle_install_maven(&bare_args).expect("bare install-maven"), 2);
-        assert!(!root.join(".mvn/extensions.xml").exists());
-
-        let jar = rewind_core::maven_runner::maven_artifact_jar_path(
-            repo.path(),
-            "dev.rewind",
-            "rewind-maven-extension",
-            DEFAULT_MAVEN_EXTENSION_VERSION,
-        );
-        fs::create_dir_all(jar.parent().unwrap()).expect("mkdir repo path");
-        fs::write(&jar, b"PK\x05\x06").expect("write fake extension jar");
-        assert_eq!(handle_install_maven(&install_args).expect("install maven"), 0);
-
-        let st_installed = maven_install_status(root).expect("maven status");
-        assert!(st_installed.resolvable);
-        assert!(st_installed.installed);
-        assert!(st_installed.extensions_xml_configured);
-        assert!(st_installed.jvm_config_configured);
-
-        let status_args = InstallMavenArgs {
-            dir: root.to_path_buf(),
-            always_on: false,
-            uninstall: false,
-            status: true,
-            profile_tier: "tier0".to_string(),
-            agent_jar: None,
-            extension_version: DEFAULT_MAVEN_EXTENSION_VERSION.to_string(),
-            json: false,
-        };
-        assert_eq!(handle_install_maven(&status_args).expect("status maven"), 0);
-
-        let uninstall_args = InstallMavenArgs {
-            dir: root.to_path_buf(),
-            always_on: false,
-            uninstall: true,
-            status: false,
-            profile_tier: "tier0".to_string(),
-            agent_jar: None,
-            extension_version: DEFAULT_MAVEN_EXTENSION_VERSION.to_string(),
-            json: true,
-        };
-        assert_eq!(
-            handle_install_maven(&uninstall_args).expect("uninstall maven"),
-            0
-        );
-
-        let st_uninstalled = maven_install_status(root).expect("maven status after uninstall");
-        assert!(!st_uninstalled.installed);
-        assert!(!st_uninstalled.extensions_xml_configured);
-        assert!(!st_uninstalled.jvm_config_configured);
-    }
-
-    #[test]
-    fn install_maven_and_pytest_cli_reject_conflicting_operations() {
+    fn install_pytest_cli_rejects_conflicting_operations() {
         use clap::Parser;
-        #[derive(Parser, Debug)]
-        struct MavenCli {
-            #[command(flatten)]
-            args: InstallMavenArgs,
-        }
         #[derive(Parser, Debug)]
         struct PytestCli {
             #[command(flatten)]
@@ -1874,17 +1796,15 @@ print("ok")
             &["x", "--status", "--profile-tier", "tier1"],
         ];
         for argv in bad {
-            for err in [
-                MavenCli::try_parse_from(argv).unwrap_err(),
-                PytestCli::try_parse_from(argv).unwrap_err(),
-            ] {
-                assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{argv:?}");
-                assert_eq!(err.exit_code(), 2);
-            }
+            let err = PytestCli::try_parse_from(argv).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{argv:?}");
+            assert_eq!(err.exit_code(), 2);
         }
-        assert!(MavenCli::try_parse_from(["x", "--uninstall", "--agent-jar", "a.jar"]).is_err());
-        for ok in [&["x", "--status", "--json"][..], &["x", "--always-on", "--profile-tier", "tier1"], &["x", "--uninstall"]] {
-            MavenCli::try_parse_from(ok).unwrap_or_else(|e| panic!("maven {ok:?}: {e}"));
+        for ok in [
+            &["x", "--status", "--json"][..],
+            &["x", "--always-on", "--profile-tier", "tier1"],
+            &["x", "--uninstall"],
+        ] {
             PytestCli::try_parse_from(ok).unwrap_or_else(|e| panic!("pytest {ok:?}: {e}"));
         }
 
@@ -1956,8 +1876,9 @@ https://gradle.com/s/abcdef123456";
         let cap = Path::new("/tmp/out dir/v2.bin");
         let sig = Path::new("/tmp/sig.json");
         let next_for = |log: &str| {
-            let item = import_from_log(log).unwrap();
-            let next = build_import_failure_next(Some(&item), Some(cap), Some(sig));
+            let mut item = import_from_log(log).unwrap();
+            sanitize_imported_failure(&mut item);
+            let next = build_import_failure_next(Some(&item), None, Some(cap), Some(sig));
             crate::repro_cmd::v2::assert_next_commands_parse(&next);
             next
         };

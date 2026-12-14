@@ -492,13 +492,13 @@ mod tests {
                 label: "Race signature".to_string(),
                 matched_text: "AssertionError: race".to_string(),
                 remediation: "Run rewind check".to_string(),
-                next_commands: vec!["rewind where fail0001".to_string()],
+                next_commands: vec!["rewind inspect where fail0001".to_string()],
                 source: "fail0001:stderr.log".to_string(),
             }],
             recommended_verify_seeds: 299,
             diagnostics: vec!["concurrent overlap starting at step 3".to_string()],
             next_commands: vec![
-                "rewind where fail0001".to_string(),
+                "rewind inspect where fail0001".to_string(),
                 "rewind check --all-deterministic --seeds 50 -- tests/test_race.py::test_buggy"
                     .to_string(),
             ],
@@ -533,7 +533,7 @@ mod tests {
         assert_eq!(val["recommendedVerifySeeds"], 299);
         let next = val["next"].as_array().unwrap();
         assert_eq!(next.len(), 2);
-        assert_eq!(next[0], "rewind where fail0001");
+        assert_eq!(next[0], "rewind inspect where fail0001");
     }
 
     #[test]

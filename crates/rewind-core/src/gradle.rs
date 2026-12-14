@@ -775,7 +775,7 @@ fn not_verified_diagnosis(
     let head = format!(
         "No task-order permutation was verified: {passed}/{total_seeds} seeds passed and {failed} failed, but no seed wrote build/reports/rewind/task-order.txt (unique_task_orders=0)."
     );
-    let how = "Supply the plugin with `--init-script <rewind-init.gradle.kts>`, install one with `rewind install-gradle --dir <dir>` and pass `<dir>/gradle/rewind-init.gradle.kts`, or apply the `dev.rewind.jvm` plugin in the build.";
+    let how = "Supply the plugin with `--init-script <rewind-init.gradle.kts>`, install one with `rewind setup gradle --dir <dir>` and pass `<dir>/gradle/rewind-init.gradle.kts`, or apply the `dev.rewind.jvm` plugin in the build.";
     match provision {
         PluginProvision::Build => format!(
             "{head} The build applies dev.rewind.jvm, yet it recorded no task: check that the requested tasks actually executed and that the applied plugin version honours -Prewind.taskOrderSeed."
@@ -1549,7 +1549,7 @@ pub(crate) fn resolve_jdk_env_for_snapshot(
             .jdk_version
             .map_or_else(|| "21".to_string(), |v| v.to_string());
         anyhow::anyhow!(
-            "cached JDK not found in '{}' for vendor={}, version={}, os={}, arch={}; run `rewind jdk-fetch --vendor {} --version {}` first",
+            "cached JDK not found in '{}' for vendor={}, version={}, os={}, arch={}; run `rewind setup jdk --vendor {} --version {}` first",
             toolchains_root.display(),
             snapshot.jdk_vendor.as_deref().unwrap_or("any"),
             snapshot
@@ -2343,7 +2343,7 @@ fn run_gradle_check_build_with_roots(
                 } else {
                     let control_excerpt = short_excerpt(&control.error_excerpt);
                     report.diagnosis = format!(
-                        "All {} seeds failed and a control run without the rewind init script and without -Prewind.* properties failed too (exit {}): the failure is independent of task order. Run `rewind diagnose` to see why the build fails. Control error: {}",
+                        "All {} seeds failed and a control run without the rewind init script and without -Prewind.* properties failed too (exit {}): the failure is independent of task order. Run `rewind build diagnose` to see why the build fails. Control error: {}",
                         report.total_seeds,
                         control.exit_code,
                         if control_excerpt.is_empty() { "(no output)" } else { control_excerpt.as_str() }
@@ -3115,7 +3115,7 @@ fn build_diagnosis(
 
     if passed == 0 {
         return format!(
-            "All {total_seeds} task-order seeds failed (no passing seed to compare ordering against){}. Run `rewind diagnose` to see why the build fails.",
+            "All {total_seeds} task-order seeds failed (no passing seed to compare ordering against){}. Run `rewind build diagnose` to see why the build fails.",
             if had_task_order {
                 ""
             } else {
@@ -7933,7 +7933,7 @@ exit 0
         assert_eq!(report.status, CheckBuildStatus::AllFailed);
         assert_eq!(report.control_run.as_ref().unwrap().exit_code, 1);
         assert!(report.diagnosis.contains("independent of task order"));
-        assert!(report.diagnosis.contains("rewind diagnose"));
+        assert!(report.diagnosis.contains("rewind build diagnose"));
         assert!(report.diagnosis.contains("compilation failed"));
 
         // No injection: no control run.
@@ -9796,8 +9796,8 @@ fi
             .unwrap_err()
             .to_string();
         assert!(
-            missing_err.contains("rewind jdk-fetch"),
-            "expected rewind jdk-fetch hint, got: {missing_err}"
+            missing_err.contains("rewind setup jdk"),
+            "expected rewind setup jdk hint, got: {missing_err}"
         );
 
         // 4. Present cached JDK injects JAVA_HOME + prepends bin to PATH.

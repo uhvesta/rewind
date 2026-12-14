@@ -1,4 +1,4 @@
-//! `rewind snapshot-doctor` CLI handler and capability report formatting.
+//! `rewind setup doctor` CLI handler and capability report formatting.
 
 use crate::pointers::{attach_next_json, print_next_pointers};
 use anyhow::Result;
@@ -12,7 +12,7 @@ use rewind_core::snapshot::{
 use std::io::Write;
 use std::path::Path;
 
-/// CLI arguments for `rewind snapshot-doctor`.
+/// CLI arguments for `rewind setup doctor`.
 #[derive(Clone, Debug, Args)]
 pub struct SnapshotDoctorArgs {
     /// Lima/vfkit/Colima VM instance name to inspect or recommend on macOS.
@@ -155,7 +155,7 @@ pub fn write_snapshot_doctor_output(
     flush_ignoring_broken_pipe(out)
 }
 
-/// CLI handler for `rewind snapshot-doctor`.
+/// CLI handler for `rewind setup doctor`.
 pub fn handle_snapshot_doctor(args: &SnapshotDoctorArgs) -> Result<i32> {
     let toolchains_root = default_toolchains_root();
     let report = execute_snapshot_doctor_with(args, &HostCapabilityProber, &toolchains_root);
@@ -358,7 +358,7 @@ mod tests {
         let report = execute_snapshot_doctor_with(&args, &prober, dir.path());
         assert_eq!(report.recommended_snapshot_mode, SnapshotMode::Turbo);
         assert!(!report.diagnostics.is_empty());
-        // Install hints exist only for `check-build --vm-offline` on macOS; criu/vm are refused
+        // Install hints exist only for `build check --vm-offline` on macOS; criu/vm are refused
         // modes and never get install hints.
         assert_eq!(!report.next_commands.is_empty(), cfg!(target_os = "macos"));
         assert!(report

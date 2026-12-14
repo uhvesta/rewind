@@ -1184,7 +1184,7 @@ def verify_localization_and_where(
     first_failure: dict[str, Any],
     expected_file_substr: str,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Verify analysis decidingStep/decidingRange, location reference, and rewind where."""
+    """Verify analysis decidingStep/decidingRange, location reference, and rewind inspect where."""
     errors: list[str] = []
     meta: dict[str, Any] = {}
 
@@ -1231,6 +1231,7 @@ def verify_localization_and_where(
     if target_step is not None:
         cmd = [
             str(rewind_bin),
+            "inspect",
             "where",
             str(first_failure["runId"]),
             "--step",
@@ -1241,13 +1242,13 @@ def verify_localization_and_where(
         ]
         rc, where_data, _stdout, _stderr, parse_err = run_subprocess_json(cmd, cwd=cwd, timeout=60)
         if parse_err or where_data is None:
-            errors.append(f"rewind where failed: {parse_err}")
+            errors.append(f"rewind inspect where failed: {parse_err}")
         else:
             if rc != 0:
-                errors.append(f"rewind where exited {rc} (expected 0)")
+                errors.append(f"rewind inspect where exited {rc} (expected 0)")
             if where_data.get("step") != target_step:
                 errors.append(
-                    f"rewind where returned step={where_data.get('step')!r}, expected {target_step}"
+                    f"rewind inspect where returned step={where_data.get('step')!r}, expected {target_step}"
                 )
             meta["whereStep"] = where_data.get("step")
 

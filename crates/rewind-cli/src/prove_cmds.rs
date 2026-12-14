@@ -1,4 +1,4 @@
-//! Counterfactual causal proof (`rewind prove`, `rewind prove-build`) CLI handlers.
+//! Counterfactual causal proof (`rewind prove`, `rewind prove build`) CLI handlers.
 
 use crate::commands::RuntimeChoice;
 use crate::pointers::{attach_next_json, print_next_pointers, shell_quote_arg, store_flag};
@@ -49,16 +49,16 @@ pub enum ProveModeArg {
 #[derive(Clone, Debug, Args)]
 pub struct ProvePythonArgs {
     /// Path to Python interpreter executable.
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(long, value_name = "PATH")]
     python: Option<PathBuf>,
     /// Path to Python virtual environment directory.
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(long, value_name = "PATH")]
     venv: Option<PathBuf>,
     /// Python test runner selection (`auto`, `pytest`, `unittest`, or `script`).
-    #[arg(long, global = true, value_enum, default_value_t = rewindpy_cli::project::RunnerMode::Auto)]
+    #[arg(long, value_enum, default_value_t = rewindpy_cli::project::RunnerMode::Auto)]
     runner: rewindpy_cli::project::RunnerMode,
     /// Preemption granularity for Python runs (`shared-op`, `line`, or `instruction`).
-    #[arg(long, global = true, value_enum)]
+    #[arg(long, value_enum)]
     preempt_on: Option<rewindpy_cli::project::PreemptOn>,
 }
 
@@ -77,7 +77,7 @@ impl ProvePythonArgs {
 #[derive(Clone, Debug, Args)]
 pub struct ProveArgs {
     /// Failing run ID to prove (or reference run ID when verifying a runtime proof).
-    #[arg(value_name = "RUN_ID", required_unless_present = "verify")]
+    #[arg(value_name = "RUN_ID")]
     pub run_id: Option<String>,
 
     /// Proof mode (`auto`, `schedule`, `perturbation`, or `env`).
@@ -157,7 +157,7 @@ pub struct ProveArgs {
     pub snapshot: SnapshotCliArgs,
 }
 
-/// CLI arguments for `rewind prove-build`.
+/// CLI arguments for `rewind prove build`.
 #[derive(Clone, Debug, Args)]
 pub struct ProveBuildArgs {
     /// Gradle project root directory containing `./gradlew`.
@@ -172,7 +172,7 @@ pub struct ProveBuildArgs {
     #[arg(long, value_delimiter = ',', value_name = "T1,T2,...")]
     pub failing_order: Option<Vec<String>>,
 
-    /// Base seed used when discovering task orders via `check-build`.
+    /// Base seed used when discovering task orders via `build check`.
     #[arg(long, value_name = "U64")]
     pub task_order_seed: Option<u64>,
 
@@ -452,11 +452,11 @@ fn normalize_task_order(order: &Option<Vec<String>>) -> Option<Vec<String>> {
 fn build_check_build_next(dir: &Path, tasks: &[String]) -> String {
     let dir_arg = shell_quote_arg(&dir.to_string_lossy());
     if tasks.is_empty() {
-        format!("rewind check-build --dir {dir_arg} --seeds 10")
+        format!("rewind build check --dir {dir_arg} --seeds 10")
     } else {
         let quoted_tasks: Vec<String> = tasks.iter().map(|t| shell_quote_arg(t)).collect();
         format!(
-            "rewind check-build --dir {dir_arg} --seeds 10 -- {}",
+            "rewind build check --dir {dir_arg} --seeds 10 -- {}",
             quoted_tasks.join(" ")
         )
     }
@@ -486,7 +486,7 @@ pub fn build_prove_next_pointers(
                 ));
             }
             next.push(format!(
-                "rewind why-failed --dir {}",
+                "rewind build diagnose --dir {}",
                 shell_quote_arg(&ev.project_dir)
             ));
         }
@@ -509,7 +509,7 @@ pub fn build_prove_next_pointers(
                 .or(proof.original_run_id.as_deref())
             {
                 next.push(format!(
-                    "rewind where {rid} --step {}{sflag}",
+                    "rewind inspect where {rid} --step {}{sflag}",
                     pivot.step
                 ));
             }
@@ -527,13 +527,13 @@ pub fn build_prove_next_pointers(
                 shell_quote_arg(target)
             ));
         } else {
-            next.push(format!("rewind ls{sflag}"));
+            next.push(format!("rewind inspect ls{sflag}"));
         }
     } else {
         if let Some(rid) = proof.original_run_id.as_deref() {
-            next.push(format!("rewind where {rid}{sflag}"));
+            next.push(format!("rewind inspect where {rid}{sflag}"));
         }
-        next.push(format!("rewind ls{sflag}"));
+        next.push(format!("rewind inspect ls{sflag}"));
     }
 
     next
@@ -599,7 +599,7 @@ fn build_prove_build_next_pointers(
         ));
     }
     let dir_arg = shell_quote_arg(&args.dir.to_string_lossy());
-    next.push(format!("rewind why-failed --dir {dir_arg}"));
+    next.push(format!("rewind build diagnose --dir {dir_arg}"));
 
     let tasks = if !args.tasks.is_empty() {
         args.tasks.as_slice()
@@ -944,7 +944,7 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
     let run_id = args
         .run_id
         .as_deref()
-        .context("RUN_ID is required unless --verify is provided")?;
+        .context("prove requires <RUN_ID> or --verify <PROOF_JSON>")?;
     let (store, rec, run_dir, _) = resolve_store_for_run(run_id, args.store.as_deref(), None)?;
     let existing = resolve_adapter_detailed(args.runtime, &rec, &args.jvm, &args.python.extra())?;
     let expected_sig = crate::commands::load_expected_signature(
@@ -1006,10 +1006,10 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
     })
 }
 
-/// Handle `rewind prove-build`.
+/// Handle `rewind prove build`.
 pub fn handle_prove_build(args: &ProveBuildArgs) -> Result<i32> {
     if args.max_probes < 1 {
-        bail!("prove-build requires --max-probes >= 1");
+        bail!("prove build requires --max-probes >= 1");
     }
 
     let cfg = ProveBuildConfig {
@@ -1219,7 +1219,7 @@ mod tests {
             next,
             vec![
                 "rewind prove --verify /tmp/proof.json --store /tmp/store",
-                "rewind where fail5678 --step 2 --store /tmp/store",
+                "rewind inspect where fail5678 --step 2 --store /tmp/store",
                 "rewind check --seeds 200 -- race.py::test_race",
             ]
         );
@@ -1236,8 +1236,8 @@ mod tests {
         assert_eq!(
             inc_next,
             vec![
-                "rewind where orig0001 --store /tmp/store",
-                "rewind ls --store /tmp/store",
+                "rewind inspect where orig0001 --store /tmp/store",
+                "rewind inspect ls --store /tmp/store",
             ]
         );
     }

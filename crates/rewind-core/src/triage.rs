@@ -468,7 +468,7 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
                 failure_summary(&r.record)
             ));
         }
-        push_unique(&mut next_commands, "rewind ls --status harness_error".to_string());
+        push_unique(&mut next_commands, "rewind inspect ls --status harness_error".to_string());
         let has_jvm = harness_runs
             .iter()
             .any(|r| r.record.runtime == RuntimeKind::Jvm);
@@ -625,15 +625,15 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
             .push("Brittle test fails alone but passes after a suite state setter".to_string());
     }
     let order_bisect_cmd = if !obs.suite_tests.is_empty() {
-        format!("rewind bisect-order -- {}", obs.suite_tests.join(" "))
+        format!("rewind bisect order -- {}", obs.suite_tests.join(" "))
     } else if let Some(suite) = &obs.suite_target {
         if suite != &obs.target {
-            format!("rewind bisect-order -- {suite} {}", obs.target)
+            format!("rewind bisect order -- {suite} {}", obs.target)
         } else {
-            format!("rewind bisect-order -- {suite}")
+            format!("rewind bisect order -- {suite}")
         }
     } else {
-        format!("rewind bisect-order -- {}", obs.target)
+        format!("rewind bisect order -- {}", obs.target)
     };
     let order_confirmed = brittle || isolated_pass_suite_fail || order_seed_disagreed;
     if !order_confirmed && (state_leak_matched || suite_failed_raw) {
@@ -667,7 +667,7 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
 
         push_unique(&mut next_commands, order_bisect_cmd);
         if let Some(fid) = &failing_run_id {
-            push_unique(&mut next_commands, format!("rewind where {fid}"));
+            push_unique(&mut next_commands, format!("rewind inspect where {fid}"));
         }
 
         return TriageReport {
@@ -721,7 +721,7 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
             for cmd in &sig.next_commands {
                 if !cmd.contains("--seeds")
                     && !cmd.contains("--all-deterministic")
-                    && !cmd.contains("sleep-sweep")
+                    && !cmd.contains("--sleep-sweep")
                     && !cmd.contains("rewind prove")
                 {
                     push_unique(&mut next_commands, cmd.clone());
@@ -737,7 +737,7 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
         }
         push_unique(
             &mut next_commands,
-            format!("rewind audit-blindspots -- {}", obs.target),
+            format!("rewind inspect why-no-repro --target {}", obs.target),
         );
 
         let summary = if let Some(first) = bind_collision_sigs.first() {
@@ -815,7 +815,7 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
 
         push_unique(
             &mut next_commands,
-            format!("rewind audit-blindspots -- {}", obs.target),
+            format!("rewind inspect why-no-repro --target {}", obs.target),
         );
         push_unique(
             &mut next_commands,
@@ -895,7 +895,7 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
 
         push_unique(
             &mut next_commands,
-            format!("rewind audit-blindspots -- {}", obs.target),
+            format!("rewind inspect why-no-repro --target {}", obs.target),
         );
         // `--preempt-on` is a Python-only (rewindpy) flag; never suggest it for a JVM target.
         let python = all_runs
@@ -1015,11 +1015,11 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
             format!("rewind check --seed-entropy -- {}", obs.target),
         );
         if let Some(fid) = &failing_run_id {
-            push_unique(&mut next_commands, format!("rewind where {fid}"));
+            push_unique(&mut next_commands, format!("rewind inspect where {fid}"));
         }
         push_unique(
             &mut next_commands,
-            format!("rewind why-failed --dir {}", obs.project_dir.display()),
+            format!("rewind build diagnose --dir {}", obs.project_dir.display()),
         );
 
         return TriageReport {
@@ -1078,7 +1078,7 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
 
             push_unique(
                 &mut next_commands,
-                format!("rewind where {}", fail_obs.record.run_id),
+                format!("rewind inspect where {}", fail_obs.record.run_id),
             );
             push_unique(
                 &mut next_commands,
@@ -1089,7 +1089,7 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
             );
             push_unique(
                 &mut next_commands,
-                format!("rewind sleep-sweep -- {}", obs.target),
+                format!("rewind check --sleep-sweep -- {}", obs.target),
             );
             push_unique(
                 &mut next_commands,
@@ -1129,13 +1129,13 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
 
         push_unique(
             &mut next_commands,
-            format!("rewind where {}", fail_obs.record.run_id),
+            format!("rewind inspect where {}", fail_obs.record.run_id),
         );
         let mut saw_classpath_audit = false;
         for sig in &signatures {
             if sig.id == "classpath_abi_linkage" {
                 for cmd in &sig.next_commands {
-                    if cmd.starts_with("rewind audit-classpath") {
+                    if cmd.starts_with("rewind build classpath") {
                         push_unique(&mut next_commands, cmd.clone());
                         saw_classpath_audit = true;
                     }
@@ -1149,7 +1149,7 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
         {
             push_unique(
                 &mut next_commands,
-                format!("rewind audit-classpath --dir {}", obs.project_dir.display()),
+                format!("rewind build classpath --dir {}", obs.project_dir.display()),
             );
         }
 
@@ -1192,7 +1192,7 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
     );
     push_unique(
         &mut next_commands,
-        format!("rewind sleep-sweep -- {}", obs.target),
+        format!("rewind check --sleep-sweep -- {}", obs.target),
     );
 
     TriageReport {
@@ -1615,8 +1615,8 @@ fi
             report
                 .next_commands
                 .first()
-                .is_some_and(|c| c.starts_with("rewind bisect-order")),
-            "expected rewind bisect-order first, got {:?}",
+                .is_some_and(|c| c.starts_with("rewind bisect order")),
+            "expected rewind bisect order first, got {:?}",
             report.next_commands
         );
         assert!(
@@ -1703,7 +1703,7 @@ exit 1
             assert!(report
                 .next_commands
                 .iter()
-                .any(|c| c.contains("rewind audit-blindspots")));
+                .any(|c| c.contains("rewind inspect why-no-repro")));
             assert!(report
                 .next_commands
                 .iter()
@@ -1783,7 +1783,7 @@ exit 2
         assert!(report
             .next_commands
             .iter()
-            .any(|c| c.contains("rewind ls --status harness_error")));
+            .any(|c| c.contains("rewind inspect ls --status harness_error")));
         assert!(report
             .next_commands
             .iter()
@@ -1838,7 +1838,7 @@ exit 2
         assert!(report_zero
             .next_commands
             .iter()
-            .any(|c| c.contains("rewind audit-blindspots")));
+            .any(|c| c.contains("rewind inspect why-no-repro")));
         assert!(report_zero
             .next_commands
             .iter()
@@ -2023,7 +2023,7 @@ exit 2
             report.next_commands.last().unwrap(),
             "rewind triage -- com.example.NopeTest#x"
         );
-        assert!(!report.next_commands.iter().any(|c| c.contains("audit-blindspots")
+        assert!(!report.next_commands.iter().any(|c| c.contains("why-no-repro")
             || c.contains("--fail-on-unmanaged")
             || c.contains("--preempt-on")));
     }
@@ -2046,7 +2046,7 @@ exit 2
         assert_ne!(report.category, TriageCategory::OrderDependency);
         assert!(!report.order_dependent);
         assert!(report.diagnostics.iter().any(|d| d.contains("state_leak")));
-        assert!(report.next_commands.iter().any(|c| c.starts_with("rewind bisect-order")));
+        assert!(report.next_commands.iter().any(|c| c.starts_with("rewind bisect order")));
     }
 
     #[test]
@@ -2139,7 +2139,7 @@ exit 0
         assert!(report
             .next_commands
             .iter()
-            .any(|c| c.contains(&format!("rewind sleep-sweep -- {target}"))));
+            .any(|c| c.contains(&format!("rewind check --sleep-sweep -- {target}"))));
         // Ephemeral passing probe run must be cleaned up.
         assert!(store.list_runs(None, None, 0).unwrap().is_empty());
     }
@@ -2306,7 +2306,7 @@ fi
         assert!(conc_report
             .next_commands
             .iter()
-            .any(|c| c == "rewind where run_conc_fail"));
+            .any(|c| c == "rewind inspect where run_conc_fail"));
         assert!(conc_report
             .next_commands
             .iter()
@@ -2314,7 +2314,7 @@ fi
         assert!(conc_report
             .next_commands
             .iter()
-            .any(|c| c.contains("rewind sleep-sweep")));
+            .any(|c| c.contains("rewind check --sleep-sweep")));
         assert!(conc_report
             .next_commands
             .iter()
@@ -2365,11 +2365,11 @@ fi
         assert!(det_report
             .next_commands
             .iter()
-            .any(|c| c == "rewind where run_det_fail"));
+            .any(|c| c == "rewind inspect where run_det_fail"));
         assert!(det_report
             .next_commands
             .iter()
-            .any(|c| c.contains("rewind audit-classpath")));
+            .any(|c| c.contains("rewind build classpath")));
     }
 
     #[test]
@@ -2674,7 +2674,7 @@ fi
             !report.next_commands.iter().any(|c| {
                 c.contains("rewind check --all-deterministic")
                     || c.contains("rewind check --seeds")
-                    || c.contains("rewind sleep-sweep")
+                    || c.contains("--sleep-sweep")
                     || c.contains("rewind prove")
             }),
             "statistical triage must suppress schedule seed-search recommendations: {:?}",
@@ -2704,7 +2704,7 @@ fi
         assert!(!offline.next_commands.iter().any(|c| {
             c.contains("rewind check --all-deterministic")
                 || c.contains("rewind check --seeds")
-                || c.contains("rewind sleep-sweep")
+                || c.contains("--sleep-sweep")
                 || c.contains("rewind prove")
         }));
     }
@@ -2753,7 +2753,7 @@ fi
         assert!(!report.next_commands.iter().any(|c| {
             c.contains("--seeds")
                 || c.contains("--all-deterministic")
-                || c.contains("sleep-sweep")
+                || c.contains("--sleep-sweep")
                 || c.contains("rewind prove")
         }));
 

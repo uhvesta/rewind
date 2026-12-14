@@ -295,7 +295,7 @@ fn build_bisect_parallel_next_pointers(
     let sflag = store_flag(store);
     if let Some(run_id) = report.failing_run_ids.first() {
         let mut next = vec![
-            format!("rewind where {run_id}{sflag}"),
+            format!("rewind inspect where {run_id}{sflag}"),
             format!("rewind replay {run_id}{sflag}"),
         ];
         if !report.minimal_set.is_empty() && report.status != "all_passed" {
@@ -317,11 +317,11 @@ fn build_bisect_parallel_next_pointers(
         next
     } else if let Some(ref run_id) = report.invalid_run_id {
         vec![
-            format!("rewind where {run_id}{sflag}"),
-            format!("rewind ls{sflag}"),
+            format!("rewind inspect where {run_id}{sflag}"),
+            format!("rewind inspect ls{sflag}"),
         ]
     } else {
-        vec![format!("rewind ls{sflag}")]
+        vec![format!("rewind inspect ls{sflag}")]
     }
 }
 
@@ -695,8 +695,8 @@ mod tests {
         assert_eq!(
             next,
             vec![
-                "rewind where run_invalid_par_7".to_string(),
-                "rewind ls".to_string(),
+                "rewind inspect where run_invalid_par_7".to_string(),
+                "rewind inspect ls".to_string(),
             ]
         );
 
@@ -709,6 +709,6 @@ mod tests {
         let text = String::from_utf8(buf).unwrap();
         assert!(text.contains("status=inconclusive"));
         assert!(text.contains("invalid probe: outcome=target_not_reached run=run_invalid_par_7"));
-        assert!(text.contains("next: rewind where run_invalid_par_7"));
+        assert!(text.contains("next: rewind inspect where run_invalid_par_7"));
     }
 }

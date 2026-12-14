@@ -36,7 +36,7 @@ pub const GRADLE_DIAGNOSE_INIT_KTS: &str = include_str!(
 );
 
 pub const NON_TTY_REFUSAL_MSG: &str =
-    "rewind install-skills must be run interactively by a human in a terminal (refusing non-TTY / agent invocation).";
+    "rewind setup skills must be run interactively by a human in a terminal (refusing non-TTY / agent invocation).";
 
 pub const BLOCKED_ENV_VARS: &[&str] = &[
     "CI",
@@ -80,13 +80,10 @@ pub struct InstallSkillsArgs {
     /// Install only a single skill (`debug`, `gradle`, `repro`, or `boundary`).
     #[arg(long, value_enum)]
     pub only: Option<SkillFilter>,
-}
 
-#[derive(Clone, Debug, Args)]
-pub struct UninstallSkillsArgs {
-    /// Target agent plugin host(s) to uninstall from.
-    #[arg(long, value_enum, default_value_t = SkillTarget::All)]
-    pub target: SkillTarget,
+    /// Uninstall previously installed Rewind agent plugin bundles (leaves user-added files intact).
+    #[arg(long, conflicts_with_all = ["without_gradle", "with_gradle", "only"])]
+    pub uninstall: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -915,7 +912,7 @@ fn parse_always_on_init_script(script: &str) -> (Option<PathBuf>, String) {
     (plugin_jar, tier)
 }
 
-/// Read-only state of `install-gradle` in `dir` and `gradle_user_home`.
+/// Read-only state of `setup gradle` in `dir` and `gradle_user_home`.
 pub fn gradle_install_status(dir: &Path, gradle_user_home: &Path) -> Result<GradleInstallStatus> {
     let init_script_path = gradle_user_home.join("init.d").join(ALWAYS_ON_INIT_SCRIPT_NAME);
     let (installed, profile_tier, plugin_jar, init_script_current) = if init_script_path.is_file() {
@@ -948,7 +945,7 @@ pub fn gradle_install_status(dir: &Path, gradle_user_home: &Path) -> Result<Grad
     })
 }
 
-/// Cache root for `check-build`'s extracted init script: `<REWIND_HOME or ~/.rewind or
+/// Cache root for `build check`'s extracted init script: `<REWIND_HOME or ~/.rewind or
 /// $TMPDIR/rewind>/cache/gradle-init` (never `~/.gradle`).
 pub fn default_gradle_init_cache_root() -> PathBuf {
     env::var_os("REWIND_HOME")
@@ -1122,6 +1119,9 @@ fn unregister_copilot_plugin() -> Result<Option<String>> {
 }
 
 pub fn handle_install_skills(args: &InstallSkillsArgs) -> Result<i32> {
+    if args.uninstall {
+        return handle_uninstall_skills(args.target);
+    }
     if let Err(err) = check_human_interactive() {
         eprintln!("{err}");
         return Ok(2);
@@ -1180,21 +1180,21 @@ pub fn handle_install_skills(args: &InstallSkillsArgs) -> Result<i32> {
     Ok(0)
 }
 
-pub fn handle_uninstall_skills(args: &UninstallSkillsArgs) -> Result<i32> {
+fn handle_uninstall_skills(target: SkillTarget) -> Result<i32> {
     if let Err(err) = check_human_interactive() {
         eprintln!("{err}");
         return Ok(2);
     }
 
     let home_dir = resolve_home_dir()?;
-    let roots = target_plugin_roots(args.target, &home_dir);
+    let roots = target_plugin_roots(target, &home_dir);
 
     println!("This will remove ONLY the files Rewind installed in these plugin directories (other files are kept):");
     for (host, root) in &roots {
         let state = if root.exists() { "exists" } else { "absent" };
         println!("  [{host}] {} ({state})", root.display());
     }
-    if matches!(args.target, SkillTarget::All | SkillTarget::Copilot) && cli_present("copilot") {
+    if matches!(target, SkillTarget::All | SkillTarget::Copilot) && cli_present("copilot") {
         println!("  [copilot] `copilot plugin uninstall rewind`");
     }
 
@@ -1204,14 +1204,14 @@ pub fn handle_uninstall_skills(args: &UninstallSkillsArgs) -> Result<i32> {
     }
 
     let mut any_removed = false;
-    if matches!(args.target, SkillTarget::All | SkillTarget::Copilot) && cli_present("copilot") {
+    if matches!(target, SkillTarget::All | SkillTarget::Copilot) && cli_present("copilot") {
         if let Some(msg) = unregister_copilot_plugin()? {
             println!("[copilot] {msg}");
             any_removed = true;
         }
     }
 
-    for outcome in uninstall_plugins_from_home(args.target, &home_dir)? {
+    for outcome in uninstall_plugins_from_home(target, &home_dir)? {
         if outcome.root_removed {
             println!("Removed {}", outcome.root.display());
         } else {
@@ -1303,9 +1303,9 @@ pub fn run_install_gradle(args: &InstallGradleArgs) -> Result<InstallGradleOutco
     let gradle_user_home = resolve_gradle_user_home(args.gradle_user_home.as_deref())?;
     let dir_flag = path_flag("dir", args.dir.as_deref());
     let guh_flag = path_flag("gradle-user-home", args.gradle_user_home.as_deref());
-    let status_cmd = format!("rewind install-gradle --status{dir_flag}{guh_flag}");
-    let always_on_cmd = format!("rewind install-gradle --always-on{dir_flag}{guh_flag}");
-    let uninstall_cmd = format!("rewind install-gradle --uninstall{guh_flag}");
+    let status_cmd = format!("rewind setup gradle --status{dir_flag}{guh_flag}");
+    let always_on_cmd = format!("rewind setup gradle --always-on{dir_flag}{guh_flag}");
+    let uninstall_cmd = format!("rewind setup gradle --uninstall{guh_flag}");
     let repro_cmd = "rewind repro --last --dir .".to_string();
 
     if op == GradleInstallOp::Status {
@@ -1314,7 +1314,7 @@ pub fn run_install_gradle(args: &InstallGradleArgs) -> Result<InstallGradleOutco
         if st.installed {
             if !st.artifacts_current || st.init_script_current == Some(false) {
                 next.push(format!(
-                    "rewind install-gradle --always-on --profile-tier {}{dir_flag}{guh_flag}",
+                    "rewind setup gradle --always-on --profile-tier {}{dir_flag}{guh_flag}",
                     st.profile_tier.as_deref().unwrap_or("tier0")
                 ));
             }
@@ -1322,7 +1322,7 @@ pub fn run_install_gradle(args: &InstallGradleArgs) -> Result<InstallGradleOutco
             next.push(uninstall_cmd);
         } else {
             if !st.artifacts_current {
-                next.push(format!("rewind install-gradle{dir_flag}"));
+                next.push(format!("rewind setup gradle{dir_flag}"));
             }
             next.push(always_on_cmd);
         }
@@ -1360,7 +1360,7 @@ pub fn run_install_gradle(args: &InstallGradleArgs) -> Result<InstallGradleOutco
             modified.extend(install_gradle_to_dir(&target_dir)?);
             (
                 "extracted",
-                vec![status_cmd, always_on_cmd, "rewind diagnose --dir .".to_string()],
+                vec![status_cmd, always_on_cmd, "rewind build diagnose --dir .".to_string()],
             )
         }
     };
@@ -1636,6 +1636,7 @@ mod tests {
             without_gradle: true,
             with_gradle: false,
             only: None,
+            uninstall: false,
         });
         install_plugins_to_home(SkillTarget::Claude, home, no_gradle).unwrap();
         assert!(home
@@ -1657,6 +1658,7 @@ mod tests {
             without_gradle: false,
             with_gradle: false,
             only: Some(SkillFilter::Repro),
+            uninstall: false,
         });
         assert!(!only_repro.include_debug);
         assert!(!only_repro.include_gradle_skill);
@@ -1675,6 +1677,7 @@ mod tests {
             without_gradle: false,
             with_gradle: false,
             only: Some(SkillFilter::Boundary),
+            uninstall: false,
         });
         assert!(!only_boundary.include_debug);
         assert!(!only_boundary.include_gradle_skill);
@@ -1974,7 +1977,7 @@ mod tests {
             .unwrap();
         assert!(!dir.exists() && !guh.exists(), "--status must not write");
         assert!(out.lines[0].starts_with("install-gradle: installed=false tier=none"));
-        assert!(out.next.iter().any(|n| n.contains("install-gradle --always-on --dir ")
+        assert!(out.next.iter().any(|n| n.contains("setup gradle --always-on --dir ")
             && n.contains("--gradle-user-home '")));
 
         // Installed at tier1 (init script rendered against `dir`).
@@ -2059,7 +2062,7 @@ mod tests {
         assert_eq!(un.json["status"]["installed"], false);
         // After --uninstall the only pointer is --status, keeping the redirect flags.
         assert_eq!(un.next.len(), 1);
-        assert!(un.next[0].starts_with("rewind install-gradle --status --dir "));
+        assert!(un.next[0].starts_with("rewind setup gradle --status --dir "));
         assert!(un.next[0].contains(" --gradle-user-home "));
 
         // Mutually exclusive operations are rejected instead of silently picking one.
@@ -2089,7 +2092,7 @@ mod tests {
             assert_eq!(on.json["status"]["profileTier"], "tier2");
             assert_eq!(on.json["status"]["artifactsCurrent"], true);
             assert_eq!(on.json["modifiedFiles"].as_array().unwrap().len(), 7);
-            assert!(on.next.iter().any(|n| n.starts_with("rewind install-gradle --uninstall --gradle-user-home ")));
+            assert!(on.next.iter().any(|n| n.starts_with("rewind setup gradle --uninstall --gradle-user-home ")));
             let un = run_install_gradle(&InstallGradleArgs { uninstall: true, ..gradle_args(&dir, &guh) })
                 .unwrap();
             assert!(un.lines[0].starts_with("install-gradle: action=uninstalled installed=false"));

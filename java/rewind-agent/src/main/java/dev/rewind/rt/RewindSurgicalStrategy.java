@@ -293,7 +293,7 @@ public final class RewindSurgicalStrategy {
             return parseJsonArray(trimmed);
         }
         if (trimmed.startsWith("{")) {
-            // Object form written by `rewind slice-crash --output-bci-set`: {"breakpoints":[...], ...}
+            // Object form written by `rewind inspect slice --output-bci-set`: {"breakpoints":[...], ...}
             JsonParser p = new JsonParser(trimmed);
             List<TargetBci> list = p.parseBreakpointsObject();
             return list.isEmpty() ? TargetSpec.EMPTY : new TargetSpec(list);

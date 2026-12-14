@@ -200,7 +200,7 @@ pub fn validate_cli_strategy(strategy: CliStrategy, target_bci_set: Option<&str>
         let has_env = std::env::var("REWIND_TARGET_BCI_SET").is_ok_and(|s| !s.trim().is_empty());
         if !has_flag && !has_env {
             bail!(
-                "--strategy surgical requires --target-bci-set <PATH_OR_JSON> (for JVM: `rewind slice-crash \
+                "--strategy surgical requires --target-bci-set <PATH_OR_JSON> (for JVM: `rewind inspect slice \
                  --output-bci-set target-bci.json`, inline JSON, or `Class#method#desc@bci:ROLE`; for Python: \
                  `file.py:line@offset`) or REWIND_TARGET_BCI_SET: with an empty target set the surgical \
                  scheduler has no breakpoint window to park a thread at and behaves like plain `pct`. \
@@ -280,7 +280,7 @@ pub struct SnapshotCliArgs {
     #[arg(long, value_enum, default_value_t = CliSnapshotMode::None)]
     pub snapshot_mode: CliSnapshotMode,
 
-    /// Lima/vfkit/Colima VM instance name (used by `check-build --vm-offline`; `--snapshot-mode criu|vm` are refused).
+    /// Lima/vfkit/Colima VM instance name (used by `build check --vm-offline`; `--snapshot-mode criu|vm` are refused).
     #[arg(long, value_name = "NAME")]
     pub criu_vm: Option<String>,
 
@@ -443,7 +443,7 @@ pub struct PerturbationArgs {
     #[arg(long = "fault-spec", value_name = "PATH_OR_INLINE")]
     pub fault_spec: Vec<String>,
 
-    /// Surgical breakpoints: for JVM, a `rewind slice-crash --output-bci-set` file, inline JSON (object or array), or `Class#method#desc@bci:ROLE[,...]`; for Python, a comma-separated `file.py:line[@offset][,...]` list.
+    /// Surgical breakpoints: for JVM, a `rewind inspect slice --output-bci-set` file, inline JSON (object or array), or `Class#method#desc@bci:ROLE[,...]`; for Python, a comma-separated `file.py:line[@offset][,...]` list.
     #[arg(long, value_name = "PATH_OR_JSON")]
     pub target_bci_set: Option<String>,
 
@@ -693,7 +693,7 @@ pub struct CommonPerturbationArgs {
     #[arg(long = "fault-spec", value_name = "PATH_OR_INLINE")]
     pub fault_spec: Vec<String>,
 
-    /// Surgical breakpoints: for JVM, a `rewind slice-crash --output-bci-set` file, inline JSON (object or array), or `Class#method#desc@bci:ROLE[,...]`; for Python, a comma-separated `file.py:line[@offset][,...]` list.
+    /// Surgical breakpoints: for JVM, a `rewind inspect slice --output-bci-set` file, inline JSON (object or array), or `Class#method#desc@bci:ROLE[,...]`; for Python, a comma-separated `file.py:line[@offset][,...]` list.
     #[arg(long, value_name = "PATH_OR_JSON")]
     pub target_bci_set: Option<String>,
 
@@ -2874,7 +2874,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            missing_err.contains("rewind slice-crash --output-bci-set target-bci.json"),
+            missing_err.contains("rewind inspect slice --output-bci-set target-bci.json"),
             "{missing_err}"
         );
         assert!(missing_err.contains("file.py:line@offset"), "{missing_err}");

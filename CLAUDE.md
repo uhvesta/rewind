@@ -24,11 +24,11 @@ Deterministic concurrency testing, virtual-clock simulation, SHA-256 `eventHash`
 ## Mandatory Rewind CLI Debugging Rules
 
 1. **Route via skills & CLI SOT**: Activate the matching skill (`rewind-debug`, `rewind-gradle-build`, `rewind-repro`, or `rewind-boundary`) and consult `rewind --help` / `rewind <cmd> --help` as SOT instead of guessing flags.
-2. **Triage & reproduce via `rewind` CLI**: Run `rewind triage` (routing `statistical_hypothesis` to RNG/alpha pinning and `environment_failure` to collision/resource fixes) and inspect via `rewind repro`, `rewind diagnose`, `rewind check-build`, `rewind ls`, or `rewind check` (pass `--json` for structured output). On all-pass/`target_not_reached`, run `rewind why-no-repro`.
-3. **Localize before editing**: Run `rewind where <run_id> --step <decidingStep>` before editing source code. Never dump raw `events.jsonl` or `schedule.txt`; keep `rewind events` bounded (`<= 30` steps). `decidingStep == 0` is deterministic single-threaded **only** when `steps > 0`, `replayable == true`, and `unmanaged_threads_observed` is 0/absent—otherwise execution escaped Rewind's managed boundary.
+2. **Triage & reproduce via `rewind` CLI**: Run `rewind triage` (routing `statistical_hypothesis` to RNG/alpha pinning and `environment_failure` to collision/resource fixes) and inspect via `rewind repro`, `rewind build diagnose`, `rewind build check`, `rewind inspect ls`, or `rewind check` (pass `--json` for structured output). On all-pass/`target_not_reached`, run `rewind inspect why-no-repro`.
+3. **Localize before editing**: Run `rewind inspect where <run_id> --step <decidingStep>` before editing source code. Never dump raw `events.jsonl` or `schedule.txt`; keep `rewind inspect events` bounded (`<= 30` steps). `decidingStep == 0` is deterministic single-threaded **only** when `steps > 0`, `replayable == true`, and `unmanaged_threads_observed` is 0/absent—otherwise execution escaped Rewind's managed boundary.
 4. **Verify fixes quantitatively**:
-   - Concurrency fix -> `rewind check --seeds 200 ...` (`failed == 0`, 95% CI strictly over 6-class `OutcomeBreakdown` `valid_runs = target_pass + target_failure`) + uninstrumented suite.
-   - Gradle build fix -> `rewind check-build --seeds 10 ...` (`failed == 0`, `output_variants <= 1`).
+   - Concurrency fix -> `rewind check --seeds 200 ...` (`failed == 0`, 95% CI strictly over 7-class `OutcomeBreakdown` `valid_runs = target_pass + target_failure`) + uninstrumented suite.
+   - Gradle build fix -> `rewind build check --seeds 10 ...` (`failed == 0`, `output_variants <= 1`).
    - Counterfactual proofs -> verify saved `proof.json` via `rewind prove --verify <proof.json>` (`FIXED`).
    - Never suppress `unmanaged_error` or `divergence`; treat `harness_error` as a pre-test agent/worker failure.
 5. **Maintain canonical skills**: Edit only `skills/*/SKILL.md` and `plugins/copilot/com.github.copilot/agents/rewind.agent.md`, then run `./scripts/sync_plugin_assets.sh`.

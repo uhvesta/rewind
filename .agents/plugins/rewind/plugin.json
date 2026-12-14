@@ -18,8 +18,8 @@
     "pytest"
   ],
   "suggestedPrompts": [
-    "Reproduce this flaky test with rewind check and pinpoint its decidingStep with rewind where.",
-    "Check this multi-project Gradle build across 10 task-order seeds using rewind check-build.",
+    "Reproduce this flaky test with rewind check and pinpoint its decidingStep with rewind inspect where.",
+    "Check this multi-project Gradle build across 10 task-order seeds using rewind build check.",
     "Verify my concurrency fix across 200 PCT seeds and confirm exact SHA-256 eventHash replay."
   ]
 }

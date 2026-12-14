@@ -761,7 +761,7 @@ where
 
     if store_and_reuse_ok && no_tasks_executed {
         remediation_set.insert(
-            "No tasks executed in the cold run (all tasks were UP-TO-DATE / FROM-CACHE / SKIPPED); rerun `rewind verify-config-cache --rerun-tasks` so execution-time configuration cache problems are checked."
+            "No tasks executed in the cold run (all tasks were UP-TO-DATE / FROM-CACHE / SKIPPED); rerun `rewind build verify config-cache --rerun-tasks` so execution-time configuration cache problems are checked."
                 .to_string(),
         );
     }

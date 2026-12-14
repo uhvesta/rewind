@@ -1896,12 +1896,12 @@ pub fn analyze_why_failed_with_options(
                                 ),
                                 next_commands: vec![if Path::new(src).is_file() {
                                     format!(
-                                        "rewind slice-crash {cp_args} --stack-trace-file {} --json",
+                                        "rewind inspect slice {cp_args} --stack-trace-file {} --json",
                                         shell_quote(src)
                                     )
                                 } else {
                                     format!(
-                                        "rewind slice-crash {cp_args} --stack-trace {} --json",
+                                        "rewind inspect slice {cp_args} --stack-trace {} --json",
                                         shell_quote(text.trim())
                                     )
                                 }],
@@ -3178,8 +3178,8 @@ mod tests {
             .unwrap();
         let cmd = &slice_sig.next_commands[0];
         assert!(
-            cmd.starts_with("rewind slice-crash --classpath ") && cmd.contains("--stack-trace '"),
-            "slice-crash pointer must carry the trace: {cmd}"
+            cmd.starts_with("rewind inspect slice --classpath ") && cmd.contains("--stack-trace '"),
+            "slice pointer must carry the trace: {cmd}"
         );
 
         // Without the lint the failure report is identical (crash slicing joined to the failed

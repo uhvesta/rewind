@@ -55,11 +55,11 @@ pub struct JvmCliExtra {
     #[arg(long = "jvm-arg", global = true, value_name = "ARG", allow_hyphen_values = true)]
     pub jvm_args: Vec<String>,
 
-    /// Hermetic GPLv2+CE JDK vendor cached via `rewind jdk-fetch`.
+    /// Hermetic GPLv2+CE JDK vendor cached via `rewind setup jdk`.
     #[arg(long, global = true, value_enum, value_name = "VENDOR")]
     pub jdk_vendor: Option<CliJdkVendor>,
 
-    /// Hermetic JDK major version (`8`, `11`, `17`, `19`, `21`, `25`) cached via `rewind jdk-fetch`.
+    /// Hermetic JDK major version (`8`, `11`, `17`, `19`, `21`, `25`) cached via `rewind setup jdk`.
     #[arg(long, global = true, value_name = "VER")]
     pub jdk_version: Option<u16>,
 
@@ -1102,7 +1102,7 @@ mod tests {
         .err()
         .expect("missing cached toolchain must error")
         .to_string();
-        assert!(missing_err.contains("rewind jdk-fetch --vendor microsoft --version 21"));
+        assert!(missing_err.contains("rewind setup jdk --vendor microsoft --version 21"));
 
         // 5. resolve_for_existing preserves recorded java_exe by default and overrides with flags.
         let record = dummy_run_record(&default_java, &fake_agent);

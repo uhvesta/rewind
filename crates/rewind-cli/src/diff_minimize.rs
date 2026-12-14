@@ -114,13 +114,13 @@ fn build_diff_runs_next_pointers(
         let from = div.step.saturating_sub(context as u64);
         let to = div.step.saturating_add(context as u64);
         vec![
-            format!("rewind where {focus_run} --step {}{sflag}", div.step),
-            format!("rewind events {focus_run} --from {from} --to {to}{sflag}"),
+            format!("rewind inspect where {focus_run} --step {}{sflag}", div.step),
+            format!("rewind inspect events {focus_run} --from {from} --to {to}{sflag}"),
         ]
     } else {
         vec![
-            format!("rewind where {}{sflag}", report.run_a.run_id),
-            format!("rewind events {}{sflag}", report.run_a.run_id),
+            format!("rewind inspect where {}{sflag}", report.run_a.run_id),
+            format!("rewind inspect events {}{sflag}", report.run_a.run_id),
         ]
     }
 }
@@ -318,7 +318,7 @@ fn write_diff_runs_output(
     flush_ignoring_broken_pipe(out)
 }
 
-/// CLI handler for `rewind diff-runs`.
+/// CLI handler for `rewind inspect diff`.
 pub fn handle_diff_runs(args: &DiffRunsArgs) -> Result<i32> {
     let outcome = diff_runs_from_store(
         &args.run_a,
@@ -374,11 +374,11 @@ fn build_minimize_next_pointers(report: &MinimizeReport, store: Option<&Path>) -
         .map(|p| format!(" --step {}", p.step))
         .unwrap_or_default();
     let second = if min_id != orig_id {
-        format!("rewind diff-runs {orig_id} {min_id}{sflag}")
+        format!("rewind inspect diff {orig_id} {min_id}{sflag}")
     } else {
         format!("rewind replay {min_id}{sflag}")
     };
-    vec![format!("rewind where {min_id}{step_flag}{sflag}"), second]
+    vec![format!("rewind inspect where {min_id}{step_flag}{sflag}"), second]
 }
 
 fn write_minimize_output(

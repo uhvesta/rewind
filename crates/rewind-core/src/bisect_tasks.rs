@@ -1480,7 +1480,7 @@ impl std::fmt::Display for OrderNotVerified {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "not_verified: the run of task order {} (build {}) wrote no build/reports/rewind/task-order.txt, so the dev.rewind.jvm plugin was not active and the order was neither enforced nor observed. Apply the plugin, or pass `--gradle-arg=-I --gradle-arg=<rewind-init.gradle.kts>` (see `rewind install-gradle`).",
+            "not_verified: the run of task order {} (build {}) wrote no build/reports/rewind/task-order.txt, so the dev.rewind.jvm plugin was not active and the order was neither enforced nor observed. Apply the plugin, or pass `--gradle-arg=-I --gradle-arg=<rewind-init.gradle.kts>` (see `rewind setup gradle`).",
             self.requested.join(" "),
             if self.passed { "passed" } else { "failed" }
         )

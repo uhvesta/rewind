@@ -232,11 +232,11 @@ for bin in $BINS; do
 done
 
 # 3. Gradle/JVM assets: let the installed `rewind` write exactly the asset set
-#    `rewind install-gradle` manages (3 jars + 3 init scripts), then check the
+#    `rewind setup gradle` manages (3 jars + 3 init scripts), then check the
 #    jars it embedded are the ones just built (catches a stale/empty embed).
 if [[ "$HAVE_JAVA" == "true" ]]; then
   echo "Installing JVM agent, Gradle plugins and init scripts into $REWIND_HOME..."
-  (cd "$REWIND_HOME" && "$BIN_DIR/rewind" install-gradle --dir "$REWIND_HOME" >/dev/null)
+  (cd "$REWIND_HOME" && "$BIN_DIR/rewind" setup gradle --dir "$REWIND_HOME" >/dev/null)
   for pair in "rewind-agent-all.jar:$AGENT_JAR" \
               "rewind-gradle-plugin.jar:$GRADLE_PLUGIN_JAR" \
               "rewind-diagnose-plugin.jar:$DIAGNOSE_PLUGIN_JAR"; do

@@ -882,7 +882,7 @@ fn heuristic_classpath(
 
 /// Resolve a cached `java` executable from `toolchains_root` matching optional `jdk_vendor` and `jdk_version`.
 ///
-/// Returns an actionable error instructing the user to run `rewind jdk-fetch` when no matching
+/// Returns an actionable error instructing the user to run `rewind setup jdk` when no matching
 /// cached toolchain is installed.
 pub fn resolve_cached_java_in_root(
     toolchains_root: &Path,
@@ -904,7 +904,7 @@ pub fn resolve_cached_java_in_root(
     let vendor_hint = jdk_vendor.unwrap_or(JdkVendor::Temurin);
     let version_hint = jdk_version.unwrap_or(21);
     bail!(
-        "no cached JDK toolchain found in {} for vendor={} version={} ({}-{}); run `rewind jdk-fetch --vendor {} --version {}`",
+        "no cached JDK toolchain found in {} for vendor={} version={} ({}-{}); run `rewind setup jdk --vendor {} --version {}`",
         toolchains_root.display(),
         jdk_vendor.map_or("any", JdkVendor::as_str),
         jdk_version.map_or_else(|| "any".to_string(), |v| v.to_string()),
@@ -1386,7 +1386,7 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err_both_none.contains("rewind jdk-fetch --vendor temurin --version 21"),
+            err_both_none.contains("rewind setup jdk --vendor temurin --version 21"),
             "unexpected error: {err_both_none}"
         );
 
@@ -1395,7 +1395,7 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(
-            err_specific.contains("rewind jdk-fetch --vendor zulu --version 17"),
+            err_specific.contains("rewind setup jdk --vendor zulu --version 17"),
             "unexpected error: {err_specific}"
         );
 
@@ -1404,7 +1404,7 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(
-            err_vendor_only.contains("rewind jdk-fetch --vendor corretto --version 21"),
+            err_vendor_only.contains("rewind setup jdk --vendor corretto --version 21"),
             "unexpected error: {err_vendor_only}"
         );
 
@@ -1494,7 +1494,7 @@ pub(crate) mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            err.contains("rewind jdk-fetch --vendor corretto --version 21"),
+            err.contains("rewind setup jdk --vendor corretto --version 21"),
             "unexpected error: {err}"
         );
     }

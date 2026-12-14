@@ -15,14 +15,13 @@ Gradle task-order flakiness search for **JVM** (`rewindjvm`, Java 17, Gradle 8.1
 
 ## Debugging Flaky Tests & Builds with Rewind
 
-Use the `rewind` CLI (`rewind check`, `rewind where`, `rewind events`,
-`rewind replay`, `rewind fork`, `rewind ls`, `rewind check-build`, `rewind diagnose`; pass `--json` for structured output):
+Use the `rewind` CLI across its 10 top-level commands (`check`, `hunt`, `repro`, `inspect` [`ls`, `where`, `events`, `diff`, `why-no-repro`, `slice`], `replay` [`fork`, `fork-sweep`, `minimize`], `prove` [`build`], `bisect`, `build` [`check`, `diagnose`, `verify`, `classpath`, `syscalls`, `diff`], `triage` [`diff`], `setup`; pass `--json` for structured output):
 
 1. **Use Rewind CLI + skills first**: Follow skills `rewind-debug` (test races/deadlocks/timeouts) and `rewind-gradle-build` (Gradle build-order & output-hash flakiness).
-2. **Inspect `decidingStep` before editing**: Always run `rewind where <run_id> --step <decidingStep>` before changing code. Never read full `events.jsonl` traces into context.
+2. **Inspect `decidingStep` before editing**: Always run `rewind inspect where <run_id> --step <decidingStep>` before changing code. Never read full `events.jsonl` traces into context.
 3. **Rule out deterministic bugs early**: If `decidingStep == 0`, stop exploring schedules and debug as deterministic single-threaded code.
 4. **Store paths**: Rust CLIs store runs in `.rewind-rt/runs`; Gradle `rewindCheck` stores runs in `.rewind/runs`.
 5. **Verification bar**:
    - Concurrency fix: `rewind check --seeds 200 ...` (`failed == 0`) + normal uninstrumented test pass.
-   - Gradle build fix: `rewind check-build --seeds 10 ...` (`failed == 0`, `output_variants <= 1`).
+   - Gradle build fix: `rewind build check --seeds 10 ...` (`failed == 0`, `output_variants <= 1`).
 6. **Canonical asset rule**: Edit `skills/*/SKILL.md` and `plugins/copilot/com.github.copilot/agents/rewind.agent.md` only, then run `./scripts/sync_plugin_assets.sh`.

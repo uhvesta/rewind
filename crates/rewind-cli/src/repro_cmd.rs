@@ -145,7 +145,7 @@ pub struct ReproArgs {
     #[arg(long = "trust-capsule")]
     pub trust_capsule: bool,
 
-    /// Test to reproduce from an imported `capsule-v2.bin` (`rewind import-failure`), e.g.
+    /// Test to reproduce from an imported `capsule-v2.bin` (`rewind repro import`), e.g.
     /// `com.acme.FooTest#bar`; overrides the anchor's target. Rejected for capsules that record their own test.
     #[arg(long, value_name = "TEST")]
     pub target: Option<String>,
@@ -154,7 +154,7 @@ pub struct ReproArgs {
     pub bazel_replay: bazel::BazelReplayArgs,
 
     /// Capsule file: `capsule-v1.json`, `rewind-bazel-capsule.json`, or `capsule-v2.bin` from
-    /// `rewind import-failure` (optional when `--last` is specified).
+    /// `rewind repro import` (optional when `--last` is specified).
     #[arg(value_name = "CAPSULE_PATH")]
     pub capsule_path: Option<PathBuf>,
 }
@@ -1216,8 +1216,8 @@ mod tests {
                 },
             ],
             next_commands: vec![
-                "rewind where --run fail1234 --step 3".to_string(),
-                "rewind prove --run fail1234".to_string(),
+                "rewind inspect where fail1234 --step 3".to_string(),
+                "rewind prove fail1234".to_string(),
             ],
             expected_signature: None,
             signature_matched_runs: 0,
@@ -1234,7 +1234,7 @@ mod tests {
             "[stage 0] environment_compare (mismatch): osMismatch",
             "[PROVEN] Counter.java:14-16 thread=T0 (pivot_pass)",
             "[candidate #1] RaceTest.java:88 (stack_frame)",
-            "next: rewind where --run fail1234 --step 3",
+            "next: rewind inspect where fail1234 --step 3",
         ] {
             assert!(human.contains(expected), "missing `{expected}` in:\n{human}");
         }
@@ -1248,7 +1248,7 @@ mod tests {
         assert_eq!(val["failingRunId"], "fail1234");
         assert_eq!(val["culpritRanges"][0]["proven"], true);
         assert_eq!(val["culpritRanges"][1]["rank"], 1);
-        assert_eq!(val["next"][0], "rewind where --run fail1234 --step 3");
+        assert_eq!(val["next"][0], "rewind inspect where fail1234 --step 3");
     }
 
     #[test]

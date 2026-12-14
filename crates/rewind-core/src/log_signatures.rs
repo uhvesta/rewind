@@ -325,7 +325,7 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             remediation: "Another Gradle process or stale daemon is holding the cache/wrapper lock. Stop daemons and retry.".to_string(),
             next_commands: vec![
                 "./gradlew --stop".to_string(),
-                format!("rewind why-failed --dir {proj}"),
+                format!("rewind build diagnose --dir {proj}"),
             ],
         });
     }
@@ -367,7 +367,7 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             remediation: "Remote artifact resolution failed (HTTP 502/503/504, timeout, or DNS failure). Run with --offline if cached or retry mirror.".to_string(),
             next_commands: vec![
                 "./gradlew --offline".to_string(),
-                format!("rewind why-failed --dir {proj}"),
+                format!("rewind build diagnose --dir {proj}"),
             ],
         });
     }
@@ -397,7 +397,7 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             matched_text: truncate_line(line),
             source: source.to_string(),
             remediation: "External network, socket, or DNS resolution failed. Isolate or mock external I/O, or verify upstream service and DNS availability.".to_string(),
-            next_commands: vec![format!("rewind why-failed --dir {proj}")],
+            next_commands: vec![format!("rewind build diagnose --dir {proj}")],
         });
     }
 
@@ -418,9 +418,9 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
                         format!("rewind check --runtime jvm --junit --detect-port-leaks --seeds 50 -- {target}")
                     }
                 });
-                let mut cmds = vec![format!("rewind scan --dir {proj}")];
+                let mut cmds = vec![format!("rewind hunt scan --dir {proj}")];
                 cmds.extend(leak_check);
-                cmds.push(format!("rewind why-failed --dir {proj}"));
+                cmds.push(format!("rewind build diagnose --dir {proj}"));
                 cmds
             },
         });
@@ -436,7 +436,7 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             remediation: "The Gradle daemon terminated unexpectedly. Re-run with --no-daemon to isolate memory or OS signal failures.".to_string(),
             next_commands: vec![
                 "./gradlew --no-daemon".to_string(),
-                format!("rewind why-failed --dir {proj}"),
+                format!("rewind build diagnose --dir {proj}"),
             ],
         });
     }
@@ -451,7 +451,7 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             remediation: "A Gradle or worker process received SIGKILL (exit 137 / OS OOM killer). Disable daemon and cap worker parallelism.".to_string(),
             next_commands: vec![
                 "./gradlew --no-daemon --max-workers=2".to_string(),
-                format!("rewind why-failed --dir {proj}"),
+                format!("rewind build diagnose --dir {proj}"),
             ],
         });
     }
@@ -466,7 +466,7 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             remediation: "Check heap, metaspace, direct memory and native thread limits. Reduce worker parallelism before increasing memory limits.".to_string(),
             next_commands: vec![
                 "./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2g".to_string(),
-                format!("rewind why-failed --dir {proj}"),
+                format!("rewind build diagnose --dir {proj}"),
             ],
         });
     }
@@ -490,7 +490,7 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             source: source.to_string(),
             remediation: "Rewind's bytecode instrumentation caused a JVM linkage or bytecode verification error rather than a product-code failure. Inspect the agent instrumentation log or exclude the affected class.".to_string(),
             next_commands: vec![
-                format!("rewind why-failed --dir {proj}"),
+                format!("rewind build diagnose --dir {proj}"),
                 format!("rewind check --dir {proj}"),
             ],
         });
@@ -506,8 +506,8 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             source: source.to_string(),
             remediation: "Classpath contains missing classes or ABI-incompatible dependency versions. Audit runtime vs compile classpaths.".to_string(),
             next_commands: vec![
-                format!("rewind audit-classpath --dir {proj} --symbol {sym}"),
-                format!("rewind why-failed --dir {proj}"),
+                format!("rewind build classpath --dir {proj} --symbol {sym}"),
+                format!("rewind build diagnose --dir {proj}"),
             ],
         });
     }
@@ -534,8 +534,8 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             source: source.to_string(),
             remediation: "Tests exhibit order-dependent state leakage or shared static mutation. Bisect test order to isolate the polluter and victim.".to_string(),
             next_commands: vec![
-                "rewind bisect-order".to_string(),
-                format!("rewind why-failed --dir {proj}"),
+                "rewind bisect order".to_string(),
+                format!("rewind build diagnose --dir {proj}"),
             ],
         });
     }
@@ -548,7 +548,7 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             matched_text: truncate_line(line),
             source: source.to_string(),
             remediation: remediation.to_string(),
-            next_commands: vec![format!("rewind why-failed --dir {proj}")],
+            next_commands: vec![format!("rewind build diagnose --dir {proj}")],
         });
     }
 
@@ -562,7 +562,7 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             remediation: "A stochastic or statistical tolerance assertion failed (e.g., p-value, chi-square, confidence interval, or distribution check). Seed RNG deterministically or widen/adjust statistical bounds and sample size.".to_string(),
             next_commands: vec![
                 "rewind check --seed-entropy".to_string(),
-                format!("rewind why-failed --dir {proj}"),
+                format!("rewind build diagnose --dir {proj}"),
             ],
         });
     }
@@ -583,7 +583,7 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             matched_text: truncate_line(line),
             source: source.to_string(),
             remediation: "Build failed due to compilation error or test assertion failure. Inspect provenance and failing tasks/tests.".to_string(),
-            next_commands: vec![format!("rewind why-failed --dir {proj}")],
+            next_commands: vec![format!("rewind build diagnose --dir {proj}")],
         });
     }
 
@@ -642,7 +642,7 @@ mod tests {
         assert!(matches[0]
             .next_commands
             .iter()
-            .any(|c| c.contains("rewind why-failed")));
+            .any(|c| c.contains("rewind build diagnose")));
     }
 
     #[test]
@@ -751,7 +751,7 @@ mod tests {
         assert_eq!(matches[0].category, SignatureCategory::Code);
         assert_eq!(
             matches[0].next_commands[0],
-            "rewind audit-classpath --dir /workspace/demo --symbol com.example.Helper.run"
+            "rewind build classpath --dir /workspace/demo --symbol com.example.Helper.run"
         );
 
         for text in [
@@ -784,7 +784,7 @@ mod tests {
         assert_eq!(matches[1].category, SignatureCategory::Code);
         assert_eq!(
             matches[1].next_commands,
-            vec!["rewind why-failed --dir /workspace/demo".to_string()]
+            vec!["rewind build diagnose --dir /workspace/demo".to_string()]
         );
     }
 
@@ -859,7 +859,7 @@ mod tests {
             assert!(matches[0]
                 .next_commands
                 .iter()
-                .any(|c| c.contains("rewind why-failed")));
+                .any(|c| c.contains("rewind build diagnose")));
         }
     }
 
@@ -884,11 +884,11 @@ mod tests {
             assert_eq!(matches[0].label, "Order-Dependent / State-Leak Signal");
             assert!(matches[0]
                 .next_commands
-                .contains(&"rewind bisect-order".to_string()));
+                .contains(&"rewind bisect order".to_string()));
             assert!(matches[0]
                 .next_commands
                 .iter()
-                .any(|c| c.contains("rewind why-failed")));
+                .any(|c| c.contains("rewind build diagnose")));
         }
 
         // Normal assertion/compile failures must not match order_dependent_state_leak.
@@ -922,7 +922,7 @@ mod tests {
             assert!(matches[0]
                 .next_commands
                 .iter()
-                .any(|c| c.contains("rewind scan")));
+                .any(|c| c.contains("rewind hunt scan")));
             // No known failing test: no target-less `rewind check --detect-port-leaks`.
             assert!(!matches[0]
                 .next_commands
@@ -931,7 +931,7 @@ mod tests {
             assert!(matches[0]
                 .next_commands
                 .iter()
-                .any(|c| c.contains("rewind why-failed")));
+                .any(|c| c.contains("rewind build diagnose")));
             assert!(is_environment_failure_signature(&matches[0].id));
         }
 

@@ -2057,7 +2057,7 @@ pub fn step_budget_exhausted_guidance(records: &[RunRecord]) -> Option<String> {
     let first = exhausted.first()?;
     let max_steps = exhausted.iter().map(|r| r.max_steps).max().unwrap_or(first.max_steps);
     Some(format!(
-        "{} run(s) exhausted the step budget (--max-steps {max_steps}): not a pass and not a product failure; raise --max-steps, or investigate a livelock with `rewind where {}`",
+        "{} run(s) exhausted the step budget (--max-steps {max_steps}): not a pass and not a product failure; raise --max-steps, or investigate a livelock with `rewind inspect where {}`",
         exhausted.len(),
         first.run_id
     ))
@@ -3156,7 +3156,7 @@ mod tests {
         let note = step_budget_exhausted_guidance(&records).unwrap();
         assert_eq!(
             note,
-            "1 run(s) exhausted the step budget (--max-steps 12): not a pass and not a product failure; raise --max-steps, or investigate a livelock with `rewind where budget1`"
+            "1 run(s) exhausted the step budget (--max-steps 12): not a pass and not a product failure; raise --max-steps, or investigate a livelock with `rewind inspect where budget1`"
         );
         assert_eq!(step_budget_exhausted_guidance(&records[..10]), None);
     }

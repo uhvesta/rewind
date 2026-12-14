@@ -1,10 +1,8 @@
 mod bisect_diff;
 mod bisect_parallel;
 mod build_cmds;
-#[allow(dead_code)]
 mod commands;
 mod diff_minimize;
-mod fault_spec_cmd;
 mod pointers;
 mod prove_cmds;
 mod repro_cmd;
@@ -14,7 +12,6 @@ mod snapshot_cmd;
 mod toolchain_cmd;
 #[allow(dead_code)]
 mod triage_cmd;
-#[allow(dead_code)]
 mod wave3_cmds;
 
 use bisect_diff::{
@@ -22,52 +19,43 @@ use bisect_diff::{
 };
 use bisect_parallel::{handle_bisect_parallel, BisectParallelArgs};
 use build_cmds::{
-    handle_audit_build_syscalls, handle_audit_classpath, handle_audit_relocatability,
-    handle_bisect_change, handle_bisect_tasks, handle_check_history, handle_diff_build_inputs,
-    handle_fuzz_inputs, handle_suggest_task_annotations, handle_verify_cache,
-    handle_verify_inputs, handle_verify_normalizers, handle_why_failed, AuditBuildSyscallsArgs,
-    AuditClasspathArgs, AuditRelocatabilityArgs, BisectChangeArgs, BisectTasksArgs,
-    CheckHistoryArgs, DiffBuildInputsArgs, FuzzInputsArgs, SuggestTaskAnnotationsArgs,
-    VerifyCacheArgs, VerifyInputsArgs, VerifyNormalizersArgs, WhyFailedArgs,
+    handle_audit_build_syscalls, handle_audit_classpath, handle_bisect_change,
+    handle_bisect_tasks, handle_build_diagnose, handle_verify_cache, handle_verify_inputs,
+    AuditBuildSyscallsArgs, AuditClasspathArgs, BisectChangeArgs, BisectTasksArgs, DiagnoseArgs,
+    VerifyCacheArgs, VerifyInputsArgs,
 };
-use clap::{Command, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 use commands::{
-    handle_check_build, handle_check_unified, handle_diagnose, handle_events_unified,
-    handle_fork_sweep_unified, handle_fork_unified, handle_jvm_namespace, handle_ls_unified,
-    handle_py_namespace, handle_replay_unified, handle_where, CheckBuildArgs, DiagnoseArgs,
-    JvmNamespaceArgs, PyNamespaceArgs, UnifiedCheckArgs, UnifiedForkArgs, UnifiedForkSweepArgs,
-    UnifiedReplayArgs, WhereArgs, WhyNoReproArgs,
+    handle_check_build, handle_check_unified, handle_events_unified, handle_fork_sweep_unified,
+    handle_fork_unified, handle_ls_unified, handle_replay_unified, handle_where, CheckBuildArgs,
+    UnifiedCheckArgs, UnifiedForkArgs, UnifiedForkSweepArgs, UnifiedReplayArgs, WhereArgs,
+    WhyNoReproArgs,
 };
 use diff_minimize::{handle_diff_runs, handle_minimize, DiffRunsArgs, MinimizeArgs};
-use fault_spec_cmd::{handle_fault_spec, FaultSpecArgs};
 use prove_cmds::{handle_prove, handle_prove_build, ProveArgs, ProveBuildArgs};
 use repro_cmd::{handle_repro, ReproArgs};
 use rewind_cli_common::cli::{AuditBytecodeArgs, EventsArgs, LsArgs, SliceCrashArgs};
 use rewind_cli_common::commands::{handle_audit_bytecode, handle_slice_crash};
-use search_cmds::{
-    handle_audit_blindspots, handle_bisect_time, handle_cluster, handle_confirm,
-    handle_queue_delay_sweep, handle_replay_fork, handle_scan, handle_sleep_sweep,
-    handle_sweep_env, AuditBlindspotsArgs, BisectTimeArgs, ClusterArgs, ConfirmArgs,
-    QueueDelaySweepArgs, ReplayForkArgs, ScanArgs, SleepSweepArgs, SweepEnvArgs,
-};
+use search_cmds::{handle_bisect_time, handle_scan, BisectTimeArgs, ScanArgs};
 use skills::{
-    handle_install_gradle, handle_install_skills, handle_uninstall_skills, InstallGradleArgs,
-    InstallSkillsArgs, UninstallSkillsArgs,
+    handle_install_gradle, handle_install_skills, InstallGradleArgs, InstallSkillsArgs,
 };
 use snapshot_cmd::{handle_snapshot_doctor, SnapshotDoctorArgs};
 use toolchain_cmd::{handle_jdk_fetch, JdkFetchArgs};
 use triage_cmd::TriageArgs;
 use wave3_cmds::{
-    handle_bazel_wrap, handle_classify_diff, handle_install_maven, handle_install_pytest,
+    handle_bazel_wrap, handle_classify_diff, handle_import_failure, handle_install_pytest,
     handle_unleash, handle_verify_config_cache, handle_verify_ic, BazelWrapArgs,
-    ClassifyDiffArgs, ImportFailureArgs, InstallMavenArgs, InstallPytestArgs, UnleashArgs,
-    VerifyConfigCacheArgs, VerifyIcArgs,
+    ClassifyDiffArgs, ImportFailureArgs, InstallPytestArgs, UnleashArgs, VerifyConfigCacheArgs,
+    VerifyIcArgs,
 };
 
 const TOP_LEVEL_HELP_TEMPLATE: &str = "\
 {about-with-newline}
 {usage-heading} {usage}
 
+Commands:
+{subcommands}
 Options:
 {options}{after-help}
 ";
@@ -82,86 +70,22 @@ command emits `next:` pointers (and `\"next\"` arrays with `--json`).
 Run `rewind <command> --help` as the single source of truth for flags, mechanics, and examples.";
 
 const TOP_LEVEL_AFTER_HELP: &str = "\
-Commands by Workflow:
-
-Triage & Diagnosis:
-  diagnose                  Triage failed Gradle builds, logs, or JUnit XMLs (`[infra]` vs `[code]`)
-  repro                     Reproduce, triage, prove, and localize a `capsule-v1.json` failure
-  triage                    Classify a flaky test, run ID, or log into an actionable root-cause bucket
-  why-no-repro              Diagnose why a flaky bug did not reproduce across 7 control-plane checks
-  scan                      Statically scan Java, Kotlin, and Python files for flakiness smells
-  unleash                   Hunt a compiled JVM test suite for flaky tests and print verified repro commands
-  import-failure            Synthesize `capsule-v2.bin`, `ExpectedSignature`, & `FaultSpecV1` from CI logs/JUnit XML
-  classify-diff             DeFlaker diff impact classifier (`likely_regression` vs `pre_existing_flake`)
-  slice-crash               Slice JVM crash stack traces against bytecode for surgical breakpoints
-
-Schedule Search, Replay & Inspection:
-  check                     Search deterministic schedules/perturbations to reproduce & localize a bug
-  where                     Reconstruct thread, lock, connection, and async-chain state at a step
-  events                    Query canonical execution events recorded for a run
-  replay                    Deterministically replay a recorded run and verify SHA-256 `eventHash` parity
-  fork                      Replay through `<STEP>`, then branch onto a new schedule from `<STEP> + 1`
-  fork-sweep                Sweep counterfactual fork points across `[from, to]` for suffix failures
-  ls                        List recorded runs across Rewind run stores
-  jvm                       Explicit JVM runtime namespace (`rewind jvm <subcommand>`)
-  py                        Explicit Python runtime namespace (`rewind py <subcommand>`)
-
-Targeted Sweeps, Faults & Clustering:
-  confirm                   Actively confirm or refute candidate data races and lock cycles from a run
-  sleep-sweep               Sweep recorded sleep and timed-wait sites under `0x`, `2x`, and `never`
-  bisect-time               Binary-search virtual-clock epochs (or `--queue-delay` dispatch delays)
-  sweep-queue-delay         Binary-search artificial executor/queue delays `[min_ms, max_ms]`
-  sweep-env                 Sweep manifest-guided `TZ`, `LC_ALL`, virtual CPUs, `HOME`/`PATH`, & `listdir`
-  fault-spec                Extract deterministic `rewind-fault-spec/v1` network/RPC fault rules
-  replay-fork               Reconstruct CI single-fork JVM test order from JUnit `TEST-*.xml` reports
-  cluster                   Cluster failing runs by normalized stack signature and rank causal orderings
-  audit-blindspots          Diff recorded manifest vs OS syscalls to find native/JNI file-open blind spots
-
-Bisection, Minimization & Diffs:
-  bisect-order              Delta-debug test-order pollution into a minimal `(polluter, victim)` pair
-  bisect-parallel           Delta-debug parallel test collisions into a minimal colliding subset
-  minimize                  Delta-debug a failing schedule into minimal required context switches
-  diff-runs                 Diff two recorded runs side-by-side to pinpoint first canonical divergence
-  diff-artifacts            Compare ZIP/JAR/WHL archives, files, or directories for nondeterminism
-
-Counterfactual Causal Proofs:
-  prove                     Construct or re-verify (`--verify`) a 1-step counterfactual `rewind-proof/v1`
-  prove-build               Prove the minimal adjacent Gradle task swap causing build divergence
-
-Gradle Build Order, Classpath, Hermeticity & History:
-  check-build               Detect order-dependent Gradle task failures and nondeterministic outputs
-  why-failed                Reconstruct causal Gradle task chain, missing producers, and log causes
-  audit-classpath           Audit JVM classpath entries for shadowed classes and ABI linkage mismatches
-  audit-bytecode            Statically audit JVM bytecode (`.class`/JARs) for concurrency & Gradle hazards
-  bisect-tasks              Delta-debug failing vs passing Gradle task orders into a conflicting pair
-  verify-cache              Verify Gradle build-cache relocatability across distinct workspace directories
-  verify-config-cache       2-run (cold -> warm) Gradle Configuration Cache proof & remediation parser
-  verify-ic                 2-run incremental vs clean (`--rerun-tasks`) `.class` ABI & bytecode verifier
-  verify-inputs             Enforce a Gradle task's declared inputs inside an isolated allowlist sandbox
-  verify-normalizers        Test Gradle task sensitivity to no-op input formatting changes
-  fuzz-inputs               Fuzz task inputs with seeded perturbations to expose stale caches/diffs
-  audit-relocatability      Audit Gradle build outputs for embedded absolute paths and host metadata
-  diff-build-inputs         Diff Gradle task cache fingerprints between baseline and current builds
-  suggest-task-annotations  Emit Kotlin & Groovy task annotation and ordering fixes from reports
-  bisect-change             Binary-search git history `[good..bad]` using clean `git archive` snapshots
-  check-history             Walk recent git commits comparing incremental vs clean Gradle build parity
-  audit-build-syscalls      Audit build filesystem syscalls against declared task inputs and outputs
-
-Snapshots, Toolchains & Installers:
-  snapshot-doctor           Probe host CoW FS, CRIU, open-source VM runtimes, and cached Linux JDKs
-  jdk-fetch                 Fetch or list cached hermetic GPLv2+CE OpenJDK toolchains
-  bazel-wrap                Bazel `--run_under` wrapper with zero-pollution `rewind-bazel-capsule.json` capture
-  install-gradle            Extract Gradle plugin JARs and manage always-on `init.d` profiling
-  install-maven             Install/inspect/remove always-on Maven profiling in `.mvn/extensions.xml` & `jvm.config`
-  install-pytest            Install/inspect/remove always-on failure-only pytest hook in `conftest.py`
-  install-skills            Interactive terminal-only plugin & skill installer (alias: `install-plugin`)
-  uninstall-plugin          Interactive terminal-only plugin uninstaller (alias: `uninstall-skills`)
-  help                      Print help for a subcommand (`rewind help <command>`)
+Workflow Overview:
+  check      Deterministic schedule/chaos/confirm/sleep/queue-delay/env checks
+  hunt       Autonomous flake hunter, plus `hunt scan` & `hunt bytecode`
+  repro      Reproduce capsules (`capsule-v1.json`/`capsule-v2.bin`) & `repro import`
+  inspect    Inspect runs: `ls`, `where`, `events`, `diff`, `why-no-repro`, `slice`
+  replay     Replay recorded runs & `fork`, `fork-sweep`, `minimize`
+  prove      Counterfactual causal proof (`rewind-proof/v1` / `--verify`) & `prove build`
+  bisect     Delta-debug & binary search: `order`, `parallel`, `tasks`, `time`, `change`
+  build      Gradle checks: `check`, `diagnose`, `verify`, `classpath`, `syscalls`, `diff`
+  triage     Root-cause failure classifier & `triage diff` (regression vs flake)
+  setup      Toolchains & integrations: `gradle`, `pytest`, `skills`, `doctor`, `jdk`
 
 Quick Start (see `rewind <command> --help` for flags, mechanics, and examples):
-  rewind diagnose --dir . --log build.log
+  rewind build diagnose --dir . --log build.log
   rewind triage -- tests/test_counter.py::test_counter_buggy
-  rewind check -- tests/test_counter.py::test_counter_buggy";
+  rewind check --strategy all --seeds 50 -- tests/test_counter.py::test_counter_buggy";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -177,806 +101,18 @@ struct RewindUnifiedCli {
     command: RewindCommand,
 }
 
-#[derive(Debug, Subcommand)]
-enum RewindCommand {
-    /// Triage failed Gradle builds, console logs, or JUnit XML results into next commands.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Triage failed Gradle builds, build console logs (`--log`), or JUnit XML test
-  suites into deduplicated failures, `[infra]` vs `[code]` classifications, and
-  actionable `next:` commands.
-
-How It Works:
-  Performs Layer 0 passive analysis by reading `build/reports/rewind/failure-report.json`,
-  scanning `**/build/test-results/**/TEST-*.xml`, and optionally parsing `--log <PATH>`
-  against known Gradle/JVM infrastructure and code failure signatures without
-  re-running tasks.",
-        after_help = "\
-Examples:
-  rewind diagnose
-  rewind diagnose --dir examples/jvm-gradle-project --log build.log
-  rewind diagnose --report build/reports/rewind/failure-report.json --max-stack-frames 25 --json
-
-See Also:
-  rewind repro --help        Reproduce & localize from a captured capsule
-  rewind check-build --help  Shuffle Gradle tasks for order or cache flakiness
-  rewind why-failed --help   Diagnose failures across build, test, and run stores"
-    )]
-    Diagnose(DiagnoseArgs),
-
-    /// Reproduce, triage, prove, and localize failures from a `capsule-v1.json`, Bazel, or imported `capsule-v2.bin` capsule.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Reproduce a failed Gradle build or test from a captured `capsule-v1.json`
-  (`rewind-capsule/v1`), separating `[PROVEN]` from `[candidate]` culprit
-  source ranges (`rewind-proof/v1`) with `next:` pointers.
-
-How It Works:
-  Loads `<CAPSULE_PATH>` (or discovers the newest capsule under `--dir` with `--last`),
-  verifies OS/JDK/CPU/classpath parity, classifies infra signatures, reruns the
-  exact JVM launch uninstrumented, probes order sensitivity, runs `SyncSketchV1`-guided
-  schedule search up to `--seeds`, and drives counterfactual causal proof.
-
-Imported capsule-v2.bin (`rewind import-failure`):
-  It records only the failure (test id, exception, frames), no launch. For a JVM test
-  (`pkg.Class#method`, from the capsule or `--target`) the launch is built locally from
-  `--cp` or the classpath `rewind check` would resolve under `--dir`, plus the local JDK,
-  and the pipeline above runs with the imported failure as expected signature. Unknown
-  target, pytest node id, or unresolvable classpath: a diagnosis-only `inconclusive`
-  report (`diagnosis_only: ...`) saying what is missing, with runnable `next` commands.
-
-Capsule Trust:
-  A capsule is data, not an execution plan: the JDK is resolved locally (a capsule-named
-  java is used only when it is a JDK under a trusted local JDK location), the working dir
-  and classpath must lie inside `--dir`, a `--trust-root`, or the Gradle/Maven caches
-  (foreign CI paths are rebased, missing ones dropped), JVM args pass an allowlist, and
-  test selectors starting with `-` are refused. Every decision is listed in the
-  `capsule_trust` stage and the JSON `trust` object. Widen with `--trust-root`,
-  `--allow-jvm-arg`, `--java-home`, or `--trust-capsule` (verbatim launch, with a warning).
-
-Exit Codes:
-  1  Failure or flake reproduced/classified (`deterministic_failure`, `flake_proven`, `flake_suspected`, `infrastructure`).
-  2  Inconclusive, diagnosis-only, or launch blocked by the capsule trust policy (`trust.blocked`).",
-        after_help = "\
-Examples:
-  rewind repro --last
-  rewind repro build/reports/rewind/capsule-v1.json --seeds 200 --json
-  rewind repro --last --dir examples/jvm-gradle-project --jobs 2
-  rewind repro capsule-v2.bin --dir . --target com.acme.FooTest#bar --seeds 50
-
-See Also:
-  rewind diagnose --help      Passive failure analysis of Gradle reports/logs
-  rewind prove --help         Counterfactual causal proof of a failing run
-  rewind why-no-repro --help  Explain why a flaky bug did not reproduce locally"
-    )]
-    Repro(ReproArgs),
-
-    /// Classify a flaky/failing test, run ID, or log into an actionable root-cause bucket.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Classify why a test or run failed (`order_dependency`, `infrastructure`,
-  `environment_failure`, `harness_error`, `outside_managed_boundary`,
-  `statistical_hypothesis`, `concurrency_or_timing`, or `deterministic_failure`)
-  and emit concrete `next:` commands before investing schedule seeds.
-
-How It Works:
-  Inspects an existing stored run (`--run-id`), parses an offline build/test log
-  (`--log`), or executes bounded live probes (isolated baseline, optional `--suite`
-  comparison, and `--order-seeds`) while checking harness health, managed boundary
-  coverage (`steps == 0` / `unmanaged_threads_observed`), and entropy/log signals.",
-        after_help = "\
-Examples:
-  rewind triage -- tests/test_counter.py::test_counter_buggy
-  rewind triage --suite tests/test_suite.py -- tests/test_suite.py::test_victim
-  rewind triage --run-id a1b2c3d4 --json
-  rewind triage --log build.log --json
-
-See Also:
-  rewind check --help         Deterministic schedule search across seeds
-  rewind why-no-repro --help  7-diagnostic control-plane analysis on no-repro
-  rewind bisect-order --help  Delta-debug test-order pollution into a pair"
-    )]
-    Triage(TriageArgs),
-
-    /// Search deterministic schedules (`pct`/`pct-sync`/`wakeup`/`conflict`/`surgical`/`starve`/`exhaustive`/`guided`/`random`/`all`) and localize decidingStep.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Search deterministic thread schedules to reproduce intermittent concurrency,
-  timing, classpath, or boundary bugs, clustering failures (`clustering`) and
-  reporting failing `run_id`s, `decidingStep` (or `decidingRange`), and `next:`
-  pointers.
-
-How It Works:
-  Runs threads under Rewind's single-token cooperative scheduler (`--strategy`)
-  across `--seeds` with optional zero-false-positive detectors, chaos perturbations,
-  virtual clocks, and boundary/snapshot controls (`--unmanaged`, `--port-isolation`,
-  `--fault-spec`, `--queue-delay-max-ms`, `--snapshot-mode`). Automatically
-  clusters failures and correlates ordering predicates.",
-        after_help = "\
-Examples:
-  rewind check --strategy all --seeds 50 -- tests/test_counter.py::test_counter_buggy
-  rewind check --strategy exhaustive --max-preemptions 2 -- tests/test_counter.py::test_counter_buggy
-  rewind check --strategy guided --seeds 40 -- tests/test_counter.py::test_counter_buggy
-  rewind check --runtime jvm --cp build/classes/java/test --junit --all-deterministic --shuffle-classpath --seeds 50 -- com.example.MyTest#myTest
-
-See Also:
-  rewind where --help         Inspect thread/lock state at decidingStep
-  rewind prove --help         Counterfactual proof & culprit source-range ranking
-  rewind why-no-repro --help  Diagnose runs that pass or miss managed boundaries"
-    )]
-    Check(UnifiedCheckArgs),
-
-    /// Reconstruct thread/lock/blocked/sleeping state at a step (defaults to failure step).
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Reconstruct exact per-thread execution state (`runnable`, `blocked`, `sleeping`,
-  `finished`), held/waited resources, source locations, and surrounding events at
-  `--step` (defaulting to the failure step), emitting `next:` pointers.
-
-How It Works:
-  Streams canonical `events.jsonl` from the resolved run store and folds thread
-  and lock state transitions deterministically up to `--step` without
-  re-executing the target.",
-        after_help = "\
-Examples:
-  rewind where a1b2c3d4
-  rewind where a1b2c3d4 --step 14 --context-window 8
-  rewind where a1b2c3d4 --step 14 --json
-
-See Also:
-  rewind events --help     Query filtered execution events in a step window
-  rewind fork --help       Branch a counterfactual schedule from <STEP> + 1
-  rewind diff-runs --help  Diff two runs to pinpoint first divergence"
-    )]
-    Where(WhereArgs),
-
-    /// Explain why a flaky bug did not reproduce across 7 control-plane diagnostics.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Explain why a flaky bug failed to reproduce across 7 control-plane diagnostics
-  (`target_executed`, `threads`, `callbacks`, `external_boundaries`, `clock`,
-  `environment`, and `schedule_diversity`), emitting concrete `next:` commands.
-
-How It Works:
-  Inspects a stored run (`[RUN_ID]`) or batch (`--target`), verifying target
-  execution, unmanaged boundary/callback/I/O/clock escapes, optional `--capsule`
-  environment parity (OS/JDK/classpath/CPU), and distinct schedule coverage.",
-        after_help = "\
-Examples:
-  rewind why-no-repro
-  rewind why-no-repro a1b2c3d4 --capsule ci-capsule.json --json
-  rewind why-no-repro --target tests/test_app.py::test_fn
-
-See Also:
-  rewind triage --help            Classify root cause before spending seeds
-  rewind audit-blindspots --help  Static scan for unmanaged threads/I/O/wall clocks
-  rewind check --help             Explore schedules with unmanaged/fault/delay options"
-    )]
-    WhyNoRepro(WhyNoReproArgs),
-
-    /// Query canonical execution events recorded for a run.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Query canonical execution events recorded for a run using bounded step-range,
-  thread, and event-kind filters to build a focused timeline and `next:` pointers.
-
-How It Works:
-  Streams the run's recorded `events.jsonl` trace and filters records in-memory
-  by `[--from, --to]`, `--thread`/`--tid`, and `--kind` without re-running the
-  target.",
-        after_help = "\
-Examples:
-  rewind events a1b2c3d4 --from 10 --to 30
-  rewind events a1b2c3d4 --tid T1 --kind SYNC_BLOCK
-  rewind events a1b2c3d4 --kind MEM_WRITE --json
-
-See Also:
-  rewind where --help      Reconstruct thread/lock state at a specific step
-  rewind diff-runs --help  Compare events between passing and failing runs
-  rewind ls --help         List recorded runs and statuses"
-    )]
-    Events(EventsArgs),
-
-    /// Deterministically replay a recorded run and verify exact SHA-256 eventHash parity.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Deterministically re-execute a recorded run and verify SHA-256 `eventHash`
-  parity (`identical=true` or `divergence` diagnostics), surfacing leaked wall
-  clocks, unmanaged I/O, or external state.
-
-How It Works:
-  Replays the recorded decisions in `schedule.bin` under the same cooperative
-  runtime configuration, computes the canonical `events.jsonl` SHA-256 hash, and
-  compares it step-by-step against the parent run.",
-        after_help = "\
-Examples:
-  rewind replay a1b2c3d4
-  rewind replay a1b2c3d4 --json
-  rewind replay a1b2c3d4 --runtime jvm --cp build/classes/java/test
-
-See Also:
-  rewind diff-runs --help  Pinpoint first divergence between two runs
-  rewind fork --help       Branch a new schedule after a deterministic prefix
-  rewind where --help      Inspect thread/lock state at a failure or divergence step"
-    )]
-    Replay(UnifiedReplayArgs),
-
-    /// Replay through `<STEP>`, then explore a new schedule (`pct`/`pct-sync`/`wakeup`/`conflict`/`starve`/`random`) from `<STEP> + 1`.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Replay a parent run deterministically through `<STEP>`, then branch onto a new
-  schedule from `<STEP> + 1` to test counterfactual interleavings and produce a
-  child `run_id` with `next:` pointers.
-
-How It Works:
-  Feeds the prefix `[0..STEP]` from `schedule.bin` into the cooperative scheduler
-  (optionally accelerated via `--snapshot-mode`), then switches to `--seed` and
-  `--strategy` at `<STEP> + 1` while preserving virtual clock, RNG, and chaos
-  continuity.",
-        after_help = "\
-Examples:
-  rewind fork a1b2c3d4 14 --seed 1
-  rewind fork a1b2c3d4 --from 14 --seed 2 --strategy pct-sync
-  rewind fork a1b2c3d4 14 --seed 0 --json
-
-See Also:
-  rewind fork-sweep --help  Sweep fork steps across `[--from, --to]`
-  rewind prove --help       Automate counterfactual proof and source-range ranking
-  rewind where --help       Choose a `<STEP>` from thread/lock state"
-    )]
-    Fork(UnifiedForkArgs),
-
-    /// Sweep fork steps across `[from, to]` using `wakeup`/`pct`/`pct-sync`/`conflict`/`starve`/`random` to surface suffix failures.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Sweep counterfactual fork points across `[--from, --to]` to surface nearby suffix
-  failures or map the passing/failing boundary, emitting failing fork `run_id`s
-  and `next:` pointers.
-
-How It Works:
-  Iterates steps from `--from` to `--to` by `--stride` (optionally in parallel via
-  `--jobs` and accelerated via `--snapshot-mode`), replaying each prefix and
-  exploring `--seeds` suffix schedules per step.",
-        after_help = "\
-Examples:
-  rewind fork-sweep a1b2c3d4 --from 10 --to 30
-  rewind fork-sweep a1b2c3d4 --from 10 --to 30 --stride 2 --seeds 3 --strategy pct-sync --keep-going
-  rewind fork-sweep a1b2c3d4 --from 0 --to 50 --jobs 2 --json
-
-See Also:
-  rewind fork --help      Single-step counterfactual fork from `<STEP> + 1`
-  rewind minimize --help  Shrink a failing schedule to minimal context switches
-  rewind where --help     Inspect thread/lock state around `<STEP>`"
-    )]
-    ForkSweep(UnifiedForkSweepArgs),
-
-    /// Run Level 2 Gradle task-order shuffling and pinpoint conflicting task pairs.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Detect order-dependent Gradle task failures and nondeterministic build outputs
-  across shuffled task graphs, reporting `conflicting_task_pairs`, `output_variants`,
-  and `next:` pointers.
-
-How It Works:
-  Executes `./gradlew` across `--seeds` cycle-free `mustRunAfter` permutations
-  (preserving `dependsOn` edges with `--rerun-tasks --no-build-cache`, optionally
-  isolated via `--vm` or `--snapshot-mode`) and SHA-256-hashes `--output-file`
-  targets to correlate conflicts with earlier/later task pairs.",
-        after_help = "\
-Examples:
-  rewind check-build --dir examples/jvm-gradle-project --seeds 10 -- :sub-a:gen :sub-b:use
-  rewind check-build --seeds 10 --output-file build/libs/app.jar --stop-on-conflict -- assemble
-  rewind check-build --dir . --seeds 10 --json -- check
-
-See Also:
-  rewind bisect-tasks --help    Delta-debug conflicting pairs to minimal edge set
-  rewind prove-build --help     Synthesize & verify a minimal `mustRunAfter` fix
-  rewind diff-artifacts --help  Explain byte-level differences between build outputs"
-    )]
-    CheckBuild(CheckBuildArgs),
-
-    /// Delta-debug test-order pollution into a minimal `(polluter, victim)` pair.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Delta-debug test-order pollution across an ordered test sequence into a minimal
-  `(polluter, victim)` pair (or minimal failing prefix), retaining the failing
-  `run_id` and `next:` pointers.
-
-How It Works:
-  Binary-searches the earliest failing prefix (or skips straight to `--victim`)
-  and applies `ddmin` subset reduction while preserving execution order, pruning
-  ephemeral passing runs.",
-        after_help = "\
-Examples:
-  rewind bisect-order -- test_a test_b test_c
-  rewind bisect-order --test-order-seed 42 --max-runs 50 -- tests/test_suite.py::test_1 tests/test_suite.py::test_2
-  rewind bisect-order --runtime jvm --junit --victim com.example.T#victim -- com.example.T#p1 com.example.T#victim
-
-See Also:
-  rewind triage --help           Confirm `order_dependency` before bisecting
-  rewind check --help            Reproduce under shuffled test ordering (`--test-order-seed`)
-  rewind bisect-parallel --help  Delta-debug parallel test collisions"
-    )]
-    BisectOrder(BisectOrderArgs),
-
-    /// Delta-debug parallel test collisions into a minimal colliding pair.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Delta-debug parallel test collisions (shared files, ports, globals, or static
-  state) into a minimal colliding pair or subset, retaining failing `run_id`s
-  and `next:` pointers.
-
-How It Works:
-  Evaluates candidate test subsets concurrently across `--jobs` workers under
-  Rewind scheduling and applies `ddmin` reduction until no smaller subset
-  reproduces the parallel collision.",
-        after_help = "\
-Examples:
-  rewind bisect-parallel --jobs 2 -- test_a test_b test_c
-  rewind bisect-parallel --jobs 2 --max-runs 80 -- tests/test_a.py::test_1 tests/test_b.py::test_2
-  rewind bisect-parallel --runtime jvm --junit --jobs 2 -- com.example.A#t1 com.example.B#t2
-
-See Also:
-  rewind bisect-order --help  Delta-debug sequential test-order pollution
-  rewind check --help         Isolate port/race issues with `--port-isolation` or `--detect-port-leaks`"
-    )]
-    BisectParallel(BisectParallelArgs),
-
-    /// Delta-debug a failing schedule into a minimal set of context switches.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Shrink a failing multi-threaded schedule into a minimal set of context switches
-  that still triggers the failure, emitting `minimized_run_id`,
-  `minimal_switch_points`, and `next:` pointers.
-
-How It Works:
-  Groups consecutive same-thread steps from `schedule.bin` into blocks and runs
-  `ddmin` / greedy switch-block elimination within `--max-runs` until every
-  remaining context switch is required.",
-        after_help = "\
-Examples:
-  rewind minimize a1b2c3d4
-  rewind minimize a1b2c3d4 --max-runs 100 --json
-  rewind minimize a1b2c3d4 --runtime jvm --cp build/classes/java/test
-
-See Also:
-  rewind prove --help      Prove & rank the minimal causal `decidingRange`
-  rewind where --help      Inspect state at each minimal switch point
-  rewind diff-runs --help  Compare minimized run against a passing sibling"
-    )]
-    Minimize(MinimizeArgs),
-
-    /// Diff two recorded runs side-by-side to pinpoint first canonical divergence.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Compare two recorded runs side-by-side (passing vs. failing, or parent vs.
-  diverged replay) to pinpoint the first canonical event divergence, lock/field/clock
-  deltas, and `next:` pointers.
-
-How It Works:
-  Loads `events.jsonl` for both runs from the store, aligns canonical events
-  step-by-step to locate the first divergence, and summarizes lock contention,
-  memory access counts, and virtual-clock deltas.",
-        after_help = "\
-Examples:
-  rewind diff-runs a1b2c3d4 e5f67890
-  rewind diff-runs a1b2c3d4 e5f67890 --context 10 --json
-  rewind diff-runs a1b2c3d4 e5f67890 --store .rewind/runs
-
-See Also:
-  rewind where --help   Inspect full thread/lock state at the divergence step
-  rewind events --help  Filter raw canonical events around the divergence step
-  rewind replay --help  Verify replay parity on a single run"
-    )]
-    DiffRuns(DiffRunsArgs),
-
-    /// Compare two build artifacts (ZIP/JAR/WHL archives, files, or directories) deterministically.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Compare two build artifacts (ZIP/JAR/WHL archives, regular files, or directories)
-  to classify non-reproducible diffs (`entry_order`, `timestamp`, `permissions`,
-  `embedded_absolute_path`, `embedded_hostname_or_user`, `reordered_lines`,
-  `lambda_numbering`, `content_diff`), attribute writers via `--writers`, and emit
-  remediations. `kind: identical` (exit 0) only when the bytes are identical;
-  archives with identical entries but different bytes report the container-level
-  cause (detail `archive_container: ...` for archive comment, header flags, extra
-  fields or compression stream, else `unexplained_byte_difference: ...`) and
-  exit 1 like any other difference.
-
-How It Works:
-  Parses ZIP/JAR/WHL central directories and inflates entries in pure Rust (or
-  walks files/directories), comparing order, timestamps, permissions, digests, and
-  content patterns up to `--max-entries`, optionally joining `--writers` manifests.",
-        after_help = "\
-Examples:
-  rewind diff-artifacts build/libs/a.jar build/libs/b.jar
-  rewind diff-artifacts dist/a.jar dist/b.jar --writers build/reports/rewind/task-io-manifest.json
-  rewind diff-artifacts dist/run1 dist/run2 --max-entries 100 --json
-
-See Also:
-  rewind check-build --help            Generate artifacts across shuffled task orders
-  rewind verify-normalizers --help     Verify Gradle archive normalization settings
-  rewind audit-relocatability --help   Audit tasks for path/timestamp/locale leaks"
-    )]
-    DiffArtifacts(DiffArtifactsArgs),
-
-    /// List recorded runs across `.rewind-rt/runs`, `.rewind/runs`, and `build/reports/rewind/runs`.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  List recorded runs with status, strategy, seed, step count, and target summary to
-  locate failures (`fail`, `deadlock`, `timeout`, `unmanaged_error`, `divergence`)
-  and their `run_id`s.
-
-How It Works:
-  Scans Rewind run stores (`.rewind-rt/runs`, `.rewind/runs`, and
-  `build/reports/rewind/runs`, or `--store`), reads `run.json` metadata sorted
-  newest-first, and filters by `--status`, `--target`, and `--limit`.",
-        after_help = "\
-Examples:
-  rewind ls
-  rewind ls --status fail --limit 20
-  rewind ls --target CounterTest --json
-
-See Also:
-  rewind where --help    Inspect a listed `run_id` at its failure step
-  rewind replay --help   Verify deterministic replay of a listed `run_id`
-  rewind cluster --help  Cluster multiple failed runs by signature and predicates"
-    )]
-    Ls(LsArgs),
-
-    /// Explicit JVM runtime commands (`rewind jvm check`, `rewind jvm replay`, ...).
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Run Rewind runtime subcommands (`check`, `replay`, `fork`, `fork-sweep`,
-  `where`, `events`, `ls`) explicitly against the JVM backend when target
-  inference is ambiguous or JVM flags (`--cp`, `--junit`, `--agent-jar`,
-  `--jvm-arg`, `--jdk-vendor`, `--jdk-version`) are needed.
-
-How It Works:
-  Selects `JvmBackend` directly and attaches the ASM bytecode agent (`rewind-agent-all.jar`)
-  to intercept monitors, `java.util.concurrent` locks/atomics, virtual time, PRNGs,
-  and threads under Rewind's cooperative scheduler.",
-        after_help = "\
-Examples:
-  rewind jvm check --cp build/classes/java/test --junit --seeds 50 -- com.example.MyTest#myTest
-  rewind jvm replay a1b2c3d4
-  rewind jvm where a1b2c3d4 --step 14
-
-See Also:
-  rewind check --help          Unified schedule search (auto-detects JVM or Python)
-  rewind jdk-fetch --help      Fetch/cache a hermetic Temurin/Zulu/Corretto JDK
-  rewind install-gradle --help Install embedded agent/Gradle JARs into `~/.rewind`"
-    )]
-    Jvm(JvmNamespaceArgs),
-
-    /// Explicit Python runtime commands (`rewind py check`, `rewind py replay`, ...).
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Run Rewind runtime subcommands (`check`, `replay`, `fork`, `fork-sweep`,
-  `where`, `events`, `ls`) explicitly against Python when target inference is
-  ambiguous or Python flags (`--python`, `--venv`, `--runner`, `--preempt-on`) are
-  needed.
-
-How It Works:
-  Selects `PythonBackend` directly and instruments `threading`, `asyncio`/futures,
-  `time.sleep`/clocks, and `random`/`os.urandom` via `shared-op`, `line`, or
-  `instruction` preemption hooks under Rewind's cooperative scheduler.",
-        after_help = "\
-Examples:
-  rewind py check --seeds 50 -- tests/test_counter.py::test_buggy
-  rewind py check --venv .venv --preempt-on instruction --seeds 50 -- tests/test_race.py
-  rewind py replay a1b2c3d4
-
-See Also:
-  rewind check --help             Unified schedule search (auto-detects Python or JVM)
-  rewind audit-blindspots --help  Check Python code for raw OS threads or C-level waits"
-    )]
-    Py(PyNamespaceArgs),
-
-    /// Human-only interactive installer for Antigravity, Copilot CLI, and Claude Code plugin bundles.
-    #[command(
-        visible_alias = "install-plugin",
-        long_about = "\
-Intent & Outcome:
-  Interactively install Rewind skills and optional Gradle plugin bundles into
-  human agent hosts (Antigravity, Copilot CLI, Claude Code).
-
-How It Works:
-  Verifies an interactive human TTY (refusing non-TTY or agent environments) and
-  writes embedded skill files, agent/rule configs, and optionally `~/.rewind/`
-  Gradle JARs and init scripts for `--target`.",
-        after_help = "\
-Examples (must be run interactively in a human terminal):
-  rewind install-skills
-  rewind install-plugin --target claude --without-gradle
-  rewind install-plugin --target all --with-gradle
-
-See Also:
-  rewind uninstall-plugin --help  Remove installed Rewind agent plugin bundles
-  rewind install-gradle --help    Extract Gradle JARs and configure `--always-on` without skills"
-    )]
-    InstallSkills(InstallSkillsArgs),
-
-    /// Human-only interactive uninstaller for Rewind plugin bundles.
-    #[command(
-        visible_alias = "uninstall-skills",
-        long_about = "\
-Intent & Outcome:
-  Interactively remove Rewind plugin bundles and skills from Antigravity,
-  Copilot CLI, and/or Claude Code.
-
-How It Works:
-  Verifies an interactive human TTY (refusing non-TTY or agent environments) and
-  deletes installed Rewind skill/plugin directories for `--target`.",
-        after_help = "\
-Examples (must be run interactively in a human terminal):
-  rewind uninstall-plugin
-  rewind uninstall-plugin --target copilot
-  rewind uninstall-plugin --target all
-
-See Also:
-  rewind install-skills --help  Install skills, plugin configs, and optional Gradle JARs"
-    )]
-    UninstallPlugin(UninstallSkillsArgs),
-
-    /// Extract embedded Gradle plugin JARs and init scripts into `~/.rewind` (or `--dir`).
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Extract Rewind's embedded Gradle plugin JARs and init scripts into `~/.rewind`
-  (or `--dir`) and optionally enable or remove the always-on failure-capsule
-  profiler under `<GRADLE_USER_HOME>/init.d/`.
-
-How It Works:
-  Exactly one operation per invocation (`--always-on`, `--uninstall` and `--status`
-  are mutually exclusive). With no operation flag, unpacks embedded JARs and
-  `.gradle.kts` init scripts into `<dir>/lib/` and `<dir>/gradle/`. `--always-on`
-  also configures `<gradle-user-home>/init.d/rewind-profile-init.gradle.kts` at
-  `--profile-tier` (`tier0`, `tier1`, `tier2`); `--uninstall` removes only Rewind's
-  `init.d` script; `--status` reads both locations without writing (installed, tier,
-  plugin jar, and whether the script and artifacts match this binary) and exits 0.
-  `--json` works with every operation and includes `next` pointers.",
-        after_help = "\
-Examples:
-  rewind install-gradle
-  rewind install-gradle --always-on --profile-tier tier1
-  rewind install-gradle --status --json
-  rewind install-gradle --uninstall
-  rewind install-gradle --dir /tmp/rw --gradle-user-home /tmp/gh --status
-  ./gradlew rewindCheck -I ~/.rewind/gradle/rewind-init.gradle.kts
-
-See Also:
-  rewind repro --help        Reproduce and localize failures from captured capsules
-  rewind diagnose --help     Passive analysis of `failure-report.json` / logs
-  rewind check-build --help  Shuffle Gradle task graphs for ordering/cache bugs"
-    )]
-    InstallGradle(InstallGradleArgs),
-
-    /// Actively confirm or refute candidate races and lock cycles extracted from a run.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Actively confirm or refute candidate data races and lock-order inversions in a
-  recorded run, separating true bugs (`confirmed`) from benign patterns (`benign`)
-  with failing `run_id`s and `next:` pointers.
-
-How It Works:
-  Inspects `events.jsonl` for conflicting `MEM_READ`/`MEM_WRITE` accesses and
-  lock-order cycles, then runs targeted schedule forks at each candidate's step
-  for up to `--attempts` probes across `(A before B)` and `(B before A)` orderings.",
-        after_help = "\
-Examples:
-  rewind confirm a1b2c3d4
-  rewind confirm a1b2c3d4 --attempts 20 --json
-  rewind confirm a1b2c3d4 --runtime jvm --cp build/classes/java/test
-
-See Also:
-  rewind check --help   Run full schedule search with `--detect-races` / `--detect-lock-cycles`
-  rewind where --help   Inspect thread/lock state at a confirmed race step
-  rewind prove --help   Generate a 1-step counterfactual proof artifact"
-    )]
-    Confirm(ConfirmArgs),
-
-    /// Discover sleep/timed-wait sites and fork schedules under 0x, 2x, and never scaling.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Identify tests whose pass/fail outcome depends on `Thread.sleep`, `time.sleep`,
-  or timed-wait durations, reporting `flipping_sites`, failing `run_id`s, and
-  `next:` pointers.
-
-How It Works:
-  Records a baseline run, extracts sleep/timed-wait sites from `events.jsonl`, and
-  forks each site under `0x` (zero sleep), `2x` (doubled virtual delay), and
-  `never` (`--timeout-chaos`) scaling. On the JVM, each plain `Thread.sleep` site
-  also gets a `starve` probe: full runs over seeds 0-3 in which the first sleep at
-  the site, taken while another thread is runnable, gives that thread no progress
-  (virtual time still advances by the sleep). A failure there means the test uses
-  the sleep as synchronization; it is marked `timing_margin` with the sleep
-  duration as the margin. Probe runs record their scaling in `run.json`
-  (`perturbations.sleepScaleFactor` / `sleepScaleSite`), so `rewind replay`
-  reproduces them.",
-        after_help = "\
-Examples:
-  rewind sleep-sweep -- tests/test_timing.py::test_wait
-  rewind sleep-sweep --runtime jvm --cp build/classes/java/test --junit -- com.example.SleepTest#flaky
-  rewind sleep-sweep --json -- tests/test_timing.py::test_wait
-
-See Also:
-  rewind sweep-queue-delay --help  Binary-search async executor queue-delay thresholds
-  rewind bisect-time --help        Binary-search wall-clock epochs for date/expiry bugs
-  rewind check --help              Run schedule search with `--timeout-chaos` or `--clock-chaos`"
-    )]
-    SleepSweep(SleepSweepArgs),
-
-    /// Binary-search virtual-clock timestamps `[from-epoch, to-epoch]` or `--queue-delay` thresholds.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Pinpoint exact UTC timestamps where date/clock-dependent tests flip (expiry,
-  DST, leap day, Y2038), or pass `--queue-delay` to binary-search async dispatch
-  delays, emitting `last_pass`, `first_fail`, and `next:` pointers.
-
-How It Works:
-  Evaluates controlled virtual epochs across `[--from-epoch, --to-epoch]` (plus
-  optional `--probe-presets` like `midnight`, `leap_day`, `y2038`, `dst`) and
-  binary-searches down to `--tolerance-ms`, or delegates to queue-delay search
-  when `--queue-delay` is passed.",
-        after_help = "\
-Examples:
-  rewind bisect-time --from-epoch 2024-01-01 --to-epoch 2030-01-01 -- tests/test_cert.py::test_expiry
-  rewind bisect-time --probe-presets --json -- com.example.ClockTest#testMidnight
-  rewind bisect-time --queue-delay --queue-delay-max-ms 2000 -- com.example.AsyncTest#race
-
-See Also:
-  rewind sweep-queue-delay --help  Dedicated queue-delay threshold binary search
-  rewind sleep-sweep --help        Sweep 0x/2x/never scaling on sleep/timed-wait sites
-  rewind sweep-env --help          Sweep TZ/locale/CPU environment factors"
-    )]
-    BisectTime(BisectTimeArgs),
-
-    /// Binary-search artificial executor/queue dispatch delays `[min_ms, max_ms]` to expose async timing races.
-    #[command(
-        visible_alias = "queue-delay-sweep",
-        long_about = "\
-Intent & Outcome:
-  Pinpoint the smallest artificial executor/queue dispatch delay threshold in
-  milliseconds where an async/callback test flips between passing and failing,
-  retaining the failing run and emitting `next:` pointers.
-
-How It Works:
-  Probes `[--queue-delay-min-ms, --queue-delay-max-ms]` via
-  `REWIND_QUEUE_DELAY_MAX_MS` and binary-searches the pass/fail threshold down to
-  `--tolerance-ms`, pruning passing intermediate runs.",
-        after_help = "\
-Examples:
-  rewind sweep-queue-delay -- tests/test_async.py::test_race
-  rewind sweep-queue-delay --queue-delay-min-ms 0 --queue-delay-max-ms 2000 --json -- com.example.AsyncTest#race
-  rewind queue-delay-sweep --tolerance-ms 5 -- com.example.AsyncTest#race
-
-See Also:
-  rewind check --help        Reproduce async races with `--queue-delay-max-ms` / `--executor-descriptors`
-  rewind sleep-sweep --help  Sweep 0x/2x/never scaling on explicit sleep sites
-  rewind where --help        Inspect failing async run state"
-    )]
-    SweepQueueDelay(QueueDelaySweepArgs),
-
-    /// Extract deterministic `rewind-fault-spec/v1` network/RPC fault rules from traces or capsules.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Convert raw stack traces/logs (`--from-trace`) or Gradle failure capsules
-  (`--from-capsule`) into deterministic `rewind-fault-spec/v1` (`http`, `grpc`,
-  `socket`) fault rules ready for `rewind check --fault-spec`.
-
-How It Works:
-  Parses exception chains, HTTP/gRPC status codes, stream resets, timeouts, and
-  URL/authority/method targets from `--from-trace` (or stdin `-`) and/or
-  `--from-capsule`, deduplicates rules, and optionally writes `--out`.",
-        after_help = "\
-Examples:
-  rewind fault-spec --from-trace failure.log --out fault-spec.json
-  rewind fault-spec --from-capsule build/reports/rewind/capsule-v1.json --json
-  cat failure.log | rewind fault-spec --from-trace -
-
-See Also:
-  rewind check --help   Inject generated rules via `--fault-spec <PATH>`
-  rewind repro --help   Reproduce a failure from `capsule-v1.json`"
-    )]
-    FaultSpec(FaultSpecArgs),
-
-    /// Sweep environment factors (`TZ`, `LC_ALL`, virtual CPUs, empty HOME/PATH, listdir order).
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Uncover environment-dependent test flakiness (timezone, locale folding, CPU
-  count, missing `HOME`/`PATH`, or filesystem `listdir` ordering) and report
-  flipping factors with `next:` pointers.
-
-How It Works:
-  Inspects a baseline `manifest.json` (or `--manifest`) to prioritize relevant
-  environment factors (or sweeps all with `--all-factors`), re-running with
-  isolated overrides and retaining flipping runs.",
-        after_help = "\
-Examples:
-  rewind sweep-env -- tests/test_locale.py::test_upper
-  rewind sweep-env --all-factors --json -- tests/test_env.py::test_tz
-  rewind sweep-env --manifest .rewind-rt/runs/a1b2c3d4/manifest.json -- com.example.EnvTest
-
-See Also:
-  rewind bisect-time --help  Search virtual UTC epoch boundaries (`midnight`/`dst`/`y2038`)
-  rewind prove --help        Generate `PROVEN_INPUT_CAUSAL` proof (`--mode env`)"
-    )]
-    SweepEnv(SweepEnvArgs),
-
-    /// Reconstruct CI single-fork JVM test execution order from JUnit `TEST-*.xml` timestamps.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Reproduce CI single-worker JVM test-order pollution from JUnit `TEST-*.xml`
-  reports, printing the reconstructed class sequence (`--dry-run`) or executing
-  it under Rewind (`rewind bisect-order` ready).
-
-How It Works:
-  Parses timestamps, durations, and `hostname` attributes inside
-  `--junit-xml-dir`, selects the worker host (preferring `--hostname` or the
-  host with failures), sorts classes chronologically, and optionally runs a single
-  JVM fork.",
-        after_help = "\
-Examples:
-  rewind replay-fork --junit-xml-dir build/test-results/test --dry-run
-  rewind replay-fork --junit-xml-dir build/test-results/test --dry-run --json
-  rewind replay-fork --junit-xml-dir build/test-results/test --hostname ci-node-2 --cp build/classes/java/test
-
-See Also:
-  rewind bisect-order --help  Delta-debug the reconstructed order to `(polluter, victim)`
-  rewind triage --help        Verify order dependency on a failing test"
-    )]
-    ReplayFork(ReplayForkArgs),
-
-    /// Cluster failing runs by normalized stack signature and score causal ordering predicates.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Group failing runs into distinct bug clusters by exception type, normalized stack
-  frames, and deciding location, while ranking event-site orderings
-  `(site_a before site_b)` most correlated with failure.
-
-How It Works:
-  Scans Rewind run stores (`--store`, `--target`, `--run-id`, `--limit`), strips
-  addresses and line noise to bucket failures, and scores conditional failure
-  deltas `P(fail | A<B) - P(fail | B<A)` across event traces.",
-        after_help = "\
-Examples:
-  rewind cluster
-  rewind cluster --target CounterTest --limit 200 --json
-  rewind cluster --run-id fail_a --run-id fail_b --run-id pass_a
-
-See Also:
-  rewind ls --help     List raw run statuses before clustering
-  rewind where --help  Inspect thread/lock state for a cluster's representative `run_id`"
-    )]
-    Cluster(ClusterArgs),
-
+#[derive(Clone, Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_precedence_over_arg = true)]
+struct HuntArgs {
+    #[command(flatten)]
+    unleash: UnleashArgs,
+
+    #[command(subcommand)]
+    command: Option<HuntSubcommand>,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum HuntSubcommand {
     /// Statically scan Java, Kotlin, and Python files for common flakiness smells.
     #[command(
         long_about = "\
@@ -997,730 +133,20 @@ How It Works:
   out of the text listing and `--limit` unless `--include-low` (JSON always has them).
   `next:` names only test classes that contain or reach a finding, with the matching
   flag: `--clock-epoch midnight`, `--tz-chaos`, `--locale-chaos`,
-  `--collection-shuffle`, `--test-order-seed 1`, or `rewind sleep-sweep`.",
+  `--collection-shuffle`, `--test-order-seed 1`, or `rewind check --sleep-sweep`.",
         after_help = "\
 Examples:
-  rewind scan
-  rewind scan --dir src/test --limit 25
-  rewind scan --dir . --include-low
-  rewind scan --dir . --json
+  rewind hunt scan
+  rewind hunt scan --dir src/test --limit 25
+  rewind hunt scan --dir . --include-low --json
 
 See Also:
-  rewind check --help             Actively verify candidate targets under Rewind
-  rewind audit-blindspots --help  Check for native/JNI/syscall gaps beyond static smells"
+  rewind hunt --help   Actively probe compiled JVM test classes
+  rewind check --help  Run targeted concurrency/perturbation sweeps"
     )]
     Scan(ScanArgs),
 
-    /// Diff recorded input manifest against OS-level syscall opens to find native/JNI blind spots.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Detect files opened by native code, JNI libraries, or subprocesses outside
-  Rewind's JVM/Python hooks (`unobserved_native_opens`), reporting manifest
-  coverage and `next:` pointers.
-
-How It Works:
-  Diffs a recorded `manifest.json` against an offline `--syscall-log` (`strace`,
-  `dtruss`, `fs_usage`, or path list) or a live traced run of `<TARGET>`, filtering
-  system runtime libraries unless `--include-runtime-libs` is set.",
-        after_help = "\
-Examples:
-  rewind audit-blindspots --manifest manifest.json --syscall-log strace.log
-  rewind audit-blindspots --manifest manifest.json --syscall-log strace.log --project-root . --json
-  rewind audit-blindspots -- tests/test_native.py::test_ffi
-
-See Also:
-  rewind why-no-repro --help          Diagnose `outside_managed_boundary` or `replayable=false`
-  rewind audit-build-syscalls --help  Audit Gradle task syscalls against declared I/O"
-    )]
-    AuditBlindspots(AuditBlindspotsArgs),
-
-    /// Reconstruct causal Gradle task chain, missing producers, and failure signatures.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Explain why a Gradle build failed by joining failure reports, cache fingerprint
-  diffs, hermeticity reports, task I/O manifests, and logs into an upstream causal
-  chain, missing producer hints, and Kotlin/Groovy fixes.
-
-How It Works:
-  Reads `build/reports/rewind/` artifacts plus optional `--log <PATH>`,
-  reconstructs topological task order, identifies the first changed upstream task,
-  and matches consumer missing-file errors to producer outputs.",
-        after_help = "\
-Examples:
-  rewind why-failed --dir .
-  rewind why-failed --dir examples/jvm-gradle-project --log build.log
-  rewind why-failed --dir . --json
-
-See Also:
-  rewind diagnose --help                 Quick Layer 0 triage of `failure-report.json` / XML
-  rewind diff-build-inputs --help        Inspect detailed per-task cache fingerprint diffs
-  rewind suggest-task-annotations --help Generate Kotlin/Groovy `@Input`/`mustRunAfter` fixes"
-    )]
-    WhyFailed(WhyFailedArgs),
-
-    /// Audit JVM classpath jars/directories for duplicate classes and ABI linkage errors.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Diagnose `NoSuchMethodError`, `NoSuchFieldError`, `ClassNotFoundException`,
-  `NoClassDefFoundError`, and shadowed classes/resources across a JVM classpath,
-  pinpointing winning vs. shadowed JARs.
-
-How It Works:
-  Reads `--cp`, or for `--dir` uses the resolved Gradle test runtime classpath
-  cached by an earlier `rewind check` (`.rewind-rt/cache/classpath`, ignored once a
-  build file changes) and otherwise falls back to HEURISTIC discovery from build
-  output directories (not the resolved runtime classpath; the output says which).
-  Never launches Gradle. Parses `.class` constant pools and descriptors across
-  directories and JARs in order, resolves `--symbol` / `--error` queries (printed
-  first), and aggregates duplicates per (winner, shadowed) entry pair: conflicting
-  (members differ), differing (bytes only) and identical (not a conflict).
-  Missing or unreadable (corrupt/truncated) entries are listed and counted
-  (`missingEntries`, `unreadableEntries`), never silently skipped.
-
-Exit Codes:
-  0  clean: no member-level conflict, every query resolved
-  1  conflict: a duplicate class with different members, or a query proving the
-     class is absent or the winning copy lacks the member
-  2  incomplete (missing/unreadable entries without `--allow-missing`) or
-     unusable (no readable entry)",
-        after_help = "\
-Examples:
-  rewind audit-classpath --cp lib/a.jar:lib/b.jar --error 'NoSuchMethodError: com.example.Helper.run'
-  rewind audit-classpath --dir . --symbol 'com.example.Helper#run' --json
-  rewind audit-classpath --cp build/libs/a.jar:build/libs/b.jar --list-duplicates
-  rewind audit-classpath --cp \"$CP\" --allow-missing
-
-See Also:
-  rewind diagnose --help  Surface classpath linkage failures from Gradle logs
-  rewind check --help     Shuffle duplicate classpath entries (`--shuffle-classpath`)"
-    )]
-    AuditClasspath(AuditClasspathArgs),
-
-    /// Delta-debug failing vs passing Gradle task execution orders into minimal conflicting pair.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Isolate the minimal conflicting Gradle task pair `(earlier_in_pass, later_in_pass)`
-  behind an order-dependent build failure or nondeterministic `--output-file` hash.
-
-How It Works:
-  Takes `--passing-order` and `--failing-order` (or discovers them via seeds) and
-  runs binary/`ddmin` permutation search via `./gradlew` up to `--max-runs`
-  (optionally accelerated with `--snapshot-mode`) to pinpoint the flipping swap.",
-        after_help = "\
-Examples:
-  rewind bisect-tasks --dir . --passing-order :a:gen,:b:use --failing-order :b:use,:a:gen
-  rewind bisect-tasks --dir . --seeds 10 --output-file build/libs/app.jar -- :a:gen :b:use
-  rewind bisect-tasks --dir . --json
-
-See Also:
-  rewind check-build --help  Discover conflicting task orders across shuffled seeds
-  rewind prove-build --help  Prove the minimal swap and emit `mustRunAfter` fixes"
-    )]
-    BisectTasks(BisectTasksArgs),
-
-    /// Verify Gradle build cache relocatability across two distinct workspace directories.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Prove whether Gradle task outputs are relocatable across workspace paths
-  (`relocatable=true`) or polluted by embedded paths or nondeterministic bytes,
-  emitting `next:` pointers.
-
-How It Works:
-  Populates a local build cache from workspace A, builds `--build-cache` in a
-  differently named workspace B, verifies `FROM-CACHE` hits, and byte-diffs
-  the cached outputs against a clean build (only differing outputs are listed;
-  identical ones are counted in `identicalOutputs`).
-
-Verdict & Exit Codes (`verdict` in JSON; `relocatable` is true only for 0):
-  0  relocatable       FROM-CACHE hit(s) in B and every compared output matched
-  1  not_relocatable   B missed entries A stored, an output is missing, or an
-                       output embeds an absolute workspace path
-  1  not_reproducible  cache keys relocated, but outputs differ in content
-                       (timestamps / manifest stamps) from a clean build
-  2  inconclusive      no FROM-CACHE hit and nothing stored (cache disabled or
-                       no cacheable task), or no outputs were compared",
-        after_help = "\
-Examples:
-  rewind verify-cache --dir . -- assemble
-  rewind verify-cache --dir . --output-path build/libs/app.jar --json -- build
-  rewind verify-cache --dir examples/jvm-gradle-project -- build
-
-See Also:
-  rewind audit-relocatability --help     Audit path/host/VM-matrix leaks without cache hits
-  rewind diff-artifacts --help           Compare two artifact outputs in detail
-  rewind suggest-task-annotations --help Generate `@PathSensitive(PathSensitivity.RELATIVE)` fixes"
-    )]
-    VerifyCache(VerifyCacheArgs),
-
-    /// Verify a Gradle task's declared inputs in an isolated allowlist sandbox.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Catch undeclared Gradle task inputs (hidden files read from the project tree) by
-  running the task inside an isolated allowlist sandbox, returning missing paths
-  and `@InputFile` suggestions.
-
-How It Works:
-  Reads declared inputs from `cache-fingerprints.json` or `task-io-manifest.json`
-  (or `--fingerprints`), constructs an isolated sandbox via `--sandbox`, runs
-  `<TASK>`, and maps missing-file failures back to project inputs.",
-        after_help = "\
-Examples:
-  rewind verify-inputs --dir . -- :compileJava
-  rewind verify-inputs --dir . --sandbox symlink --allow gradle.properties -- :processResources
-  rewind verify-inputs --dir . --json -- :genDocs
-
-See Also:
-  rewind audit-build-syscalls --help     Trace actual `openat`/`rename` syscalls vs declarations
-  rewind suggest-task-annotations --help Generate `@InputFiles`/`@OutputDirectory` Kotlin/Groovy fixes"
-    )]
-    VerifyInputs(VerifyInputsArgs),
-
-    /// Test Gradle task input normalization sensitivity (CRLF, whitespace, comments, ordering).
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Verify whether Gradle tasks ignore inconsequential input mutations (line
-  endings, whitespace, comments, property order) without spurious cache misses or
-  output diffs.
-
-How It Works:
-  Applies deterministic formatting mutations to `--input` files in isolated
-  copies, runs the Gradle `<TASKS>`, and diffs `--output-path` artifacts against
-  the baseline.",
-        after_help = "\
-Examples:
-  rewind verify-normalizers --dir . --input src/main/resources/app.properties -- processResources
-  rewind verify-normalizers --dir . --input config.txt --output-path build/libs/app.jar --json -- build
-
-See Also:
-  rewind fuzz-inputs --help     Fuzz timestamp/order/metadata input sensitivity
-  rewind diff-artifacts --help  Inspect specific entry diffs in generated archives"
-    )]
-    VerifyNormalizers(VerifyNormalizersArgs),
-
-    /// Fuzz Gradle task inputs (timestamps, line endings, entry order, metadata) for determinism.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Fuzz declared or explicit task inputs over `--iterations` seeded perturbations
-  to expose order sensitivity, timestamp leakage, or locale/encoding fragility in
-  Gradle outputs.
-
-How It Works:
-  Mutates `--input` files across `--iterations` seeded perturbations (`--seed`),
-  runs Gradle `<TASKS>`, and compares `--output-path` digests and diff categories
-  against the baseline.",
-        after_help = "\
-Examples:
-  rewind fuzz-inputs --dir . --input src/main/resources/data.json --iterations 5 -- assemble
-  rewind fuzz-inputs --dir . --seed 42 --output-path build/libs/app.jar --json -- build
-
-See Also:
-  rewind verify-normalizers --help  Test structured CRLF/whitespace/comment normalization
-  rewind check-build --help         Shuffle Gradle task execution order"
-    )]
-    FuzzInputs(FuzzInputsArgs),
-
-    /// Audit Gradle outputs for absolute-path leakage across two different workspace roots.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Detect whether Gradle outputs embed workspace paths, hostnames, or OS/locale
-  metadata across distinct roots or `--vm-matrix` environments, reporting
-  non-relocatable entries and `next:` pointers.
-
-How It Works:
-  Builds `<TASKS>` cleanly across distinct workspace roots (optionally inside
-  `--vm` or a `--vm-matrix` of Linux/JDK environments) and diffs `--output-path`
-  artifacts to flag `embedded_absolute_path` and other leaks.
-
-Verdict & Exit Codes (`verdict` in JSON; `relocatable` is true only for 0):
-  0  relocatable      every compared output matched (timestamp-only zip
-                      differences are tolerated and counted)
-  1  not_relocatable  an output differs between the two workspace paths
-                      (embedded path or other content) or is missing
-  2  inconclusive     no outputs were found to compare
-  A build that fails in either workspace is an error (exit 1), never a pass.",
-        after_help = "\
-Examples:
-  rewind audit-relocatability --dir . -- assemble
-  rewind audit-relocatability --dir . --output-path build/libs/app.jar --json -- build
-
-See Also:
-  rewind verify-cache --help             Verify `FROM-CACHE` hits across distinct workspaces
-  rewind diff-artifacts --help           Compare two specific outputs byte-for-byte
-  rewind suggest-task-annotations --help Emit `@PathSensitive(PathSensitivity.RELATIVE)` fixes"
-    )]
-    AuditRelocatability(AuditRelocatabilityArgs),
-
-    /// Diff Gradle task cache fingerprints between previous and current builds.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Pinpoint which input file, property, dependency hash, or absolute path leak
-  invalidated a Gradle task's cache key between two builds.
-
-How It Works:
-  Compares `--baseline` (`cache-fingerprints.prev.json`) against `--current`
-  (`cache-fingerprints.json`), classifying changed files, properties,
-  dependencies, and absolute-path leaks per task.",
-        after_help = "\
-Examples:
-  rewind diff-build-inputs --dir .
-  rewind diff-build-inputs --baseline prev.json --current curr.json --json
-  rewind diff-build-inputs --dir examples/jvm-gradle-project
-
-See Also:
-  rewind why-failed --help               Correlate fingerprint diffs with task failures
-  rewind suggest-task-annotations --help Generate `@PathSensitive`/`@Input` Kotlin/Groovy fixes"
-    )]
-    DiffBuildInputs(DiffBuildInputsArgs),
-
-    /// Emit concrete Kotlin & Groovy Gradle task annotations and ordering fixes from reports.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Generate copy-pasteable Kotlin DSL and Groovy DSL Gradle fixes (`@PathSensitive`,
-  `@InputFiles`, `@OutputDirectory`, `mustRunAfter`, `@CacheableTask`) directly
-  from Rewind diagnostic reports.
-
-How It Works:
-  Reads `hermeticity-report.json` and `cache-fingerprints.json`, deduplicates
-  anti-patterns (path leaks, undeclared outputs, task overlaps, order conflicts),
-  and emits both Kotlin and Groovy snippets.",
-        after_help = "\
-Examples:
-  rewind suggest-task-annotations --dir .
-  rewind suggest-task-annotations --hermeticity hermeticity-report.json --fingerprints cache-fingerprints.json
-  rewind suggest-task-annotations --dir . --json
-
-See Also:
-  rewind why-failed --help            Trace build failure causal chain
-  rewind diff-build-inputs --help     Inspect raw fingerprint differences per task
-  rewind audit-relocatability --help  Detect path-dependent outputs before annotating"
-    )]
-    SuggestTaskAnnotations(SuggestTaskAnnotationsArgs),
-
-    /// Binary-search git commit history `[good..bad]` using clean `git archive` snapshots.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Find the exact first bad git commit that introduced a build or test regression
-  without mutating your working tree, reporting `first_bad_commit`,
-  `last_good_commit`, changed files, and `next:` pointers.
-
-How It Works:
-  Resolves the first-parent commit range `[--good..--bad]` and binary-searches
-  commits by extracting each revision via `git archive` into a fresh temp dir and
-  running `<COMMAND>`.",
-        after_help = "\
-Examples:
-  rewind bisect-change --good v1.0.0 --bad HEAD -- ./gradlew test
-  rewind bisect-change --dir . --good HEAD~10 --json -- sh -c 'cargo test'
-  rewind bisect-change --good abc1234 -- ./check.sh
-
-See Also:
-  rewind check-history --help  Compare incremental vs clean Gradle outputs per commit
-  rewind prove --help          Prove causality on the failing commit"
-    )]
-    BisectChange(BisectChangeArgs),
-
-    /// Walk recent git commits comparing incremental vs clean Gradle build outputs.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Detect stale incremental build state or cache poisoning across recent git
-  commits by flagging commits where incremental and clean builds diverge.
-
-How It Works:
-  Walks the last `--commits` revisions up to `--rev`, running `<TASKS>`
-  incrementally in a persistent workspace while comparing exit codes and
-  `--output-path` SHA-256 digests against fresh clean builds.",
-        after_help = "\
-Examples:
-  rewind check-history --dir . --commits 5 -- assemble
-  rewind check-history --dir . --rev main --commits 8 --output-path build/libs/app.jar --json -- build
-
-See Also:
-  rewind bisect-change --help  Binary-search a single command regression across git history
-  rewind verify-cache --help   Test Gradle build cache relocatability across directories"
-    )]
-    CheckHistory(CheckHistoryArgs),
-
-    /// Construct or verify a counterfactual causal proof (`rewind-proof/v1`) for a failing run.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Construct a machine-verifiable 1-step counterfactual proof (`rewind-proof/v1`:
-  `PROVEN_CAUSAL`, `PROVEN_PERTURBATION_CAUSAL`, or `PROVEN_INPUT_CAUSAL`) for a
-  failing run, or `--verify` an existing `proof.json` to confirm a fix (`FIXED`).
-
-How It Works:
-  Uses `--mode` (`auto`, `schedule`, `perturbation`, `env`) to search branch
-  points, forks passing/failing twin runs with identical prefixes (accelerated
-  via `--snapshot-mode` / `--no-warm-pool`), checks replay parity, and writes
-  `proof.json`. `--verify` re-executes the proof on the current code: `FIXED`
-  needs fresh evidence-eligible passes that reach the pivot sites with every
-  alternative order there exercised (decision receipts) or not enabled; a
-  matching failure re-proves the bug with fresh twins; anything else is
-  `INCONCLUSIVE` with a specific `causeKind`. Exit code 0 only for `FIXED`.",
-        after_help = "\
-Examples:
-  rewind prove a1b2c3d4 --json
-  rewind prove a1b2c3d4 --mode perturbation --max-probes 32
-  rewind prove --verify .rewind-rt/runs/a1b2c3d4/proof.json --json
-
-See Also:
-  rewind where --help       Inspect thread/lock state at the proven pivot step
-  rewind prove-build --help Construct & verify a counterfactual proof for Gradle tasks
-  rewind repro --help       Run full capsule reproduction + automatic proof pipeline"
-    )]
-    Prove(ProveArgs),
-
-    /// Prove the minimal adjacent Gradle task swap causing a build failure or output diff.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Isolate and verify a single adjacent Gradle task swap `(TaskA, TaskB)`
-  necessary and sufficient to flip pass/fail or `--output-file` SHA-256 digests,
-  emitting `PROVEN_BUILD_CAUSAL`, `mustRunAfter` fixes, and `proof.json`.
-
-How It Works:
-  Accepts `--passing-order` and `--failing-order` (or discovers them across
-  `--seeds`), bisects permutations against `./gradlew` (optionally via `--vm` or
-  `--snapshot-mode`) to an adjacent swap, and saves a `rewind-proof/v1` file.",
-        after_help = "\
-Examples:
-  rewind prove-build --dir . --passing-order :a,:b,:c --failing-order :c,:b,:a --json
-  rewind prove-build --dir examples/jvm-gradle-project --seeds 10 -- :sub-a:gen :sub-b:use
-  rewind prove-build --dir . --output-file build/libs/app.jar --out proof.json -- assemble
-
-See Also:
-  rewind check-build --help   Shuffle task graphs and detect conflicting task pairs
-  rewind bisect-tasks --help  Delta-debug conflicting pairs without proof generation
-  rewind prove --help         Re-verify any `proof.json` with `--verify`"
-    )]
-    ProveBuild(ProveBuildArgs),
-
-    /// Audit Gradle build filesystem syscalls against declared task inputs and outputs.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Detect undeclared file reads (`openat` read-only) and writes (`openat` write,
-  `rename`, `unlink`) during a Gradle build that break incrementality or caching,
-  returning exit code 1 with `@InputFile`/`@OutputFile` fixes and `next:` pointers.
-
-How It Works:
-  Compares declared inputs/outputs from `cache-fingerprints.json` or
-  `task-io-manifest.json` (`--fingerprints`) against an offline `--syscall-log` or
-  live `strace` execution natively on Linux or inside a `--vm` Linux instance.",
-        after_help = "\
-Examples:
-  rewind audit-build-syscalls --dir . --syscall-log strace.log --json
-  rewind audit-build-syscalls --dir . --vm --criu-vm rewind-linux -- :compileJava
-  rewind audit-build-syscalls --dir . --fingerprints build/reports/rewind/cache-fingerprints.json -- build
-
-See Also:
-  rewind verify-inputs --help     Verify declared task inputs in an isolated allowlist sandbox
-  rewind audit-blindspots --help  Audit native/JNI opens against a runtime `manifest.json`"
-    )]
-    AuditBuildSyscalls(AuditBuildSyscallsArgs),
-
-    /// Probe host CoW filesystem, CRIU, open-source VM runtimes, and cached Linux JDKs.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Report which snapshot tools the host has. Only `turbo` (in-process prefix
-  replay; no process image) is implemented: `criu` and `vm` are listed with the
-  detected tools and marked not implemented (they are refused). Also reports
-  APFS/reflink CoW and the Lima VM + cached Linux JDK used by
-  `check-build --vm-offline`, with `next:` pointers.
-
-How It Works:
-  Probes host OS/arch, filesystem reflink/clone support, `criu`, `limactl`, Apple
-  `container`, `vfkit`, `firecracker`, and `colima` (inspecting `--criu-vm` when
-  set), plus `REWIND_TOOLCHAINS_DIR` for cached Linux JDKs.",
-        after_help = "\
-Examples:
-  rewind snapshot-doctor
-  rewind snapshot-doctor --criu-vm rewind-criu --json
-  rewind snapshot-doctor --json
-
-See Also:
-  rewind jdk-fetch --help    Download/cache hermetic OpenJDKs (`linux`/`darwin`)
-  rewind fork --help         Use `--snapshot-mode turbo` for deep-prefix forks (criu/vm are refused)
-  rewind check-build --help  Use `--snapshot-mode` or `--vm` for Gradle task builds"
-    )]
-    SnapshotDoctor(SnapshotDoctorArgs),
-
-    /// Fetch or list cached hermetic GPLv2+CE OpenJDK toolchains (`temurin`, `zulu`, `zulu-crac`, `microsoft`, `corretto`, `openjdk`).
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Download, SHA-256 verify, and cache hermetic GPLv2+CE OpenJDK toolchains
-  (`8`, `11`, `17`, `19`, `21`, `25` across macOS/Linux, arm64/x64) — or `--list`
-  cached toolchains and compatibility matrix — for offline `--jdk-vendor`/`--jdk-version`.
-
-How It Works:
-  With `--list`, scans `REWIND_TOOLCHAINS_DIR` (`~/.rewind/toolchains`) and prints
-  the cache and support matrix. Otherwise validates `--vendor`/`--version`,
-  fetches and SHA-256-verifies the archive, writes its manifest, and emits `next:` pointers.",
-        after_help = "\
-Examples:
-  rewind jdk-fetch --list --json
-  rewind jdk-fetch --vendor temurin --version 21
-  rewind jdk-fetch --vendor zulu-crac --version 21 --os linux --arch arm64 --json
-
-See Also:
-  rewind snapshot-doctor --help  Verify CRIU/VM readiness alongside cached Linux JDKs
-  rewind check --help            Run tests under `--jdk-vendor` and `--jdk-version`"
-    )]
-    JdkFetch(JdkFetchArgs),
-
-    /// Hunt compiled JVM test classes for flaky tests (order, NonDex, clock/tz/locale, schedule probes).
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Find tests that WILL flake without being told which ones: probe every compiled JVM
-  test class under deterministic perturbations, admit only failures that replay to
-  the same eventHash and have a passing twin, and print a category, a fix hint and a
-  `rewind check` repro command for each.
-
-How It Works:
-  Phase 0 finds compiled test classes (`--test-classes`, else each Gradle/Maven
-  module's `build/classes/*/test` or `target/test-classes`; nothing is compiled for
-  you). Phase 1 enumerates @Test methods from bytecode and builds risk profiles.
-  Phase 2 runs an unperturbed baseline per class (classes that fail it are reported
-  and not probed), then a Thompson bandit (`--seed`) picks the next arm from
-  nondex_shuffle, tuscan_order (method order, twice-in-one-JVM, isolation,
-  cross-class order), clock_deadline_margin (clock epochs, time zones, locales,
-  clock chaos, step cost), pos_schedule, syncp_race_witness and
-  stale_reads_weak_cas, learning from hits. Phase 3 attributes each failure to a
-  test method, replays it and runs a passing twin, then gates it against the run
-  store (`--store`). Stops at `--budget` probe runs (0 = auto) or `--time-budget`.
-  Bazel and Python suites are listed as not executed.
-
-Exit codes: 0 = probes ran and nothing was admitted; 1 = a flaky test was admitted;
-  2 = inconclusive (nothing compiled, every class failed its baseline, or no valid probe).
-  `--plan-only` prints the probe plan without running a JVM. `--candidates` gates
-  externally produced candidates against `--store` only (no probes).",
-        after_help = "\
-Examples:
-  rewind unleash --dir . --jobs 2 --out build/reports/rewind/unleash.json
-  rewind unleash --dir . --cp \"build/classes/java/main:build/classes/java/test:$(cat cp.txt)\" --test-classes build/classes/java/test
-  rewind unleash --dir . --plan-only --include 'com.acme.*'
-  rewind unleash --dir . --arms nondex_shuffle,tuscan_order --time-budget 5m
-
-See Also:
-  rewind check --help           Re-run an admitted flake with 200 seeds
-  rewind bisect-order --help    Find the polluter of an order-dependent victim"
-    )]
-    Unleash(UnleashArgs),
-
-    /// Wrap a Bazel test target (`--run_under`) with zero-pollution Rewind instrumentation and failure capture.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Execute a Bazel test binary under Rewind deterministic scheduling (`--seed`,
-  `--strategy`) while upholding Bazel's remote-cache zero-pollution guarantee by
-  writing `rewind-bazel-capsule.json` only on failure (or `--always-emit-report`).
-
-How It Works:
-  Sniffs the wrapped target command (`auto`, `jvm`, `python`), injects `-javaagent`
-  plus `-Drewind.*` flags for JVM targets or `PYTHONPATH`/`REWIND_*` env vars for
-  Python targets, forwards `--jvm-arg`/`--env`, and emits `TEST_UNDECLARED_OUTPUTS_DIR` capsules.",
-        after_help = "\
-Examples:
-  bazel test //app:race_test --run_under=\"rewind bazel-wrap --seed 7 --strategy pct --\"
-  rewind bazel-wrap --runtime jvm --seed 3 -- ./bazel-bin/app/race_test
-  rewind bazel-wrap --always-emit-report --json -- python3 tests/test_race.py
-
-See Also:
-  rewind repro --help  Reproduce and localize a captured capsule failure
-  rewind check --help  Run direct deterministic schedule sweeps outside Bazel"
-    )]
-    BazelWrap(BazelWrapArgs),
-
-    /// Install, inspect, or remove always-on failure-only Maven profiling in `.mvn/extensions.xml` & `.mvn/jvm.config`.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Configure always-on failure-only Rewind profiling for a Maven workspace in
-  `.mvn/extensions.xml` and `.mvn/jvm.config`, inspect `--status`, or
-  `--uninstall` Rewind's managed entries without disturbing user settings.
-
-  NOTE: the Rewind Maven extension (`dev.rewind:rewind-maven-extension`) is not
-  shipped with this release. `--always-on` first checks that its jar is in the
-  local Maven repository (`-Dmaven.repo.local` from `.mvn/maven.config`,
-  `.mvn/jvm.config` or MAVEN_OPTS, else `~/.m2/settings.xml`, else
-  `~/.m2/repository`); if it is not, it writes nothing and exits 1, because Maven
-  refuses to start when a core extension cannot be resolved. A `pom.xml` is
-  required. What works for Maven today: `rewind check` from the Maven project
-  root after `mvn test-compile`, and `rewind import-failure --input
-  target/surefire-reports/TEST-<Class>.xml`.
-
-How It Works:
-  Upserts comment-delimited `dev.rewind:rewind-maven-extension` blocks in
-  `.mvn/extensions.xml` and `-Drewind.*` JVM flags (`--profile-tier`, `--agent-jar`)
-  in `.mvn/jvm.config`, or strips only Rewind-owned blocks/flags on `--uninstall`.
-  `--status` reports `installed` (configured) and `resolvable` (jar present)
-  separately and warns when a configured extension cannot resolve.
-  `--always-on`, `--uninstall` and `--status` are mutually exclusive; with none of
-  them, install-maven prints the status, changes nothing, and exits 2.",
-        after_help = "\
-Examples:
-  rewind install-maven --dir . --status --json
-  rewind install-maven --dir . --uninstall
-  rewind install-maven --dir . --always-on   # only if the extension jar is in your local repository
-
-See Also:
-  rewind install-gradle --help  Install always-on failure-only Gradle profiling
-  rewind install-pytest --help  Install always-on failure-only pytest hook"
-    )]
-    InstallMaven(InstallMavenArgs),
-
-    /// Install, inspect, or remove always-on failure-only pytest hook in `conftest.py`.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Idempotently install a zero-overhead failure-only pytest hook in `conftest.py`
-  and `.rewind/pytest_always_on.json`, inspect `--status`, or cleanly `--uninstall`
-  Rewind's managed block while preserving existing user fixtures.
-
-How It Works:
-  Manages `# rewind:always-on:begin` / `# rewind:always-on:end` markers in
-  `conftest.py` gated by `REWIND_PROFILE != off` so passing tests perform zero
-  disk writes and failures record `.rewind/pytest-last-failure.json`.
-  `--always-on` (the default), `--uninstall` and `--status` are mutually exclusive.",
-        after_help = "\
-Examples:
-  rewind install-pytest --dir . --always-on
-  rewind install-pytest --dir . --status --json
-  rewind install-pytest --dir . --uninstall
-
-See Also:
-  rewind install-maven --help  Configure always-on Maven profiling
-  rewind check --help          Run deterministic Python concurrency checks"
-    )]
-    InstallPytest(InstallPytestArgs),
-
-    /// Prove Gradle Configuration Cache compatibility across cold and warm `./gradlew` runs.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Verify that Gradle tasks store and reuse the Configuration Cache cleanly across
-  cold and warm `./gradlew` invocations, returning actionable Kotlin/Groovy
-  remediations and exit code 1 on incompatibility or cache invalidation.
-
-How It Works:
-  Clears `.gradle/configuration-cache` (unless `--no-clear-cache`), runs a cold
-  `--configuration-cache` build followed by a warm build with `--configuration-cache-problems`
-  (`--problems`), and parses stdout plus HTML/JSON configuration-cache reports.",
-        after_help = "\
-Examples:
-  rewind verify-config-cache --dir . -- build
-  rewind verify-config-cache --dir . --problems warn --json -- check
-  rewind verify-config-cache --dir . --no-clear-cache -- :app:test
-
-See Also:
-  rewind verify-cache --help             Test Gradle build-cache relocatability across directories
-  rewind audit-bytecode --help           Audit compiled Gradle task bytecode for unhermetic APIs"
-    )]
-    VerifyConfigCache(VerifyConfigCacheArgs),
-
-    /// Verify Gradle incremental compilation parity against a clean `--rerun-tasks` build.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Detect incremental-compilation drift where an incremental Gradle build produces
-  different `.class` ABI signatures, annotations, or bytecode than a clean
-  `--rerun-tasks --no-build-cache` build. `verdict` is `match` (exit 0),
-  `diverged` (exit 1), or `inconclusive` (exit 2: a build failed, no class was
-  compared, a `--class-dir` was missing, or a directory could not be scanned).
-
-How It Works:
-  Executes an incremental `./gradlew` compile (`classes testClasses` by default),
-  snapshots compiled `.class` ABI fingerprints, runs a clean `--rerun-tasks`
-  build, and compares every class while filtering harmless constant-pool reordering.
-  `--max-findings` only limits the listed findings; `totalFindings` counts all.",
-        after_help = "\
-Examples:
-  rewind verify-ic --dir .
-  rewind verify-ic --dir . --max-findings 64 --json -- classes testClasses
-  rewind verify-ic --dir . --class-dir app/build/classes/java/main -- :app:compileJava
-
-See Also:
-  rewind verify-cache --help             Verify build-cache relocatability across workspaces
-  rewind verify-config-cache --help      Verify Gradle Configuration Cache reuse"
-    )]
-    VerifyIc(VerifyIcArgs),
-
-    /// Synthesize a binary `capsule-v2.bin`, `ExpectedSignature`, and `FaultSpecV1` from CI logs or JUnit XML.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Convert a raw CI console log, JVM/pytest traceback, or JUnit XML report into a
-  binary `capsule-v2.bin` (`--out-capsule`), `ExpectedSignature` (`--out-signature`),
-  and inferred `FaultSpecV1` (`--out-fault-spec`) with `next:` commands that run as printed.
-  The capsule is a failure anchor only (no launch inputs): `rewind repro` rebuilds the
-  launch locally for a JVM test and gives a diagnosis-only report otherwise.
-
-How It Works:
-  Detects log format (GitHub Actions, Jenkins, Gradle Enterprise, JUnit XML,
-  pytest, or Java stack trace), extracts failing target, frames, worker prefix
-  tests, and network/clock signals, and encodes deterministic `CapsuleV2` slabs.
-  `--input` and `--log` are exclusive. Several JUnit failures: the outputs hold the
-  first (a notice gives the count) unless `--select <N|TEST_ID>` picks another.
-  No fault spec inferred: nothing is written and a file left at `--out-fault-spec`
-  by an earlier run is removed.",
-        after_help = "\
-Examples:
-  rewind import-failure --input build/test-results/test/TEST-AppTest.xml --out-capsule .rewind/capsule-v2.bin
-  rewind import-failure --log 'java.lang.AssertionError: boom' --out-signature sig.json --json
-  rewind import-failure --input ci.log --out-capsule cap.bin --out-fault-spec faults.json
-  rewind import-failure --input TEST-suite.xml --select com.acme.FooTest#bar --out-capsule cap.bin
-
-See Also:
-  rewind repro --help          Reproduce a captured capsule locally
-  rewind classify-diff --help  Separate diff regressions from pre-existing flakes"
-    )]
-    ImportFailure(ImportFailureArgs),
-
-    /// Classify test failures against a unified diff as `likely_regression`, `pre_existing_flake`, or `needs_verification`.
-    #[command(
-        long_about = "\
-Intent & Outcome:
-  Separate newly introduced diff regressions (`likely_regression`) from untouched
-  pre-existing flakes (`pre_existing_flake`) or ambiguous failures
-  (`needs_verification`), emitting confidence scores and `next:` commands.
-
-How It Works:
-  Parses unified diffs (`--diff`, `--diff-text`, or `--git-range`), maps changed
-  paths/lines/symbols against `--coverage` profiles and `--stack-frame` traces,
-  and incorporates optional `--flake-axis` evidence (DeFlaker-style impact analysis).
-  `pre_existing_flake` requires evidence: `--coverage` data showing no overlap with
-  the diff, or a diff touching only docs/licence/metadata files. A flake axis
-  without coverage yields `needs_verification`; build/dependency manifest changes
-  (pom.xml, build.gradle, Cargo.toml, lockfiles, ...) always need verification.",
-        after_help = "\
-Examples:
-  rewind classify-diff --git-range HEAD~1..HEAD --test-id com.acme.OrderTest#testPay --stack-frame 'com.acme.OrderService.pay(OrderService.java:42)'
-  rewind classify-diff --diff pr.patch --coverage coverage.json --json
-  rewind classify-diff --diff pr.patch --test-id com.acme.CacheTest#testPut --flake-axis thread_or_async_schedule_race
-
-See Also:
-  rewind triage --help          Classify an individual failing test or run ID
-  rewind import-failure --help  Import CI failures before diff classification"
-    )]
-    ClassifyDiff(ClassifyDiffArgs),
-
-    /// Statically audit JVM bytecode (`.class` files and JARs) for concurrency bugs and Gradle task hazards.
+    /// Statically audit JVM bytecode (`.class` files and JARs) for concurrency bugs and Gradle hazards.
     #[command(
         long_about = "\
 Intent & Outcome:
@@ -1739,20 +165,190 @@ How It Works:
 Exit Codes:
   0  every class file was analysed and nothing was found
   1  findings (also used for errors)
-  3  no findings, but the analysis is incomplete: some class files could not be
-     parsed (`parse failure:` lines / `parseFailures` in --json) or a detector
-     left work unfinished (`incomplete: analysis note:` lines / `analysisNotes`)",
+  3  no findings, but the analysis is incomplete (`parseFailures` or `analysisNotes`)",
         after_help = "\
 Examples:
-  rewind audit-bytecode --project-dir . --gradle --json
-  rewind audit-bytecode --classpath build/classes/java/main --write-summary .rewind/class-summary-v1.bin
-  rewind audit-bytecode -c app.jar --java-release 21 --json
+  rewind hunt bytecode --project-dir . --gradle --json
+  rewind hunt bytecode --classpath build/classes/java/main --write-summary .rewind/class-summary-v1.bin
+  rewind hunt bytecode -c app.jar --java-release 21 --json
 
 See Also:
-  rewind slice-crash --help          Slice a crash trace to surgical BCI breakpoints
-  rewind verify-config-cache --help  Prove Gradle Configuration Cache compatibility"
+  rewind inspect slice --help           Slice a crash trace to surgical BCI breakpoints
+  rewind build verify config-cache --help Verify Gradle Configuration Cache compatibility"
     )]
-    AuditBytecode(AuditBytecodeArgs),
+    Bytecode(AuditBytecodeArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_precedence_over_arg = true)]
+struct ReproTopArgs {
+    #[command(flatten)]
+    repro: ReproArgs,
+
+    #[command(subcommand)]
+    command: Option<ReproSubcommand>,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum ReproSubcommand {
+    /// Synthesize `capsule-v2.bin`, `ExpectedSignature`, and `FaultSpecV1` from CI logs or JUnit XML.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Convert a raw CI console log, JVM/pytest traceback, or JUnit XML report into a
+  binary `capsule-v2.bin` (`--out-capsule`), `ExpectedSignature` (`--out-signature`),
+  and inferred `FaultSpecV1` (`--out-fault-spec`) with `next:` commands that run as printed.
+  The capsule is a failure anchor only (no launch inputs): `rewind repro` rebuilds the
+  launch locally for a JVM test and gives a diagnosis-only report otherwise.
+
+How It Works:
+  Detects log format (GitHub Actions, Jenkins, Gradle Enterprise, JUnit XML,
+  pytest, or Java stack trace), extracts failing target, frames, worker prefix
+  tests, and network/clock signals, and encodes deterministic `CapsuleV2` slabs.
+  `--input` and `--log` are exclusive. Several JUnit failures: the outputs hold the
+  first (a notice gives the count) unless `--select <N|TEST_ID>` picks another.",
+        after_help = "\
+Examples:
+  rewind repro import --input build/test-results/test/TEST-AppTest.xml --out-capsule .rewind/capsule-v2.bin
+  rewind repro import --log 'java.lang.AssertionError: boom' --out-signature sig.json --json
+  rewind repro import --input TEST-suite.xml --select com.acme.FooTest#bar --out-capsule cap.bin
+
+See Also:
+  rewind repro --help        Reproduce a captured capsule locally
+  rewind triage diff --help  Separate diff regressions from pre-existing flakes"
+    )]
+    Import(ImportFailureArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+struct InspectArgs {
+    #[command(subcommand)]
+    command: InspectSubcommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum InspectSubcommand {
+    /// List recorded runs across `.rewind-rt/runs`, `.rewind/runs`, and `build/reports/rewind/runs`.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  List recorded runs with status, strategy, seed, step count, and target summary to
+  locate failures (`fail`, `deadlock`, `timeout`, `unmanaged_error`, `divergence`)
+  and their `run_id`s.
+
+How It Works:
+  Scans Rewind run stores (`.rewind-rt/runs`, `.rewind/runs`, and
+  `build/reports/rewind/runs`, or `--store`), reads `run.json` metadata sorted
+  newest-first, and filters by `--status`, `--target`, and `--limit`.",
+        after_help = "\
+Examples:
+  rewind inspect ls
+  rewind inspect ls --status fail --limit 20
+  rewind inspect ls --target CounterTest --json
+
+See Also:
+  rewind inspect where --help   Inspect a listed `run_id` at its failure step
+  rewind replay --help          Verify deterministic replay of a listed `run_id`"
+    )]
+    Ls(LsArgs),
+
+    /// Reconstruct thread/lock/blocked/sleeping state at a step (defaults to failure step).
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Reconstruct exact per-thread execution state (`runnable`, `blocked`, `sleeping`,
+  `finished`), held/waited resources, source locations, and surrounding events at
+  `--step` (defaulting to the failure step), emitting `next:` pointers.
+
+How It Works:
+  Streams canonical `events.jsonl` from the resolved run store and folds thread
+  and lock state transitions deterministically up to `--step` without
+  re-executing the target.",
+        after_help = "\
+Examples:
+  rewind inspect where a1b2c3d4
+  rewind inspect where a1b2c3d4 --step 14 --context-window 8
+  rewind inspect where a1b2c3d4 --step 14 --json
+
+See Also:
+  rewind inspect events --help  Query filtered execution events in a step window
+  rewind replay fork --help     Branch a counterfactual schedule from <STEP> + 1
+  rewind inspect diff --help    Diff two runs to pinpoint first divergence"
+    )]
+    Where(WhereArgs),
+
+    /// Query canonical execution events recorded for a run.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Query canonical execution events recorded for a run using bounded step-range,
+  thread, and event-kind filters to build a focused timeline and `next:` pointers.
+
+How It Works:
+  Streams the run's recorded `events.jsonl` trace and filters records in-memory
+  by `[--from, --to]`, `--thread`/`--tid`, and `--kind` without re-running the
+  target.",
+        after_help = "\
+Examples:
+  rewind inspect events a1b2c3d4 --from 10 --to 30
+  rewind inspect events a1b2c3d4 --tid T1 --kind SYNC_BLOCK
+  rewind inspect events a1b2c3d4 --kind MEM_WRITE --json
+
+See Also:
+  rewind inspect where --help  Reconstruct thread/lock state at a specific step
+  rewind inspect diff --help   Compare events between passing and failing runs
+  rewind inspect ls --help     List recorded runs and statuses"
+    )]
+    Events(EventsArgs),
+
+    /// Diff two recorded runs side-by-side to pinpoint first canonical divergence.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Compare two recorded runs side-by-side (passing vs. failing, or parent vs.
+  diverged replay) to pinpoint the first canonical event divergence, lock/field/clock
+  deltas, and `next:` pointers.
+
+How It Works:
+  Loads `events.jsonl` for both runs from the store, aligns canonical events
+  step-by-step to locate the first divergence, and summarizes lock contention,
+  memory access counts, and virtual-clock deltas.",
+        after_help = "\
+Examples:
+  rewind inspect diff a1b2c3d4 e5f67890
+  rewind inspect diff a1b2c3d4 e5f67890 --context 10 --json
+  rewind inspect diff a1b2c3d4 e5f67890 --store .rewind/runs
+
+See Also:
+  rewind inspect where --help   Inspect full thread/lock state at the divergence step
+  rewind inspect events --help  Filter raw canonical events around the divergence step
+  rewind replay --help          Verify replay parity on a single run"
+    )]
+    Diff(DiffRunsArgs),
+
+    /// Explain why a flaky bug did not reproduce across 7 control-plane diagnostics.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Explain why a flaky bug failed to reproduce across 7 control-plane diagnostics
+  (`target_executed`, `threads`, `callbacks`, `external_boundaries`, `clock`,
+  `environment`, and `schedule_diversity`), emitting concrete `next:` commands.
+
+How It Works:
+  Inspects a stored run (`[RUN_ID]`) or batch (`--target`), verifying target
+  execution, unmanaged boundary/callback/I/O/clock escapes, optional `--capsule`
+  environment parity (OS/JDK/classpath/CPU), and distinct schedule coverage.",
+        after_help = "\
+Examples:
+  rewind inspect why-no-repro
+  rewind inspect why-no-repro a1b2c3d4 --capsule ci-capsule.json --json
+  rewind inspect why-no-repro --target tests/test_app.py::test_fn
+
+See Also:
+  rewind triage --help  Classify root cause before spending seeds
+  rewind check --help   Explore schedules with unmanaged/fault/delay options"
+    )]
+    WhyNoRepro(WhyNoReproArgs),
 
     /// Slice a JVM crash stack trace against compiled bytecode to produce surgical breakpoints.
     #[command(
@@ -1765,84 +361,1079 @@ Intent & Outcome:
 How It Works:
   Parses crash frames, resolves class/method/line bytecode offsets across
   `--classpath`, computes backward causal shared-read and mutator slices, and
-  outputs surgical breakpoints and conflict sites with `next:` commands.
-  A missing or unsupported `--classpath` entry, or a trace none of whose frames
-  are found in the classpath, is an error (exit 1) and writes no target-bci-set.
-  Frames that resolve but yield no breakpoints exit 1 without `next:` advice and
-  without writing `--output-bci-set`.",
+  outputs surgical breakpoints and conflict sites with `next:` commands.",
         after_help = "\
 Examples:
-  rewind slice-crash --classpath build/classes/java/main --stack-trace-file crash.txt --output-bci-set target-bci.json --json
-  rewind slice-crash -c build/classes/java/main --stack-trace 'java.lang.NullPointerException\\n\\tat com.example.App.run(App.java:42)'
+  rewind inspect slice --classpath build/classes/java/main --stack-trace-file crash.txt --output-bci-set target-bci.json --json
+  rewind inspect slice -c build/classes/java/main --stack-trace 'java.lang.NullPointerException\\n\\tat com.example.App.run(App.java:42)'
 
 See Also:
-  rewind check --help           Run surgical schedule search with `--strategy surgical --target-bci-set`
-  rewind audit-bytecode --help  Scan compiled bytecode for concurrency and Gradle hazards"
+  rewind check --help          Run surgical schedule search with `--strategy surgical --target-bci-set`
+  rewind hunt bytecode --help  Scan compiled bytecode for concurrency and Gradle hazards"
     )]
-    SliceCrash(SliceCrashArgs),
+    Slice(SliceCrashArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_precedence_over_arg = true)]
+struct ReplayTopArgs {
+    #[command(flatten)]
+    replay: UnifiedReplayArgs,
+
+    #[command(subcommand)]
+    command: Option<ReplaySubcommand>,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum ReplaySubcommand {
+    /// Replay through `<STEP>`, then explore a new schedule from `<STEP> + 1`.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Replay a parent run deterministically through `<STEP>`, then branch onto a new
+  schedule from `<STEP> + 1` to test counterfactual interleavings and produce a
+  child `run_id` with `next:` pointers.
+
+How It Works:
+  Feeds the prefix `[0..STEP]` from `schedule.bin` into the cooperative scheduler
+  (optionally accelerated via `--snapshot-mode`), then switches to `--seed` and
+  `--strategy` at `<STEP> + 1` while preserving virtual clock, RNG, and chaos
+  continuity.",
+        after_help = "\
+Examples:
+  rewind replay fork a1b2c3d4 14 --seed 1
+  rewind replay fork a1b2c3d4 --from 14 --seed 2 --strategy pct-sync
+  rewind replay fork a1b2c3d4 14 --seed 0 --json
+
+See Also:
+  rewind replay fork-sweep --help  Sweep fork steps across `[--from, --to]`
+  rewind prove --help              Automate counterfactual proof and source-range ranking
+  rewind inspect where --help      Choose a `<STEP>` from thread/lock state"
+    )]
+    Fork(UnifiedForkArgs),
+
+    /// Sweep fork steps across `[from, to]` to surface suffix failures.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Sweep counterfactual fork points across `[--from, --to]` to surface nearby suffix
+  failures or map the passing/failing boundary, emitting failing fork `run_id`s
+  and `next:` pointers.
+
+How It Works:
+  Iterates steps from `--from` to `--to` by `--stride` (optionally in parallel via
+  `--jobs` and accelerated via `--snapshot-mode`), replaying each prefix and
+  exploring `--seeds` suffix schedules per step.",
+        after_help = "\
+Examples:
+  rewind replay fork-sweep a1b2c3d4 --from 10 --to 30
+  rewind replay fork-sweep a1b2c3d4 --from 10 --to 30 --stride 2 --seeds 3 --strategy pct-sync --keep-going
+  rewind replay fork-sweep a1b2c3d4 --from 0 --to 50 --jobs 2 --json
+
+See Also:
+  rewind replay fork --help      Single-step counterfactual fork from `<STEP> + 1`
+  rewind replay minimize --help  Shrink a failing schedule to minimal context switches
+  rewind inspect where --help    Inspect thread/lock state around `<STEP>`"
+    )]
+    ForkSweep(UnifiedForkSweepArgs),
+
+    /// Delta-debug a failing schedule into a minimal set of context switches.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Shrink a failing multi-threaded schedule into a minimal set of context switches
+  that still triggers the failure, emitting `minimized_run_id`,
+  `minimal_switch_points`, and `next:` pointers.
+
+How It Works:
+  Groups consecutive same-thread steps from `schedule.bin` into blocks and runs
+  `ddmin` / greedy switch-block elimination within `--max-runs` until every
+  remaining context switch is required.",
+        after_help = "\
+Examples:
+  rewind replay minimize a1b2c3d4
+  rewind replay minimize a1b2c3d4 --max-runs 100 --json
+  rewind replay minimize a1b2c3d4 --runtime jvm --cp build/classes/java/test
+
+See Also:
+  rewind prove --help         Prove & rank the minimal causal `decidingRange`
+  rewind inspect where --help Inspect state at each minimal switch point
+  rewind inspect diff --help  Compare minimized run against a passing sibling"
+    )]
+    Minimize(MinimizeArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_precedence_over_arg = true)]
+struct ProveTopArgs {
+    #[command(flatten)]
+    prove: ProveArgs,
+
+    #[command(subcommand)]
+    command: Option<ProveSubcommand>,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum ProveSubcommand {
+    /// Prove the minimal adjacent Gradle task swap causing a build failure or output diff.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Isolate and verify a single adjacent Gradle task swap `(TaskA, TaskB)`
+  necessary and sufficient to flip pass/fail or `--output-file` SHA-256 digests,
+  emitting `PROVEN_BUILD_CAUSAL`, `mustRunAfter` fixes, and `proof.json`.
+
+How It Works:
+  Accepts `--passing-order` and `--failing-order` (or discovers them across
+  `--seeds`), bisects permutations against `./gradlew` (optionally via `--vm` or
+  `--snapshot-mode`) to an adjacent swap, and saves a `rewind-proof/v1` file.",
+        after_help = "\
+Examples:
+  rewind prove build --dir . --passing-order :a,:b,:c --failing-order :c,:b,:a --json
+  rewind prove build --dir examples/jvm-gradle-project --seeds 10 -- :sub-a:gen :sub-b:use
+  rewind prove build --dir . --output-file build/libs/app.jar --out proof.json -- assemble
+
+See Also:
+  rewind build check --help   Shuffle task graphs and detect conflicting task pairs
+  rewind bisect tasks --help  Delta-debug conflicting pairs without proof generation
+  rewind prove --help         Re-verify any `proof.json` with `--verify`"
+    )]
+    Build(ProveBuildArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+struct BisectArgs {
+    #[command(subcommand)]
+    command: BisectSubcommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum BisectSubcommand {
+    /// Delta-debug test-order pollution into a minimal `(polluter, victim)` pair.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Delta-debug test-order pollution across an ordered test sequence into a minimal
+  `(polluter, victim)` pair (or minimal failing prefix), retaining the failing
+  `run_id` and `next:` pointers.
+
+How It Works:
+  Binary-searches the earliest failing prefix (or skips straight to `--victim`)
+  and applies `ddmin` subset reduction while preserving execution order, pruning
+  ephemeral passing runs.",
+        after_help = "\
+Examples:
+  rewind bisect order -- test_a test_b test_c
+  rewind bisect order --test-order-seed 42 --max-runs 50 -- tests/test_suite.py::test_1 tests/test_suite.py::test_2
+  rewind bisect order --runtime jvm --junit --victim com.example.T#victim -- com.example.T#p1 com.example.T#victim
+
+See Also:
+  rewind triage --help           Confirm `order_dependency` before bisecting
+  rewind check --help            Reproduce under shuffled test ordering (`--test-order-seed`)
+  rewind bisect parallel --help  Delta-debug parallel test collisions"
+    )]
+    Order(BisectOrderArgs),
+
+    /// Delta-debug parallel test collisions into a minimal colliding pair.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Delta-debug parallel test collisions (shared files, ports, globals, or static
+  state) into a minimal colliding pair or subset, retaining failing `run_id`s
+  and `next:` pointers.
+
+How It Works:
+  Evaluates candidate test subsets concurrently across `--jobs` workers under
+  Rewind scheduling and applies `ddmin` reduction until no smaller subset
+  reproduces the parallel collision.",
+        after_help = "\
+Examples:
+  rewind bisect parallel --jobs 2 -- test_a test_b test_c
+  rewind bisect parallel --jobs 2 --max-runs 80 -- tests/test_a.py::test_1 tests/test_b.py::test_2
+  rewind bisect parallel --runtime jvm --junit --jobs 2 -- com.example.A#t1 com.example.B#t2
+
+See Also:
+  rewind bisect order --help  Delta-debug sequential test-order pollution
+  rewind check --help         Isolate port/race issues with `--port-isolation` or `--detect-port-leaks`"
+    )]
+    Parallel(BisectParallelArgs),
+
+    /// Delta-debug failing vs passing Gradle task execution orders into a minimal conflicting pair.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Isolate the minimal conflicting Gradle task pair `(earlier_in_pass, later_in_pass)`
+  behind an order-dependent build failure or nondeterministic `--output-file` hash.
+
+How It Works:
+  Takes `--passing-order` and `--failing-order` (or discovers them via seeds) and
+  runs binary/`ddmin` permutation search via `./gradlew` up to `--max-runs`
+  (optionally accelerated with `--snapshot-mode`) to pinpoint the flipping swap.",
+        after_help = "\
+Examples:
+  rewind bisect tasks --dir . --passing-order :a,:b,:c --failing-order :c,:b,:a
+  rewind bisect tasks --dir . --seeds 10 --output-file build/libs/app.jar -- :a:gen :b:use
+  rewind bisect tasks --dir . --json
+
+See Also:
+  rewind build check --help  Discover conflicting task orders across shuffled seeds
+  rewind prove build --help  Prove the minimal swap and emit `mustRunAfter` fixes"
+    )]
+    Tasks(BisectTasksArgs),
+
+    /// Binary-search virtual-clock timestamps `[from-epoch, to-epoch]` or `--queue-delay` thresholds.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Pinpoint exact UTC timestamps where date/clock-dependent tests flip (expiry,
+  DST, leap day, Y2038), or pass `--queue-delay` to binary-search async dispatch
+  delays, emitting `last_pass`, `first_fail`, and `next:` pointers.
+
+How It Works:
+  Evaluates controlled virtual epochs across `[--from-epoch, --to-epoch]` (plus
+  optional `--probe-presets` like `midnight`, `leap_day`, `y2038`, `dst`) and
+  binary-searches down to `--tolerance-ms`, or delegates to queue-delay search
+  when `--queue-delay` is passed.",
+        after_help = "\
+Examples:
+  rewind bisect time --from-epoch 2024-01-01 --to-epoch 2030-01-01 -- tests/test_cert.py::test_expiry
+  rewind bisect time --probe-presets --json -- com.example.ClockTest#testMidnight
+  rewind bisect time --queue-delay --queue-delay-max-ms 2000 -- com.example.AsyncTest#race
+
+See Also:
+  rewind check --help  Use `--sweep-queue-delay`, `--sleep-sweep`, or `--sweep-env`"
+    )]
+    Time(BisectTimeArgs),
+
+    /// Binary-search git commit history `[good..bad]` using clean `git archive` snapshots.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Find the exact first bad git commit that introduced a build or test regression
+  without mutating your working tree, reporting `first_bad_commit`,
+  `last_good_commit`, changed files, and `next:` pointers.
+
+How It Works:
+  Resolves the first-parent commit range `[--good..--bad]` and binary-searches
+  commits by extracting each revision via `git archive` into a fresh temp dir and
+  running `<COMMAND>`.",
+        after_help = "\
+Examples:
+  rewind bisect change --good v1.0.0 --bad HEAD -- ./gradlew test
+  rewind bisect change --dir . --good HEAD~10 --json -- sh -c 'cargo test'
+  rewind bisect change --good abc1234 -- ./check.sh
+
+See Also:
+  rewind triage diff --help  Classify failures against a diff
+  rewind prove --help        Prove causality on the failing commit"
+    )]
+    Change(BisectChangeArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+struct BuildArgs {
+    #[command(subcommand)]
+    command: BuildSubcommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum BuildSubcommand {
+    /// Run Gradle task-order shuffling and pinpoint conflicting task pairs.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Detect order-dependent Gradle task failures and nondeterministic build outputs
+  across shuffled task graphs, reporting `conflicting_task_pairs`, `output_variants`,
+  and `next:` pointers.
+
+How It Works:
+  Executes `./gradlew` across `--seeds` cycle-free `mustRunAfter` permutations
+  (preserving `dependsOn` edges with `--rerun-tasks --no-build-cache`, optionally
+  isolated via `--vm-offline`) and SHA-256-hashes `--output-file` targets to
+  correlate conflicts with earlier/later task pairs.",
+        after_help = "\
+Examples:
+  rewind build check --dir examples/jvm-gradle-project --seeds 10 -- :sub-a:gen :sub-b:use
+  rewind build check --seeds 10 --output-file build/libs/app.jar --stop-on-conflict -- assemble
+  rewind build check --dir . --seeds 10 --json -- check
+
+See Also:
+  rewind bisect tasks --help  Delta-debug conflicting pairs to minimal edge set
+  rewind prove build --help   Synthesize & verify a minimal `mustRunAfter` fix
+  rewind build diff --help    Explain byte-level differences between build outputs"
+    )]
+    Check(CheckBuildArgs),
+
+    /// Triage failed Gradle builds, console logs, task causal chains, and bytecode lint.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Explain why a Gradle build failed by combining failure-report/XML/log triage
+  (`[infra]` vs `[code]`) with upstream causal task chains, missing-producer
+  hints, and Kotlin/Groovy remediations (`--bytecode-lint` optional).
+
+How It Works:
+  Reads `build/reports/rewind/` reports, `**/build/test-results/**/TEST-*.xml`,
+  cache fingerprints, hermeticity reports, task I/O manifests, and optional `--log`
+  without re-running Gradle tasks, emitting deduplicated `next:` commands.",
+        after_help = "\
+Examples:
+  rewind build diagnose
+  rewind build diagnose --dir examples/jvm-gradle-project --log build.log
+  rewind build diagnose --dir . --bytecode-lint --json
+
+See Also:
+  rewind repro --help        Reproduce & localize from a captured capsule
+  rewind build check --help  Shuffle Gradle tasks for order or cache flakiness
+  rewind build verify --help Verify cache relocatability, inputs, config-cache, & IC"
+    )]
+    Diagnose(DiagnoseArgs),
+
+    /// Verify Gradle build cache relocatability, declared task inputs, configuration cache, or incremental compilation.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Verify Gradle build determinism and hermeticity across four specialized checks:
+  `cache`, `inputs`, `config-cache`, and `ic` (incremental compilation parity).
+
+How It Works:
+  Dispatches to the chosen verifier (`rewind build verify <subcommand> --help` for
+  flags, verdicts, and exit codes).",
+        after_help = "\
+Examples:
+  rewind build verify cache --dir . -- assemble
+  rewind build verify inputs --dir . -- :compileJava
+  rewind build verify config-cache --dir . -- build
+  rewind build verify ic --dir .
+
+See Also:
+  rewind build diagnose --help  Diagnose failures and task chains
+  rewind build check --help     Shuffle task execution order"
+    )]
+    Verify(BuildVerifyArgs),
+
+    /// Audit JVM classpath jars/directories for duplicate classes and ABI linkage errors.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Diagnose `NoSuchMethodError`, `NoSuchFieldError`, `ClassNotFoundException`,
+  `NoClassDefFoundError`, and shadowed classes/resources across a JVM classpath,
+  pinpointing winning vs. shadowed JARs.
+
+How It Works:
+  Reads `--cp`, or for `--dir` uses the resolved Gradle test runtime classpath
+  cached by an earlier `rewind check` (falling back to build output directory
+  discovery). Parses `.class` constant pools in order and resolves `--symbol` /
+  `--error` queries.
+
+Exit Codes:
+  0  clean: no member-level conflict, every query resolved
+  1  conflict: duplicate class with different members, or query proving absence/mismatch
+  2  incomplete or unusable (missing/unreadable entries without `--allow-missing`)",
+        after_help = "\
+Examples:
+  rewind build classpath --cp lib/a.jar:lib/b.jar --error 'NoSuchMethodError: com.example.Helper.run'
+  rewind build classpath --dir . --symbol 'com.example.Helper#run' --json
+  rewind build classpath --cp \"$CP\" --allow-missing
+
+See Also:
+  rewind build diagnose --help  Surface classpath linkage failures from Gradle logs
+  rewind check --help           Shuffle duplicate classpath entries (`--shuffle-classpath`)"
+    )]
+    Classpath(AuditClasspathArgs),
+
+    /// Audit Gradle build filesystem syscalls against declared task inputs and outputs.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Detect undeclared file reads (`openat` read-only) and writes (`openat` write,
+  `rename`, `unlink`) during a Gradle build that break incrementality or caching,
+  returning exit code 1 with `@InputFile`/`@OutputFile` fixes and `next:` pointers.
+
+How It Works:
+  Compares declared inputs/outputs from `cache-fingerprints.json` or
+  `task-io-manifest.json` (`--fingerprints`) against an offline `--syscall-log` or
+  live `strace` execution natively on Linux or inside a `--vm` Linux instance.",
+        after_help = "\
+Examples:
+  rewind build syscalls --dir . --syscall-log strace.log --json
+  rewind build syscalls --dir . --vm --criu-vm rewind-linux -- :compileJava
+  rewind build syscalls --dir . --fingerprints build/reports/rewind/cache-fingerprints.json -- build
+
+See Also:
+  rewind build verify inputs --help  Verify declared task inputs in an isolated sandbox
+  rewind build diff --help           Compare two generated artifacts byte-for-byte"
+    )]
+    Syscalls(AuditBuildSyscallsArgs),
+
+    /// Compare two build artifacts (ZIP/JAR/WHL archives, files, or directories) deterministically.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Compare two build artifacts (ZIP/JAR/WHL archives, regular files, or directories)
+  to classify non-reproducible diffs (`entry_order`, `timestamp`, `permissions`,
+  `embedded_absolute_path`, `embedded_hostname_or_user`, `reordered_lines`,
+  `lambda_numbering`, `content_diff`), attribute writers via `--writers`, and emit
+  remediations. `kind: identical` (exit 0) only when bytes match.
+
+How It Works:
+  Parses ZIP/JAR/WHL central directories and inflates entries in pure Rust (or
+  walks files/directories), comparing order, timestamps, permissions, digests, and
+  content patterns up to `--max-entries`, optionally joining `--writers` manifests.",
+        after_help = "\
+Examples:
+  rewind build diff build/libs/a.jar build/libs/b.jar
+  rewind build diff dist/a.jar dist/b.jar --writers build/reports/rewind/task-io-manifest.json
+  rewind build diff dist/run1 dist/run2 --max-entries 100 --json
+
+See Also:
+  rewind build check --help         Generate artifacts across shuffled task orders
+  rewind build verify cache --help  Verify cache relocatability across directories"
+    )]
+    Diff(DiffArtifactsArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+struct BuildVerifyArgs {
+    #[command(subcommand)]
+    command: BuildVerifySubcommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum BuildVerifySubcommand {
+    /// Verify Gradle build cache relocatability across two distinct workspace directories.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Prove whether Gradle task outputs are relocatable across workspace paths
+  (`relocatable=true`) or polluted by embedded paths or nondeterministic bytes,
+  emitting `next:` pointers.
+
+How It Works:
+  Populates a local build cache from workspace A, builds `--build-cache` in a
+  differently named workspace B, verifies `FROM-CACHE` hits, and byte-diffs
+  the cached outputs against a clean build.
+
+Verdict & Exit Codes (`verdict` in JSON; `relocatable` is true only for 0):
+  0  relocatable       FROM-CACHE hit(s) in B and every compared output matched
+  1  not_relocatable   B missed entries A stored, missing output, or embedded workspace path
+  1  not_reproducible  cache keys relocated, but outputs differ in content
+  2  inconclusive      no FROM-CACHE hit and nothing stored, or no outputs compared",
+        after_help = "\
+Examples:
+  rewind build verify cache --dir . -- assemble
+  rewind build verify cache --dir . --output-path build/libs/app.jar --json -- build
+
+See Also:
+  rewind build diff --help           Compare two artifact outputs in detail
+  rewind build verify config-cache --help Check Configuration Cache compatibility"
+    )]
+    Cache(VerifyCacheArgs),
+
+    /// Verify a Gradle task's declared inputs in an isolated allowlist sandbox.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Catch undeclared Gradle task inputs (hidden files read from the project tree) by
+  running the task inside an isolated allowlist sandbox, returning missing paths
+  and `@InputFile` suggestions.
+
+How It Works:
+  Reads declared inputs from `cache-fingerprints.json` or `task-io-manifest.json`
+  (or `--fingerprints`), constructs an isolated sandbox via `--sandbox`, runs
+  `<TASK>`, and maps missing-file failures back to project inputs.",
+        after_help = "\
+Examples:
+  rewind build verify inputs --dir . -- :compileJava
+  rewind build verify inputs --dir . --sandbox symlink --allow gradle.properties -- :processResources
+  rewind build verify inputs --dir . --json -- :genDocs
+
+See Also:
+  rewind build syscalls --help  Trace actual `openat`/`rename` syscalls vs declarations
+  rewind build diagnose --help  Inspect build failure causal chains"
+    )]
+    Inputs(VerifyInputsArgs),
+
+    /// Prove Gradle Configuration Cache compatibility across cold and warm `./gradlew` runs.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Verify that Gradle tasks store and reuse the Configuration Cache cleanly across
+  cold and warm `./gradlew` invocations, returning actionable Kotlin/Groovy
+  remediations and exit code 1 on incompatibility or cache invalidation.
+
+How It Works:
+  Clears `.gradle/configuration-cache` (unless `--no-clear-cache`), runs a cold
+  `--configuration-cache` build followed by a warm build with `--configuration-cache-problems`
+  (`--problems`), and parses stdout plus HTML/JSON configuration-cache reports.",
+        after_help = "\
+Examples:
+  rewind build verify config-cache --dir . -- build
+  rewind build verify config-cache --dir . --problems warn --json -- check
+
+See Also:
+  rewind build verify cache --help  Test Gradle build-cache relocatability
+  rewind hunt bytecode --help       Audit compiled Gradle task bytecode for hazards"
+    )]
+    ConfigCache(VerifyConfigCacheArgs),
+
+    /// Verify Gradle incremental compilation parity against a clean `--rerun-tasks` build.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Detect incremental-compilation drift where an incremental Gradle build produces
+  different `.class` ABI signatures, annotations, or bytecode than a clean
+  `--rerun-tasks --no-build-cache` build. `verdict` is `match` (exit 0),
+  `diverged` (exit 1), or `inconclusive` (exit 2).
+
+How It Works:
+  Executes an incremental `./gradlew` compile (`classes testClasses` by default),
+  snapshots compiled `.class` ABI fingerprints, runs a clean `--rerun-tasks`
+  build, and compares every class while filtering harmless constant-pool reordering.",
+        after_help = "\
+Examples:
+  rewind build verify ic --dir .
+  rewind build verify ic --dir . --max-findings 64 --json -- classes testClasses
+
+See Also:
+  rewind build verify cache --help         Verify build-cache relocatability
+  rewind build verify config-cache --help  Verify Gradle Configuration Cache reuse"
+    )]
+    Ic(VerifyIcArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_precedence_over_arg = true)]
+struct TriageTopArgs {
+    #[command(flatten)]
+    triage: TriageArgs,
+
+    #[command(subcommand)]
+    command: Option<TriageSubcommand>,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum TriageSubcommand {
+    /// Classify test failures against a unified diff as `likely_regression`, `pre_existing_flake`, or `needs_verification`.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Separate newly introduced diff regressions (`likely_regression`) from untouched
+  pre-existing flakes (`pre_existing_flake`) or ambiguous failures
+  (`needs_verification`), emitting confidence scores and `next:` commands.
+
+How It Works:
+  Parses unified diffs (`--diff`, `--diff-text`, or `--git-range`), maps changed
+  paths/lines/symbols against `--coverage` profiles and `--stack-frame` traces,
+  and incorporates optional `--flake-axis` evidence.",
+        after_help = "\
+Examples:
+  rewind triage diff --git-range HEAD~1..HEAD --test-id com.acme.OrderTest#testPay --stack-frame 'com.acme.OrderService.pay(OrderService.java:42)'
+  rewind triage diff --diff pr.patch --coverage coverage.json --json
+
+See Also:
+  rewind triage --help        Classify an individual failing test or run ID
+  rewind repro import --help  Import CI failures before diff classification"
+    )]
+    Diff(ClassifyDiffArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+struct SetupArgs {
+    #[command(subcommand)]
+    command: SetupSubcommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum SetupSubcommand {
+    /// Extract embedded Gradle plugin JARs and init scripts into `~/.rewind` (or `--dir`).
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Extract Rewind's embedded Gradle plugin JARs and init scripts into `~/.rewind`
+  (or `--dir`) and optionally enable or remove the always-on failure-capsule
+  profiler under `<GRADLE_USER_HOME>/init.d/`.
+
+How It Works:
+  Exactly one operation per invocation (`--always-on`, `--uninstall` and `--status`
+  are mutually exclusive). `--json` works with every operation and includes `next`
+  pointers.",
+        after_help = "\
+Examples:
+  rewind setup gradle
+  rewind setup gradle --always-on --profile-tier tier1
+  rewind setup gradle --status --json
+  rewind setup gradle --uninstall
+
+See Also:
+  rewind repro --help           Reproduce and localize failures from captured capsules
+  rewind build diagnose --help  Passive analysis of `failure-report.json` / logs
+  rewind build check --help     Shuffle Gradle task graphs for ordering/cache bugs"
+    )]
+    Gradle(InstallGradleArgs),
+
+    /// Install, inspect, or remove always-on failure-only pytest hook in `conftest.py`.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Idempotently install a zero-overhead failure-only pytest hook in `conftest.py`
+  and `.rewind/pytest_always_on.json`, inspect `--status`, or cleanly `--uninstall`
+  Rewind's managed block while preserving existing user fixtures.
+
+How It Works:
+  Manages `# rewind:always-on:begin` / `# rewind:always-on:end` markers in
+  `conftest.py` gated by `REWIND_PROFILE != off` so passing tests perform zero
+  disk writes and failures record `.rewind/pytest-last-failure.json`.",
+        after_help = "\
+Examples:
+  rewind setup pytest --dir . --always-on
+  rewind setup pytest --dir . --status --json
+  rewind setup pytest --dir . --uninstall
+
+See Also:
+  rewind setup gradle --help  Configure always-on Gradle profiling
+  rewind check --help         Run deterministic Python concurrency checks"
+    )]
+    Pytest(InstallPytestArgs),
+
+    /// Human-only interactive installer/uninstaller (`--uninstall`) for agent plugin & skill bundles.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Interactively install (or `--uninstall`) Rewind skills and optional Gradle
+  plugin bundles into human agent hosts (Antigravity, Copilot CLI, Claude Code).
+
+How It Works:
+  Verifies an interactive human TTY (refusing non-TTY or agent environments) and
+  writes or removes embedded skill files, agent/rule configs, and optionally
+  `~/.rewind/` Gradle JARs for `--target`.",
+        after_help = "\
+Examples (must be run interactively in a human terminal):
+  rewind setup skills
+  rewind setup skills --target claude --without-gradle
+  rewind setup skills --uninstall --target copilot
+
+See Also:
+  rewind setup gradle --help  Extract Gradle JARs and configure `--always-on` without skills"
+    )]
+    Skills(InstallSkillsArgs),
+
+    /// Probe host CoW filesystem, CRIU, open-source VM runtimes, and cached Linux JDKs.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Report which snapshot tools the host has. Only `turbo` (in-process prefix
+  replay; no process image) is implemented: `criu` and `vm` are listed with the
+  detected tools and marked not implemented (they are refused). Also reports
+  APFS/reflink CoW and the Lima VM + cached Linux JDK used by
+  `build check --vm-offline`, with `next:` pointers.
+
+How It Works:
+  Probes host OS/arch, filesystem reflink/clone support, `criu`, `limactl`, Apple
+  `container`, `vfkit`, `firecracker`, and `colima`, plus `REWIND_TOOLCHAINS_DIR`.",
+        after_help = "\
+Examples:
+  rewind setup doctor
+  rewind setup doctor --criu-vm rewind-criu --json
+
+See Also:
+  rewind setup jdk --help     Download/cache hermetic OpenJDKs (`linux`/`darwin`)
+  rewind replay fork --help   Use `--snapshot-mode turbo` for deep-prefix forks
+  rewind build check --help   Use `--vm-offline` for Gradle task builds"
+    )]
+    Doctor(SnapshotDoctorArgs),
+
+    /// Fetch or list cached hermetic GPLv2+CE OpenJDK toolchains (`temurin`, `zulu`, `zulu-crac`, `microsoft`, `corretto`, `openjdk`).
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Download, SHA-256 verify, and cache hermetic GPLv2+CE OpenJDK toolchains
+  (`8`, `11`, `17`, `19`, `21`, `25` across macOS/Linux, arm64/x64) — or `--list`
+  cached toolchains and compatibility matrix — for offline `--jdk-vendor`/`--jdk-version`.
+
+How It Works:
+  With `--list`, scans `REWIND_TOOLCHAINS_DIR` (`~/.rewind/toolchains`) and prints
+  the cache and support matrix. Otherwise validates `--vendor`/`--version`,
+  fetches and SHA-256-verifies the archive, writes its manifest, and emits `next:` pointers.",
+        after_help = "\
+Examples:
+  rewind setup jdk --list --json
+  rewind setup jdk --vendor temurin --version 21
+  rewind setup jdk --vendor zulu-crac --version 21 --os linux --arch arm64 --json
+
+See Also:
+  rewind setup doctor --help  Verify snapshot/VM readiness alongside cached Linux JDKs
+  rewind check --help         Run tests under `--jdk-vendor` and `--jdk-version`"
+    )]
+    Jdk(JdkFetchArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum RewindCommand {
+    /// Run deterministic concurrency, perturbation, or targeted sweep checks (`--confirm`, `--sleep-sweep`, `--sweep-queue-delay`, `--sweep-env`).
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Search deterministic thread schedules to reproduce intermittent concurrency,
+  timing, classpath, or boundary bugs (or run `--confirm`, `--sleep-sweep`,
+  `--sweep-queue-delay`, `--sweep-env`), clustering failures (`clustering`) and
+  reporting failing `run_id`s, `decidingStep` (or `decidingRange`), and `next:`
+  pointers.
+
+How It Works:
+  Runs threads under Rewind's single-token cooperative scheduler (`--strategy`)
+  across `--seeds` with optional zero-false-positive detectors, chaos perturbations,
+  virtual clocks, and boundary/snapshot controls (`--unmanaged`, `--port-isolation`,
+  `--fault-spec`, `--queue-delay-max-ms`, `--snapshot-mode`). Automatically
+  clusters failures and correlates ordering predicates, or runs targeted confirmation
+  / sweep modes (`--confirm <RUN_ID>`, `--sleep-sweep`, `--sweep-queue-delay`,
+  `--sweep-env`).",
+        after_help = "\
+Examples:
+  rewind check --strategy all --seeds 50 -- tests/test_counter.py::test_counter_buggy
+  rewind check --strategy exhaustive --max-preemptions 2 -- tests/test_counter.py::test_counter_buggy
+  rewind check --strategy guided --seeds 40 -- tests/test_counter.py::test_counter_buggy
+  rewind check --confirm a1b2c3d4 --attempts 20
+  rewind check --sleep-sweep -- tests/test_timing.py::test_wait
+  rewind check --sweep-queue-delay --queue-delay-max-ms 2000 -- com.example.AsyncTest#race
+  rewind check --sweep-env --all-factors -- tests/test_env.py::test_tz
+
+See Also:
+  rewind inspect where --help  Inspect thread/lock state at decidingStep
+  rewind prove --help          Counterfactual proof & culprit source-range ranking
+  rewind inspect why-no-repro --help Diagnose runs that pass or miss managed boundaries"
+    )]
+    Check(UnifiedCheckArgs),
+
+    /// Hunt compiled JVM tests for flaky tests (`rewind hunt`), or run `scan` / `bytecode` static analysis.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Find tests that WILL flake without being told which ones: probe every compiled JVM
+  test class under deterministic perturbations, admit only failures that replay to
+  the same eventHash and have a passing twin, and print a category, a fix hint and a
+  `rewind check` repro command for each (or run `rewind hunt scan` / `rewind hunt bytecode`).
+
+How It Works:
+  Finds compiled test classes (`--test-classes`, else Gradle/Maven test classes),
+  builds risk profiles from bytecode, runs an unperturbed baseline per class, then
+  uses a Thompson bandit across `nondex_shuffle`, `tuscan_order`,
+  `clock_deadline_margin`, `pos_schedule`, `syncp_race_witness`, and
+  `stale_reads_weak_cas`, gating admitted failures via replay and passing twins.
+  Exit codes: 0 = no flake admitted; 1 = flake admitted; 2 = inconclusive.",
+        after_help = "\
+Examples:
+  rewind hunt --dir . --jobs 2 --out build/reports/rewind/hunt.json
+  rewind hunt --dir . --plan-only --include 'com.acme.*'
+  rewind hunt scan --dir . --limit 25
+  rewind hunt bytecode --project-dir . --gradle --json
+
+See Also:
+  rewind check --help         Re-run an admitted flake with `--seeds 200`
+  rewind bisect order --help  Find the polluter of an order-dependent victim"
+    )]
+    Hunt(HuntArgs),
+
+    /// Reproduce failures from `capsule-v1.json` / `capsule-v2.bin` / Bazel, or `repro import` from CI logs.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Reproduce a failed Gradle build or test from a captured `capsule-v1.json`
+  (`rewind-capsule/v1`), Bazel capsule, or imported `capsule-v2.bin`, separating
+  `[PROVEN]` from `[candidate]` culprit source ranges (`rewind-proof/v1`) with
+  `next:` pointers (or synthesize anchors via `rewind repro import`).
+
+How It Works:
+  Loads `<CAPSULE_PATH>` (or discovers the newest capsule under `--dir` with `--last`),
+  verifies OS/JDK/CPU/classpath parity, enforces capsule trust policy, reruns uninstrumented,
+  probes order sensitivity, runs `SyncSketchV1`-guided schedule search up to `--seeds`,
+  and drives counterfactual causal proof.
+
+Exit Codes:
+  1  Failure or flake reproduced/classified (`deterministic_failure`, `flake_proven`, `flake_suspected`, `infrastructure`).
+  2  Inconclusive, diagnosis-only, or launch blocked by capsule trust policy (`trust.blocked`).",
+        after_help = "\
+Examples:
+  rewind repro --last
+  rewind repro build/reports/rewind/capsule-v1.json --seeds 200 --json
+  rewind repro capsule-v2.bin --dir . --target com.acme.FooTest#bar --seeds 50
+  rewind repro import --input build/test-results/test/TEST-AppTest.xml --out-capsule .rewind/capsule-v2.bin
+
+See Also:
+  rewind build diagnose --help        Passive analysis of Gradle reports/logs
+  rewind prove --help                 Counterfactual causal proof of a failing run
+  rewind inspect why-no-repro --help  Explain why a flaky bug did not reproduce locally"
+    )]
+    Repro(ReproTopArgs),
+
+    /// Inspect recorded runs, state snapshots, events, diffs, no-repro diagnostics, and crash slices.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Inspect recorded runs and bytecode slices without re-running tests: `ls`, `where`,
+  `events`, `diff`, `why-no-repro`, and `slice`.
+
+How It Works:
+  Reads `.rewind-rt/runs`, `.rewind/runs`, or `build/reports/rewind/runs` traces
+  and compiled classes (`slice`) — run `rewind inspect <subcommand> --help` for flags.",
+        after_help = "\
+Examples:
+  rewind inspect ls --status fail --limit 20
+  rewind inspect where a1b2c3d4 --step 14
+  rewind inspect events a1b2c3d4 --from 4 --to 24
+  rewind inspect diff pass0001 fail0001
+  rewind inspect why-no-repro --target tests/test_app.py::test_fn
+  rewind inspect slice --classpath build/classes/java/main --stack-trace-file crash.txt
+
+See Also:
+  rewind replay --help  Verify replay parity or fork/minimize a recorded run
+  rewind prove --help   Generate a counterfactual proof from a failing run"
+    )]
+    Inspect(InspectArgs),
+
+    /// Deterministically replay a recorded run, or branch/minimize with `fork`, `fork-sweep`, `minimize`.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Deterministically re-execute a recorded run and verify SHA-256 `eventHash`
+  parity (`identical=true` or `divergence` diagnostics), or branch/minimize schedules
+  via `fork`, `fork-sweep`, and `minimize`.
+
+How It Works:
+  Replays recorded decisions in `schedule.bin` under the same cooperative
+  runtime configuration and compares canonical `events.jsonl` hashes step-by-step.",
+        after_help = "\
+Examples:
+  rewind replay a1b2c3d4
+  rewind replay a1b2c3d4 --json
+  rewind replay fork a1b2c3d4 14 --seed 1
+  rewind replay fork-sweep a1b2c3d4 --from 10 --to 30
+  rewind replay minimize a1b2c3d4 --max-runs 100
+
+See Also:
+  rewind inspect diff --help   Pinpoint first divergence between two runs
+  rewind inspect where --help  Inspect thread/lock state at a failure or divergence step"
+    )]
+    Replay(ReplayTopArgs),
+
+    /// Construct or `--verify` counterfactual causal proofs (`rewind-proof/v1`), or `prove build`.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Construct a machine-verifiable 1-step counterfactual proof (`rewind-proof/v1`:
+  `PROVEN_CAUSAL`, `PROVEN_PERTURBATION_CAUSAL`, or `PROVEN_INPUT_CAUSAL`) for a
+  failing run, `--verify` an existing `proof.json` (`FIXED`), or run `rewind prove build`.
+
+How It Works:
+  Uses `--mode` (`auto`, `schedule`, `perturbation`, `env`) to search branch
+  points, forks passing/failing twin runs with identical prefixes (optionally via
+  `--snapshot-mode`), checks replay parity, and writes `proof.json`. Exit code 0 only for `FIXED`.",
+        after_help = "\
+Examples:
+  rewind prove a1b2c3d4 --json
+  rewind prove a1b2c3d4 --mode perturbation --max-probes 32
+  rewind prove --verify .rewind-rt/runs/a1b2c3d4/proof.json --json
+  rewind prove build --dir . --seeds 10 -- :sub-a:gen :sub-b:use
+
+See Also:
+  rewind inspect where --help  Inspect thread/lock state at the proven pivot step
+  rewind repro --help          Run full capsule reproduction + automatic proof pipeline"
+    )]
+    Prove(ProveTopArgs),
+
+    /// Delta-debug test orders, parallel collisions, task pairs, virtual time, or git history.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Narrow multi-item failures to minimal causes: `order` (test-order pollution),
+  `parallel` (parallel test collisions), `tasks` (Gradle task order), `time`
+  (UTC epochs / `--queue-delay`), and `change` (git commit regression).
+
+How It Works:
+  Applies `ddmin` subset reduction or binary search while pruning intermediate passes;
+  run `rewind bisect <subcommand> --help` for exact flags and examples.",
+        after_help = "\
+Examples:
+  rewind bisect order -- test_a test_b test_c
+  rewind bisect parallel --jobs 2 -- test_a test_b test_c
+  rewind bisect tasks --dir . --passing-order :a,:b --failing-order :b,:a
+  rewind bisect time --from-epoch 2024-01-01 --to-epoch 2030-01-01 -- tests/test_cert.py::test_expiry
+  rewind bisect change --good v1.0.0 --bad HEAD -- ./gradlew test
+
+See Also:
+  rewind triage --help       Confirm root-cause bucket before bisecting
+  rewind build check --help  Discover conflicting Gradle task pairs"
+    )]
+    Bisect(BisectArgs),
+
+    /// Diagnose, shuffle, verify, audit, and diff Gradle builds (`check`, `diagnose`, `verify`, `classpath`, `syscalls`, `diff`).
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Diagnose failed Gradle builds, detect task-order conflicts, verify caches/inputs/
+  config-cache/incremental compilation, audit JVM classpaths and build syscalls,
+  and diff artifacts deterministically.
+
+How It Works:
+  Dispatches to `check`, `diagnose`, `verify` (`cache`, `inputs`, `config-cache`,
+  `ic`), `classpath`, `syscalls`, or `diff` — run `rewind build <subcommand> --help`
+  for details.",
+        after_help = "\
+Examples:
+  rewind build diagnose --dir . --log build.log
+  rewind build check --dir . --seeds 10 -- check
+  rewind build verify cache --dir . -- assemble
+  rewind build verify config-cache --dir . -- build
+  rewind build classpath --dir . --json
+  rewind build syscalls --dir . --syscall-log strace.log
+  rewind build diff build/libs/a.jar build/libs/b.jar
+
+See Also:
+  rewind bisect tasks --help  Delta-debug conflicting Gradle task pairs
+  rewind prove build --help   Prove minimal adjacent task swap causality"
+    )]
+    Build(BuildArgs),
+
+    /// Classify a flaky/failing test, run ID, or log (`rewind triage`), or run `triage diff`.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Classify why a test or run failed (`order_dependency`, `infrastructure`,
+  `environment_failure`, `harness_error`, `outside_managed_boundary`,
+  `statistical_hypothesis`, `concurrency_or_timing`, or `deterministic_failure`)
+  and emit concrete `next:` commands (or run `rewind triage diff` against a patch).
+
+How It Works:
+  Inspects an existing stored run (`--run-id`), parses an offline build/test log
+  (`--log`), or executes bounded live probes (isolated baseline, optional `--suite`
+  comparison, and `--order-seeds`) while checking harness health and boundary
+  coverage.",
+        after_help = "\
+Examples:
+  rewind triage -- tests/test_counter.py::test_counter_buggy
+  rewind triage --suite tests/test_suite.py -- tests/test_suite.py::test_victim
+  rewind triage --run-id a1b2c3d4 --json
+  rewind triage --log build.log --json
+  rewind triage diff --git-range HEAD~1..HEAD --test-id com.acme.OrderTest#testPay
+
+See Also:
+  rewind check --help                 Deterministic schedule search across seeds
+  rewind inspect why-no-repro --help  7-diagnostic control-plane analysis on no-repro
+  rewind bisect order --help          Delta-debug test-order pollution into a pair"
+    )]
+    Triage(TriageTopArgs),
+
+    /// Configure Rewind profilers, skills, snapshot diagnostics, and hermetic JDKs (`gradle`, `pytest`, `skills`, `doctor`, `jdk`).
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Manage Rewind's always-on Gradle and pytest hooks, interactive human skill/plugin
+  installations, snapshot/VM capability diagnostics, and hermetic OpenJDK cache.
+
+How It Works:
+  Run `rewind setup <subcommand> --help` for `gradle`, `pytest`, `skills`,
+  `doctor`, or `jdk`.",
+        after_help = "\
+Examples:
+  rewind setup gradle --always-on --profile-tier tier1
+  rewind setup pytest --dir . --always-on
+  rewind setup skills
+  rewind setup doctor --json
+  rewind setup jdk --list --json
+
+See Also:
+  rewind repro --help  Reproduce captured always-on failure capsules
+  rewind check --help  Run tests under cached `--jdk-vendor`/`--jdk-version`"
+    )]
+    Setup(SetupArgs),
+
+    /// Wrap a Bazel test target (`--run_under`) with zero-pollution Rewind instrumentation and failure capture.
+    #[command(
+        hide = true,
+        long_about = "\
+Intent & Outcome:
+  Execute a Bazel test binary under Rewind deterministic scheduling (`--seed`,
+  `--strategy`) while upholding Bazel's remote-cache zero-pollution guarantee by
+  writing `rewind-bazel-capsule.json` only on failure (or `--always-emit-report`).
+
+How It Works:
+  Sniffs the wrapped target command (`auto`, `jvm`, `python`), injects `-javaagent`
+  plus `-Drewind.*` flags for JVM targets or `PYTHONPATH`/`REWIND_*` env vars for
+  Python targets, forwards `--jvm-arg`/`--env`, and emits `TEST_UNDECLARED_OUTPUTS_DIR` capsules.",
+        after_help = "\
+Examples:
+  bazel test //app:race_test --run_under=\"rewind bazel-wrap --seed 7 --strategy pct --\"
+  rewind bazel-wrap --runtime jvm --seed 3 -- ./bazel-bin/app/race_test
+
+See Also:
+  rewind repro --help  Reproduce and localize a captured capsule failure
+  rewind check --help  Run direct deterministic schedule sweeps outside Bazel"
+    )]
+    BazelWrap(BazelWrapArgs),
 }
 
 fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
     match cli.command {
-        RewindCommand::Diagnose(args) => handle_diagnose(&args),
-        RewindCommand::Repro(args) => handle_repro(&args),
-        RewindCommand::Triage(args) => dispatch_triage(&args),
         RewindCommand::Check(args) => dispatch_check(&args),
-        RewindCommand::Where(args) => handle_where(&args),
-        RewindCommand::WhyNoRepro(args) => dispatch_why_no_repro(&args),
-        RewindCommand::Events(args) => handle_events_unified(&args),
-        RewindCommand::Replay(args) => handle_replay_unified(&args),
-        RewindCommand::Fork(args) => handle_fork_unified(&args),
-        RewindCommand::ForkSweep(args) => handle_fork_sweep_unified(&args),
-        RewindCommand::CheckBuild(args) => handle_check_build(&args),
-        RewindCommand::BisectOrder(args) => handle_bisect_order(&args),
-        RewindCommand::BisectParallel(args) => handle_bisect_parallel(&args),
-        RewindCommand::Minimize(args) => handle_minimize(&args),
-        RewindCommand::DiffRuns(args) => handle_diff_runs(&args),
-        RewindCommand::DiffArtifacts(args) => handle_diff_artifacts(&args),
-        RewindCommand::Ls(args) => handle_ls_unified(&args),
-        RewindCommand::Jvm(args) => dispatch_jvm(&args),
-        RewindCommand::Py(args) => dispatch_py(&args),
-        RewindCommand::InstallSkills(args) => handle_install_skills(&args),
-        RewindCommand::UninstallPlugin(args) => handle_uninstall_skills(&args),
-        RewindCommand::InstallGradle(args) => handle_install_gradle(&args),
-        RewindCommand::Confirm(args) => handle_confirm(&args),
-        RewindCommand::SleepSweep(args) => handle_sleep_sweep(&args),
-        RewindCommand::BisectTime(args) => handle_bisect_time(&args),
-        RewindCommand::SweepQueueDelay(args) => handle_queue_delay_sweep(&args),
-        RewindCommand::FaultSpec(args) => handle_fault_spec(&args),
-        RewindCommand::SweepEnv(args) => handle_sweep_env(&args),
-        RewindCommand::ReplayFork(args) => handle_replay_fork(&args),
-        RewindCommand::Cluster(args) => handle_cluster(&args),
-        RewindCommand::Scan(args) => handle_scan(&args),
-        RewindCommand::AuditBlindspots(args) => handle_audit_blindspots(&args),
-        RewindCommand::WhyFailed(args) => handle_why_failed(&args),
-        RewindCommand::AuditClasspath(args) => handle_audit_classpath(&args),
-        RewindCommand::BisectTasks(args) => handle_bisect_tasks(&args),
-        RewindCommand::VerifyCache(args) => handle_verify_cache(&args),
-        RewindCommand::VerifyInputs(args) => handle_verify_inputs(&args),
-        RewindCommand::VerifyNormalizers(args) => handle_verify_normalizers(&args),
-        RewindCommand::FuzzInputs(args) => handle_fuzz_inputs(&args),
-        RewindCommand::AuditRelocatability(args) => handle_audit_relocatability(&args),
-        RewindCommand::DiffBuildInputs(args) => handle_diff_build_inputs(&args),
-        RewindCommand::SuggestTaskAnnotations(args) => handle_suggest_task_annotations(&args),
-        RewindCommand::BisectChange(args) => handle_bisect_change(&args),
-        RewindCommand::CheckHistory(args) => handle_check_history(&args),
-        RewindCommand::Prove(args) => handle_prove(&args),
-        RewindCommand::ProveBuild(args) => handle_prove_build(&args),
-        RewindCommand::AuditBuildSyscalls(args) => handle_audit_build_syscalls(&args),
-        RewindCommand::SnapshotDoctor(args) => handle_snapshot_doctor(&args),
-        RewindCommand::JdkFetch(args) => handle_jdk_fetch(&args),
-        RewindCommand::Unleash(args) => handle_unleash(&args),
+        RewindCommand::Hunt(args) => match args.command {
+            Some(HuntSubcommand::Scan(s)) => handle_scan(&s),
+            Some(HuntSubcommand::Bytecode(b)) => handle_audit_bytecode(&b),
+            None => handle_unleash(&args.unleash),
+        },
+        RewindCommand::Repro(args) => match args.command {
+            Some(ReproSubcommand::Import(i)) => handle_import_failure(&i),
+            None => handle_repro(&args.repro),
+        },
+        RewindCommand::Inspect(args) => match args.command {
+            InspectSubcommand::Ls(a) => handle_ls_unified(&a),
+            InspectSubcommand::Where(a) => handle_where(&a),
+            InspectSubcommand::Events(a) => handle_events_unified(&a),
+            InspectSubcommand::Diff(a) => handle_diff_runs(&a),
+            InspectSubcommand::WhyNoRepro(a) => dispatch_why_no_repro(&a),
+            InspectSubcommand::Slice(a) => handle_slice_crash(&a),
+        },
+        RewindCommand::Replay(args) => match args.command {
+            Some(ReplaySubcommand::Fork(a)) => handle_fork_unified(&a),
+            Some(ReplaySubcommand::ForkSweep(a)) => handle_fork_sweep_unified(&a),
+            Some(ReplaySubcommand::Minimize(a)) => handle_minimize(&a),
+            None => handle_replay_unified(&args.replay),
+        },
+        RewindCommand::Prove(args) => match args.command {
+            Some(ProveSubcommand::Build(a)) => handle_prove_build(&a),
+            None => handle_prove(&args.prove),
+        },
+        RewindCommand::Bisect(args) => match args.command {
+            BisectSubcommand::Order(a) => handle_bisect_order(&a),
+            BisectSubcommand::Parallel(a) => handle_bisect_parallel(&a),
+            BisectSubcommand::Tasks(a) => handle_bisect_tasks(&a),
+            BisectSubcommand::Time(a) => handle_bisect_time(&a),
+            BisectSubcommand::Change(a) => handle_bisect_change(&a),
+        },
+        RewindCommand::Build(args) => match args.command {
+            BuildSubcommand::Check(a) => handle_check_build(&a),
+            BuildSubcommand::Diagnose(a) => handle_build_diagnose(&a),
+            BuildSubcommand::Verify(v) => match v.command {
+                BuildVerifySubcommand::Cache(a) => handle_verify_cache(&a),
+                BuildVerifySubcommand::Inputs(a) => handle_verify_inputs(&a),
+                BuildVerifySubcommand::ConfigCache(a) => handle_verify_config_cache(&a),
+                BuildVerifySubcommand::Ic(a) => handle_verify_ic(&a),
+            },
+            BuildSubcommand::Classpath(a) => handle_audit_classpath(&a),
+            BuildSubcommand::Syscalls(a) => handle_audit_build_syscalls(&a),
+            BuildSubcommand::Diff(a) => handle_diff_artifacts(&a),
+        },
+        RewindCommand::Triage(args) => match args.command {
+            Some(TriageSubcommand::Diff(a)) => handle_classify_diff(&a),
+            None => dispatch_triage(&args.triage),
+        },
+        RewindCommand::Setup(args) => match args.command {
+            SetupSubcommand::Gradle(a) => handle_install_gradle(&a),
+            SetupSubcommand::Pytest(a) => handle_install_pytest(&a),
+            SetupSubcommand::Skills(a) => handle_install_skills(&a),
+            SetupSubcommand::Doctor(a) => handle_snapshot_doctor(&a),
+            SetupSubcommand::Jdk(a) => handle_jdk_fetch(&a),
+        },
         RewindCommand::BazelWrap(args) => handle_bazel_wrap(&args),
-        RewindCommand::InstallMaven(args) => handle_install_maven(&args),
-        RewindCommand::InstallPytest(args) => handle_install_pytest(&args),
-        RewindCommand::VerifyConfigCache(args) => handle_verify_config_cache(&args),
-        RewindCommand::VerifyIc(args) => handle_verify_ic(&args),
-        RewindCommand::ImportFailure(args) => dispatch_import_failure(&args),
-        RewindCommand::ClassifyDiff(args) => handle_classify_diff(&args),
-        RewindCommand::AuditBytecode(args) => handle_audit_bytecode(&args),
-        RewindCommand::SliceCrash(args) => handle_slice_crash(&args),
     }
 }
 
@@ -1906,26 +1497,6 @@ fn dispatch_check(args: &UnifiedCheckArgs) -> anyhow::Result<i32> {
     let _ = rewind_cli_common::commands::take_last_exhaustive_inconclusive_reason();
     let code = handle_check_unified(args)?;
     Ok(finalize_check_exit(code, args.check.json))
-}
-
-fn dispatch_jvm(args: &JvmNamespaceArgs) -> anyhow::Result<i32> {
-    if let commands::RuntimeSubcommand::Check(ref check_args) = args.command {
-        let _ = rewind_cli_common::commands::take_last_exhaustive_inconclusive_reason();
-        let code = handle_jvm_namespace(args)?;
-        Ok(finalize_check_exit(code, check_args.json))
-    } else {
-        handle_jvm_namespace(args)
-    }
-}
-
-fn dispatch_py(args: &PyNamespaceArgs) -> anyhow::Result<i32> {
-    if let commands::RuntimeSubcommand::Check(ref check_args) = args.command {
-        let _ = rewind_cli_common::commands::take_last_exhaustive_inconclusive_reason();
-        let code = handle_py_namespace(args)?;
-        Ok(finalize_check_exit(code, check_args.json))
-    } else {
-        handle_py_namespace(args)
-    }
 }
 
 fn sanitize_why_no_repro_human_line(
@@ -2086,8 +1657,9 @@ fn rewrite_triage_next_commands(
 ) {
     for cmd in commands.iter_mut() {
         let is_check = cmd.starts_with("rewind check ");
-        let is_bisect_order = cmd.starts_with("rewind bisect-order ");
-        let is_why_no_repro = cmd == "rewind why-no-repro" || cmd.starts_with("rewind why-no-repro ");
+        let is_bisect_order = cmd.starts_with("rewind bisect order ");
+        let is_why_no_repro = cmd == "rewind inspect why-no-repro"
+            || cmd.starts_with("rewind inspect why-no-repro ");
         if !(is_check || is_bisect_order || is_why_no_repro) {
             continue;
         }
@@ -2523,448 +2095,28 @@ fn dispatch_triage(args: &TriageArgs) -> anyhow::Result<i32> {
     Ok(if unloadable_target { 1 } else { 0 })
 }
 
-fn format_flake_axis_display(axis: Option<rewind_core::capsule_v2::FlakeAxis>) -> &'static str {
-    use rewind_core::capsule_v2::FlakeAxis;
-    match axis {
-        None => "none",
-        Some(FlakeAxis::TestOrderPollution) => "test_order_pollution",
-        Some(FlakeAxis::BrittleTest) => "brittle_test",
-        Some(FlakeAxis::CollectionHashOrder) => "collection_hash_order",
-        Some(FlakeAxis::UnseededRandomness) => "unseeded_randomness",
-        Some(FlakeAxis::StatisticalHypothesis) => "statistical_hypothesis",
-        Some(FlakeAxis::TimeOrDeadlineMargin) => "time_or_deadline_margin",
-        Some(FlakeAxis::ThreadOrAsyncScheduleRace) => "thread_or_async_schedule_race",
-        Some(FlakeAxis::JmmMemoryVisibility) => "jmm_memory_visibility",
-        Some(FlakeAxis::ExternalIoOrNetworkFault) => "external_io_or_network_fault",
+/// Clear `global = true` on `rewind` subcommand args so parent JVM/Python options (e.g. on
+/// `prove`, `hunt`, `triage`, `replay`) do not leak into child subcommands (`prove build`,
+/// `hunt scan`, `triage diff`). Standalone `rewindjvm` / `rewindpy` keep `global = true`.
+fn unglobalize_subcommand_args(cmd: &mut Command) {
+    let global_ids: Vec<String> = cmd
+        .get_arguments()
+        .filter(|arg| arg.is_global_set())
+        .map(|arg| arg.get_id().as_str().to_string())
+        .collect();
+    for id in global_ids {
+        *cmd = std::mem::take(cmd).mut_arg(id, |a| a.global(false));
     }
-}
-
-fn is_import_framework_frame(cls: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "org.junit.",
-        "junit.",
-        "org.opentest4j.",
-        "java.",
-        "javax.",
-        "jdk.",
-        "sun.",
-        "org.gradle.",
-        "worker.org.gradle.",
-        "org.assertj.",
-        "org.hamcrest.",
-        "org.mockito.",
-    ];
-    PREFIXES.iter().any(|p| cls.starts_with(p))
-}
-
-fn recover_fqcn_target_from_frames(target_id: &str, stack_frames: &[String]) -> Option<String> {
-    let (cls, method) = target_id.split_once('#')?;
-    if cls.is_empty() || method.is_empty() || cls.starts_with(':') || cls.contains('.') {
-        return None;
+    for sub in cmd.get_subcommands_mut() {
+        unglobalize_subcommand_args(sub);
     }
-    let dot_suffix = format!(".{cls}");
-    let dollar_suffix = format!("${cls}");
-    for frame in stack_frames {
-        let frame = frame.trim();
-        let frame = frame
-            .strip_prefix("at ")
-            .map(str::trim_start)
-            .unwrap_or(frame);
-        let before_paren = frame.split('(').next().unwrap_or(frame).trim();
-        let clean = before_paren
-            .split_once("//")
-            .or_else(|| before_paren.split_once('/'))
-            .map(|(_, after)| after)
-            .unwrap_or(before_paren);
-        let Some((frame_cls, _frame_method)) = clean.rsplit_once('.') else {
-            continue;
-        };
-        if is_import_framework_frame(frame_cls) {
-            continue;
-        }
-        if frame_cls.ends_with(&dot_suffix) || frame_cls.ends_with(&dollar_suffix) {
-            return Some(format!("{frame_cls}#{method}"));
-        }
-    }
-    None
-}
-
-fn normalize_volatile_assertion_text(s: &str) -> Option<String> {
-    let lower = s.to_ascii_lowercase();
-    let has_expected_was = (lower.contains("expected:") && lower.contains("but was:"))
-        || (lower.contains("expected ") && lower.contains("but was "))
-        || (lower.contains("expected ") && lower.contains("actual "));
-    if has_expected_was {
-        if let Some(idx) = lower.find("expected") {
-            let tail = &s[idx..];
-            if tail.bytes().any(|b| b.is_ascii_digit()) {
-                let prefix = s[..idx]
-                    .trim()
-                    .trim_end_matches(|c: char| c == ':' || c == '-' || c.is_whitespace());
-                if prefix.is_empty() {
-                    return None;
-                }
-                return Some(prefix.to_string());
-            }
-        }
-    }
-    Some(s.to_string())
-}
-
-fn sanitize_imported_failure(item: &mut rewind_core::import_failure::ImportedFailure) {
-    if let Some(fqcn) = recover_fqcn_target_from_frames(
-        &item.capsule.failure_anchor.target_id,
-        &item.capsule.failure_anchor.stack_frames,
-    ) {
-        item.capsule.failure_anchor.target_id = fqcn;
-    }
-
-    for flag in &mut item.recommended_flags {
-        if flag == "--queue-delay" {
-            *flag = "--queue-delay-max-ms".to_string();
-        }
-    }
-
-    if item.detected_format == rewind_core::import_failure::CiLogFormat::JunitXml
-        && item.inferred_axis == Some(rewind_core::capsule_v2::FlakeAxis::TestOrderPollution)
-        && item.recommended_flags == ["--test-order-seed", "1"]
-    {
-        let summary_lower = item.summary.to_ascii_lowercase();
-        let msg_lower = item.capsule.failure_anchor.message.to_ascii_lowercase();
-        let mentions_order = summary_lower.contains("order")
-            || summary_lower.contains("pollut")
-            || summary_lower.contains("leak")
-            || msg_lower.contains("order")
-            || msg_lower.contains("pollut")
-            || msg_lower.contains("leak")
-            || item.expected_signature.assertion_contains.iter().any(|a| {
-                let al = a.to_ascii_lowercase();
-                al.contains("order") || al.contains("pollut") || al.contains("leak")
-            });
-        if !mentions_order {
-            item.inferred_axis = None;
-            item.recommended_flags.clear();
-        }
-    }
-
-    let exc = item.expected_signature.exception_type.as_deref();
-    let mut normalized_assertions = Vec::new();
-    for entry in std::mem::take(&mut item.expected_signature.assertion_contains) {
-        if let Some(norm) = normalize_volatile_assertion_text(&entry) {
-            let is_bare_exc = exc.is_some_and(|e| {
-                e == norm || e.rsplit('.').next().is_some_and(|short| short == norm)
-            });
-            if !is_bare_exc && !normalized_assertions.contains(&norm) {
-                normalized_assertions.push(norm);
-            }
-        }
-    }
-    item.expected_signature.assertion_contains = normalized_assertions;
-
-    let target_trimmed = item.capsule.failure_anchor.target_id.trim();
-    if target_trimmed.is_empty() || target_trimmed == "unknown_target" {
-        item.recommended_flags.clear();
-    }
-}
-
-fn build_sanitized_import_failure_next(
-    selected: Option<&rewind_core::import_failure::ImportedFailure>,
-    input_path: Option<&std::path::Path>,
-    capsule_path: Option<&std::path::Path>,
-    signature_path: Option<&std::path::Path>,
-) -> Vec<String> {
-    let mut next = Vec::new();
-    let Some(item) = selected else {
-        return next;
-    };
-    let target = item.capsule.failure_anchor.target_id.trim();
-    if target.is_empty() || target == "unknown_target" {
-        return next;
-    }
-    if target.starts_with(':') {
-        if let Some(inp) = input_path {
-            next.push(format!(
-                "rewind diagnose --log {}",
-                pointers::shell_quote_arg(&inp.to_string_lossy())
-            ));
-        } else {
-            next.push("rewind diagnose --dir .".to_string());
-        }
-        let leaf_task = target.rsplit(':').next().unwrap_or(target);
-        if !leaf_task.starts_with("compile") {
-            next.push(format!(
-                "rewind check-build --seeds 10 -- {}",
-                pointers::shell_quote_arg(target)
-            ));
-        }
-        return next;
-    }
-
-    if repro_cmd::v2::validate_target(target).is_err() {
-        return next;
-    }
-    let is_jvm = repro_cmd::v2::is_jvm_test_target(target);
-    let is_python = repro_cmd::v2::is_pytest_target(target);
-
-    if let Some(cap) = capsule_path.filter(|_| is_jvm) {
-        let cmd = format!(
-            "rewind repro {}",
-            pointers::shell_quote_arg(&cap.to_string_lossy())
-        );
-        if !next.contains(&cmd) {
-            next.push(cmd);
-        }
-    }
-    if is_jvm || is_python {
-        let mut cmd = "rewind check --seeds 200".to_string();
-        if item.recommended_flags.is_empty() {
-            cmd.push_str(" --all-deterministic");
-        } else {
-            for flag in &item.recommended_flags {
-                cmd.push(' ');
-                cmd.push_str(&pointers::shell_quote_arg(flag));
-            }
-        }
-        if let Some(sig) = signature_path {
-            cmd.push_str(&format!(
-                " --signature-file {}",
-                pointers::shell_quote_arg(&sig.to_string_lossy())
-            ));
-        }
-        cmd.push_str(&format!(" -- {}", pointers::shell_quote_arg(target)));
-        if !next.contains(&cmd) {
-            next.push(cmd);
-        }
-    }
-    next
-}
-
-fn render_sanitized_import_failure_lines(
-    imported: &[rewind_core::import_failure::ImportedFailure],
-    capsule_path: Option<&std::path::Path>,
-    signature_path: Option<&std::path::Path>,
-    fault_spec_path: Option<&std::path::Path>,
-) -> Vec<String> {
-    let mut lines = vec![format!("import-failure: count={}", imported.len())];
-    for (idx, item) in imported.iter().enumerate() {
-        lines.push(format!(
-            "  [{idx}] format={} target={} axis={} flags=[{}]",
-            item.detected_format,
-            if item.capsule.failure_anchor.target_id.is_empty() {
-                "unknown"
-            } else {
-                item.capsule.failure_anchor.target_id.as_str()
-            },
-            format_flake_axis_display(item.inferred_axis),
-            item.recommended_flags.join(" ")
-        ));
-        if !item.summary.is_empty() {
-            lines.push(format!("      summary: {}", item.summary));
-        }
-    }
-    if let Some(p) = capsule_path {
-        lines.push(format!("wrote capsule-v2: {}", p.display()));
-    }
-    if let Some(p) = signature_path {
-        lines.push(format!("wrote expected-signature: {}", p.display()));
-    }
-    if let Some(p) = fault_spec_path {
-        lines.push(format!("wrote fault-spec: {}", p.display()));
-    }
-    lines
-}
-
-fn ensure_import_parent_dir(path: &std::path::Path) -> anyhow::Result<()> {
-    use anyhow::Context;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create directory {}", parent.display()))?;
-        }
-    }
-    Ok(())
-}
-
-fn dispatch_import_failure(args: &ImportFailureArgs) -> anyhow::Result<i32> {
-    use anyhow::{bail, Context};
-    use rewind_cli_common::commands::{
-        flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe,
-    };
-    use rewind_core::import_failure::{
-        detect_ci_log_format, import_from_file, import_from_junit_xml, import_from_log,
-        CiLogFormat, ImportedFailure,
-    };
-
-    let mut imported: Vec<ImportedFailure> = match (&args.input, &args.log) {
-        (Some(_), Some(_)) => {
-            bail!("import-failure takes --input <PATH> or --log <TEXT>, not both")
-        }
-        (Some(path), None) => import_from_file(path)?,
-        (None, Some(text)) => {
-            if detect_ci_log_format(text) == CiLogFormat::JunitXml {
-                import_from_junit_xml(text)?
-            } else {
-                vec![import_from_log(text)?]
-            }
-        }
-        (None, None) => bail!("import-failure requires either --input <PATH> or --log <TEXT>"),
-    };
-
-    for item in &mut imported {
-        sanitize_imported_failure(item);
-    }
-
-    let selected_index = match args.select.as_deref().map(str::trim) {
-        None => 0,
-        Some(sel) => sel
-            .parse::<usize>()
-            .ok()
-            .filter(|i| *i < imported.len())
-            .or_else(|| {
-                imported
-                    .iter()
-                    .position(|f| f.capsule.failure_anchor.target_id.trim() == sel)
-            })
-            .with_context(|| {
-                let ids: Vec<String> = imported
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| format!("[{i}] {}", f.capsule.failure_anchor.target_id))
-                    .collect();
-                format!(
-                    "--select '{sel}' matches none of the {} imported failure(s): {}",
-                    imported.len(),
-                    ids.join(", ")
-                )
-            })?,
-    };
-    let selection_note = (imported.len() > 1 && args.select.is_none()).then(|| {
-        format!(
-            "{} failures imported; outputs hold failure [0] ({}) only. Export another with --select <N|TEST_ID> (N = 0..{})",
-            imported.len(),
-            imported[0].capsule.failure_anchor.target_id,
-            imported.len() - 1
-        )
-    });
-
-    let mut capsule_path: Option<std::path::PathBuf> = None;
-    let mut signature_path: Option<std::path::PathBuf> = None;
-    let mut fault_spec_path: Option<std::path::PathBuf> = None;
-    let mut stale_fault_spec_removed = false;
-    let fault_spec_status = match (&args.out_fault_spec, imported.get(selected_index)) {
-        (None, _) => "not_requested",
-        (Some(_), Some(item)) if item.fault_spec.is_some() => "written",
-        (Some(_), _) => "not_inferred",
-    };
-
-    if let Some(first) = imported.get(selected_index) {
-        if let Some(ref out_cap) = args.out_capsule {
-            ensure_import_parent_dir(out_cap)?;
-            std::fs::write(out_cap, first.capsule.encode_binary()).with_context(|| {
-                format!("failed to write capsule-v2 binary to '{}'", out_cap.display())
-            })?;
-            capsule_path = Some(out_cap.clone());
-        }
-
-        if let Some(ref out_sig) = args.out_signature {
-            ensure_import_parent_dir(out_sig)?;
-            let sig_json = format!("{}\n", serde_json::to_string_pretty(&first.expected_signature)?);
-            std::fs::write(out_sig, sig_json).with_context(|| {
-                format!("failed to write signature JSON to '{}'", out_sig.display())
-            })?;
-            signature_path = Some(out_sig.clone());
-        }
-
-        if let Some(ref out_spec) = args.out_fault_spec {
-            if let Some(ref spec) = first.fault_spec {
-                ensure_import_parent_dir(out_spec)?;
-                let spec_json = format!("{}\n", serde_json::to_string_pretty(spec)?);
-                std::fs::write(out_spec, spec_json).with_context(|| {
-                    format!("failed to write fault spec JSON to '{}'", out_spec.display())
-                })?;
-                fault_spec_path = Some(out_spec.clone());
-            } else if out_spec.is_file() {
-                std::fs::remove_file(out_spec).with_context(|| {
-                    format!("failed to remove stale fault spec '{}'", out_spec.display())
-                })?;
-                stale_fault_spec_removed = true;
-            }
-        }
-    }
-
-    let next = build_sanitized_import_failure_next(
-        imported.get(selected_index),
-        args.input.as_deref(),
-        capsule_path.as_deref(),
-        signature_path.as_deref(),
-    );
-
-    if args.json {
-        let value = serde_json::json!({
-            "count": imported.len(),
-            "selectedIndex": (!imported.is_empty()).then_some(selected_index),
-            "selectionNote": selection_note,
-            "imported": imported,
-            "capsulePath": capsule_path,
-            "signaturePath": signature_path,
-            "faultSpecPath": fault_spec_path,
-            "faultSpecStatus": fault_spec_status,
-            "staleFaultSpecRemoved": stale_fault_spec_removed,
-        });
-        let payload = pointers::attach_next_json(value, next);
-        let stdout = std::io::stdout();
-        let mut out = stdout.lock();
-        write_line_ignoring_broken_pipe(
-            &mut out,
-            format_args!("{}", serde_json::to_string_pretty(&payload)?),
-        )?;
-        flush_ignoring_broken_pipe(&mut out)?;
-    } else {
-        let mut lines = render_sanitized_import_failure_lines(
-            &imported,
-            capsule_path.as_deref(),
-            signature_path.as_deref(),
-            fault_spec_path.as_deref(),
-        );
-        if imported.len() > 1 {
-            lines.insert(1, format!("selected: [{selected_index}]"));
-        }
-        if let Some(ref note) = selection_note {
-            lines.insert(1, format!("NOTE: {note}"));
-        }
-        if fault_spec_status == "not_inferred" {
-            lines.push(format!(
-                "fault-spec: none inferred for the selected failure; nothing written{}",
-                if stale_fault_spec_removed {
-                    " (removed a stale file left at that path by an earlier run)"
-                } else {
-                    ""
-                }
-            ));
-        }
-        if imported.is_empty() {
-            lines.push("no failing testcases found; nothing written".to_string());
-        }
-        let stdout = std::io::stdout();
-        let mut out = stdout.lock();
-        let mut broken = false;
-        for line in &lines {
-            if !write_line_ignoring_broken_pipe(&mut out, format_args!("{line}"))? {
-                broken = true;
-                break;
-            }
-        }
-        if !broken {
-            pointers::print_next_pointers(&mut out, &next)?;
-        }
-        flush_ignoring_broken_pipe(&mut out)?;
-    }
-
-    Ok(0)
 }
 
 fn cli_command() -> Command {
     let mut cmd = RewindUnifiedCli::command();
+    for sub in cmd.get_subcommands_mut() {
+        unglobalize_subcommand_args(sub);
+    }
     enrich_runtime_arg_helps(&mut cmd);
     rewind_cli_common::cli::harden_trailing_target_args(&mut cmd);
     cmd
@@ -3110,200 +2262,87 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
 
     #[test]
-    fn cli_parses_all_subcommands_and_aliases() {
-        RewindUnifiedCli::command().debug_assert();
+    fn cli_parses_all_10_verbs_and_subcommands() {
+        cli_command().debug_assert();
 
-        let p1 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "check",
-            "--runtime",
-            "jvm",
-            "--cp",
-            "build/classes",
-            "--junit",
-            "--seeds",
-            "10",
-            "--",
-            "com.example.MyTest#testRace",
-        ])
-        .unwrap();
-        assert!(matches!(p1.command, RewindCommand::Check(_)));
+        // Check with absorbed modes
+        assert!(matches!(
+            parse_cli_from([
+                "rewind",
+                "check",
+                "--runtime",
+                "jvm",
+                "--cp",
+                "build/classes",
+                "--junit",
+                "--seeds",
+                "10",
+                "--",
+                "com.example.MyTest#testRace",
+            ])
+            .unwrap()
+            .command,
+            RewindCommand::Check(_)
+        ));
+        assert!(matches!(
+            parse_cli_from([
+                "rewind",
+                "check",
+                "--confirm",
+                "abcd1234",
+                "--attempts",
+                "4",
+                "--json",
+            ])
+            .unwrap()
+            .command,
+            RewindCommand::Check(_)
+        ));
+        assert!(matches!(
+            parse_cli_from([
+                "rewind",
+                "check",
+                "--sleep-sweep",
+                "--",
+                "tests/test_sleep.py::test_a",
+            ])
+            .unwrap()
+            .command,
+            RewindCommand::Check(_)
+        ));
+        assert!(matches!(
+            parse_cli_from([
+                "rewind",
+                "check",
+                "--sweep-queue-delay",
+                "--queue-delay-min-ms",
+                "0",
+                "--queue-delay-max-ms",
+                "1000",
+                "--",
+                "t.py",
+            ])
+            .unwrap()
+            .command,
+            RewindCommand::Check(_)
+        ));
+        assert!(matches!(
+            parse_cli_from([
+                "rewind",
+                "check",
+                "--sweep-env",
+                "--all-factors",
+                "--",
+                "tests/test_env.py::test_a",
+            ])
+            .unwrap()
+            .command,
+            RewindCommand::Check(_)
+        ));
 
-        let p2 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "jvm",
-            "check",
-            "--cp",
-            "build/classes",
-            "--junit",
-            "--",
-            "com.example.MyTest#testRace",
-        ])
-        .unwrap();
-        assert!(matches!(p2.command, RewindCommand::Jvm(_)));
-
-        let p3 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "py",
-            "replay",
-            "abcd1234",
-        ])
-        .unwrap();
-        assert!(matches!(p3.command, RewindCommand::Py(_)));
-
-        let p4 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "events",
-            "abcd1234",
-            "--tid",
-            "T1",
-            "--from",
-            "1",
-            "--to",
-            "20",
-        ])
-        .unwrap();
-        assert!(matches!(p4.command, RewindCommand::Events(_)));
-
-        let p5 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "install-plugin",
-            "--target",
-            "claude",
-            "--without-gradle",
-            "--only",
-            "debug",
-        ])
-        .unwrap();
-        assert!(matches!(p5.command, RewindCommand::InstallSkills(_)));
-
-        let p6 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "uninstall-skills",
-            "--target",
-            "copilot",
-        ])
-        .unwrap();
-        assert!(matches!(p6.command, RewindCommand::UninstallPlugin(_)));
-
-        let p7 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "bisect-order",
-            "--runtime",
-            "python",
-            "--test-order-seed",
-            "42",
-            "--victim",
-            "test_victim",
-            "--clock-chaos",
-            "--max-runs",
-            "25",
-            "--",
-            "test_a",
-            "test_victim",
-        ])
-        .unwrap();
-        assert!(matches!(p7.command, RewindCommand::BisectOrder(_)));
-
-        let p8 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "diff-artifacts",
-            "a.jar",
-            "b.jar",
-            "--max-entries",
-            "20",
-            "--json",
-        ])
-        .unwrap();
-        assert!(matches!(p8.command, RewindCommand::DiffArtifacts(_)));
-
-        let p9 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "fork-sweep",
-            "a1b2c3d4",
-            "--from",
-            "10",
-            "--to",
-            "30",
-            "--stride",
-            "2",
-            "--seeds",
-            "3",
-            "--seed",
-            "5",
-            "--strategy",
-            "pct-sync",
-            "--keep-going",
-            "--jobs",
-            "2",
-            "--json",
-        ])
-        .unwrap();
-        assert!(matches!(p9.command, RewindCommand::ForkSweep(_)));
-
-        let p10 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "diff-runs",
-            "abcd1111",
-            "efgh2222",
-            "--context",
-            "3",
-            "--json",
-        ])
-        .unwrap();
-        assert!(matches!(p10.command, RewindCommand::DiffRuns(_)));
-
-        let p11 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "minimize",
-            "abcd1111",
-            "--max-runs",
-            "40",
-            "--runtime",
-            "python",
-            "--json",
-        ])
-        .unwrap();
-        assert!(matches!(p11.command, RewindCommand::Minimize(_)));
-
-        let p12 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "bisect-parallel",
-            "--jobs",
-            "4",
-            "--max-runs",
-            "80",
-            "--strategy",
-            "conflict",
-            "--clock-chaos",
-            "--clock-epoch",
-            "leap_day",
-            "--listdir-shuffle",
-            "--hermetic-fs",
-            "--fail-on-unhermetic-fs",
-            "--scrub-env",
-            "--gc-chaos",
-            "--test-order-seed",
-            "7",
-            "--check-state-leak",
-            "--detect-subprocess",
-            "--detect-lock-cycles",
-            "--detect-races",
-            "--check-resource-leaks",
-            "--cancel-chaos",
-            "--seed-entropy",
-            "--json",
-            "--",
-            "test_a",
-            "test_b",
-        ])
-        .unwrap();
-        assert!(matches!(p12.command, RewindCommand::BisectParallel(_)));
-
-        let p13 = RewindUnifiedCli::try_parse_from([
+        let p13 = parse_cli_from([
             "rewind",
             "check",
             "--strategy",
@@ -3327,7 +2366,7 @@ mod tests {
         .unwrap();
         assert!(matches!(p13.command, RewindCommand::Check(_)));
 
-        let p14 = RewindUnifiedCli::try_parse_from([
+        let p14 = parse_cli_from([
             "rewind",
             "check",
             "--strategy",
@@ -3351,118 +2390,66 @@ mod tests {
             _ => panic!("expected check"),
         }
 
-        let p15 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "fork",
-            "abcd1234",
-            "10",
-            "--strategy",
-            "starve",
-        ])
-        .unwrap();
-        match p15.command {
-            RewindCommand::Fork(f) => {
-                assert_eq!(
-                    f.fork.strategy,
-                    Some(rewind_cli_common::cli::CliStrategy::Starve)
-                );
-            }
-            _ => panic!("expected fork"),
-        }
-
-        let p16 = RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "fork-sweep",
-            "abcd1234",
-            "--from",
-            "0",
-            "--to",
-            "20",
-            "--strategy",
-            "starve",
-        ])
-        .unwrap();
-        match p16.command {
-            RewindCommand::ForkSweep(fs) => {
-                assert_eq!(
-                    fs.sweep.strategy,
-                    rewind_cli_common::cli::CliStrategy::Starve
-                );
-            }
-            _ => panic!("expected fork-sweep"),
-        }
-
-        // Verify all 59 subcommands and key flags parse cleanly.
+        // Verify all 10 visible top-level commands (+ hidden bazel-wrap) and every subcommand parse cleanly.
         let parse_cases: &[(&[&str], fn(&RewindCommand) -> bool)] = &[
-            (&["rewind", "diagnose", "--dir", ".", "--log", "build.log"], |c| matches!(c, RewindCommand::Diagnose(_))),
-            (&["rewind", "repro", "--last", "--dir", ".", "--seeds", "50", "--json"], |c| matches!(c, RewindCommand::Repro(_))),
-            (&["rewind", "triage", "--log", "build.log", "--json"], |c| matches!(c, RewindCommand::Triage(_))),
             (&["rewind", "check", "--strategy", "exhaustive", "--max-preemptions", "2", "--", "t.py"], |c| matches!(c, RewindCommand::Check(_))),
-            (&["rewind", "where", "abcd1234"], |c| matches!(c, RewindCommand::Where(_))),
-            (&["rewind", "why-no-repro", "abcd1234", "--capsule", "c.json", "--json", "--all-runs"], |c| matches!(c, RewindCommand::WhyNoRepro(a) if a.all_runs)),
-            (&["rewind", "events", "abcd1234"], |c| matches!(c, RewindCommand::Events(_))),
-            (&["rewind", "replay", "abcd1234"], |c| matches!(c, RewindCommand::Replay(_))),
-            (&["rewind", "fork", "abcd1234", "5"], |c| matches!(c, RewindCommand::Fork(_))),
-            (&["rewind", "fork-sweep", "abcd1234", "--from", "0", "--to", "5"], |c| matches!(c, RewindCommand::ForkSweep(_))),
-            (&["rewind", "check-build", "--seeds", "5", "--", "build"], |c| matches!(c, RewindCommand::CheckBuild(_))),
-            (&["rewind", "bisect-order", "--", "a", "b"], |c| matches!(c, RewindCommand::BisectOrder(_))),
-            (&["rewind", "bisect-parallel", "--", "a", "b"], |c| matches!(c, RewindCommand::BisectParallel(_))),
-            (&["rewind", "minimize", "abcd1234"], |c| matches!(c, RewindCommand::Minimize(_))),
-            (&["rewind", "diff-runs", "abcd1111", "efgh2222"], |c| matches!(c, RewindCommand::DiffRuns(_))),
-            (&["rewind", "diff-artifacts", "a.jar", "b.jar", "--writers", "m.json"], |c| matches!(c, RewindCommand::DiffArtifacts(_))),
-            (&["rewind", "ls"], |c| matches!(c, RewindCommand::Ls(_))),
-            (&["rewind", "jvm", "ls"], |c| matches!(c, RewindCommand::Jvm(_))),
-            (&["rewind", "py", "ls"], |c| matches!(c, RewindCommand::Py(_))),
-            (&["rewind", "install-skills", "--target", "claude"], |c| matches!(c, RewindCommand::InstallSkills(_))),
-            (&["rewind", "uninstall-plugin", "--target", "claude"], |c| matches!(c, RewindCommand::UninstallPlugin(_))),
-            (&["rewind", "install-gradle"], |c| matches!(c, RewindCommand::InstallGradle(_))),
-            (&["rewind", "confirm", "abcd1234", "--attempts", "4", "--json"], |c| matches!(c, RewindCommand::Confirm(_))),
-            (&["rewind", "sleep-sweep", "--", "tests/test_sleep.py::test_a"], |c| matches!(c, RewindCommand::SleepSweep(_))),
-            (&["rewind", "bisect-time", "--from-epoch", "2024-01-01", "--to-epoch", "2026-01-01", "--probe-presets", "--", "t.py"], |c| matches!(c, RewindCommand::BisectTime(_))),
-            (&["rewind", "sweep-queue-delay", "--queue-delay-min-ms", "0", "--queue-delay-max-ms", "1000", "--", "t.py"], |c| matches!(c, RewindCommand::SweepQueueDelay(_))),
-            (&["rewind", "fault-spec", "--from-trace", "trace.log", "--json"], |c| matches!(c, RewindCommand::FaultSpec(_))),
-            (&["rewind", "sweep-env", "--all-factors", "--", "tests/test_env.py::test_a"], |c| matches!(c, RewindCommand::SweepEnv(_))),
-            (&["rewind", "replay-fork", "--junit-xml-dir", "xml", "--dry-run", "--json"], |c| matches!(c, RewindCommand::ReplayFork(_))),
-            (&["rewind", "cluster", "--limit", "50", "--json"], |c| matches!(c, RewindCommand::Cluster(_))),
-            (&["rewind", "scan", "--dir", ".", "--limit", "20", "--json"], |c| matches!(c, RewindCommand::Scan(_))),
-            (&["rewind", "audit-blindspots", "--manifest", "m.json", "--syscall-log", "s.log", "--json"], |c| matches!(c, RewindCommand::AuditBlindspots(_))),
-            (&["rewind", "why-failed", "--dir", ".", "--log", "build.log", "--json"], |c| matches!(c, RewindCommand::WhyFailed(_))),
-            (&["rewind", "audit-classpath", "--cp", "a.jar:b.jar", "--symbol", "com.Foo#bar", "--json"], |c| matches!(c, RewindCommand::AuditClasspath(_))),
-            (&["rewind", "bisect-tasks", "--passing-order", ":a,:b", "--failing-order", ":b,:a", "--json"], |c| matches!(c, RewindCommand::BisectTasks(_))),
-            (&["rewind", "verify-cache", "--dir", ".", "--output-path", "a.jar", "--", "build"], |c| matches!(c, RewindCommand::VerifyCache(_))),
-            (&["rewind", "verify-inputs", "--dir", ".", "--sandbox", "symlink", "--", ":compileJava"], |c| matches!(c, RewindCommand::VerifyInputs(_))),
-            (&["rewind", "verify-normalizers", "--dir", ".", "--input", "a.properties", "--", "processResources"], |c| matches!(c, RewindCommand::VerifyNormalizers(_))),
-            (&["rewind", "fuzz-inputs", "--dir", ".", "--input", "a.json", "--iterations", "3", "--", "assemble"], |c| matches!(c, RewindCommand::FuzzInputs(_))),
-            (&["rewind", "audit-relocatability", "--dir", ".", "--output-path", "a.jar", "--", "assemble"], |c| matches!(c, RewindCommand::AuditRelocatability(_))),
-            (&["rewind", "diff-build-inputs", "--dir", ".", "--json"], |c| matches!(c, RewindCommand::DiffBuildInputs(_))),
-            (&["rewind", "suggest-task-annotations", "--dir", ".", "--json"], |c| matches!(c, RewindCommand::SuggestTaskAnnotations(_))),
-            (&["rewind", "bisect-change", "--good", "HEAD~1", "--bad", "HEAD", "--", "true"], |c| matches!(c, RewindCommand::BisectChange(_))),
-            (&["rewind", "check-history", "--dir", ".", "--commits", "3", "--", "assemble"], |c| matches!(c, RewindCommand::CheckHistory(_))),
-            (&["rewind", "prove", "abcd1234", "--mode", "schedule", "--json"], |c| matches!(c, RewindCommand::Prove(_))),
-            (&["rewind", "prove-build", "--dir", ".", "--passing-order", ":a,:b", "--failing-order", ":b,:a", "--json"], |c| matches!(c, RewindCommand::ProveBuild(_))),
-            (&["rewind", "audit-build-syscalls", "--dir", ".", "--syscall-log", "strace.log", "--json"], |c| matches!(c, RewindCommand::AuditBuildSyscalls(_))),
-            (&["rewind", "snapshot-doctor", "--criu-vm", "rewind-criu", "--json"], |c| matches!(c, RewindCommand::SnapshotDoctor(_))),
-            (&["rewind", "jdk-fetch", "--list", "--json"], |c| matches!(c, RewindCommand::JdkFetch(_))),
-            (&["rewind", "unleash", "--dir", ".", "--budget", "16", "--seed", "7", "--json"], |c| matches!(c, RewindCommand::Unleash(_))),
+            (&["rewind", "hunt", "--dir", ".", "--budget", "16", "--seed", "7", "--json"], |c| matches!(c, RewindCommand::Hunt(h) if h.command.is_none())),
+            (&["rewind", "hunt", "scan", "--dir", ".", "--limit", "20", "--json"], |c| matches!(c, RewindCommand::Hunt(h) if matches!(h.command, Some(HuntSubcommand::Scan(_))))),
+            (&["rewind", "hunt", "bytecode", "--project-dir", ".", "--gradle", "--json"], |c| matches!(c, RewindCommand::Hunt(h) if matches!(h.command, Some(HuntSubcommand::Bytecode(_))))),
+            (&["rewind", "repro", "--last", "--dir", ".", "--seeds", "50", "--json"], |c| matches!(c, RewindCommand::Repro(r) if r.command.is_none())),
+            (&["rewind", "repro", "import", "--log", "AssertionError: boom", "--json"], |c| matches!(c, RewindCommand::Repro(r) if matches!(r.command, Some(ReproSubcommand::Import(_))))),
+            (&["rewind", "inspect", "ls"], |c| matches!(c, RewindCommand::Inspect(i) if matches!(i.command, InspectSubcommand::Ls(_)))),
+            (&["rewind", "inspect", "where", "abcd1234"], |c| matches!(c, RewindCommand::Inspect(i) if matches!(i.command, InspectSubcommand::Where(_)))),
+            (&["rewind", "inspect", "events", "abcd1234", "--tid", "T1", "--from", "1", "--to", "20"], |c| matches!(c, RewindCommand::Inspect(i) if matches!(i.command, InspectSubcommand::Events(_)))),
+            (&["rewind", "inspect", "diff", "abcd1111", "efgh2222", "--context", "3", "--json"], |c| matches!(c, RewindCommand::Inspect(i) if matches!(i.command, InspectSubcommand::Diff(_)))),
+            (&["rewind", "inspect", "why-no-repro", "abcd1234", "--capsule", "c.json", "--json", "--all-runs"], |c| matches!(c, RewindCommand::Inspect(i) if matches!(i.command, InspectSubcommand::WhyNoRepro(ref a) if a.all_runs))),
+            (&["rewind", "inspect", "slice", "--classpath", "build/classes", "--stack-trace", "NPE", "--json"], |c| matches!(c, RewindCommand::Inspect(i) if matches!(i.command, InspectSubcommand::Slice(_)))),
+            (&["rewind", "replay", "abcd1234", "--json"], |c| matches!(c, RewindCommand::Replay(r) if r.command.is_none())),
+            (&["rewind", "replay", "fork", "abcd1234", "10", "--strategy", "starve"], |c| matches!(c, RewindCommand::Replay(r) if matches!(r.command, Some(ReplaySubcommand::Fork(ref f)) if f.fork.strategy == Some(rewind_cli_common::cli::CliStrategy::Starve)))),
+            (&["rewind", "replay", "fork-sweep", "a1b2c3d4", "--from", "10", "--to", "30", "--stride", "2", "--seeds", "3", "--strategy", "pct-sync", "--keep-going", "--jobs", "2", "--json"], |c| matches!(c, RewindCommand::Replay(r) if matches!(r.command, Some(ReplaySubcommand::ForkSweep(_))))),
+            (&["rewind", "replay", "minimize", "abcd1111", "--max-runs", "40", "--runtime", "python", "--json"], |c| matches!(c, RewindCommand::Replay(r) if matches!(r.command, Some(ReplaySubcommand::Minimize(_))))),
+            (&["rewind", "prove", "abcd1234", "--mode", "schedule", "--json"], |c| matches!(c, RewindCommand::Prove(p) if p.command.is_none())),
+            (&["rewind", "prove", "--verify", "proof.json", "--json"], |c| matches!(c, RewindCommand::Prove(p) if p.command.is_none() && p.prove.verify.is_some())),
+            (&["rewind", "prove", "build", "--dir", ".", "--passing-order", ":a,:b", "--failing-order", ":b,:a", "--json"], |c| matches!(c, RewindCommand::Prove(p) if matches!(p.command, Some(ProveSubcommand::Build(_))))),
+            (&["rewind", "bisect", "order", "--runtime", "python", "--test-order-seed", "42", "--victim", "test_victim", "--clock-chaos", "--max-runs", "25", "--", "test_a", "test_victim"], |c| matches!(c, RewindCommand::Bisect(b) if matches!(b.command, BisectSubcommand::Order(_)))),
+            (&["rewind", "bisect", "parallel", "--jobs", "4", "--max-runs", "80", "--strategy", "conflict", "--clock-chaos", "--clock-epoch", "leap_day", "--listdir-shuffle", "--hermetic-fs", "--fail-on-unhermetic-fs", "--scrub-env", "--gc-chaos", "--test-order-seed", "7", "--check-state-leak", "--detect-subprocess", "--detect-lock-cycles", "--detect-races", "--check-resource-leaks", "--cancel-chaos", "--seed-entropy", "--json", "--", "test_a", "test_b"], |c| matches!(c, RewindCommand::Bisect(b) if matches!(b.command, BisectSubcommand::Parallel(_)))),
+            (&["rewind", "bisect", "tasks", "--passing-order", ":a,:b", "--failing-order", ":b,:a", "--json"], |c| matches!(c, RewindCommand::Bisect(b) if matches!(b.command, BisectSubcommand::Tasks(_)))),
+            (&["rewind", "bisect", "time", "--from-epoch", "2024-01-01", "--to-epoch", "2026-01-01", "--probe-presets", "--", "t.py"], |c| matches!(c, RewindCommand::Bisect(b) if matches!(b.command, BisectSubcommand::Time(_)))),
+            (&["rewind", "bisect", "time", "--queue-delay", "--queue-delay-max-ms", "500", "--", "t.py"], |c| matches!(c, RewindCommand::Bisect(b) if matches!(b.command, BisectSubcommand::Time(_)))),
+            (&["rewind", "bisect", "change", "--good", "HEAD~1", "--bad", "HEAD", "--", "true"], |c| matches!(c, RewindCommand::Bisect(b) if matches!(b.command, BisectSubcommand::Change(_)))),
+            (&["rewind", "build", "check", "--seeds", "5", "--", "build"], |c| matches!(c, RewindCommand::Build(b) if matches!(b.command, BuildSubcommand::Check(_)))),
+            (&["rewind", "build", "diagnose", "--dir", ".", "--log", "build.log", "--bytecode-lint", "--json"], |c| matches!(c, RewindCommand::Build(b) if matches!(b.command, BuildSubcommand::Diagnose(_)))),
+            (&["rewind", "build", "verify", "cache", "--dir", ".", "--output-path", "a.jar", "--", "build"], |c| matches!(c, RewindCommand::Build(b) if matches!(b.command, BuildSubcommand::Verify(ref v) if matches!(v.command, BuildVerifySubcommand::Cache(_))))),
+            (&["rewind", "build", "verify", "inputs", "--dir", ".", "--sandbox", "symlink", "--", ":compileJava"], |c| matches!(c, RewindCommand::Build(b) if matches!(b.command, BuildSubcommand::Verify(ref v) if matches!(v.command, BuildVerifySubcommand::Inputs(_))))),
+            (&["rewind", "build", "verify", "config-cache", "--dir", ".", "--problems", "warn", "--json", "--", "build"], |c| matches!(c, RewindCommand::Build(b) if matches!(b.command, BuildSubcommand::Verify(ref v) if matches!(v.command, BuildVerifySubcommand::ConfigCache(_))))),
+            (&["rewind", "build", "verify", "ic", "--dir", ".", "--max-findings", "64", "--json", "--", "classes"], |c| matches!(c, RewindCommand::Build(b) if matches!(b.command, BuildSubcommand::Verify(ref v) if matches!(v.command, BuildVerifySubcommand::Ic(_))))),
+            (&["rewind", "build", "classpath", "--cp", "a.jar:b.jar", "--symbol", "com.Foo#bar", "--json"], |c| matches!(c, RewindCommand::Build(b) if matches!(b.command, BuildSubcommand::Classpath(_)))),
+            (&["rewind", "build", "syscalls", "--dir", ".", "--syscall-log", "strace.log", "--json"], |c| matches!(c, RewindCommand::Build(b) if matches!(b.command, BuildSubcommand::Syscalls(_)))),
+            (&["rewind", "build", "diff", "a.jar", "b.jar", "--writers", "m.json", "--max-entries", "20", "--json"], |c| matches!(c, RewindCommand::Build(b) if matches!(b.command, BuildSubcommand::Diff(_)))),
+            (&["rewind", "triage", "--log", "build.log", "--json"], |c| matches!(c, RewindCommand::Triage(t) if t.command.is_none())),
+            (&["rewind", "triage", "--", "tests/test_a.py::test_x"], |c| matches!(c, RewindCommand::Triage(t) if t.command.is_none() && t.triage.target == ["tests/test_a.py::test_x"])),
+            (&["rewind", "triage", "diff", "--diff-text", "--- a/Foo.java\n+++ b/Foo.java", "--test-id", "FooTest#t", "--json"], |c| matches!(c, RewindCommand::Triage(t) if matches!(t.command, Some(TriageSubcommand::Diff(_))))),
+            (&["rewind", "setup", "gradle"], |c| matches!(c, RewindCommand::Setup(s) if matches!(s.command, SetupSubcommand::Gradle(_)))),
+            (&["rewind", "setup", "pytest", "--dir", ".", "--status", "--json"], |c| matches!(c, RewindCommand::Setup(s) if matches!(s.command, SetupSubcommand::Pytest(_)))),
+            (&["rewind", "setup", "skills", "--target", "claude", "--without-gradle", "--only", "debug"], |c| matches!(c, RewindCommand::Setup(s) if matches!(s.command, SetupSubcommand::Skills(_)))),
+            (&["rewind", "setup", "skills", "--uninstall", "--target", "copilot"], |c| matches!(c, RewindCommand::Setup(s) if matches!(s.command, SetupSubcommand::Skills(ref a) if a.uninstall))),
+            (&["rewind", "setup", "doctor", "--criu-vm", "rewind-criu", "--json"], |c| matches!(c, RewindCommand::Setup(s) if matches!(s.command, SetupSubcommand::Doctor(_)))),
+            (&["rewind", "setup", "jdk", "--list", "--json"], |c| matches!(c, RewindCommand::Setup(s) if matches!(s.command, SetupSubcommand::Jdk(_)))),
             (&["rewind", "bazel-wrap", "--seed", "3", "--strategy", "pct", "--runtime", "jvm", "--", "app_test"], |c| matches!(c, RewindCommand::BazelWrap(_))),
-            (&["rewind", "install-maven", "--dir", ".", "--status", "--json"], |c| matches!(c, RewindCommand::InstallMaven(_))),
-            (&["rewind", "install-pytest", "--dir", ".", "--status", "--json"], |c| matches!(c, RewindCommand::InstallPytest(_))),
-            (&["rewind", "verify-config-cache", "--dir", ".", "--problems", "warn", "--json", "--", "build"], |c| matches!(c, RewindCommand::VerifyConfigCache(_))),
-            (&["rewind", "verify-ic", "--dir", ".", "--max-findings", "64", "--json", "--", "classes"], |c| matches!(c, RewindCommand::VerifyIc(_))),
-            (&["rewind", "import-failure", "--log", "AssertionError: boom", "--json"], |c| matches!(c, RewindCommand::ImportFailure(_))),
-            (&["rewind", "classify-diff", "--diff-text", "--- a/Foo.java\n+++ b/Foo.java", "--test-id", "FooTest#t", "--json"], |c| matches!(c, RewindCommand::ClassifyDiff(_))),
-            (&["rewind", "audit-bytecode", "--project-dir", ".", "--gradle", "--json"], |c| matches!(c, RewindCommand::AuditBytecode(_))),
-            (&["rewind", "slice-crash", "--classpath", "build/classes", "--stack-trace", "NPE", "--json"], |c| matches!(c, RewindCommand::SliceCrash(_))),
         ];
-        assert_eq!(parse_cases.len(), 59);
         for (argv, pred) in parse_cases {
-            let parsed = RewindUnifiedCli::try_parse_from(*argv)
-                .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
+            let parsed = parse_cli_from(argv.iter().copied())
+                .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e:?}"));
             assert!(pred(&parsed.command), "unexpected variant for {argv:?}");
         }
 
-        // Verify snapshot, VM, and hermetic JDK flags parse across all enabled subcommands.
-        match RewindUnifiedCli::try_parse_from([
+        // Ensure parent JVM/Python options do not leak onto `prove build`, `hunt scan`, or `triage diff`.
+        assert!(parse_cli_from(["rewind", "prove", "build", "--cp", "a.jar"]).is_err());
+        assert!(parse_cli_from(["rewind", "hunt", "scan", "--cp", "a.jar"]).is_err());
+        assert!(parse_cli_from(["rewind", "triage", "diff", "--venv", ".venv"]).is_err());
+
+        // Verify snapshot, VM, and hermetic JDK flags parse across subcommands.
+        match parse_cli_from([
             "rewind",
             "prove",
             "abcd1234",
@@ -3478,17 +2465,18 @@ mod tests {
         {
             RewindCommand::Prove(p) => {
                 assert_eq!(
-                    p.snapshot.snapshot_mode,
+                    p.prove.snapshot.snapshot_mode,
                     rewind_cli_common::cli::CliSnapshotMode::Criu
                 );
-                assert_eq!(p.snapshot.criu_vm.as_deref(), Some("rewind-criu"));
-                assert_eq!(p.snapshot.snapshot_threshold_steps, Some(150));
+                assert_eq!(p.prove.snapshot.criu_vm.as_deref(), Some("rewind-criu"));
+                assert_eq!(p.prove.snapshot.snapshot_threshold_steps, Some(150));
             }
             _ => panic!("expected prove"),
         }
 
-        match RewindUnifiedCli::try_parse_from([
+        match parse_cli_from([
             "rewind",
+            "replay",
             "fork",
             "abcd1234",
             "12",
@@ -3506,21 +2494,25 @@ mod tests {
         .unwrap()
         .command
         {
-            RewindCommand::Fork(f) => {
-                assert_eq!(
-                    f.fork.snapshot.snapshot_mode,
-                    rewind_cli_common::cli::CliSnapshotMode::Turbo
-                );
-                assert_eq!(f.fork.snapshot.criu_vm.as_deref(), Some("rewind-vm"));
-                assert_eq!(f.fork.snapshot.snapshot_threshold_steps, Some(64));
-                assert_eq!(f.jvm.jdk_vendor, Some(rewindjvm_cli::CliJdkVendor::Temurin));
-                assert_eq!(f.jvm.jdk_version, Some(21));
-            }
-            _ => panic!("expected fork"),
+            RewindCommand::Replay(r) => match r.command {
+                Some(ReplaySubcommand::Fork(f)) => {
+                    assert_eq!(
+                        f.fork.snapshot.snapshot_mode,
+                        rewind_cli_common::cli::CliSnapshotMode::Turbo
+                    );
+                    assert_eq!(f.fork.snapshot.criu_vm.as_deref(), Some("rewind-vm"));
+                    assert_eq!(f.fork.snapshot.snapshot_threshold_steps, Some(64));
+                    assert_eq!(f.jvm.jdk_vendor, Some(rewindjvm_cli::CliJdkVendor::Temurin));
+                    assert_eq!(f.jvm.jdk_version, Some(21));
+                }
+                other => panic!("expected replay fork, got {other:?}"),
+            },
+            _ => panic!("expected replay"),
         }
 
-        match RewindUnifiedCli::try_parse_from([
+        match parse_cli_from([
             "rewind",
+            "replay",
             "fork-sweep",
             "abcd1234",
             "--from",
@@ -3541,24 +2533,28 @@ mod tests {
         .unwrap()
         .command
         {
-            RewindCommand::ForkSweep(fs) => {
-                assert_eq!(
-                    fs.sweep.snapshot.snapshot_mode,
-                    rewind_cli_common::cli::CliSnapshotMode::Vm
-                );
-                assert_eq!(fs.sweep.snapshot.criu_vm.as_deref(), Some("rewind-vm"));
-                assert_eq!(fs.sweep.snapshot.snapshot_threshold_steps, Some(80));
-                assert_eq!(
-                    fs.jvm.jdk_vendor,
-                    Some(rewindjvm_cli::CliJdkVendor::ZuluCrac)
-                );
-                assert_eq!(fs.jvm.jdk_version, Some(21));
-            }
-            _ => panic!("expected fork-sweep"),
+            RewindCommand::Replay(r) => match r.command {
+                Some(ReplaySubcommand::ForkSweep(fs)) => {
+                    assert_eq!(
+                        fs.sweep.snapshot.snapshot_mode,
+                        rewind_cli_common::cli::CliSnapshotMode::Vm
+                    );
+                    assert_eq!(fs.sweep.snapshot.criu_vm.as_deref(), Some("rewind-vm"));
+                    assert_eq!(fs.sweep.snapshot.snapshot_threshold_steps, Some(80));
+                    assert_eq!(
+                        fs.jvm.jdk_vendor,
+                        Some(rewindjvm_cli::CliJdkVendor::ZuluCrac)
+                    );
+                    assert_eq!(fs.jvm.jdk_version, Some(21));
+                }
+                other => panic!("expected replay fork-sweep, got {other:?}"),
+            },
+            _ => panic!("expected replay"),
         }
 
-        match RewindUnifiedCli::try_parse_from([
+        match parse_cli_from([
             "rewind",
+            "replay",
             "minimize",
             "abcd1234",
             "--snapshot-mode",
@@ -3575,25 +2571,29 @@ mod tests {
         .unwrap()
         .command
         {
-            RewindCommand::Minimize(m) => {
-                assert_eq!(
-                    m.snapshot.snapshot_mode,
-                    rewind_cli_common::cli::CliSnapshotMode::Turbo
-                );
-                assert_eq!(m.snapshot.criu_vm.as_deref(), Some("rewind-criu"));
-                assert_eq!(m.snapshot.snapshot_threshold_steps, Some(32));
-                assert_eq!(
-                    m.jvm.jdk_vendor,
-                    Some(rewindjvm_cli::CliJdkVendor::Corretto)
-                );
-                assert_eq!(m.jvm.jdk_version, Some(17));
-            }
-            _ => panic!("expected minimize"),
+            RewindCommand::Replay(r) => match r.command {
+                Some(ReplaySubcommand::Minimize(m)) => {
+                    assert_eq!(
+                        m.snapshot.snapshot_mode,
+                        rewind_cli_common::cli::CliSnapshotMode::Turbo
+                    );
+                    assert_eq!(m.snapshot.criu_vm.as_deref(), Some("rewind-criu"));
+                    assert_eq!(m.snapshot.snapshot_threshold_steps, Some(32));
+                    assert_eq!(
+                        m.jvm.jdk_vendor,
+                        Some(rewindjvm_cli::CliJdkVendor::Corretto)
+                    );
+                    assert_eq!(m.jvm.jdk_version, Some(17));
+                }
+                other => panic!("expected replay minimize, got {other:?}"),
+            },
+            _ => panic!("expected replay"),
         }
 
-        match RewindUnifiedCli::try_parse_from([
+        match parse_cli_from([
             "rewind",
-            "check-build",
+            "build",
+            "check",
             "--snapshot-mode",
             "vm",
             "--criu-vm",
@@ -3611,26 +2611,31 @@ mod tests {
         .unwrap()
         .command
         {
-            RewindCommand::CheckBuild(cb) => {
-                assert_eq!(
-                    cb.snapshot.snapshot_mode,
-                    rewind_cli_common::cli::CliSnapshotMode::Vm
-                );
-                assert_eq!(cb.snapshot.criu_vm.as_deref(), Some("rewind-linux"));
-                assert_eq!(cb.snapshot.snapshot_threshold_steps, Some(200));
-                assert!(cb.vm_offline);
-                assert_eq!(
-                    cb.jdk_vendor,
-                    Some(rewindjvm_cli::CliJdkVendor::ZuluCrac)
-                );
-                assert_eq!(cb.jdk_version, Some(21));
-            }
-            _ => panic!("expected check-build"),
+            RewindCommand::Build(b) => match b.command {
+                BuildSubcommand::Check(cb) => {
+                    assert_eq!(
+                        cb.snapshot.snapshot_mode,
+                        rewind_cli_common::cli::CliSnapshotMode::Vm
+                    );
+                    assert_eq!(cb.snapshot.criu_vm.as_deref(), Some("rewind-linux"));
+                    assert_eq!(cb.snapshot.snapshot_threshold_steps, Some(200));
+                    assert!(cb.vm_offline);
+                    assert_eq!(
+                        cb.jdk_vendor,
+                        Some(rewindjvm_cli::CliJdkVendor::ZuluCrac)
+                    );
+                    assert_eq!(cb.jdk_version, Some(21));
+                }
+                other => panic!("expected build check, got {other:?}"),
+            },
+            _ => panic!("expected build"),
         }
 
-        match RewindUnifiedCli::try_parse_from([
+        match parse_cli_from([
             "rewind",
-            "verify-inputs",
+            "build",
+            "verify",
+            "inputs",
             "--vm",
             "--vm-offline",
             "--criu-vm",
@@ -3641,36 +2646,24 @@ mod tests {
         .unwrap()
         .command
         {
-            RewindCommand::VerifyInputs(vi) => {
-                assert!(vi.vm);
-                assert!(vi.vm_offline);
-                assert_eq!(vi.criu_vm.as_deref(), Some("lima-sandbox"));
-            }
-            _ => panic!("expected verify-inputs"),
+            RewindCommand::Build(b) => match b.command {
+                BuildSubcommand::Verify(v) => match v.command {
+                    BuildVerifySubcommand::Inputs(vi) => {
+                        assert!(vi.vm);
+                        assert!(vi.vm_offline);
+                        assert_eq!(vi.criu_vm.as_deref(), Some("lima-sandbox"));
+                    }
+                    other => panic!("expected build verify inputs, got {other:?}"),
+                },
+                other => panic!("expected build verify, got {other:?}"),
+            },
+            _ => panic!("expected build"),
         }
 
-        match RewindUnifiedCli::try_parse_from([
+        match parse_cli_from([
             "rewind",
-            "audit-relocatability",
-            "--vm-matrix",
-            "--criu-vm",
-            "lima-ext4",
-            "--",
             "build",
-        ])
-        .unwrap()
-        .command
-        {
-            RewindCommand::AuditRelocatability(ar) => {
-                assert!(ar.vm_matrix);
-                assert_eq!(ar.criu_vm.as_deref(), Some("lima-ext4"));
-            }
-            _ => panic!("expected audit-relocatability"),
-        }
-
-        match RewindUnifiedCli::try_parse_from([
-            "rewind",
-            "audit-build-syscalls",
+            "syscalls",
             "--vm",
             "--criu-vm",
             "lima-strace",
@@ -3680,14 +2673,17 @@ mod tests {
         .unwrap()
         .command
         {
-            RewindCommand::AuditBuildSyscalls(ab) => {
-                assert!(ab.vm);
-                assert_eq!(ab.criu_vm.as_deref(), Some("lima-strace"));
-            }
-            _ => panic!("expected audit-build-syscalls"),
+            RewindCommand::Build(b) => match b.command {
+                BuildSubcommand::Syscalls(ab) => {
+                    assert!(ab.vm);
+                    assert_eq!(ab.criu_vm.as_deref(), Some("lima-strace"));
+                }
+                other => panic!("expected build syscalls, got {other:?}"),
+            },
+            _ => panic!("expected build"),
         }
 
-        match RewindUnifiedCli::try_parse_from([
+        match parse_cli_from([
             "rewind",
             "check",
             "--runtime",
@@ -3712,29 +2708,8 @@ mod tests {
             _ => panic!("expected check"),
         }
 
-        // Verify queue-delay aliases and prove network/async flags parse cleanly.
         assert!(matches!(
-            RewindUnifiedCli::try_parse_from(["rewind", "queue-delay-sweep", "--", "t.py"])
-                .unwrap()
-                .command,
-            RewindCommand::SweepQueueDelay(_)
-        ));
-        assert!(matches!(
-            RewindUnifiedCli::try_parse_from([
-                "rewind",
-                "bisect-time",
-                "--queue-delay",
-                "--queue-delay-max-ms",
-                "500",
-                "--",
-                "t.py",
-            ])
-            .unwrap()
-            .command,
-            RewindCommand::BisectTime(_)
-        ));
-        assert!(matches!(
-            RewindUnifiedCli::try_parse_from([
+            parse_cli_from([
                 "rewind",
                 "prove",
                 "abcd1234",
@@ -3752,7 +2727,7 @@ mod tests {
             RewindCommand::Prove(_)
         ));
 
-        match RewindUnifiedCli::try_parse_from([
+        match parse_cli_from([
             "rewind",
             "check",
             "--strategy",
@@ -3789,7 +2764,7 @@ mod tests {
             _ => panic!("expected check"),
         }
 
-        match RewindUnifiedCli::try_parse_from([
+        match parse_cli_from([
             "rewind",
             "check",
             "--strategy",
@@ -3812,97 +2787,55 @@ mod tests {
         let mut root = cli_command();
         let top_help = root.render_long_help().to_string();
         assert!(
-            top_help.contains("Commands by Workflow:")
+            top_help.contains("Workflow Overview:")
                 && top_help.contains("Quick Start")
                 && top_help.contains("rewind <command> --help"),
             "top-level --help missing SOT index sections:\n{top_help}"
         );
-        for stale in ["--spurious-wakeups", "--detect-lock-cycles", "\nCommands:\n"] {
+        for stale in [
+            "--spurious-wakeups",
+            "--detect-lock-cycles",
+            "bazel-wrap",
+            "install-maven",
+            "audit-relocatability",
+        ] {
             assert!(
                 !top_help.contains(stale),
-                "top-level --help should delegate flag details to subcommands, found `{stale}`:\n{top_help}"
+                "top-level --help contains unexpected `{stale}`:\n{top_help}"
             );
         }
 
-        let expected_subcommands = [
-            "diagnose",
-            "repro",
-            "triage",
-            "check",
-            "where",
-            "why-no-repro",
-            "events",
-            "replay",
-            "fork",
-            "fork-sweep",
-            "check-build",
-            "bisect-order",
-            "bisect-parallel",
-            "minimize",
-            "diff-runs",
-            "diff-artifacts",
-            "ls",
-            "jvm",
-            "py",
-            "install-skills",
-            "uninstall-plugin",
-            "install-gradle",
-            "confirm",
-            "sleep-sweep",
-            "bisect-time",
-            "sweep-queue-delay",
-            "fault-spec",
-            "sweep-env",
-            "replay-fork",
-            "cluster",
-            "scan",
-            "audit-blindspots",
-            "why-failed",
-            "audit-classpath",
-            "bisect-tasks",
-            "verify-cache",
-            "verify-inputs",
-            "verify-normalizers",
-            "fuzz-inputs",
-            "audit-relocatability",
-            "diff-build-inputs",
-            "suggest-task-annotations",
-            "bisect-change",
-            "check-history",
-            "prove",
-            "prove-build",
-            "audit-build-syscalls",
-            "snapshot-doctor",
-            "jdk-fetch",
-            "unleash",
-            "bazel-wrap",
-            "install-maven",
-            "install-pytest",
-            "verify-config-cache",
-            "verify-ic",
-            "import-failure",
-            "classify-diff",
-            "audit-bytecode",
-            "slice-crash",
+        let visible_top: Vec<String> = root
+            .get_subcommands()
+            .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+            .map(|s| s.get_name().to_string())
+            .collect();
+        let expected_top = [
+            "check", "hunt", "repro", "inspect", "replay", "prove", "bisect", "build", "triage",
+            "setup",
         ];
-        assert_eq!(expected_subcommands.len(), 59);
-
-        for name in expected_subcommands {
+        assert_eq!(visible_top.len(), 10, "visible={visible_top:?}");
+        for name in expected_top {
+            assert!(
+                visible_top.contains(&name.to_string()),
+                "missing visible top-level verb `{name}` in {visible_top:?}"
+            );
             assert!(
                 top_help.contains(name),
                 "top-level --help missing `{name}`:\n{top_help}"
             );
-            let sub = root
-                .find_subcommand_mut(name)
-                .unwrap_or_else(|| panic!("missing subcommand {name}"));
-            let help = sub.render_long_help().to_string();
+        }
+
+        fn assert_cmd_help(path: &[&str], cmd: &mut Command) {
+            let full = format!("rewind {}", path.join(" "));
+            let help = cmd.render_long_help().to_string();
             for section in ["Intent & Outcome:", "How It Works:", "Examples", "See Also:"] {
                 assert!(
                     help.contains(section),
-                    "`rewind {name} --help` missing `{section}`:\n{help}"
+                    "`{full} --help` missing `{section}`:\n{help}"
                 );
             }
-            for arg in sub.get_arguments() {
+            for arg in cmd.get_arguments() {
                 if arg.is_hide_set() {
                     continue;
                 }
@@ -3913,19 +2846,19 @@ mod tests {
                 if arg.get_long().is_some() || arg.get_short().is_some() {
                     assert!(
                         arg.get_help().is_some() || arg.get_long_help().is_some(),
-                        "`rewind {name} --help` option `{id}` has empty help text"
+                        "`{full} --help` option `{id}` has empty help text"
                     );
                 }
             }
-            if name == "diagnose" {
-                for needle in ["--log", "[infra]", "[code]"] {
+            if path == ["build", "diagnose"] {
+                for needle in ["--log", "--bytecode-lint", "[infra]", "[code]"] {
                     assert!(
                         help.contains(needle),
-                        "`rewind diagnose --help` missing `{needle}`:\n{help}"
+                        "`{full} --help` missing `{needle}`:\n{help}"
                     );
                 }
             }
-            if name == "triage" {
+            if path == ["triage"] {
                 for needle in [
                     "--run-id",
                     "--log",
@@ -3942,17 +2875,11 @@ mod tests {
                 ] {
                     assert!(
                         help.contains(needle),
-                        "`rewind triage --help` missing `{needle}`:\n{help}"
+                        "`{full} --help` missing `{needle}`:\n{help}"
                     );
                 }
             }
-            if name == "py" {
-                assert!(
-                    help.contains("--preempt-on instruction") && !help.contains("--preempt-on opcode"),
-                    "`rewind py --help` has stale `--preempt-on opcode` example:\n{help}"
-                );
-            }
-            if name == "check" {
+            if path == ["check"] {
                 for needle in [
                     "--strategy all",
                     "--all-deterministic",
@@ -3985,6 +2912,10 @@ mod tests {
                     "--net-record",
                     "--net-replay",
                     "--propagate-children",
+                    "--confirm",
+                    "--sleep-sweep",
+                    "--sweep-queue-delay",
+                    "--sweep-env",
                 ] {
                     assert!(
                         help.contains(needle),
@@ -3992,13 +2923,13 @@ mod tests {
                     );
                 }
             }
-            if matches!(name, "check-build" | "prove-build") {
+            if path == ["build", "check"] || path == ["prove", "build"] {
                 assert!(
                     help.contains("--targeted"),
-                    "`rewind {name} --help` missing `--targeted`:\n{help}"
+                    "`{full} --help` missing `--targeted`:\n{help}"
                 );
             }
-            if name == "diff-artifacts" {
+            if path == ["build", "diff"] {
                 for needle in [
                     "--writers",
                     "entry_order",
@@ -4012,10 +2943,26 @@ mod tests {
                 ] {
                     assert!(
                         help.contains(needle),
-                        "`rewind diff-artifacts --help` missing `{needle}`:\n{help}"
+                        "`{full} --help` missing `{needle}`:\n{help}"
                     );
                 }
             }
+            for sub in cmd.get_subcommands_mut() {
+                if sub.is_hide_set() || sub.get_name() == "help" {
+                    continue;
+                }
+                let mut child_path: Vec<&str> = path.to_vec();
+                let name = sub.get_name().to_string();
+                child_path.push(Box::leak(name.into_boxed_str()));
+                assert_cmd_help(&child_path, sub);
+            }
+        }
+
+        for name in expected_top {
+            let sub = root
+                .find_subcommand_mut(name)
+                .unwrap_or_else(|| panic!("missing subcommand {name}"));
+            assert_cmd_help(&[name], sub);
         }
     }
 
@@ -4047,64 +2994,65 @@ mod tests {
     }
 
     #[test]
-    fn unknown_flags_before_dashdash_rejected_with_exit_2_across_all_19_subcommands() {
-        let subcommands = [
-            "triage",
-            "sweep-env",
-            "audit-blindspots",
-            "sleep-sweep",
-            "bisect-time",
-            "sweep-queue-delay",
-            "bisect-order",
-            "bisect-parallel",
-            "prove-build",
-            "check-build",
-            "bisect-tasks",
-            "verify-cache",
-            "verify-inputs",
-            "verify-normalizers",
-            "fuzz-inputs",
-            "audit-relocatability",
-            "check-history",
-            "audit-build-syscalls",
-            "bazel-wrap",
-            "check",
+    fn unknown_flags_before_dashdash_rejected_with_exit_2_across_all_subcommands() {
+        let paths: &[&[&str]] = &[
+            &["triage"],
+            &["check"],
+            &["bisect", "order"],
+            &["bisect", "parallel"],
+            &["bisect", "tasks"],
+            &["bisect", "time"],
+            &["prove", "build"],
+            &["build", "check"],
+            &["build", "verify", "cache"],
+            &["build", "verify", "inputs"],
+            &["build", "syscalls"],
+            &["bazel-wrap"],
         ];
 
-        for cmd in subcommands {
-            let err1 = parse_cli_from(["rewind", cmd, "--bogus-flag-xyz"])
-                .expect_err(&format!("expected unknown flag rejection for `{cmd}`"));
-            assert_eq!(err1.exit_code, 2, "cmd={cmd} err={err1:?}");
+        for path in paths {
+            let mut argv1 = vec!["rewind"];
+            argv1.extend_from_slice(path);
+            argv1.push("--bogus-flag-xyz");
+            let err1 = parse_cli_from(argv1)
+                .expect_err(&format!("expected unknown flag rejection for `{path:?}`"));
+            assert_eq!(err1.exit_code, 2, "path={path:?} err={err1:?}");
             assert!(
                 err1.message.contains("unknown flag '--bogus-flag-xyz'"),
-                "cmd={cmd} msg={}",
+                "path={path:?} msg={}",
                 err1.message
             );
             assert!(
                 err1.message.contains("after '--'"),
-                "cmd={cmd} msg={}",
+                "path={path:?} msg={}",
                 err1.message
             );
 
-            let err2 = parse_cli_from(["rewind", cmd, "SomeTarget", "--bogus-flag-xyz"])
-                .expect_err(&format!(
-                    "expected trailing unknown flag rejection for `{cmd}`"
-                ));
-            assert_eq!(err2.exit_code, 2, "cmd={cmd} err={err2:?}");
+            let mut argv2 = vec!["rewind"];
+            argv2.extend_from_slice(path);
+            argv2.push("SomeTarget");
+            argv2.push("--bogus-flag-xyz");
+            let err2 = parse_cli_from(argv2).expect_err(&format!(
+                "expected trailing unknown flag rejection for `{path:?}`"
+            ));
+            assert_eq!(err2.exit_code, 2, "path={path:?} err={err2:?}");
             assert!(
                 err2.message.contains("unknown flag '--bogus-flag-xyz'"),
-                "cmd={cmd} msg={}",
+                "path={path:?} msg={}",
                 err2.message
             );
             assert!(
                 err2.message.contains("after '--'"),
-                "cmd={cmd} msg={}",
+                "path={path:?} msg={}",
                 err2.message
             );
 
+            let mut argv_ok = vec!["rewind"];
+            argv_ok.extend_from_slice(path);
+            argv_ok.extend_from_slice(&["--", "-k", "foo"]);
             assert!(
-                parse_cli_from(["rewind", cmd, "--", "-k", "foo"]).is_ok(),
-                "expected `-- -k foo` to parse for `{cmd}`"
+                parse_cli_from(argv_ok).is_ok(),
+                "expected `-- -k foo` to parse for `{path:?}`"
             );
         }
     }
@@ -4239,7 +3187,7 @@ CounterTest > counterBuggy() FAILED
         at dev.rewind.examples.CounterTest.counterBuggy(CounterTest.java:42)
 ";
         let mut item1 = import_from_log(test_log).expect("import test_log");
-        sanitize_imported_failure(&mut item1);
+        wave3_cmds::sanitize_imported_failure(&mut item1);
         assert_eq!(
             item1.capsule.failure_anchor.target_id,
             "dev.rewind.examples.CounterTest#counterBuggy"
@@ -4253,7 +3201,7 @@ CounterTest > counterBuggy() FAILED
             "volatile numbers leaked into assertion_contains: {:?}",
             item1.expected_signature.assertion_contains
         );
-        let next1 = build_sanitized_import_failure_next(
+        let next1 = wave3_cmds::build_import_failure_next(
             Some(&item1),
             None,
             Some(std::path::Path::new("cap.bin")),
@@ -4272,22 +3220,22 @@ CounterTest > counterBuggy() FAILED
             "failed to parse emitted command: {check_cmd1}"
         );
 
-        // 2. Gradle compile-fail log: emits `rewind diagnose` and NEVER `rewind check`
+        // 2. Gradle compile-fail log: emits `rewind build diagnose` and NEVER `rewind check`
         let compile_log = "\
 > Task :subproject-a:compileJava FAILED
 Foo.java:5: error: cannot find symbol
 ";
         let mut item2 = import_from_log(compile_log).expect("import compile_log");
-        sanitize_imported_failure(&mut item2);
-        let next2 = build_sanitized_import_failure_next(
+        wave3_cmds::sanitize_imported_failure(&mut item2);
+        let next2 = wave3_cmds::build_import_failure_next(
             Some(&item2),
             Some(std::path::Path::new("build.log")),
             None,
             None,
         );
         assert!(
-            next2.iter().any(|c| c.starts_with("rewind diagnose ")),
-            "expected rewind diagnose in next2: {next2:?}"
+            next2.iter().any(|c| c.starts_with("rewind build diagnose ")),
+            "expected rewind build diagnose in next2: {next2:?}"
         );
         assert!(
             !next2.iter().any(|c| c.starts_with("rewind check")),
@@ -4297,9 +3245,9 @@ Foo.java:5: error: cannot find symbol
         // 3. Unknown target: clears flags and produces empty `next`
         let mut item3 = import_from_log("something went wrong without stack trace").expect("import unknown");
         item3.recommended_flags = vec!["--port-isolation".to_string()];
-        sanitize_imported_failure(&mut item3);
+        wave3_cmds::sanitize_imported_failure(&mut item3);
         assert!(item3.recommended_flags.is_empty());
-        assert!(build_sanitized_import_failure_next(Some(&item3), None, None, None).is_empty());
+        assert!(wave3_cmds::build_import_failure_next(Some(&item3), None, None, None).is_empty());
 
         // 4. Timeout log: normalizes `--queue-delay` -> `--queue-delay-max-ms` and parses cleanly
         let timeout_log = "\
@@ -4308,7 +3256,7 @@ CounterTest > counterTimeout() FAILED
         at dev.rewind.examples.CounterTest.counterTimeout(CounterTest.java:55)
 ";
         let mut item4 = import_from_log(timeout_log).expect("import timeout_log");
-        sanitize_imported_failure(&mut item4);
+        wave3_cmds::sanitize_imported_failure(&mut item4);
         assert_eq!(item4.inferred_axis, Some(FlakeAxis::TimeOrDeadlineMargin));
         assert!(
             item4
@@ -4323,7 +3271,7 @@ CounterTest > counterTimeout() FAILED
             "legacy --queue-delay leaked: {:?}",
             item4.recommended_flags
         );
-        let next4 = build_sanitized_import_failure_next(Some(&item4), None, None, None);
+        let next4 = wave3_cmds::build_import_failure_next(Some(&item4), None, None, None);
         let check_cmd4 = next4
             .iter()
             .find(|c| c.starts_with("rewind check "))
@@ -4334,7 +3282,7 @@ CounterTest > counterTimeout() FAILED
         );
 
         // 5. Text rendering prints `axis=none` / `axis=time_or_deadline_margin` with no Debug leak
-        let lines = render_sanitized_import_failure_lines(&[item1, item4], None, None, None);
+        let lines = wave3_cmds::render_import_failure_lines(&[item1, item4], None, None, None);
         let joined = lines.join("\n");
         assert!(joined.contains("axis=none"), "lines=\n{joined}");
         assert!(
@@ -4469,9 +3417,9 @@ CounterTest > counterTimeout() FAILED
 
         let mut cmds = vec![
             "rewind check --all-deterministic --seeds 50 -- tests/test_a.py::test_x".to_string(),
-            "rewind why-no-repro --target tests/test_a.py::test_x".to_string(),
-            "rewind bisect-order -- tests/test_a.py::test_x tests/test_b.py::test_y".to_string(),
-            "rewind ls".to_string(),
+            "rewind inspect why-no-repro --target tests/test_a.py::test_x".to_string(),
+            "rewind bisect order -- tests/test_a.py::test_x tests/test_b.py::test_y".to_string(),
+            "rewind inspect ls".to_string(),
         ];
         let py = rewindpy_cli::PythonCliExtra {
             venv: Some(std::path::PathBuf::from(".venv-base")),
@@ -4490,13 +3438,13 @@ CounterTest > counterTimeout() FAILED
         );
         assert_eq!(
             cmds[1],
-            "rewind why-no-repro --target tests/test_a.py::test_x --store /tmp/s"
+            "rewind inspect why-no-repro --target tests/test_a.py::test_x --store /tmp/s"
         );
         assert_eq!(
             cmds[2],
-            "rewind bisect-order --runtime python --venv .venv-base --store /tmp/s -- tests/test_a.py::test_x tests/test_b.py::test_y"
+            "rewind bisect order --runtime python --venv .venv-base --store /tmp/s -- tests/test_a.py::test_x tests/test_b.py::test_y"
         );
-        assert_eq!(cmds[3], "rewind ls");
+        assert_eq!(cmds[3], "rewind inspect ls");
 
         for cmd in &cmds[..3] {
             assert!(

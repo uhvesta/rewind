@@ -2215,9 +2215,9 @@ fn build_next_commands(
         } => {
             if let Some(rid) = failing_run_id {
                 if let Some(step) = proof.and_then(|p| p.pivot.as_ref().map(|pv| pv.step)) {
-                    push_unique(format!("rewind where {rid} --step {step}"));
+                    push_unique(format!("rewind inspect where {rid} --step {step}"));
                 } else {
-                    push_unique(format!("rewind where {rid}"));
+                    push_unique(format!("rewind inspect where {rid}"));
                 }
                 push_unique(format!("rewind prove {rid}"));
             }
@@ -2231,14 +2231,14 @@ fn build_next_commands(
             } else {
                 order.join(" ")
             };
-            push_unique(format!("rewind bisect-order --victim {target} -- {tests}"));
+            push_unique(format!("rewind bisect order --victim {target} -- {tests}"));
             push_unique(format!("rewind check --seeds 200 -- {target}"));
         }
         ReproVerdict::FlakeProven {
             kind: FlakeKind::Time,
         } => {
             if let Some(rid) = failing_run_id {
-                push_unique(format!("rewind where {rid}"));
+                push_unique(format!("rewind inspect where {rid}"));
             }
             push_unique(format!(
                 "rewind check --clock-chaos --seeds 200 -- {target}"
@@ -2247,21 +2247,21 @@ fn build_next_commands(
         ReproVerdict::FlakeProven {
             kind: FlakeKind::Environment,
         } => {
-            push_unique(format!("rewind sweep-env -- {target}"));
-            push_unique(format!("rewind verify-inputs --dir {proj_str}"));
+            push_unique(format!("rewind check --sweep-env -- {target}"));
+            push_unique(format!("rewind build verify inputs --dir {proj_str}"));
         }
         ReproVerdict::DeterministicFailure => {
             if let Some(rid) = failing_run_id {
-                push_unique(format!("rewind where {rid}"));
+                push_unique(format!("rewind inspect where {rid}"));
             }
-            push_unique(format!("rewind why-failed --dir {proj_str}"));
+            push_unique(format!("rewind build diagnose --dir {proj_str}"));
         }
         ReproVerdict::FlakeSuspected { .. } => {
             if let Some(rid) = failing_run_id {
                 push_unique(format!("rewind prove {rid}"));
-                push_unique(format!("rewind where {rid}"));
+                push_unique(format!("rewind inspect where {rid}"));
             } else {
-                push_unique(format!("rewind why-no-repro --target {target}"));
+                push_unique(format!("rewind inspect why-no-repro --target {target}"));
             }
             push_unique(format!("rewind check --seeds 200 -- {target}"));
         }
@@ -2271,12 +2271,12 @@ fn build_next_commands(
                     push_unique(c.clone());
                 }
             }
-            push_unique(format!("rewind why-failed --dir {proj_str}"));
+            push_unique(format!("rewind build diagnose --dir {proj_str}"));
         }
         ReproVerdict::Inconclusive { .. } => {
-            push_unique(format!("rewind why-no-repro --target {target}"));
+            push_unique(format!("rewind inspect why-no-repro --target {target}"));
             push_unique(format!("rewind check --seeds 200 -- {target}"));
-            push_unique(format!("rewind why-failed --dir {proj_str}"));
+            push_unique(format!("rewind build diagnose --dir {proj_str}"));
         }
     }
 
@@ -2483,7 +2483,7 @@ pub fn execute_repro_with_local_env(
             &[],
         );
         if capsule.tasks.len() > 1 {
-            let bisect_cmd = format!("rewind bisect-tasks --dir {}", cfg.project_dir.display());
+            let bisect_cmd = format!("rewind bisect tasks --dir {}", cfg.project_dir.display());
             if !next_commands.contains(&bisect_cmd) {
                 next_commands.push(bisect_cmd);
             }
@@ -2576,7 +2576,7 @@ pub fn execute_repro_with_local_env(
                 || (!op.order_dependent && op.shuffled_failures > 0 && op.isolated_passes > 0);
             if unconfirmed {
                 let cmd = format!(
-                    "rewind bisect-order --victim {} -- {}",
+                    "rewind bisect order --victim {} -- {}",
                     report.target,
                     order.join(" ")
                 );
@@ -2591,7 +2591,7 @@ pub fn execute_repro_with_local_env(
             .map(|g| g.incidental_failing_run_ids.clone())
             .unwrap_or_default();
         for id in &incidental {
-            for cmd in [format!("rewind prove {id}"), format!("rewind where {id}")] {
+            for cmd in [format!("rewind prove {id}"), format!("rewind inspect where {id}")] {
                 if !next.contains(&cmd) {
                     next.push(cmd);
                 }
@@ -3351,7 +3351,7 @@ mod tests {
             other => panic!("expected Infrastructure verdict, got {other:?}"),
         }
         assert!(report.uninstrumented_runs.is_empty());
-        assert!(report.next_commands.iter().any(|c| c.contains("why-failed")));
+        assert!(report.next_commands.iter().any(|c| c.contains("build diagnose")));
     }
 
     #[test]
@@ -3408,7 +3408,7 @@ mod tests {
         assert!(report
             .next_commands
             .iter()
-            .any(|c| c.contains("bisect-tasks")));
+            .any(|c| c.contains("bisect tasks")));
     }
 
     #[test]
@@ -3560,7 +3560,7 @@ mod tests {
         let op = report.order_probe.as_ref().unwrap();
         assert_eq!(op.polluter, None, "{}", op.detail);
         assert!(op.detail.contains("polluter: none (unconfirmed"), "{}", op.detail);
-        assert!(report.next_commands[0].starts_with("rewind bisect-order --victim"));
+        assert!(report.next_commands[0].starts_with("rewind bisect order --victim"));
     }
 
     #[test]
@@ -3663,7 +3663,7 @@ mod tests {
         assert!(report_inc
             .next_commands
             .iter()
-            .any(|c| c.contains("why-no-repro")));
+            .any(|c| c.contains("inspect why-no-repro")));
     }
 
     #[test]
@@ -3775,7 +3775,7 @@ mod tests {
         assert!(report
             .next_commands
             .iter()
-            .any(|c| c == "rewind where fail-1 --step 3"));
+            .any(|c| c == "rewind inspect where fail-1 --step 3"));
         assert!(report
             .next_commands
             .iter()
@@ -4603,7 +4603,7 @@ mod tests {
             }
             other => panic!("launch errors must not certify a product bug, got {other:?}"),
         }
-        assert!(report.next_commands.iter().all(|c| !c.contains("bisect-order")));
+        assert!(report.next_commands.iter().all(|c| !c.contains("bisect order")));
     }
 
     #[test]

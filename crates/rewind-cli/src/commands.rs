@@ -1,8 +1,9 @@
 use crate::pointers::{attach_next_json, print_next_pointers, shell_quote_arg, store_flag};
 use anyhow::{bail, Result};
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{Args, ValueEnum};
 use rewind_cli_common::cli::{
-    CheckArgs, EventsArgs, ForkArgs, ForkSweepArgs, LsArgs, ReplayArgs, SnapshotCliArgs,
+    CheckArgs, CliGranularity, EventsArgs, ForkArgs, ForkSweepArgs, LsArgs, ReplayArgs,
+    SnapshotCliArgs,
 };
 use rewind_cli_common::commands::{
     apply_events_limit, compact_exhaustive_json, compact_run_record_json, compact_run_slice_json,
@@ -14,10 +15,9 @@ use rewind_cli_common::commands::{
 use rewind_core::cluster::cluster_runs;
 use rewind_core::events::format_event_summary;
 use rewind_core::gradle::{
-    run_gradle_check_build_with_options, run_gradle_diagnose_with_log, CheckBuildOptions,
-    CheckBuildStatus, GradleCheckBuildParams, GradleDiagnoseParams,
+    run_gradle_check_build_with_options, CheckBuildOptions, CheckBuildStatus,
+    GradleCheckBuildParams,
 };
-use rewind_core::log_signatures::SignatureCategory;
 use rewind_core::prerequisites::{
     detect_missing_prerequisites, MissingPrerequisite, PrerequisiteKind,
 };
@@ -28,7 +28,6 @@ use rewind_core::schema::{
 };
 use rewind_core::store::{list_runs_across_stores, resolve_store_dir, resolve_store_for_run, RunStore};
 use rewind_core::where_state::{reconstruct_where_from_store, WhereSnapshot};
-use rewind_core::why_no_repro::inspect_why_no_repro_with;
 use rewindjvm_cli::{CliJdkVendor, JvmBackend, JvmCliExtra};
 use rewindpy_cli::{PythonBackend, PythonCliExtra};
 use serde_json::{json, Value};
@@ -45,36 +44,84 @@ pub enum RuntimeChoice {
 }
 
 #[derive(Clone, Debug, Args)]
-pub struct DiagnoseArgs {
-    /// Project root directory to inspect (defaults to current directory).
-    #[arg(long, default_value = ".", value_name = "PATH")]
-    pub dir: PathBuf,
-
-    /// Optional explicit path to `failure-report.json`.
-    #[arg(long, value_name = "PATH")]
-    pub report: Option<PathBuf>,
-
-    /// Optional Gradle build/console log file. Gradle's failure block (`* Where:`, `* What went
-    /// wrong:`) supplies the root cause and script location, and configuration-time failures
-    /// (which never produce `failure-report.json`) are reported from it; `[infra]` vs `[code]`
-    /// signatures are also classified.
-    #[arg(long, value_name = "PATH")]
-    pub log: Option<PathBuf>,
-
-    /// Maximum stack frames per failure.
-    #[arg(long, default_value_t = 15, value_name = "N")]
-    pub max_stack_frames: usize,
-
-    /// Emit machine-readable JSON including `"next"` pointers.
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Clone, Debug, Args)]
 pub struct UnifiedCheckArgs {
     /// Target runtime (`auto`, `jvm`, or `python`).
     #[arg(long, value_enum, default_value_t = RuntimeChoice::Auto)]
     pub runtime: RuntimeChoice,
+
+    /// Actively confirm or refute candidate races and lock cycles extracted from a recorded run ID.
+    #[arg(
+        long,
+        value_name = "RUN_ID",
+        help_heading = "Sweep & Confirm Modes",
+        conflicts_with_all = ["sleep_sweep", "sweep_queue_delay", "sweep_env"]
+    )]
+    pub confirm: Option<String>,
+
+    /// Number of targeted fork attempts per ordering direction (with `--confirm`, default: 12).
+    #[arg(
+        long,
+        value_name = "N",
+        help_heading = "Sweep & Confirm Modes",
+        requires = "confirm"
+    )]
+    pub attempts: Option<usize>,
+
+    /// Discover sleep/timed-wait sites and fork schedules under `0x`, `2x`, `never`, and `starve` scaling.
+    #[arg(
+        long,
+        help_heading = "Sweep & Confirm Modes",
+        conflicts_with_all = ["confirm", "sweep_queue_delay", "sweep_env"]
+    )]
+    pub sleep_sweep: bool,
+
+    /// Binary-search artificial executor/queue dispatch delays `[min_ms, max_ms]` to expose async races.
+    #[arg(
+        long,
+        alias = "queue-delay-sweep",
+        help_heading = "Sweep & Confirm Modes",
+        conflicts_with_all = ["confirm", "sleep_sweep", "sweep_env"]
+    )]
+    pub sweep_queue_delay: bool,
+
+    /// Lower bound artificial queue delay in milliseconds (with `--sweep-queue-delay`, default: 0).
+    #[arg(
+        long,
+        value_name = "MS",
+        help_heading = "Sweep & Confirm Modes",
+        requires = "sweep_queue_delay"
+    )]
+    pub queue_delay_min_ms: Option<u64>,
+
+    /// Binary search stopping tolerance in milliseconds (with `--sweep-queue-delay`, default: 1).
+    #[arg(
+        long,
+        value_name = "MS",
+        help_heading = "Sweep & Confirm Modes",
+        requires = "sweep_queue_delay"
+    )]
+    pub tolerance_ms: Option<u64>,
+
+    /// Sweep environment factors (`TZ`, `LC_ALL`, virtual CPUs, empty HOME/PATH, listdir order).
+    #[arg(
+        long,
+        help_heading = "Sweep & Confirm Modes",
+        conflicts_with_all = ["confirm", "sleep_sweep", "sweep_queue_delay"]
+    )]
+    pub sweep_env: bool,
+
+    /// Explicit `manifest.json` path to guide environment factor selection (with `--sweep-env`).
+    #[arg(
+        long,
+        value_name = "PATH",
+        help_heading = "Sweep & Confirm Modes",
+        requires = "sweep_env"
+    )]
+    pub manifest: Option<PathBuf>,
+
+    /// Sweep all standard environment factors regardless of manifest observations (with `--sweep-env`).
+    #[arg(long, help_heading = "Sweep & Confirm Modes", requires = "sweep_env")]
+    pub all_factors: bool,
 
     #[command(flatten)]
     pub check: CheckArgs,
@@ -162,12 +209,41 @@ pub struct WhyNoReproArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct UnifiedReplayArgs {
+    /// Run ID or unique prefix (>= 4 chars).
+    #[arg(value_name = "RUN_ID")]
+    pub run_id: Option<String>,
+
     /// Override runtime (`auto` infers from recorded `run.json`).
     #[arg(long, value_enum, default_value_t = RuntimeChoice::Auto)]
     pub runtime: RuntimeChoice,
 
-    #[command(flatten)]
-    pub replay: ReplayArgs,
+    /// Override Rewind run store directory.
+    #[arg(long, value_name = "PATH")]
+    pub store: Option<PathBuf>,
+
+    /// Write human-readable `schedule.txt` debug artifacts.
+    #[arg(long)]
+    pub debug: bool,
+
+    /// Override maximum scheduler steps (defaults to parent run).
+    #[arg(long, value_name = "U64")]
+    pub max_steps: Option<u64>,
+
+    /// Override virtual-clock timeout (e.g. `30s`, `500ms`).
+    #[arg(long, value_name = "DUR")]
+    pub timeout_virtual: Option<String>,
+
+    /// Wall-clock watchdog timeout per worker run (ms or duration like `10s`, `2m`).
+    #[arg(long, env = "REWIND_WALL_TIMEOUT_MS", value_name = "MS_OR_DUR")]
+    pub wall_timeout: Option<String>,
+
+    /// Override preemption granularity (`full` or `sync`).
+    #[arg(long, value_enum)]
+    pub granularity: Option<CliGranularity>,
+
+    /// Emit machine-readable JSON including `"next"` pointers.
+    #[arg(long)]
+    pub json: bool,
 
     #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
@@ -276,11 +352,11 @@ pub struct CheckBuildArgs {
     #[arg(long, help_heading = "Toolchain & Output Options")]
     pub vm_offline: bool,
 
-    /// Hermetic GPLv2+CE JDK vendor cached via `rewind jdk-fetch`.
+    /// Hermetic GPLv2+CE JDK vendor cached via `rewind setup jdk`.
     #[arg(long, value_enum, value_name = "VENDOR", help_heading = "Toolchain & Output Options")]
     pub jdk_vendor: Option<CliJdkVendor>,
 
-    /// Hermetic JDK major version (`8`, `11`, `17`, `19`, `21`, `25`) cached via `rewind jdk-fetch`.
+    /// Hermetic JDK major version (`8`, `11`, `17`, `19`, `21`, `25`) cached via `rewind setup jdk`.
     #[arg(long, value_name = "VER", help_heading = "Toolchain & Output Options")]
     pub jdk_version: Option<u16>,
 
@@ -296,49 +372,6 @@ pub struct CheckBuildArgs {
         help_heading = "Arguments"
     )]
     pub tasks: Vec<String>,
-}
-
-#[derive(Clone, Debug, Args)]
-pub struct JvmNamespaceArgs {
-    #[command(flatten)]
-    pub extra: JvmCliExtra,
-
-    #[command(subcommand)]
-    pub command: RuntimeSubcommand,
-}
-
-#[derive(Clone, Debug, Args)]
-pub struct PyNamespaceArgs {
-    #[command(flatten)]
-    pub extra: PythonCliExtra,
-
-    #[command(subcommand)]
-    pub command: RuntimeSubcommand,
-}
-
-#[derive(Clone, Debug, Subcommand)]
-pub enum RuntimeSubcommand {
-    /// Run deterministic schedules and analyze any failure.
-    #[command(after_help = "See Also:\n  rewind check --help   Full unified command documentation, flags, and examples")]
-    Check(CheckArgs),
-    /// Replay a recorded run and verify exact eventHash parity.
-    #[command(after_help = "See Also:\n  rewind replay --help   Full unified command documentation, flags, and examples")]
-    Replay(ReplayArgs),
-    /// Replay through a step, then explore a new schedule from there.
-    #[command(after_help = "See Also:\n  rewind fork --help   Full unified command documentation, flags, and examples")]
-    Fork(ForkArgs),
-    /// Sweep fork steps across `[from, to]` to surface suffix failures.
-    #[command(after_help = "See Also:\n  rewind fork-sweep --help   Full unified command documentation, flags, and examples")]
-    ForkSweep(ForkSweepArgs),
-    /// Reconstruct thread/lock/blocked/sleeping state at a step.
-    #[command(after_help = "See Also:\n  rewind where --help   Full unified command documentation, flags, and examples")]
-    Where(WhereArgs),
-    /// Inspect canonical events recorded for a run.
-    #[command(after_help = "See Also:\n  rewind events --help   Full unified command documentation, flags, and examples")]
-    Events(EventsArgs),
-    /// List recorded runs across Rewind stores.
-    #[command(after_help = "See Also:\n  rewind ls --help   Full unified command documentation, flags, and examples")]
-    Ls(LsArgs),
 }
 
 pub fn infer_check_runtime(
@@ -386,335 +419,61 @@ pub fn infer_check_runtime(
     }
 }
 
-pub fn handle_diagnose(args: &DiagnoseArgs) -> Result<i32> {
-    let params = GradleDiagnoseParams {
-        project_dir: Some(args.dir.to_string_lossy().into_owned()),
-        report_path: args
-            .report
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned()),
-        max_stack_frames: args.max_stack_frames,
-    };
-    let report = run_gradle_diagnose_with_log(&params, args.log.as_deref())?;
-
-    let mut next = Vec::new();
-    let dir_arg = if args.dir == Path::new(".") {
-        String::new()
-    } else {
-        format!(" --dir {}", shell_quote_arg(&args.dir.to_string_lossy()))
-    };
-
-    let cd_prefix = if args.dir == Path::new(".") {
-        String::new()
-    } else {
-        format!("cd {} && ", shell_quote_arg(&args.dir.to_string_lossy()))
-    };
-
-    let log_arg = args
-        .log
-        .as_ref()
-        .map(|l| format!(" --log {}", shell_quote_arg(&l.to_string_lossy())))
-        .unwrap_or_default();
-    for action in &report.next_actions {
-        if action.tool == "rewind_check" {
-            // Complete command: run from the project with the Test task resolving the classpath.
-            let Some(target) = action.args.get("target").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let gradle_task = action
-                .args
-                .get("gradle_task")
-                .and_then(|v| v.as_str())
-                .map(|t| format!(" --gradle-task {}", shell_quote_arg(t)))
-                .unwrap_or_default();
-            let port = if action.args.get("detect_port_leaks").and_then(|v| v.as_bool()) == Some(true) {
-                " --detect-port-leaks"
-            } else {
-                ""
-            };
-            let cmd = format!(
-                "{cd_prefix}rewind check --runtime jvm --junit{gradle_task}{port} --seeds 50 -- {}",
-                shell_quote_arg(target)
-            );
-            if !next.contains(&cmd) {
-                next.push(cmd);
-            }
-        } else if action.tool == "inspect_worker_crash" {
-            if let Some(task) = action.args.get("task").and_then(|v| v.as_str()) {
-                next.push(format!("{cd_prefix}./gradlew {} --info", shell_quote_arg(task)));
-            }
-        } else if action.tool == "rewind_why_failed" && action.args.get("signature_id").is_none() {
-            let cmd = format!("rewind why-failed --dir {}{log_arg}", shell_quote_arg(&args.dir.to_string_lossy()));
-            if !next.contains(&cmd) {
-                next.push(cmd);
-            }
-        } else if action.tool == "check_dependency" {
-            let coordinate = action.args.get("coordinate").and_then(|v| v.as_str());
-            if let Some(coord) = coordinate {
-                let ga: String = coord.split(':').take(2).collect::<Vec<_>>().join(":");
-                let (proj, conf) = match action.args.get("configuration").and_then(|v| v.as_str()) {
-                    Some(c) => match c.rsplit_once(':') {
-                        Some((p, name)) if p.is_empty() => (":".to_string(), name.to_string()),
-                        Some((p, name)) => (format!("{p}:"), name.to_string()),
-                        None => (":".to_string(), c.to_string()),
-                    },
-                    None => (":".to_string(), "compileClasspath".to_string()),
-                };
-                let cd = if args.dir == Path::new(".") {
-                    String::new()
-                } else {
-                    format!("cd {} && ", shell_quote_arg(&args.dir.to_string_lossy()))
-                };
-                next.push(format!(
-                    "{cd}./gradlew {}dependencyInsight --configuration {} --dependency {}",
-                    if proj == ":" { String::new() } else { proj },
-                    shell_quote_arg(&conf),
-                    shell_quote_arg(&ga)
-                ));
-            }
-        } else if action.tool == "fix_compile_error" {
-            if let Some(task) = action.args.get("task").and_then(|v| v.as_str()) {
-                let cd = if args.dir == Path::new(".") {
-                    String::new()
-                } else {
-                    format!("cd {} && ", shell_quote_arg(&args.dir.to_string_lossy()))
-                };
-                next.push(format!("{cd}./gradlew {}", shell_quote_arg(task)));
-            }
-        } else if action.tool == "fix_build_script" {
-            // Configuration-time failure: name the script line to edit, then the cheapest
-            // re-run that evaluates every build script again.
-            if let Some(w) = action.args.get("where").filter(|w| !w.is_null()) {
-                if let Some(file) = w.get("file").and_then(|v| v.as_str()) {
-                    let loc = match w.get("line").and_then(|v| v.as_u64()) {
-                        Some(l) => format!("{file}:{l}"),
-                        None => file.to_string(),
-                    };
-                    next.push(format!("edit {}", shell_quote_arg(&loc)));
-                }
-            }
-            let cd = if args.dir == Path::new(".") {
-                String::new()
-            } else {
-                format!("cd {} && ", shell_quote_arg(&args.dir.to_string_lossy()))
-            };
-            let cmd = format!("{cd}./gradlew help --stacktrace");
-            if !next.contains(&cmd) {
-                next.push(cmd);
-            }
-        } else if action.tool == "rewind_gradle_check_build" {
-            if let Some(tasks) = action.args.get("tasks").and_then(|v| v.as_array()) {
-                let task_list: Vec<String> = tasks
-                    .iter()
-                    .filter_map(|t| t.as_str())
-                    .map(shell_quote_arg)
-                    .collect();
-                if !task_list.is_empty() {
-                    next.push(format!(
-                        "rewind check-build{dir_arg} --seeds 10 -- {}",
-                        task_list.join(" ")
-                    ));
-                }
-            }
-        }
-    }
-
-    for fc in &report.failure_classifications {
-        for cmd in &fc.next_commands {
-            // The port-leak check for a failing test is already listed as a complete command.
-            let already_listed = cmd.contains("--detect-port-leaks")
-                && cmd.rsplit_once(" -- ").is_some_and(|(_, target)| {
-                    next.iter().any(|n| {
-                        n.contains("--detect-port-leaks")
-                            && n.rsplit_once(" -- ").is_some_and(|(_, t)| {
-                                t.trim_matches('\'') == target.trim_matches('\'')
-                            })
-                    })
-                });
-            if !already_listed && !next.contains(cmd) {
-                next.push(cmd.clone());
-            }
-        }
-    }
-
-    if next.is_empty() {
-        next.push("rewind ls".to_string());
-    }
-
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    if args.json {
-        let val = attach_next_json(serde_json::to_value(&report)?, next);
-        write_line_ignoring_broken_pipe(
-            &mut out,
-            format_args!("{}", serde_json::to_string_pretty(&val)?),
-        )?;
-    } else {
-        write_line_ignoring_broken_pipe(
-            &mut out,
-            format_args!(
-                "diagnose: status={} (report_found={}, xml_files_scanned={})",
-                report.status, report.report_found, report.xml_files_scanned
-            ),
-        )?;
-        if let Some(kind) = &report.kind {
-            write_line_ignoring_broken_pipe(&mut out, format_args!("kind: {kind}"))?;
-        }
-        for e in &report.evidence {
-            write_line_ignoring_broken_pipe(&mut out, format_args!("evidence: {e}"))?;
-        }
-        if !report.failed_tasks.is_empty() {
-            write_line_ignoring_broken_pipe(
-                &mut out,
-                format_args!("failed tasks ({}):", report.failed_tasks.len()),
-            )?;
-            for task in &report.failed_tasks {
-                let msg = task.message.as_deref().unwrap_or("");
-                if msg.is_empty() {
-                    write_line_ignoring_broken_pipe(
-                        &mut out,
-                        format_args!("  - {}", task.task_path),
-                    )?;
-                } else {
-                    write_line_ignoring_broken_pipe(
-                        &mut out,
-                        format_args!("  - {}: {msg}", task.task_path),
-                    )?;
-                }
-                if let Some(kind) = &task.root_cause_kind {
-                    write_line_ignoring_broken_pipe(&mut out, format_args!("    cause kind: {kind}"))?;
-                }
-                if let Some(w) = &task.where_location {
-                    write_line_ignoring_broken_pipe(
-                        &mut out,
-                        format_args!("    where: {} {}", w.kind, w.display()),
-                    )?;
-                }
-                if let Some(wrapper) = &task.wrapper_message {
-                    write_line_ignoring_broken_pipe(&mut out, format_args!("    gradle: {wrapper}"))?;
-                }
-                for ce in &task.compiler_errors {
-                    write_line_ignoring_broken_pipe(
-                        &mut out,
-                        format_args!("    compiler error: {}", ce.display()),
-                    )?;
-                }
-                if let Some(we) = &task.worker_exit {
-                    let mut parts = vec![we.process.clone()];
-                    parts.extend(we.signal.as_ref().map(|s| format!("signal={s}")));
-                    parts.extend(we.exit_code.map(|c| format!("exit={c}")));
-                    parts.extend(we.duration_ms.map(|d| format!("duration={} s", d / 1000)));
-                    parts.extend(we.crash_kind.as_ref().map(|k| format!("crashKind={k}")));
-                    if !we.jvm_args.is_empty() {
-                        parts.push(format!("jvm args: {}", we.jvm_args.join(" ")));
-                    }
-                    parts.extend(we.test_report.as_ref().map(|r| format!("test report: {r}")));
-                    write_line_ignoring_broken_pipe(
-                        &mut out,
-                        format_args!("    worker exit: {}", parts.join("; ")),
-                    )?;
-                }
-            }
-        }
-        let config_failures: Vec<_> = report
-            .log_failures
-            .iter()
-            .filter(|f| f.task_path.is_none())
-            .collect();
-        if !config_failures.is_empty() {
-            write_line_ignoring_broken_pipe(
-                &mut out,
-                format_args!("configuration failures ({}):", config_failures.len()),
-            )?;
-            for f in config_failures {
-                let cause = f
-                    .root_cause
-                    .as_deref()
-                    .or(f.what_went_wrong.first().map(String::as_str))
-                    .unwrap_or("");
-                write_line_ignoring_broken_pipe(&mut out, format_args!("  - {cause}"))?;
-                write_line_ignoring_broken_pipe(&mut out, format_args!("    cause kind: {}", f.kind))?;
-                if let Some(w) = &f.where_location {
-                    write_line_ignoring_broken_pipe(
-                        &mut out,
-                        format_args!("    where: {} {}", w.kind, w.display()),
-                    )?;
-                }
-            }
-        }
-        if !report.failed_tests.is_empty() {
-            write_line_ignoring_broken_pipe(
-                &mut out,
-                format_args!("failed tests ({}):", report.failed_tests.len()),
-            )?;
-            for ft in &report.failed_tests {
-                let msg = ft.message.as_deref().unwrap_or("");
-                let task = ft.task_path.as_deref().unwrap_or("");
-                let prefix = if task.is_empty() {
-                    String::new()
-                } else {
-                    format!("[{task}] ")
-                };
-                if msg.is_empty() {
-                    write_line_ignoring_broken_pipe(
-                        &mut out,
-                        format_args!("  - {prefix}{}#{}", ft.class_name, ft.method_name),
-                    )?;
-                } else {
-                    write_line_ignoring_broken_pipe(
-                        &mut out,
-                        format_args!("  - {prefix}{}#{}: {msg}", ft.class_name, ft.method_name),
-                    )?;
-                }
-            }
-        }
-        if !report.failure_classifications.is_empty() {
-            write_line_ignoring_broken_pipe(
-                &mut out,
-                format_args!(
-                    "failure classifications ({}):",
-                    report.failure_classifications.len()
-                ),
-            )?;
-            for fc in &report.failure_classifications {
-                let cat = match fc.category {
-                    SignatureCategory::Infra => "infra",
-                    SignatureCategory::Code => "code",
-                };
-                write_line_ignoring_broken_pipe(
-                    &mut out,
-                    format_args!("  - [{cat}] {}: {}", fc.label, fc.remediation),
-                )?;
-                if !fc.matched_text.is_empty() {
-                    write_line_ignoring_broken_pipe(
-                        &mut out,
-                        format_args!("    matched ({}): {}", fc.source, fc.matched_text),
-                    )?;
-                }
-            }
-        }
-        if report.failed_tasks.is_empty()
-            && report.failed_tests.is_empty()
-            && report.failure_classifications.is_empty()
-            && report.log_failures.is_empty()
-            && report.status == "no_failures_found"
-        {
-            write_line_ignoring_broken_pipe(
-                &mut out,
-                format_args!("no failing tasks or tests found in {}", report.project_dir),
-            )?;
-        }
-        // Why the first pointer is first (port collisions, dead workers, compiler errors, ...).
-        if let Some(first) = report.next_actions.first() {
-            write_line_ignoring_broken_pipe(&mut out, format_args!("why: {}", first.reason))?;
-        }
-        print_next_pointers(&mut out, &next)?;
-    }
-    flush_ignoring_broken_pipe(&mut out)?;
-    Ok(0)
-}
-
 pub fn handle_check_unified(args: &UnifiedCheckArgs) -> Result<i32> {
+    if let Some(ref run_id) = args.confirm {
+        return crate::search_cmds::handle_confirm(&crate::search_cmds::ConfirmParams {
+            run_id,
+            attempts: args.attempts.unwrap_or(12),
+            runtime: args.runtime,
+            store: args.check.store.as_deref(),
+            json: args.check.json,
+            jvm: &args.jvm,
+            python: &args.python,
+        });
+    }
+    if args.sleep_sweep {
+        return crate::search_cmds::handle_sleep_sweep(&crate::search_cmds::SleepSweepParams {
+            runtime: args.runtime,
+            store: args.check.store.as_deref(),
+            max_steps: args.check.max_steps,
+            timeout_virtual: &args.check.timeout_virtual,
+            json: args.check.json,
+            expected_signature: &args.expected_signature,
+            signature_file: args.signature_file.as_deref(),
+            jvm: &args.jvm,
+            python: &args.python,
+            target: &args.check.target,
+        });
+    }
+    if args.sweep_queue_delay {
+        return crate::search_cmds::handle_queue_delay_sweep(
+            &crate::search_cmds::QueueDelaySweepParams {
+                queue_delay_min_ms: args.queue_delay_min_ms.unwrap_or(0),
+                queue_delay_max_ms: args.check.perturbations.queue_delay_max_ms.unwrap_or(5_000),
+                tolerance_ms: args.tolerance_ms.unwrap_or(1),
+                seed: args.check.seed,
+                runtime: args.runtime,
+                store: args.check.store.as_deref(),
+                json: args.check.json,
+                jvm: &args.jvm,
+                python: &args.python,
+                target: &args.check.target,
+            },
+        );
+    }
+    if args.sweep_env {
+        return crate::search_cmds::handle_sweep_env(&crate::search_cmds::SweepEnvParams {
+            manifest: args.manifest.as_deref(),
+            all_factors: args.all_factors,
+            runtime: args.runtime,
+            store: args.check.store.as_deref(),
+            json: args.check.json,
+            jvm: &args.jvm,
+            python: &args.python,
+            target: &args.check.target,
+        });
+    }
+
     let expected_sig =
         load_expected_signature(&args.expected_signature, args.signature_file.as_deref())?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -749,14 +508,6 @@ pub fn handle_check_unified(args: &UnifiedCheckArgs) -> Result<i32> {
             )
         }
     }
-}
-
-pub fn run_check_and_print(
-    args: &CheckArgs,
-    backend: &dyn CliBackend,
-    runtime: RuntimeKind,
-) -> Result<i32> {
-    run_check_and_print_with_signature(args, backend, runtime, None)
 }
 
 fn apply_signature_and_refresh_clustering(
@@ -935,14 +686,13 @@ fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Ve
         // failure would answer a different question, so it is offered last.
         let step = other.failure.as_ref().and_then(|f| f.step).unwrap_or(other.steps);
         let why_cmd = if target_str.is_empty() {
-            format!("rewind why-no-repro{sflag}")
+            format!("rewind inspect why-no-repro{sflag}")
         } else {
-            format!("rewind why-no-repro --target {quoted_target}{sflag}")
+            format!("rewind inspect why-no-repro --target {quoted_target}{sflag}")
         };
         return vec![
             why_cmd,
-            format!("rewind cluster{sflag}"),
-            format!("rewind where {} --step {step}{sflag}", other.run_id),
+            format!("rewind inspect where {} --step {step}{sflag}", other.run_id),
         ];
     }
 
@@ -962,15 +712,14 @@ fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Ve
         let from = step.saturating_sub(10);
         let to = step.saturating_add(10);
         let mut next = vec![
-            format!("rewind where {} --step {step}{sflag}", fail_rec.run_id),
+            format!("rewind inspect where {} --step {step}{sflag}", fail_rec.run_id),
             format!(
-                "rewind events {} --from {from} --to {to}{sflag}",
+                "rewind inspect events {} --from {from} --to {to}{sflag}",
                 fail_rec.run_id
             ),
             format!("rewind replay {}{sflag}", fail_rec.run_id),
-            format!("rewind fork {} {step}{sflag}", fail_rec.run_id),
-            format!("rewind confirm {}{sflag}", fail_rec.run_id),
-            format!("rewind cluster{sflag}"),
+            format!("rewind replay fork {} {step}{sflag}", fail_rec.run_id),
+            format!("rewind check --confirm {}{sflag}", fail_rec.run_id),
         ];
         let retained_pass_id: Option<&str> = matched_analysis
             .and_then(|a| a.first_divergence.as_ref().map(|d| d.passing_run_id.as_str()))
@@ -987,7 +736,7 @@ fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Ve
                     .map(|r| r.run_id.as_str())
             });
         if let Some(pass_id) = retained_pass_id {
-            next.push(format!("rewind diff-runs {pass_id} {}{sflag}", fail_rec.run_id));
+            next.push(format!("rewind inspect diff {pass_id} {}{sflag}", fail_rec.run_id));
         }
         if outcome
             .batch
@@ -1021,7 +770,7 @@ fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Ve
             {
                 extra.push_str(" --check-static-mutation");
             }
-            next.push(format!("rewind bisect-order{extra}{sflag} -- {quoted_target}"));
+            next.push(format!("rewind bisect order{extra}{sflag} -- {quoted_target}"));
         }
         next
     } else if !outcome.harness_error_runs.is_empty() {
@@ -1031,7 +780,7 @@ fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Ve
             format!("rewind triage -- {quoted_target}")
         };
         vec![
-            format!("rewind ls --status harness_error{sflag}"),
+            format!("rewind inspect ls --status harness_error{sflag}"),
             triage_cmd,
         ]
     } else if let Some(cnf) = (!target_str.is_empty())
@@ -1050,9 +799,9 @@ fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Ve
         // Censored by --max-steps: inspect the end of the run for a livelock, or raise the budget.
         let step = budget_rec.steps;
         vec![
-            format!("rewind where {} --step {step}{sflag}", budget_rec.run_id),
+            format!("rewind inspect where {} --step {step}{sflag}", budget_rec.run_id),
             format!(
-                "rewind events {} --from {} --to {step}{sflag}",
+                "rewind inspect events {} --from {} --to {step}{sflag}",
                 budget_rec.run_id,
                 step.saturating_sub(20)
             ),
@@ -1067,20 +816,20 @@ fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Ve
             format!("rewind triage -- {quoted_target}")
         };
         let why_cmd = if target_str.is_empty() {
-            format!("rewind why-no-repro{sflag}")
+            format!("rewind inspect why-no-repro{sflag}")
         } else {
-            format!("rewind why-no-repro --target {quoted_target}{sflag}")
+            format!("rewind inspect why-no-repro --target {quoted_target}{sflag}")
         };
-        vec![why_cmd, triage_cmd, format!("rewind ls{sflag}")]
+        vec![why_cmd, triage_cmd, format!("rewind inspect ls{sflag}")]
     } else if outcome.distinct_schedules == 0 && outcome.zero_step_runs > 0 {
         let triage_cmd = if target_str.is_empty() {
             "rewind triage".to_string()
         } else {
             format!("rewind triage -- {quoted_target}")
         };
-        vec![triage_cmd, format!("rewind ls{sflag}")]
+        vec![triage_cmd, format!("rewind inspect ls{sflag}")]
     } else {
-        vec![format!("rewind ls{sflag}")]
+        vec![format!("rewind inspect ls{sflag}")]
     }
 }
 
@@ -1742,7 +1491,7 @@ fn write_unified_check_output_with_signature(
                             keep = write_line_ignoring_broken_pipe(
                                 out,
                                 format_args!(
-                                    "passing fork at step {pstep}: run {pid} (rewind fork {} {pstep})",
+                                    "passing fork at step {pstep}: run {pid} (rewind replay fork {} {pstep})",
                                     fail_rec.run_id
                                 ),
                             )?;
@@ -1978,39 +1727,6 @@ fn write_unified_check_output_with_signature(
     }
 
     flush_ignoring_broken_pipe(out)
-}
-
-/// Inspect recorded runs across 7 control-plane diagnostics explaining why a bug did not reproduce.
-pub fn handle_why_no_repro(args: &WhyNoReproArgs) -> Result<i32> {
-    let report = inspect_why_no_repro_with(
-        args.store.as_deref(),
-        None,
-        args.run_id.as_deref(),
-        args.target.as_deref(),
-        args.capsule.as_deref(),
-        args.all_runs,
-    )?;
-
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    if args.json {
-        let next = report.next_commands.clone();
-        let val = attach_next_json(serde_json::to_value(&report)?, next);
-        write_line_ignoring_broken_pipe(
-            &mut out,
-            format_args!("{}", serde_json::to_string_pretty(&val)?),
-        )?;
-    } else {
-        for line in report.render_human_lines() {
-            if !write_line_ignoring_broken_pipe(&mut out, format_args!("{line}"))? {
-                flush_ignoring_broken_pipe(&mut out)?;
-                return Ok(0);
-            }
-        }
-        print_next_pointers(&mut out, &report.next_commands)?;
-    }
-    flush_ignoring_broken_pipe(&mut out)?;
-    Ok(0)
 }
 
 fn format_async_stage(
@@ -2314,8 +2030,8 @@ pub fn handle_where(args: &WhereArgs) -> Result<i32> {
     let from = step.saturating_sub(10);
     let to = step.saturating_add(10);
     let next = vec![
-        format!("rewind events {} --from {from} --to {to}{sflag}", rec.run_id),
-        format!("rewind fork {} {step}{sflag}", rec.run_id),
+        format!("rewind inspect events {} --from {from} --to {to}{sflag}", rec.run_id),
+        format!("rewind replay fork {} {step}{sflag}", rec.run_id),
         format!("rewind replay {}{sflag}", rec.run_id),
     ];
 
@@ -2370,7 +2086,7 @@ fn handle_events_unified_to(args: &EventsArgs, out: &mut impl Write) -> Result<i
         .unwrap_or(rec.steps);
     let sflag = store_flag(args.store.as_deref());
     let next = vec![format!(
-        "rewind where {} --step {focus_step}{sflag}",
+        "rewind inspect where {} --step {focus_step}{sflag}",
         rec.run_id
     )];
 
@@ -2425,8 +2141,21 @@ fn handle_events_unified_to(args: &EventsArgs, out: &mut impl Write) -> Result<i
 }
 
 pub fn handle_replay_unified(args: &UnifiedReplayArgs) -> Result<i32> {
+    let Some(run_id) = args.run_id.clone() else {
+        bail!("replay requires <RUN_ID> (or a subcommand: `fork`, `fork-sweep`, `minimize`)");
+    };
+    let replay = ReplayArgs {
+        run_id,
+        store: args.store.clone(),
+        debug: args.debug,
+        max_steps: args.max_steps,
+        timeout_virtual: args.timeout_virtual.clone(),
+        wall_timeout: args.wall_timeout.clone(),
+        granularity: args.granularity,
+        json: args.json,
+    };
     let (store, parent, parent_dir, _) =
-        resolve_store_for_run(&args.replay.run_id, args.replay.store.as_deref(), None)?;
+        resolve_store_for_run(&replay.run_id, replay.store.as_deref(), None)?;
     let runtime = match args.runtime {
         RuntimeChoice::Auto => parent.runtime,
         RuntimeChoice::Jvm => RuntimeKind::Jvm,
@@ -2438,27 +2167,17 @@ pub fn handle_replay_unified(args: &UnifiedReplayArgs) -> Result<i32> {
             let backend = JvmBackend {
                 extra: args.jvm.clone(),
             };
-            execute_replay_with_backend(&args.replay, &backend, &store, &parent, parent_dir)?
+            execute_replay_with_backend(&replay, &backend, &store, &parent, parent_dir)?
         }
         RuntimeKind::Python => {
             let backend = PythonBackend {
                 extra: args.python.clone(),
             };
-            execute_replay_with_backend(&args.replay, &backend, &store, &parent, parent_dir)?
+            execute_replay_with_backend(&replay, &backend, &store, &parent, parent_dir)?
         }
     };
 
-    finish_replay(&outcome, args.replay.store.as_deref(), args.replay.json)
-}
-
-pub fn handle_replay_with_backend(
-    args: &ReplayArgs,
-    backend: &dyn CliBackend,
-) -> Result<i32> {
-    let (store, parent, parent_dir, _) =
-        resolve_store_for_run(&args.run_id, args.store.as_deref(), None)?;
-    let outcome = execute_replay_with_backend(args, backend, &store, &parent, parent_dir)?;
-    finish_replay(&outcome, args.store.as_deref(), args.json)
+    finish_replay(&outcome, replay.store.as_deref(), replay.json)
 }
 
 fn finish_replay(outcome: &ReplayOutcome, store_arg: Option<&Path>, json_mode: bool) -> Result<i32> {
@@ -2469,8 +2188,8 @@ fn finish_replay(outcome: &ReplayOutcome, store_arg: Option<&Path>, json_mode: b
     let next = if identical {
         let step = outcome.parent_failure_step.unwrap_or(rec.steps);
         vec![
-            format!("rewind where {} --step {step}{sflag}", outcome.parent_run_id),
-            format!("rewind fork {} {step}{sflag}", outcome.parent_run_id),
+            format!("rewind inspect where {} --step {step}{sflag}", outcome.parent_run_id),
+            format!("rewind replay fork {} {step}{sflag}", outcome.parent_run_id),
         ]
     } else if rec.status == RunStatus::Divergence {
         let div_step = rec
@@ -2482,11 +2201,11 @@ fn finish_replay(outcome: &ReplayOutcome, store_arg: Option<&Path>, json_mode: b
         let from = div_step.saturating_sub(10);
         let to = div_step.saturating_add(10);
         vec![
-            format!("rewind where {} --step {div_step}{sflag}", rec.run_id),
-            format!("rewind events {} --from {from} --to {to}{sflag}", rec.run_id),
+            format!("rewind inspect where {} --step {div_step}{sflag}", rec.run_id),
+            format!("rewind inspect events {} --from {from} --to {to}{sflag}", rec.run_id),
         ]
     } else {
-        vec![format!("rewind where {} --step {}{sflag}", rec.run_id, rec.steps)]
+        vec![format!("rewind inspect where {} --step {}{sflag}", rec.run_id, rec.steps)]
     };
 
     let stdout = std::io::stdout();
@@ -2617,22 +2336,14 @@ pub fn handle_fork_unified(args: &UnifiedForkArgs) -> Result<i32> {
     finish_fork(&outcome, args.fork.store.as_deref(), args.fork.json)
 }
 
-pub fn handle_fork_with_backend(args: &ForkArgs, backend: &dyn CliBackend) -> Result<i32> {
-    let from_step = args.resolve_from_step()?;
-    let (store, parent, parent_dir, _) =
-        resolve_store_for_run(&args.run_id, args.store.as_deref(), None)?;
-    let outcome = execute_fork_with_backend(args, backend, &store, &parent, parent_dir, from_step)?;
-    finish_fork(&outcome, args.store.as_deref(), args.json)
-}
-
 fn finish_fork(outcome: &ForkOutcome, store_arg: Option<&Path>, json_mode: bool) -> Result<i32> {
     let rec = &outcome.run;
     let sflag = store_flag(store_arg);
     let to = outcome.from_step.saturating_add(20);
     let next = vec![
-        format!("rewind where {}{sflag}", rec.run_id),
+        format!("rewind inspect where {}{sflag}", rec.run_id),
         format!(
-            "rewind events {} --from {} --to {to}{sflag}",
+            "rewind inspect events {} --from {} --to {to}{sflag}",
             rec.run_id, outcome.from_step
         ),
         format!("rewind replay {}{sflag}", rec.run_id),
@@ -2729,16 +2440,6 @@ pub fn handle_fork_sweep_unified(args: &UnifiedForkSweepArgs) -> Result<i32> {
     finish_fork_sweep(&outcome, args.sweep.store.as_deref(), args.sweep.json)
 }
 
-pub fn handle_fork_sweep_with_backend(
-    args: &ForkSweepArgs,
-    backend: &dyn CliBackend,
-) -> Result<i32> {
-    let (store, parent, parent_dir, _) =
-        resolve_store_for_run(&args.run_id, args.store.as_deref(), None)?;
-    let outcome = execute_fork_sweep_with_backend(args, backend, &store, &parent, parent_dir)?;
-    finish_fork_sweep(&outcome, args.store.as_deref(), args.json)
-}
-
 fn finish_fork_sweep(
     outcome: &ForkSweepOutcome,
     store_arg: Option<&Path>,
@@ -2756,17 +2457,17 @@ fn finish_fork_sweep(
         let from = step.saturating_sub(10);
         let to = step.saturating_add(10);
         vec![
-            format!("rewind where {} --step {step}{sflag}", fail_rec.run_id),
+            format!("rewind inspect where {} --step {step}{sflag}", fail_rec.run_id),
             format!("rewind replay {}{sflag}", fail_rec.run_id),
             format!(
-                "rewind events {} --from {from} --to {to}{sflag}",
+                "rewind inspect events {} --from {from} --to {to}{sflag}",
                 fail_rec.run_id
             ),
         ]
     } else {
         vec![
-            format!("rewind where {}{sflag}", res.parent_run_id),
-            format!("rewind ls{sflag}"),
+            format!("rewind inspect where {}{sflag}", res.parent_run_id),
+            format!("rewind inspect ls{sflag}"),
         ]
     };
 
@@ -2883,10 +2584,10 @@ fn finish_fork_sweep(
         )
 }
 
-/// The original `check-build` request as a command line, with `seeds` (and, when given, the init
+/// The original `build check` request as a command line, with `seeds` (and, when given, the init
 /// script) replaced. Snapshot options are not repeated.
 fn check_build_retry_command(args: &CheckBuildArgs, seeds: u64, init_script: Option<&str>) -> String {
-    let mut parts: Vec<String> = vec!["rewind".into(), "check-build".into()];
+    let mut parts: Vec<String> = vec!["rewind".into(), "build".into(), "check".into()];
     if args.dir != Path::new(".") {
         parts.push(format!("--dir {}", shell_quote_arg(&args.dir.to_string_lossy())));
     }
@@ -3018,19 +2719,19 @@ pub fn handle_check_build(args: &CheckBuildArgs) -> Result<i32> {
             .iter()
             .map(|d| {
                 format!(
-                    "rewind diff-artifacts {} {}",
+                    "rewind build diff {} {}",
                     shell_quote_arg(&d.variant_a),
                     shell_quote_arg(&d.variant_b)
                 )
             })
             .collect();
         if next.is_empty() {
-            next.push(format!("rewind diagnose{dir_arg}"));
+            next.push(format!("rewind build diagnose{dir_arg}"));
         }
         next.push(check_build_retry_command(args, args.seeds.max(20), None));
         next
     } else {
-        vec!["rewind ls".to_string()]
+        vec!["rewind inspect ls".to_string()]
     };
 
     let stdout = std::io::stdout();
@@ -3213,7 +2914,7 @@ fn build_ls_next_pointers(runs: &[RunRecord], sflag: &str) -> Vec<String> {
         if target_run.status.is_harness_error() {
             return vec![
                 format!("rewind triage --run-id {}{sflag}", target_run.run_id),
-                format!("rewind ls --status harness_error{sflag}"),
+                format!("rewind inspect ls --status harness_error{sflag}"),
             ];
         }
         let step_flag = target_run
@@ -3223,44 +2924,14 @@ fn build_ls_next_pointers(runs: &[RunRecord], sflag: &str) -> Vec<String> {
             .map(|s| format!(" --step {s}"))
             .unwrap_or_default();
         vec![
-            format!("rewind where {}{step_flag}{sflag}", target_run.run_id),
+            format!("rewind inspect where {}{step_flag}{sflag}", target_run.run_id),
             format!("rewind replay {}{sflag}", target_run.run_id),
         ]
     } else {
         vec![
-            "rewind diagnose".to_string(),
+            "rewind build diagnose".to_string(),
             "rewind check -- <target>".to_string(),
         ]
-    }
-}
-
-pub fn handle_jvm_namespace(ns: &JvmNamespaceArgs) -> Result<i32> {
-    let backend = JvmBackend {
-        extra: ns.extra.clone(),
-    };
-    match &ns.command {
-        RuntimeSubcommand::Check(args) => run_check_and_print(args, &backend, RuntimeKind::Jvm),
-        RuntimeSubcommand::Replay(args) => handle_replay_with_backend(args, &backend),
-        RuntimeSubcommand::Fork(args) => handle_fork_with_backend(args, &backend),
-        RuntimeSubcommand::ForkSweep(args) => handle_fork_sweep_with_backend(args, &backend),
-        RuntimeSubcommand::Where(args) => handle_where(args),
-        RuntimeSubcommand::Events(args) => handle_events_unified(args),
-        RuntimeSubcommand::Ls(args) => handle_ls_unified(args),
-    }
-}
-
-pub fn handle_py_namespace(ns: &PyNamespaceArgs) -> Result<i32> {
-    let backend = PythonBackend {
-        extra: ns.extra.clone(),
-    };
-    match &ns.command {
-        RuntimeSubcommand::Check(args) => run_check_and_print(args, &backend, RuntimeKind::Python),
-        RuntimeSubcommand::Replay(args) => handle_replay_with_backend(args, &backend),
-        RuntimeSubcommand::Fork(args) => handle_fork_with_backend(args, &backend),
-        RuntimeSubcommand::ForkSweep(args) => handle_fork_sweep_with_backend(args, &backend),
-        RuntimeSubcommand::Where(args) => handle_where(args),
-        RuntimeSubcommand::Events(args) => handle_events_unified(args),
-        RuntimeSubcommand::Ls(args) => handle_ls_unified(args),
     }
 }
 
@@ -3438,7 +3109,7 @@ mod tests {
         let cmd = check_build_retry_command(&parsed.args, 20, None);
         assert_eq!(
             cmd,
-            "rewind check-build --dir '/tmp/my proj' --seeds 20 --output-file build/libs/app.jar --gradle-arg=-I --gradle-arg=/x/init.gradle --keep-stale-outputs --no-init-script -- pack"
+            "rewind build check --dir '/tmp/my proj' --seeds 20 --output-file build/libs/app.jar --gradle-arg=-I --gradle-arg=/x/init.gradle --keep-stale-outputs --no-init-script -- pack"
         );
         // The command parses back to the same request with only the seed budget changed.
         let words: Vec<String> = vec![
@@ -3607,27 +3278,67 @@ mod tests {
     }
 
     #[test]
-    fn diagnose_args_parses_log_flag() {
+    fn unified_check_args_parses_absorbed_sweep_and_confirm_flags() {
         use clap::Parser;
 
         #[derive(Parser)]
         struct Wrap {
             #[command(flatten)]
-            args: DiagnoseArgs,
+            args: UnifiedCheckArgs,
         }
 
-        let parsed = Wrap::try_parse_from([
-            "diagnose",
-            "--dir",
-            "demo",
-            "--log",
-            "build.log",
-            "--json",
+        let confirm = Wrap::try_parse_from(["check", "--confirm", "abcd1234", "--attempts", "8"]).unwrap();
+        assert_eq!(confirm.args.confirm.as_deref(), Some("abcd1234"));
+        assert_eq!(confirm.args.attempts, Some(8));
+
+        let sleep = Wrap::try_parse_from([
+            "check",
+            "--sleep-sweep",
+            "--expected-signature",
+            "assert:race failed",
+            "--signature-file",
+            "sig.txt",
+            "--",
+            "tests/test_sleep.py::test_race",
         ])
         .unwrap();
-        assert_eq!(parsed.args.dir, PathBuf::from("demo"));
-        assert_eq!(parsed.args.log, Some(PathBuf::from("build.log")));
-        assert!(parsed.args.json);
+        assert!(sleep.args.sleep_sweep);
+        assert_eq!(sleep.args.expected_signature, vec!["assert:race failed"]);
+        assert_eq!(sleep.args.signature_file, Some(PathBuf::from("sig.txt")));
+
+        let qd = Wrap::try_parse_from([
+            "check",
+            "--sweep-queue-delay",
+            "--queue-delay-min-ms",
+            "10",
+            "--queue-delay-max-ms",
+            "2000",
+            "--tolerance-ms",
+            "5",
+            "--",
+            "tests/test_async.py::test_timeout",
+        ])
+        .unwrap();
+        assert!(qd.args.sweep_queue_delay);
+        assert_eq!(qd.args.queue_delay_min_ms, Some(10));
+        assert_eq!(qd.args.check.perturbations.queue_delay_max_ms, Some(2000));
+        assert_eq!(qd.args.tolerance_ms, Some(5));
+
+        let env_sweep = Wrap::try_parse_from([
+            "check",
+            "--sweep-env",
+            "--all-factors",
+            "--manifest",
+            "m.json",
+            "--",
+            "tests/test_env.py::test_tz",
+        ])
+        .unwrap();
+        assert!(env_sweep.args.sweep_env);
+        assert!(env_sweep.args.all_factors);
+        assert_eq!(env_sweep.args.manifest, Some(PathBuf::from("m.json")));
+
+        assert!(Wrap::try_parse_from(["check", "--confirm", "abcd", "--sleep-sweep"]).is_err());
     }
 
     #[test]
@@ -3793,8 +3504,8 @@ mod tests {
         };
 
         let next = build_check_next_pointers(&outcome, None);
-        assert!(next.iter().any(|p| p == "rewind confirm fail1234"));
-        assert!(next.iter().any(|p| p == "rewind cluster"));
+        assert!(next.iter().any(|p| p == "rewind check --confirm fail1234"));
+        assert!(!next.iter().any(|p| p.contains("rewind cluster")));
 
         let mut txt_buf = Vec::new();
         write_unified_check_output(&outcome, RuntimeKind::Python, &next, false, &mut txt_buf)
@@ -3805,8 +3516,7 @@ mod tests {
         assert!(txt.contains("corpus_size=4"));
         assert!(txt.contains("clustering: 1 distinct bugs across 1 failing seeds"));
         assert!(txt.contains("test.py:4 before test.py:9 (score=1.000"));
-        assert!(txt.contains("next: rewind confirm fail1234"));
-        assert!(txt.contains("next: rewind cluster"));
+        assert!(txt.contains("next: rewind check --confirm fail1234"));
 
         let mut json_buf = Vec::new();
         write_unified_check_output(&outcome, RuntimeKind::Python, &next, true, &mut json_buf)
@@ -3926,11 +3636,11 @@ mod tests {
         assert_eq!(
             next,
             vec![
-                "rewind ls --status harness_error",
+                "rewind inspect ls --status harness_error",
                 "rewind triage -- tests/test_app.py::test_fn",
             ]
         );
-        for forbidden in ["rewind prove", "rewind where", "rewind confirm", "rewind cluster"] {
+        for forbidden in ["rewind prove", "rewind inspect where", "rewind check --confirm", "rewind cluster"] {
             assert!(!next.iter().any(|p| p.contains(forbidden)));
         }
 
@@ -3954,7 +3664,7 @@ mod tests {
             ls_next,
             vec![
                 "rewind triage --run-id harn0001",
-                "rewind ls --status harness_error",
+                "rewind inspect ls --status harness_error",
             ]
         );
     }
@@ -3997,7 +3707,7 @@ mod tests {
         let z_next = build_check_next_pointers(&z_outcome, None);
         assert_eq!(
             z_next,
-            vec!["rewind triage -- tests/test_app.py::test_fn", "rewind ls"]
+            vec!["rewind triage -- tests/test_app.py::test_fn", "rewind inspect ls"]
         );
         let mut z_txt = Vec::new();
         write_unified_check_output(&z_outcome, RuntimeKind::Python, &z_next, false, &mut z_txt)
@@ -4051,7 +3761,7 @@ mod tests {
         assert!(ci_str.contains("(95% CI: failure rate < 5.8%)"));
         assert!(ci_str.contains("warning: unmanaged threads observed outside scheduler boundary (count=2, threads=[native-pool-1])"));
 
-        // 3) Failed run with state_leak / static_mutation -> next: rewind bisect-order,
+        // 3) Failed run with state_leak / static_mutation -> next: rewind bisect order,
         //    plus replayed_prior_failures, confidence_warning, and recommended_verify_seeds
         let mut leak_rec = make_test_record("leak0001", 7, RunStatus::Fail, 12);
         leak_rec.perturbations.check_state_leak = true;
@@ -4104,7 +3814,7 @@ mod tests {
         let leak_next = build_check_next_pointers(&leak_outcome, None);
         assert!(leak_next
             .iter()
-            .any(|p| p.starts_with("rewind bisect-order") && p.contains("-- tests/test_app.py::test_fn")));
+            .any(|p| p.starts_with("rewind bisect order") && p.contains("-- tests/test_app.py::test_fn")));
 
         let mut leak_txt = Vec::new();
         write_unified_check_output(
@@ -4189,7 +3899,7 @@ mod tests {
         };
 
         let next = build_check_next_pointers(&outcome, None);
-        assert!(next.iter().any(|c| c.starts_with("rewind why-no-repro")));
+        assert!(next.iter().any(|c| c.starts_with("rewind inspect why-no-repro")));
         assert!(next.iter().any(|c| c.starts_with("rewind triage")));
 
         let mut txt_buf = Vec::new();
@@ -4273,7 +3983,7 @@ mod tests {
         assert!(next.iter().any(|c| c.contains("--gradle-task :<module>:test")));
         assert!(next.iter().any(|c| c.contains("--cp <classpath> --junit")));
         assert!(next.last().unwrap().starts_with("rewind triage -- "), "{next:?}");
-        assert!(!next.iter().any(|c| c.starts_with("rewind why-no-repro") || c.starts_with("rewind ls")));
+        assert!(!next.iter().any(|c| c.starts_with("rewind inspect why-no-repro") || c.starts_with("rewind inspect ls")));
 
         let mut txt_buf = Vec::new();
         write_unified_check_output(&outcome, RuntimeKind::Jvm, &next, false, &mut txt_buf).unwrap();
@@ -4282,7 +3992,7 @@ mod tests {
             txt.contains("hint: target class com.example.NopeTest is not on the resolved classpath ("),
             "txt={txt}"
         );
-        assert!(!txt.contains("next: rewind why-no-repro"), "txt={txt}");
+        assert!(!txt.contains("next: rewind inspect why-no-repro"), "txt={txt}");
 
         let mut json_buf = Vec::new();
         write_unified_check_output(&outcome, RuntimeKind::Jvm, &next, true, &mut json_buf).unwrap();
@@ -4847,7 +4557,7 @@ mod tests {
         assert!(txt.contains("signature: matched=1 unmatched_failures=1"), "txt={txt}");
 
         let next = build_check_next_pointers(&outcome, None);
-        assert_eq!(next[0], "rewind where fail_match --step 7");
+        assert_eq!(next[0], "rewind inspect where fail_match --step 7");
         assert!(!next.iter().any(|c| c.contains("fail_other")), "{next:?}");
     }
 
@@ -4874,8 +4584,8 @@ mod tests {
         assert!(txt.contains("signature: matched=0 unmatched_failures=1"), "txt={txt}");
 
         let next = build_check_next_pointers(&outcome, None);
-        assert!(next[0].starts_with("rewind why-no-repro --target"), "{next:?}");
-        assert_eq!(next.last().unwrap(), "rewind where fail_other --step 4");
+        assert!(next[0].starts_with("rewind inspect why-no-repro --target"), "{next:?}");
+        assert_eq!(next.last().unwrap(), "rewind inspect where fail_other --step 4");
     }
 
     #[test]
@@ -5448,7 +5158,7 @@ mod tests {
             confidence_warning: None,
         });
         let next = build_check_next_pointers(&outcome, None);
-        assert_eq!(next[0], "rewind where fail0001 --step 14");
+        assert_eq!(next[0], "rewind inspect where fail0001 --step 14");
 
         let range_outcome = make_outcome(AnalysisResult {
             failing_run_id: "fail0001".to_string(),
@@ -5462,7 +5172,7 @@ mod tests {
             confidence_warning: None,
         });
         let range_next = build_check_next_pointers(&range_outcome, None);
-        assert_eq!(range_next[0], "rewind where fail0001 --step 12");
+        assert_eq!(range_next[0], "rewind inspect where fail0001 --step 12");
     }
 
     #[test]
@@ -5538,14 +5248,14 @@ mod tests {
         assert!(
             next_with_retained
                 .iter()
-                .any(|c| c == "rewind diff-runs pass0001 fail0001"),
+                .any(|c| c == "rewind inspect diff pass0001 fail0001"),
             "{next_with_retained:?}"
         );
 
         let pruned_div = make_outcome(Vec::new(), None, Some("pruned_pass"));
         let next_pruned = build_check_next_pointers(&pruned_div, None);
         assert!(
-            !next_pruned.iter().any(|c| c.contains("rewind diff-runs")),
+            !next_pruned.iter().any(|c| c.contains("rewind inspect diff")),
             "{next_pruned:?}"
         );
 
@@ -5554,7 +5264,7 @@ mod tests {
         assert!(
             next_with_fork
                 .iter()
-                .any(|c| c == "rewind diff-runs forkpass fail0001"),
+                .any(|c| c == "rewind inspect diff forkpass fail0001"),
             "{next_with_fork:?}"
         );
     }

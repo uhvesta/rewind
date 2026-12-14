@@ -10,55 +10,53 @@ Follow the 4-step workflow and the copy-pasteable `next:` pointers emitted by ev
 
 ```bash
 # 1. Triage a failed Gradle build or test suite (`failure-report.json` or JUnit XML)
-rewind diagnose --dir .
+rewind build diagnose --dir .
 
-# 2. Search N schedules (auto-detects Python or JVM; or use `rewind jvm` / `rewind py`)
+# 2. Search N schedules (auto-detects Python or JVM; or use `rewindjvm` / `rewindpy` directly)
 rewind check --seeds 50 -- tests/test_counter.py::test_counter_buggy
 rewind check --runtime jvm --cp build/classes/java/test --junit --seeds 50 -- com.example.MyTest#myTest
 
 # 3. Inspect threads, held locks, blocked/sleeping state at `decidingStep`
-rewind where <RUN_ID> --step <STEP>
+rewind inspect where <RUN_ID> --step <STEP>
 
 # 4. Verify SHA-256 `eventHash` replay parity or fork from `<STEP>`
 rewind replay <RUN_ID>
-rewind fork <RUN_ID> <STEP> --seed 1
+rewind replay fork <RUN_ID> <STEP> --seed 1
 ```
 
 Other unified commands:
 ```bash
-rewind events <RUN_ID> --from 30 --to 45 --tid T1     # Filtered event slice
-rewind ls                                            # List runs across .rewind-rt/runs & .rewind/runs
-rewind check-build --dir . --seeds 10 -- :a:t1 :b:t2 # Level 2 Gradle task-order shuffling
-rewind install-gradle --always-on                    # Enable failure-only always-on Gradle profiling
-rewind repro --last                                  # Reproduce & localize the latest failure capsule
-rewind unleash --dir . --out unleash.json  # Hunt compiled JVM tests for flakes (exit 1 = found, 2 = inconclusive)
-rewind install-skills                                # Interactive human-only plugin/skill installer
+rewind inspect events <RUN_ID> --from 30 --to 45 --tid T1  # Filtered event slice
+rewind inspect ls                                         # List runs across .rewind-rt/runs & .rewind/runs
+rewind build check --dir . --seeds 10 -- :a:t1 :b:t2      # Level 2 Gradle task-order shuffling
+rewind setup gradle --always-on                           # Enable failure-only always-on Gradle profiling
+rewind repro --last                                       # Reproduce & localize the latest failure capsule
+rewind hunt --dir . --out hunt.json                       # Hunt compiled JVM tests for flakes (exit 1 = found, 2 = inconclusive)
+rewind setup skills                                       # Interactive human-only plugin/skill installer
 ```
 
 ---
 
 ## 2. Always-On Low-Overhead Profiling & Capsule Reproduction
 
-If you don't want deterministic scheduling active during everyday builds or CI, you can enable **observability-only, failure-only profiling** for Gradle and pytest (always-on Maven capture needs the Rewind Maven extension, which is not shipped yet; see below). Passing builds incur minimal overhead and write **zero files to disk** (all traces stay in an in-memory ring buffer and are discarded on pass). Whenever a task or test fails, Rewind flushes a self-contained failure capsule (`build/reports/rewind/capsule-v1.json`) capturing the exact launch spec, environment/classpath hashes, and lightweight trace so you can deterministically reproduce and localize the failure later.
+If you don't want deterministic scheduling active during everyday builds or CI, you can enable **observability-only, failure-only profiling** for Gradle and pytest (always-on Maven capture is not shipped; see below). Passing builds incur minimal overhead and write **zero files to disk** (all traces stay in an in-memory ring buffer and are discarded on pass). Whenever a task or test fails, Rewind flushes a self-contained failure capsule (`build/reports/rewind/capsule-v1.json`) capturing the exact launch spec, environment/classpath hashes, and lightweight trace so you can deterministically reproduce and localize the failure later.
 
 ### Step 1: Turn on minimal-overhead profiling (Gradle, pytest)
 
 ```bash
 # Install failure-only always-on profiling (zero disk writes on pass)
-rewind install-gradle --always-on                      # ~/.gradle/init.d/ (default: tier0)
-rewind install-pytest --always-on                      # pytest plugin hook
-# Maven: the Rewind Maven extension (dev.rewind:rewind-maven-extension) is not shipped yet, so
-# `rewind install-maven --always-on` refuses and writes nothing unless that jar is already in your
-# local Maven repository. For Maven today: `rewind check` from the project root after
-# `mvn test-compile`, or `rewind import-failure --input target/surefire-reports/TEST-<Class>.xml`.
+rewind setup gradle --always-on                       # ~/.gradle/init.d/ (default: tier0)
+rewind setup pytest --always-on                       # pytest plugin hook
+# For Maven today: run `rewind check` from the project root after `mvn test-compile`,
+# or import Surefire XML via `rewind repro import --input target/surefire-reports/TEST-<Class>.xml`.
 
 # Inspect status or cleanly remove
-rewind install-gradle --status                         # Also --status on install-maven / install-pytest
-rewind install-gradle --uninstall                      # Also --uninstall on install-maven / install-pytest
+rewind setup gradle --status                          # Also --status on setup pytest
+rewind setup gradle --uninstall                       # Also --uninstall on setup pytest
 
 # Pick a richer Gradle trace tier (still zero disk writes on passing runs):
-rewind install-gradle --always-on --profile-tier tier1 # Recommended: build metadata + lightweight JVM event ring
-rewind install-gradle --always-on --profile-tier tier2 # Adds SyncSketchV1 (sync/lock/thread sketch) for faster repro
+rewind setup gradle --always-on --profile-tier tier1  # Recommended: build metadata + lightweight JVM event ring
+rewind setup gradle --always-on --profile-tier tier2  # Adds SyncSketchV1 (sync/lock/thread sketch) for faster repro
 ```
 
 | Profile Tier | What It Captures (Flushed on Failure Only) | Measured Overhead | Pass Disk Writes |
@@ -70,7 +68,7 @@ rewind install-gradle --always-on --profile-tier tier2 # Adds SyncSketchV1 (sync
 **Per-build Gradle controls & opt-out:**
 ```bash
 # Try on a single build without installing into ~/.gradle/init.d/
-rewind install-gradle
+rewind setup gradle
 ./gradlew -I ~/.rewind/gradle/rewind-profile-init.gradle.kts -Prewind.profile=tier1 test
 
 # Override tier or disable for a single build
@@ -85,9 +83,9 @@ rewind install-gradle
 Already have a failing CI log or JUnit XML without always-on profiling installed? Synthesize an offline `capsule-v2.bin` failure anchor (failing test id, exception, message, stack frames; no launch inputs) plus an `ExpectedSignature` and, when one is inferred, a `FaultSpec`:
 
 ```bash
-rewind import-failure --input ci-failure.log --out-capsule capsule-v2.bin --out-signature sig.json --json
-rewind import-failure --input build/test-results/test/TEST-com.example.MyTest.xml --out-capsule capsule-v2.bin
-rewind import-failure --log 'java.lang.AssertionError: boom' --out-capsule capsule-v2.bin   # inline text instead of --input
+rewind repro import --input ci-failure.log --out-capsule capsule-v2.bin --out-signature sig.json --json
+rewind repro import --input build/test-results/test/TEST-com.example.MyTest.xml --out-capsule capsule-v2.bin
+rewind repro import --log 'java.lang.AssertionError: boom' --out-capsule capsule-v2.bin   # inline text instead of --input
 ```
 
 A JUnit XML report with several failures exports the first one and says so; pick another with `--select <N|TEST_ID>`.
@@ -119,20 +117,20 @@ A `rewind-bazel-capsule.json` (from `rewind bazel-wrap`) is replayed through Baz
 **Next steps after `rewind repro`:**
 ```bash
 # Inspect exact threads, held locks, and stacks at the deciding step
-rewind where <RUN_ID> --step <STEP>
+rewind inspect where <RUN_ID> --step <STEP>
 
 # If local reruns stay green, audit all 7 control-plane checks against the capsule
-rewind why-no-repro <RUN_ID> --capsule capsule-v1.json   # any capsule format; fields it does not record are reported as such
+rewind inspect why-no-repro <RUN_ID> --capsule capsule-v1.json   # any capsule format; fields it does not record are reported as such
 
 # After fixing the bug, verify the saved proof flips to FIXED
 rewind prove --verify <PROOF_JSON>
 ```
 
-Run `rewind install-gradle --help`, `rewind install-maven --help`, `rewind install-pytest --help`, `rewind import-failure --help`, `rewind repro --help`, and `rewind why-no-repro --help` for full options and JSON schemas.
+Run `rewind setup gradle --help`, `rewind setup pytest --help`, `rewind repro import --help`, `rewind repro --help`, and `rewind inspect why-no-repro --help` for full options and JSON schemas.
 
 ---
 
-## 3. Autonomous Flake Hunting (`rewind unleash`) & PR Diff Classification
+## 3. Autonomous Flake Hunting (`rewind hunt`) & PR Diff Classification
 
 Sweep an unfamiliar repository automatically, triage PR failures, or capture zero-pollution capsules in Bazel:
 
@@ -141,10 +139,10 @@ Sweep an unfamiliar repository automatically, triage PR failures, or capture zer
 # baselines -> NonDex / order / clock-tz-locale / schedule probes picked by a Thompson bandit
 # -> replay + passing twin -> admitted flakes with category, repro command and fix hint.
 # Exit 0 = nothing admitted, 1 = flaky tests found, 2 = inconclusive (e.g. not compiled).
-rewind unleash --dir . --cp "$CP" --test-classes build/classes/java/test --time-budget 15m --out unleash.json
+rewind hunt --dir . --cp "$CP" --test-classes build/classes/java/test --time-budget 15m --out hunt.json
 
 # DeFlaker-style PR diff classification (separates LikelyRegression from PreExistingFlake)
-rewind classify-diff --git-range HEAD~1..HEAD --test-id com.example.MyTest#myTest
+rewind triage diff --git-range HEAD~1..HEAD --test-id com.example.MyTest#myTest
 
 # Zero-pollution Bazel --run_under wrapper for failure-capsule capture
 bazel test //... --run_under="rewind bazel-wrap --seed 0 --strategy pct --"
@@ -158,17 +156,17 @@ Catch concurrency hazards, focus scheduling on crash traces, and verify Gradle C
 
 ```bash
 # Static bytecode verification of project classes, Gradle tasks, and buildSrc
-rewind audit-bytecode --project-dir . --gradle --json
+rewind hunt bytecode --project-dir . --gradle --json
 
 # Crash-trace slicing -> surgical schedule search focused on crash-relevant BCI sites
-rewind slice-crash -c build/classes/java/main --stack-trace-file crash.txt --output-bci-set target-bci.json
+rewind inspect slice -c build/classes/java/main --stack-trace-file crash.txt --output-bci-set target-bci.json
 rewind check --strategy surgical --target-bci-set target-bci.json --cp build/classes/java/test --junit -- com.example.MyTest#myTest
 
 # 2-run cold -> warm Gradle Configuration Cache proof & problem parser
-rewind verify-config-cache --dir . -- build
+rewind build verify config-cache --dir . -- build
 
 # Incremental vs clean .class ABI & bytecode fingerprint verification (Java / Kotlin / Scala)
-rewind verify-ic --dir . -- classes testClasses
+rewind build verify ic --dir . -- classes testClasses
 ```
 
 ---
@@ -181,7 +179,7 @@ rewind verify-ic --dir . -- classes testClasses
 | --- | --- |
 | `~/.local/bin/` (`REWIND_BIN_DIR`) | `rewind`, `rewindjvm`, `rewindpy` |
 | `~/.rewind/lib/` (`REWIND_HOME`) | `rewind-agent-all.jar`, `rewind-gradle-plugin.jar`, `rewind-diagnose-plugin.jar` |
-| `~/.rewind/gradle/` | `rewind-init.gradle.kts`, `rewind-diagnose-init.gradle.kts`, `rewind-profile-init.gradle.kts` (the same set `rewind install-gradle` writes) |
+| `~/.rewind/gradle/` | `rewind-init.gradle.kts`, `rewind-diagnose-init.gradle.kts`, `rewind-profile-init.gradle.kts` (the same set `rewind setup gradle` writes) |
 | `~/.rewind/python/src/` | the `rewindpy` runtime, used when the target interpreter cannot import `rewindpy` itself |
 | `~/.rewind/env.sh` | exports `REWIND_HOME` and adds the bin dir to `PATH` |
 
@@ -206,11 +204,11 @@ cargo install --git https://github.com/uhvesta/rewind.git rewind-cli rewindjvm-c
 
 ## 6. Install the Agent Plugins
 
-From an interactive human terminal, run `rewind install-skills` (alias `rewind install-plugin`) to install the full Rewind plugin bundle (rules/agent and skills) for Antigravity, GitHub Copilot CLI, and Claude Code:
+From an interactive human terminal, run `rewind setup skills` to install the full Rewind plugin bundle (rules/agent and skills) for Antigravity, GitHub Copilot CLI, and Claude Code:
 
 ```bash
-rewind install-skills                # Interactive terminal prompt (supports --target all|copilot|claude|antigravity)
-rewind uninstall-plugin              # Cleanly removes only Rewind plugin directories
+rewind setup skills                  # Interactive terminal prompt (supports --target all|copilot|claude|antigravity)
+rewind setup skills --uninstall      # Cleanly removes only Rewind plugin directories
 ```
 
 Or with `rewind`, `rewindjvm`, and `rewindpy` on your `PATH`, install via each CLI's marketplace:
@@ -247,7 +245,7 @@ copilot --plugin-dir .
 
 ### Core CLI Workflow
 
-Use `rewind` (auto-detecting Python vs JVM, or explicit `rewind jvm ...` / `rewind py ...`), or call `rewindjvm` / `rewindpy` directly:
+Use `rewind` (auto-detecting Python vs JVM via `--runtime jvm|python`), or call `rewindjvm` / `rewindpy` directly:
 
 ```bash
 # Search N schedules (PCT depth=3 default) and pinpoint the deciding step
@@ -255,17 +253,17 @@ rewind check --cp <classpath> --junit --seeds 200 -- com.example.MyTest#myTest
 rewind check --seeds 200 -- tests/test_cache.py::test_race
 
 # Inspect thread/lock state at deciding step
-rewind where <RUN_ID> --step <STEP>
+rewind inspect where <RUN_ID> --step <STEP>
 
 # Deterministically replay a failing run (exit 0 = identical eventHash, exit 2 = divergence)
 rewind replay <RUN_ID>
 
 # Fork right before the deciding step under a new seed
-rewind fork <RUN_ID> <STEP> --seed 1
+rewind replay fork <RUN_ID> <STEP> --seed 1
 
 # Inspect recorded events or list runs
-rewind events <RUN_ID> --from 30 --to 45
-rewind ls
+rewind inspect events <RUN_ID> --from 30 --to 45
+rewind inspect ls
 ```
 
 ### Add to a Gradle Project
@@ -300,7 +298,7 @@ Then run:
 ./gradlew rewindCheckBuild -Prewind.buildTasks=:app:taskA,:app:taskB -Prewind.seeds=10  # Find flaky task-order dependencies
 ```
 
-For zero-overhead failure capture on every Gradle build, apply `id("dev.rewind.diagnose")` (writes `build/reports/rewind/failure-report.json` on failure); run `rewind diagnose --dir .` first to triage either `failure-report.json` or plain JUnit `TEST-*.xml` into `rewind check` / `rewind check-build` next actions.
+For zero-overhead failure capture on every Gradle build, apply `id("dev.rewind.diagnose")` (writes `build/reports/rewind/failure-report.json` on failure); run `rewind build diagnose --dir .` first to triage either `failure-report.json` or plain JUnit `TEST-*.xml` into `rewind check` / `rewind build check` next actions.
 
 ### Add to a `uv` / Python Project (CPython 3.12+ with GIL)
 
@@ -374,7 +372,7 @@ Every layer is independently usable and communicates through stable, versioned c
 | **0. Failure Capture** | `dev.rewind.diagnose` (`java/rewind-diagnose-plugin`, 36 KB) | Nothing (0% pass overhead) | `build/reports/rewind/failure-report.json` (`rewind-diagnose/v1`) |
 | **1. Runtime & CLI** | `rewind-core`, `rewindjvm`, `rewindpy`, `rewind-agent-all.jar`, `rewindpy.RewindSession` | Nothing (works with Make, Maven, Bazel, Gradle, Poetry, raw scripts) | `rewind-rt/v1` (`run.json`, `schedule.bin`, `events.jsonl`) + `--json` CLI + Rust `WorkerBackend` trait |
 | **2. Gradle Plugin** | `dev.rewind.jvm` (`java/rewind-gradle-plugin`) | Layer 1 (zero coupling to `dev.rewind.diagnose`) | Language-agnostic Level 2 `rewindTaskOrder` / `rewindCheckBuild` + Level 1 `rewindCheck` |
-| **3. Agent Skills & Plugins** | Antigravity / Claude / Copilot plugins + `rewind` CLI | Layers 0–1 contracts (with JUnit XML fallback) | Skills + `--json` CLI (`rewind diagnose`, `rewind check`, `rewind where`, ...) |
+| **3. Agent Skills & Plugins** | Antigravity / Claude / Copilot plugins + `rewind` CLI | Layers 0–1 contracts (with JUnit XML fallback) | Skills + `--json` CLI (`rewind build diagnose`, `rewind check`, `rewind inspect where`, ...) |
 
 ---
 

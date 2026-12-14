@@ -116,7 +116,7 @@ fn build_fetch_next_pointers(spec: &JdkSpec) -> Vec<String> {
             "rewind check --jdk-vendor {} --jdk-version {} -- <TARGET>",
             spec.vendor, spec.version
         ),
-        "rewind snapshot-doctor".to_string(),
+        "rewind setup doctor".to_string(),
     ]
 }
 
@@ -127,9 +127,9 @@ fn build_list_next_pointers(cached: &[CachedJdkToolchain]) -> Vec<String> {
             tc.spec.vendor, tc.spec.version
         )
     } else {
-        "rewind jdk-fetch --vendor temurin --version 21".to_string()
+        "rewind setup jdk --vendor temurin --version 21".to_string()
     };
-    vec![first, "rewind snapshot-doctor".to_string()]
+    vec![first, "rewind setup doctor".to_string()]
 }
 
 /// Execute `rewind jdk-fetch` against an explicit `toolchains_root` and [`JdkTransport`].
@@ -511,7 +511,7 @@ mod tests {
             .next
             .iter()
             .any(|n| n.contains("rewind check --jdk-vendor temurin --jdk-version 21")));
-        assert!(first.next.iter().any(|n| n == "rewind snapshot-doctor"));
+        assert!(first.next.iter().any(|n| n == "rewind setup doctor"));
 
         // Verify JSON serialization attaches "next" array and expected camelCase keys.
         let mut json_buf = Vec::new();
@@ -535,7 +535,7 @@ mod tests {
         assert!(text.contains("sha256:"));
         assert!(text.contains("GPLv2+CE"));
         assert!(text.contains("next: rewind check --jdk-vendor temurin --jdk-version 21"));
-        assert!(text.contains("next: rewind snapshot-doctor"));
+        assert!(text.contains("next: rewind setup doctor"));
 
         // Second fetch must hit cache without calling transport.
         let second =
@@ -578,7 +578,7 @@ mod tests {
         assert!(empty_report
             .next
             .iter()
-            .any(|n| n.contains("rewind jdk-fetch --vendor temurin --version 21")));
+            .any(|n| n.contains("rewind setup jdk --vendor temurin --version 21")));
 
         // Fetch one toolchain into root, then re-run --list offline.
         let (bytes, sha) = create_mock_jdk_tar_gz(true);
