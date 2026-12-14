@@ -226,7 +226,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "accumulateAndGet", "getAndAccumulate",
             "add", "increment", "decrement", "sum", "reset", "sumThenReset",
             "accumulate", "getThenReset",
-            "longValue", "intValue", "doubleValue", "floatValue"
+            "byteValue", "shortValue", "longValue", "intValue", "doubleValue", "floatValue"
     );
 
     private static final Map<String, Set<String>> ATOMIC_API_METHODS = buildAtomicApiMethods();
@@ -283,18 +283,22 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         m.put("java/util/concurrent/atomic/LongAdder", unmodifiableSet(
                 "add(J)V", "increment()V", "decrement()V",
                 "sum()J", "reset()V", "sumThenReset()J",
+                "byteValue()B", "shortValue()S",
                 "intValue()I", "longValue()J", "floatValue()F", "doubleValue()D"
         ));
         m.put("java/util/concurrent/atomic/DoubleAdder", unmodifiableSet(
                 "add(D)V", "sum()D", "reset()V", "sumThenReset()D",
+                "byteValue()B", "shortValue()S",
                 "intValue()I", "longValue()J", "floatValue()F", "doubleValue()D"
         ));
         m.put("java/util/concurrent/atomic/LongAccumulator", unmodifiableSet(
                 "accumulate(J)V", "get()J", "reset()V", "getThenReset()J",
+                "byteValue()B", "shortValue()S",
                 "intValue()I", "longValue()J", "floatValue()F", "doubleValue()D"
         ));
         m.put("java/util/concurrent/atomic/DoubleAccumulator", unmodifiableSet(
                 "accumulate(D)V", "get()D", "reset()V", "getThenReset()D",
+                "byteValue()B", "shortValue()S",
                 "intValue()I", "longValue()J", "floatValue()F", "doubleValue()D"
         ));
         return Collections.unmodifiableMap(m);
@@ -348,6 +352,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             s.add("accumulateAndGet(" + prefix + val + binaryOp + ")" + val);
         }
         if (includeNumberOps) {
+            s.add("byteValue()B");
+            s.add("shortValue()S");
             s.add("intValue()I");
             s.add("longValue()J");
             s.add("floatValue()F");
@@ -3777,7 +3783,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 enclosing.probeOnlyBridges = true;
                 try {
                     for (Object arg : bsmArgs) {
-                        if (arg instanceof Handle && rewriteLambdaHandle((Handle) arg) != arg) {
+                        if (arg instanceof Handle && rewriteLambdaHandle((Handle) arg, effectiveDesc, bsmArgs) != arg) {
                             Handle h = (Handle) arg;
                             dev.rewind.rt.RewindInstrumentationCoverage.record(
                                     className, dev.rewind.rt.RewindInstrumentationCoverage.KIND_DEGRADED,
@@ -3800,7 +3806,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 for (int i = 0; i < bsmArgs.length; i++) {
                     if (bsmArgs[i] instanceof Handle) {
                         Handle h = (Handle) bsmArgs[i];
-                        Handle rewritten = rewriteLambdaHandle(h);
+                        Handle rewritten = rewriteLambdaHandle(h, effectiveDesc, bsmArgs);
                         if (rewritten != h) {
                             if ((h.getTag() == Opcodes.H_INVOKEINTERFACE || h.getTag() == Opcodes.H_INVOKEVIRTUAL)
                                     && rewritten.getTag() == Opcodes.H_INVOKESTATIC) {
@@ -4088,7 +4094,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return null;
         }
 
-        private Handle rewriteLambdaHandle(Handle h) {
+        private Handle rewriteLambdaHandle(Handle h, String indyDesc, Object[] bsmArgs) {
             int tag = h.getTag();
             String owner = h.getOwner();
             String name = h.getName();
@@ -4579,9 +4585,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     }
                 }
                 if (ATOMIC_METHODS.contains(name)) {
-                    String atomicFamily = resolveAtomicFamily(owner);
+                    String effectiveOwner = owner;
+                    if ("java/lang/Number".equals(owner)) {
+                        String resolvedOwner = resolveNumberMethodRefReceiverOwner(desc, indyDesc, bsmArgs);
+                        if (resolvedOwner != null) {
+                            effectiveOwner = resolvedOwner;
+                        }
+                    }
+                    String atomicFamily = resolveAtomicFamily(effectiveOwner);
                     if (isAtomicApiMethod(atomicFamily, name, desc)) {
-                        return enclosing.atomicBridge(owner, atomicFamily, name, desc, currentLine);
+                        return enclosing.atomicBridge(effectiveOwner, atomicFamily, name, desc, currentLine);
                     }
                 }
                 if ("java/util/TimerTask".equals(owner)) {
@@ -4725,6 +4738,28 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "receiverHashCode", "(Ljava/lang/Object;)I", false);
             }
             return h;
+        }
+
+        private static String resolveNumberMethodRefReceiverOwner(
+                String desc,
+                String indyDesc,
+                Object[] bsmArgs
+        ) {
+            Type[] implArgs = Type.getArgumentTypes(desc);
+            Type[] indyArgs = indyDesc != null ? Type.getArgumentTypes(indyDesc) : new Type[0];
+            if (indyArgs.length == implArgs.length + 1 && indyArgs[0].getSort() == Type.OBJECT) {
+                return indyArgs[0].getInternalName();
+            }
+            if (indyArgs.length == 0 && bsmArgs != null && bsmArgs.length >= 3 && bsmArgs[2] instanceof Type) {
+                Type instType = (Type) bsmArgs[2];
+                if (instType.getSort() == Type.METHOD) {
+                    Type[] instArgs = instType.getArgumentTypes();
+                    if (instArgs.length == implArgs.length + 1 && instArgs[0].getSort() == Type.OBJECT) {
+                        return instArgs[0].getInternalName();
+                    }
+                }
+            }
+            return null;
         }
 
         private boolean isStaticSetterSkippedOwner(String owner, String name, String descriptor) {

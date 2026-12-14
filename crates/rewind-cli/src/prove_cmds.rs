@@ -3845,4 +3845,99 @@ exit 1
             "verify must forward restored launch_policy.json settings to worker: {seen_txt}"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn s_rust_04_handle_prove_verify_rejects_deterministic_build_proof_with_empty_fail_order() {
+        use clap::Parser;
+        use rewind_core::prove::{BuildCausalEvidence, PROOF_SCHEMA_VERSION};
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: ProveArgs,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        let invoked_marker = proj.join("gradlew_invoked.txt");
+        let gradlew = proj.join("gradlew");
+        std::fs::write(
+            &gradlew,
+            format!(
+                "#!/bin/sh\necho invoked >> \"{}\"\nexit 0\n",
+                invoked_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let proof_path = proj.join("malformed_det_proof.json");
+        let out_path = proj.join("verified_out.json");
+        let malformed = CausalProof {
+            schema_version: PROOF_SCHEMA_VERSION.to_string(),
+            verdict: ProofVerdict::Fixed,
+            cause_kind: "fixed".to_string(),
+            common_prefix_steps: 0,
+            minimal_diff_size: 0,
+            pivot: None,
+            flipped_order: None,
+            minimal_events_diff: Vec::new(),
+            pass_twin: None,
+            fail_twin: None,
+            necessity_proven: true,
+            sufficiency_proven: true,
+            verification: rewind_core::prove::ProofVerification::default(),
+            explanation: "forged fixed proof".to_string(),
+            original_run_id: None,
+            target: Some(":a :b".to_string()),
+            seed: None,
+            factor: None,
+            build_evidence: Some(BuildCausalEvidence {
+                project_dir: proj.to_string_lossy().into_owned(),
+                tasks: vec![":a".to_string(), ":b".to_string()],
+                swapped_pair: (String::new(), String::new()),
+                pass_order: Vec::new(),
+                fail_order: Vec::new(),
+                second_fail_order: Vec::new(),
+                pass_output_hashes: BTreeMap::new(),
+                fail_output_hashes: BTreeMap::new(),
+                divergent_output_paths: Vec::new(),
+                kotlin_fix: String::new(),
+                groovy_fix: String::new(),
+                inputs_fix: String::new(),
+                failure_excerpt: Some("Task :a FAILED".to_string()),
+                configuration_cache_enabled: None,
+                ..Default::default()
+            }),
+            probes_executed: 1,
+            outcome_breakdown: Default::default(),
+            snapshot_stats: None,
+            replay_target: None,
+            replay_config: None,
+            signature_matched: None,
+        };
+        malformed.write_proof_file(&proof_path).unwrap();
+
+        let verify_args = Wrap::try_parse_from([
+            "prove",
+            "--verify",
+            proof_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .unwrap()
+        .args;
+
+        let rc = handle_prove(&verify_args).unwrap();
+        assert_eq!(rc, 1, "empty failOrder must return inconclusive exit code 1, never 0");
+        assert!(!invoked_marker.exists(), "gradlew must not run when failOrder is empty");
+        let verified = CausalProof::read_proof_file(&out_path).unwrap();
+        assert_eq!(verified.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(verified.cause_kind, "inconsistent_build_evidence");
+    }
 }

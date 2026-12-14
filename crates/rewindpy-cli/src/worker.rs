@@ -541,27 +541,39 @@ impl WorkerAdapter for PythonWorker {
     }
 
     /// Interpreter, module, env overrides (PYTHONPATH, venv, TZ/LC_ALL, stacklets, surgical),
-    /// active ambient execution overrides, cwd, plus digests of the rewindpy sources and any
-    /// sibling/external PYTHONPATH `.py` source trees or file/archive entries (`.zip`/`.whl`/`.egg`)
-    /// the worker can import.
+    /// active ambient execution overrides, cwd, plus digests of the rewindpy sources, any
+    /// installed venv `site-packages` distributions/editable targets, and any sibling/external
+    /// PYTHONPATH `.py` source trees or file/archive entries (`.zip`/`.whl`/`.egg`) the worker can
+    /// import.
     fn launch_fingerprint(&self, req: &RunRequest) -> String {
         let cmd = self.build_module_command(req, "rewindpy.worker");
         let rewindpy = rewindpy_sources_digest(self);
         let pythonpath_deps = pythonpath_sources_digest(self);
+        let effective_venv = self
+            .venv_dir
+            .clone()
+            .or_else(|| crate::project::infer_venv_dir_from_python(&self.python_exe));
+        let pp_entries = self.resolved_pythonpath_entries();
+        let venv_deps = rewind_core::hash::hash_python_venv_site_packages_digest(
+            effective_venv.as_deref(),
+            Some(&self.project_root),
+            &pp_entries,
+        );
         let ambient: Vec<String> = rewind_core::runner::ambient_execution_override_entries(req)
             .into_iter()
             .map(|(k, v)| format!("ambient:{k}={v}"))
             .collect();
-        let mut extra: Vec<&str> = Vec::with_capacity(4 + ambient.len());
+        let mut extra: Vec<&str> = Vec::with_capacity(5 + ambient.len());
         extra.push("python");
         extra.push(if self.has_rewindpy { "has" } else { "no" });
         extra.push(rewindpy.as_str());
         extra.push(pythonpath_deps.digest.as_str());
+        extra.push(venv_deps.digest.as_str());
         for entry in &ambient {
             extra.push(entry.as_str());
         }
         let fp = rewind_core::runner::worker_command_fingerprint(&cmd, &extra);
-        if pythonpath_deps.uncacheable {
+        if pythonpath_deps.uncacheable || venv_deps.uncacheable {
             format!("{}{fp}", rewind_core::hash::UNCACHEABLE_INPUTS_HASH_PREFIX)
         } else {
             fp
@@ -1897,5 +1909,78 @@ mod tests {
             fp2, fp3,
             "mutating relative ../shared/src resolved against project_root must change launch_fingerprint"
         );
+    }
+
+    #[test]
+    fn s_rust_01_python_worker_launch_fingerprint_tracks_venv_site_packages_and_editable_deps() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("venv_site_packages_fp");
+        let proj = ws.path.join("app");
+        let venv = proj.join(".venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let dist_info = sp.join("mydep-1.0.0.dist-info");
+        let pkg_dir = sp.join("mydep");
+        let editable_dir = ws.path.join("editable_dep");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(venv.join("bin")).unwrap();
+        fs::create_dir_all(&dist_info).unwrap();
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::create_dir_all(editable_dir.join("ed")).unwrap();
+
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let py_exe = venv.join("bin/python");
+        fs::write(&py_exe, "#!/bin/sh\n").unwrap();
+        fs::write(dist_info.join("METADATA"), "Name: mydep\nVersion: 1.0.0\n").unwrap();
+        fs::write(dist_info.join("RECORD"), "mydep/__init__.py,sha256=111,8\n").unwrap();
+        fs::write(pkg_dir.join("__init__.py"), "VER = 1\n").unwrap();
+        fs::write(editable_dir.join("ed/__init__.py"), "ED = 1\n").unwrap();
+        fs::write(sp.join("editable.pth"), format!("{}\n", editable_dir.display())).unwrap();
+
+        let worker = PythonWorker {
+            has_rewindpy: false,
+            python_exe: py_exe.clone(),
+            venv_dir: Some(venv.clone()),
+            project_root: proj.clone(),
+            pythonpath_entries: vec![proj.clone()],
+            use_stacklets: false,
+            target_bci_set: Vec::new(),
+            surgical: false,
+        };
+        let req = sample_req();
+
+        let fp1 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+
+        // Even when `venv_dir` is omitted, `python_exe` infers the venv cleanly.
+        let mut inferred_worker = worker.clone();
+        inferred_worker.venv_dir = None;
+        let inferred_fp1 = inferred_worker.launch_fingerprint(&req);
+
+        // Replacing/mutating installed dependency code or metadata invalidates launch_fingerprint.
+        fs::write(pkg_dir.join("__init__.py"), "VER = 2\n").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+        assert_ne!(inferred_fp1, inferred_worker.launch_fingerprint(&req));
+
+        fs::write(dist_info.join("METADATA"), "Name: mydep\nVersion: 1.0.1\n").unwrap();
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3);
+
+        // Mutating an editable target referenced by `.pth` invalidates launch_fingerprint.
+        fs::write(editable_dir.join("ed/__init__.py"), "ED = 2\n").unwrap();
+        let fp4 = worker.launch_fingerprint(&req);
+        assert_ne!(fp3, fp4);
+
+        // Broken symlink inside site-packages marks launch_fingerprint uncacheable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(ws.path.join("missing.py"), sp.join("broken.py")).unwrap();
+            let fp_broken = worker.launch_fingerprint(&req);
+            assert!(rewind_core::hash::is_uncacheable_inputs_hash(&fp_broken));
+        }
     }
 }

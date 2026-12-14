@@ -1573,9 +1573,15 @@ fn validate_project_restore_destination_impl(
                         cur.display()
                     );
                 }
-                if idx + 1 < clean_parts.len() && !meta.is_dir() {
+                if !meta.is_dir() {
+                    if idx + 1 < clean_parts.len() {
+                        bail!(
+                            "snapshot destination ancestor '{}' is not a directory",
+                            cur.display()
+                        );
+                    }
                     bail!(
-                        "snapshot destination ancestor '{}' is not a directory",
+                        "snapshot destination '{}' exists and is not a directory",
                         cur.display()
                     );
                 }
@@ -3543,7 +3549,23 @@ pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
                                 .as_ref()
                                 .and_then(|f| non_empty_string(&f.error_excerpt)),
                         ),
+                        crate::gradle::CheckBuildStatus::NondeterministicOutput => (
+                            check_report.status.as_str().to_string(),
+                            None,
+                        ),
                         _ => ("no_conflict".to_string(), None),
+                    };
+                    let divergent_output_paths = if check_report.status
+                        == crate::gradle::CheckBuildStatus::NondeterministicOutput
+                    {
+                        check_report
+                            .output_diffs
+                            .iter()
+                            .filter(|d| d.same_order_differs)
+                            .map(|d| d.path.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
                     };
                     return Ok(BisectTasksReport {
                         status,
@@ -3559,7 +3581,7 @@ pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
                         cache_hits: 0,
                         truncated_by_budget: false,
                         failure_excerpt,
-                        divergent_output_paths: Vec::new(),
+                        divergent_output_paths,
                         lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
                         diagnosis: check_report.diagnosis,
                         snapshot_stats: None,
@@ -5704,6 +5726,19 @@ with open("build/reports/rewind/task-order.txt", "w") as out:
         assert!(validate_project_restore_destination(&proj, Path::new(".gradle")).is_ok());
         assert!(validate_project_restore_destination(&proj, Path::new("sub/build")).is_ok());
         assert!(validate_project_restore_destination(&proj, Path::new("buildSrc/build")).is_ok());
+
+        // Existing regular files at destination leaves (including `.gradle`) must be rejected.
+        fs::write(proj.join(".gradle"), "not-a-dir").unwrap();
+        let err_dot_gradle =
+            validate_project_restore_destination(&proj, Path::new(".gradle")).unwrap_err();
+        assert!(
+            format!("{err_dot_gradle:#}").contains("not a directory"),
+            "{err_dot_gradle:#}"
+        );
+        fs::write(proj.join("build"), "not-a-dir").unwrap();
+        assert!(validate_project_restore_destination(&proj, Path::new("build")).is_err());
+        fs::write(proj.join("sub/build"), "not-a-dir").unwrap();
+        assert!(validate_project_restore_destination(&proj, Path::new("sub/build")).is_err());
     }
 
     #[cfg(unix)]
@@ -6228,5 +6263,64 @@ exit 0
         })
         .unwrap();
         assert_eq!(matching_with_different_boilerplate.status, "both_orders_failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s_rust_05_run_bisect_tasks_preserves_nondeterministic_output_status() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        let gradlew = proj.join("gradlew");
+        let counter_file = proj.join("run_counter.txt");
+
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+n=0
+if [ -f "{counter}" ]; then
+  n=$(cat "{counter}")
+fi
+n=$((n + 1))
+echo "$n" > "{counter}"
+mkdir -p build/reports/rewind build/out
+printf ':compileJava\n:jar\n' > build/reports/rewind/task-order.txt
+printf 'build=%s\n' "$n" > build/out/info.properties
+exit 0
+"#,
+            counter = counter_file.display(),
+        );
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let cfg = BisectTasksConfig {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: s(&[":compileJava", ":jar"]),
+            passing_order: None,
+            failing_order: None,
+            output_files: vec!["build/out/info.properties".to_string()],
+            gradle_args: vec!["--no-configuration-cache".to_string()],
+            check_seeds: 3,
+            base_seed: 0,
+            max_runs: 10,
+            ..Default::default()
+        };
+
+        let report = run_bisect_tasks(&cfg).unwrap();
+        assert_eq!(report.status, "nondeterministic_output");
+        assert_eq!(
+            report.divergent_output_paths,
+            vec!["build/out/info.properties".to_string()]
+        );
+        assert!(
+            report.diagnosis.contains("Same task order, different bytes"),
+            "{}",
+            report.diagnosis
+        );
     }
 }

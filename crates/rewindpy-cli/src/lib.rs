@@ -1698,4 +1698,184 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn s_rust_01_replacing_venv_dependency_invalidates_python_result_cache() {
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_core::runner::{execute_single_run_detailed, RunMode, RunRequest};
+        use rewind_core::schema::{
+            StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_WALL_TIMEOUT_MS,
+        };
+        use rewind_core::snapshot::SnapshotRunConfig;
+        use rewind_core::store::RunStore;
+        use std::os::unix::fs::PermissionsExt;
+
+        let prev_no_cache = std::env::var_os("REWIND_NO_CACHE");
+        std::env::remove_var("REWIND_NO_CACHE");
+        struct RestoreNoCache(Option<std::ffi::OsString>);
+        impl Drop for RestoreNoCache {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("REWIND_NO_CACHE", v),
+                    None => std::env::remove_var("REWIND_NO_CACHE"),
+                }
+            }
+        }
+        let _no_cache_guard = RestoreNoCache(prev_no_cache);
+
+        let base = std::env::temp_dir().join(format!(
+            "rewindpy_s_rust_01_cache_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj_dir = base.join("proj");
+        let venv_dir = proj_dir.join(".venv");
+        let venv_bin = venv_dir.join("bin");
+        let sp_dir = venv_dir.join("lib/python3.12/site-packages");
+        let dist_info = sp_dir.join("dep-1.0.0.dist-info");
+        let dep_pkg = sp_dir.join("dep");
+        std::fs::create_dir_all(proj_dir.join("tests")).unwrap();
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        std::fs::create_dir_all(&dist_info).unwrap();
+        std::fs::create_dir_all(&dep_pkg).unwrap();
+
+        std::fs::write(proj_dir.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        std::fs::write(proj_dir.join("uv.lock"), "version = 1\n").unwrap();
+        std::fs::write(
+            proj_dir.join("tests/test_app.py"),
+            "import dep\ndef test_ok(): assert dep.VAL == 1\n",
+        )
+        .unwrap();
+        std::fs::write(venv_dir.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(dist_info.join("METADATA"), "Name: dep\nVersion: 1.0.0\n").unwrap();
+        std::fs::write(dist_info.join("RECORD"), "dep/__init__.py,sha256=aaa,8\n").unwrap();
+        std::fs::write(dep_pkg.join("__init__.py"), "VAL = 1\n").unwrap();
+
+        let count_file = base.join("worker_execs.txt");
+        let fake_py = venv_bin.join("python");
+        std::fs::write(
+            &fake_py,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo '3.12.0'
+  echo '0'
+  exit 0
+fi
+echo run >> "{count}"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$REWIND_CONFIG")
+cat > "$run_dir/events.jsonl" <<'EOF'
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+{{"step":1,"t":0,"tid":"T0","kind":"MEM_READ","op":"read","loc":"test_app.py:2","res":"x","detail":""}}
+EOF
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
+cat > "$run_dir/.worker_result.json" <<'EOF'
+{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null,"targetReached":true,"targetEntry":true,"validCompletion":true}}
+EOF
+"#,
+                count = count_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        let cli = RewindCli::<PythonCliExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--",
+            "tests/test_app.py::test_ok",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let backend = PythonBackend { extra: cli.extra };
+        let resolved1 = backend
+            .resolve_for_check_in(&check_args, 30_000_000_000, &proj_dir)
+            .unwrap();
+
+        let store = RunStore::new(base.join("runs"));
+        let make_req = |inputs_hash: &str| RunRequest {
+            runtime: RuntimeKind::Python,
+            target: resolved1.target.clone(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: check_args.max_steps,
+            timeout_virtual_ns: 30_000_000_000,
+            debug: false,
+            inputs_hash: inputs_hash.to_string(),
+            runtime_version: resolved1.runtime_version.clone(),
+            unmanaged_block_ms: 2000,
+            target_kind: resolved1.target_kind.clone(),
+            preempt_on: resolved1.preempt_on.clone(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: resolved1.perturbations.clone(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: false,
+            wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: SnapshotRunConfig::default(),
+            no_warm_pool: true,
+        };
+
+        let req1 = make_req(&resolved1.inputs_hash);
+        let fp1 = resolved1.adapter.launch_fingerprint(&req1);
+        let r1 = execute_single_run_detailed(&store, resolved1.adapter.as_ref(), &req1).unwrap();
+        assert!(!r1.cache_hit);
+        let r2 = execute_single_run_detailed(&store, resolved1.adapter.as_ref(), &req1).unwrap();
+        assert!(r2.cache_hit, "identical venv & project state must hit ResultCache");
+
+        // Replace installed dependency in `.venv` without touching project sources or `uv.lock`.
+        std::fs::write(dist_info.join("METADATA"), "Name: dep\nVersion: 2.0.0\n").unwrap();
+        std::fs::write(dist_info.join("RECORD"), "dep/__init__.py,sha256=bbb,8\n").unwrap();
+        std::fs::write(dep_pkg.join("__init__.py"), "VAL = 2\n").unwrap();
+
+        let resolved2 = backend
+            .resolve_for_check_in(&check_args, 30_000_000_000, &proj_dir)
+            .unwrap();
+        assert_eq!(
+            resolved1.inputs_hash, resolved2.inputs_hash,
+            "workspace inputs_hash still excludes .venv"
+        );
+        assert_ne!(
+            fp1,
+            resolved2.adapter.launch_fingerprint(&req1),
+            "launch_fingerprint must change when installed venv dependency mutates"
+        );
+        let r3 = execute_single_run_detailed(&store, resolved2.adapter.as_ref(), &req1).unwrap();
+        assert!(
+            !r3.cache_hit,
+            "replacing dependency inside .venv must invalidate ResultCache pass"
+        );
+        let execs = std::fs::read_to_string(&count_file).unwrap();
+        assert_eq!(execs.lines().count(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

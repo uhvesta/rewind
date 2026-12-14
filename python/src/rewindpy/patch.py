@@ -3494,16 +3494,12 @@ def _patched_socket_close(self: Any) -> Any:
 
 def _patched_socket_accept(self: Any) -> Any:
     sched = get_active_scheduler()
-    if sched is None or sched.live_thread_count <= 1:
+    use_coop, orig_timeout = _should_coop_socket_io(self, sched)
+    if not use_coop:
         return _orig.orig_socket_accept(self)
-    orig_timeout = self.gettimeout()
-    if orig_timeout is not None and orig_timeout <= 0:
-        return _orig.orig_socket_accept(self)
+    assert sched is not None
 
-    deadline_ns: int | None = None
-    if orig_timeout is not None and math.isfinite(orig_timeout):
-        deadline_ns = sched.virtual_time_ns + max(1, math.ceil(orig_timeout * 1_000_000_000))
-
+    deadline_ns = _compute_socket_deadline_ns(sched, orig_timeout)
     loc = _caller_loc(sched)
     poll_timeout = min(0.001, orig_timeout) if orig_timeout is not None else 0.001
     try:
@@ -3512,7 +3508,7 @@ def _patched_socket_accept(self: Any) -> Any:
             try:
                 return _orig.orig_socket_accept(self)
             except (TimeoutError, socket.timeout):
-                if sched.live_thread_count <= 1:
+                if _should_abort_coop_socket_poll(sched):
                     if deadline_ns is not None:
                         rem = (deadline_ns - sched.virtual_time_ns) / 1_000_000_000.0
                         if rem <= 0:
@@ -3544,19 +3540,12 @@ def _cooperative_socket_recv(
     self: Any, recv_fn: Callable[[], Any], flags: int = 0
 ) -> Any:
     sched = get_active_scheduler()
-    if sched is None or sched.live_thread_count <= 1:
+    use_coop, orig_timeout = _should_coop_socket_io(self, sched, flags)
+    if not use_coop:
         return recv_fn()
-    dontwait = getattr(socket, "MSG_DONTWAIT", 0)
-    if dontwait and (flags & dontwait):
-        return recv_fn()
-    orig_timeout = self.gettimeout()
-    if orig_timeout is not None and orig_timeout <= 0:
-        return recv_fn()
+    assert sched is not None
 
-    deadline_ns: int | None = None
-    if orig_timeout is not None and math.isfinite(orig_timeout):
-        deadline_ns = sched.virtual_time_ns + max(1, math.ceil(orig_timeout * 1_000_000_000))
-
+    deadline_ns = _compute_socket_deadline_ns(sched, orig_timeout)
     loc = _caller_loc(sched)
     poll_timeout = min(0.001, orig_timeout) if orig_timeout is not None else 0.001
     try:
@@ -3565,7 +3554,7 @@ def _cooperative_socket_recv(
             try:
                 return recv_fn()
             except (TimeoutError, socket.timeout):
-                if sched.live_thread_count <= 1:
+                if _should_abort_coop_socket_poll(sched):
                     if deadline_ns is not None:
                         rem = (deadline_ns - sched.virtual_time_ns) / 1_000_000_000.0
                         if rem <= 0:
@@ -3604,6 +3593,8 @@ def _patched_socket_recv(self: Any, bufsize: int, flags: int = 0) -> bytes:
     sched = get_active_scheduler()
     if (
         sched is not None
+        and not sched._should_bypass_sync()
+        and sched.get_managed_thread() is not None
         and sched.inject_tcp_partial_read
         and (self.type & socket.SOCK_STREAM) == socket.SOCK_STREAM
         and self.type != socket.SOCK_DGRAM
@@ -3638,6 +3629,8 @@ def _patched_socket_recv_into(self: Any, buffer: Any, nbytes: int = 0, flags: in
     sched = get_active_scheduler()
     if (
         sched is not None
+        and not sched._should_bypass_sync()
+        and sched.get_managed_thread() is not None
         and sched.inject_tcp_partial_read
         and (self.type & socket.SOCK_STREAM) == socket.SOCK_STREAM
         and self.type != socket.SOCK_DGRAM
@@ -3670,7 +3663,7 @@ def _is_socket_would_block_error(exc: BaseException) -> bool:
     return False
 
 
-def _should_coop_socket_send(self: Any, sched: Any, flags: int) -> tuple[bool, float | None]:
+def _should_coop_socket_io(self: Any, sched: Any, flags: int = 0) -> tuple[bool, float | None]:
     if (
         sched is None
         or sched._should_bypass_sync()
@@ -3685,6 +3678,18 @@ def _should_coop_socket_send(self: Any, sched: Any, flags: int) -> tuple[bool, f
     if orig_timeout is not None and orig_timeout <= 0:
         return False, orig_timeout
     return True, orig_timeout
+
+
+def _should_abort_coop_socket_poll(sched: Any) -> bool:
+    return (
+        sched.live_thread_count <= 1
+        or sched._should_bypass_sync()
+        or sched.get_managed_thread() is None
+    )
+
+
+def _should_coop_socket_send(self: Any, sched: Any, flags: int) -> tuple[bool, float | None]:
+    return _should_coop_socket_io(self, sched, flags)
 
 
 def _compute_socket_deadline_ns(sched: Any, orig_timeout: float | None) -> int | None:
@@ -3783,7 +3788,7 @@ def _cooperative_socket_send_impl(
                     if not _is_socket_would_block_error(exc):
                         raise
 
-                if sched.live_thread_count <= 1:
+                if _should_abort_coop_socket_poll(sched):
                     if deadline_ns is not None:
                         rem = (deadline_ns - sched.virtual_time_ns) / 1_000_000_000.0
                         if rem <= 0:

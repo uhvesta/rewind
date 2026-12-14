@@ -1455,7 +1455,8 @@ pub(crate) fn bisect_tasks_exit_code(report: &BisectTasksReport) -> i32 {
         | "different_failures"
         | "failing_order_passed"
         | "passing_order_failed"
-        | "baseline_failed" => 2,
+        | "baseline_failed"
+        | "nondeterministic_output" => 2,
         "no_conflict" => {
             if report.truncated_by_budget
                 || report.failure_excerpt.is_some()
@@ -3091,6 +3092,7 @@ mod tests {
             "failing_order_passed",
             "passing_order_failed",
             "baseline_failed",
+            "nondeterministic_output",
             "unexpected_status",
         ] {
             let mut rep = base.clone();
@@ -3235,6 +3237,66 @@ mod tests {
         assert_eq!(
             report.first_bad_commit.as_ref().map(|c| c.sha.as_str()),
             Some(b2.as_str())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s_rust_05_handle_bisect_tasks_exits_2_on_nondeterministic_output() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+
+        #[derive(Parser)]
+        struct Bt {
+            #[command(flatten)]
+            args: BisectTasksArgs,
+        }
+
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle"), "rootProject.name = 'demo'\n").unwrap();
+        let counter_file = proj.path().join("run_counter.txt");
+        let gradlew = proj.path().join("gradlew");
+        fs::write(
+            &gradlew,
+            format!(
+                "#!/bin/sh\n\
+                 n=0\n\
+                 if [ -f \"{counter}\" ]; then n=$(cat \"{counter}\"); fi\n\
+                 n=$((n + 1))\n\
+                 echo \"$n\" > \"{counter}\"\n\
+                 mkdir -p build/reports/rewind build/out\n\
+                 printf ':a\\n:b\\n' > build/reports/rewind/task-order.txt\n\
+                 printf 'build=%s\\n' \"$n\" > build/out/info.properties\n\
+                 exit 0\n",
+                counter = counter_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir = proj.path().to_string_lossy().into_owned();
+        let parsed = Bt::try_parse_from([
+            "bisect-tasks",
+            "--dir",
+            &dir,
+            "--output-file",
+            "build/out/info.properties",
+            "--seeds",
+            "3",
+            "--gradle-arg",
+            "--no-configuration-cache",
+            "--json",
+            ":a",
+            ":b",
+        ])
+        .unwrap();
+        assert_eq!(parsed.args.tasks, vec![":a", ":b"]);
+        assert_eq!(parsed.args.output_file, vec!["build/out/info.properties"]);
+
+        let exit_code = handle_bisect_tasks(&parsed.args).unwrap();
+        assert_eq!(
+            exit_code, 2,
+            "same-order nondeterministic build output must return exit code 2"
         );
     }
 }

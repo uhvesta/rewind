@@ -75,6 +75,39 @@ fn remove_existing_path(dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn ensure_existing_restore_destination_is_real_dir(dst: &Path) -> Result<()> {
+    match fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing snapshot restore through symlink '{}'", dst.display());
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "snapshot restore destination '{}' exists and is not a directory",
+                    dst.display()
+                );
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| {
+            format!("failed to inspect snapshot destination '{}'", dst.display())
+        }),
+    }
+}
+
+fn remove_existing_restore_dir(dst: &Path) -> Result<()> {
+    ensure_existing_restore_destination_is_real_dir(dst)?;
+    let Ok(meta) = fs::symlink_metadata(dst) else {
+        return Ok(());
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        fs::remove_dir_all(dst)
+            .with_context(|| format!("failed to remove existing directory '{}'", dst.display()))?;
+    }
+    Ok(())
+}
+
 fn copy_dir_recursive_fallback(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)
         .with_context(|| format!("failed to create directory '{}'", dst.display()))?;
@@ -628,6 +661,7 @@ impl BuildPrefixSnapshotCache {
                 &project_root_canon,
                 rel_build,
             )?;
+            ensure_existing_restore_destination_is_real_dir(&dst_clean)?;
             if !crate::bisect_tasks::try_is_protected_build_dir(&dst_clean)? {
                 if !planned_dsts.insert(dst_clean.clone()) {
                     bail!(
@@ -651,6 +685,7 @@ impl BuildPrefixSnapshotCache {
                         &project_root_canon,
                         Path::new(".gradle"),
                     )?;
+                ensure_existing_restore_destination_is_real_dir(&dst_clean)?;
                 if !planned_dsts.insert(dst_clean.clone()) {
                     bail!(
                         "duplicate snapshot restore destination '{}'",
@@ -729,6 +764,7 @@ impl BuildPrefixSnapshotCache {
                     dst_clean,
                     record_strategy,
                 } => {
+                    ensure_existing_restore_destination_is_real_dir(&dst_clean)?;
                     let outcome = clone_dir_cow_resolved(&src_clean, &dst_clean)?;
                     total_ms += outcome.duration_ms;
                     if record_strategy {
@@ -736,7 +772,7 @@ impl BuildPrefixSnapshotCache {
                     }
                 }
                 PlannedRestoreAction::RemoveExisting { dst_clean } => {
-                    remove_existing_path(&dst_clean)?;
+                    remove_existing_restore_dir(&dst_clean)?;
                 }
             }
         }
@@ -3920,5 +3956,116 @@ mod tests {
             format!("{err_sub:#}").contains("not a Gradle subproject or buildSrc"),
             "{err_sub:#}"
         );
+    }
+
+    #[test]
+    fn s_rust_03_restore_prefix_snapshot_rejects_regular_file_and_special_entry_at_destination_leaf() {
+        let proj = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        fs::create_dir_all(proj.path().join("build")).unwrap();
+        fs::write(proj.path().join("build/root.txt"), "snap-root").unwrap();
+        fs::create_dir_all(proj.path().join(".gradle")).unwrap();
+        fs::write(proj.path().join(".gradle/state.bin"), "snap-gradle").unwrap();
+        fs::create_dir_all(proj.path().join("sub-a/build")).unwrap();
+        fs::write(proj.path().join("sub-a/build.gradle.kts"), "").unwrap();
+        fs::write(proj.path().join("sub-a/build/a.txt"), "snap-sub").unwrap();
+
+        let snap = cache
+            .capture_prefix_snapshot(
+                &[":a".to_string()],
+                &proj.path().join("build"),
+                Some(&proj.path().join(".gradle")),
+            )
+            .unwrap();
+
+        // 1. Replace `.gradle` with a regular file and mutate `build/` + add stale `sub-stale/build/`.
+        // Preflight must reject BEFORE removing `.gradle` or mutating `build/` or `sub-stale/build/`.
+        fs::write(proj.path().join("build/root.txt"), "live-root").unwrap();
+        fs::create_dir_all(proj.path().join("sub-stale/build")).unwrap();
+        fs::write(proj.path().join("sub-stale/build.gradle.kts"), "").unwrap();
+        fs::write(proj.path().join("sub-stale/build/keep.txt"), "keep-stale").unwrap();
+        fs::remove_dir_all(proj.path().join(".gradle")).unwrap();
+        fs::write(proj.path().join(".gradle"), "precious-regular-file").unwrap();
+
+        let err_file = cache
+            .restore_prefix_snapshot(&snap, proj.path())
+            .unwrap_err();
+        assert!(
+            format!("{err_file:#}").contains("not a directory"),
+            "{err_file:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(proj.path().join(".gradle")).unwrap(),
+            "precious-regular-file"
+        );
+        assert_eq!(
+            fs::read_to_string(proj.path().join("build/root.txt")).unwrap(),
+            "live-root"
+        );
+        assert_eq!(
+            fs::read_to_string(proj.path().join("sub-stale/build/keep.txt")).unwrap(),
+            "keep-stale"
+        );
+
+        // 2. Replace `sub-a/build` with a regular file: preflight must reject before modifying anything.
+        fs::remove_file(proj.path().join(".gradle")).unwrap();
+        fs::create_dir_all(proj.path().join(".gradle")).unwrap();
+        fs::write(proj.path().join(".gradle/state.bin"), "live-gradle").unwrap();
+        fs::remove_dir_all(proj.path().join("sub-a/build")).unwrap();
+        fs::write(proj.path().join("sub-a/build"), "regular-sub-build").unwrap();
+
+        let err_sub = cache
+            .restore_prefix_snapshot(&snap, proj.path())
+            .unwrap_err();
+        assert!(
+            format!("{err_sub:#}").contains("not a directory"),
+            "{err_sub:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(proj.path().join("sub-a/build")).unwrap(),
+            "regular-sub-build"
+        );
+        assert_eq!(
+            fs::read_to_string(proj.path().join("build/root.txt")).unwrap(),
+            "live-root"
+        );
+        assert_eq!(
+            fs::read_to_string(proj.path().join(".gradle/state.bin")).unwrap(),
+            "live-gradle"
+        );
+
+        // 3. Unix special entry (FIFO) at `.gradle` must also be rejected during preflight.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            fs::remove_file(proj.path().join("sub-a/build")).unwrap();
+            fs::create_dir_all(proj.path().join("sub-a/build")).unwrap();
+            fs::remove_dir_all(proj.path().join(".gradle")).unwrap();
+            let fifo_path = proj.path().join(".gradle");
+            if Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                let err_fifo = cache
+                    .restore_prefix_snapshot(&snap, proj.path())
+                    .unwrap_err();
+                assert!(
+                    format!("{err_fifo:#}").contains("not a directory"),
+                    "{err_fifo:#}"
+                );
+                assert!(
+                    fs::symlink_metadata(&fifo_path).unwrap().file_type().is_fifo(),
+                    "FIFO at .gradle must not be deleted"
+                );
+                assert_eq!(
+                    fs::read_to_string(proj.path().join("build/root.txt")).unwrap(),
+                    "live-root"
+                );
+            }
+        }
     }
 }

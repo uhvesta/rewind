@@ -390,6 +390,8 @@ public final class TwoPassMethodAnalyzer {
             "sumThenReset",
             "accumulate",
             "getThenReset",
+            "byteValue",
+            "shortValue",
             "longValue",
             "intValue",
             "doubleValue",

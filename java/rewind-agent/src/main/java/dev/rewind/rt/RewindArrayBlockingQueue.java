@@ -1,14 +1,17 @@
 package dev.rewind.rt;
 
-import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.Objects;
+import java.util.Spliterator;
+import java.util.Spliterators;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * Cooperative ArrayBlockingQueue subclass backed by RewindReentrantLock and Conditions.
@@ -255,13 +258,76 @@ public class RewindArrayBlockingQueue<E> extends ArrayBlockingQueue<E> {
 
     @Override
     public Iterator<E> iterator() {
+        return ElementHb.snapshotIterator(toArray(), this::removeEq);
+    }
+
+    @Override
+    public Spliterator<E> spliterator() {
+        return Spliterators.spliterator(toArray(), Spliterator.ORDERED | Spliterator.NONNULL);
+    }
+
+    @Override
+    public void forEach(Consumer<? super E> action) {
+        Objects.requireNonNull(action);
+        ElementHb.forEachSnapshot(toArray(), action);
+    }
+
+    @Override
+    public boolean removeIf(Predicate<? super E> filter) {
+        Objects.requireNonNull(filter);
+        return bulkRemove(() -> items.removeIf(filter));
+    }
+
+    @Override
+    public boolean removeAll(Collection<?> c) {
+        Objects.requireNonNull(c);
+        return bulkRemove(() -> items.removeAll(c));
+    }
+
+    @Override
+    public boolean retainAll(Collection<?> c) {
+        Objects.requireNonNull(c);
+        return bulkRemove(() -> items.retainAll(c));
+    }
+
+    @Override
+    public String toString() {
+        return ElementHb.toStringFromSnapshot(this, toArray());
+    }
+
+    private void removeEq(Object o) {
+        if (o == null) {
+            return;
+        }
         lock.lock();
         try {
-            return new ArrayList<>(items).iterator();
-        } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
+            if (ElementHb.removeFirstIdentity(items, o)) {
+                notFull.signal();
             }
+        } finally {
+            unlockIfHeld();
+        }
+    }
+
+    private boolean bulkRemove(BooleanSupplier op) {
+        lock.lock();
+        try {
+            int before = items.size();
+            try {
+                return op.getAsBoolean();
+            } finally {
+                if (items.size() < before) {
+                    notFull.signalAll();
+                }
+            }
+        } finally {
+            unlockIfHeld();
+        }
+    }
+
+    private void unlockIfHeld() {
+        if (lock.isHeldByCurrentThread()) {
+            lock.unlock();
         }
     }
 

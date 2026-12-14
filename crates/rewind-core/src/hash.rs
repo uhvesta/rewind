@@ -4,11 +4,13 @@ use crate::schema::{
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 /// Prefix applied to `inputs_hash` when an input tree contains an unresolvable/cyclic symlink
 /// or unexpanded classpath wildcard whose contents cannot be safely cached.
@@ -31,7 +33,7 @@ const PYTHON_EXCLUDED_DIRS: &[&str] = &[
     "target",
 ];
 
-fn hash_file_sha256(path: &Path) -> Result<[u8; 32]> {
+pub fn hash_file_sha256(path: &Path) -> Result<[u8; 32]> {
     let file =
         File::open(path).with_context(|| format!("failed to open {} for hashing", path.display()))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
@@ -1412,65 +1414,86 @@ pub fn hash_jvm_inputs_with_config(
         .collect();
     let hashed_items = hashed_items?;
 
-    enum JvmArgfileHashState {
+    enum JvmExternalFileHashState {
         Hashed([u8; 32]),
         Missing,
         Unreadable,
         NonFile,
     }
 
-    let mut jvm_argfile_entries: Vec<(usize, String, JvmArgfileHashState)> = Vec::new();
-    for (idx, arg) in jvm_args.iter().enumerate() {
-        let Some(argfile_path) = crate::runner::non_rewind_argfile_path(arg) else {
-            continue;
-        };
-        let path_str = argfile_path.to_string_lossy().into_owned();
-        let state = match fs::symlink_metadata(argfile_path) {
+    let inspect_external_file = |file_path: &Path,
+                                 symlink_label: String,
+                                 symlink_entries: &mut Vec<(String, String)>,
+                                 uncacheable: &mut bool|
+     -> JvmExternalFileHashState {
+        match fs::symlink_metadata(file_path) {
             Ok(lmeta) if lmeta.file_type().is_symlink() => {
-                let target_str = fs::read_link(argfile_path)
+                let target_str = fs::read_link(file_path)
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|e| format!("<unreadable:{e}>"));
-                match fs::metadata(argfile_path) {
+                match fs::metadata(file_path) {
                     Ok(rm) if rm.is_file() => {
-                        symlink_entries.push((
-                            format!("jvmarg:{idx}:argfile:{path_str}"),
-                            format!("file:{target_str}"),
-                        ));
-                        match hash_file_sha256(argfile_path) {
-                            Ok(digest) => JvmArgfileHashState::Hashed(digest),
+                        symlink_entries.push((symlink_label, format!("file:{target_str}")));
+                        match hash_file_sha256(file_path) {
+                            Ok(digest) => JvmExternalFileHashState::Hashed(digest),
                             Err(_) => {
-                                uncacheable = true;
-                                JvmArgfileHashState::Unreadable
+                                *uncacheable = true;
+                                JvmExternalFileHashState::Unreadable
                             }
                         }
                     }
                     _ => {
-                        symlink_entries.push((
-                            format!("jvmarg:{idx}:argfile:{path_str}"),
-                            format!("unresolved:{target_str}"),
-                        ));
-                        uncacheable = true;
-                        JvmArgfileHashState::Missing
+                        symlink_entries.push((symlink_label, format!("unresolved:{target_str}")));
+                        *uncacheable = true;
+                        JvmExternalFileHashState::Missing
                     }
                 }
             }
-            Ok(lmeta) if lmeta.is_file() => match hash_file_sha256(argfile_path) {
-                Ok(digest) => JvmArgfileHashState::Hashed(digest),
+            Ok(lmeta) if lmeta.is_file() => match hash_file_sha256(file_path) {
+                Ok(digest) => JvmExternalFileHashState::Hashed(digest),
                 Err(_) => {
-                    uncacheable = true;
-                    JvmArgfileHashState::Unreadable
+                    *uncacheable = true;
+                    JvmExternalFileHashState::Unreadable
                 }
             },
             Ok(_) => {
-                uncacheable = true;
-                JvmArgfileHashState::NonFile
+                *uncacheable = true;
+                JvmExternalFileHashState::NonFile
             }
             Err(_) => {
-                uncacheable = true;
-                JvmArgfileHashState::Missing
+                *uncacheable = true;
+                JvmExternalFileHashState::Missing
             }
-        };
-        jvm_argfile_entries.push((idx, path_str, state));
+        }
+    };
+
+    let mut jvm_argfile_entries: Vec<(usize, String, JvmExternalFileHashState)> = Vec::new();
+    let mut jvm_javaagent_entries: Vec<(usize, String, JvmExternalFileHashState)> = Vec::new();
+    for (idx, arg) in jvm_args.iter().enumerate() {
+        if let Some(argfile_path) = crate::runner::non_rewind_argfile_path(arg) {
+            let path_str = argfile_path.to_string_lossy().into_owned();
+            let state = inspect_external_file(
+                argfile_path,
+                format!("jvmarg:{idx}:argfile:{path_str}"),
+                &mut symlink_entries,
+                &mut uncacheable,
+            );
+            jvm_argfile_entries.push((idx, path_str, state));
+        } else if arg.starts_with("-javaagent:") {
+            let Some(jar_path) = crate::runner::javaagent_jar_path(arg) else {
+                uncacheable = true;
+                jvm_javaagent_entries.push((idx, String::new(), JvmExternalFileHashState::Missing));
+                continue;
+            };
+            let path_str = jar_path.to_string_lossy().into_owned();
+            let state = inspect_external_file(
+                jar_path,
+                format!("jvmarg:{idx}:javaagent:{path_str}"),
+                &mut symlink_entries,
+                &mut uncacheable,
+            );
+            jvm_javaagent_entries.push((idx, path_str, state));
+        }
     }
 
     symlink_entries.sort();
@@ -1495,22 +1518,27 @@ pub fn hash_jvm_inputs_with_config(
         hasher.update(arg.as_bytes());
         hasher.update(b"\0");
     }
-    for (idx, path_str, state) in jvm_argfile_entries {
-        hasher.update(b"jvmarg_argfile\0");
-        hasher.update((idx as u64).to_le_bytes());
-        hasher.update(b"\0");
-        hasher.update(path_str.as_bytes());
-        hasher.update(b"\0");
-        match state {
-            JvmArgfileHashState::Hashed(d) => {
-                hasher.update(b"1:");
-                hasher.update(d);
+    for (tag, entries) in [
+        (&b"jvmarg_argfile\0"[..], jvm_argfile_entries),
+        (&b"jvmarg_javaagent\0"[..], jvm_javaagent_entries),
+    ] {
+        for (idx, path_str, state) in entries {
+            hasher.update(tag);
+            hasher.update((idx as u64).to_le_bytes());
+            hasher.update(b"\0");
+            hasher.update(path_str.as_bytes());
+            hasher.update(b"\0");
+            match state {
+                JvmExternalFileHashState::Hashed(d) => {
+                    hasher.update(b"1:");
+                    hasher.update(d);
+                }
+                JvmExternalFileHashState::Missing => hasher.update(b"0:missing"),
+                JvmExternalFileHashState::Unreadable => hasher.update(b"0:unreadable"),
+                JvmExternalFileHashState::NonFile => hasher.update(b"0:nonfile"),
             }
-            JvmArgfileHashState::Missing => hasher.update(b"0:missing"),
-            JvmArgfileHashState::Unreadable => hasher.update(b"0:unreadable"),
-            JvmArgfileHashState::NonFile => hasher.update(b"0:nonfile"),
+            hasher.update(b"\0");
         }
-        hasher.update(b"\0");
     }
     feed_perturbations(&mut hasher, perturbations);
     feed_executor_descriptors_file(&mut hasher, perturbations)?;
@@ -1544,6 +1572,738 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PythonVenvSitePackagesDigest {
+    pub digest: String,
+    pub uncacheable: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct VenvFileStatKey {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+const VENV_RACY_WINDOW: Duration = Duration::from_secs(3);
+const MAX_VENV_STAT_CACHE_ENTRIES: usize = 32_768;
+
+fn racy_clean_venv_stat_key(meta: &fs::Metadata, now: SystemTime) -> Option<VenvFileStatKey> {
+    let modified = meta.modified().ok()?;
+    let mod_age = now.duration_since(modified).ok()?;
+    if mod_age < VENV_RACY_WINDOW {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ctime_sec = meta.ctime();
+        let ctime_nsec = meta.ctime_nsec();
+        if ctime_sec < 0 || ctime_nsec < 0 {
+            return None;
+        }
+        let ctime = SystemTime::UNIX_EPOCH
+            .checked_add(Duration::new(ctime_sec as u64, ctime_nsec as u32))?;
+        let ctime_age = now.duration_since(ctime).ok()?;
+        if ctime_age < VENV_RACY_WINDOW {
+            return None;
+        }
+        Some(VenvFileStatKey {
+            len: meta.len(),
+            modified,
+            ctime_sec,
+            ctime_nsec,
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (meta, modified);
+        None
+    }
+}
+
+fn hash_file_sha256_racy_clean(path: &Path) -> Result<[u8; 32]> {
+    static VENV_FILE_HASH_CACHE: OnceLock<Mutex<HashMap<PathBuf, (VenvFileStatKey, [u8; 32])>>> =
+        OnceLock::new();
+
+    let cache_key = fs::metadata(path)
+        .ok()
+        .and_then(|meta| racy_clean_venv_stat_key(&meta, SystemTime::now()));
+    if let Some(ref key) = cache_key {
+        let cache = VENV_FILE_HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_key, digest)) = guard.get(path) {
+            if cached_key == key {
+                return Ok(*digest);
+            }
+        }
+    }
+
+    let digest = hash_file_sha256(path)?;
+
+    if let Some(key) = cache_key {
+        let cache = VENV_FILE_HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_VENV_STAT_CACHE_ENTRIES && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (key, digest));
+    }
+    Ok(digest)
+}
+
+fn decode_file_url_path(url: &str) -> Option<PathBuf> {
+    let rest = url
+        .strip_prefix("file://localhost")
+        .or_else(|| url.strip_prefix("file://"))?;
+    let path_part = rest.split(['?', '#']).next().unwrap_or(rest);
+    if path_part.is_empty() {
+        return None;
+    }
+    let bytes = path_part.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                decoded.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let s = String::from_utf8(decoded).ok()?;
+    #[cfg(windows)]
+    let s = if s.starts_with('/') && s.as_bytes().get(2) == Some(&b':') {
+        s[1..].to_string()
+    } else {
+        s
+    };
+    Some(PathBuf::from(s))
+}
+
+fn is_skipped_venv_dir_name(name: &OsStr, include_venv_marker: bool) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    if matches!(
+        s,
+        "__pycache__" | ".git" | ".rewind" | ".rewind-rt" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
+    ) {
+        return true;
+    }
+    include_venv_marker && matches!(s, ".venv" | "venv" | "node_modules" | "target" | ".tox" | ".nox")
+}
+
+fn is_skipped_venv_file(path: &Path) -> bool {
+    if path.file_name().is_some_and(|n| n == OsStr::new(".DS_Store")) {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc") || ext.eq_ignore_ascii_case("pyo"))
+}
+
+fn is_editable_target_file(path: &Path) -> bool {
+    if is_skipped_venv_file(path) {
+        return false;
+    }
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "pyproject.toml"
+                    | "setup.cfg"
+                    | "setup.py"
+                    | "uv.lock"
+                    | "pytest.ini"
+                    | ".pytest.ini"
+                    | "tox.ini"
+            )
+        })
+    {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "py" | "pyi" | "pyx" | "pxd" | "so" | "pyd" | "dylib" | "dll" | "sl" | "pth" | "whl" | "zip" | "egg"
+            )
+        })
+}
+
+#[derive(Default)]
+struct VenvWalkOutput {
+    files: Vec<(String, PathBuf)>,
+    symlink_entries: Vec<(String, String)>,
+    pth_files: Vec<PathBuf>,
+    egg_link_files: Vec<PathBuf>,
+    direct_url_files: Vec<PathBuf>,
+    uncacheable: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_venv_tree_recursive(
+    root: &Path,
+    dir: &Path,
+    label_prefix: &str,
+    editable_mode: bool,
+    ancestors: &mut Vec<PathBuf>,
+    followed_symlinks: &mut usize,
+    out: &mut VenvWalkOutput,
+) {
+    let mut entries: Vec<fs::DirEntry> = match fs::read_dir(dir) {
+        Ok(rd) => {
+            let mut v = Vec::new();
+            for item in rd {
+                match item {
+                    Ok(e) => v.push(e),
+                    Err(_) => out.uncacheable = true,
+                }
+            }
+            v
+        }
+        Err(_) => {
+            out.uncacheable = true;
+            return;
+        }
+    };
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name = entry.file_name();
+        let path = entry.path();
+        let rel = to_posix_relative(root, &path);
+        let labelled_rel = format!("{label_prefix}{rel}");
+        let Ok(ft) = entry.file_type() else {
+            out.uncacheable = true;
+            continue;
+        };
+
+        let record_special_meta = |p: &Path, out: &mut VenvWalkOutput| {
+            if !editable_mode {
+                let ext = p.extension().and_then(|e| e.to_str());
+                if ext == Some("pth") {
+                    out.pth_files.push(p.to_path_buf());
+                } else if ext == Some("egg-link") {
+                    out.egg_link_files.push(p.to_path_buf());
+                } else if p.file_name() == Some(OsStr::new("direct_url.json"))
+                    && p.parent().is_some_and(|par| {
+                        par.extension().and_then(|e| e.to_str()) == Some("dist-info")
+                    })
+                {
+                    out.direct_url_files.push(p.to_path_buf());
+                }
+            }
+        };
+
+        if ft.is_symlink() {
+            let target_str = fs::read_link(&path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    let include = if editable_mode {
+                        is_editable_target_file(&path)
+                    } else {
+                        !is_skipped_venv_file(&path)
+                    };
+                    if include {
+                        out.symlink_entries
+                            .push((labelled_rel.clone(), format!("file:{target_str}")));
+                        out.files.push((labelled_rel, path.clone()));
+                        record_special_meta(&path, out);
+                    }
+                }
+                Ok(meta) if meta.is_dir() => {
+                    if is_skipped_venv_dir_name(&name, editable_mode) {
+                        continue;
+                    }
+                    let Ok(canon) = fs::canonicalize(&path) else {
+                        out.symlink_entries
+                            .push((labelled_rel, format!("unresolved:{target_str}")));
+                        out.uncacheable = true;
+                        continue;
+                    };
+                    if ancestors.contains(&canon) {
+                        out.symlink_entries
+                            .push((labelled_rel, format!("cycle:{target_str}")));
+                        out.uncacheable = true;
+                        continue;
+                    }
+                    if *followed_symlinks >= MAX_SYMLINK_DIR_HOPS {
+                        out.symlink_entries
+                            .push((labelled_rel, format!("hop_limit:{target_str}")));
+                        out.uncacheable = true;
+                        continue;
+                    }
+                    *followed_symlinks += 1;
+                    out.symlink_entries
+                        .push((labelled_rel, format!("dir:{target_str}")));
+                    ancestors.push(canon);
+                    collect_venv_tree_recursive(
+                        root,
+                        &path,
+                        label_prefix,
+                        editable_mode,
+                        ancestors,
+                        followed_symlinks,
+                        out,
+                    );
+                    ancestors.pop();
+                }
+                Ok(_) => {
+                    out.symlink_entries
+                        .push((labelled_rel, format!("special:{target_str}")));
+                    out.uncacheable = true;
+                }
+                Err(_) => {
+                    out.symlink_entries
+                        .push((labelled_rel, format!("unresolved:{target_str}")));
+                    out.uncacheable = true;
+                }
+            }
+        } else if ft.is_dir() {
+            if is_skipped_venv_dir_name(&name, editable_mode) {
+                continue;
+            }
+            let pushed = match fs::canonicalize(&path) {
+                Ok(canon) => {
+                    ancestors.push(canon);
+                    true
+                }
+                Err(_) => {
+                    out.uncacheable = true;
+                    false
+                }
+            };
+            collect_venv_tree_recursive(
+                root,
+                &path,
+                label_prefix,
+                editable_mode,
+                ancestors,
+                followed_symlinks,
+                out,
+            );
+            if pushed {
+                ancestors.pop();
+            }
+        } else if ft.is_file() {
+            let include = if editable_mode {
+                is_editable_target_file(&path)
+            } else {
+                !is_skipped_venv_file(&path)
+            };
+            if include {
+                out.files.push((labelled_rel, path.clone()));
+                record_special_meta(&path, out);
+            }
+        }
+    }
+}
+
+/// Fast, deterministic digest of installed `site-packages` distributions, `.pth`/`.egg-link`
+/// files, `*.dist-info/{METADATA,RECORD,direct_url.json}`, and external editable install targets
+/// under `venv_dir` for invalidating Python worker pass-cache fingerprints.
+pub fn hash_python_venv_site_packages_digest(
+    venv_dir: Option<&Path>,
+    project_root: Option<&Path>,
+    excluded_roots: &[PathBuf],
+) -> PythonVenvSitePackagesDigest {
+    let Some(venv) = venv_dir else {
+        return PythonVenvSitePackagesDigest::default();
+    };
+    match fs::symlink_metadata(venv) {
+        Ok(lmeta) if lmeta.file_type().is_symlink() => {
+            if !fs::metadata(venv).is_ok_and(|m| m.is_dir()) {
+                return PythonVenvSitePackagesDigest {
+                    digest: "venv:broken".to_string(),
+                    uncacheable: true,
+                };
+            }
+        }
+        Ok(lmeta) if lmeta.is_dir() => {}
+        Ok(_) => {
+            return PythonVenvSitePackagesDigest {
+                digest: "venv:nondir".to_string(),
+                uncacheable: true,
+            };
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return PythonVenvSitePackagesDigest::default();
+        }
+        Err(_) => {
+            return PythonVenvSitePackagesDigest {
+                digest: "venv:unreadable".to_string(),
+                uncacheable: true,
+            };
+        }
+    }
+
+    let mut out = VenvWalkOutput::default();
+    let cfg_path = venv.join("pyvenv.cfg");
+    match fs::symlink_metadata(&cfg_path) {
+        Ok(lmeta) if lmeta.file_type().is_symlink() => {
+            let target_str = fs::read_link(&cfg_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+            if fs::metadata(&cfg_path).is_ok_and(|m| m.is_file()) {
+                out.symlink_entries
+                    .push(("pyvenv.cfg".to_string(), format!("file:{target_str}")));
+                out.files.push(("pyvenv.cfg".to_string(), cfg_path));
+            } else {
+                out.symlink_entries
+                    .push(("pyvenv.cfg".to_string(), format!("unresolved:{target_str}")));
+                out.uncacheable = true;
+            }
+        }
+        Ok(lmeta) if lmeta.is_file() => {
+            out.files.push(("pyvenv.cfg".to_string(), cfg_path));
+        }
+        Ok(_) => out.uncacheable = true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => out.uncacheable = true,
+    }
+
+    let mut sp_candidates: Vec<PathBuf> = Vec::new();
+    for sp_name in ["site-packages", "dist-packages"] {
+        sp_candidates.push(venv.join(sp_name));
+    }
+    for lib_name in ["lib", "lib64", "Lib"] {
+        let lib_dir = venv.join(lib_name);
+        for sp_name in ["site-packages", "dist-packages"] {
+            sp_candidates.push(lib_dir.join(sp_name));
+        }
+        match fs::symlink_metadata(&lib_dir) {
+            Ok(_) => match fs::read_dir(&lib_dir) {
+                Ok(rd) => {
+                    for entry in rd {
+                        let Ok(entry) = entry else {
+                            out.uncacheable = true;
+                            continue;
+                        };
+                        let fname = entry.file_name();
+                        let fname_str = fname.to_string_lossy();
+                        if fname_str.starts_with("python") || fname_str.starts_with("pypy") {
+                            for sp_name in ["site-packages", "dist-packages"] {
+                                sp_candidates.push(entry.path().join(sp_name));
+                            }
+                        }
+                    }
+                }
+                Err(_) => out.uncacheable = true,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => out.uncacheable = true,
+        }
+    }
+
+    let mut seen_sp: HashSet<PathBuf> = HashSet::new();
+    let mut sp_roots: Vec<PathBuf> = Vec::new();
+    for cand in sp_candidates {
+        let lmeta = match fs::symlink_metadata(&cand) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                out.uncacheable = true;
+                continue;
+            }
+        };
+        if lmeta.file_type().is_symlink() {
+            let target_str = fs::read_link(&cand)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+            if !fs::metadata(&cand).is_ok_and(|m| m.is_dir()) {
+                out.symlink_entries.push((
+                    format!("sp_root:{}", cand.to_string_lossy()),
+                    format!("unresolved:{target_str}"),
+                ));
+                out.uncacheable = true;
+                continue;
+            }
+            out.symlink_entries.push((
+                format!("sp_root:{}", cand.to_string_lossy()),
+                format!("dir:{target_str}"),
+            ));
+        } else if !lmeta.is_dir() {
+            out.uncacheable = true;
+            continue;
+        }
+        match fs::canonicalize(&cand) {
+            Ok(canon) if seen_sp.insert(canon.clone()) => sp_roots.push(canon),
+            Ok(_) => {}
+            Err(_) => out.uncacheable = true,
+        }
+    }
+    sp_roots.sort();
+
+    if sp_roots.is_empty() && out.files.is_empty() && out.symlink_entries.is_empty() && !out.uncacheable {
+        return PythonVenvSitePackagesDigest::default();
+    }
+
+    let mut sp_root_for_meta: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (idx, sp_root) in sp_roots.iter().enumerate() {
+        let before_pth = out.pth_files.len();
+        let before_egg = out.egg_link_files.len();
+        let mut ancestors = vec![sp_root.clone()];
+        let mut followed = 0usize;
+        collect_venv_tree_recursive(
+            sp_root,
+            sp_root,
+            &format!("sp:{idx}:"),
+            false,
+            &mut ancestors,
+            &mut followed,
+            &mut out,
+        );
+        for p in &out.pth_files[before_pth..] {
+            sp_root_for_meta.push((sp_root.clone(), p.clone()));
+        }
+        for p in &out.egg_link_files[before_egg..] {
+            sp_root_for_meta.push((sp_root.clone(), p.clone()));
+        }
+    }
+
+    // Collect editable install targets from `.pth`, `.egg-link`, and `*.dist-info/direct_url.json`.
+    let mut raw_editable_targets: Vec<PathBuf> = Vec::new();
+    for (sp_root, pth_path) in &sp_root_for_meta {
+        let Ok(text) = fs::read_to_string(pth_path) else {
+            continue;
+        };
+        let is_egg_link = pth_path.extension().and_then(|e| e.to_str()) == Some("egg-link");
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if !is_egg_link && (trimmed.starts_with("import ") || trimmed.starts_with("import\t")) {
+                continue;
+            }
+            let p = Path::new(trimmed);
+            raw_editable_targets.push(if p.is_relative() {
+                sp_root.join(p)
+            } else {
+                p.to_path_buf()
+            });
+            if is_egg_link {
+                break;
+            }
+        }
+    }
+    for direct_url_path in &out.direct_url_files {
+        let Ok(text) = fs::read_to_string(direct_url_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let is_editable = val
+            .get("dir_info")
+            .and_then(|d| d.get("editable"))
+            .and_then(|e| e.as_bool())
+            .unwrap_or(false);
+        if is_editable {
+            if let Some(url_str) = val.get("url").and_then(|u| u.as_str()) {
+                if let Some(path) = decode_file_url_path(url_str) {
+                    raw_editable_targets.push(path);
+                }
+            }
+        }
+    }
+
+    let proj_canon = project_root.and_then(|p| fs::canonicalize(p).ok());
+    let mut covered_roots: Vec<PathBuf> = Vec::new();
+    if let Some(ref p) = proj_canon {
+        covered_roots.push(p.clone());
+    }
+    covered_roots.extend(sp_roots.iter().cloned());
+    for ex in excluded_roots {
+        if let Ok(c) = fs::canonicalize(ex) {
+            if !covered_roots.contains(&c) {
+                covered_roots.push(c);
+            }
+        }
+    }
+
+    let mut seen_editable_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut editable_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_editable_files: HashSet<PathBuf> = HashSet::new();
+    let mut editable_files: Vec<(String, PathBuf)> = Vec::new();
+
+    for target in raw_editable_targets {
+        let lmeta = match fs::symlink_metadata(&target) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                out.uncacheable = true;
+                continue;
+            }
+        };
+        if lmeta.file_type().is_symlink() {
+            let target_str = fs::read_link(&target)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+            let label = format!("ed_link:{}", target.to_string_lossy());
+            match fs::metadata(&target) {
+                Ok(rm) if rm.is_dir() => match fs::canonicalize(&target) {
+                    Ok(canon) => {
+                        if covered_roots
+                            .iter()
+                            .all(|r| &canon != r && !canon.starts_with(r))
+                            && seen_editable_dirs.insert(canon.clone())
+                        {
+                            out.symlink_entries.push((label, format!("dir:{target_str}")));
+                            editable_dirs.push(canon);
+                        }
+                    }
+                    Err(_) => {
+                        out.symlink_entries
+                            .push((label, format!("unresolved:{target_str}")));
+                        out.uncacheable = true;
+                    }
+                },
+                Ok(rm) if rm.is_file() => match fs::canonicalize(&target) {
+                    Ok(canon) => {
+                        if covered_roots
+                            .iter()
+                            .all(|r| &canon != r && !canon.starts_with(r))
+                            && seen_editable_files.insert(canon.clone())
+                        {
+                            out.symlink_entries
+                                .push((label.clone(), format!("file:{target_str}")));
+                            editable_files.push((label, canon));
+                        }
+                    }
+                    Err(_) => out.uncacheable = true,
+                },
+                _ => {
+                    out.symlink_entries
+                        .push((label, format!("unresolved:{target_str}")));
+                    out.uncacheable = true;
+                }
+            }
+        } else if lmeta.is_dir() {
+            match fs::canonicalize(&target) {
+                Ok(canon) => {
+                    if covered_roots
+                        .iter()
+                        .all(|r| &canon != r && !canon.starts_with(r))
+                        && seen_editable_dirs.insert(canon.clone())
+                    {
+                        editable_dirs.push(canon);
+                    }
+                }
+                Err(_) => out.uncacheable = true,
+            }
+        } else if lmeta.is_file() {
+            match fs::canonicalize(&target) {
+                Ok(canon) => {
+                    if covered_roots
+                        .iter()
+                        .all(|r| &canon != r && !canon.starts_with(r))
+                        && seen_editable_files.insert(canon.clone())
+                    {
+                        editable_files.push((
+                            format!("ed_file:{}", target.to_string_lossy()),
+                            canon,
+                        ));
+                    }
+                }
+                Err(_) => out.uncacheable = true,
+            }
+        }
+    }
+
+    editable_dirs.sort();
+    for (idx, ed_root) in editable_dirs.iter().enumerate() {
+        let mut ancestors = vec![ed_root.clone()];
+        let mut followed = 0usize;
+        collect_venv_tree_recursive(
+            ed_root,
+            ed_root,
+            &format!("ed:{idx}:"),
+            true,
+            &mut ancestors,
+            &mut followed,
+            &mut out,
+        );
+    }
+    out.files.extend(editable_files);
+
+    let mut files = out.files;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.dedup_by(|a, b| a.0 == b.0);
+
+    let mut symlink_entries = out.symlink_entries;
+    symlink_entries.sort();
+    symlink_entries.dedup();
+
+    let hashed_files: Vec<(String, Option<[u8; 32]>)> = files
+        .into_par_iter()
+        .map(|(label, path)| match hash_file_sha256_racy_clean(&path) {
+            Ok(d) => (label, Some(d)),
+            Err(_) => (label, None),
+        })
+        .collect();
+
+    let mut uncacheable = out.uncacheable;
+    let mut hasher = Sha256::new();
+    hasher.update(b"rewind-py-venv-v1\0");
+    for sp in &sp_roots {
+        hasher.update(b"sp_root\0");
+        hasher.update(sp.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+    }
+    for ed in &editable_dirs {
+        hasher.update(b"ed_root\0");
+        hasher.update(ed.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+    }
+    for (label, digest_opt) in hashed_files {
+        hasher.update(b"f\0");
+        hasher.update(label.as_bytes());
+        hasher.update(b"\0");
+        if let Some(d) = digest_opt {
+            hasher.update(b"1:");
+            hasher.update(d);
+        } else {
+            uncacheable = true;
+            hasher.update(b"0:unreadable");
+        }
+        hasher.update(b"\0");
+    }
+    for (label, info) in symlink_entries {
+        hasher.update(b"s\0");
+        hasher.update(label.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(info.as_bytes());
+        hasher.update(b"\0");
+    }
+    if uncacheable {
+        hasher.update(b"uncacheable\0");
+    }
+
+    PythonVenvSitePackagesDigest {
+        digest: format!("sha256:{}", hex::encode(hasher.finalize())),
+        uncacheable,
+    }
 }
 
 #[cfg(test)]
@@ -2919,5 +3679,184 @@ mod tests {
         fs::write(&custom_rewind_path, "-cp \"a.jar\" -Dfoo=\"baz\"\n").unwrap();
         let h_multi_2 = hash_with(&custom_rewind_arg);
         assert_ne!(h_multi_1, h_multi_2);
+    }
+
+    #[test]
+    fn s_rust_02_hash_jvm_inputs_hashes_javaagent_jar_and_marks_missing_uncacheable() {
+        let dir = tempdir().unwrap();
+        let agent = dir.path().join("agent.jar");
+        let classes = dir.path().join("classes");
+        fs::create_dir_all(&classes).unwrap();
+        fs::write(&agent, b"PK\x03\x04agent").unwrap();
+        fs::write(classes.join("App.class"), b"\xCA\xFE\xBA\xBE").unwrap();
+
+        let extra_agent = dir.path().join("extra-agent.jar");
+        fs::write(&extra_agent, b"PK\x03\x04extra-v1").unwrap();
+
+        let hash_with = |args: &[String]| {
+            hash_jvm_inputs_with_config(
+                &agent,
+                std::slice::from_ref(&classes),
+                "21.0.5",
+                "App#test",
+                1000,
+                30_000,
+                args,
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+            )
+            .unwrap()
+        };
+
+        let arg_with_opts = vec![format!("-javaagent:{}=mode=fast,k=v", extra_agent.display())];
+        let h1 = hash_with(&arg_with_opts);
+        assert!(!is_uncacheable_inputs_hash(&h1));
+
+        // Mutating the additional -javaagent JAR bytes invalidates inputs_hash even with =opts.
+        fs::write(&extra_agent, b"PK\x03\x04extra-v2").unwrap();
+        let h2 = hash_with(&arg_with_opts);
+        assert!(!is_uncacheable_inputs_hash(&h2));
+        assert_ne!(h1, h2);
+
+        // Changing options suffix also changes inputs_hash.
+        let arg_diff_opts = vec![format!("-javaagent:{}=mode=slow,k=v", extra_agent.display())];
+        let h3 = hash_with(&arg_diff_opts);
+        assert_ne!(h2, h3);
+
+        // Missing or directory or empty -javaagent JAR marks uncacheable.
+        let missing = vec![format!(
+            "-javaagent:{}=opt=1",
+            dir.path().join("missing-agent.jar").display()
+        )];
+        assert!(is_uncacheable_inputs_hash(&hash_with(&missing)));
+        assert!(is_uncacheable_inputs_hash(&hash_with(&[format!(
+            "-javaagent:{}",
+            classes.display()
+        )])));
+        assert!(is_uncacheable_inputs_hash(&hash_with(&["-javaagent:=opt".to_string()])));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let link_agent = dir.path().join("linked-agent.jar");
+            symlink(&extra_agent, &link_agent).unwrap();
+            let link_args = vec![format!("-javaagent:{}=opt", link_agent.display())];
+            let hl1 = hash_with(&link_args);
+            assert!(!is_uncacheable_inputs_hash(&hl1));
+            fs::write(&extra_agent, b"PK\x03\x04extra-v3").unwrap();
+            let hl2 = hash_with(&link_args);
+            assert_ne!(hl1, hl2);
+
+            let broken = dir.path().join("broken-agent.jar");
+            symlink(dir.path().join("nope.jar"), &broken).unwrap();
+            assert!(is_uncacheable_inputs_hash(&hash_with(&[format!(
+                "-javaagent:{}",
+                broken.display()
+            )])));
+
+            let locked = dir.path().join("locked-agent.jar");
+            fs::write(&locked, b"PK\x03\x04locked").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&locked).is_err() {
+                assert!(is_uncacheable_inputs_hash(&hash_with(&[format!(
+                    "-javaagent:{}",
+                    locked.display()
+                )])));
+            }
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    #[test]
+    fn s_rust_01_hash_python_venv_site_packages_digest_tracks_dist_pth_editable_and_exts() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let venv = proj.join(".venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let dist_info = sp.join("demo_pkg-1.0.0.dist-info");
+        let pkg_dir = sp.join("demo_pkg");
+        let editable_src = dir.path().join("editable_dep/src/edpkg");
+
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&dist_info).unwrap();
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::create_dir_all(&editable_src).unwrap();
+
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(dist_info.join("METADATA"), "Name: demo-pkg\nVersion: 1.0.0\n").unwrap();
+        fs::write(dist_info.join("RECORD"), "demo_pkg/__init__.py,sha256=abc,10\n").unwrap();
+        fs::write(
+            dist_info.join("direct_url.json"),
+            format!(
+                "{{\"dir_info\": {{\"editable\": true}}, \"url\": \"file://{}\"}}",
+                dir.path().join("editable_dep").display()
+            ),
+        )
+        .unwrap();
+        fs::write(pkg_dir.join("__init__.py"), "VAL = 1\n").unwrap();
+        fs::write(pkg_dir.join("_native.so"), b"ELF-v1").unwrap();
+        fs::write(editable_src.join("__init__.py"), "ED = 1\n").unwrap();
+
+        let pth_target = dir.path().join("pth_dep");
+        fs::create_dir_all(&pth_target).unwrap();
+        fs::write(pth_target.join("helper.py"), "H = 1\n").unwrap();
+        fs::write(
+            sp.join("custom.pth"),
+            format!("# comment\n{}\n", pth_target.display()),
+        )
+        .unwrap();
+
+        let d1 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        assert!(!d1.uncacheable);
+        assert!(!d1.digest.is_empty());
+        assert_eq!(
+            d1,
+            hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[])
+        );
+
+        // Runtime __pycache__/.pyc generation must NOT perturb the digest.
+        fs::create_dir_all(pkg_dir.join("__pycache__")).unwrap();
+        fs::write(pkg_dir.join("__pycache__/__init__.cpython-312.pyc"), b"pyc1").unwrap();
+        assert_eq!(
+            d1,
+            hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[])
+        );
+
+        // Mutating METADATA, RECORD, .py, .so, .pth, and editable targets each change the digest.
+        fs::write(dist_info.join("METADATA"), "Name: demo-pkg\nVersion: 2.0.0\n").unwrap();
+        let d2 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        assert_ne!(d1, d2);
+
+        fs::write(dist_info.join("RECORD"), "demo_pkg/__init__.py,sha256=def,10\n").unwrap();
+        let d3 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        assert_ne!(d2, d3);
+
+        // Same-length rapid mutation of installed .py and .so must still invalidate.
+        fs::write(pkg_dir.join("__init__.py"), "VAL = 2\n").unwrap();
+        let d4 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        assert_ne!(d3, d4);
+
+        fs::write(pkg_dir.join("_native.so"), b"ELF-v2").unwrap();
+        let d5 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        assert_ne!(d4, d5);
+
+        fs::write(editable_src.join("__init__.py"), "ED = 2\n").unwrap();
+        let d6 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        assert_ne!(d5, d6);
+
+        fs::write(pth_target.join("helper.py"), "H = 2\n").unwrap();
+        let d7 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        assert_ne!(d6, d7);
+
+        // Broken symlink inside site-packages marks uncacheable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(dir.path().join("nonexistent.py"), sp.join("broken.py")).unwrap();
+            let d_broken = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+            assert!(d_broken.uncacheable);
+        }
     }
 }

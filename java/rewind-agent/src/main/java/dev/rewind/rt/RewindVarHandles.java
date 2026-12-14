@@ -853,6 +853,10 @@ public final class RewindVarHandles {
         return !methodName.endsWith("Opaque") && !methodName.startsWith("weakCompareAndSet");
     }
 
+    private static boolean isOpaqueReadModeName(String methodName) {
+        return "getOpaque".equals(methodName);
+    }
+
     public static void varHandleRecordWrite(
             Object vh, Object c0, Object c1, Object oldVal, Object newVal, String methodName,
             boolean establishHb, String sourceFile, int line) {
@@ -913,7 +917,8 @@ public final class RewindVarHandles {
                     if (c0 instanceof ByteBuffer) {
                         checkTarget = r.target;
                     }
-                    boolean allowStale = r.stale && actualVal != RewindScheduler.UNKNOWN_OLD_VALUE;
+                    boolean allowStale = r.stale && !isOpaqueReadModeName(opName)
+                            && actualVal != RewindScheduler.UNKNOWN_OLD_VALUE;
                     res = sched.maybeStaleWeakRead(
                             r.target, r.fieldId, r.descriptor, actualVal, opName, establishHb,
                             RewindHooks.resolveLoc(sourceFile, line), allowStale, isPlain, r.byteOrder,

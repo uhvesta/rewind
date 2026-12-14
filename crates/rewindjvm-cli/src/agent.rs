@@ -432,6 +432,32 @@ pub(crate) fn resolve_jvm_argfile_token_against_base(arg: &str, base_dir: &Path)
     }
 }
 
+/// Resolve relative `@argfile` and `-javaagent:<jar>[=opts]` JVM argument tokens against
+/// `base_dir` so downstream hashing and worker launch inspect the exact same files regardless of
+/// CLI working directory.
+pub(crate) fn resolve_jvm_input_token_against_base(arg: &str, base_dir: &Path) -> String {
+    if arg.starts_with('@') {
+        return resolve_jvm_argfile_token_against_base(arg, base_dir);
+    }
+    if let Some(rest) = arg.strip_prefix("-javaagent:") {
+        let (jar_str, opts_suffix) = match rest.split_once('=') {
+            Some((jar, opts)) => (jar, Some(opts)),
+            None => (rest, None),
+        };
+        if !jar_str.is_empty() {
+            let jar_path = Path::new(jar_str);
+            if jar_path.is_relative() {
+                let abs = lexical_absolutize_against(base_dir, jar_path);
+                return match opts_suffix {
+                    Some(opts) => format!("-javaagent:{}={opts}", abs.display()),
+                    None => format!("-javaagent:{}", abs.display()),
+                };
+            }
+        }
+    }
+    arg.to_string()
+}
+
 fn finalize_classpath_entries(entries: Vec<PathBuf>, agent_jar: &Path) -> (Vec<PathBuf>, String) {
     let agent_canon = fs_canon(agent_jar);
     let mut full_cp_entries = entries.clone();
@@ -949,7 +975,7 @@ pub(crate) fn resolve_launch(
                 continue;
             }
         }
-        sanitized_jvm_args.push(resolve_jvm_argfile_token_against_base(
+        sanitized_jvm_args.push(resolve_jvm_input_token_against_base(
             arg,
             &effective_work_dir,
         ));
@@ -983,7 +1009,7 @@ pub(crate) fn resolve_launch(
             continue;
         }
         if !arg.starts_with("-P") {
-            let resolved = resolve_jvm_argfile_token_against_base(arg, &effective_work_dir);
+            let resolved = resolve_jvm_input_token_against_base(arg, &effective_work_dir);
             if !meta.jvm_args.contains(&resolved) {
                 meta.jvm_args.push(resolved);
             }
@@ -1165,7 +1191,11 @@ pub fn discover_launch_at(
             .unwrap_or_else(find_java_executable)?,
     };
     let java_version = query_java_version(&java_exe)?;
-    let work_dir = meta.working_dir.unwrap_or(root);
+    let work_dir = meta
+        .working_dir
+        .as_deref()
+        .map(|wd| lexical_absolutize_against(&root, wd))
+        .unwrap_or(root);
     Ok(DiscoveredJvmEnv {
         java_exe,
         java_version,
@@ -2482,5 +2512,30 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
         );
         assert_eq!(resolve_jvm_argfile_token_against_base("-Xmx512m", &sub), "-Xmx512m");
         assert_eq!(resolve_jvm_argfile_token_against_base("@", &sub), "@");
+    }
+
+    #[test]
+    fn s_rust_02_resolve_jvm_input_token_resolves_relative_javaagent_preserving_opts() {
+        let dir = TestTempDir::new("s-rust-02-javaagent-token");
+        let sub = dir.path().join("subproject");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        assert_eq!(
+            resolve_jvm_input_token_against_base("-javaagent:agents/custom.jar=k=v,a=b/c", &sub),
+            format!("-javaagent:{}=k=v,a=b/c", sub.join("agents/custom.jar").display())
+        );
+        assert_eq!(
+            resolve_jvm_input_token_against_base("-javaagent:agents/plain.jar", &sub),
+            format!("-javaagent:{}", sub.join("agents/plain.jar").display())
+        );
+        let abs_agent = format!("-javaagent:{}=opt", dir.path().join("abs.jar").display());
+        assert_eq!(
+            resolve_jvm_input_token_against_base(&abs_agent, &sub),
+            abs_agent
+        );
+        assert_eq!(
+            resolve_jvm_input_token_against_base("-javaagent:=opt", &sub),
+            "-javaagent:=opt"
+        );
     }
 }

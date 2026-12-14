@@ -9994,11 +9994,40 @@ fn verify_build_causal_proof(
     Ok(out)
 }
 
+fn validate_build_deterministic_evidence(
+    evidence: &BuildCausalEvidence,
+) -> std::result::Result<(), String> {
+    if evidence.fail_order.is_empty() || evidence.fail_order.iter().any(|t| t.trim().is_empty()) {
+        return Err(
+            "Build verification is inconclusive: buildEvidence.failOrder is missing or empty."
+                .to_string(),
+        );
+    }
+    if !evidence.second_fail_order.is_empty()
+        && evidence.second_fail_order.iter().any(|t| t.trim().is_empty())
+    {
+        return Err(
+            "Build verification is inconclusive: buildEvidence.secondFailOrder contains an empty task."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn verify_build_deterministic_proof(
     proof: &CausalProof,
     evidence: &BuildCausalEvidence,
     build_eval_opt: Option<&mut dyn FnMut(&[String]) -> Result<TaskOrderEval>>,
 ) -> Result<CausalProof> {
+    if let Err(reason) = validate_build_deterministic_evidence(evidence) {
+        return Ok(build_verify_inconclusive(
+            proof,
+            "inconsistent_build_evidence",
+            reason,
+            0,
+        ));
+    }
+
     let output_files: Vec<String> = evidence
         .pass_output_hashes
         .keys()
@@ -17259,5 +17288,84 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
             verified_causal_no_excerpt.cause_kind,
             "verification_unexpected_failure"
         );
+    }
+
+    #[test]
+    fn s_rust_04_verify_build_deterministic_proof_rejects_empty_fail_order() {
+        use std::sync::atomic::AtomicUsize;
+
+        let make_det_proof = |verdict: ProofVerdict, cause_kind: &str, fail_order: Vec<String>, second_fail_order: Vec<String>| CausalProof {
+            schema_version: PROOF_SCHEMA_VERSION.to_string(),
+            verdict,
+            cause_kind: cause_kind.to_string(),
+            common_prefix_steps: 0,
+            minimal_diff_size: 0,
+            pivot: None,
+            flipped_order: None,
+            minimal_events_diff: Vec::new(),
+            pass_twin: None,
+            fail_twin: None,
+            necessity_proven: true,
+            sufficiency_proven: true,
+            verification: ProofVerification::default(),
+            explanation: "deterministic build failure".to_string(),
+            original_run_id: None,
+            target: Some(":a :b".to_string()),
+            seed: None,
+            factor: None,
+            build_evidence: Some(BuildCausalEvidence {
+                project_dir: ".".to_string(),
+                tasks: vec![":a".to_string(), ":b".to_string()],
+                swapped_pair: (String::new(), String::new()),
+                pass_order: Vec::new(),
+                fail_order,
+                second_fail_order,
+                pass_output_hashes: BTreeMap::new(),
+                fail_output_hashes: BTreeMap::new(),
+                divergent_output_paths: Vec::new(),
+                kotlin_fix: String::new(),
+                groovy_fix: String::new(),
+                inputs_fix: String::new(),
+                failure_excerpt: Some("Task :a FAILED".to_string()),
+                configuration_cache_enabled: None,
+                ..Default::default()
+            }),
+            probes_executed: 2,
+            outcome_breakdown: OutcomeBreakdown::default(),
+            snapshot_stats: None,
+            replay_target: None,
+            replay_config: None,
+            signature_matched: None,
+        };
+
+        for (verdict, cause_kind, fail_order, second_fail_order) in [
+            (ProofVerdict::ProvenDeterministic, "deterministic_build_failure", Vec::new(), Vec::new()),
+            (ProofVerdict::Fixed, "fixed", Vec::new(), Vec::new()),
+            (ProofVerdict::Inconclusive, "still_failing", Vec::new(), Vec::new()),
+            (ProofVerdict::ProvenDeterministic, "deterministic_build_failure", vec!["".to_string()], Vec::new()),
+            (ProofVerdict::ProvenDeterministic, "deterministic_build_failure", vec![":a".to_string()], vec!["  ".to_string()]),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_ref = Arc::clone(&calls);
+            let mut witness_eval = move |_order: &[String]| {
+                calls_ref.fetch_add(1, Ordering::Relaxed);
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            };
+            let out = verify_proof(
+                None,
+                None,
+                &make_det_proof(verdict, cause_kind, fail_order, second_fail_order),
+                Some(&mut witness_eval),
+            )
+            .unwrap();
+            assert_eq!(out.verdict, ProofVerdict::Inconclusive);
+            assert_eq!(out.cause_kind, "inconsistent_build_evidence");
+            assert_eq!(out.probes_executed, 0);
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
     }
 }

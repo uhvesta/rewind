@@ -3107,7 +3107,7 @@ def _collect_without_pytest_class_methods(
         if base is object:
             continue
         for m_name, m_val in vars(base).items():
-            if not m_name.startswith("test_") or m_name in seen:
+            if not m_name.startswith("test") or m_name in seen:
                 continue
             seen.add(m_name)
             unwrapped = (
@@ -3299,7 +3299,7 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
                     continue
                 if getattr(attr_val, "__test__", True) is False:
                     continue
-                if attr_name.startswith("test_") and callable(attr_val) and not isinstance(attr_val, type):
+                if attr_name.startswith("test") and callable(attr_val) and not isinstance(attr_val, type):
                     item_target = f"{parts[0]}::{attr_name}"
                     wrapped = _wrap_without_pytest_callable(
                         attr_val,

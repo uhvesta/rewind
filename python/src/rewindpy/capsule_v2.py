@@ -1337,6 +1337,14 @@ def _sample_live_threads() -> list[SampledThread]:
     return sampled
 
 
+def _unlink_quietly(path: str | Path) -> None:
+    with _orig.suspend_blockbuster():
+        try:
+            _orig.orig_os_unlink(str(path))
+        except OSError:
+            pass
+
+
 def _resolve_active_scheduler_wall_epoch_ns() -> int | None:
     try:
         from .scheduler import get_active_scheduler
@@ -1397,6 +1405,9 @@ class CapsuleV2Recorder:
         self._freezing_tid: int | None = None
         self._freeze_epoch: int = 0
         self._session_failed_paths: set[str] = set()
+        self._publishing_active: bool = False
+        self._pending_publications: list[tuple[int, Path, Path]] = []
+        self._pending_failed_paths: set[str] = set()
         self._rootpath: str | None = None
 
     @property
@@ -1793,6 +1804,50 @@ class CapsuleV2Recorder:
         assert result_capsule is not None
         return result_capsule
 
+    def _enqueue_pending_publication_locked(
+        self, freeze_epoch: int, dest: Path, tmp: Path
+    ) -> None:
+        dest_key = str(dest)
+        kept: list[tuple[int, Path, Path]] = []
+        superseded_tmps: list[Path] = []
+        for entry_epoch, entry_dest, entry_tmp in self._pending_publications:
+            if str(entry_dest) == dest_key:
+                superseded_tmps.append(entry_tmp)
+            else:
+                kept.append((entry_epoch, entry_dest, entry_tmp))
+        kept.append((freeze_epoch, dest, tmp))
+        self._pending_publications = kept
+        self._pending_failed_paths.add(dest_key)
+        for old_tmp in superseded_tmps:
+            _unlink_quietly(old_tmp)
+
+    def _drain_pending_publications_locked(self) -> set[str]:
+        published_dests: set[str] = set()
+        while self._pending_publications:
+            _pending_epoch, pending_dest, pending_tmp = self._pending_publications.pop(0)
+            dest_key = str(pending_dest)
+            with _orig.suspend_blockbuster():
+                try:
+                    _orig.orig_os_replace(str(pending_tmp), dest_key)
+                except BaseException:
+                    _unlink_quietly(pending_tmp)
+                    raise
+            published_dests.add(dest_key)
+            with self._lock:
+                self._session_failed_paths.add(dest_key)
+            if not any(str(d) == dest_key for _, d, _ in self._pending_publications):
+                self._pending_failed_paths.discard(dest_key)
+        self._pending_failed_paths.clear()
+        return published_dests
+
+    def _cleanup_pending_on_error_locked(self) -> None:
+        remaining = [ptmp for _, _, ptmp in self._pending_publications]
+        self._pending_publications.clear()
+        self._pending_failed_paths.clear()
+        self._publishing_active = False
+        for ptmp in remaining:
+            _unlink_quietly(ptmp)
+
     def flush_frozen(self, output_path: str | Path | None = None) -> Path | None:
         cur_tid = _orig.orig_get_ident()
         with self._lock:
@@ -1822,35 +1877,39 @@ class CapsuleV2Recorder:
             with self._lock:
                 still_valid = self._freeze_epoch == freeze_epoch and self._frozen
             if not still_valid:
+                _unlink_quietly(tmp)
+                return None
+            if self._publishing_active:
+                self._enqueue_pending_publication_locked(freeze_epoch, dest, tmp)
+                return dest
+            self._publishing_active = True
+            published_dests: set[str] = set()
+            try:
                 with _orig.suspend_blockbuster():
                     try:
-                        _orig.orig_os_unlink(str(tmp))
-                    except OSError:
-                        pass
-                return None
-            with _orig.suspend_blockbuster():
-                try:
-                    _orig.orig_os_replace(str(tmp), str(dest))
-                except BaseException:
-                    try:
-                        _orig.orig_os_unlink(str(tmp))
-                    except OSError:
-                        pass
-                    raise
+                        _orig.orig_os_replace(str(tmp), str(dest))
+                    except BaseException:
+                        _unlink_quietly(tmp)
+                        raise
+                published_dests = self._drain_pending_publications_locked()
+            except BaseException:
+                self._cleanup_pending_on_error_locked()
+                raise
+            finally:
+                self._publishing_active = False
+
             should_cleanup_dest = False
             with self._lock:
                 if self._freeze_epoch == freeze_epoch and self._frozen:
                     self._session_failed_paths.add(str(dest))
                     return dest
                 should_cleanup_dest = (
-                    not self._frozen and str(dest) not in self._session_failed_paths
+                    str(dest) not in self._session_failed_paths
+                    and str(dest) not in published_dests
+                    and (not self._frozen or self._freeze_epoch != freeze_epoch)
                 )
             if should_cleanup_dest:
-                with _orig.suspend_blockbuster():
-                    try:
-                        _orig.orig_os_unlink(str(dest))
-                    except OSError:
-                        pass
+                _unlink_quietly(dest)
             return None
 
     def reset_on_pass(
@@ -1875,7 +1934,10 @@ class CapsuleV2Recorder:
                 if stale_path is None:
                     return False
                 stale_str = str(stale_path)
-                if stale_str in self._session_failed_paths:
+                if (
+                    stale_str in self._session_failed_paths
+                    or stale_str in self._pending_failed_paths
+                ):
                     return False
                 reset_epoch = self._freeze_epoch
             with self._lock:
@@ -1883,14 +1945,32 @@ class CapsuleV2Recorder:
                     self._freeze_epoch != reset_epoch
                     or self._frozen
                     or stale_str in self._session_failed_paths
+                    or stale_str in self._pending_failed_paths
                 ):
                     return False
-            with _orig.suspend_blockbuster():
-                try:
-                    _orig.orig_os_unlink(stale_str)
-                    return True
-                except FileNotFoundError:
-                    return False
+            if self._publishing_active:
+                with _orig.suspend_blockbuster():
+                    try:
+                        _orig.orig_os_unlink(stale_str)
+                        return True
+                    except FileNotFoundError:
+                        return False
+            self._publishing_active = True
+            deleted = False
+            try:
+                with _orig.suspend_blockbuster():
+                    try:
+                        _orig.orig_os_unlink(stale_str)
+                        deleted = True
+                    except FileNotFoundError:
+                        deleted = False
+                self._drain_pending_publications_locked()
+            except BaseException:
+                self._cleanup_pending_on_error_locked()
+                raise
+            finally:
+                self._publishing_active = False
+            return deleted
 
 
 _ACTIVE_RECORDER_LOCK = _orig.orig_Lock()

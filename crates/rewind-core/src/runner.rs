@@ -1362,6 +1362,17 @@ fn parse_rewind_cp_argfile_path(path: &Path) -> Option<String> {
     Some(cp)
 }
 
+/// Returns `Some(jar_path)` when `arg` is a `-javaagent:<jar>[=opts]` option with a
+/// non-empty JAR path.
+pub fn javaagent_jar_path(arg: &str) -> Option<&Path> {
+    let rest = arg.strip_prefix("-javaagent:")?;
+    let jar_str = rest.split_once('=').map_or(rest, |(jar, _)| jar);
+    if jar_str.is_empty() {
+        return None;
+    }
+    Some(Path::new(jar_str))
+}
+
 /// Returns `Some(path)` when `arg` is a user `@argfile` token (starts with `@`, has a
 /// non-empty path, and does not parse as an internally generated Rewind classpath
 /// `@...rewind-*.args` file).
@@ -1404,7 +1415,7 @@ pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String
     };
     feed("rewind-launch-v1");
     feed(&cmd.program);
-    let resolve_argfile = |raw_path: &Path| -> PathBuf {
+    let resolve_against_cwd = |raw_path: &Path| -> PathBuf {
         if raw_path.is_relative() {
             match cmd.cwd.as_deref().filter(|c| !c.as_os_str().is_empty()) {
                 Some(cwd) => cwd.join(raw_path),
@@ -1417,7 +1428,7 @@ pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String
     let mut expanded_args: Vec<(String, Option<PathBuf>)> = Vec::with_capacity(cmd.args.len());
     for arg in &cmd.args {
         if let Some(raw_path) = arg.strip_prefix('@').filter(|s| !s.is_empty()) {
-            let resolved = resolve_argfile(Path::new(raw_path));
+            let resolved = resolve_against_cwd(Path::new(raw_path));
             if let Some(cp) = parse_rewind_cp_argfile_path(&resolved) {
                 expanded_args.push(("-cp".to_string(), None));
                 expanded_args.push((cp, None));
@@ -1428,6 +1439,7 @@ pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String
             expanded_args.push((arg.clone(), None));
         }
     }
+    let mut uncacheable = false;
     feed(&expanded_args.len().to_string());
     for (a, user_argfile) in &expanded_args {
         feed(a);
@@ -1441,6 +1453,49 @@ pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String
                     Err(_) => feed("argfile-unreadable"),
                 },
                 _ => feed("argfile-missing"),
+            }
+        }
+        if a.starts_with("-javaagent:") {
+            if let Some(raw_jar) = javaagent_jar_path(a) {
+                let resolved_jar = resolve_against_cwd(raw_jar);
+                match fs::symlink_metadata(&resolved_jar) {
+                    Ok(lmeta) => {
+                        if lmeta.file_type().is_symlink() {
+                            let target_str = fs::read_link(&resolved_jar)
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+                            feed("javaagent-symlink");
+                            feed(&target_str);
+                        }
+                        match fs::metadata(&resolved_jar) {
+                            Ok(m) if m.is_file() => match crate::hash::hash_file_sha256(&resolved_jar) {
+                                Ok(digest) => {
+                                    feed("javaagent-sha256");
+                                    feed(&hex::encode(digest));
+                                }
+                                Err(_) => {
+                                    uncacheable = true;
+                                    feed("javaagent-unreadable");
+                                }
+                            },
+                            Ok(_) => {
+                                uncacheable = true;
+                                feed("javaagent-nonfile");
+                            }
+                            Err(_) => {
+                                uncacheable = true;
+                                feed("javaagent-missing");
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        uncacheable = true;
+                        feed("javaagent-missing");
+                    }
+                }
+            } else {
+                uncacheable = true;
+                feed("javaagent-missing");
             }
         }
     }
@@ -1460,7 +1515,15 @@ pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String
     for e in extra {
         feed(e);
     }
-    format!("sha256:{}", hex::encode(h.finalize()))
+    if uncacheable {
+        feed("uncacheable");
+    }
+    let digest = format!("sha256:{}", hex::encode(h.finalize()));
+    if uncacheable {
+        format!("{}{digest}", crate::hash::UNCACHEABLE_INPUTS_HASH_PREFIX)
+    } else {
+        digest
+    }
 }
 
 const DEFAULT_PARENT_EVENTS_CACHE_CAPACITY: usize = 32;
@@ -11217,5 +11280,59 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
         assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
         assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
         assert_eq!(adapter.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn s_rust_02_worker_command_fingerprint_hashes_javaagent_jar_and_marks_missing_uncacheable() {
+        assert_eq!(javaagent_jar_path("-Xmx256m"), None);
+        assert_eq!(javaagent_jar_path("-javaagent:"), None);
+        assert_eq!(javaagent_jar_path("-javaagent:=opts"), None);
+        assert_eq!(
+            javaagent_jar_path("-javaagent:agents/custom.jar=mode=fast,k=v/1"),
+            Some(Path::new("agents/custom.jar"))
+        );
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("sub");
+        let jar = work_dir.join("agents/custom.jar");
+        fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        fs::write(&jar, b"PK\x03\x04agent-v1").unwrap();
+
+        let cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec![
+                "-javaagent:agents/custom.jar=mode=fast".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: Some(work_dir.clone()),
+        };
+
+        let fp1 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&fp1));
+
+        fs::write(&jar, b"PK\x03\x04agent-v2").unwrap();
+        let fp2 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&fp2));
+        assert_ne!(
+            fp1, fp2,
+            "mutating relative -javaagent JAR resolved against cmd.cwd must change fingerprint"
+        );
+
+        fs::remove_file(&jar).unwrap();
+        let fp_missing = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(crate::hash::is_uncacheable_inputs_hash(&fp_missing));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&jar, b"PK\x03\x04agent-locked").unwrap();
+            fs::set_permissions(&jar, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&jar).is_err() {
+                let fp_unreadable = worker_command_fingerprint(&cmd, &["jvm"]);
+                assert!(crate::hash::is_uncacheable_inputs_hash(&fp_unreadable));
+            }
+            let _ = fs::set_permissions(&jar, fs::Permissions::from_mode(0o644));
+        }
     }
 }

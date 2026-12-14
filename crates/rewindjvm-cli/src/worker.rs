@@ -553,9 +553,8 @@ pub(crate) fn is_byte_buddy_agent_jar_name(name: &str) -> bool {
 
 fn has_byte_buddy_agent_arg(jvm_args: &[String]) -> bool {
     jvm_args.iter().any(|arg| {
-        arg.strip_prefix("-javaagent:").is_some_and(|path_str| {
-            Path::new(path_str)
-                .file_name()
+        rewind_core::runner::javaagent_jar_path(arg).is_some_and(|path| {
+            path.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(is_byte_buddy_agent_jar_name)
         })
@@ -733,7 +732,7 @@ impl JvmWorker {
         }
         for jvm_arg in &self.jvm_args {
             if !self.work_dir.as_os_str().is_empty() {
-                args.push(crate::agent::resolve_jvm_argfile_token_against_base(
+                args.push(crate::agent::resolve_jvm_input_token_against_base(
                     jvm_arg,
                     &self.work_dir,
                 ));
@@ -1885,5 +1884,43 @@ mod tests {
             fp1, fp2,
             "mutating resolved @argfile contents must invalidate JvmWorker launch_fingerprint"
         );
+    }
+
+    #[test]
+    fn s_rust_02_jvm_worker_resolves_additional_javaagent_and_tracks_jar_contents() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = crate::agent::tests::TestTempDir::new("worker-extra-javaagent");
+        let work_dir = dir.path().join("subproject");
+        let agent_jar = dir.path().join("rewind-agent-all.jar");
+        let extra_agent = work_dir.join("agents/custom.jar");
+        std::fs::create_dir_all(extra_agent.parent().unwrap()).unwrap();
+        std::fs::write(&agent_jar, b"PK\x03\x04rewind-agent").unwrap();
+        std::fs::write(&extra_agent, b"PK\x03\x04extra-v1").unwrap();
+
+        let mut worker = sample_worker(vec!["-javaagent:agents/custom.jar=mode=1"]);
+        worker.agent_jar = agent_jar;
+        worker.work_dir = work_dir;
+
+        let req = sample_req();
+        let cmd = worker
+            .build_command(&req, dir.path(), &dir.path().join(".worker_config.json"))
+            .unwrap();
+        let expected_token = format!("-javaagent:{}=mode=1", extra_agent.display());
+        assert!(cmd.args.contains(&expected_token), "{:?}", cmd.args);
+
+        let fp1 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+
+        std::fs::write(&extra_agent, b"PK\x03\x04extra-v2").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp2));
+        assert_ne!(
+            fp1, fp2,
+            "mutating additional -javaagent JAR contents must invalidate JvmWorker launch_fingerprint"
+        );
+
+        std::fs::remove_file(&extra_agent).unwrap();
+        let fp_missing = worker.launch_fingerprint(&req);
+        assert!(rewind_core::hash::is_uncacheable_inputs_hash(&fp_missing));
     }
 }

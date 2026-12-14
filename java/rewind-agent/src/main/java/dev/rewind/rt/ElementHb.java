@@ -6,7 +6,9 @@ import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.PriorityQueue;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
@@ -101,6 +103,91 @@ final class ElementHb {
         return null;
     }
 
+    static <E> Iterator<E> wrapBackingIterator(final Iterator<E> it, final ElementHb hb) {
+        return new Iterator<E>() {
+            private E last;
+
+            @Override public boolean hasNext() {
+                return it.hasNext();
+            }
+
+            @Override public E next() {
+                last = it.next();
+                return last;
+            }
+
+            @Override public void remove() {
+                it.remove();
+                hb.drop(last);
+            }
+        };
+    }
+
+    static <E> Iterator<E> snapshotIterator(final Object[] snapshot, final Consumer<Object> removeAction) {
+        return new Iterator<E>() {
+            private int cursor;
+            private int lastRet = -1;
+
+            @Override public boolean hasNext() {
+                return cursor < snapshot.length;
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public E next() {
+                if (cursor >= snapshot.length) {
+                    throw new NoSuchElementException();
+                }
+                lastRet = cursor;
+                return (E) snapshot[cursor++];
+            }
+
+            @Override public void remove() {
+                if (lastRet < 0) {
+                    throw new IllegalStateException();
+                }
+                removeAction.accept(snapshot[lastRet]);
+                lastRet = -1;
+            }
+        };
+    }
+
+    static <E> boolean removeFirstIdentity(Iterable<E> items, Object target) {
+        if (target == null) {
+            return false;
+        }
+        for (Iterator<E> it = items.iterator(); it.hasNext(); ) {
+            if (target == it.next()) {
+                it.remove();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    static <E> void forEachSnapshot(Object[] snapshot, Consumer<? super E> action) {
+        for (Object item : snapshot) {
+            action.accept((E) item);
+        }
+    }
+
+    static String toStringFromSnapshot(Object self, Object[] snapshot) {
+        if (snapshot.length == 0) {
+            return "[]";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append('[');
+        for (int i = 0; i < snapshot.length; i++) {
+            if (i > 0) {
+                sb.append(',').append(' ');
+            }
+            Object e = snapshot[i];
+            sb.append(e == self ? "(this Collection)" : e);
+        }
+        return sb.append(']').toString();
+    }
+
     /**
      * ArrayDeque whose insert/remove primitives carry per-element publication. Covers every path of the
      * deque-backed queues (add/offer/put go through addFirst/addLast, poll/take/remove through pollX or
@@ -173,25 +260,39 @@ final class ElementHb {
             return super.toArray(a);
         }
 
+        @Override public Iterator<E> iterator() {
+            return wrapBackingIterator(super.iterator(), hb);
+        }
+
+        @Override public Iterator<E> descendingIterator() {
+            return wrapBackingIterator(super.descendingIterator(), hb);
+        }
+
         @Override public boolean removeIf(Predicate<? super E> filter) {
             hb.seeAll(this);
-            boolean modified = super.removeIf(filter);
-            hb.retainPresent(this);
-            return modified;
+            try {
+                return super.removeIf(filter);
+            } finally {
+                hb.retainPresent(this);
+            }
         }
 
         @Override public boolean removeAll(Collection<?> c) {
             hb.seeAll(this);
-            boolean modified = super.removeAll(c);
-            hb.retainPresent(this);
-            return modified;
+            try {
+                return super.removeAll(c);
+            } finally {
+                hb.retainPresent(this);
+            }
         }
 
         @Override public boolean retainAll(Collection<?> c) {
             hb.seeAll(this);
-            boolean modified = super.retainAll(c);
-            hb.retainPresent(this);
-            return modified;
+            try {
+                return super.retainAll(c);
+            } finally {
+                hb.retainPresent(this);
+            }
         }
     }
 
@@ -244,45 +345,34 @@ final class ElementHb {
         }
 
         @Override public Iterator<E> iterator() {
-            Iterator<E> it = super.iterator();
-            return new Iterator<E>() {
-                private E last;
-
-                @Override public boolean hasNext() {
-                    return it.hasNext();
-                }
-
-                @Override public E next() {
-                    last = it.next();
-                    return last;
-                }
-
-                @Override public void remove() {
-                    it.remove();
-                    hb.drop(last);
-                }
-            };
+            return wrapBackingIterator(super.iterator(), hb);
         }
 
         @Override public boolean removeIf(Predicate<? super E> filter) {
             hb.seeAll(this);
-            boolean modified = super.removeIf(filter);
-            hb.retainPresent(this);
-            return modified;
+            try {
+                return super.removeIf(filter);
+            } finally {
+                hb.retainPresent(this);
+            }
         }
 
         @Override public boolean removeAll(Collection<?> c) {
             hb.seeAll(this);
-            boolean modified = super.removeAll(c);
-            hb.retainPresent(this);
-            return modified;
+            try {
+                return super.removeAll(c);
+            } finally {
+                hb.retainPresent(this);
+            }
         }
 
         @Override public boolean retainAll(Collection<?> c) {
             hb.seeAll(this);
-            boolean modified = super.retainAll(c);
-            hb.retainPresent(this);
-            return modified;
+            try {
+                return super.retainAll(c);
+            } finally {
+                hb.retainPresent(this);
+            }
         }
     }
 }

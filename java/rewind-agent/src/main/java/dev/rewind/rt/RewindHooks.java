@@ -1672,6 +1672,7 @@ public final class RewindHooks {
                 || "getAcquire".equals(methodName) || "getOpaque".equals(methodName)
                 || "getVolatile".equals(methodName)
                 || "getReference".equals(methodName) || "getStamp".equals(methodName) || "isMarked".equals(methodName)
+                || "byteValue".equals(methodName) || "shortValue".equals(methodName)
                 || "intValue".equals(methodName) || "longValue".equals(methodName)
                 || "floatValue".equals(methodName) || "doubleValue".equals(methodName)) {
             isWrite = false;

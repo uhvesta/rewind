@@ -464,6 +464,11 @@ impl JvmBackend {
             target_bci_wire.as_deref(),
             jdk_major,
         );
+        if !env_info.work_dir.as_os_str().is_empty() {
+            for arg in &mut env_info.jvm_args {
+                *arg = agent::resolve_jvm_input_token_against_base(arg, &env_info.work_dir);
+            }
+        }
 
         let perturbations = checked_perturbations;
         if perturbations.shuffle_classpath {
@@ -737,6 +742,11 @@ impl JvmBackend {
             .or_else(|| worker::parse_java_major_version(&record.runtime_version));
         append_wave2b_jvm_args(&mut jvm_args, &self.extra, None, jdk_major);
         let work_dir = effective_work_dir;
+        if !work_dir.as_os_str().is_empty() {
+            for arg in &mut jvm_args {
+                *arg = agent::resolve_jvm_input_token_against_base(arg, &work_dir);
+            }
+        }
 
         let target_kind = if junit_mode {
             "junit".to_string()
@@ -868,17 +878,25 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
 
     let mut iter = inner.iter().skip(1).peekable();
     while let Some(arg) = iter.next() {
-        if let Some(jar_str) = arg.strip_prefix("-javaagent:") {
-            let jar_path = PathBuf::from(jar_str);
-            let is_byte_buddy = jar_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(worker::is_byte_buddy_agent_jar_name);
-            if is_byte_buddy {
-                // Skip auto-added byte-buddy-agent so replay/fork do not lose or duplicate
-                // the primary Rewind agent JAR (`JvmWorker::build_command` re-adds it on JDK 21+).
-            } else if rec_agent.is_none() {
-                rec_agent = Some(jar_path);
+        if arg.starts_with("-javaagent:") {
+            if let Some(jar_path) =
+                rewind_core::runner::javaagent_jar_path(arg).map(PathBuf::from)
+            {
+                let is_byte_buddy = jar_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(worker::is_byte_buddy_agent_jar_name);
+                if is_byte_buddy {
+                    // Skip auto-added byte-buddy-agent so replay/fork do not lose or duplicate
+                    // the primary Rewind agent JAR (`JvmWorker::build_command` re-adds it on JDK 21+).
+                } else if rec_agent.is_none() {
+                    rec_agent = Some(jar_path);
+                } else {
+                    rec_jvm_args.push(arg.clone());
+                    if saw_classpath_origin {
+                        cli_jvm_args_after_origin.push(arg.clone());
+                    }
+                }
             } else {
                 rec_jvm_args.push(arg.clone());
                 if saw_classpath_origin {
@@ -2727,5 +2745,141 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
             detect_inputs_drift(&resolved1.inputs_hash, mutated.inputs_hash.as_deref().unwrap())
                 .is_some()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s_rust_02_hashes_and_launches_relative_extra_javaagent_against_work_dir() {
+        use crate::agent::tests::{
+            write_executable_java_stub, write_fake_file, EnvVarGuard, TestTempDir,
+        };
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_cli_common::commands::detect_inputs_drift;
+        use rewind_core::runner::RunMode;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env = EnvVarGuard::acquire(&["JAVA_HOME", "REWIND_SKIP_GRADLE_PROBE"]);
+        _env.remove("REWIND_SKIP_GRADLE_PROBE");
+
+        let root = TestTempDir::new("s-rust-02-extra-javaagent");
+        let root_canon = std::fs::canonicalize(root.path()).unwrap();
+        let sub_dir = root_canon.join("subproject");
+        let jdk_dir = root_canon.join("jdk");
+        let java_exe = jdk_dir.join("bin/java");
+        write_executable_java_stub(&java_exe, "21.0.5");
+        _env.set("JAVA_HOME", &jdk_dir);
+
+        let agent_jar = root_canon.join("agent.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+        let decoy_extra = root_canon.join("agents/custom.jar");
+        let real_extra = sub_dir.join("agents/custom.jar");
+        write_fake_file(&decoy_extra, b"decoy-v1");
+        write_fake_file(&real_extra, b"real-v1");
+        write_fake_file(
+            &sub_dir.join("build/classes/java/test/SubTest.class"),
+            b"\xCA\xFE\xBA\xBE",
+        );
+
+        let gradlew = root_canon.join("gradlew");
+        std::fs::write(
+            &gradlew,
+            format!(
+                "#!/bin/sh\n\
+                 echo 'REWIND_TEST_TASK_PATH=:subproject:test'\n\
+                 echo 'REWIND_TEST_PROJECT_DIR={sub}'\n\
+                 echo 'REWIND_TEST_WORKING_DIR={sub}'\n\
+                 echo 'REWIND_TEST_CLASSES_DIRS=build/classes/java/test'\n\
+                 echo 'REWIND_TEST_CLASSPATH=build/classes/java/test'\n\
+                 echo 'REWIND_TEST_JVM_ARGS_JSON=[]'\n\
+                 echo 'REWIND_TEST_SYSPROPS_JSON={{}}'\n",
+                sub = sub_dir.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--no-cache",
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--gradle-task",
+            ":subproject:test",
+            "--jvm-arg",
+            "-javaagent:agents/custom.jar=mode=fast,k=v/1",
+            "--",
+            "SubTest#m",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let resolved = (JvmBackend { extra: cli.extra })
+            .resolve_for_check_in(&check_args, 1_000_000, &root_canon)
+            .unwrap();
+        assert!(!is_uncacheable_inputs_hash(&resolved.inputs_hash));
+
+        let mut req = dummy_run_request("SubTest#m");
+        req.mode = RunMode::Check;
+        let cmd = resolved
+            .adapter
+            .build_command(&req, &root_canon, &root_canon.join(".worker_config.json"))
+            .unwrap();
+        let expected_flag = format!("-javaagent:{}=mode=fast,k=v/1", real_extra.display());
+        assert!(cmd.args.contains(&expected_flag), "{:?}", cmd.args);
+        let fp1 = resolved.adapter.launch_fingerprint(&req);
+        assert!(!is_uncacheable_inputs_hash(&fp1));
+
+        let mut rec = dummy_run_record(&java_exe, &agent_jar);
+        rec.runtime_version = resolved.runtime_version.clone();
+        rec.target = resolved.target.clone();
+        rec.max_steps = check_args.max_steps;
+        rec.timeout_virtual_ns = 1_000_000;
+        rec.timezone = resolved.timezone.clone();
+        rec.locale = resolved.locale.clone();
+        rec.inputs_hash = resolved.inputs_hash.clone();
+        rec.command = std::iter::once(cmd.program.clone())
+            .chain(cmd.args.clone())
+            .collect();
+
+        let plain = JvmBackend {
+            extra: JvmCliExtra::default(),
+        };
+
+        // Mutating the decoy jar under CLI CWD must NOT affect inputs_hash or launch_fingerprint.
+        write_fake_file(&decoy_extra, b"decoy-v2");
+        let unchanged = plain
+            .resolve_for_existing_detailed_in(&rec, &root_canon)
+            .unwrap();
+        assert_eq!(
+            unchanged.inputs_hash.as_deref(),
+            Some(resolved.inputs_hash.as_str())
+        );
+        assert_eq!(resolved.adapter.launch_fingerprint(&req), fp1);
+
+        // Mutating the real additional -javaagent JAR MUST invalidate both inputs_hash and launch_fingerprint.
+        write_fake_file(&real_extra, b"real-v2");
+        let mutated = plain
+            .resolve_for_existing_detailed_in(&rec, &root_canon)
+            .unwrap();
+        assert_ne!(
+            mutated.inputs_hash.as_deref(),
+            Some(resolved.inputs_hash.as_str())
+        );
+        assert!(
+            detect_inputs_drift(&resolved.inputs_hash, mutated.inputs_hash.as_deref().unwrap())
+                .is_some()
+        );
+        assert_ne!(resolved.adapter.launch_fingerprint(&req), fp1);
+
+        // Removing the real additional -javaagent JAR marks both inputs_hash and launch_fingerprint uncacheable.
+        std::fs::remove_file(&real_extra).unwrap();
+        let missing = plain
+            .resolve_for_existing_detailed_in(&rec, &root_canon)
+            .unwrap();
+        assert!(is_uncacheable_inputs_hash(missing.inputs_hash.as_deref().unwrap()));
+        assert!(is_uncacheable_inputs_hash(&resolved.adapter.launch_fingerprint(&req)));
     }
 }

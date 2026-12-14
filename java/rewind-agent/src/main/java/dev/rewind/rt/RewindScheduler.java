@@ -5635,7 +5635,7 @@ public final class RewindScheduler {
             if (establishHb) {
                 expungeStaleVolatileHbLocked();
                 String safeMethod = methodName != null ? methodName : "";
-                if (isPureStoreMethodName(safeMethod)) {
+                if (isPureStoreMethodName(safeMethod) || isOpaqueReadMethodName(safeMethod)) {
                     return actualVal;
                 }
                 boolean readIsVolatile = !safeMethod.endsWith("Acquire");
@@ -5650,7 +5650,7 @@ public final class RewindScheduler {
             if (recordRace && !isInTurboPrefixLocked() && config.detectRaces && nextThreadId > 1) {
                 recordWeakRaceAccessLocked(me, target, safeFieldId, safeDesc, false, loc);
             }
-            if (!config.staleReads || !allowStale) return actualVal;
+            if (!config.staleReads || !allowStale || isOpaqueReadMethodName(methodName)) return actualVal;
             ArrayDeque<WriteRecord> history = staleFieldWrites.get(lookup);
             if (history == null || history.isEmpty()) {
                 return actualVal;
@@ -5852,6 +5852,10 @@ public final class RewindScheduler {
                 || "setRelease".equals(methodName)
                 || "setVolatile".equals(methodName)
                 || "lazySet".equals(methodName);
+    }
+
+    private static boolean isOpaqueReadMethodName(String methodName) {
+        return "getOpaque".equals(methodName);
     }
 
     private static boolean staleValuesEqual(Object a, Object b) {
@@ -6390,6 +6394,8 @@ public final class RewindScheduler {
                 || "getStamp".equals(safeMethod)
                 || "isMarked".equals(safeMethod)
                 || "sum".equals(safeMethod)
+                || "byteValue".equals(safeMethod)
+                || "shortValue".equals(safeMethod)
                 || "longValue".equals(safeMethod)
                 || "intValue".equals(safeMethod)
                 || "doubleValue".equals(safeMethod)
@@ -6492,6 +6498,7 @@ public final class RewindScheduler {
             clearRelease = true;
         } else if ("get".equals(methodName) || "getVolatile".equals(methodName) || "getAcquire".equals(methodName)
                 || "getReference".equals(methodName) || "getStamp".equals(methodName) || "isMarked".equals(methodName)
+                || "byteValue".equals(methodName) || "shortValue".equals(methodName)
                 || "intValue".equals(methodName) || "longValue".equals(methodName)
                 || "floatValue".equals(methodName) || "doubleValue".equals(methodName)) {
             doRead = true;
