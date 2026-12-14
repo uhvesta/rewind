@@ -134,9 +134,22 @@ fn copy_dir_recursive_fallback(src: &Path, dst: &Path) -> Result<()> {
 /// fallback so non-CoW filesystems never fail.
 pub fn clone_dir_cow(src: &Path, dst: &Path) -> Result<CowCloneOutcome> {
     let (src_clean, dst_clean) = crate::bisect_tasks::validate_and_resolve_cow_clone_paths(src, dst)?;
+    clone_dir_cow_resolved(&src_clean, &dst_clean)
+}
 
+fn clone_dir_cow_within_root(
+    src: &Path,
+    project_root: &Path,
+    rel_dst: &Path,
+) -> Result<CowCloneOutcome> {
+    let (src_clean, dst_clean) =
+        crate::bisect_tasks::validate_and_resolve_cow_restore_paths(src, project_root, rel_dst)?;
+    clone_dir_cow_resolved(&src_clean, &dst_clean)
+}
+
+fn clone_dir_cow_resolved(src_clean: &Path, dst_clean: &Path) -> Result<CowCloneOutcome> {
     let started = Instant::now();
-    remove_existing_path(&dst_clean)?;
+    remove_existing_path(dst_clean)?;
     if let Some(parent) = dst_clean.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).with_context(|| {
@@ -151,8 +164,8 @@ pub fn clone_dir_cow(src: &Path, dst: &Path) -> Result<CowCloneOutcome> {
     if cfg!(target_os = "macos") {
         if let Ok(status) = Command::new("cp")
             .args(["-c", "-R"])
-            .arg(&src_clean)
-            .arg(&dst_clean)
+            .arg(src_clean)
+            .arg(dst_clean)
             .status()
         {
             if status.success() {
@@ -161,13 +174,13 @@ pub fn clone_dir_cow(src: &Path, dst: &Path) -> Result<CowCloneOutcome> {
             }
         }
         if !cloned {
-            let _ = remove_existing_path(&dst_clean);
+            let _ = remove_existing_path(dst_clean);
         }
     } else if cfg!(target_os = "linux") {
         if let Ok(status) = Command::new("cp")
             .args(["--reflink=auto", "-R"])
-            .arg(&src_clean)
-            .arg(&dst_clean)
+            .arg(src_clean)
+            .arg(dst_clean)
             .status()
         {
             if status.success() {
@@ -176,20 +189,20 @@ pub fn clone_dir_cow(src: &Path, dst: &Path) -> Result<CowCloneOutcome> {
             }
         }
         if !cloned {
-            let _ = remove_existing_path(&dst_clean);
+            let _ = remove_existing_path(dst_clean);
         }
     }
 
     if !cloned {
         let cp_ok = Command::new("cp")
             .arg("-R")
-            .arg(&src_clean)
-            .arg(&dst_clean)
+            .arg(src_clean)
+            .arg(dst_clean)
             .status()
             .is_ok_and(|s| s.success());
         if !cp_ok {
-            let _ = remove_existing_path(&dst_clean);
-            copy_dir_recursive_fallback(&src_clean, &dst_clean)?;
+            let _ = remove_existing_path(dst_clean);
+            copy_dir_recursive_fallback(src_clean, dst_clean)?;
         }
         strategy = CowBuildStrategy::StandardCopy;
     }
@@ -214,14 +227,76 @@ pub struct BuildPrefixSnapshot {
     pub created_duration_ms: u64,
 }
 
+fn normalize_and_validate_snapshot_rel_path(rel: &Path) -> Result<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_str().ok_or_else(|| {
+                    anyhow!(
+                        "subproject snapshot path '{}' contains non-UTF-8 component",
+                        rel.display()
+                    )
+                })?;
+                if s.is_empty() || s == "." || s == ".." || s.contains(['/', '\\', '\0']) {
+                    bail!(
+                        "invalid subproject snapshot path component '{}' in '{}'",
+                        s,
+                        rel.display()
+                    );
+                }
+                parts.push(s);
+            }
+            _ => {
+                bail!(
+                    "subproject snapshot path '{}' must contain only normal relative components",
+                    rel.display()
+                );
+            }
+        }
+    }
+    if parts.is_empty() {
+        bail!("subproject snapshot relative path cannot be empty");
+    }
+    Ok(parts.join("/"))
+}
+
+fn validate_snapshot_rel_key(key: &str) -> Result<PathBuf> {
+    if key.is_empty()
+        || key.starts_with('/')
+        || key.ends_with('/')
+        || key.contains('\\')
+        || key.contains('\0')
+    {
+        bail!("invalid snapshot relative key '{}'", key);
+    }
+    let mut rel_path = PathBuf::new();
+    for seg in key.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(['/', '\\', '\0']) {
+            bail!("invalid snapshot relative key segment '{}' in '{}'", seg, key);
+        }
+        rel_path.push(seg);
+    }
+    let normalized = normalize_and_validate_snapshot_rel_path(&rel_path)?;
+    if normalized != key {
+        bail!(
+            "non-canonical snapshot relative key '{}' (normalized '{}')",
+            key,
+            normalized
+        );
+    }
+    Ok(rel_path)
+}
+
 fn collect_subproject_build_dirs(
     root: &Path,
     dir: &Path,
     require_gradle_marker: bool,
+    seen: &mut BTreeSet<String>,
     out: &mut Vec<(String, PathBuf)>,
-) {
+) -> Result<()> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return Ok(());
     };
     let can_clean_build_here = !require_gradle_marker
         || crate::bisect_tasks::can_clean_gradle_build_dir(dir, dir == root);
@@ -240,32 +315,46 @@ fn collect_subproject_build_dirs(
         if name == std::ffi::OsStr::new("build") {
             if dir == root {
                 if crate::bisect_tasks::is_protected_build_dir(&path) {
-                    collect_subproject_build_dirs(root, &path, require_gradle_marker, out);
+                    collect_subproject_build_dirs(root, &path, require_gradle_marker, seen, out)?;
                 }
                 continue;
             }
             if can_clean_build_here && !crate::bisect_tasks::is_protected_build_dir(&path) {
-                if let Ok(rel) = path.strip_prefix(root) {
-                    let rel_unix = rel.to_string_lossy().replace('\\', "/");
-                    if !rel_unix.is_empty() {
-                        out.push((rel_unix, path));
-                    }
+                let rel = path.strip_prefix(root).with_context(|| {
+                    format!(
+                        "subproject build dir '{}' is outside root '{}'",
+                        path.display(),
+                        root.display()
+                    )
+                })?;
+                let rel_unix = normalize_and_validate_snapshot_rel_path(rel)?;
+                if !seen.insert(rel_unix.clone()) {
+                    bail!("duplicate normalized subproject build path '{}'", rel_unix);
                 }
+                out.push((rel_unix, path));
                 continue;
             }
-            collect_subproject_build_dirs(root, &path, require_gradle_marker, out);
+            collect_subproject_build_dirs(root, &path, require_gradle_marker, seen, out)?;
             continue;
         }
-        collect_subproject_build_dirs(root, &path, require_gradle_marker, out);
+        collect_subproject_build_dirs(root, &path, require_gradle_marker, seen, out)?;
     }
+    Ok(())
 }
 
-fn discover_subproject_build_dirs(project_dir: &Path) -> Vec<(String, PathBuf)> {
+fn discover_subproject_build_dirs(project_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
     let require_gradle_marker = crate::bisect_tasks::is_real_gradle_project_dir(project_dir);
-    collect_subproject_build_dirs(project_dir, project_dir, require_gradle_marker, &mut out);
+    collect_subproject_build_dirs(
+        project_dir,
+        project_dir,
+        require_gradle_marker,
+        &mut seen,
+        &mut out,
+    )?;
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    Ok(out)
 }
 
 #[derive(Clone, Debug)]
@@ -420,11 +509,24 @@ impl BuildPrefixSnapshotCache {
                 } else {
                     parent
                 };
-                for (rel_path, sub_build_dir) in discover_subproject_build_dirs(project_dir) {
-                    let snap_dst = slot_dir.join("subprojects").join(&rel_path);
-                    let outcome = clone_dir_cow(&sub_build_dir, &snap_dst)?;
-                    total_ms += outcome.duration_ms;
-                    subproject_build_snapshots.insert(rel_path, snap_dst);
+                let discovered = discover_subproject_build_dirs(project_dir)?;
+                if !discovered.is_empty() {
+                    let subprojects_root = slot_dir.join("subprojects");
+                    fs::create_dir_all(&subprojects_root)?;
+                    for (rel_path, sub_build_dir) in discovered {
+                        let rel_key = validate_snapshot_rel_key(&rel_path)?;
+                        if subproject_build_snapshots.contains_key(&rel_path) {
+                            bail!("duplicate subproject snapshot key '{}'", rel_path);
+                        }
+                        let snap_dst = subprojects_root.join(&rel_key);
+                        let outcome = clone_dir_cow_within_root(
+                            &sub_build_dir,
+                            &subprojects_root,
+                            &rel_key,
+                        )?;
+                        total_ms += outcome.duration_ms;
+                        subproject_build_snapshots.insert(rel_path, snap_dst);
+                    }
                 }
             }
         }
@@ -464,31 +566,66 @@ impl BuildPrefixSnapshotCache {
         snap: &BuildPrefixSnapshot,
         target_project_dir: &Path,
     ) -> Result<CowCloneOutcome> {
-        let target_build = target_project_dir.join("build");
+        let project_root_canon = fs::canonicalize(target_project_dir).with_context(|| {
+            format!(
+                "target project directory '{}' does not exist",
+                target_project_dir.display()
+            )
+        })?;
+        if !project_root_canon.is_dir() {
+            bail!(
+                "target project directory '{}' is not a directory",
+                target_project_dir.display()
+            );
+        }
+
         let mut total_ms = 0u64;
         let mut strategy = CowBuildStrategy::StandardCopy;
-        if snap.build_snapshot_dir.is_dir() && !crate::bisect_tasks::is_protected_build_dir(&target_build) {
-            let build_outcome = clone_dir_cow(&snap.build_snapshot_dir, &target_build)?;
-            total_ms += build_outcome.duration_ms;
-            strategy = build_outcome.strategy;
+        if snap.build_snapshot_dir.is_dir() {
+            let rel_build = Path::new("build");
+            let validated_build = crate::bisect_tasks::validate_project_restore_destination(
+                &project_root_canon,
+                rel_build,
+            )?;
+            if !crate::bisect_tasks::is_protected_build_dir(&validated_build) {
+                let build_outcome = clone_dir_cow_within_root(
+                    &snap.build_snapshot_dir,
+                    &project_root_canon,
+                    rel_build,
+                )?;
+                total_ms += build_outcome.duration_ms;
+                strategy = build_outcome.strategy;
+            }
         }
 
         if let Some(gradle_snap) = &snap.gradle_snapshot_dir {
             if gradle_snap.is_dir() {
-                let target_gradle = target_project_dir.join(".gradle");
-                let gradle_outcome = clone_dir_cow(gradle_snap, &target_gradle)?;
+                let gradle_outcome = clone_dir_cow_within_root(
+                    gradle_snap,
+                    &project_root_canon,
+                    Path::new(".gradle"),
+                )?;
                 total_ms += gradle_outcome.duration_ms;
             }
         }
 
-        for (rel_path, existing_sub_build) in discover_subproject_build_dirs(target_project_dir) {
-            if !snap.subproject_build_snapshots.contains_key(&rel_path)
-                && !crate::bisect_tasks::is_protected_build_dir(&existing_sub_build)
-            {
-                remove_existing_path(&existing_sub_build)?;
+        for (rel_path, existing_sub_build) in discover_subproject_build_dirs(&project_root_canon)? {
+            if !snap.subproject_build_snapshots.contains_key(&rel_path) {
+                let rel_key = validate_snapshot_rel_key(&rel_path)?;
+                let validated_existing =
+                    crate::bisect_tasks::validate_project_restore_destination(
+                        &project_root_canon,
+                        &rel_key,
+                    )?;
+                if !crate::bisect_tasks::is_protected_build_dir(&existing_sub_build)
+                    && !crate::bisect_tasks::is_protected_build_dir(&validated_existing)
+                {
+                    remove_existing_path(&validated_existing)?;
+                }
             }
         }
         for (rel_path, snap_dir) in &snap.subproject_build_snapshots {
+            let rel_key = validate_snapshot_rel_key(rel_path)?;
             if snap_dir.is_dir() {
                 let in_skipped_dir = rel_path.split('/').any(|comp| {
                     crate::bisect_tasks::is_skipped_build_traversal_dir(std::ffi::OsStr::new(comp))
@@ -496,9 +633,13 @@ impl BuildPrefixSnapshotCache {
                 if in_skipped_dir {
                     continue;
                 }
-                let target_sub_build = target_project_dir.join(rel_path);
-                if !crate::bisect_tasks::is_protected_build_dir(&target_sub_build) {
-                    let sub_outcome = clone_dir_cow(snap_dir, &target_sub_build)?;
+                let validated_sub = crate::bisect_tasks::validate_project_restore_destination(
+                    &project_root_canon,
+                    &rel_key,
+                )?;
+                if !crate::bisect_tasks::is_protected_build_dir(&validated_sub) {
+                    let sub_outcome =
+                        clone_dir_cow_within_root(snap_dir, &project_root_canon, &rel_key)?;
                     total_ms += sub_outcome.duration_ms;
                 }
             }
@@ -3393,5 +3534,118 @@ mod tests {
             fs::read_to_string(inc_proj.path().join("sub-m/build/src/SubHelper.java")).unwrap(),
             "class SubHelperV2 {}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_prefix_snapshot_rejects_symlink_ancestor_and_build_dir_without_outside_mutation() {
+        use std::os::unix::fs::symlink;
+
+        let proj = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "").unwrap();
+        fs::create_dir_all(proj.path().join("build")).unwrap();
+        fs::write(proj.path().join("build/root.txt"), "v1").unwrap();
+        fs::create_dir_all(proj.path().join("sub-a/build")).unwrap();
+        fs::write(proj.path().join("sub-a/build.gradle.kts"), "").unwrap();
+        fs::write(proj.path().join("sub-a/build/out.txt"), "sub-v1").unwrap();
+
+        let snap = cache
+            .capture_prefix_snapshot(&[":sub-a:build".to_string()], &proj.path().join("build"), None)
+            .unwrap();
+
+        // Replace `sub-a` with a symlink pointing outside the project root.
+        let outside_sub = outside.path().join("victim-sub");
+        fs::create_dir_all(outside_sub.join("build")).unwrap();
+        fs::write(outside_sub.join("build/keep.txt"), "do-not-delete").unwrap();
+        fs::remove_dir_all(proj.path().join("sub-a")).unwrap();
+        symlink(&outside_sub, proj.path().join("sub-a")).unwrap();
+
+        let err = cache
+            .restore_prefix_snapshot(&snap, proj.path())
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("symlink"), "unexpected error: {msg}");
+        assert_eq!(
+            fs::read_to_string(outside_sub.join("build/keep.txt")).unwrap(),
+            "do-not-delete"
+        );
+
+        // Also reject root `build` replaced by a symlink pointing outside the project root.
+        fs::remove_file(proj.path().join("sub-a")).unwrap();
+        fs::create_dir_all(proj.path().join("sub-a/build")).unwrap();
+        fs::write(proj.path().join("sub-a/build.gradle.kts"), "").unwrap();
+        let outside_build = outside.path().join("victim-root-build");
+        fs::create_dir_all(&outside_build).unwrap();
+        fs::write(outside_build.join("important.txt"), "keep-root").unwrap();
+        fs::remove_dir_all(proj.path().join("build")).unwrap();
+        symlink(&outside_build, proj.path().join("build")).unwrap();
+
+        let err_root = cache
+            .restore_prefix_snapshot(&snap, proj.path())
+            .unwrap_err();
+        let msg_root = format!("{err_root:#}");
+        assert!(msg_root.contains("symlink"), "unexpected error: {msg_root}");
+        assert_eq!(
+            fs::read_to_string(outside_build.join("important.txt")).unwrap(),
+            "keep-root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_rejects_backslash_dir_names_and_traversal_keys() {
+        let proj = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "").unwrap();
+        fs::create_dir_all(proj.path().join("build")).unwrap();
+
+        let evil_dir = proj.path().join(r"..\escape");
+        fs::create_dir_all(evil_dir.join("build")).unwrap();
+        fs::write(evil_dir.join("build.gradle.kts"), "").unwrap();
+
+        let err = cache
+            .capture_prefix_snapshot(&[":a".to_string()], &proj.path().join("build"), None)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("invalid subproject snapshot path component"),
+            "{msg}"
+        );
+
+        // Restore must also reject crafted snapshot keys with traversal, backslashes, or leading `/`.
+        fs::remove_dir_all(&evil_dir).unwrap();
+        let valid_snap = cache
+            .capture_prefix_snapshot(&[":a".to_string()], &proj.path().join("build"), None)
+            .unwrap();
+        let fake_sub_src = cache_dir.path().join("fake-sub");
+        fs::create_dir_all(&fake_sub_src).unwrap();
+        for bad_key in [
+            "../outside/build",
+            "/tmp/abs/build",
+            r"sub\a/build",
+            "sub/./build",
+            "sub//build",
+        ] {
+            assert!(
+                validate_snapshot_rel_key(bad_key).is_err(),
+                "expected key rejection for {bad_key}"
+            );
+            let mut bad_snap = valid_snap.clone();
+            bad_snap
+                .subproject_build_snapshots
+                .insert(bad_key.to_string(), fake_sub_src.clone());
+            assert!(
+                cache.restore_prefix_snapshot(&bad_snap, proj.path()).is_err(),
+                "restore_prefix_snapshot must reject key {bad_key}"
+            );
+        }
     }
 }

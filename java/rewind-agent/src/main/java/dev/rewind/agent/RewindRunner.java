@@ -1172,6 +1172,10 @@ public final class RewindRunner {
             System.setOut(rpcOut);
             System.setErr(rpcErr);
             globalsRetireReason = savedGlobals.restore();
+            if (globalsRetireReason != null && sharedUndoLoader != null) {
+                closeSharedUndoLoader();
+                RewindStaticMutationTracker.clearRegistry();
+            }
         }
 
         try {
@@ -1306,7 +1310,7 @@ public final class RewindRunner {
      * JVM-global state a test can replace that a fresh JVM would not carry into the next seed. Cheap identity
      * snapshots before the run; after it, what can be put back is put back, the rest retires the worker.
      */
-    static final class WarmGlobals {
+    public static final class WarmGlobals {
         private final Properties props;
         private final Thread.UncaughtExceptionHandler defaultUeh;
         private final InputStream in;
@@ -1320,6 +1324,10 @@ public final class RewindRunner {
         private final Locale displayLocale;
 
         private WarmGlobals() {
+            this(currentAuthenticator());
+        }
+
+        private WarmGlobals(Object[] auth) {
             props = System.getProperties();
             defaultUeh = Thread.getDefaultUncaughtExceptionHandler();
             in = System.in;
@@ -1327,15 +1335,20 @@ public final class RewindRunner {
             proxySelector = java.net.ProxySelector.getDefault();
             cookieHandler = java.net.CookieHandler.getDefault();
             responseCache = java.net.ResponseCache.getDefault();
-            Object[] auth = currentAuthenticator();
             authenticatorKnown = auth != null;
             authenticator = auth != null ? auth[0] : null;
             formatLocale = Locale.getDefault(Locale.Category.FORMAT);
             displayLocale = Locale.getDefault(Locale.Category.DISPLAY);
+            dev.rewind.rt.RewindHooks.resetAuthenticatorSetDefaultCalled();
         }
 
-        static WarmGlobals capture() {
+        public static WarmGlobals capture() {
             return new WarmGlobals();
+        }
+
+        /** Test hook simulating Java 8 ({@code authenticatorKnown == false}) or pre-populated Java 9+ state. */
+        public static WarmGlobals captureForTest(boolean authenticatorKnown, Object authenticator) {
+            return new WarmGlobals(authenticatorKnown ? new Object[] {authenticator} : null);
         }
 
         @SuppressWarnings("deprecation")
@@ -1365,7 +1378,7 @@ public final class RewindRunner {
         }
 
         /** Restores what can be restored; returns a retire reason for anything that could not be, else null. */
-        String restore() {
+        public String restore() {
             List<String> unfit = new ArrayList<>();
             try {
                 if (Thread.getDefaultUncaughtExceptionHandler() != defaultUeh) {
@@ -1402,6 +1415,7 @@ public final class RewindRunner {
             } catch (Throwable t) {
                 unfit.add("response_cache");
             }
+            boolean authSetCalled = dev.rewind.rt.RewindHooks.consumeAuthenticatorSetDefaultCalled();
             if (authenticatorKnown) {
                 try {
                     Object[] now = currentAuthenticator();
@@ -1411,6 +1425,8 @@ public final class RewindRunner {
                 } catch (Throwable t) {
                     unfit.add("authenticator");
                 }
+            } else if (authSetCalled) {
+                unfit.add("authenticator");
             }
             try {
                 Locale.setDefault(Locale.Category.FORMAT, formatLocale);

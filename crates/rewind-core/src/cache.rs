@@ -78,6 +78,8 @@ pub struct CacheKeyInput<'a> {
     pub last_concurrent_step: Option<u64>,
     /// Execution and isolation policy: a pass under one policy never satisfies another.
     pub pass_fast: bool,
+    /// Warm worker pool vs cold one-shot execution mode: unsampled warm passes never satisfy cold runs.
+    pub warm_pool: bool,
     pub unmanaged_block_ms: u64,
     pub wall_timeout_ms: u64,
     pub port_isolation: bool,
@@ -158,6 +160,7 @@ pub fn compute_cache_key(input: &CacheKeyInput<'_>) -> String {
     feed_opt_u64(&mut hasher, input.last_concurrent_step);
 
     hasher.update([u8::from(input.pass_fast)]);
+    hasher.update([u8::from(input.warm_pool)]);
     hasher.update(input.unmanaged_block_ms.to_le_bytes());
     hasher.update(input.wall_timeout_ms.to_le_bytes());
     hasher.update([u8::from(input.port_isolation)]);
@@ -617,6 +620,7 @@ mod tests {
             first_concurrent_step: None,
             last_concurrent_step: None,
             pass_fast: false,
+            warm_pool: false,
             unmanaged_block_ms: 2000,
             wall_timeout_ms: 300_000,
             port_isolation: false,
@@ -847,6 +851,7 @@ mod tests {
         };
         let policy_variants: Vec<(&str, Box<dyn Fn(&mut CacheKeyInput<'_>)>)> = vec![
             ("pass_fast", Box::new(|k: &mut CacheKeyInput<'_>| k.pass_fast = true)),
+            ("warm_pool", Box::new(|k: &mut CacheKeyInput<'_>| k.warm_pool = true)),
             ("unmanaged_block_ms", Box::new(|k: &mut CacheKeyInput<'_>| k.unmanaged_block_ms = 2001)),
             ("wall_timeout_ms", Box::new(|k: &mut CacheKeyInput<'_>| k.wall_timeout_ms = 300_001)),
             ("port_isolation", Box::new(|k: &mut CacheKeyInput<'_>| k.port_isolation = true)),

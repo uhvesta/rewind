@@ -63,11 +63,25 @@ def run_worker(root, target, *, kind="pytest", max_steps=100_000, seed=1, timeou
 
 def test_empty_selection_is_not_a_reached_target(tmp_path):
     write(tmp_path, "tests/test_ok.py", "def test_one():\n    assert True\n")
-    for target in ["tests/test_ok.py::test_missing", "tests/test_ok.py -k nomatch"]:
-        res, out, _ = run_worker(tmp_path, target)
-        assert res["status"] == "pass" and res["targetReached"] is False, (target, res, out)
-        assert "no tests collected" in res["targetName"], res
-        assert res["failure"] is None
+    # Deselected by -k (pytest exit code 5): empty selection with targetReached=False.
+    res_empty, out_empty, _ = run_worker(tmp_path, "tests/test_ok.py -k nomatch")
+    assert res_empty["status"] == "pass" and res_empty["targetReached"] is False, (
+        res_empty,
+        out_empty,
+    )
+    assert "no tests collected" in res_empty["targetName"], res_empty
+    assert res_empty["failure"] is None
+
+    # Nonexistent node ID (pytest exit code 4 / ERROR: not found): never reports status='pass' (OSS-03).
+    res_missing, out_missing, _ = run_worker(tmp_path, "tests/test_ok.py::test_missing")
+    assert res_missing["status"] == "harness_error" and res_missing["targetReached"] is False, (
+        res_missing,
+        out_missing,
+    )
+    assert "no tests collected" in res_missing["targetName"], res_missing
+    assert res_missing["failure"] is not None
+    assert res_missing["failure"]["kind"] == "harness_error"
+    assert "not found" in res_missing["failure"]["message"]
 
 
 @pytest.mark.parametrize("extra", ["", " -p rewindpy.pytest_plugin"])

@@ -1,9 +1,10 @@
 use crate::cache::{admit_pass, PassEvidence};
 use crate::prng::SplitMix64;
 use crate::runner::{
-    build_worker_env_map_for_config, check_result_cache, effective_wall_timeout_ms,
+    build_worker_env_map_for_config, check_warm_result_cache, effective_wall_timeout_ms,
     execute_single_run_with_options, finalize_worker_run, is_watchdog_wall_timeout_exit,
-    prepare_run_with_port_range, wall_timeout_ms_from_env, watchdog_kill_grace_ms, ChildKillGuard, PortRange, RunRequest, SingleRunOutcome,
+    prepare_run_with_port_range, wall_timeout_ms_from_env, watchdog_kill_grace_ms,
+    worker_command_fingerprint, ChildKillGuard, PortRange, RunRequest, SingleRunOutcome,
     WorkerAdapter, WorkerCommand,
 };
 use crate::schema::{
@@ -1222,6 +1223,27 @@ impl WarmWorkerPool {
         Some(SplitMix64::python_hash_seed(req.seed).to_string())
     }
 
+    fn warm_launch_fingerprint(&self, adapter: &dyn WorkerAdapter, req: &RunRequest) -> String {
+        let base_fp = adapter.launch_fingerprint(req);
+        let expanded_server_cmd = WorkerCommand {
+            program: self
+                .recorded_command
+                .first()
+                .cloned()
+                .unwrap_or_else(|| self.server_cmd.program.clone()),
+            args: self
+                .recorded_command
+                .get(1..)
+                .map(|s| s.to_vec())
+                .unwrap_or_else(|| self.server_cmd.args.clone()),
+            env: self.server_cmd.env.clone(),
+            cwd: self.server_cmd.cwd.clone(),
+        };
+        let server_fp =
+            worker_command_fingerprint(&expanded_server_cmd, &[base_fp.as_str(), "warm"]);
+        format!("warm:{server_fp}")
+    }
+
     /// Execute a single run via the warm worker pool using an optional pre-allocated [`PortRange`].
     pub fn execute_run_with_port_range(
         &self,
@@ -1231,8 +1253,14 @@ impl WarmWorkerPool {
         run_index: usize,
         allocated_range: Option<PortRange>,
     ) -> Result<SingleRunOutcome> {
+        if self.is_disabled() {
+            self.fallback_runs.fetch_add(1, Ordering::Relaxed);
+            return execute_single_run_with_options(store, adapter, req, allocated_range, false);
+        }
+
+        let warm_fp = self.warm_launch_fingerprint(adapter, req);
         let (cache_info, cached_hit) =
-            check_result_cache(store, req, &adapter.launch_fingerprint(req))?;
+            check_warm_result_cache(store, req, &warm_fp, allocated_range)?;
         if let Some(outcome) = cached_hit {
             return Ok(outcome);
         }
@@ -4142,5 +4170,120 @@ for line in sys.stdin:
             .command
             .iter()
             .all(|a| !crate::runner::is_rewind_argfile_token(a)));
+    }
+
+    #[test]
+    fn unsampled_warm_pass_does_not_satisfy_cold_or_no_warm_pool_cache_lookup() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let _no_cache_guard = crate::runner::tests::lock_clear_no_cache();
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let cold_marker = dir.path().join("cold_calls.txt");
+
+        let ev_text = "{\"step\":0,\"t\":0,\"tid\":\"T0\",\"kind\":\"RUN_START\",\"op\":\"start\",\"loc\":\"\",\"res\":\"\",\"detail\":\"ok\"}\n";
+        let shared_hash = compute_event_hash(ev_text.as_bytes());
+        let server_script = format!(
+            r#"
+import sys, json, pathlib
+ev = {ev_lit}
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg["op"] == "ping":
+        resp = {{"op": "pong"}}
+        if msg.get("requestId") is not None:
+            resp["requestId"] = msg["requestId"]
+        print(json.dumps(resp), flush=True)
+    elif msg["op"] == "run":
+        cfg = msg["config"]
+        run_dir = pathlib.Path(cfg["runDir"])
+        (run_dir / "events.jsonl").write_text(ev, encoding="utf-8")
+        (run_dir / "schedule.bin").write_bytes(b"RWSCHED")
+        print(json.dumps({{
+            "op": "result",
+            "reusable": True,
+            "result": {{
+                "status": "pass",
+                "exitCode": 0,
+                "steps": 1,
+                "virtualTimeNs": 100,
+                "eventCount": 1,
+                "eventHash": "{shared_hash}",
+                "targetReached": True,
+                "targetEntry": True,
+                "validCompletion": True,
+                "failure": None,
+            }}
+        }}), flush=True)
+    elif msg["op"] == "shutdown":
+        break
+"#,
+            ev_lit = serde_json::to_string(ev_text).unwrap(),
+        );
+        let oneshot_script = format!(
+            r#"
+import json, os, pathlib
+cfg = json.loads(pathlib.Path(os.environ["REWIND_CONFIG"]).read_text())
+run_dir = pathlib.Path(cfg["runDir"])
+with open({marker_lit}, "a", encoding="utf-8") as f:
+    f.write("cold\n")
+(run_dir / "events.jsonl").write_text({ev_lit}, encoding="utf-8")
+(run_dir / "schedule.bin").write_bytes(b"RWSCHED")
+(run_dir / ".worker_result.json").write_text(json.dumps({{
+    "status": "pass",
+    "exitCode": 0,
+    "steps": 1,
+    "virtualTimeNs": 100,
+    "eventCount": 1,
+    "eventHash": "{shared_hash}",
+    "targetReached": True,
+    "targetEntry": True,
+    "validCompletion": True,
+    "failure": None,
+}}), encoding="utf-8")
+"#,
+            marker_lit = serde_json::to_string(&cold_marker.to_string_lossy().into_owned()).unwrap(),
+            ev_lit = serde_json::to_string(ev_text).unwrap(),
+        );
+
+        let adapter = MockWarmAdapter {
+            python: py,
+            server_script,
+            oneshot_script,
+            enable_server: true,
+        };
+        let server_cmd = adapter.build_server_command(&sample_req(0)).unwrap().unwrap();
+        let pool = WarmWorkerPool::new(
+            server_cmd,
+            WarmWorkerPoolConfig {
+                max_workers: 1,
+                verify_sample_interval: None, // unsampled warm pass
+                verify_non_pass: true,
+                ..WarmWorkerPoolConfig::default()
+            },
+        );
+
+        let mut req_warm = sample_req(0);
+        req_warm.no_cache = false;
+        req_warm.no_warm_pool = false;
+        let out_warm = pool.execute_run(&store, &adapter, &req_warm, 0).unwrap();
+        assert!(!out_warm.cache_hit);
+        assert_eq!(pool.stats().warm_runs, 1);
+        assert!(!cold_marker.exists());
+
+        // Repeat warm run hits the warm pass cache.
+        let hit_warm = pool.execute_run(&store, &adapter, &req_warm, 1).unwrap();
+        assert!(hit_warm.cache_hit);
+        assert_eq!(pool.stats().warm_runs, 1);
+        assert!(!cold_marker.exists());
+
+        // A `--no-warm-pool` / cold run for the same seed must NOT consume the unsampled warm pass.
+        let mut req_cold = sample_req(0);
+        req_cold.no_cache = false;
+        req_cold.no_warm_pool = true;
+        let out_cold = crate::runner::execute_single_run_detailed(&store, &adapter, &req_cold).unwrap();
+        assert!(!out_cold.cache_hit, "cold run must miss unsampled warm cache entry");
+        assert_eq!(fs::read_to_string(&cold_marker).unwrap(), "cold\n");
     }
 }

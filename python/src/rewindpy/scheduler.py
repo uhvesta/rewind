@@ -176,7 +176,7 @@ def get_active_scheduler() -> RewindScheduler | None:
         # managed (e.g. started natively during teardown) use native primitives; other managed
         # threads still see the aborted scheduler and stay parked/terminated.
         ident = _orig.orig_get_ident()
-        if ident == sched._cleanup_only_ident or ident not in sched._os_to_managed:
+        if ident == sched._cleanup_only_ident or not sched.is_managed_os_thread(ident):
             return None
     return sched
 
@@ -681,6 +681,8 @@ class ManagedThread:
     joined_epochs: dict[int, int] = field(default_factory=dict)
     external_wait_depth: int = 0
     session_gen: int = 0
+    in_bootstrap: bool = False
+    bootstrap_error: BaseException | None = None
 
 
 _SCHEDULER_GEN_LOCK = _orig.orig_Lock()
@@ -707,6 +709,45 @@ def is_safe_race_key_primitive(val: Any, *, _depth: int = 0) -> bool:
 
 
 _UNHASHABLE_BUILTIN_TYPES = (slice, list, dict, set, bytearray)
+_CANONICAL_MISSING = object()
+
+
+def canonicalize_safe_race_key(val: Any, *, _depth: int = 0) -> Any:
+    """Canonicalize immutable built-in keys by value without invoking user __hash__/__eq__."""
+    val_type = type(val)
+    if val_type in SAFE_RACE_KEY_TYPES or val is None:
+        return val
+    if val_type is range:
+        n = len(val)
+        if n == 0:
+            return range(0, 0, 1)
+        if n == 1:
+            return range(val.start, val.start + 1, 1)
+        return range(val.start, val.start + n * val.step, val.step)
+    if val_type is tuple:
+        if _depth >= 8 or len(val) > 64:
+            return _CANONICAL_MISSING
+        out_items: list[Any] = []
+        for item in val:
+            canon_item = canonicalize_safe_race_key(item, _depth=_depth + 1)
+            if canon_item is _CANONICAL_MISSING:
+                return _CANONICAL_MISSING
+            out_items.append(canon_item)
+        return tuple(out_items)
+    if isinstance(val, _orig.orig_builtins_frozenset) and (
+        val_type is _orig.orig_builtins_frozenset
+        or (val_type.__module__ == "rewindpy.patch" and val_type.__name__ == "_RewindFrozenSet")
+    ):
+        if _depth >= 8 or len(val) > 64:
+            return _CANONICAL_MISSING
+        fs_items: list[Any] = []
+        for item in _orig.orig_builtins_frozenset.__iter__(val):
+            canon_item = canonicalize_safe_race_key(item, _depth=_depth + 1)
+            if canon_item is _CANONICAL_MISSING:
+                return _CANONICAL_MISSING
+            fs_items.append(canon_item)
+        return _orig.orig_builtins_frozenset(fs_items)
+    return _CANONICAL_MISSING
 
 
 def is_statically_hashable_nonprimitive(val: Any, *, _depth: int = 0) -> bool:
@@ -728,12 +769,13 @@ def is_statically_hashable_nonprimitive(val: Any, *, _depth: int = 0) -> bool:
 
 def resolve_nonprimitive_race_key(
     raw_key: Any,
-    alloc_id_fn: Callable[[Any, str], str],
+    alloc_id_fn: Callable[[Any, str], str] | None = None,
 ) -> Any:
-    """Map a non-primitive subscript key to '*' or a logical identity ID without calling user hash()."""
-    if not is_statically_hashable_nonprimitive(raw_key):
-        return "*"
-    return alloc_id_fn(raw_key, type(raw_key).__name__)
+    """Canonicalize safe immutable built-ins by value; map other non-primitive keys to '*'."""
+    canon = canonicalize_safe_race_key(raw_key)
+    if canon is not _CANONICAL_MISSING:
+        return canon
+    return "*"
 
 
 def normalize_subscript_key(base_obj: Any, raw_key: Any) -> Any:
@@ -2814,9 +2856,10 @@ class RewindScheduler:
                 t_ident = t.ident
                 if t_ident is None:
                     continue
+                os_mt = self._os_to_managed.get(t_ident)
                 if (
                     t_ident in self._baseline_os_idents
-                    or t_ident in self._os_to_managed
+                    or (os_mt is not None and os_mt.state != "finished")
                     or t_ident in _INTERNAL_OS_IDENTS
                     or getattr(t, "_is_rewind_internal", False)
                 ):
@@ -3122,14 +3165,18 @@ class RewindScheduler:
 
     def get_managed_thread(self, os_ident: int | None = None) -> ManagedThread | None:
         ident = _orig.orig_get_ident() if os_ident is None else os_ident
-        return self._os_to_managed.get(ident)
+        mt = self._os_to_managed.get(ident)
+        if mt is not None and mt.state == "finished":
+            return None
+        return mt
 
     def current_tid_name(self) -> str:
         mt = self.get_managed_thread()
         return mt.name if mt is not None else "T0"
 
     def is_managed_os_thread(self, os_ident: int) -> bool:
-        return os_ident in self._os_to_managed
+        mt = self._os_to_managed.get(os_ident)
+        return mt is not None and getattr(mt, "state", None) != "finished"
 
     def is_internal_os_thread(self, os_ident: int) -> bool:
         return os_ident in _INTERNAL_OS_IDENTS
@@ -3290,6 +3337,7 @@ class RewindScheduler:
                 daemon=bool(getattr(thread_obj, "daemon", False)),
                 vc=child_vc,
                 session_gen=self._session_gen,
+                in_bootstrap=True,
             )
             self._threads[tid] = mt
             if not self._threads_ordered or tid > self._threads_ordered[-1].tid:
@@ -3305,46 +3353,21 @@ class RewindScheduler:
             try:
                 _orig.orig_start_new_thread(self._child_thread_entry, (mt, thread_obj, ready_event, done_event))
             except BaseException:
-                mt.state = "finished"
-                self._threads.pop(tid, None)
-                if self._threads_ordered and self._threads_ordered[-1] is mt:
-                    self._threads_ordered.pop()
-                else:
-                    try:
-                        self._threads_ordered.remove(mt)
-                    except ValueError:
-                        pass
-                try:
-                    self._worker_done_events.remove(done_event)
-                except ValueError:
-                    pass
-                self._actor_vcs.pop((tid, 0), None)
-                if creator_actor is not None:
-                    creator_vc_map = self._actor_vcs.get(creator_actor)
-                    if creator_vc_map is not None:
-                        if prev_creator_actor_seq is None:
-                            creator_vc_map.pop(creator_actor, None)
-                        else:
-                            creator_vc_map[creator_actor] = prev_creator_actor_seq
-                caller.vc = prev_caller_vc
-                self.live_thread_count = max(0, self.live_thread_count - 1)
-                if self._next_tid == tid + 1:
-                    self._next_tid = prev_next_tid
-                if has_prev_managed:
-                    thread_obj._managed = prev_managed
-                else:
-                    try:
-                        delattr(thread_obj, "_managed")
-                    except AttributeError:
-                        pass
-                if is_orig_thread_obj:
-                    if has_prev_rewind_managed:
-                        thread_obj._rewind_managed = prev_rewind_managed
-                    else:
-                        try:
-                            delattr(thread_obj, "_rewind_managed")
-                        except AttributeError:
-                            pass
+                self._cleanup_failed_start_locked(
+                    mt=mt,
+                    thread_obj=thread_obj,
+                    done_event=done_event,
+                    creator_actor=creator_actor,
+                    prev_creator_actor_seq=prev_creator_actor_seq,
+                    caller=caller,
+                    prev_caller_vc=prev_caller_vc,
+                    prev_next_tid=prev_next_tid,
+                    has_prev_managed=has_prev_managed,
+                    prev_managed=prev_managed,
+                    has_prev_rewind_managed=has_prev_rewind_managed,
+                    prev_rewind_managed=prev_rewind_managed,
+                    is_orig_thread_obj=is_orig_thread_obj,
+                )
                 raise
 
         self._update_concurrency_epoch()
@@ -3353,11 +3376,36 @@ class RewindScheduler:
             ready_event.wait()
         except BaseException:
             with self._sched_lock:
+                os_tid = mt.os_thread_ident
+                if os_tid is not None and self._os_to_managed.get(os_tid) is mt:
+                    self._os_to_managed.pop(os_tid, None)
                 if mt.state != "finished":
                     mt.state = "finished"
                     self.live_thread_count = max(0, self.live_thread_count - 1)
                 mt.cond.notify_all()
             raise
+
+        if mt.bootstrap_error is not None:
+            init_err = mt.bootstrap_error
+            with self._sched_lock:
+                self._cleanup_failed_start_locked(
+                    mt=mt,
+                    thread_obj=thread_obj,
+                    done_event=done_event,
+                    creator_actor=creator_actor,
+                    prev_creator_actor_seq=prev_creator_actor_seq,
+                    caller=caller,
+                    prev_caller_vc=prev_caller_vc,
+                    prev_next_tid=prev_next_tid,
+                    has_prev_managed=has_prev_managed,
+                    prev_managed=prev_managed,
+                    has_prev_rewind_managed=has_prev_rewind_managed,
+                    prev_rewind_managed=prev_rewind_managed,
+                    is_orig_thread_obj=is_orig_thread_obj,
+                )
+            self._update_concurrency_epoch()
+            done_event.wait(timeout=1.0)
+            raise init_err
 
         with self._sched_lock:
             if self._abort_requested:
@@ -3406,32 +3454,116 @@ class RewindScheduler:
             return self.virtual_time_ns
         return self.virtual_time_ns + max(1, math.ceil(timeout * 1_000_000_000))
 
+    def _cleanup_failed_start_locked(
+        self,
+        *,
+        mt: ManagedThread,
+        thread_obj: Any,
+        done_event: Any,
+        creator_actor: tuple[int, int] | None,
+        prev_creator_actor_seq: int | None,
+        caller: ManagedThread,
+        prev_caller_vc: list[int],
+        prev_next_tid: int,
+        has_prev_managed: bool,
+        prev_managed: Any,
+        has_prev_rewind_managed: bool,
+        prev_rewind_managed: Any,
+        is_orig_thread_obj: bool,
+    ) -> None:
+        tid = mt.tid
+        os_tid = mt.os_thread_ident
+        if os_tid is not None and self._os_to_managed.get(os_tid) is mt:
+            self._os_to_managed.pop(os_tid, None)
+        if mt.state != "finished":
+            mt.state = "finished"
+            self.live_thread_count = max(0, self.live_thread_count - 1)
+        mt.cond.notify_all()
+        self._threads.pop(tid, None)
+        if self._threads_ordered and self._threads_ordered[-1] is mt:
+            self._threads_ordered.pop()
+        else:
+            try:
+                self._threads_ordered.remove(mt)
+            except ValueError:
+                pass
+        try:
+            self._worker_done_events.remove(done_event)
+        except ValueError:
+            pass
+        self._actor_vcs.pop((tid, 0), None)
+        if creator_actor is not None:
+            creator_vc_map = self._actor_vcs.get(creator_actor)
+            if creator_vc_map is not None:
+                if prev_creator_actor_seq is None:
+                    creator_vc_map.pop(creator_actor, None)
+                else:
+                    creator_vc_map[creator_actor] = prev_creator_actor_seq
+        caller.vc = prev_caller_vc
+        if self._next_tid == tid + 1:
+            self._next_tid = prev_next_tid
+        if has_prev_managed:
+            thread_obj._managed = prev_managed
+        else:
+            try:
+                delattr(thread_obj, "_managed")
+            except AttributeError:
+                pass
+        if is_orig_thread_obj:
+            if has_prev_rewind_managed:
+                thread_obj._rewind_managed = prev_rewind_managed
+            else:
+                try:
+                    delattr(thread_obj, "_rewind_managed")
+                except AttributeError:
+                    pass
+
     def _child_thread_entry(self, mt: ManagedThread, thread_obj: Any, ready_event: Any, done_event: Any) -> None:
         ident = _orig.orig_get_ident()
-        mt.os_thread_ident = ident
-        mt.os_native_id = _orig.orig_get_native_id()
-        if not isinstance(thread_obj, type) and hasattr(thread_obj, "_ident"):
-            try:
-                thread_obj._ident = ident
-                if hasattr(thread_obj, "_native_id"):
-                    thread_obj._native_id = mt.os_native_id
-            except Exception:
-                pass
-        self._os_to_managed[ident] = mt
         active_lock = getattr(threading, "_active_limbo_lock", None)
         active_map = getattr(threading, "_active", None)
         prev_active = None
-        if active_map is not None:
-            if active_lock is not None:
-                with active_lock:
-                    prev_active = active_map.get(ident)
-                    active_map[ident] = thread_obj
-            else:
-                prev_active = active_map.get(ident)
-                active_map[ident] = thread_obj
-        ready_event.set()
-
+        added_to_active = False
+        ready_signaled = False
+        bootstrap_failed = False
         try:
+            try:
+                native_id = _orig.orig_get_native_id()
+                with self._sched_lock:
+                    if self._abort_requested or self._finished or mt.state == "finished":
+                        return
+                    mt.os_thread_ident = ident
+                    mt.os_native_id = native_id
+                    self._os_to_managed[ident] = mt
+
+                if active_map is not None:
+                    if active_lock is not None:
+                        with active_lock:
+                            prev_active = active_map.get(ident)
+                            active_map[ident] = thread_obj
+                            added_to_active = True
+                    else:
+                        prev_active = active_map.get(ident)
+                        active_map[ident] = thread_obj
+                        added_to_active = True
+
+                if not isinstance(thread_obj, type) and hasattr(thread_obj, "_ident"):
+                    try:
+                        thread_obj._ident = ident
+                        if hasattr(thread_obj, "_native_id"):
+                            thread_obj._native_id = mt.os_native_id
+                    except AttributeError:
+                        pass
+            except BaseException as exc:
+                bootstrap_failed = True
+                mt.bootstrap_error = exc
+                return
+            finally:
+                mt.in_bootstrap = False
+                if not ready_signaled:
+                    ready_signaled = True
+                    ready_event.set()
+
             with self._sched_lock:
                 while self._active_tid != mt.tid and not self._abort_requested:
                     mt.cond.wait()
@@ -3485,7 +3617,7 @@ class RewindScheduler:
                         failure.step = self.current_step
                         self._uncaught_thread_error = failure
         finally:
-            if active_map is not None:
+            if added_to_active and active_map is not None:
                 if active_lock is not None:
                     with active_lock:
                         if active_map.get(ident) is thread_obj:
@@ -3499,12 +3631,20 @@ class RewindScheduler:
                             active_map[ident] = prev_active
                         else:
                             active_map.pop(ident, None)
-            if hasattr(thread_obj, "_is_stopped"):
-                try:
+            try:
+                if hasattr(thread_obj, "_is_stopped"):
                     thread_obj._is_stopped = True
-                except Exception:
-                    pass
-            self._thread_exit(mt)
+            except Exception:
+                pass
+            if bootstrap_failed:
+                with self._sched_lock:
+                    if self._os_to_managed.get(ident) is mt:
+                        self._os_to_managed.pop(ident, None)
+                    if mt.state != "finished":
+                        mt.state = "finished"
+                        self.live_thread_count = max(0, self.live_thread_count - 1)
+            else:
+                self._thread_exit(mt)
             done_event.set()
 
     def _thread_exit(self, mt: ManagedThread) -> None:
@@ -3515,6 +3655,9 @@ class RewindScheduler:
 
     def _finish_thread(self, mt: ManagedThread) -> None:
         with self._sched_lock:
+            os_tid = mt.os_thread_ident
+            if os_tid is not None and self._os_to_managed.get(os_tid) is mt:
+                self._os_to_managed.pop(os_tid, None)
             if mt.state == "finished":
                 return
             mt.state = "finished"
@@ -3692,6 +3835,8 @@ class RewindScheduler:
             return  # cleanup-only after abort: no further scheduling for this thread
         with self._sched_lock:
             caller = self._require_caller_locked()
+            if caller.in_bootstrap:
+                return 0
             if loc:
                 caller.loc = loc
             self._schedule_decision_locked(
@@ -3771,6 +3916,8 @@ class RewindScheduler:
     def selector_yield(self, loc: str = "", step_ns: int = 1_000_000) -> None:
         with self._sched_lock:
             caller = self._require_caller_locked()
+            if caller.in_bootstrap:
+                return 0
             if loc:
                 caller.loc = loc
             caller.in_selector_yield = True
@@ -3902,6 +4049,8 @@ class RewindScheduler:
             return 0
         with self._sched_lock:
             caller = self._require_caller_locked()
+            if caller.in_bootstrap:
+                return 0
             if loc:
                 caller.loc = loc
             if self._abort_requested or self._finished:
@@ -7293,7 +7442,11 @@ class RewindScheduler:
                 safe_k = resolve_nonprimitive_race_key(raw_k, self.alloc_race_obj_id)
                 obj_key = ("subscr", obj_key[1], safe_k)
                 sub_key = safe_k
-                obj_label = f"{obj_key[1]}[*]" if safe_k == "*" else f"{obj_key[1]}[{safe_k!r}]"
+                obj_label = (
+                    f"{obj_key[1]}[*]"
+                    if (type(safe_k) is str and safe_k == "*")
+                    else f"{obj_key[1]}[{safe_k!r}]"
+                )
         with self._sched_lock:
             if self._abort_requested or self._finished or self._can_skip_race_check_locked():
                 return
@@ -9124,7 +9277,7 @@ class RewindScheduler:
         if self._abort_requested:
             raise RewindAbortError()
         caller = self.get_managed_thread()
-        if caller is None:
+        if caller is None or caller.state == "finished":
             raise RewindAbortError()
         if caller.yielded_by_watchdog:
             caller.yielded_by_watchdog = False
@@ -10152,9 +10305,10 @@ class RewindScheduler:
                 t_ident = os_t.ident
                 if t_ident is None or not os_t.is_alive():
                     continue
+                os_mt = self._os_to_managed.get(t_ident)
                 if (
                     t_ident in self._baseline_os_idents
-                    or t_ident in self._os_to_managed
+                    or (os_mt is not None and os_mt.state != "finished")
                     or t_ident in _INTERNAL_OS_IDENTS
                     or getattr(os_t, "_is_rewind_internal", False)
                 ):

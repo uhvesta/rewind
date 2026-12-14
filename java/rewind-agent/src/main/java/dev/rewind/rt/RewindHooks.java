@@ -13,6 +13,7 @@ import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
@@ -25,6 +26,7 @@ import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.net.Authenticator;
 import java.net.BindException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -130,7 +132,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
@@ -197,6 +202,23 @@ public final class RewindHooks {
     private static final Object TIMER_TASK_LOCK = new Object();
     private static final ReferenceQueue<Object> TIMER_TASK_QUEUE = new ReferenceQueue<>();
     private static final Map<WeakIdentityKey, RewindTimer.TimerEntry> TIMER_TASKS = new HashMap<>();
+
+    public static final class AtomicFieldInfo {
+        public final String fieldId;
+        public final String descriptor;
+
+        AtomicFieldInfo(String fieldId, String descriptor) {
+            this.fieldId = fieldId;
+            this.descriptor = descriptor;
+        }
+    }
+
+    private static final Object ATOMIC_UPDATER_LOCK = new Object();
+    private static final ReferenceQueue<Object> ATOMIC_UPDATER_QUEUE = new ReferenceQueue<>();
+    private static final Map<WeakIdentityKey, AtomicFieldInfo> ATOMIC_UPDATERS = new HashMap<>();
+    private static final AtomicLong NEXT_UNREGISTERED_UPDATER_ID = new AtomicLong();
+
+    private static volatile boolean authenticatorSetDefaultCalled = false;
 
     private static final Method THREAD_IS_VIRTUAL_METHOD = resolveMethod(Thread.class, "isVirtual");
     private static final Method START_VIRTUAL_THREAD_METHOD = resolveMethod(Thread.class, "startVirtualThread", Runnable.class);
@@ -618,6 +640,223 @@ public final class RewindHooks {
         MethodHandle mh = lookup.unreflectSetter(field);
         onUnreflectSetter(field);
         return mh;
+    }
+
+    public static MethodHandle lookupFindVirtual(
+            MethodHandles.Lookup lookup, Class<?> refc, String name, MethodType type)
+            throws NoSuchMethodException, IllegalAccessException {
+        MethodHandle mh = lookup.findVirtual(refc, name, type);
+        return RewindVarHandleSupport.afterLookupFindVirtual(lookup, refc, name, type, mh);
+    }
+
+    public static MethodHandle lookupFindStatic(
+            MethodHandles.Lookup lookup, Class<?> refc, String name, MethodType type)
+            throws NoSuchMethodException, IllegalAccessException {
+        MethodHandle mh = lookup.findStatic(refc, name, type);
+        return RewindVarHandleSupport.afterLookupFindStatic(lookup, refc, name, type, mh);
+    }
+
+    public static MethodHandle lookupBind(
+            MethodHandles.Lookup lookup, Object receiver, String name, MethodType type)
+            throws NoSuchMethodException, IllegalAccessException {
+        MethodHandle mh = lookup.bind(receiver, name, type);
+        return RewindVarHandleSupport.afterLookupBind(lookup, receiver, name, type, mh);
+    }
+
+    public static MethodHandle lookupUnreflect(MethodHandles.Lookup lookup, Method method)
+            throws IllegalAccessException {
+        MethodHandle mh = lookup.unreflect(method);
+        return RewindVarHandleSupport.afterLookupUnreflect(lookup, method, mh);
+    }
+
+    public static void authenticatorSetDefault(Authenticator a) {
+        authenticatorSetDefaultCalled = true;
+        Authenticator.setDefault(a);
+    }
+
+    public static void resetAuthenticatorSetDefaultCalled() {
+        authenticatorSetDefaultCalled = false;
+    }
+
+    public static boolean consumeAuthenticatorSetDefaultCalled() {
+        boolean called = authenticatorSetDefaultCalled;
+        authenticatorSetDefaultCalled = false;
+        return called;
+    }
+
+    @SuppressWarnings("unused")
+    private static void noteAuthenticatorSetDefaultFilter() {
+        authenticatorSetDefaultCalled = true;
+    }
+
+    @SuppressWarnings("unused")
+    private static Object foldNewUpdater2(Object updater, Class<?> tclass, String fieldName) {
+        registerAtomicFieldUpdater(updater, tclass, fieldName);
+        return updater;
+    }
+
+    @SuppressWarnings("unused")
+    private static Object foldNewUpdater3(
+            Object updater, Class<?> tclass, Class<?> vclass, String fieldName) {
+        registerAtomicFieldUpdater(updater, tclass, fieldName);
+        return updater;
+    }
+
+    private static MethodHandle findHookStatic(String name, MethodType type) {
+        try {
+            return MethodHandles.lookup().findStatic(RewindHooks.class, name, type);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    static MethodHandle wrapCommonLookupFindVirtual(
+            MethodHandles.Lookup lookup, Class<?> refc, String name, MethodType type, MethodHandle mh) {
+        if (refc == MethodHandles.Lookup.class && mh != null && name != null) {
+            return redirectLookupMethod(lookup, name, type, null, mh);
+        }
+        return mh;
+    }
+
+    static MethodHandle wrapCommonLookupFindStatic(
+            MethodHandles.Lookup lookup, Class<?> refc, String name, MethodType type, MethodHandle mh) {
+        if (mh == null || refc == null || name == null) {
+            return mh;
+        }
+        if ((refc == AtomicIntegerFieldUpdater.class || refc == AtomicLongFieldUpdater.class)
+                && "newUpdater".equals(name)
+                && mh.type().parameterCount() == 2) {
+            MethodHandle post = findHookStatic("foldNewUpdater2",
+                    MethodType.methodType(Object.class, Object.class, Class.class, String.class));
+            if (post != null) {
+                MethodHandle adapted = post.asType(MethodType.methodType(
+                        mh.type().returnType(), mh.type().returnType(), Class.class, String.class));
+                return MethodHandles.foldArguments(adapted, mh);
+            }
+        }
+        if (refc == AtomicReferenceFieldUpdater.class
+                && "newUpdater".equals(name)
+                && mh.type().parameterCount() == 3) {
+            MethodHandle post = findHookStatic("foldNewUpdater3",
+                    MethodType.methodType(Object.class, Object.class, Class.class, Class.class, String.class));
+            if (post != null) {
+                MethodHandle adapted = post.asType(MethodType.methodType(
+                        mh.type().returnType(), mh.type().returnType(), Class.class, Class.class, String.class));
+                return MethodHandles.foldArguments(adapted, mh);
+            }
+        }
+        if (refc == Authenticator.class && "setDefault".equals(name)) {
+            MethodHandle note = findHookStatic("noteAuthenticatorSetDefaultFilter", MethodType.methodType(void.class));
+            if (note != null) {
+                return MethodHandles.foldArguments(mh, note);
+            }
+        }
+        return mh;
+    }
+
+    static MethodHandle wrapCommonLookupBind(
+            MethodHandles.Lookup lookup, Object receiver, String name, MethodType type, MethodHandle mh) {
+        if (receiver instanceof MethodHandles.Lookup && mh != null && name != null) {
+            return redirectLookupMethod(lookup, name, type, (MethodHandles.Lookup) receiver, mh);
+        }
+        return mh;
+    }
+
+    static MethodHandle wrapCommonLookupUnreflect(
+            MethodHandles.Lookup lookup, Method method, MethodHandle mh) {
+        if (method == null || mh == null) {
+            return mh;
+        }
+        Class<?> decl = method.getDeclaringClass();
+        String name = method.getName();
+        MethodType type = MethodType.methodType(method.getReturnType(), method.getParameterTypes());
+        if (decl == MethodHandles.Lookup.class) {
+            return redirectLookupMethod(lookup, name, type, null, mh);
+        }
+        return wrapCommonLookupFindStatic(lookup, decl, name, type, mh);
+    }
+
+    private static MethodHandle redirectLookupMethod(
+            MethodHandles.Lookup callerLookup,
+            String name,
+            MethodType type,
+            MethodHandles.Lookup boundLookup,
+            MethodHandle fallback) {
+        String hookName;
+        if ("findStaticSetter".equals(name)) {
+            hookName = "lookupFindStaticSetter";
+        } else if ("unreflectSetter".equals(name)) {
+            hookName = "lookupUnreflectSetter";
+        } else if ("findVirtual".equals(name)) {
+            hookName = "lookupFindVirtual";
+        } else if ("findStatic".equals(name)) {
+            hookName = "lookupFindStatic";
+        } else if ("bind".equals(name)) {
+            hookName = "lookupBind";
+        } else if ("unreflect".equals(name)) {
+            hookName = "lookupUnreflect";
+        } else {
+            return fallback;
+        }
+        MethodType hookType = MethodType.methodType(
+                MethodHandle.class,
+                concatenateLookupParam(type.parameterArray()));
+        try {
+            MethodHandle target = (callerLookup != null ? callerLookup : MethodHandles.lookup())
+                    .findStatic(RewindHooks.class, hookName, hookType);
+            if (boundLookup != null) {
+                target = target.bindTo(boundLookup);
+            }
+            return target.asType(fallback.type());
+        } catch (Throwable t) {
+            return fallback;
+        }
+    }
+
+    private static Class<?>[] concatenateLookupParam(Class<?>[] params) {
+        Class<?>[] out = new Class<?>[params.length + 1];
+        out[0] = MethodHandles.Lookup.class;
+        System.arraycopy(params, 0, out, 1, params.length);
+        return out;
+    }
+
+    public static void registerAtomicFieldUpdater(Object updater, Class<?> tclass, String fieldName) {
+        if (updater == null || tclass == null || fieldName == null || fieldName.isEmpty()) {
+            return;
+        }
+        Field declared = RewindScheduler.findDeclaringField(tclass, fieldName, null);
+        Class<?> declaringClass = declared != null ? declared.getDeclaringClass() : tclass;
+        String owner = declaringClass.getName().replace('.', '/');
+        String desc = declared != null ? RewindVarHandles.fieldDescriptor(declared.getType()) : "";
+        AtomicFieldInfo info = new AtomicFieldInfo(owner + "#" + fieldName, desc);
+        synchronized (ATOMIC_UPDATER_LOCK) {
+            expungeUpdatersLocked();
+            ATOMIC_UPDATERS.put(new WeakIdentityKey(updater, ATOMIC_UPDATER_QUEUE), info);
+        }
+    }
+
+    public static AtomicFieldInfo resolveAtomicFieldUpdater(Object updater) {
+        if (updater == null) {
+            return null;
+        }
+        synchronized (ATOMIC_UPDATER_LOCK) {
+            expungeUpdatersLocked();
+            WeakIdentityKey probe = new WeakIdentityKey(updater, null);
+            AtomicFieldInfo info = ATOMIC_UPDATERS.get(probe);
+            if (info == null) {
+                info = new AtomicFieldInfo(
+                        "updater#" + NEXT_UNREGISTERED_UPDATER_ID.incrementAndGet(), "");
+                ATOMIC_UPDATERS.put(new WeakIdentityKey(updater, ATOMIC_UPDATER_QUEUE), info);
+            }
+            return info;
+        }
+    }
+
+    private static void expungeUpdatersLocked() {
+        Reference<?> ref;
+        while ((ref = ATOMIC_UPDATER_QUEUE.poll()) != null) {
+            ATOMIC_UPDATERS.remove(ref);
+        }
     }
 
     public static void onUnsafePutField(Object target, long offset) {
@@ -1061,10 +1300,14 @@ public final class RewindHooks {
     }
 
     public static void onAtomicAfter(Object target, String methodName, boolean succeeded) {
+        onAtomicAfter(target, null, methodName, succeeded);
+    }
+
+    public static void onAtomicAfter(Object target, Object locationArg, String methodName, boolean succeeded) {
         if ((!STALE_READS_ACTIVE && !RewindScheduler.isDetectRacesActive()) || !RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
-            sched.onAtomicAfter(target, methodName, succeeded);
+            sched.onAtomicAfter(target, locationArg, methodName, succeeded);
         }
     }
 
@@ -1092,6 +1335,11 @@ public final class RewindHooks {
     }
 
     public static void onAtomicTarget(Object target, String owner, String methodName, String sourceFile, int line) {
+        onAtomicTarget(target, null, owner, methodName, sourceFile, line);
+    }
+
+    public static void onAtomicTarget(
+            Object target, Object locationArg, String owner, String methodName, String sourceFile, int line) {
         if (target == null || methodName == null || !RewindScheduler.isDetectCheckThenActEnabled()) {
             return;
         }
@@ -1103,7 +1351,9 @@ public final class RewindHooks {
         boolean isAtomicRmw;
         if ("get".equals(methodName) || "getPlain".equals(methodName)
                 || "getAcquire".equals(methodName) || "getOpaque".equals(methodName)
-                || "getVolatile".equals(methodName)) {
+                || "getVolatile".equals(methodName)
+                || "intValue".equals(methodName) || "longValue".equals(methodName)
+                || "floatValue".equals(methodName) || "doubleValue".equals(methodName)) {
             isWrite = false;
             isAtomicRmw = false;
         } else if ("set".equals(methodName) || "lazySet".equals(methodName)
@@ -1121,7 +1371,7 @@ public final class RewindHooks {
         } else {
             return;
         }
-        sched.onAtomicCheckThenAct(target, methodName, isWrite, isAtomicRmw, fileLoc(sourceFile, line));
+        sched.onAtomicCheckThenAct(target, locationArg, methodName, isWrite, isAtomicRmw, fileLoc(sourceFile, line));
     }
 
     public static void varHandleRecordWrite(
@@ -1129,14 +1379,15 @@ public final class RewindHooks {
             boolean establishHb, String sourceFile, int line) {
         String opName = (methodName != null && !methodName.isEmpty()) ? methodName : "set";
         Object keyTarget = target != null ? target : vh;
-        if ((STALE_READS_ACTIVE || (establishHb && RewindScheduler.isDetectRacesActive()))
+        boolean isPlain = !establishHb && !opName.endsWith("Opaque") && !opName.startsWith("weakCompareAndSet");
+        if ((STALE_READS_ACTIVE || ((establishHb || isPlain) && RewindScheduler.isDetectRacesActive()))
                 && RewindScheduler.isActive() && keyTarget != null) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
                 String fieldId = "vh#" + identityHashCode(vh);
                 sched.recordWeakWrite(
-                        keyTarget, fieldId, oldVal, boxedVal,
-                        establishHb, fileLoc(sourceFile, line));
+                        keyTarget, fieldId, "", oldVal, boxedVal, opName,
+                        establishHb, fileLoc(sourceFile, line), true, isPlain);
             }
         }
         onAtomicTarget(keyTarget, "java/lang/invoke/VarHandle", opName, sourceFile, line);
@@ -1148,12 +1399,14 @@ public final class RewindHooks {
         String opName = establishHb ? "getVolatile" : "get";
         Object keyTarget = target != null ? target : vh;
         Object res = actualVal;
-        if ((STALE_READS_ACTIVE || (establishHb && RewindScheduler.isDetectRacesActive()))
+        if ((STALE_READS_ACTIVE || RewindScheduler.isDetectRacesActive())
                 && RewindScheduler.isActive() && keyTarget != null) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
                 String fieldId = "vh#" + identityHashCode(vh);
-                res = sched.maybeStaleWeakRead(keyTarget, fieldId, actualVal, establishHb, fileLoc(sourceFile, line));
+                res = sched.maybeStaleWeakRead(
+                        keyTarget, fieldId, "", actualVal, opName,
+                        establishHb, fileLoc(sourceFile, line), true, !establishHb);
             }
         }
         onAtomicTarget(keyTarget, "java/lang/invoke/VarHandle", opName, sourceFile, line);
@@ -2136,7 +2389,14 @@ public final class RewindHooks {
         }
     }
 
+    static void noteClinitEnvDependency(String source) {
+        if (RewindStaticUndoLog.isClinitActive()) {
+            RewindStaticUndoLog.requireRetire("clinit_env:" + source);
+        }
+    }
+
     public static long nanoTime() {
+        noteClinitEnvDependency("System.nanoTime");
         if (!RewindScheduler.isActive()) return System.nanoTime();
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return System.nanoTime();
@@ -2146,6 +2406,7 @@ public final class RewindHooks {
     }
 
     public static long currentTimeMillis() {
+        noteClinitEnvDependency("System.currentTimeMillis");
         if (!RewindScheduler.isActive()) return System.currentTimeMillis();
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return System.currentTimeMillis();
@@ -2155,6 +2416,7 @@ public final class RewindHooks {
     }
 
     public static Instant instantNow() {
+        noteClinitEnvDependency("Instant.now");
         if (!RewindScheduler.isActive()) return Instant.now();
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return Instant.now();
@@ -2221,6 +2483,7 @@ public final class RewindHooks {
     }
 
     public static String getenv(String name) {
+        noteClinitEnvDependency("System.getenv");
         String val = System.getenv(name);
         if (RewindScheduler.isManifestActive()) {
             RewindScheduler sched = RewindScheduler.current();
@@ -2232,6 +2495,7 @@ public final class RewindHooks {
     }
 
     public static Map<String, String> getenv() {
+        noteClinitEnvDependency("System.getenv");
         Map<String, String> map = System.getenv();
         if (RewindScheduler.isManifestActive()) {
             RewindScheduler sched = RewindScheduler.current();
@@ -2243,6 +2507,7 @@ public final class RewindHooks {
     }
 
     public static String getProperty(String key) {
+        noteClinitEnvDependency("System.getProperty");
         String val = System.getProperty(key);
         if (RewindScheduler.isManifestActive()) {
             RewindScheduler sched = RewindScheduler.current();
@@ -2254,6 +2519,7 @@ public final class RewindHooks {
     }
 
     public static String getProperty(String key, String def) {
+        noteClinitEnvDependency("System.getProperty");
         String val = System.getProperty(key, def);
         if (RewindScheduler.isManifestActive()) {
             RewindScheduler sched = RewindScheduler.current();
@@ -2265,6 +2531,7 @@ public final class RewindHooks {
     }
 
     public static Properties getProperties() {
+        noteClinitEnvDependency("System.getProperties");
         Properties props = System.getProperties();
         if (RewindScheduler.isManifestActive()) {
             RewindScheduler sched = RewindScheduler.current();
@@ -2275,11 +2542,57 @@ public final class RewindHooks {
         return props;
     }
 
+    public static boolean booleanGetBoolean(String name) {
+        return ((Boolean) readSystemPropertyValue(
+                "Boolean.getBoolean", name, Boolean.valueOf(Boolean.getBoolean(name)))).booleanValue();
+    }
+
+    public static Integer integerGetInteger(String nm) {
+        return readSystemPropertyValue("Integer.getInteger", nm, Integer.getInteger(nm));
+    }
+
+    public static Integer integerGetInteger(String nm, int def) {
+        return readSystemPropertyValue("Integer.getInteger", nm, Integer.getInteger(nm, def));
+    }
+
+    public static Integer integerGetInteger(String nm, Integer def) {
+        return readSystemPropertyValue("Integer.getInteger", nm, Integer.getInteger(nm, def));
+    }
+
+    public static Long longGetLong(String nm) {
+        return readSystemPropertyValue("Long.getLong", nm, Long.getLong(nm));
+    }
+
+    public static Long longGetLong(String nm, long def) {
+        return readSystemPropertyValue("Long.getLong", nm, Long.getLong(nm, def));
+    }
+
+    public static Long longGetLong(String nm, Long def) {
+        return readSystemPropertyValue("Long.getLong", nm, Long.getLong(nm, def));
+    }
+
+    private static <T> T readSystemPropertyValue(String source, String key, T value) {
+        noteClinitEnvDependency(source);
+        if (RewindScheduler.isManifestActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordSysPropReadForManifest(key, key != null ? System.getProperty(key) : null);
+            }
+        }
+        return value;
+    }
+
+    public static Charset charsetDefaultCharset() {
+        noteClinitEnvDependency("Charset.defaultCharset");
+        return Charset.defaultCharset();
+    }
+
     public static Clock clockSystemUTC() {
         return RewindClock.UTC;
     }
 
     public static Clock clockSystemDefaultZone() {
+        noteClinitEnvDependency("Clock.systemDefaultZone");
         if (RewindScheduler.isActive()) {
             RewindScheduler sched = RewindScheduler.current();
             return new RewindClock(sched != null ? sched.getVirtualZoneId() : ZoneId.of("UTC"));
@@ -2288,6 +2601,7 @@ public final class RewindHooks {
     }
 
     public static int availableProcessors() {
+        noteClinitEnvDependency("Runtime.availableProcessors");
         if (RewindScheduler.isActive()) {
             RewindScheduler sched = RewindScheduler.current();
             return sched != null ? sched.getVirtualCpus() : 4;
@@ -2296,6 +2610,7 @@ public final class RewindHooks {
     }
 
     public static int availableProcessors(Runtime r) {
+        noteClinitEnvDependency("Runtime.availableProcessors");
         if (r == null) {
             throw new NullPointerException();
         }
@@ -2307,6 +2622,7 @@ public final class RewindHooks {
     }
 
     public static ZoneId zoneIdSystemDefault() {
+        noteClinitEnvDependency("ZoneId.systemDefault");
         if (RewindScheduler.isActive()) {
             RewindScheduler sched = RewindScheduler.current();
             return sched != null ? sched.getVirtualZoneId() : ZoneId.of("UTC");
@@ -2315,6 +2631,7 @@ public final class RewindHooks {
     }
 
     public static TimeZone timeZoneGetDefault() {
+        noteClinitEnvDependency("TimeZone.getDefault");
         if (RewindScheduler.isActive()) {
             RewindScheduler sched = RewindScheduler.current();
             ZoneId zone = sched != null ? sched.getVirtualZoneId() : ZoneId.of("UTC");
@@ -2324,6 +2641,7 @@ public final class RewindHooks {
     }
 
     public static Locale localeGetDefault() {
+        noteClinitEnvDependency("Locale.getDefault");
         if (RewindScheduler.isActive()) {
             RewindScheduler sched = RewindScheduler.current();
             return sched != null ? sched.getVirtualLocale() : Locale.ROOT;
@@ -2336,6 +2654,7 @@ public final class RewindHooks {
     }
 
     public static Calendar calendarGetInstance() {
+        noteClinitEnvDependency("Calendar.getInstance");
         if (RewindScheduler.isActive()) {
             Calendar cal = Calendar.getInstance(timeZoneGetDefault(), localeGetDefault());
             cal.setTimeInMillis(currentTimeMillis());
@@ -2345,6 +2664,7 @@ public final class RewindHooks {
     }
 
     public static Calendar calendarGetInstance(TimeZone zone) {
+        noteClinitEnvDependency("Calendar.getInstance");
         if (RewindScheduler.isActive()) {
             Calendar cal = Calendar.getInstance(zone, localeGetDefault());
             cal.setTimeInMillis(currentTimeMillis());
@@ -2354,6 +2674,7 @@ public final class RewindHooks {
     }
 
     public static Calendar calendarGetInstance(Locale aLocale) {
+        noteClinitEnvDependency("Calendar.getInstance");
         if (RewindScheduler.isActive()) {
             Calendar cal = Calendar.getInstance(timeZoneGetDefault(), aLocale);
             cal.setTimeInMillis(currentTimeMillis());
@@ -2363,6 +2684,7 @@ public final class RewindHooks {
     }
 
     public static Calendar calendarGetInstance(TimeZone zone, Locale aLocale) {
+        noteClinitEnvDependency("Calendar.getInstance");
         Calendar cal = Calendar.getInstance(zone, aLocale);
         if (RewindScheduler.isActive()) {
             cal.setTimeInMillis(currentTimeMillis());
@@ -2371,6 +2693,7 @@ public final class RewindHooks {
     }
 
     public static Clock clockSystem(ZoneId zone) {
+        noteClinitEnvDependency("Clock.system");
         Objects.requireNonNull(zone, "zone");
         if (ZoneOffset.UTC.equals(zone)) {
             return RewindClock.UTC;
@@ -2436,6 +2759,7 @@ public final class RewindHooks {
 
         @Override
         public long millis() {
+            noteClinitEnvDependency("Clock.millis");
             if (!RewindScheduler.isActive()) {
                 return Clock.system(zone).millis();
             }
@@ -2444,6 +2768,7 @@ public final class RewindHooks {
 
         @Override
         public Instant instant() {
+            noteClinitEnvDependency("Clock.instant");
             if (!RewindScheduler.isActive()) {
                 return Clock.system(zone).instant();
             }
@@ -2478,6 +2803,7 @@ public final class RewindHooks {
     }
 
     public static long nextUserSeed() {
+        noteClinitEnvDependency("Random");
         if (!RewindScheduler.isActive()) return System.nanoTime();
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return System.nanoTime();
@@ -2486,10 +2812,12 @@ public final class RewindHooks {
     }
 
     public static Random newRandom() {
+        noteClinitEnvDependency("Random");
         return new RewindRandom();
     }
 
     public static ThreadLocalRandom threadLocalRandom() {
+        noteClinitEnvDependency("ThreadLocalRandom");
         return ThreadLocalRandom.current();
     }
 
@@ -2550,6 +2878,7 @@ public final class RewindHooks {
     }
 
     public static double mathRandom() {
+        noteClinitEnvDependency("Math.random");
         if (!RewindScheduler.isActive()) return Math.random();
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return Math.random();
@@ -5201,6 +5530,9 @@ public final class RewindHooks {
     }
 
     private static void auditFs(String op, Path path, String sourceFile, int line) {
+        if (path != null) {
+            noteClinitEnvDependency(op != null ? op : "fs");
+        }
         if (path == null || !RewindScheduler.isActive()) {
             return;
         }
@@ -5227,6 +5559,9 @@ public final class RewindHooks {
     }
 
     private static void auditFs(String op, File file, String sourceFile, int line) {
+        if (file != null) {
+            noteClinitEnvDependency(op != null ? op : "fs");
+        }
         if (file == null || !RewindScheduler.isActive()) {
             return;
         }
@@ -5726,6 +6061,11 @@ public final class RewindHooks {
     }
 
     public static boolean shouldInterceptMethodInvoke(Method method) {
+        if (method != null && method.getDeclaringClass() == Authenticator.class
+                && "setDefault".equals(method.getName())
+                && method.getParameterCount() == 1) {
+            return true;
+        }
         return RewindScheduler.isActive()
                 && method != null
                 && method.getDeclaringClass() == Executors.class
@@ -5734,6 +6074,13 @@ public final class RewindHooks {
 
     public static Object methodInvoke(Method method, Object target, Object[] args)
             throws IllegalAccessException, IllegalArgumentException, InvocationTargetException {
+        if (method != null && method.getDeclaringClass() == Authenticator.class
+                && "setDefault".equals(method.getName())
+                && method.getParameterCount() == 1) {
+            Object res = method.invoke(target, args);
+            authenticatorSetDefaultCalled = true;
+            return res;
+        }
         if (RewindScheduler.isActive() && method != null && method.getDeclaringClass() == Executors.class) {
             Class<?>[] params = method.getParameterTypes();
             String name = method.getName();

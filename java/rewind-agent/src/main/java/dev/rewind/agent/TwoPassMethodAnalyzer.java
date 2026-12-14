@@ -432,6 +432,8 @@ public final class TwoPassMethodAnalyzer {
         public final Map<String, Set<String>> jdkConstructorUses;
         /** Owners whose substitution is skipped in this class; computed once by the transformer (retries reuse it). */
         volatile Set<String> skippedSubstitutions;
+        /** Non-null when {@code <clinit>} reads env/time/randomness or dynamically initializes non-constant statics. */
+        public final String clinitRetireReason;
 
         ClassAnalysis(
                 String className,
@@ -440,7 +442,7 @@ public final class TwoPassMethodAnalyzer {
                 boolean canUseComputeMaxs
         ) {
             this(className, localEffectivelyFinalFields, methods, canUseComputeMaxs,
-                    Collections.<String, Set<String>>emptyMap());
+                    Collections.<String, Set<String>>emptyMap(), null);
         }
 
         ClassAnalysis(
@@ -450,11 +452,23 @@ public final class TwoPassMethodAnalyzer {
                 boolean canUseComputeMaxs,
                 Map<String, Set<String>> jdkConstructorUses
         ) {
+            this(className, localEffectivelyFinalFields, methods, canUseComputeMaxs, jdkConstructorUses, null);
+        }
+
+        ClassAnalysis(
+                String className,
+                Set<String> localEffectivelyFinalFields,
+                Map<String, MethodAnalysis> methods,
+                boolean canUseComputeMaxs,
+                Map<String, Set<String>> jdkConstructorUses,
+                String clinitRetireReason
+        ) {
             this.className = className;
             this.localEffectivelyFinalFields = localEffectivelyFinalFields;
             this.methods = methods;
             this.canUseComputeMaxs = canUseComputeMaxs;
             this.jdkConstructorUses = jdkConstructorUses;
+            this.clinitRetireReason = clinitRetireReason;
         }
 
         public boolean isLocalEffectivelyFinal(String fieldName) {
@@ -652,12 +666,17 @@ public final class TwoPassMethodAnalyzer {
             }
         }
 
+        String clinitRetireReason = staticUndoLogEnabled
+                ? analyzeClinitWarmSafety(classNode, className)
+                : null;
+
         return new ClassAnalysis(
                 className,
                 Collections.unmodifiableSet(localEfFields),
                 Collections.unmodifiableMap(methodResults),
                 canComputeMaxs,
-                collectJdkConstructorUses(classNode)
+                collectJdkConstructorUses(classNode),
+                clinitRetireReason
         );
     }
 
@@ -2214,7 +2233,16 @@ public final class TwoPassMethodAnalyzer {
                     || "getenv".equals(name)
                     || "getProperty".equals(name)
                     || "getProperties".equals(name)
-                    || "identityHashCode".equals(name);
+                    || "identityHashCode".equals(name)
+                    || "lineSeparator".equals(name)
+                    || "console".equals(name)
+                    || "getSecurityManager".equals(name);
+        }
+        if (("java/lang/Boolean".equals(owner) && "getBoolean".equals(name))
+                || ("java/lang/Integer".equals(owner) && "getInteger".equals(name))
+                || ("java/lang/Long".equals(owner) && "getLong".equals(name))
+                || ("java/nio/charset/Charset".equals(owner) && "defaultCharset".equals(name))) {
+            return true;
         }
         if (owner.startsWith("java/time/")
                 || owner.startsWith("java/net/")
@@ -2257,6 +2285,1069 @@ public final class TwoPassMethodAnalyzer {
             return true;
         }
         return false;
+    }
+
+    private static final int CL_UNINIT = 0;
+    private static final int CL_CONST = 1;
+    private static final int CL_DYNAMIC = 2;
+    private static final int CL_ASSERT_STATUS = 4;
+    private static final int CL_ENUM_NEW = 8;
+
+    private static final class ClinitCheckOutcome {
+        String retireReason;
+        int returnTag = CL_CONST;
+    }
+
+    /**
+     * N-JVM-02: checks whether {@code <clinit>} (or any same-class helper called by it) reads
+     * env/system-property/time/randomness/I-O or dynamically initializes non-constant statics.
+     */
+    private static String analyzeClinitWarmSafety(ClassNode classNode, String className) {
+        if (classNode == null || classNode.methods == null) {
+            return null;
+        }
+        MethodNode clinit = null;
+        Map<String, MethodNode> ownMethods = new HashMap<>();
+        for (MethodNode m : classNode.methods) {
+            if (m != null && m.name != null && m.desc != null) {
+                if ("<clinit>".equals(m.name) && "()V".equals(m.desc)) {
+                    clinit = m;
+                }
+                ownMethods.put(m.name + m.desc, m);
+            }
+        }
+        if (clinit == null || clinit.instructions == null) {
+            return null;
+        }
+        boolean ownerIsEnum = (classNode.access & Opcodes.ACC_ENUM) != 0;
+        Map<String, FieldNode> ownFields = new HashMap<>();
+        if (classNode.fields != null) {
+            for (FieldNode fn : classNode.fields) {
+                if (fn != null && fn.name != null && fn.desc != null) {
+                    ownFields.put(fn.name + ":" + fn.desc, fn);
+                }
+            }
+        }
+        Set<String> visiting = new HashSet<>();
+        ClinitCheckOutcome out = analyzeClinitMethod(
+                className, ownerIsEnum, ownFields, ownMethods, clinit, new int[0], visiting, false);
+        return out.retireReason;
+    }
+
+    private static ClinitCheckOutcome analyzeClinitMethod(
+            String className,
+            boolean ownerIsEnum,
+            Map<String, FieldNode> ownFields,
+            Map<String, MethodNode> ownMethods,
+            MethodNode m,
+            int[] argTags,
+            Set<String> visiting,
+            boolean inheritedDynamicFlow
+    ) {
+        ClinitCheckOutcome out = new ClinitCheckOutcome();
+        String key = m.name + m.desc;
+        if (!visiting.add(key)) {
+            out.returnTag = CL_DYNAMIC;
+            return out;
+        }
+        try {
+            if (m.instructions == null) {
+                return out;
+            }
+            List<AbstractInsnNode> insns = new ArrayList<>();
+            Map<LabelNode, Integer> labelIndex = new HashMap<>();
+            int ord = 0;
+            for (AbstractInsnNode insn = m.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+                if (insn instanceof LabelNode) {
+                    labelIndex.put((LabelNode) insn, Integer.valueOf(ord));
+                } else if (insn.getOpcode() >= 0) {
+                    insns.add(insn);
+                    ord++;
+                }
+            }
+            if (insns.isEmpty()) {
+                return out;
+            }
+            int n = insns.size();
+            int maxLocals = Math.max(m.maxLocals, Math.max(argTags.length, computeMinLocals(m)));
+            int maxStack = Math.max(m.maxStack + 8, 32);
+
+            int[][] inLocals = new int[n][];
+            int[][] inStack = new int[n][];
+            int[] inSp = new int[n];
+            boolean[] inDynFlow = new boolean[n];
+            Arrays.fill(inSp, -1);
+
+            inLocals[0] = new int[maxLocals];
+            for (int i = 0; i < argTags.length && i < maxLocals; i++) {
+                inLocals[0][i] = argTags[i];
+            }
+            inStack[0] = new int[maxStack];
+            inSp[0] = 0;
+            inDynFlow[0] = inheritedDynamicFlow;
+
+            ArrayDeque<Integer> worklist = new ArrayDeque<>();
+            boolean[] inQueue = new boolean[n];
+            worklist.add(Integer.valueOf(0));
+            inQueue[0] = true;
+            int returnJoined = CL_UNINIT;
+
+            while (!worklist.isEmpty()) {
+                int idx = worklist.poll().intValue();
+                inQueue[idx] = false;
+                AbstractInsnNode insn = insns.get(idx);
+                int op = insn.getOpcode();
+
+                int[] locals = inLocals[idx].clone();
+                int[] stack = inStack[idx].clone();
+                int sp = inSp[idx];
+                boolean dynFlow = inDynFlow[idx];
+                boolean fallsThrough = true;
+
+                switch (op) {
+                    case Opcodes.NOP:
+                        break;
+                    case Opcodes.ACONST_NULL:
+                    case Opcodes.ICONST_M1:
+                    case Opcodes.ICONST_0:
+                    case Opcodes.ICONST_1:
+                    case Opcodes.ICONST_2:
+                    case Opcodes.ICONST_3:
+                    case Opcodes.ICONST_4:
+                    case Opcodes.ICONST_5:
+                    case Opcodes.BIPUSH:
+                    case Opcodes.SIPUSH:
+                    case Opcodes.FCONST_0:
+                    case Opcodes.FCONST_1:
+                    case Opcodes.FCONST_2:
+                        sp = pushInt(stack, sp, CL_CONST);
+                        break;
+                    case Opcodes.LCONST_0:
+                    case Opcodes.LCONST_1:
+                    case Opcodes.DCONST_0:
+                    case Opcodes.DCONST_1:
+                        sp = pushInt(stack, sp, CL_CONST);
+                        sp = pushInt(stack, sp, CL_CONST);
+                        break;
+                    case Opcodes.LDC: {
+                        Object cst = ((LdcInsnNode) insn).cst;
+                        int tag = (cst instanceof ConstantDynamic) ? CL_DYNAMIC : CL_CONST;
+                        int slots = (cst instanceof Long || cst instanceof Double) ? 2 : 1;
+                        sp = pushInt(stack, sp, tag);
+                        if (slots == 2) {
+                            sp = pushInt(stack, sp, tag);
+                        }
+                        break;
+                    }
+                    case Opcodes.ILOAD:
+                    case Opcodes.FLOAD:
+                    case Opcodes.ALOAD: {
+                        int var = ((VarInsnNode) insn).var;
+                        int v = (var >= 0 && var < locals.length) ? locals[var] : CL_DYNAMIC;
+                        sp = pushInt(stack, sp, v == CL_UNINIT ? CL_DYNAMIC : v);
+                        break;
+                    }
+                    case Opcodes.LLOAD:
+                    case Opcodes.DLOAD: {
+                        int var = ((VarInsnNode) insn).var;
+                        int v = (var >= 0 && var + 1 < locals.length) ? (locals[var] | locals[var + 1]) : CL_DYNAMIC;
+                        int t = (v == CL_UNINIT) ? CL_DYNAMIC : v;
+                        sp = pushInt(stack, sp, t);
+                        sp = pushInt(stack, sp, t);
+                        break;
+                    }
+                    case Opcodes.ISTORE:
+                    case Opcodes.FSTORE:
+                    case Opcodes.ASTORE: {
+                        if (sp < 1) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        int var = ((VarInsnNode) insn).var;
+                        if (var >= 0 && var < locals.length) {
+                            locals[var] = stack[sp - 1];
+                        }
+                        sp -= 1;
+                        break;
+                    }
+                    case Opcodes.LSTORE:
+                    case Opcodes.DSTORE: {
+                        if (sp < 2) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        int var = ((VarInsnNode) insn).var;
+                        if (var >= 0 && var + 1 < locals.length) {
+                            locals[var] = stack[sp - 2];
+                            locals[var + 1] = stack[sp - 1];
+                        }
+                        sp -= 2;
+                        break;
+                    }
+                    case Opcodes.POP:
+                        if (sp < 1) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        sp -= 1;
+                        break;
+                    case Opcodes.POP2:
+                        if (sp < 2) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        sp -= 2;
+                        break;
+                    case Opcodes.DUP:
+                        if (sp < 1) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        sp = pushInt(stack, sp, stack[sp - 1]);
+                        break;
+                    case Opcodes.DUP_X1:
+                        if (sp < 2) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        if (sp < stack.length) {
+                            int v1 = stack[sp - 1];
+                            int v2 = stack[sp - 2];
+                            stack[sp - 2] = v1;
+                            stack[sp - 1] = v2;
+                            stack[sp] = v1;
+                        }
+                        sp += 1;
+                        break;
+                    case Opcodes.DUP_X2:
+                        if (sp < 3) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        if (sp < stack.length) {
+                            int v1 = stack[sp - 1];
+                            stack[sp] = v1;
+                            stack[sp - 1] = stack[sp - 2];
+                            stack[sp - 2] = stack[sp - 3];
+                            stack[sp - 3] = v1;
+                        }
+                        sp += 1;
+                        break;
+                    case Opcodes.DUP2:
+                        if (sp < 2) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        if (sp + 1 < stack.length) {
+                            stack[sp] = stack[sp - 2];
+                            stack[sp + 1] = stack[sp - 1];
+                        }
+                        sp += 2;
+                        break;
+                    case Opcodes.DUP2_X1:
+                        if (sp < 3) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        if (sp + 1 < stack.length) {
+                            int v1 = stack[sp - 1];
+                            int v2 = stack[sp - 2];
+                            int v3 = stack[sp - 3];
+                            stack[sp + 1] = v1;
+                            stack[sp] = v2;
+                            stack[sp - 1] = v3;
+                            stack[sp - 2] = v1;
+                            stack[sp - 3] = v2;
+                        }
+                        sp += 2;
+                        break;
+                    case Opcodes.DUP2_X2:
+                        if (sp < 4) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        if (sp + 1 < stack.length) {
+                            int v1 = stack[sp - 1];
+                            int v2 = stack[sp - 2];
+                            stack[sp + 1] = v1;
+                            stack[sp] = v2;
+                            stack[sp - 1] = stack[sp - 3];
+                            stack[sp - 2] = stack[sp - 4];
+                            stack[sp - 3] = v1;
+                            stack[sp - 4] = v2;
+                        }
+                        sp += 2;
+                        break;
+                    case Opcodes.SWAP:
+                        if (sp < 2) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        int sw = stack[sp - 1];
+                        stack[sp - 1] = stack[sp - 2];
+                        stack[sp - 2] = sw;
+                        break;
+                    case Opcodes.GETSTATIC: {
+                        FieldInsnNode fin = (FieldInsnNode) insn;
+                        int fSlots = Type.getType(fin.desc).getSize();
+                        int tag = (ownerIsEnum && className.equals(fin.owner) && ("L" + className + ";").equals(fin.desc))
+                                ? CL_CONST
+                                : CL_DYNAMIC;
+                        sp = pushInt(stack, sp, tag);
+                        if (fSlots == 2) {
+                            sp = pushInt(stack, sp, tag);
+                        }
+                        break;
+                    }
+                    case Opcodes.PUTSTATIC: {
+                        FieldInsnNode fin = (FieldInsnNode) insn;
+                        int fSlots = Type.getType(fin.desc).getSize();
+                        if (sp < fSlots) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        int valTag = stack[sp - fSlots];
+                        if (fSlots == 2) {
+                            valTag |= stack[sp - 1];
+                        }
+                        sp -= fSlots;
+                        boolean verifiedSafeSynth = fin.owner.equals(className)
+                                && isVerifiedSafeSyntheticClinitField(ownerIsEnum, fin.name, fin.desc, ownFields);
+                        boolean knownImmutableOrSelf = dev.rewind.rt.RewindStaticUndoLog.isKnownImmutableDescriptor(fin.desc);
+                        if (!verifiedSafeSynth && (dynFlow || valTag != CL_CONST) && knownImmutableOrSelf) {
+                            out.retireReason = "clinit_dynamic_putstatic:" + fin.owner + "." + fin.name;
+                            return out;
+                        }
+                        break;
+                    }
+                    case Opcodes.GETFIELD: {
+                        FieldInsnNode fin = (FieldInsnNode) insn;
+                        if (sp < 1) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        sp -= 1;
+                        int fSlots = Type.getType(fin.desc).getSize();
+                        sp = pushInt(stack, sp, CL_DYNAMIC);
+                        if (fSlots == 2) {
+                            sp = pushInt(stack, sp, CL_DYNAMIC);
+                        }
+                        break;
+                    }
+                    case Opcodes.PUTFIELD: {
+                        FieldInsnNode fin = (FieldInsnNode) insn;
+                        int fSlots = Type.getType(fin.desc).getSize();
+                        if (sp < 1 + fSlots) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        sp -= (1 + fSlots);
+                        break;
+                    }
+                    case Opcodes.NEW: {
+                        String desc = ((TypeInsnNode) insn).desc;
+                        int tag = (ownerIsEnum && className.equals(desc)) ? CL_ENUM_NEW : CL_DYNAMIC;
+                        sp = pushInt(stack, sp, tag);
+                        break;
+                    }
+                    case Opcodes.NEWARRAY:
+                    case Opcodes.ANEWARRAY:
+                    case Opcodes.ARRAYLENGTH:
+                        if (sp < 1) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        stack[sp - 1] = CL_DYNAMIC;
+                        break;
+                    case Opcodes.MULTIANEWARRAY: {
+                        int dims = ((MultiANewArrayInsnNode) insn).dims;
+                        if (sp < dims) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        sp -= dims;
+                        sp = pushInt(stack, sp, CL_DYNAMIC);
+                        break;
+                    }
+                    case Opcodes.IALOAD:
+                    case Opcodes.FALOAD:
+                    case Opcodes.AALOAD:
+                    case Opcodes.BALOAD:
+                    case Opcodes.CALOAD:
+                    case Opcodes.SALOAD:
+                        if (sp < 2) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        stack[sp - 2] = CL_DYNAMIC;
+                        sp -= 1;
+                        break;
+                    case Opcodes.LALOAD:
+                    case Opcodes.DALOAD:
+                        if (sp < 2) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        stack[sp - 2] = CL_DYNAMIC;
+                        stack[sp - 1] = CL_DYNAMIC;
+                        break;
+                    case Opcodes.IASTORE:
+                    case Opcodes.FASTORE:
+                    case Opcodes.AASTORE:
+                    case Opcodes.BASTORE:
+                    case Opcodes.CASTORE:
+                    case Opcodes.SASTORE:
+                        if (sp < 3) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        sp -= 3;
+                        break;
+                    case Opcodes.LASTORE:
+                    case Opcodes.DASTORE:
+                        if (sp < 4) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        sp -= 4;
+                        break;
+                    case Opcodes.CHECKCAST:
+                    case Opcodes.INEG:
+                    case Opcodes.FNEG:
+                    case Opcodes.I2B:
+                    case Opcodes.I2C:
+                    case Opcodes.I2S:
+                        if (sp < 1) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        if (stack[sp - 1] != CL_CONST) {
+                            stack[sp - 1] = CL_DYNAMIC;
+                        }
+                        break;
+                    case Opcodes.INSTANCEOF:
+                        if (sp < 1) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        stack[sp - 1] = (stack[sp - 1] == CL_CONST) ? CL_CONST : CL_DYNAMIC;
+                        break;
+                    case Opcodes.I2F:
+                        if (sp < 1) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        stack[sp - 1] = (stack[sp - 1] == CL_CONST) ? CL_CONST : CL_DYNAMIC;
+                        break;
+                    case Opcodes.F2I:
+                        if (sp < 1) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        stack[sp - 1] = (stack[sp - 1] == CL_CONST) ? CL_CONST : CL_DYNAMIC;
+                        break;
+                    case Opcodes.INVOKEVIRTUAL:
+                    case Opcodes.INVOKESPECIAL:
+                    case Opcodes.INVOKESTATIC:
+                    case Opcodes.INVOKEINTERFACE: {
+                        MethodInsnNode min = (MethodInsnNode) insn;
+                        if (isClinitEnvOrNondetCall(min.owner, min.name, min.desc)) {
+                            out.retireReason = "clinit_env:" + min.owner + "." + min.name;
+                            return out;
+                        }
+                        Type[] paramTypes = Type.getArgumentTypes(min.desc);
+                        Type retType = Type.getReturnType(min.desc);
+                        int argSlots = 0;
+                        for (Type pt : paramTypes) {
+                            argSlots += pt.getSize();
+                        }
+                        int totalPop = argSlots + (op == Opcodes.INVOKESTATIC ? 0 : 1);
+                        if (sp < totalPop) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        int base = sp - totalPop;
+                        boolean allArgsConst = true;
+                        int[] helperArgs = null;
+                        int cursor = base;
+                        if (op != Opcodes.INVOKESTATIC) {
+                            cursor++;
+                        }
+                        if (min.owner.equals(className)) {
+                            helperArgs = new int[totalPop];
+                            for (int k = 0; k < totalPop; k++) {
+                                helperArgs[k] = stack[base + k];
+                            }
+                        }
+                        for (Type pt : paramTypes) {
+                            int t = stack[cursor];
+                            if (pt.getSize() == 2) {
+                                t |= stack[cursor + 1];
+                            }
+                            if (t != CL_CONST) {
+                                allArgsConst = false;
+                            }
+                            cursor += pt.getSize();
+                        }
+                        int recvTag = (op != Opcodes.INVOKESTATIC) ? stack[base] : CL_CONST;
+                        sp = base;
+
+                        if (op == Opcodes.INVOKESPECIAL && "<init>".equals(min.name)
+                                && ownerIsEnum && className.equals(min.owner)) {
+                            MethodNode ctor = ownMethods.get(min.name + min.desc);
+                            if (ctor != null) {
+                                if (helperArgs != null && helperArgs.length > 0) {
+                                    helperArgs[0] = CL_CONST;
+                                }
+                                ClinitCheckOutcome sub = analyzeClinitMethod(
+                                        className, true, ownFields, ownMethods, ctor, helperArgs, visiting, dynFlow);
+                                if (sub.retireReason != null) {
+                                    out.retireReason = sub.retireReason;
+                                    return out;
+                                }
+                            }
+                            if (allArgsConst && (recvTag & CL_ENUM_NEW) != 0) {
+                                for (int k = sp - 1; k >= 0; k--) {
+                                    if ((stack[k] & CL_ENUM_NEW) != 0) {
+                                        stack[k] = CL_CONST;
+                                    }
+                                }
+                            }
+                        } else if ((op == Opcodes.INVOKESTATIC || op == Opcodes.INVOKESPECIAL)
+                                && min.owner.equals(className)) {
+                            MethodNode helper = ownMethods.get(min.name + min.desc);
+                            if (helper != null) {
+                                ClinitCheckOutcome sub = analyzeClinitMethod(
+                                        className, ownerIsEnum, ownFields, ownMethods, helper, helperArgs, visiting, dynFlow);
+                                if (sub.retireReason != null) {
+                                    out.retireReason = sub.retireReason;
+                                    return out;
+                                }
+                                if (retType.getSort() != Type.VOID) {
+                                    int rTag = (sub.returnTag == CL_CONST) ? CL_CONST : CL_DYNAMIC;
+                                    sp = pushInt(stack, sp, rTag);
+                                    if (retType.getSize() == 2) {
+                                        sp = pushInt(stack, sp, rTag);
+                                    }
+                                }
+                            } else if (retType.getSort() != Type.VOID) {
+                                sp = pushInt(stack, sp, CL_DYNAMIC);
+                                if (retType.getSize() == 2) {
+                                    sp = pushInt(stack, sp, CL_DYNAMIC);
+                                }
+                            }
+                        } else if (retType.getSort() != Type.VOID) {
+                            int resTag = CL_DYNAMIC;
+                            if ("java/lang/Class".equals(min.owner) && "desiredAssertionStatus".equals(min.name)
+                                    && "()Z".equals(min.desc)) {
+                                resTag = CL_ASSERT_STATUS;
+                            } else if (op == Opcodes.INVOKESTATIC
+                                    && BOXED_PRIMITIVE_OWNERS.contains(min.owner)
+                                    && ("valueOf".equals(min.name) || isPureJdkValueMethod(min.owner, min.name, min.desc))
+                                    && allArgsConst) {
+                                resTag = CL_CONST;
+                            } else if (op == Opcodes.INVOKESTATIC
+                                    && isPureJdkValueMethod(min.owner, min.name, min.desc)
+                                    && allArgsConst) {
+                                resTag = CL_CONST;
+                            } else if (op != Opcodes.INVOKESTATIC && recvTag == CL_CONST && allArgsConst
+                                    && isPureJdkValueMethod(min.owner, min.name, min.desc)) {
+                                resTag = CL_CONST;
+                            }
+                            sp = pushInt(stack, sp, resTag);
+                            if (retType.getSize() == 2) {
+                                sp = pushInt(stack, sp, resTag);
+                            }
+                        }
+                        break;
+                    }
+                    case Opcodes.INVOKEDYNAMIC: {
+                        InvokeDynamicInsnNode indy = (InvokeDynamicInsnNode) insn;
+                        Type[] paramTypes = Type.getArgumentTypes(indy.desc);
+                        Type retType = Type.getReturnType(indy.desc);
+                        int argSlots = 0;
+                        for (Type pt : paramTypes) {
+                            argSlots += pt.getSize();
+                        }
+                        if (sp < argSlots) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        int base = sp - argSlots;
+                        boolean allArgsConst = true;
+                        int cursor = base;
+                        for (Type pt : paramTypes) {
+                            int t = stack[cursor];
+                            if (pt.getSize() == 2) {
+                                t |= stack[cursor + 1];
+                            }
+                            if (t != CL_CONST) {
+                                allArgsConst = false;
+                            }
+                            cursor += pt.getSize();
+                        }
+                        sp = base;
+                        boolean pureConcat = indy.bsm != null
+                                && "java/lang/invoke/StringConcatFactory".equals(indy.bsm.getOwner())
+                                && allArgsConst;
+                        if (retType.getSort() != Type.VOID) {
+                            int rTag = pureConcat ? CL_CONST : CL_DYNAMIC;
+                            sp = pushInt(stack, sp, rTag);
+                            if (retType.getSize() == 2) {
+                                sp = pushInt(stack, sp, rTag);
+                            }
+                        }
+                        break;
+                    }
+                    case Opcodes.GOTO: {
+                        fallsThrough = false;
+                        LabelNode lbl = ((JumpInsnNode) insn).label;
+                        Integer t = lbl != null ? labelIndex.get(lbl) : null;
+                        if (t != null && t.intValue() < n) {
+                            if (!mergeClinitState(t.intValue(), locals, stack, sp, dynFlow,
+                                    inLocals, inStack, inSp, inDynFlow, worklist, inQueue)) {
+                                out.retireReason = "clinit_dynamic:" + className;
+                                return out;
+                            }
+                        }
+                        break;
+                    }
+                    case Opcodes.IFEQ:
+                    case Opcodes.IFNE:
+                    case Opcodes.IFLT:
+                    case Opcodes.IFGE:
+                    case Opcodes.IFGT:
+                    case Opcodes.IFLE:
+                    case Opcodes.IFNULL:
+                    case Opcodes.IFNONNULL: {
+                        if (sp < 1) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        int condTag = stack[sp - 1];
+                        sp -= 1;
+                        boolean branchDyn = dynFlow || ((condTag & CL_ASSERT_STATUS) == 0 && condTag != CL_CONST);
+                        LabelNode lbl = ((JumpInsnNode) insn).label;
+                        Integer t = lbl != null ? labelIndex.get(lbl) : null;
+                        if (t != null && t.intValue() < n) {
+                            if (!mergeClinitState(t.intValue(), locals, stack, sp, branchDyn,
+                                    inLocals, inStack, inSp, inDynFlow, worklist, inQueue)) {
+                                out.retireReason = "clinit_dynamic:" + className;
+                                return out;
+                            }
+                        }
+                        if (idx + 1 < n) {
+                            if (!mergeClinitState(idx + 1, locals, stack, sp, branchDyn,
+                                    inLocals, inStack, inSp, inDynFlow, worklist, inQueue)) {
+                                out.retireReason = "clinit_dynamic:" + className;
+                                return out;
+                            }
+                        }
+                        fallsThrough = false;
+                        break;
+                    }
+                    case Opcodes.IF_ICMPEQ:
+                    case Opcodes.IF_ICMPNE:
+                    case Opcodes.IF_ICMPLT:
+                    case Opcodes.IF_ICMPGE:
+                    case Opcodes.IF_ICMPGT:
+                    case Opcodes.IF_ICMPLE:
+                    case Opcodes.IF_ACMPEQ:
+                    case Opcodes.IF_ACMPNE: {
+                        if (sp < 2) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        int t1 = stack[sp - 1];
+                        int t2 = stack[sp - 2];
+                        sp -= 2;
+                        boolean branchDyn = dynFlow || (t1 != CL_CONST || t2 != CL_CONST);
+                        LabelNode lbl = ((JumpInsnNode) insn).label;
+                        Integer t = lbl != null ? labelIndex.get(lbl) : null;
+                        if (t != null && t.intValue() < n) {
+                            if (!mergeClinitState(t.intValue(), locals, stack, sp, branchDyn,
+                                    inLocals, inStack, inSp, inDynFlow, worklist, inQueue)) {
+                                out.retireReason = "clinit_dynamic:" + className;
+                                return out;
+                            }
+                        }
+                        if (idx + 1 < n) {
+                            if (!mergeClinitState(idx + 1, locals, stack, sp, branchDyn,
+                                    inLocals, inStack, inSp, inDynFlow, worklist, inQueue)) {
+                                out.retireReason = "clinit_dynamic:" + className;
+                                return out;
+                            }
+                        }
+                        fallsThrough = false;
+                        break;
+                    }
+                    case Opcodes.TABLESWITCH: {
+                        if (sp < 1) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        int condTag = stack[sp - 1];
+                        sp -= 1;
+                        boolean branchDyn = dynFlow || condTag != CL_CONST;
+                        TableSwitchInsnNode tsin = (TableSwitchInsnNode) insn;
+                        fallsThrough = false;
+                        if (!propagateClinitSwitch(tsin.dflt, tsin.labels, labelIndex, n, locals, stack, sp, branchDyn,
+                                inLocals, inStack, inSp, inDynFlow, worklist, inQueue)) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        break;
+                    }
+                    case Opcodes.LOOKUPSWITCH: {
+                        if (sp < 1) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        int condTag = stack[sp - 1];
+                        sp -= 1;
+                        boolean branchDyn = dynFlow || condTag != CL_CONST;
+                        LookupSwitchInsnNode lsin = (LookupSwitchInsnNode) insn;
+                        fallsThrough = false;
+                        if (!propagateClinitSwitch(lsin.dflt, lsin.labels, labelIndex, n, locals, stack, sp, branchDyn,
+                                inLocals, inStack, inSp, inDynFlow, worklist, inQueue)) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        break;
+                    }
+                    case Opcodes.IRETURN:
+                    case Opcodes.FRETURN:
+                    case Opcodes.ARETURN:
+                        fallsThrough = false;
+                        if (sp < 1) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        returnJoined |= (dynFlow ? CL_DYNAMIC : stack[sp - 1]);
+                        sp -= 1;
+                        break;
+                    case Opcodes.LRETURN:
+                    case Opcodes.DRETURN:
+                        fallsThrough = false;
+                        if (sp < 2) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        returnJoined |= (dynFlow ? CL_DYNAMIC : (stack[sp - 2] | stack[sp - 1]));
+                        sp -= 2;
+                        break;
+                    case Opcodes.RETURN:
+                    case Opcodes.ATHROW:
+                        fallsThrough = false;
+                        break;
+                    case Opcodes.IINC:
+                        break;
+                    default:
+                        sp = applyClinitNumericOp(op, stack, sp);
+                        if (sp < 0) {
+                            out.retireReason = "clinit_dynamic:" + className;
+                            return out;
+                        }
+                        break;
+                }
+
+                if (m.tryCatchBlocks != null && !m.tryCatchBlocks.isEmpty()) {
+                    for (TryCatchBlockNode tcb : m.tryCatchBlocks) {
+                        if (tcb == null || tcb.start == null || tcb.end == null || tcb.handler == null) {
+                            continue;
+                        }
+                        Integer startOrd = labelIndex.get(tcb.start);
+                        Integer endOrd = labelIndex.get(tcb.end);
+                        Integer handlerOrd = labelIndex.get(tcb.handler);
+                        if (startOrd != null && endOrd != null && handlerOrd != null
+                                && idx >= startOrd.intValue() && idx < endOrd.intValue()
+                                && handlerOrd.intValue() < n) {
+                            int[] exStack = new int[maxStack];
+                            exStack[0] = CL_DYNAMIC;
+                            if (!mergeClinitState(handlerOrd.intValue(), locals, exStack, 1, true,
+                                    inLocals, inStack, inSp, inDynFlow, worklist, inQueue)) {
+                                out.retireReason = "clinit_dynamic:" + className;
+                                return out;
+                            }
+                        }
+                    }
+                }
+
+                if (fallsThrough && idx + 1 < n) {
+                    if (!mergeClinitState(idx + 1, locals, stack, sp, dynFlow,
+                            inLocals, inStack, inSp, inDynFlow, worklist, inQueue)) {
+                        out.retireReason = "clinit_dynamic:" + className;
+                        return out;
+                    }
+                }
+            }
+            out.returnTag = (returnJoined == CL_CONST) ? CL_CONST : CL_DYNAMIC;
+            return out;
+        } finally {
+            visiting.remove(key);
+        }
+    }
+
+    private static boolean isVerifiedSafeSyntheticClinitField(
+            boolean ownerIsEnum, String name, String desc, Map<String, FieldNode> ownFields) {
+        FieldNode fn = ownFields.get(name + ":" + desc);
+        if (fn == null) {
+            return false;
+        }
+        boolean isSynth = (fn.access & Opcodes.ACC_SYNTHETIC) != 0;
+        boolean isFinal = (fn.access & Opcodes.ACC_FINAL) != 0;
+        if ("$assertionsDisabled".equals(name) && "Z".equals(desc)) {
+            return isSynth && isFinal;
+        }
+        if (("$VALUES".equals(name) || "ENUM$VALUES".equals(name)) && ownerIsEnum && isFinal) {
+            return isSynth || desc.startsWith("[L");
+        }
+        if ((name.startsWith("$SwitchMap$") || name.startsWith("$SWITCH_TABLE$")) && "[I".equals(desc)) {
+            return isSynth;
+        }
+        if ("$jacocoData".equals(name) && "[Z".equals(desc)) {
+            return isSynth;
+        }
+        return false;
+    }
+
+    private static boolean isClinitEnvOrNondetCall(String owner, String name, String desc) {
+        if (owner == null || name == null) {
+            return false;
+        }
+        if (isEnvOrClockCall(owner, name, desc)) {
+            if ("java/time/Clock".equals(owner) && "systemUTC".equals(name)) {
+                return false;
+            }
+            if ("java/lang/Object".equals(owner) && "hashCode".equals(name)) {
+                return false;
+            }
+            if ("java/util/Objects".equals(owner) && ("hash".equals(name) || "hashCode".equals(name))) {
+                return false;
+            }
+            if ("java/util/Arrays".equals(owner) && name.startsWith("hashCode")) {
+                return false;
+            }
+            if ("java/lang/Class".equals(owner) && name.startsWith("getDeclared")) {
+                return false;
+            }
+            return true;
+        }
+        if ("java/lang/Runtime".equals(owner)
+                && ("freeMemory".equals(name) || "totalMemory".equals(name) || "maxMemory".equals(name))) {
+            return true;
+        }
+        if ("java/util/SplittableRandom".equals(owner)
+                || "java/util/ResourceBundle".equals(owner)
+                || "java/util/ServiceLoader".equals(owner)
+                || owner.startsWith("java/util/prefs/")
+                || owner.startsWith("java/lang/management/")
+                || "java/io/FileInputStream".equals(owner)
+                || "java/io/FileReader".equals(owner)
+                || "java/io/FileOutputStream".equals(owner)
+                || "java/io/FileWriter".equals(owner)
+                || "java/nio/file/Path".equals(owner)
+                || "java/nio/file/Paths".equals(owner)
+                || "java/lang/ClassLoader".equals(owner)
+                || "sun/misc/Unsafe".equals(owner)
+                || "jdk/internal/misc/Unsafe".equals(owner)) {
+            return true;
+        }
+        if ("java/lang/Class".equals(owner)
+                && ("forName".equals(name) || "getResource".equals(name)
+                || "getResourceAsStream".equals(name) || "getClassLoader".equals(name))) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean mergeClinitState(
+            int target,
+            int[] locals,
+            int[] stack,
+            int sp,
+            boolean dynFlow,
+            int[][] inLocals,
+            int[][] inStack,
+            int[] inSp,
+            boolean[] inDynFlow,
+            ArrayDeque<Integer> worklist,
+            boolean[] inQueue
+    ) {
+        if (inSp[target] < 0) {
+            inLocals[target] = locals.clone();
+            inStack[target] = stack.clone();
+            inSp[target] = sp;
+            inDynFlow[target] = dynFlow;
+            if (!inQueue[target]) {
+                worklist.add(Integer.valueOf(target));
+                inQueue[target] = true;
+            }
+            return true;
+        }
+        if (inSp[target] != sp) {
+            return false;
+        }
+        boolean changed = false;
+        if (dynFlow && !inDynFlow[target]) {
+            inDynFlow[target] = true;
+            changed = true;
+        }
+        int[] tLocals = inLocals[target];
+        for (int i = 0; i < locals.length && i < tLocals.length; i++) {
+            int merged = tLocals[i] | locals[i];
+            if (merged != tLocals[i]) {
+                tLocals[i] = merged;
+                changed = true;
+            }
+        }
+        int[] tStack = inStack[target];
+        for (int i = 0; i < sp; i++) {
+            int merged = tStack[i] | stack[i];
+            if (merged != tStack[i]) {
+                tStack[i] = merged;
+                changed = true;
+            }
+        }
+        if (changed && !inQueue[target]) {
+            worklist.add(Integer.valueOf(target));
+            inQueue[target] = true;
+        }
+        return true;
+    }
+
+    private static boolean propagateClinitSwitch(
+            LabelNode dflt,
+            List<LabelNode> labels,
+            Map<LabelNode, Integer> labelIndex,
+            int n,
+            int[] locals,
+            int[] stack,
+            int sp,
+            boolean dynFlow,
+            int[][] inLocals,
+            int[][] inStack,
+            int[] inSp,
+            boolean[] inDynFlow,
+            ArrayDeque<Integer> worklist,
+            boolean[] inQueue
+    ) {
+        if (dflt != null) {
+            Integer t = labelIndex.get(dflt);
+            if (t != null && t.intValue() < n && !mergeClinitState(
+                    t.intValue(), locals, stack, sp, dynFlow, inLocals, inStack, inSp, inDynFlow, worklist, inQueue)) {
+                return false;
+            }
+        }
+        if (labels != null) {
+            for (LabelNode lbl : labels) {
+                if (lbl == null) {
+                    continue;
+                }
+                Integer t = labelIndex.get(lbl);
+                if (t != null && t.intValue() < n && !mergeClinitState(
+                        t.intValue(), locals, stack, sp, dynFlow, inLocals, inStack, inSp, inDynFlow, worklist, inQueue)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static int applyClinitNumericOp(int op, int[] stack, int sp) {
+        switch (op) {
+            case Opcodes.IADD:
+            case Opcodes.ISUB:
+            case Opcodes.IMUL:
+            case Opcodes.IDIV:
+            case Opcodes.IREM:
+            case Opcodes.ISHL:
+            case Opcodes.ISHR:
+            case Opcodes.IUSHR:
+            case Opcodes.IAND:
+            case Opcodes.IOR:
+            case Opcodes.IXOR:
+            case Opcodes.FADD:
+            case Opcodes.FSUB:
+            case Opcodes.FMUL:
+            case Opcodes.FDIV:
+            case Opcodes.FREM:
+            case Opcodes.FCMPL:
+            case Opcodes.FCMPG:
+                if (sp < 2) return -1;
+                stack[sp - 2] = (stack[sp - 2] == CL_CONST && stack[sp - 1] == CL_CONST) ? CL_CONST : CL_DYNAMIC;
+                return sp - 1;
+            case Opcodes.LADD:
+            case Opcodes.LSUB:
+            case Opcodes.LMUL:
+            case Opcodes.LDIV:
+            case Opcodes.LREM:
+            case Opcodes.LAND:
+            case Opcodes.LOR:
+            case Opcodes.LXOR:
+            case Opcodes.DADD:
+            case Opcodes.DSUB:
+            case Opcodes.DMUL:
+            case Opcodes.DDIV:
+            case Opcodes.DREM: {
+                if (sp < 4) return -1;
+                int t = (stack[sp - 4] == CL_CONST && stack[sp - 3] == CL_CONST
+                        && stack[sp - 2] == CL_CONST && stack[sp - 1] == CL_CONST) ? CL_CONST : CL_DYNAMIC;
+                stack[sp - 4] = t;
+                stack[sp - 3] = t;
+                return sp - 2;
+            }
+            case Opcodes.LSHL:
+            case Opcodes.LSHR:
+            case Opcodes.LUSHR: {
+                if (sp < 3) return -1;
+                int t = (stack[sp - 3] == CL_CONST && stack[sp - 2] == CL_CONST && stack[sp - 1] == CL_CONST)
+                        ? CL_CONST : CL_DYNAMIC;
+                stack[sp - 3] = t;
+                stack[sp - 2] = t;
+                return sp - 1;
+            }
+            case Opcodes.LNEG:
+            case Opcodes.DNEG:
+            case Opcodes.L2D:
+            case Opcodes.D2L: {
+                if (sp < 2) return -1;
+                int t = (stack[sp - 2] == CL_CONST && stack[sp - 1] == CL_CONST) ? CL_CONST : CL_DYNAMIC;
+                stack[sp - 2] = t;
+                stack[sp - 1] = t;
+                return sp;
+            }
+            case Opcodes.I2L:
+            case Opcodes.I2D:
+            case Opcodes.F2L:
+            case Opcodes.F2D: {
+                if (sp < 1) return -1;
+                int t = stack[sp - 1] == CL_CONST ? CL_CONST : CL_DYNAMIC;
+                stack[sp - 1] = t;
+                if (sp < stack.length) stack[sp] = t;
+                return sp + 1;
+            }
+            case Opcodes.L2I:
+            case Opcodes.L2F:
+            case Opcodes.D2I:
+            case Opcodes.D2F: {
+                if (sp < 2) return -1;
+                int t = (stack[sp - 2] == CL_CONST && stack[sp - 1] == CL_CONST) ? CL_CONST : CL_DYNAMIC;
+                stack[sp - 2] = t;
+                return sp - 1;
+            }
+            case Opcodes.LCMP:
+            case Opcodes.DCMPL:
+            case Opcodes.DCMPG: {
+                if (sp < 4) return -1;
+                int t = (stack[sp - 4] == CL_CONST && stack[sp - 3] == CL_CONST
+                        && stack[sp - 2] == CL_CONST && stack[sp - 1] == CL_CONST) ? CL_CONST : CL_DYNAMIC;
+                stack[sp - 4] = t;
+                return sp - 3;
+            }
+            default:
+                return sp;
+        }
     }
 
     private static boolean isPureJdkValueMethod(String owner, String name, String desc) {

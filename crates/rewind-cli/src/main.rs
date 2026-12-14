@@ -1300,7 +1300,8 @@ See Also:
 Intent & Outcome:
   Classify why a test or run failed (`order_dependency`, `infrastructure`,
   `environment_failure`, `harness_error`, `outside_managed_boundary`,
-  `statistical_hypothesis`, `concurrency_or_timing`, or `deterministic_failure`)
+  `statistical_hypothesis`, `concurrency_or_timing`, `deterministic_failure`,
+  or `step_budget_exhausted`)
   and emit concrete `next:` commands (or run `rewind triage diff` against a patch).
 
 How It Works:

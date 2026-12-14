@@ -1,7 +1,10 @@
 package dev.rewind.rt;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -16,6 +19,36 @@ final class RewindVarHandleSupport {
 
     /** {@code VarHandle.hasInvokeExactBehavior()} (JDK 16+), or null. */
     private static final Method HAS_INVOKE_EXACT_BEHAVIOR = resolveHasInvokeExactBehavior();
+    private static final MethodHandle FILTER_TO_METHOD_HANDLE = resolveSelfStatic(
+            "filterToMethodHandle",
+            MethodType.methodType(void.class, VarHandle.class, VarHandle.AccessMode.class));
+    private static final MethodHandle FOLD_DERIVED_VH = resolveSelfStatic(
+            "foldDerivedVarHandle",
+            MethodType.methodType(VarHandle.class, VarHandle.class, VarHandle.class));
+    private static final MethodHandle FOLD_BOUND_INVOKER = resolveSelfStatic(
+            "foldBoundInvoker",
+            MethodType.methodType(void.class, VarHandle.class, VarHandle.AccessMode.class, MethodType.class));
+    private static final MethodHandle FILTER_ARRAY_ELEMENT_VH = resolveSelfStatic(
+            "filterArrayElementVarHandle",
+            MethodType.methodType(VarHandle.class, VarHandle.class));
+    private static final MethodHandle FOLD_FIND_FIELD_VH = resolveSelfStatic(
+            "foldFindFieldVarHandle",
+            MethodType.methodType(VarHandle.class, VarHandle.class, MethodHandles.Lookup.class,
+                    Class.class, String.class, Class.class, boolean.class));
+    private static final MethodHandle FILTER_UNREFLECT_FIELD_PRE = resolveSelfStatic(
+            "filterUnreflectFieldPre",
+            MethodType.methodType(Field.class, Field.class));
+    private static final MethodHandle FOLD_UNREFLECT_VH = resolveSelfStatic(
+            "foldUnreflectVarHandle",
+            MethodType.methodType(VarHandle.class, VarHandle.class, MethodHandles.Lookup.class, Field.class));
+    private static final MethodHandle FOLD_VARHANDLE_INVOKER = resolveSelfStatic(
+            "foldVarHandleInvoker",
+            MethodType.methodType(MethodHandle.class, MethodHandle.class, VarHandle.AccessMode.class,
+                    MethodType.class, boolean.class));
+    private static final MethodHandle FOLD_CB_FIELD_VH = resolveSelfStatic(
+            "foldConstantBootstrapFieldVarHandle",
+            MethodType.methodType(VarHandle.class, VarHandle.class, MethodHandles.Lookup.class,
+                    String.class, Class.class, Class.class, Class.class, boolean.class));
 
     private RewindVarHandleSupport() {
     }
@@ -26,6 +59,70 @@ final class RewindVarHandleSupport {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    private static MethodHandle resolveSelfStatic(String name, MethodType type) {
+        try {
+            return MethodHandles.lookup().findStatic(RewindVarHandleSupport.class, name, type);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static void filterToMethodHandle(VarHandle vh, VarHandle.AccessMode mode) {
+        RewindVarHandles.onToMethodHandle(vh, mode);
+    }
+
+    @SuppressWarnings("unused")
+    private static VarHandle foldDerivedVarHandle(VarHandle derived, VarHandle source) {
+        RewindVarHandles.registerDerivedHandle(source, derived);
+        return derived;
+    }
+
+    @SuppressWarnings("unused")
+    private static void foldBoundInvoker(VarHandle vh, VarHandle.AccessMode mode, MethodType type) {
+        RewindVarHandles.onVarHandleInvoker(vh, mode, type, false);
+    }
+
+    @SuppressWarnings("unused")
+    private static VarHandle filterArrayElementVarHandle(VarHandle vh) {
+        RewindVarHandles.registerArrayElementHandle(vh);
+        return vh;
+    }
+
+    @SuppressWarnings("unused")
+    private static VarHandle foldFindFieldVarHandle(
+            VarHandle vh, MethodHandles.Lookup ignored, Class<?> recv, String name, Class<?> type, boolean isStatic) {
+        RewindVarHandles.registerFieldHandle(vh, recv, name, type, isStatic);
+        return vh;
+    }
+
+    @SuppressWarnings("unused")
+    private static Field filterUnreflectFieldPre(Field f) {
+        RewindHooks.onFieldSetAccessible(f, true);
+        return f;
+    }
+
+    @SuppressWarnings("unused")
+    private static VarHandle foldUnreflectVarHandle(
+            VarHandle vh, MethodHandles.Lookup ignored, Field f) {
+        RewindVarHandles.registerReflectedFieldHandle(vh, f);
+        return vh;
+    }
+
+    @SuppressWarnings("unused")
+    private static MethodHandle foldVarHandleInvoker(
+            MethodHandle mh, VarHandle.AccessMode mode, MethodType type, boolean exact) {
+        return RewindJava9Hooks.wrapVarHandleInvokerHandle(mh, mode, type, exact);
+    }
+
+    @SuppressWarnings("unused")
+    private static VarHandle foldConstantBootstrapFieldVarHandle(
+            VarHandle vh, MethodHandles.Lookup ignored, String name, Class<?> vhType,
+            Class<?> decl, Class<?> fieldType, boolean isStatic) {
+        RewindVarHandles.registerFieldHandle(vh, decl, name, fieldType, isStatic);
+        return vh;
     }
 
     /** Plain read of the handle's variable at {@code coords}, or {@link RewindScheduler#UNKNOWN_OLD_VALUE}. */
@@ -88,17 +185,19 @@ final class RewindVarHandleSupport {
 
     /** Whether {@code accessMode} and {@code methodType} are compatible with {@code vh} for invoker dispatch. */
     static boolean isInvokerTypeCompatible(Object vh, Object accessMode, Object methodType, boolean exact) {
-        if (!(vh instanceof VarHandle) || !(accessMode instanceof VarHandle.AccessMode)
-                || !(methodType instanceof MethodType)) {
+        if (!(vh instanceof VarHandle) || !(accessMode instanceof VarHandle.AccessMode)) {
             return false;
         }
         VarHandle h = (VarHandle) vh;
         VarHandle.AccessMode mode = (VarHandle.AccessMode) accessMode;
-        MethodType expectedType = (MethodType) methodType;
         try {
             if (!h.isAccessModeSupported(mode)) {
                 return false;
             }
+            if (!(methodType instanceof MethodType)) {
+                return true;
+            }
+            MethodType expectedType = (MethodType) methodType;
             MethodType amt = h.accessModeType(mode);
             if (exact || hasInvokeExactBehavior(h)) {
                 return amt.equals(expectedType);
@@ -110,64 +209,276 @@ final class RewindVarHandleSupport {
         }
     }
 
+    private static VarHandle.AccessMode accessModeForMethodName(String name) {
+        if (name == null) {
+            return null;
+        }
+        try {
+            return VarHandle.AccessMode.valueFromMethodName(name);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    static MethodHandle afterLookupFindVirtual(
+            MethodHandles.Lookup lookup, Class<?> refc, String name, MethodType type, MethodHandle mh) {
+        MethodHandle wrapped = RewindHooks.wrapCommonLookupFindVirtual(lookup, refc, name, type, mh);
+        if (refc == VarHandle.class) {
+            return wrapVarHandleMethod(wrapped, name, type, null);
+        }
+        if (refc == MethodHandles.Lookup.class) {
+            return wrapLookupClassVarHandleMethod(wrapped, name, null);
+        }
+        return wrapped;
+    }
+
+    static MethodHandle afterLookupFindStatic(
+            MethodHandles.Lookup lookup, Class<?> refc, String name, MethodType type, MethodHandle mh) {
+        MethodHandle wrapped = RewindHooks.wrapCommonLookupFindStatic(lookup, refc, name, type, mh);
+        if (refc == MethodHandles.class) {
+            return wrapMethodHandlesStaticMethod(wrapped, name);
+        }
+        if (refc != null && "java.lang.invoke.ConstantBootstraps".equals(refc.getName())) {
+            return wrapConstantBootstrapsMethod(wrapped, name);
+        }
+        return wrapped;
+    }
+
+    static MethodHandle afterLookupBind(
+            MethodHandles.Lookup lookup, Object receiver, String name, MethodType type, MethodHandle mh) {
+        MethodHandle wrapped = RewindHooks.wrapCommonLookupBind(lookup, receiver, name, type, mh);
+        if (receiver instanceof VarHandle) {
+            return wrapVarHandleMethod(wrapped, name, type, (VarHandle) receiver);
+        }
+        if (receiver instanceof MethodHandles.Lookup) {
+            return wrapLookupClassVarHandleMethod(wrapped, name, (MethodHandles.Lookup) receiver);
+        }
+        return wrapped;
+    }
+
+    static MethodHandle afterLookupUnreflect(
+            MethodHandles.Lookup lookup, Method method, MethodHandle mh) {
+        MethodHandle wrapped = RewindHooks.wrapCommonLookupUnreflect(lookup, method, mh);
+        if (method == null || wrapped == null) {
+            return wrapped;
+        }
+        Class<?> decl = method.getDeclaringClass();
+        String name = method.getName();
+        if (decl == VarHandle.class) {
+            MethodType type = method.isVarArgs()
+                    ? null
+                    : MethodType.methodType(method.getReturnType(), method.getParameterTypes());
+            return wrapVarHandleMethod(wrapped, name, type, null);
+        }
+        if (decl == MethodHandles.class) {
+            return wrapMethodHandlesStaticMethod(wrapped, name);
+        }
+        if (decl == MethodHandles.Lookup.class) {
+            return wrapLookupClassVarHandleMethod(wrapped, name, null);
+        }
+        if ("java.lang.invoke.ConstantBootstraps".equals(decl.getName())) {
+            return wrapConstantBootstrapsMethod(wrapped, name);
+        }
+        return wrapped;
+    }
+
+    private static MethodHandle wrapVarHandleMethod(
+            MethodHandle mh, String name, MethodType type, VarHandle boundReceiver) {
+        if (mh == null || name == null) {
+            return mh;
+        }
+        if ("toMethodHandle".equals(name) && FILTER_TO_METHOD_HANDLE != null) {
+            if (boundReceiver == null) {
+                return MethodHandles.foldArguments(mh, FILTER_TO_METHOD_HANDLE);
+            }
+            return MethodHandles.foldArguments(
+                    mh, MethodHandles.insertArguments(FILTER_TO_METHOD_HANDLE, 0, boundReceiver));
+        }
+        if (("withInvokeExactBehavior".equals(name) || "withInvokeBehavior".equals(name))
+                && FOLD_DERIVED_VH != null) {
+            if (boundReceiver == null) {
+                return MethodHandles.foldArguments(FOLD_DERIVED_VH, mh);
+            }
+            return MethodHandles.filterReturnValue(
+                    mh, MethodHandles.insertArguments(FOLD_DERIVED_VH, 1, boundReceiver));
+        }
+        VarHandle.AccessMode mode = accessModeForMethodName(name);
+        if (mode != null && isMutatingAccessMode(mode)) {
+            if (boundReceiver == null) {
+                return RewindJava9Hooks.wrapVarHandleInvokerHandle(mh, mode, type, false);
+            }
+            if (FOLD_BOUND_INVOKER != null) {
+                MethodHandle guard = MethodHandles.insertArguments(FOLD_BOUND_INVOKER, 0, boundReceiver, mode, type);
+                return MethodHandles.foldArguments(mh, guard);
+            }
+        }
+        return mh;
+    }
+
+    private static MethodHandle wrapLookupClassVarHandleMethod(
+            MethodHandle mh, String name, MethodHandles.Lookup boundLookup) {
+        if (mh == null || name == null) {
+            return mh;
+        }
+        if (("findVarHandle".equals(name) || "findStaticVarHandle".equals(name))
+                && FOLD_FIND_FIELD_VH != null) {
+            boolean isStatic = "findStaticVarHandle".equals(name);
+            if (boundLookup == null && mh.type().parameterCount() == 4) {
+                MethodHandle post = MethodHandles.insertArguments(FOLD_FIND_FIELD_VH, 5, Boolean.valueOf(isStatic));
+                return MethodHandles.foldArguments(post, mh);
+            }
+            if (boundLookup != null && mh.type().parameterCount() == 3) {
+                MethodHandle post = MethodHandles.insertArguments(FOLD_FIND_FIELD_VH, 1, boundLookup);
+                post = MethodHandles.insertArguments(post, 4, Boolean.valueOf(isStatic));
+                return MethodHandles.foldArguments(post, mh);
+            }
+        }
+        if ("unreflectVarHandle".equals(name)) {
+            if (boundLookup == null && mh.type().parameterCount() == 2) {
+                MethodHandle curr = mh;
+                if (FILTER_UNREFLECT_FIELD_PRE != null) {
+                    curr = MethodHandles.filterArguments(curr, 1, FILTER_UNREFLECT_FIELD_PRE);
+                }
+                if (FOLD_UNREFLECT_VH != null) {
+                    curr = MethodHandles.foldArguments(FOLD_UNREFLECT_VH, curr);
+                }
+                return curr;
+            }
+            if (boundLookup != null && mh.type().parameterCount() == 1) {
+                MethodHandle curr = mh;
+                if (FILTER_UNREFLECT_FIELD_PRE != null) {
+                    curr = MethodHandles.filterArguments(curr, 0, FILTER_UNREFLECT_FIELD_PRE);
+                }
+                if (FOLD_UNREFLECT_VH != null) {
+                    MethodHandle post = MethodHandles.insertArguments(FOLD_UNREFLECT_VH, 1, boundLookup);
+                    curr = MethodHandles.foldArguments(post, curr);
+                }
+                return curr;
+            }
+        }
+        return mh;
+    }
+
+    private static MethodHandle wrapMethodHandlesStaticMethod(MethodHandle mh, String name) {
+        if (mh == null || name == null) {
+            return mh;
+        }
+        if (("varHandleInvoker".equals(name) || "varHandleExactInvoker".equals(name))
+                && FOLD_VARHANDLE_INVOKER != null && mh.type().parameterCount() == 2) {
+            boolean exact = "varHandleExactInvoker".equals(name);
+            MethodHandle post = MethodHandles.insertArguments(FOLD_VARHANDLE_INVOKER, 3, Boolean.valueOf(exact));
+            return MethodHandles.foldArguments(post, mh);
+        }
+        if ("arrayElementVarHandle".equals(name) && FILTER_ARRAY_ELEMENT_VH != null) {
+            return MethodHandles.filterReturnValue(mh, FILTER_ARRAY_ELEMENT_VH);
+        }
+        return mh;
+    }
+
+    private static MethodHandle wrapConstantBootstrapsMethod(MethodHandle mh, String name) {
+        if (mh == null || name == null) {
+            return mh;
+        }
+        if (("staticFieldVarHandle".equals(name) || "fieldVarHandle".equals(name))
+                && FOLD_CB_FIELD_VH != null && mh.type().parameterCount() == 5) {
+            boolean isStatic = "staticFieldVarHandle".equals(name);
+            MethodHandle post = MethodHandles.insertArguments(FOLD_CB_FIELD_VH, 6, Boolean.valueOf(isStatic));
+            return MethodHandles.foldArguments(post, mh);
+        }
+        if ("arrayVarHandle".equals(name) && FILTER_ARRAY_ELEMENT_VH != null) {
+            return MethodHandles.filterReturnValue(mh, FILTER_ARRAY_ELEMENT_VH);
+        }
+        return mh;
+    }
+
     /**
      * Whether a {@code VarHandle.compareAndExchange*} witness matches {@code expected} under JVM semantics:
      * reference identity for reference variables, raw-bit equality for {@code float}/{@code double}, and
      * underlying primitive equality for integral/{@code boolean}/{@code char} variables.
      */
     static boolean varHandleExchangeSucceeded(Object vh, Object witness, Object expected) {
+        return varHandleExchangeSucceeded(vh, witness, RewindScheduler.UNKNOWN_OLD_VALUE, expected);
+    }
+
+    /**
+     * N-JVM-07 / N-JVM-04: prefers {@code preOpNative} (captured directly in {@code vh.varType()} before the
+     * exchange) when available; otherwise rejects lossy float/double witnesses for integral fields so a failed
+     * widened exchange can never synthesize a phantom write.
+     */
+    static boolean varHandleExchangeSucceeded(
+            Object vh, Object witness, Object preOpNative, Object expected) {
+        Object losslessWitness = normalizeWitnessValue(vh, witness);
+        Object effectiveWitness = (losslessWitness != RewindScheduler.UNKNOWN_OLD_VALUE)
+                ? losslessWitness
+                : preOpNative;
+        if (effectiveWitness == RewindScheduler.UNKNOWN_OLD_VALUE) {
+            return false;
+        }
         if (!(vh instanceof VarHandle)) {
-            return witness == expected;
+            return effectiveWitness == expected;
         }
         Class<?> varType = ((VarHandle) vh).varType();
         if (!varType.isPrimitive()) {
-            return witness == expected;
+            return effectiveWitness == expected;
         }
-        if (witness == null || expected == null) {
+        if (effectiveWitness == null || expected == null) {
             return false;
         }
         if (varType == float.class) {
-            Float wf = toFloatFromWitness(witness);
+            Float wf = toFloatWitnessLossless(effectiveWitness);
             Float ef = toFloat(expected);
             return wf != null && ef != null
                     && Float.floatToRawIntBits(wf.floatValue()) == Float.floatToRawIntBits(ef.floatValue());
         }
         if (varType == double.class) {
-            Double wd = toDouble(witness);
+            Double wd = toDouble(effectiveWitness);
             Double ed = toDouble(expected);
             return wd != null && ed != null
                     && Double.doubleToRawLongBits(wd.doubleValue()) == Double.doubleToRawLongBits(ed.doubleValue());
         }
         if (varType == boolean.class) {
-            return witness instanceof Boolean && expected instanceof Boolean
-                    && ((Boolean) witness).booleanValue() == ((Boolean) expected).booleanValue();
+            return effectiveWitness instanceof Boolean && expected instanceof Boolean
+                    && ((Boolean) effectiveWitness).booleanValue() == ((Boolean) expected).booleanValue();
         }
         if (varType == char.class) {
-            Character wc = toCharFromWitness(witness);
+            if (effectiveWitness instanceof Float || effectiveWitness instanceof Double) {
+                return false;
+            }
+            Character wc = toCharFromWitness(effectiveWitness);
             return wc != null && expected instanceof Character
                     && wc.charValue() == ((Character) expected).charValue();
         }
         if (varType == byte.class) {
-            return witness instanceof Number && expected instanceof Byte
-                    && ((Number) witness).byteValue() == ((Byte) expected).byteValue();
+            if (!(effectiveWitness instanceof Byte || effectiveWitness instanceof Short
+                    || effectiveWitness instanceof Integer || effectiveWitness instanceof Long)
+                    || !(expected instanceof Byte)) {
+                return false;
+            }
+            return ((Number) effectiveWitness).longValue() == (long) ((Byte) expected).byteValue();
         }
         if (varType == short.class) {
-            return witness instanceof Number
-                    && (expected instanceof Short || expected instanceof Byte)
-                    && ((Number) witness).shortValue() == ((Number) expected).shortValue();
+            if (!(effectiveWitness instanceof Short || effectiveWitness instanceof Byte
+                    || effectiveWitness instanceof Integer || effectiveWitness instanceof Long)
+                    || !(expected instanceof Short || expected instanceof Byte)) {
+                return false;
+            }
+            return ((Number) effectiveWitness).longValue() == (long) ((Number) expected).shortValue();
         }
         if (varType == int.class) {
             Integer ei = toInt(expected);
             if (ei == null) {
                 return false;
             }
-            if (witness instanceof Integer || witness instanceof Long || witness instanceof Double) {
-                return ((Number) witness).intValue() == ei.intValue();
+            if (effectiveWitness instanceof Integer) {
+                return ((Integer) effectiveWitness).intValue() == ei.intValue();
             }
-            if (witness instanceof Float) {
-                float wf = ((Float) witness).floatValue();
-                float ef = (float) ei.intValue();
-                return wf == ef && ((int) wf) == ei.intValue();
+            if (effectiveWitness instanceof Long) {
+                return ((Long) effectiveWitness).longValue() == (long) ei.intValue();
+            }
+            // N-JVM-07: never infer an int exchange succeeded from a lossy float (or float/double without native check).
+            if (effectiveWitness instanceof Double) {
+                double wd = ((Double) effectiveWitness).doubleValue();
+                return wd == (double) ei.intValue() && ((int) wd) == ei.intValue();
             }
             return false;
         }
@@ -176,42 +487,252 @@ final class RewindVarHandleSupport {
             if (el == null) {
                 return false;
             }
-            if (witness instanceof Long) {
-                return ((Long) witness).longValue() == el.longValue();
+            if (effectiveWitness instanceof Long) {
+                return ((Long) effectiveWitness).longValue() == el.longValue();
             }
-            if (witness instanceof Float) {
-                float wf = ((Float) witness).floatValue();
-                float ef = (float) el.longValue();
-                return wf == ef && ((long) wf) == el.longValue();
-            }
-            if (witness instanceof Double) {
-                double wd = ((Double) witness).doubleValue();
-                double ed = (double) el.longValue();
-                return wd == ed && ((long) wd) == el.longValue();
-            }
+            // N-JVM-07: both float and double can lose precision on long -> never infer success when preOpNative missing.
             return false;
         }
-        return witness.equals(expected);
+        return effectiveWitness == expected;
+    }
+
+    static Object normalizeVarHandleValue(Object vh, Object value) {
+        if (value == RewindScheduler.UNKNOWN_OLD_VALUE || !(vh instanceof VarHandle)) {
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        Class<?> varType = ((VarHandle) vh).varType();
+        if (!varType.isPrimitive()) {
+            return value;
+        }
+        if (value == null) {
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == boolean.class) {
+            return value instanceof Boolean ? value : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == byte.class) {
+            return value instanceof Byte ? value : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == short.class) {
+            if (value instanceof Short) return value;
+            if (value instanceof Byte) return Short.valueOf(((Byte) value).shortValue());
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == char.class) {
+            return value instanceof Character ? value : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == int.class) {
+            Integer i = toInt(value);
+            return i != null ? i : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == long.class) {
+            Long l = toLong(value);
+            return l != null ? l : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == float.class) {
+            Float f = toFloat(value);
+            return f != null ? f : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == double.class) {
+            Double d = toDouble(value);
+            return d != null ? d : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        return RewindScheduler.UNKNOWN_OLD_VALUE;
+    }
+
+    static Object computeUpdateValue(
+            Object vh, String methodName, Object c0, Object c1, Object witness, Object operand) {
+        if (!(vh instanceof VarHandle) || methodName == null) {
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (methodName.startsWith("getAndSet")) {
+            return normalizeVarHandleValue(vh, operand);
+        }
+        Class<?> varType = ((VarHandle) vh).varType();
+        if (!varType.isPrimitive()) {
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        Object oldNative = extractLosslessWitness(varType, witness);
+        if (oldNative == RewindScheduler.UNKNOWN_OLD_VALUE) {
+            // Void return (N-JVM-04) or lossy witness (e.g., (float) intVh.getAndAdd): read post-op when tracking stale values.
+            if (RewindHooks.STALE_READS_ACTIVE) {
+                return RewindVarHandles.readPlain(vh, c0, c1);
+            }
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        boolean isAdd = methodName.startsWith("getAndAdd");
+        boolean isOr = methodName.startsWith("getAndBitwiseOr");
+        boolean isAnd = methodName.startsWith("getAndBitwiseAnd");
+        boolean isXor = methodName.startsWith("getAndBitwiseXor");
+        if (!isAdd && !isOr && !isAnd && !isXor) {
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == boolean.class) {
+            if (isAdd || !(oldNative instanceof Boolean) || !(operand instanceof Boolean)) {
+                return RewindScheduler.UNKNOWN_OLD_VALUE;
+            }
+            boolean a = ((Boolean) oldNative).booleanValue();
+            boolean b = ((Boolean) operand).booleanValue();
+            return Boolean.valueOf(isOr ? (a | b) : isAnd ? (a & b) : (a ^ b));
+        }
+        if (varType == float.class) {
+            if (!isAdd) {
+                return RewindScheduler.UNKNOWN_OLD_VALUE;
+            }
+            Float fOp = toFloat(operand);
+            return fOp != null ? Float.valueOf(((Float) oldNative).floatValue() + fOp.floatValue())
+                    : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == double.class) {
+            if (!isAdd) {
+                return RewindScheduler.UNKNOWN_OLD_VALUE;
+            }
+            Double dOp = toDouble(operand);
+            return dOp != null ? Double.valueOf(((Double) oldNative).doubleValue() + dOp.doubleValue())
+                    : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == int.class) {
+            Integer iOp = toInt(operand);
+            if (iOp == null) {
+                return RewindScheduler.UNKNOWN_OLD_VALUE;
+            }
+            int a = ((Integer) oldNative).intValue();
+            int b = iOp.intValue();
+            return Integer.valueOf(isAdd ? (a + b) : isOr ? (a | b) : isAnd ? (a & b) : (a ^ b));
+        }
+        if (varType == long.class) {
+            Long lOp = toLong(operand);
+            if (lOp == null) {
+                return RewindScheduler.UNKNOWN_OLD_VALUE;
+            }
+            long a = ((Long) oldNative).longValue();
+            long b = lOp.longValue();
+            return Long.valueOf(isAdd ? (a + b) : isOr ? (a | b) : isAnd ? (a & b) : (a ^ b));
+        }
+        if (varType == byte.class) {
+            if (!(operand instanceof Byte)) {
+                return RewindScheduler.UNKNOWN_OLD_VALUE;
+            }
+            int a = ((Byte) oldNative).byteValue();
+            int b = ((Byte) operand).byteValue();
+            return Byte.valueOf((byte) (isAdd ? (a + b) : isOr ? (a | b) : isAnd ? (a & b) : (a ^ b)));
+        }
+        if (varType == short.class) {
+            if (!(operand instanceof Short || operand instanceof Byte)) {
+                return RewindScheduler.UNKNOWN_OLD_VALUE;
+            }
+            int a = ((Short) oldNative).shortValue();
+            int b = ((Number) operand).shortValue();
+            return Short.valueOf((short) (isAdd ? (a + b) : isOr ? (a | b) : isAnd ? (a & b) : (a ^ b)));
+        }
+        if (varType == char.class) {
+            if (!(operand instanceof Character)) {
+                return RewindScheduler.UNKNOWN_OLD_VALUE;
+            }
+            int a = ((Character) oldNative).charValue();
+            int b = ((Character) operand).charValue();
+            return Character.valueOf((char) (isAdd ? (a + b) : isOr ? (a | b) : isAnd ? (a & b) : (a ^ b)));
+        }
+        return RewindScheduler.UNKNOWN_OLD_VALUE;
+    }
+
+    static Object normalizeWitnessValue(Object vh, Object witness) {
+        if (witness == RewindScheduler.UNKNOWN_OLD_VALUE || !(vh instanceof VarHandle)) {
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        Class<?> varType = ((VarHandle) vh).varType();
+        if (!varType.isPrimitive()) {
+            return witness;
+        }
+        return extractLosslessWitness(varType, witness);
+    }
+
+    private static Object extractLosslessWitness(Class<?> varType, Object witness) {
+        if (witness == null || witness == RewindScheduler.UNKNOWN_OLD_VALUE) {
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == boolean.class) {
+            return witness instanceof Boolean ? witness : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == byte.class) {
+            if (witness instanceof Float || witness instanceof Double || !(witness instanceof Number)) {
+                return RewindScheduler.UNKNOWN_OLD_VALUE;
+            }
+            long v = ((Number) witness).longValue();
+            byte b = (byte) v;
+            return ((long) b) == v ? Byte.valueOf(b) : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == short.class) {
+            if (witness instanceof Float || witness instanceof Double || !(witness instanceof Number)) {
+                return RewindScheduler.UNKNOWN_OLD_VALUE;
+            }
+            long v = ((Number) witness).longValue();
+            short s = (short) v;
+            return ((long) s) == v ? Short.valueOf(s) : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == char.class) {
+            if (witness instanceof Character) {
+                return witness;
+            }
+            if (witness instanceof Float || witness instanceof Double || !(witness instanceof Number)) {
+                return RewindScheduler.UNKNOWN_OLD_VALUE;
+            }
+            long v = ((Number) witness).longValue();
+            char c = (char) v;
+            return ((long) c) == v ? Character.valueOf(c) : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == int.class) {
+            if (witness instanceof Integer) {
+                return witness;
+            }
+            if (witness instanceof Long) {
+                long v = ((Long) witness).longValue();
+                int iv = (int) v;
+                return ((long) iv) == v ? Integer.valueOf(iv) : RewindScheduler.UNKNOWN_OLD_VALUE;
+            }
+            if (witness instanceof Double) {
+                double d = ((Double) witness).doubleValue();
+                int iv = (int) d;
+                return ((double) iv) == d ? Integer.valueOf(iv) : RewindScheduler.UNKNOWN_OLD_VALUE;
+            }
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == long.class) {
+            return witness instanceof Long ? witness : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == float.class) {
+            Float wf = toFloatWitnessLossless(witness);
+            return wf != null ? wf : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        if (varType == double.class) {
+            return witness instanceof Double ? witness : RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        return RewindScheduler.UNKNOWN_OLD_VALUE;
     }
 
     private static Character toCharFromWitness(Object v) {
         if (v instanceof Character) {
             return (Character) v;
         }
-        if (v instanceof Integer || v instanceof Long || v instanceof Float || v instanceof Double) {
+        if (v instanceof Integer || v instanceof Long) {
             return Character.valueOf((char) ((Number) v).intValue());
         }
         return null;
     }
 
-    private static Float toFloatFromWitness(Object v) {
+    private static Float toFloatWitnessLossless(Object v) {
         if (v instanceof Float) {
             return (Float) v;
         }
         if (v instanceof Double) {
-            return Float.valueOf(((Double) v).floatValue());
+            double d = ((Double) v).doubleValue();
+            float f = (float) d;
+            if (Double.isNaN(d) || ((double) f) == d) {
+                return Float.valueOf(f);
+            }
+            return null;
         }
-        return toFloat(v);
+        return null;
     }
 
     private static Integer toInt(Object v) {
@@ -265,7 +786,8 @@ final class RewindVarHandleSupport {
      * Whether the weak CAS {@code name} with {@code args} (coordinates, expected, new; boxed) at a call site of type
      * {@code descriptor} would complete without throwing: access mode supported, call-site type accepted (exact
      * handles: identical; others: primitives identical, references satisfied by the actual values), coordinates
-     * valid (a plain read of the same location succeeds) and both values assignable to the variable type.
+     * valid (a plain read of the same location succeeds), array covariance respected, and both values assignable to
+     * the variable type.
      */
     static boolean weakCasLegal(Object vh, Object[] args, String name, String descriptor) {
         if (!(vh instanceof VarHandle) || name == null || descriptor == null) {
@@ -305,6 +827,16 @@ final class RewindVarHandleSupport {
             if (!varType.isPrimitive()) {
                 for (int i = n - 2; i < n; i++) {
                     if (args[i] != null && !varType.isInstance(args[i])) {
+                        return false;
+                    }
+                }
+            }
+            if (n >= 4 && h.coordinateTypes().size() == 2 && h.coordinateTypes().get(0).isArray()
+                    && args[0] != null && args[0].getClass().isArray()) {
+                Class<?> componentType = args[0].getClass().getComponentType();
+                if (componentType != null && !componentType.isPrimitive()) {
+                    Object newValue = args[n - 1];
+                    if (newValue != null && !componentType.isInstance(newValue)) {
                         return false;
                     }
                 }

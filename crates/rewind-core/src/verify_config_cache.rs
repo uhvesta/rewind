@@ -534,6 +534,101 @@ pub fn verify_config_cache(cfg: &VerifyConfigCacheConfig) -> Result<VerifyConfig
     verify_config_cache_with(cfg, run_gradlew_command)
 }
 
+fn clear_configuration_cache_dir(project_dir: &Path) -> Result<()> {
+    let canon_root = fs::canonicalize(project_dir).with_context(|| {
+        format!(
+            "failed to canonicalize project_dir '{}'",
+            project_dir.display()
+        )
+    })?;
+    let dot_gradle = project_dir.join(".gradle");
+    let dot_gradle_meta = match fs::symlink_metadata(&dot_gradle) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to inspect '{}'", dot_gradle.display())
+            });
+        }
+    };
+
+    if dot_gradle_meta.file_type().is_symlink() {
+        let resolved = fs::canonicalize(&dot_gradle).ok();
+        match resolved {
+            Some(ref target) if target.starts_with(&canon_root) && target != &canon_root => {}
+            _ => bail!(
+                "refusing to clear configuration cache: '{}' is a symlink resolving outside project_dir '{}'",
+                dot_gradle.display(),
+                project_dir.display()
+            ),
+        }
+    } else if !dot_gradle_meta.is_dir() {
+        return Ok(());
+    }
+
+    let cc_dir = dot_gradle.join("configuration-cache");
+    let cc_meta = match fs::symlink_metadata(&cc_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to inspect '{}'", cc_dir.display())
+            });
+        }
+    };
+
+    if cc_meta.file_type().is_symlink() {
+        let resolved = fs::canonicalize(&cc_dir).ok();
+        match resolved {
+            Some(ref target) if target.starts_with(&canon_root) && target != &canon_root => {
+                // Remove only the symlink entry itself so its target is never traversed or wiped.
+                #[cfg(windows)]
+                let res = fs::remove_file(&cc_dir).or_else(|_| fs::remove_dir(&cc_dir));
+                #[cfg(not(windows))]
+                let res = fs::remove_file(&cc_dir);
+                res.with_context(|| {
+                    format!(
+                        "failed to remove symlinked configuration-cache entry '{}'",
+                        cc_dir.display()
+                    )
+                })?;
+                return Ok(());
+            }
+            _ => bail!(
+                "refusing to clear configuration cache: '{}' is a symlink resolving outside project_dir '{}'",
+                cc_dir.display(),
+                project_dir.display()
+            ),
+        }
+    }
+
+    if !cc_meta.is_dir() {
+        return Ok(());
+    }
+
+    let canon_cc = fs::canonicalize(&cc_dir).with_context(|| {
+        format!(
+            "failed to canonicalize configuration-cache directory '{}'",
+            cc_dir.display()
+        )
+    })?;
+    if !canon_cc.starts_with(&canon_root) || canon_cc == canon_root {
+        bail!(
+            "refusing to clear configuration cache: '{}' resolves outside project_dir '{}'",
+            cc_dir.display(),
+            project_dir.display()
+        );
+    }
+
+    fs::remove_dir_all(&canon_cc).with_context(|| {
+        format!(
+            "failed to clear configuration-cache directory '{}'",
+            cc_dir.display()
+        )
+    })?;
+    Ok(())
+}
+
 /// Run the 2-run (cold -> warm) Gradle Configuration Cache proof using a custom/mock runner.
 pub fn verify_config_cache_with<F>(
     cfg: &VerifyConfigCacheConfig,
@@ -564,15 +659,7 @@ where
     }
 
     if cfg.clear_cache_before_cold_run {
-        let cc_dir = cfg.project_dir.join(".gradle").join("configuration-cache");
-        if cc_dir.exists() {
-            fs::remove_dir_all(&cc_dir).with_context(|| {
-                format!(
-                    "failed to clear configuration-cache directory '{}'",
-                    cc_dir.display()
-                )
-            })?;
-        }
+        clear_configuration_cache_dir(&cfg.project_dir)?;
     }
 
     let pre_existing_reports = snapshot_existing_reports(&cfg.project_dir);
@@ -3004,6 +3091,128 @@ mod tests {
         assert_eq!(
             findings[5].message,
             "explicit message wins over description"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn n_stat_01_rejects_symlinked_gradle_or_configuration_cache_outside_project() {
+        use std::os::unix::fs::symlink;
+
+        // 1. `.gradle` is a symlink pointing outside project_dir -> must fail and never delete target.
+        let project = make_project_dir();
+        let outside = tempfile::tempdir().expect("create outside tempdir");
+        let outside_cc = outside.path().join("configuration-cache");
+        fs::create_dir_all(&outside_cc).expect("create outside cc dir");
+        let keep_file = outside_cc.join("keep.txt");
+        fs::write(&keep_file, b"precious").expect("write keep file");
+
+        symlink(outside.path(), project.path().join(".gradle"))
+            .expect("create escaping .gradle symlink");
+
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: project.path().to_path_buf(),
+            clear_cache_before_cold_run: true,
+            ..Default::default()
+        };
+        let err = verify_config_cache_with(&cfg, |_| {
+            panic!("runner must not execute when .gradle symlink escapes project_dir");
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("outside project_dir"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            keep_file.is_file(),
+            "external configuration-cache contents must remain untouched"
+        );
+
+        // 2. `.gradle` is a real directory, `.gradle/configuration-cache` is a symlink outside project_dir.
+        let project2 = make_project_dir();
+        fs::create_dir_all(project2.path().join(".gradle")).expect("create real .gradle dir");
+        symlink(&outside_cc, project2.path().join(".gradle/configuration-cache"))
+            .expect("create escaping configuration-cache symlink");
+        let cfg2 = VerifyConfigCacheConfig {
+            project_dir: project2.path().to_path_buf(),
+            clear_cache_before_cold_run: true,
+            ..Default::default()
+        };
+        let err2 = verify_config_cache_with(&cfg2, |_| {
+            panic!("runner must not execute when configuration-cache symlink escapes project_dir");
+        })
+        .unwrap_err();
+        assert!(
+            err2.to_string().contains("outside project_dir"),
+            "unexpected error: {err2}"
+        );
+        assert!(
+            keep_file.is_file(),
+            "external configuration-cache contents must remain untouched"
+        );
+
+        // 3. Dangling `.gradle` symlink is rejected rather than silently bypassed.
+        let project3 = make_project_dir();
+        symlink(
+            outside.path().join("does-not-exist"),
+            project3.path().join(".gradle"),
+        )
+        .expect("create dangling .gradle symlink");
+        let cfg3 = VerifyConfigCacheConfig {
+            project_dir: project3.path().to_path_buf(),
+            clear_cache_before_cold_run: true,
+            ..Default::default()
+        };
+        let err3 = verify_config_cache_with(&cfg3, |_| {
+            panic!("runner must not execute when .gradle is a dangling symlink");
+        })
+        .unwrap_err();
+        assert!(
+            err3.to_string().contains("outside project_dir"),
+            "unexpected error: {err3}"
+        );
+
+        // 4. `.gradle` symlink pointing to project_dir itself is rejected.
+        let project4 = make_project_dir();
+        fs::create_dir_all(project4.path().join("configuration-cache"))
+            .expect("create root configuration-cache");
+        symlink(project4.path(), project4.path().join(".gradle"))
+            .expect("create self-referencing .gradle symlink");
+        let cfg4 = VerifyConfigCacheConfig {
+            project_dir: project4.path().to_path_buf(),
+            clear_cache_before_cold_run: true,
+            ..Default::default()
+        };
+        let err4 = verify_config_cache_with(&cfg4, |_| {
+            panic!("runner must not execute when .gradle symlinks to project_dir root");
+        })
+        .unwrap_err();
+        assert!(
+            err4.to_string().contains("outside project_dir"),
+            "unexpected error: {err4}"
+        );
+        assert!(project4.path().join("configuration-cache").is_dir());
+
+        // 5. Internal symlink `.gradle/configuration-cache -> ../kept-target` removes only the symlink.
+        let project5 = make_project_dir();
+        let internal_target = project5.path().join("kept-target");
+        fs::create_dir_all(&internal_target).expect("create internal target");
+        let internal_file = internal_target.join("preserved.txt");
+        fs::write(&internal_file, b"ok").expect("write preserved file");
+        fs::create_dir_all(project5.path().join(".gradle")).expect("create .gradle");
+        symlink(
+            &internal_target,
+            project5.path().join(".gradle/configuration-cache"),
+        )
+        .expect("create internal configuration-cache symlink");
+        clear_configuration_cache_dir(project5.path()).expect("internal symlink clears safely");
+        assert!(
+            fs::symlink_metadata(project5.path().join(".gradle/configuration-cache")).is_err(),
+            "internal symlink itself should be unlinked"
+        );
+        assert!(
+            internal_file.is_file(),
+            "internal symlink target contents must not be deleted"
         );
     }
 }

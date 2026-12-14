@@ -4,10 +4,22 @@ use crate::schema::{
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::fs::File;
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use walkdir::{DirEntry, WalkDir};
+
+/// Prefix applied to `inputs_hash` when an input tree contains an unresolvable/cyclic symlink
+/// or unexpanded classpath wildcard whose contents cannot be safely cached.
+pub const UNCACHEABLE_INPUTS_HASH_PREFIX: &str = "uncacheable:";
+
+/// Returns `true` when `inputs_hash` came from incomplete/uncacheable input discovery.
+pub fn is_uncacheable_inputs_hash(inputs_hash: &str) -> bool {
+    inputs_hash.starts_with(UNCACHEABLE_INPUTS_HASH_PREFIX)
+}
+
+const MAX_SYMLINK_DIR_HOPS: usize = 256;
 
 const PYTHON_EXCLUDED_DIRS: &[&str] = &[
     ".venv",
@@ -297,14 +309,221 @@ fn feed_executor_descriptors_file(
     Ok(())
 }
 
-fn is_excluded_py_dir(entry: &DirEntry) -> bool {
-    if !entry.file_type().is_dir() {
-        return false;
+fn is_excluded_py_name(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| PYTHON_EXCLUDED_DIRS.contains(&s))
+}
+
+#[derive(Default)]
+struct TreeWalkOutput {
+    files: Vec<(String, PathBuf)>,
+    symlink_entries: Vec<(String, String)>,
+    uncacheable: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TreeWalkFilter {
+    PythonProject,
+    PythonExtraRoot,
+    AllFiles,
+}
+
+fn should_collect_file(path: &Path, filter: TreeWalkFilter) -> bool {
+    match filter {
+        TreeWalkFilter::PythonProject => {
+            path.extension().and_then(|s| s.to_str()) == Some("py")
+        }
+        TreeWalkFilter::PythonExtraRoot => {
+            path.extension().and_then(|s| s.to_str()) == Some("py")
+                || path.file_name().and_then(|s| s.to_str())
+                    .is_some_and(|n| n == "pyproject.toml" || n == "uv.lock")
+        }
+        TreeWalkFilter::AllFiles => true,
     }
-    let Some(name) = entry.file_name().to_str() else {
-        return false;
+}
+
+fn collect_tree_recursive(
+    root: &Path,
+    dir: &Path,
+    label_prefix: &str,
+    filter: TreeWalkFilter,
+    skip_subtree_canon: Option<&Path>,
+    ancestors: &mut Vec<PathBuf>,
+    followed_symlinks: &mut usize,
+    out: &mut TreeWalkOutput,
+) -> Result<()> {
+    let mut entries: Vec<fs::DirEntry> = match fs::read_dir(dir) {
+        Ok(rd) => rd.collect::<std::io::Result<Vec<_>>>()?,
+        Err(_) => {
+            out.uncacheable = true;
+            return Ok(());
+        }
     };
-    PYTHON_EXCLUDED_DIRS.contains(&name)
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name = entry.file_name();
+        let path = entry.path();
+        let rel = to_posix_relative(root, &path);
+        let labelled_rel = if label_prefix.is_empty() {
+            rel.clone()
+        } else {
+            format!("{label_prefix}{rel}")
+        };
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => {
+                out.uncacheable = true;
+                continue;
+            }
+        };
+
+        if ft.is_symlink() {
+            let target_str = fs::read_link(&path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    if should_collect_file(&path, filter) {
+                        out.symlink_entries
+                            .push((labelled_rel.clone(), format!("file:{target_str}")));
+                        out.files.push((labelled_rel, path));
+                    }
+                }
+                Ok(meta) if meta.is_dir() => {
+                    if matches!(
+                        filter,
+                        TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
+                    ) && is_excluded_py_name(&name)
+                    {
+                        continue;
+                    }
+                    let Ok(canon) = fs::canonicalize(&path) else {
+                        out.symlink_entries
+                            .push((labelled_rel, format!("unresolved-dir:{target_str}")));
+                        out.uncacheable = true;
+                        continue;
+                    };
+                    if skip_subtree_canon.is_some_and(|skip| canon == skip || canon.starts_with(skip)) {
+                        continue;
+                    }
+                    if ancestors.contains(&canon) {
+                        out.symlink_entries
+                            .push((labelled_rel, format!("cycle:{target_str}")));
+                        out.uncacheable = true;
+                        continue;
+                    }
+                    if *followed_symlinks >= MAX_SYMLINK_DIR_HOPS {
+                        out.symlink_entries
+                            .push((labelled_rel, format!("symlink-limit:{target_str}")));
+                        out.uncacheable = true;
+                        continue;
+                    }
+                    out.symlink_entries
+                        .push((labelled_rel, format!("dir:{target_str}")));
+                    *followed_symlinks += 1;
+                    ancestors.push(canon);
+                    collect_tree_recursive(
+                        root,
+                        &path,
+                        label_prefix,
+                        filter,
+                        skip_subtree_canon,
+                        ancestors,
+                        followed_symlinks,
+                        out,
+                    )?;
+                    ancestors.pop();
+                }
+                Ok(_) => {
+                    out.symlink_entries
+                        .push((labelled_rel, format!("special:{target_str}")));
+                    out.uncacheable = true;
+                }
+                Err(_) => {
+                    // Skip broken symlinks inside excluded Python dirs (e.g. .venv).
+                    if matches!(
+                        filter,
+                        TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
+                    ) && is_excluded_py_name(&name)
+                    {
+                        continue;
+                    }
+                    out.symlink_entries
+                        .push((labelled_rel, format!("unresolved:{target_str}")));
+                    out.uncacheable = true;
+                }
+            }
+        } else if ft.is_dir() {
+            if matches!(
+                filter,
+                TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
+            ) && is_excluded_py_name(&name)
+            {
+                continue;
+            }
+            if let Some(skip) = skip_subtree_canon {
+                if let Ok(canon) = fs::canonicalize(&path) {
+                    if canon == skip {
+                        continue;
+                    }
+                }
+            }
+            let pushed = if let Ok(canon) = fs::canonicalize(&path) {
+                ancestors.push(canon);
+                true
+            } else {
+                false
+            };
+            collect_tree_recursive(
+                root,
+                &path,
+                label_prefix,
+                filter,
+                skip_subtree_canon,
+                ancestors,
+                followed_symlinks,
+                out,
+            )?;
+            if pushed {
+                ancestors.pop();
+            }
+        } else if ft.is_file() && should_collect_file(&path, filter) {
+            out.files.push((labelled_rel, path));
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_root_manifest_file(
+    project_root: &Path,
+    name: &str,
+    out: &mut TreeWalkOutput,
+) {
+    let candidate = project_root.join(name);
+    let Ok(lmeta) = fs::symlink_metadata(&candidate) else {
+        return;
+    };
+    if lmeta.file_type().is_symlink() {
+        let target_str = fs::read_link(&candidate)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+        match fs::metadata(&candidate) {
+            Ok(rmeta) if rmeta.is_file() => {
+                out.symlink_entries
+                    .push((name.to_string(), format!("file:{target_str}")));
+                out.files.push((name.to_string(), candidate));
+            }
+            _ => {
+                out.symlink_entries
+                    .push((name.to_string(), format!("unresolved:{target_str}")));
+                out.uncacheable = true;
+            }
+        }
+    } else if lmeta.is_file() {
+        out.files.push((name.to_string(), candidate));
+    }
 }
 
 pub fn hash_python_inputs(
@@ -367,32 +586,122 @@ pub fn hash_python_inputs_with_config(
     locale: &str,
     perturbations: &PerturbationConfig,
 ) -> Result<String> {
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    hash_python_inputs_with_workspace(
+        project_root,
+        &[],
+        runtime_version,
+        target,
+        max_steps,
+        timeout_virtual_ns,
+        extra_args,
+        virtual_cpus,
+        timezone,
+        locale,
+        perturbations,
+    )
+}
 
-    for name in ["pyproject.toml", "uv.lock"] {
-        let candidate = project_root.join(name);
-        if candidate.is_file() {
-            files.push((name.to_string(), candidate));
-        }
+#[allow(clippy::too_many_arguments)]
+pub fn hash_python_inputs_with_workspace(
+    project_root: &Path,
+    extra_roots: &[PathBuf],
+    runtime_version: &str,
+    target: &str,
+    max_steps: u64,
+    timeout_virtual_ns: u64,
+    extra_args: &[String],
+    virtual_cpus: u32,
+    timezone: &str,
+    locale: &str,
+    perturbations: &PerturbationConfig,
+) -> Result<String> {
+    let mut tree = TreeWalkOutput::default();
+    collect_root_manifest_file(project_root, "pyproject.toml", &mut tree);
+    collect_root_manifest_file(project_root, "uv.lock", &mut tree);
+
+    let canon_project_root = fs::canonicalize(project_root).ok();
+    let mut ancestors = Vec::new();
+    if let Some(ref canon) = canon_project_root {
+        ancestors.push(canon.clone());
+    }
+    let mut followed_symlinks = 0usize;
+    if project_root.exists() {
+        collect_tree_recursive(
+            project_root,
+            project_root,
+            "",
+            TreeWalkFilter::PythonProject,
+            None,
+            &mut ancestors,
+            &mut followed_symlinks,
+            &mut tree,
+        )?;
     }
 
-    let walker = WalkDir::new(project_root)
-        .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !is_excluded_py_dir(e));
+    // Collect normalized workspace/PYTHONPATH sibling roots that are outside `project_root`.
+    let mut filtered_extra_roots: Vec<PathBuf> = Vec::new();
+    let mut seen_extra_canon: HashSet<PathBuf> = HashSet::new();
+    for root in extra_roots {
+        let Ok(canon) = fs::canonicalize(root) else {
+            continue;
+        };
+        if !canon.is_dir() {
+            continue;
+        }
+        if let Some(ref proj_canon) = canon_project_root {
+            if &canon == proj_canon || canon.starts_with(proj_canon) {
+                continue;
+            }
+        }
+        if seen_extra_canon.insert(canon.clone()) {
+            filtered_extra_roots.push(canon);
+        }
+    }
+    filtered_extra_roots.sort();
 
-    for entry in walker {
-        let entry = entry?;
-        if entry.file_type().is_file() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("py") {
-                let rel = to_posix_relative(project_root, path);
-                files.push((rel, path.to_path_buf()));
+    let mut extra_tree = TreeWalkOutput::default();
+    if !filtered_extra_roots.is_empty() {
+        let mut seen_extra_files: HashSet<PathBuf> = HashSet::new();
+        for (idx, extra_root) in filtered_extra_roots.iter().enumerate() {
+            let mut sub_tree = TreeWalkOutput::default();
+            let mut sub_ancestors = vec![extra_root.clone()];
+            let mut sub_followed = 0usize;
+            let prefix = format!("ws:{idx}:");
+            collect_tree_recursive(
+                extra_root,
+                extra_root,
+                &prefix,
+                TreeWalkFilter::PythonExtraRoot,
+                canon_project_root.as_deref(),
+                &mut sub_ancestors,
+                &mut sub_followed,
+                &mut sub_tree,
+            )?;
+            extra_tree.uncacheable |= sub_tree.uncacheable;
+            extra_tree.symlink_entries.extend(sub_tree.symlink_entries);
+            for (rel, path) in sub_tree.files {
+                let canon_file = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen_extra_files.insert(canon_file) {
+                    extra_tree.files.push((rel, path));
+                }
             }
         }
     }
 
+    let mut files = tree.files;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files.dedup_by(|a, b| a.0 == b.0);
+
+    let mut extra_files = extra_tree.files;
+    extra_files.sort_by(|a, b| a.0.cmp(&b.0));
+    extra_files.dedup_by(|a, b| a.0 == b.0);
+
+    let mut symlink_entries = tree.symlink_entries;
+    symlink_entries.extend(extra_tree.symlink_entries);
+    symlink_entries.sort();
+    symlink_entries.dedup();
+
+    let uncacheable = tree.uncacheable || extra_tree.uncacheable;
 
     let hashed_files: Result<Vec<(String, [u8; 32])>> = files
         .into_par_iter()
@@ -402,6 +711,15 @@ pub fn hash_python_inputs_with_config(
         })
         .collect();
     let hashed_files = hashed_files?;
+
+    let hashed_extra_files: Result<Vec<(String, [u8; 32])>> = extra_files
+        .into_par_iter()
+        .map(|(rel, path)| {
+            let digest = hash_file_sha256(&path)?;
+            Ok((rel, digest))
+        })
+        .collect();
+    let hashed_extra_files = hashed_extra_files?;
 
     let mut hasher = Sha256::new();
     feed_common_header(
@@ -428,8 +746,47 @@ pub fn hash_python_inputs_with_config(
         hasher.update(b"\0");
         hasher.update(digest);
     }
+    for (rel, digest) in hashed_extra_files {
+        hasher.update(b"wsfile\0");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(digest);
+    }
+    for (rel, target_info) in symlink_entries {
+        hasher.update(b"symlink\0");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(target_info.as_bytes());
+        hasher.update(b"\0");
+    }
+    if uncacheable {
+        hasher.update(b"uncacheable\0");
+    }
 
-    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+    let digest_hex = format!("sha256:{}", hex::encode(hasher.finalize()));
+    if uncacheable {
+        Ok(format!("{UNCACHEABLE_INPUTS_HASH_PREFIX}{digest_hex}"))
+    } else {
+        Ok(digest_hex)
+    }
+}
+
+fn is_java_classpath_wildcard(entry: &Path) -> bool {
+    entry == Path::new("*") || entry.file_name() == Some(OsStr::new("*"))
+}
+
+fn java_classpath_wildcard_dir(entry: &Path) -> PathBuf {
+    entry
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn is_java_wildcard_jar(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| matches!(ext, "jar" | "JAR"))
 }
 
 pub fn hash_jvm_inputs(
@@ -500,44 +857,189 @@ pub fn hash_jvm_inputs_with_config(
     let agent_digest = hash_file_sha256(agent_jar)
         .with_context(|| format!("failed to hash agent jar {}", agent_jar.display()))?;
 
-    let mut items: Vec<(String, PathBuf)> = Vec::new();
+    let mut items: Vec<(String, Option<PathBuf>)> = Vec::new();
+    let mut symlink_entries: Vec<(String, String)> = Vec::new();
+    let mut uncacheable = false;
+
     for (idx, entry) in classpath_entries.iter().enumerate() {
+        if is_java_classpath_wildcard(entry) {
+            let dir = java_classpath_wildcard_dir(entry);
+            if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                let target_str = fs::read_link(&dir)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+                symlink_entries.push((format!("cp:{idx}:wildcard_dir"), target_str));
+            }
+            if !dir.is_dir() {
+                items.push((
+                    format!("cp:{idx}:wildcard_unexpanded:{}", entry.to_string_lossy()),
+                    None,
+                ));
+                uncacheable = true;
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(&dir) else {
+                items.push((
+                    format!("cp:{idx}:wildcard_unexpanded:{}", entry.to_string_lossy()),
+                    None,
+                ));
+                uncacheable = true;
+                continue;
+            };
+            let mut jars: Vec<(String, PathBuf)> = Vec::new();
+            for sub in rd {
+                let Ok(sub) = sub else {
+                    uncacheable = true;
+                    continue;
+                };
+                let sub_path = sub.path();
+                if !is_java_wildcard_jar(&sub_path) {
+                    continue;
+                }
+                let jar_name = sub.file_name().to_string_lossy().into_owned();
+                let Ok(ft) = sub.file_type() else {
+                    uncacheable = true;
+                    continue;
+                };
+                if ft.is_symlink() {
+                    let target_str = fs::read_link(&sub_path)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+                    match fs::metadata(&sub_path) {
+                        Ok(rm) if rm.is_file() => {
+                            symlink_entries.push((
+                                format!("cp:{idx}:wildcard_symlink:{jar_name}"),
+                                format!("file:{target_str}"),
+                            ));
+                            jars.push((jar_name, sub_path));
+                        }
+                        _ => {
+                            symlink_entries.push((
+                                format!("cp:{idx}:wildcard_symlink:{jar_name}"),
+                                format!("unresolved:{target_str}"),
+                            ));
+                            uncacheable = true;
+                        }
+                    }
+                } else if ft.is_file() {
+                    jars.push((jar_name, sub_path));
+                }
+            }
+            jars.sort_by(|a, b| a.0.cmp(&b.0));
+            if jars.is_empty() {
+                items.push((
+                    format!("cp:{idx}:wildcard_empty:{}", entry.to_string_lossy()),
+                    None,
+                ));
+            } else {
+                for (jar_name, jar_path) in jars {
+                    items.push((format!("cp:{idx}:wildcard:{jar_name}"), Some(jar_path)));
+                }
+            }
+            continue;
+        }
+
+        let lmeta = fs::symlink_metadata(entry);
+        let is_entry_symlink = lmeta
+            .as_ref()
+            .is_ok_and(|m| m.file_type().is_symlink());
+        if is_entry_symlink {
+            let target_str = fs::read_link(entry)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+            let name = entry
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.to_string_lossy().into_owned());
+            match fs::metadata(entry) {
+                Ok(rm) if rm.is_file() => {
+                    symlink_entries.push((format!("cp:{idx}:entry:{name}"), format!("file:{target_str}")));
+                    items.push((format!("cp:{idx}:file:{name}"), Some(entry.clone())));
+                }
+                Ok(rm) if rm.is_dir() => {
+                    symlink_entries.push((format!("cp:{idx}:entry:{name}"), format!("dir:{target_str}")));
+                    let mut dir_tree = TreeWalkOutput::default();
+                    let mut ancestors = Vec::new();
+                    if let Ok(canon) = fs::canonicalize(entry) {
+                        ancestors.push(canon);
+                    }
+                    let mut followed = 0usize;
+                    collect_tree_recursive(
+                        entry,
+                        entry,
+                        &format!("cp:{idx}:dir:"),
+                        TreeWalkFilter::AllFiles,
+                        None,
+                        &mut ancestors,
+                        &mut followed,
+                        &mut dir_tree,
+                    )?;
+                    uncacheable |= dir_tree.uncacheable;
+                    symlink_entries.extend(dir_tree.symlink_entries);
+                    dir_tree.files.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (label, path) in dir_tree.files {
+                        items.push((label, Some(path)));
+                    }
+                }
+                _ => {
+                    symlink_entries.push((format!("cp:{idx}:entry:{name}"), format!("unresolved:{target_str}")));
+                    items.push((
+                        format!("cp:{idx}:broken_symlink:{}", entry.to_string_lossy()),
+                        None,
+                    ));
+                    uncacheable = true;
+                }
+            }
+            continue;
+        }
+
         if entry.is_file() {
             let name = entry
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| entry.to_string_lossy().into_owned());
-            items.push((format!("cp:{idx}:file:{name}"), entry.clone()));
+            items.push((format!("cp:{idx}:file:{name}"), Some(entry.clone())));
         } else if entry.is_dir() {
-            let mut dir_files = Vec::new();
-            for sub in WalkDir::new(entry) {
-                let sub = sub?;
-                if sub.file_type().is_file() {
-                    let rel = to_posix_relative(entry, sub.path());
-                    dir_files.push((format!("cp:{idx}:dir:{rel}"), sub.path().to_path_buf()));
-                }
+            let mut dir_tree = TreeWalkOutput::default();
+            let mut ancestors = Vec::new();
+            if let Ok(canon) = fs::canonicalize(entry) {
+                ancestors.push(canon);
             }
-            dir_files.sort_by(|a, b| a.0.cmp(&b.0));
-            items.extend(dir_files);
+            let mut followed = 0usize;
+            collect_tree_recursive(
+                entry,
+                entry,
+                &format!("cp:{idx}:dir:"),
+                TreeWalkFilter::AllFiles,
+                None,
+                &mut ancestors,
+                &mut followed,
+                &mut dir_tree,
+            )?;
+            uncacheable |= dir_tree.uncacheable;
+            symlink_entries.extend(dir_tree.symlink_entries);
+            dir_tree.files.sort_by(|a, b| a.0.cmp(&b.0));
+            for (label, path) in dir_tree.files {
+                items.push((label, Some(path)));
+            }
         } else {
             items.push((
                 format!("cp:{idx}:missing:{}", entry.to_string_lossy()),
-                entry.clone(),
+                None,
             ));
         }
     }
 
     let hashed_items: Result<Vec<(String, Option<[u8; 32]>)>> = items
         .into_par_iter()
-        .map(|(label, path)| {
-            if path.is_file() {
-                Ok((label, Some(hash_file_sha256(&path)?)))
-            } else {
-                Ok((label, None))
-            }
+        .map(|(label, path_opt)| match path_opt {
+            Some(path) if path.is_file() => Ok((label, Some(hash_file_sha256(&path)?))),
+            _ => Ok((label, None)),
         })
         .collect();
     let hashed_items = hashed_items?;
+    symlink_entries.sort();
+    symlink_entries.dedup();
 
     let mut hasher = Sha256::new();
     feed_common_header(
@@ -567,8 +1069,23 @@ pub fn hash_jvm_inputs_with_config(
             hasher.update(d);
         }
     }
+    for (label, target_info) in symlink_entries {
+        hasher.update(b"symlink\0");
+        hasher.update(label.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(target_info.as_bytes());
+        hasher.update(b"\0");
+    }
+    if uncacheable {
+        hasher.update(b"uncacheable\0");
+    }
 
-    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+    let digest_hex = format!("sha256:{}", hex::encode(hasher.finalize()));
+    if uncacheable {
+        Ok(format!("{UNCACHEABLE_INPUTS_HASH_PREFIX}{digest_hex}"))
+    } else {
+        Ok(digest_hex)
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -1213,5 +1730,368 @@ mod tests {
 
         assert_ne!(py_exec_v1, py_exec_v2);
         assert_ne!(jvm_exec_v1, jvm_exec_v2);
+    }
+
+    #[test]
+    fn hash_python_inputs_with_workspace_tracks_sibling_workspace_packages() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        let app_root = ws.join("packages/app");
+        let shared_root = ws.join("packages/shared");
+        let unrelated = ws.join("packages/unrelated");
+
+        fs::create_dir_all(app_root.join("tests")).unwrap();
+        fs::create_dir_all(shared_root.join("src/shared")).unwrap();
+        fs::create_dir_all(unrelated.join("src/unrelated")).unwrap();
+
+        fs::write(ws.join("pyproject.toml"), "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n").unwrap();
+        fs::write(ws.join("uv.lock"), "version = 1\n").unwrap();
+        fs::write(app_root.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        fs::write(app_root.join("tests/test_app.py"), "from shared import val\ndef test_a(): assert val() == 1\n").unwrap();
+        fs::write(shared_root.join("src/shared/util.py"), "def val(): return 1\n").unwrap();
+        fs::write(unrelated.join("src/unrelated/other.py"), "X = 1\n").unwrap();
+
+        let extra_roots = vec![ws.to_path_buf(), shared_root.clone()];
+        let h_no_ws = hash_python_inputs_with_config(
+            &app_root,
+            "3.12.0",
+            "tests/test_app.py",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        let h1 = hash_python_inputs_with_workspace(
+            &app_root,
+            &extra_roots,
+            "3.12.0",
+            "tests/test_app.py",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert_ne!(h1, h_no_ws);
+
+        // Editing sibling workspace package invalidates workspace inputsHash.
+        fs::write(shared_root.join("src/shared/util.py"), "def val(): return 2\n").unwrap();
+        let h2 = hash_python_inputs_with_workspace(
+            &app_root,
+            &extra_roots,
+            "3.12.0",
+            "tests/test_app.py",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert_ne!(h1, h2);
+        // Primary app-only hash didn't move when only shared_root changed.
+        assert_eq!(
+            h_no_ws,
+            hash_python_inputs_with_config(
+                &app_root,
+                "3.12.0",
+                "tests/test_app.py",
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+            )
+            .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn python_and_jvm_inputs_hash_handles_symlinks_and_marks_broken_or_cyclic_uncacheable() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let py_proj = dir.path().join("py_proj");
+        let ext = dir.path().join("external_src");
+        fs::create_dir_all(py_proj.join("tests")).unwrap();
+        fs::create_dir_all(&ext).unwrap();
+        fs::write(ext.join("linked.py"), "X = 1\n").unwrap();
+        symlink(ext.join("linked.py"), py_proj.join("tests/test_linked.py")).unwrap();
+
+        let py_cfg = PerturbationConfig::default();
+        let py_h1 = hash_python_inputs_with_config(
+            &py_proj,
+            "3.12.0",
+            "tests/test_linked.py",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &py_cfg,
+        )
+        .unwrap();
+        assert!(!is_uncacheable_inputs_hash(&py_h1));
+
+        // Mutating symlink target bytes must change Python inputsHash.
+        fs::write(ext.join("linked.py"), "X = 2\n").unwrap();
+        let py_h2 = hash_python_inputs_with_config(
+            &py_proj,
+            "3.12.0",
+            "tests/test_linked.py",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &py_cfg,
+        )
+        .unwrap();
+        assert_ne!(py_h1, py_h2);
+
+        // Broken symlink in excluded `.venv` does NOT make project uncacheable.
+        fs::create_dir_all(py_proj.join(".venv")).unwrap();
+        symlink(ext.join("nonexistent_venv.py"), py_proj.join(".venv/broken.py")).unwrap();
+        let py_h2_venv = hash_python_inputs_with_config(
+            &py_proj,
+            "3.12.0",
+            "tests/test_linked.py",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &py_cfg,
+        )
+        .unwrap();
+        assert_eq!(py_h2, py_h2_venv);
+
+        // Broken `.py` symlink inside project marks hash uncacheable.
+        symlink(ext.join("missing.py"), py_proj.join("tests/dangling.py")).unwrap();
+        let py_broken = hash_python_inputs_with_config(
+            &py_proj,
+            "3.12.0",
+            "tests/test_linked.py",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &py_cfg,
+        )
+        .unwrap();
+        assert!(is_uncacheable_inputs_hash(&py_broken));
+        fs::remove_file(py_proj.join("tests/dangling.py")).unwrap();
+
+        // Cyclic directory symlink terminates without hanging and marks uncacheable.
+        symlink(&py_proj, py_proj.join("tests/loop_dir")).unwrap();
+        let py_cycle = hash_python_inputs_with_config(
+            &py_proj,
+            "3.12.0",
+            "tests/test_linked.py",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &py_cfg,
+        )
+        .unwrap();
+        assert!(is_uncacheable_inputs_hash(&py_cycle));
+
+        // JVM symlinked .class inside classpath dir + broken symlink.
+        let agent = dir.path().join("agent.jar");
+        fs::write(&agent, b"PK\x03\x04agent").unwrap();
+        let cp_dir = dir.path().join("classes");
+        fs::create_dir_all(&cp_dir).unwrap();
+        let ext_class = ext.join("App.class");
+        fs::write(&ext_class, b"\xCA\xFE\xBA\xBEv1").unwrap();
+        symlink(&ext_class, cp_dir.join("App.class")).unwrap();
+
+        let j_h1 = hash_jvm_inputs_with_config(
+            &agent,
+            std::slice::from_ref(&cp_dir),
+            "21.0.1",
+            "App#test",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert!(!is_uncacheable_inputs_hash(&j_h1));
+
+        fs::write(&ext_class, b"\xCA\xFE\xBA\xBEv2").unwrap();
+        let j_h2 = hash_jvm_inputs_with_config(
+            &agent,
+            std::slice::from_ref(&cp_dir),
+            "21.0.1",
+            "App#test",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert_ne!(j_h1, j_h2);
+
+        symlink(ext.join("missing.class"), cp_dir.join("Broken.class")).unwrap();
+        let j_broken = hash_jvm_inputs_with_config(
+            &agent,
+            std::slice::from_ref(&cp_dir),
+            "21.0.1",
+            "App#test",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert!(is_uncacheable_inputs_hash(&j_broken));
+    }
+
+    #[test]
+    fn hash_jvm_inputs_expands_classpath_wildcards_and_marks_missing_wildcard_uncacheable() {
+        let dir = tempdir().unwrap();
+        let agent = dir.path().join("agent.jar");
+        fs::write(&agent, b"PK\x03\x04agent").unwrap();
+
+        let lib = dir.path().join("lib");
+        fs::create_dir_all(lib.join("nested")).unwrap();
+        fs::write(lib.join("a.jar"), b"jar-a-v1").unwrap();
+        fs::write(lib.join("b.JAR"), b"jar-b-v1").unwrap();
+        fs::write(lib.join("notes.txt"), b"ignored-txt-v1").unwrap();
+        fs::write(lib.join("nested/c.jar"), b"ignored-nested-jar-v1").unwrap();
+
+        let wildcard_cp = lib.join("*");
+        let h1 = hash_jvm_inputs_with_config(
+            &agent,
+            std::slice::from_ref(&wildcard_cp),
+            "21.0.1",
+            "App#test",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert!(!is_uncacheable_inputs_hash(&h1));
+
+        // Non-JAR and nested JAR files are excluded by Java wildcard classpath rules.
+        fs::write(lib.join("notes.txt"), b"ignored-txt-v2").unwrap();
+        fs::write(lib.join("nested/c.jar"), b"ignored-nested-jar-v2").unwrap();
+        let h_ignored = hash_jvm_inputs_with_config(
+            &agent,
+            std::slice::from_ref(&wildcard_cp),
+            "21.0.1",
+            "App#test",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(h1, h_ignored);
+
+        // Mutating `.jar` or `.JAR` or adding a new jar changes inputsHash.
+        fs::write(lib.join("a.jar"), b"jar-a-v2").unwrap();
+        let h2 = hash_jvm_inputs_with_config(
+            &agent,
+            std::slice::from_ref(&wildcard_cp),
+            "21.0.1",
+            "App#test",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert_ne!(h1, h2);
+
+        fs::write(lib.join("b.JAR"), b"jar-b-v2").unwrap();
+        let h3 = hash_jvm_inputs_with_config(
+            &agent,
+            std::slice::from_ref(&wildcard_cp),
+            "21.0.1",
+            "App#test",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert_ne!(h2, h3);
+
+        fs::write(lib.join("added.jar"), b"jar-added").unwrap();
+        let h4 = hash_jvm_inputs_with_config(
+            &agent,
+            std::slice::from_ref(&wildcard_cp),
+            "21.0.1",
+            "App#test",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert_ne!(h3, h4);
+
+        let missing_wildcard = dir.path().join("does-not-exist/*");
+        let h_missing = hash_jvm_inputs_with_config(
+            &agent,
+            std::slice::from_ref(&missing_wildcard),
+            "21.0.1",
+            "App#test",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert!(is_uncacheable_inputs_hash(&h_missing));
     }
 }

@@ -5687,6 +5687,17 @@ where
                 output_hashes: BTreeMap::new(),
                 excerpt: ex.to_string(),
             });
+            let expected_divergent_paths = &report.divergent_output_paths;
+            let f1_divergent_paths = if f1.passed {
+                crate::bisect_tasks::divergent_output_paths(&p1.output_hashes, &f1.output_hashes)
+            } else {
+                Vec::new()
+            };
+            let f2_divergent_paths = if f2.passed {
+                crate::bisect_tasks::divergent_output_paths(&p1.output_hashes, &f2.output_hashes)
+            } else {
+                Vec::new()
+            };
             let pass_replayed_identical = p1.passed
                 && p2.passed
                 && p1.output_hashes == p2.output_hashes
@@ -5698,7 +5709,13 @@ where
                         && build_failure_identity_matches(orig, &f1)
                         && build_failure_identity_matches(orig, &f2)
                 }
-                None => f1.passed,
+                None => {
+                    f1.passed
+                        && f2.passed
+                        && (expected_divergent_paths.is_empty()
+                            || (f1_divergent_paths == *expected_divergent_paths
+                                && f2_divergent_paths == *expected_divergent_paths))
+                }
             };
             let fail_replayed_identical = build_eval_diverges(&f1, &p1)
                 && build_eval_diverges(&f2, &p1)
@@ -5734,6 +5751,23 @@ where
                         "different_failures",
                         format!(
                             "Critical task swap ({task_a}, {task_b}) diverged on output hashes during confirmation instead of reproducing the original build failure."
+                        ),
+                    )
+                } else if pass_replayed_identical
+                    && orig_fail_eval.is_none()
+                    && f1.passed
+                    && f2.passed
+                    && f1.output_hashes == f2.output_hashes
+                    && build_eval_diverges(&f1, &p1)
+                    && !expected_divergent_paths.is_empty()
+                    && f1_divergent_paths != *expected_divergent_paths
+                {
+                    (
+                        "different_failures",
+                        format!(
+                            "Critical task swap ({task_a}, {task_b}) diverged on different output path(s) [{}] during confirmation than the originally discovered divergence [{}].",
+                            f1_divergent_paths.join(", "),
+                            expected_divergent_paths.join(", ")
                         ),
                     )
                 } else {
@@ -16887,5 +16921,77 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         assert_eq!(fixed.verdict, ProofVerdict::Fixed);
         assert_eq!(fixed.probes_executed, 2);
         assert_eq!(valid_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn n_rust_06_build_proof_rejects_different_output_divergence_during_confirmation() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let cfg = ProveBuildConfig {
+            project_dir: "/tmp/proj".into(),
+            tasks: s(&[":gen", ":use"]),
+            output_files: s(&["build/a.jar", "build/b.jar"]),
+            ..Default::default()
+        };
+        let mut clean = BTreeMap::new();
+        clean.insert("build/a.jar".to_string(), "sha256:aaa".to_string());
+        clean.insert("build/b.jar".to_string(), "sha256:bbb".to_string());
+        let mut dirty_a = clean.clone();
+        dirty_a.insert("build/a.jar".to_string(), "sha256:dirty_a".to_string());
+        let mut dirty_b = clean.clone();
+        dirty_b.insert("build/b.jar".to_string(), "sha256:dirty_b".to_string());
+
+        // Discovery (`eval`) finds divergence on `build/a.jar`, while confirmation (`verify`)
+        // diverges on `build/b.jar` instead -> must NOT certify ProvenBuildCausal.
+        let mut discover_eval = |order: &[String]| -> Result<TaskOrderEval> {
+            let ok = order == [":gen", ":use"];
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: if ok { clean.clone() } else { dirty_a.clone() },
+                excerpt: String::new(),
+            })
+        };
+        let mut verify_wrong_path = |order: &[String]| -> Result<TaskOrderEval> {
+            let ok = order == [":gen", ":use"];
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: if ok { clean.clone() } else { dirty_b.clone() },
+                excerpt: String::new(),
+            })
+        };
+        let rejected = prove_build_causation_with_eval_and_verify(
+            &s(&[":gen", ":use"]),
+            &s(&[":use", ":gen"]),
+            &cfg,
+            &mut discover_eval,
+            &mut verify_wrong_path,
+        )
+        .unwrap();
+        assert_eq!(rejected.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(rejected.cause_kind, "different_failures");
+        assert!(rejected.explanation.contains("build/b.jar"), "{}", rejected.explanation);
+        assert!(rejected.explanation.contains("build/a.jar"), "{}", rejected.explanation);
+
+        // When confirmation diverges on the same discovered path (`build/a.jar`), proof succeeds.
+        let mut verify_same_path = |order: &[String]| -> Result<TaskOrderEval> {
+            let ok = order == [":gen", ":use"];
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: if ok { clean.clone() } else { dirty_a.clone() },
+                excerpt: String::new(),
+            })
+        };
+        let proven = prove_build_causation_with_eval_and_verify(
+            &s(&[":gen", ":use"]),
+            &s(&[":use", ":gen"]),
+            &cfg,
+            &mut discover_eval,
+            &mut verify_same_path,
+        )
+        .unwrap();
+        assert_eq!(proven.verdict, ProofVerdict::ProvenBuildCausal);
+        assert_eq!(
+            proven.build_evidence.as_ref().unwrap().divergent_output_paths,
+            vec!["build/a.jar".to_string()]
+        );
     }
 }

@@ -2687,6 +2687,7 @@ mod tests {
             cache_hits: 1,
             truncated_by_budget: false,
             failure_excerpt: None,
+            divergent_output_paths: Vec::new(),
             lazy_config_note: "use lazy".to_string(),
             diagnosis: "done".to_string(),
             snapshot_stats: Some(BuildSnapshotStats {
@@ -3070,6 +3071,7 @@ mod tests {
             cache_hits: 0,
             truncated_by_budget: false,
             failure_excerpt: None,
+            divergent_output_paths: Vec::new(),
             lazy_config_note: String::new(),
             diagnosis: String::new(),
             snapshot_stats: None,

@@ -25,6 +25,7 @@ public final class RewindRandomHooks {
     }
 
     public static UUID randomUUID() {
+        RewindHooks.noteClinitEnvDependency("UUID.randomUUID");
         RewindScheduler sched = activeScheduler();
         if (sched != null) {
             recordEntropyManifest(sched, 1L);
@@ -36,6 +37,7 @@ public final class RewindRandomHooks {
     }
 
     public static void secureRandomNextBytes(SecureRandom sr, byte[] bytes) {
+        RewindHooks.noteClinitEnvDependency("SecureRandom");
         if (sr == null || bytes == null) {
             throw new NullPointerException();
         }
@@ -49,6 +51,7 @@ public final class RewindRandomHooks {
     }
 
     public static byte[] secureRandomGenerateSeed(SecureRandom sr, int numBytes) {
+        RewindHooks.noteClinitEnvDependency("SecureRandom");
         if (sr == null) {
             throw new NullPointerException();
         }
@@ -66,6 +69,7 @@ public final class RewindRandomHooks {
     }
 
     public static byte[] secureRandomGetSeed(int numBytes) {
+        RewindHooks.noteClinitEnvDependency("SecureRandom");
         if (numBytes < 0) {
             return SecureRandom.getSeed(numBytes);
         }
@@ -80,6 +84,7 @@ public final class RewindRandomHooks {
     }
 
     public static int secureRandomNextInt(SecureRandom sr) {
+        RewindHooks.noteClinitEnvDependency("SecureRandom");
         if (sr == null) {
             throw new NullPointerException();
         }
@@ -92,6 +97,7 @@ public final class RewindRandomHooks {
     }
 
     public static int secureRandomNextIntBound(SecureRandom sr, int bound) {
+        RewindHooks.noteClinitEnvDependency("SecureRandom");
         if (sr == null) {
             throw new NullPointerException();
         }
@@ -111,6 +117,7 @@ public final class RewindRandomHooks {
     }
 
     public static long secureRandomNextLong(SecureRandom sr) {
+        RewindHooks.noteClinitEnvDependency("SecureRandom");
         if (sr == null) {
             throw new NullPointerException();
         }
@@ -123,6 +130,7 @@ public final class RewindRandomHooks {
     }
 
     public static double secureRandomNextDouble(SecureRandom sr) {
+        RewindHooks.noteClinitEnvDependency("SecureRandom");
         if (sr == null) {
             throw new NullPointerException();
         }
@@ -136,6 +144,7 @@ public final class RewindRandomHooks {
     }
 
     public static boolean secureRandomNextBoolean(SecureRandom sr) {
+        RewindHooks.noteClinitEnvDependency("SecureRandom");
         if (sr == null) {
             throw new NullPointerException();
         }
@@ -148,6 +157,7 @@ public final class RewindRandomHooks {
     }
 
     public static float secureRandomNextFloat(SecureRandom sr) {
+        RewindHooks.noteClinitEnvDependency("SecureRandom");
         if (sr == null) {
             throw new NullPointerException();
         }
@@ -161,6 +171,7 @@ public final class RewindRandomHooks {
     }
 
     public static double secureRandomNextGaussian(SecureRandom sr) {
+        RewindHooks.noteClinitEnvDependency("SecureRandom");
         if (sr == null) {
             throw new NullPointerException();
         }

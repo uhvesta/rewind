@@ -197,6 +197,18 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "java/util/concurrent/atomic/DoubleAccumulator"
     );
 
+    private static final Set<String> ATOMIC_ARRAY_OWNERS = unmodifiableSet(
+            "java/util/concurrent/atomic/AtomicIntegerArray",
+            "java/util/concurrent/atomic/AtomicLongArray",
+            "java/util/concurrent/atomic/AtomicReferenceArray"
+    );
+
+    private static final Set<String> ATOMIC_FIELD_UPDATER_OWNERS = unmodifiableSet(
+            "java/util/concurrent/atomic/AtomicIntegerFieldUpdater",
+            "java/util/concurrent/atomic/AtomicLongFieldUpdater",
+            "java/util/concurrent/atomic/AtomicReferenceFieldUpdater"
+    );
+
     private static final Set<String> ATOMIC_METHODS = unmodifiableSet(
             "get", "getAcquire", "getOpaque", "getPlain",
             "set", "lazySet", "setRelease", "setOpaque", "setPlain",
@@ -1000,7 +1012,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             RewindSurgicalStrategy.TargetSpec surgicalSpec
     ) {
         boolean surgicalMode = isSurgicalModeActive(surgicalSpec);
-        return "v11|gran=" + (granProp != null ? granProp : "field")
+        return "v12|gran=" + (granProp != null ? granProp : "field")
                 + "|sync=" + syncGranularity
                 + "|ls=" + lineStepsEnabled
                 + "|sr=" + staleReadsProp
@@ -2766,6 +2778,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if (isClinit) {
                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onClinitEnter", "()V", false);
                 emitStaticUndoClinitHook("enterClinit");
+                if (staticUndoLogEnabled && classAnalysis != null && classAnalysis.clinitRetireReason != null) {
+                    mv.visitLdcInsn(classAnalysis.clinitRetireReason);
+                    mv.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            "dev/rewind/rt/RewindStaticUndoLog",
+                            "requireRetire",
+                            "(Ljava/lang/String;)V",
+                            false
+                    );
+                }
             }
             if (isThreadRun) {
                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onThreadBodyEnter", "()V", false);
@@ -2885,7 +2907,18 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
 
         private void emitStaticUndoClinitHook(String methodName) {
-            if (!staticUndoLogEnabled || className == null || (classVersion & 0xFFFF) < Opcodes.V1_5) {
+            if (!staticUndoLogEnabled || className == null) {
+                return;
+            }
+            if ((classVersion & 0xFFFF) < Opcodes.V1_5) {
+                mv.visitLdcInsn(className);
+                mv.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        "dev/rewind/rt/RewindStaticUndoLog",
+                        methodName + "Name",
+                        "(Ljava/lang/String;)V",
+                        false
+                );
                 return;
             }
             mv.visitLdcInsn(Type.getObjectType(className));
@@ -3845,13 +3878,66 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                                 "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;",
                                 false);
                     }
+                    if ("findVirtual".equals(name)
+                            && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "lookupFindVirtual",
+                                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                                false);
+                    }
+                    if ("findStatic".equals(name)
+                            && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "lookupFindStatic",
+                                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                                false);
+                    }
+                    if ("bind".equals(name)
+                            && "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "lookupBind",
+                                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                                false);
+                    }
+                    if ("unreflect".equals(name)
+                            && "(Ljava/lang/reflect/Method;)Ljava/lang/invoke/MethodHandle;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "lookupUnreflect",
+                                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Method;)Ljava/lang/invoke/MethodHandle;",
+                                false);
+                    }
+                    if ("findVarHandle".equals(name)
+                            && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, "lookupFindVarHandle",
+                                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+                                false);
+                    }
+                    if ("findStaticVarHandle".equals(name)
+                            && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, "lookupFindStaticVarHandle",
+                                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+                                false);
+                    }
+                    if ("unreflectVarHandle".equals(name)
+                            && "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, "lookupUnreflectVarHandle",
+                                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;",
+                                false);
+                    }
                 }
-                if (VARHANDLE_OWNER.equals(owner)
-                        && "toMethodHandle".equals(name)
-                        && "(Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodHandle;".equals(desc)) {
-                    return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, "varHandleToMethodHandle",
-                            "(Ljava/lang/invoke/VarHandle;Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodHandle;",
-                            false);
+                if (VARHANDLE_OWNER.equals(owner)) {
+                    if ("toMethodHandle".equals(name)
+                            && "(Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodHandle;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, "varHandleToMethodHandle",
+                                "(Ljava/lang/invoke/VarHandle;Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodHandle;",
+                                false);
+                    }
+                    if ("withInvokeExactBehavior".equals(name) && "()Ljava/lang/invoke/VarHandle;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, "varHandleWithInvokeExactBehavior",
+                                "(Ljava/lang/invoke/VarHandle;)Ljava/lang/invoke/VarHandle;",
+                                false);
+                    }
+                    if ("withInvokeBehavior".equals(name) && "()Ljava/lang/invoke/VarHandle;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, "varHandleWithInvokeBehavior",
+                                "(Ljava/lang/invoke/VarHandle;)Ljava/lang/invoke/VarHandle;",
+                                false);
+                    }
                 }
             } else if (tag == Opcodes.H_INVOKEINTERFACE) {
                 if ("add".equals(name) && "(Ljava/lang/Object;)Z".equals(desc)
@@ -3986,11 +4072,40 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("java/time/ZoneId".equals(owner) && "systemDefault".equals(name) && "()Ljava/time/ZoneId;".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "zoneIdSystemDefault", "()Ljava/time/ZoneId;", false);
                 }
-                if ("java/lang/invoke/MethodHandles".equals(owner)
-                        && ("varHandleInvoker".equals(name) || "varHandleExactInvoker".equals(name))
-                        && "(Ljava/lang/invoke/VarHandle$AccessMode;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"
-                        .equals(desc)) {
-                    return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, name, desc, false);
+                if ("java/lang/invoke/MethodHandles".equals(owner)) {
+                    if (("varHandleInvoker".equals(name) || "varHandleExactInvoker".equals(name))
+                            && "(Ljava/lang/invoke/VarHandle$AccessMode;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"
+                            .equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, name, desc, false);
+                    }
+                    if ("arrayElementVarHandle".equals(name)
+                            && "(Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, name, desc, false);
+                    }
+                }
+                if ("java/lang/Boolean".equals(owner) && "getBoolean".equals(name)
+                        && "(Ljava/lang/String;)Z".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "booleanGetBoolean", desc, false);
+                }
+                if ("java/lang/Integer".equals(owner) && "getInteger".equals(name)
+                        && ("(Ljava/lang/String;)Ljava/lang/Integer;".equals(desc)
+                        || "(Ljava/lang/String;I)Ljava/lang/Integer;".equals(desc)
+                        || "(Ljava/lang/String;Ljava/lang/Integer;)Ljava/lang/Integer;".equals(desc))) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "integerGetInteger", desc, false);
+                }
+                if ("java/lang/Long".equals(owner) && "getLong".equals(name)
+                        && ("(Ljava/lang/String;)Ljava/lang/Long;".equals(desc)
+                        || "(Ljava/lang/String;J)Ljava/lang/Long;".equals(desc)
+                        || "(Ljava/lang/String;Ljava/lang/Long;)Ljava/lang/Long;".equals(desc))) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "longGetLong", desc, false);
+                }
+                if ("java/nio/charset/Charset".equals(owner) && "defaultCharset".equals(name)
+                        && "()Ljava/nio/charset/Charset;".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "charsetDefaultCharset", desc, false);
+                }
+                if ("java/net/Authenticator".equals(owner) && "setDefault".equals(name)
+                        && "(Ljava/net/Authenticator;)V".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "authenticatorSetDefault", desc, false);
                 }
                 if ("java/util/TimeZone".equals(owner) && "getDefault".equals(name) && "()Ljava/util/TimeZone;".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "timeZoneGetDefault", "()Ljava/util/TimeZone;", false);
@@ -4280,6 +4395,93 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
 
         @Override
+        public void visitLdcInsn(Object value) {
+            super.visitLdcInsn(value);
+            if (value instanceof org.objectweb.asm.ConstantDynamic) {
+                org.objectweb.asm.ConstantDynamic condy = (org.objectweb.asm.ConstantDynamic) value;
+                Handle bsm = condy.getBootstrapMethod();
+                if (bsm != null && "java/lang/invoke/ConstantBootstraps".equals(bsm.getOwner())
+                        && "Ljava/lang/invoke/VarHandle;".equals(condy.getDescriptor())) {
+                    String bsmName = bsm.getName();
+                    if (("staticFieldVarHandle".equals(bsmName) || "fieldVarHandle".equals(bsmName))
+                            && condy.getBootstrapMethodArgumentCount() >= 2) {
+                        Object arg0 = condy.getBootstrapMethodArgument(0);
+                        Object arg1 = condy.getBootstrapMethodArgument(1);
+                        if (isClassConstantOrDynamic(arg0) && isClassConstantOrDynamic(arg1)) {
+                            super.visitInsn(Opcodes.DUP);
+                            emitClassConstantOrDynamic(arg0);
+                            super.visitLdcInsn(condy.getName());
+                            emitClassConstantOrDynamic(arg1);
+                            emitInt(mv, "staticFieldVarHandle".equals(bsmName) ? 1 : 0);
+                            super.visitMethodInsn(
+                                    Opcodes.INVOKESTATIC,
+                                    VARHANDLES,
+                                    "registerFieldHandle",
+                                    "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;Z)V",
+                                    false
+                            );
+                        }
+                    } else if ("arrayVarHandle".equals(bsmName)) {
+                        super.visitInsn(Opcodes.DUP);
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                VARHANDLES,
+                                "registerArrayElementHandle",
+                                "(Ljava/lang/Object;)V",
+                                false
+                        );
+                    }
+                }
+            }
+        }
+
+        private static boolean isClassConstantOrDynamic(Object c) {
+            return c instanceof Type
+                    || (c instanceof org.objectweb.asm.ConstantDynamic
+                    && "Ljava/lang/Class;".equals(((org.objectweb.asm.ConstantDynamic) c).getDescriptor()));
+        }
+
+        private void emitClassConstantOrDynamic(Object c) {
+            if (c instanceof org.objectweb.asm.ConstantDynamic) {
+                super.visitLdcInsn(c);
+                return;
+            }
+            Type t = (Type) c;
+            switch (t.getSort()) {
+                case Type.VOID:
+                    super.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/Void", "TYPE", "Ljava/lang/Class;");
+                    break;
+                case Type.BOOLEAN:
+                    super.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/Boolean", "TYPE", "Ljava/lang/Class;");
+                    break;
+                case Type.CHAR:
+                    super.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/Character", "TYPE", "Ljava/lang/Class;");
+                    break;
+                case Type.BYTE:
+                    super.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/Byte", "TYPE", "Ljava/lang/Class;");
+                    break;
+                case Type.SHORT:
+                    super.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/Short", "TYPE", "Ljava/lang/Class;");
+                    break;
+                case Type.INT:
+                    super.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/Integer", "TYPE", "Ljava/lang/Class;");
+                    break;
+                case Type.FLOAT:
+                    super.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/Float", "TYPE", "Ljava/lang/Class;");
+                    break;
+                case Type.LONG:
+                    super.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/Long", "TYPE", "Ljava/lang/Class;");
+                    break;
+                case Type.DOUBLE:
+                    super.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/Double", "TYPE", "Ljava/lang/Class;");
+                    break;
+                default:
+                    super.visitLdcInsn(t);
+                    break;
+            }
+        }
+
+        @Override
         public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean isInterface) {
             tryEmitJniObserverHook(opcode, owner, name, descriptor);
 
@@ -4380,6 +4582,39 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "getProperties", descriptor, false);
                     return;
                 }
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/lang/Boolean".equals(owner)
+                    && "getBoolean".equals(name) && "(Ljava/lang/String;)Z".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "booleanGetBoolean", descriptor, false);
+                return;
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/lang/Integer".equals(owner)
+                    && "getInteger".equals(name)
+                    && ("(Ljava/lang/String;)Ljava/lang/Integer;".equals(descriptor)
+                    || "(Ljava/lang/String;I)Ljava/lang/Integer;".equals(descriptor)
+                    || "(Ljava/lang/String;Ljava/lang/Integer;)Ljava/lang/Integer;".equals(descriptor))) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "integerGetInteger", descriptor, false);
+                return;
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/lang/Long".equals(owner)
+                    && "getLong".equals(name)
+                    && ("(Ljava/lang/String;)Ljava/lang/Long;".equals(descriptor)
+                    || "(Ljava/lang/String;J)Ljava/lang/Long;".equals(descriptor)
+                    || "(Ljava/lang/String;Ljava/lang/Long;)Ljava/lang/Long;".equals(descriptor))) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "longGetLong", descriptor, false);
+                return;
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/nio/charset/Charset".equals(owner)
+                    && "defaultCharset".equals(name)
+                    && "()Ljava/nio/charset/Charset;".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "charsetDefaultCharset", descriptor, false);
+                return;
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/net/Authenticator".equals(owner)
+                    && "setDefault".equals(name)
+                    && "(Ljava/net/Authenticator;)V".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "authenticatorSetDefault", descriptor, false);
+                return;
             }
 
             // Virtual java.time.Instant, LocalDate*, OffsetDateTime, ZonedDateTime & Clock (also active in <clinit>)
@@ -5044,6 +5279,17 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 int targetLocal = newLocal(Type.getObjectType(owner));
                 super.visitInsn(Opcodes.DUP);
                 storeLocal(targetLocal);
+                boolean isAtomicArray = isSubclassOf(owner, ATOMIC_ARRAY_OWNERS);
+                boolean isFieldUpdater = !isAtomicArray && isSubclassOf(owner, ATOMIC_FIELD_UPDATER_OWNERS);
+                int locArgLocal = -1;
+                if (isAtomicArray && argTypes.length >= 1 && argTypes[0].getSort() == Type.INT) {
+                    locArgLocal = newLocal(Type.getType(Object.class));
+                    loadLocal(argLocals[0]);
+                    box(Type.INT_TYPE);
+                    storeLocal(locArgLocal);
+                } else if (isFieldUpdater && argTypes.length >= 1 && isReference(argTypes[0])) {
+                    locArgLocal = argLocals[0];
+                }
                 for (int i = 0; i < argTypes.length; i++) {
                     loadLocal(argLocals[i]);
                 }
@@ -5055,11 +5301,17 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
                 }
                 loadLocal(targetLocal);
+                if (locArgLocal >= 0) {
+                    loadLocal(locArgLocal);
+                }
                 super.visitLdcInsn(owner);
                 super.visitLdcInsn(name);
                 pushFileLine();
                 super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicTarget",
-                        "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
+                        locArgLocal >= 0
+                                ? "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V"
+                                : "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
+                        false);
                 if (isWeakCas) {
                     emitWeakCasOrInvoke(opcode, owner, name, descriptor, isInterface, targetLocal, argLocals, argTypes);
                 } else {
@@ -5083,6 +5335,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         storeLocal(witness);
                     }
                     loadLocal(targetLocal);
+                    if (locArgLocal >= 0) {
+                        loadLocal(locArgLocal);
+                    }
                     super.visitLdcInsn(name);
                     if (cas) {
                         loadLocal(witness);
@@ -5099,7 +5354,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         push(true);
                     }
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicAfter",
-                            "(Ljava/lang/Object;Ljava/lang/String;Z)V", false);
+                            locArgLocal >= 0
+                                    ? "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;Z)V"
+                                    : "(Ljava/lang/Object;Ljava/lang/String;Z)V",
+                            false);
                 }
                 return;
             }
@@ -6164,7 +6422,116 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             "(Ljava/lang/Object;Ljava/lang/reflect/Field;)V", false);
                     return true;
                 }
+                if ("findVirtual".equals(name)
+                        && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"
+                        .equals(descriptor)) {
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lookupFindVirtual",
+                            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                            false);
+                    return true;
+                }
+                if ("findStatic".equals(name)
+                        && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"
+                        .equals(descriptor)) {
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lookupFindStatic",
+                            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                            false);
+                    return true;
+                }
+                if ("bind".equals(name)
+                        && "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"
+                        .equals(descriptor)) {
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lookupBind",
+                            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                            false);
+                    return true;
+                }
+                if ("unreflect".equals(name)
+                        && "(Ljava/lang/reflect/Method;)Ljava/lang/invoke/MethodHandle;".equals(descriptor)) {
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lookupUnreflect",
+                            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Method;)Ljava/lang/invoke/MethodHandle;",
+                            false);
+                    return true;
+                }
                 return false;
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/lang/invoke/ConstantBootstraps".equals(owner)) {
+                if (("staticFieldVarHandle".equals(name) || "fieldVarHandle".equals(name))
+                        && "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;"
+                        .equals(descriptor)) {
+                    int fieldTypeLocal = newLocal(Type.getType(Class.class));
+                    storeLocal(fieldTypeLocal);
+                    int declLocal = newLocal(Type.getType(Class.class));
+                    storeLocal(declLocal);
+                    int vhTypeLocal = newLocal(Type.getType(Class.class));
+                    storeLocal(vhTypeLocal);
+                    int nameLocal = newLocal(Type.getType(String.class));
+                    storeLocal(nameLocal);
+                    int lookupLocal = newLocal(Type.getObjectType("java/lang/invoke/MethodHandles$Lookup"));
+                    storeLocal(lookupLocal);
+                    loadLocal(lookupLocal);
+                    loadLocal(nameLocal);
+                    loadLocal(vhTypeLocal);
+                    loadLocal(declLocal);
+                    loadLocal(fieldTypeLocal);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    mv.visitInsn(Opcodes.DUP);
+                    loadLocal(declLocal);
+                    loadLocal(nameLocal);
+                    loadLocal(fieldTypeLocal);
+                    emitInt(mv, "staticFieldVarHandle".equals(name) ? 1 : 0);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "registerFieldHandle",
+                            "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;Z)V", false);
+                    return true;
+                }
+                if ("arrayVarHandle".equals(name)
+                        && "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;"
+                        .equals(descriptor)) {
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    mv.visitInsn(Opcodes.DUP);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "registerArrayElementHandle",
+                            "(Ljava/lang/Object;)V", false);
+                    return true;
+                }
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "newUpdater".equals(name)) {
+                if (("java/util/concurrent/atomic/AtomicIntegerFieldUpdater".equals(owner)
+                        && "(Ljava/lang/Class;Ljava/lang/String;)Ljava/util/concurrent/atomic/AtomicIntegerFieldUpdater;".equals(descriptor))
+                        || ("java/util/concurrent/atomic/AtomicLongFieldUpdater".equals(owner)
+                        && "(Ljava/lang/Class;Ljava/lang/String;)Ljava/util/concurrent/atomic/AtomicLongFieldUpdater;".equals(descriptor))) {
+                    int nameLocal = newLocal(Type.getType(String.class));
+                    storeLocal(nameLocal);
+                    int tclassLocal = newLocal(Type.getType(Class.class));
+                    storeLocal(tclassLocal);
+                    loadLocal(tclassLocal);
+                    loadLocal(nameLocal);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    mv.visitInsn(Opcodes.DUP);
+                    loadLocal(tclassLocal);
+                    loadLocal(nameLocal);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "registerAtomicFieldUpdater",
+                            "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;)V", false);
+                    return true;
+                }
+                if ("java/util/concurrent/atomic/AtomicReferenceFieldUpdater".equals(owner)
+                        && "(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/String;)Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;".equals(descriptor)) {
+                    int nameLocal = newLocal(Type.getType(String.class));
+                    storeLocal(nameLocal);
+                    int vclassLocal = newLocal(Type.getType(Class.class));
+                    storeLocal(vclassLocal);
+                    int tclassLocal = newLocal(Type.getType(Class.class));
+                    storeLocal(tclassLocal);
+                    loadLocal(tclassLocal);
+                    loadLocal(vclassLocal);
+                    loadLocal(nameLocal);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    mv.visitInsn(Opcodes.DUP);
+                    loadLocal(tclassLocal);
+                    loadLocal(nameLocal);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "registerAtomicFieldUpdater",
+                            "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;)V", false);
+                    return true;
+                }
             }
             if (opcode == Opcodes.INVOKESTATIC && "java/lang/invoke/MethodHandles".equals(owner)) {
                 if ("arrayElementVarHandle".equals(name)
@@ -6303,9 +6670,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             Type[] argTypes = Type.getArgumentTypes(descriptor);
             Type retType = Type.getReturnType(descriptor);
 
+            boolean voidReturn = retType.getSort() == Type.VOID;
             boolean weak = name.startsWith("weakCompareAndSet") && retType.equals(Type.BOOLEAN_TYPE);
             boolean exchange = name.startsWith("compareAndExchange");
-            boolean cas = weak || "compareAndSet".equals(name);
+            boolean cas = name.startsWith("weakCompareAndSet") || "compareAndSet".equals(name);
             boolean update = name.startsWith("getAnd");
             boolean write = name.startsWith("set");
             boolean read = !write && !cas && !exchange && !update;
@@ -6314,12 +6682,23 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             boolean releaseHb = !name.endsWith("Opaque") && !name.endsWith("Plain")
                     && !name.endsWith("Acquire") && !"get".equals(name) && !"set".equals(name);
             int coordinates = argTypes.length - (read ? 0 : cas || exchange ? 2 : 1);
+
+            Type operandType = (!read && argTypes.length > 0) ? argTypes[argTypes.length - 1] : null;
+            boolean isBitwiseUpdate = update && name.startsWith("getAndBitwise");
+            boolean isAddUpdate = update && name.startsWith("getAndAdd");
+            boolean unsupportedMathOp =
+                    (isBitwiseUpdate && operandType != null
+                            && (operandType.getSort() == Type.FLOAT || operandType.getSort() == Type.DOUBLE))
+                    || (isAddUpdate && operandType != null && operandType.getSort() == Type.BOOLEAN);
+
             // A1:BC-12: the target-aware path is emitted whatever the transform-time staleReads flag; the runtime
             // guard (RewindVarHandles.tracking: stale reads or race detection, both per session) selects it.
+            // N-JVM-03: unsupported float/double bitwise and boolean-add combinations stay untouched so runtime throws cleanly.
+            // N-JVM-04: void-return calls (discarded witness) are instrumented so HB and write tracking still run.
             boolean instrument = coordinates >= 0
-                    && (write || retType.getSort() != Type.VOID)
-                    && (!cas || retType.equals(Type.BOOLEAN_TYPE))
-                    && (!read || isSupportedVarHandleStaleType(retType));
+                    && !unsupportedMathOp
+                    && (!cas || voidReturn || retType.equals(Type.BOOLEAN_TYPE))
+                    && (!read || voidReturn || isSupportedVarHandleStaleType(retType));
             if (!instrument && !weak && read) {
                 super.visitLdcInsn(owner);
                 super.visitLdcInsn(name);
@@ -6336,7 +6715,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
             int handle = newLocal(Type.getObjectType(owner));
             storeLocal(handle);
-            if (!read) {
+            if (!read && !unsupportedMathOp) {
                 loadLocal(handle);
                 super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "onBeforeWrite",
                         "(Ljava/lang/Object;)V", false);
@@ -6347,8 +6726,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "tracking", "()Z", false);
                 super.visitJumpInsn(Opcodes.IFEQ, normal);
                 if (!weak) {
-                    // Yield BEFORE the real VarHandle access (and before captureOld) so post-access
-                    // HB clock merges and write records run atomically with the real access.
+                    // Yield BEFORE the real VarHandle access (and before captureOld/captureNative) so
+                    // post-access HB clock merges and write records run atomically with the real access.
                     super.visitLdcInsn(owner);
                     super.visitLdcInsn(name);
                     pushFileLine();
@@ -6359,16 +6738,40 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 int c0 = coordinates > 0 && isReference(argTypes[0]) ? args[0] : -1;
                 int c1 = coordinates > 1 ? args[1] : -1;
                 Type c1Type = coordinates > 1 ? argTypes[1] : null;
+                boolean needFastUpdateMath = update
+                        && !voidReturn
+                        && !name.startsWith("getAndSet")
+                        && operandType != null
+                        && !isReference(operandType)
+                        && operandType.equals(retType)
+                        && ((isAddUpdate && isVarHandleAddMathType(operandType))
+                                || (isBitwiseUpdate && isVarHandleBitwiseMathType(operandType)));
+                boolean needFastGetAndSet = update
+                        && !voidReturn
+                        && name.startsWith("getAndSet")
+                        && operandType != null
+                        && !isReference(operandType)
+                        && operandType.equals(retType);
+                boolean needNativePreOp =
+                        (cas && voidReturn)
+                        || (exchange && (voidReturn || isReference(retType)
+                                || retType.getSort() == Type.FLOAT
+                                || retType.getSort() == Type.DOUBLE
+                                || !retType.equals(argTypes[coordinates])))
+                        || (update && (voidReturn || (!needFastGetAndSet && !needFastUpdateMath)));
                 int oldVal = -1;
-                if (write) {
-                    // A1:BC-06: the prior value is read inside the hook (toMethodHandle(GET), only for known
-                    // stale-eligible locations), never by a synthetic signature-polymorphic call whose guessed
-                    // descriptor an exact handle rejects.
+                if (write || needNativePreOp) {
+                    // A1:BC-06 / N-JVM-04 / N-JVM-07: read native value directly without guessing a call descriptor.
                     oldVal = newLocal(Type.getType(Object.class));
                     loadLocal(handle);
                     pushVarHandleCoordinates(c0, c1, c1Type);
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "captureOld",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false);
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            VARHANDLES,
+                            write ? "captureOld" : "captureNative",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                            false
+                    );
                     storeLocal(oldVal);
                 }
                 loadLocal(handle);
@@ -6377,72 +6780,176 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 else super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
 
                 int result = -1;
-                if (!write) {
+                if (!write && !voidReturn) {
                     result = newLocal(retType);
                     storeLocal(result);
-                    if (read || acquireHb) {
-                        loadLocal(handle);
-                        pushVarHandleCoordinates(c0, c1, c1Type);
+                }
+                if (read || acquireHb) {
+                    loadLocal(handle);
+                    pushVarHandleCoordinates(c0, c1, c1Type);
+                    if (voidReturn) {
+                        if (read || oldVal < 0) {
+                            super.visitFieldInsn(
+                                    Opcodes.GETSTATIC,
+                                    "dev/rewind/rt/RewindScheduler",
+                                    "UNKNOWN_OLD_VALUE",
+                                    "Ljava/lang/Object;"
+                            );
+                        } else {
+                            loadLocal(oldVal);
+                        }
+                    } else {
                         loadLocal(result);
                         if (!read) box(retType);
-                        push(acquireHb);
-                        pushFileLine();
-                        emitVarHandleMaybeStaleCall(read ? retType : Type.getType(Object.class));
-                        // An atomic operation must always return its real witness.
-                        if (!read) pop();
                     }
+                    super.visitLdcInsn(name);
+                    push(acquireHb);
+                    pushFileLine();
+                    emitVarHandleMaybeStaleCall((read && !voidReturn) ? retType : Type.getType(Object.class));
+                    // An atomic operation or void-return read has no value for the caller to consume.
+                    if (!read || voidReturn) pop();
                 }
                 if (!read) {
+                    int witnessBoxed = -1;
+                    if (!write && !voidReturn && (exchange || (update && !needFastGetAndSet && !needFastUpdateMath))) {
+                        witnessBoxed = newLocal(Type.getType(Object.class));
+                        loadLocal(result);
+                        box(retType);
+                        storeLocal(witnessBoxed);
+                    }
                     Label skipWrite = new Label();
-                    if (cas) {
+                    if (cas && !voidReturn) {
                         loadLocal(result);
                         ifZCmp(EQ, skipWrite);
-                    } else if (exchange) {
-                        if (!isReference(retType) && retType.equals(argTypes[coordinates])) {
+                    } else if (cas || exchange) {
+                        if (!voidReturn && !isReference(retType)
+                                && !needNativePreOp
+                                && retType.equals(argTypes[coordinates])) {
                             jumpIfExchangeOutcome(retType, result, args[coordinates], false, skipWrite);
                         } else {
                             loadLocal(handle);
-                            loadLocal(result);
-                            box(retType);
+                            if (witnessBoxed >= 0) {
+                                loadLocal(witnessBoxed);
+                            } else {
+                                super.visitFieldInsn(
+                                        Opcodes.GETSTATIC,
+                                        "dev/rewind/rt/RewindScheduler",
+                                        "UNKNOWN_OLD_VALUE",
+                                        "Ljava/lang/Object;"
+                                );
+                            }
+                            if (oldVal >= 0) {
+                                loadLocal(oldVal);
+                            } else {
+                                super.visitFieldInsn(
+                                        Opcodes.GETSTATIC,
+                                        "dev/rewind/rt/RewindScheduler",
+                                        "UNKNOWN_OLD_VALUE",
+                                        "Ljava/lang/Object;"
+                                );
+                            }
                             loadLocal(args[coordinates]);
                             box(argTypes[coordinates]);
                             super.visitMethodInsn(
                                     Opcodes.INVOKESTATIC,
                                     VARHANDLES,
                                     "varHandleExchangeSucceeded",
-                                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z",
+                                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z",
                                     false
                             );
                             ifZCmp(EQ, skipWrite);
                         }
+                    }
+                    int resolvedOldLocal = -1;
+                    if ((exchange && needNativePreOp) || (update && !needFastGetAndSet && !needFastUpdateMath)) {
+                        resolvedOldLocal = newLocal(Type.getType(Object.class));
+                        loadLocal(handle);
+                        if (oldVal >= 0) {
+                            loadLocal(oldVal);
+                        } else {
+                            super.visitFieldInsn(
+                                    Opcodes.GETSTATIC,
+                                    "dev/rewind/rt/RewindScheduler",
+                                    "UNKNOWN_OLD_VALUE",
+                                    "Ljava/lang/Object;"
+                            );
+                        }
+                        if (witnessBoxed >= 0) {
+                            loadLocal(witnessBoxed);
+                        } else {
+                            super.visitFieldInsn(
+                                    Opcodes.GETSTATIC,
+                                    "dev/rewind/rt/RewindScheduler",
+                                    "UNKNOWN_OLD_VALUE",
+                                    "Ljava/lang/Object;"
+                            );
+                        }
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                VARHANDLES,
+                                "resolveOldValue",
+                                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                                false
+                        );
+                        storeLocal(resolvedOldLocal);
                     }
                     loadLocal(handle);
                     pushVarHandleCoordinates(c0, c1, c1Type);
                     if (write) {
                         loadLocal(oldVal);
                     } else if (cas) {
-                        loadLocal(args[coordinates]);
-                        box(argTypes[coordinates]);
+                        if (oldVal >= 0) {
+                            loadLocal(oldVal);
+                        } else {
+                            loadLocal(args[coordinates]);
+                            box(argTypes[coordinates]);
+                        }
+                    } else if (resolvedOldLocal >= 0) {
+                        loadLocal(resolvedOldLocal);
                     } else {
                         loadLocal(result);
                         box(retType);
                     }
                     int last = args.length - 1;
                     Type value = argTypes[last];
-                    if (update && !name.startsWith("getAndSet") && !isReference(value)
-                            && value.equals(retType)) {
+                    if (needFastUpdateMath) {
                         loadLocal(result);
                         loadLocal(args[last]);
-                        int operation = name.startsWith("getAndAdd") ? ADD
+                        int operation = isAddUpdate ? ADD
                                 : name.startsWith("getAndBitwiseAnd") ? AND
                                 : name.startsWith("getAndBitwiseOr") ? OR : XOR;
-                        math(operation, value);
+                        math(operation, value.equals(Type.BOOLEAN_TYPE) ? Type.INT_TYPE : value);
                         if (value.equals(Type.BYTE_TYPE) || value.equals(Type.SHORT_TYPE)
-                                || value.equals(Type.CHAR_TYPE)) cast(Type.INT_TYPE, value);
-                    } else {
+                                || value.equals(Type.CHAR_TYPE)) {
+                            cast(Type.INT_TYPE, value);
+                        }
+                        box(value);
+                    } else if (update && !needFastGetAndSet) {
+                        loadLocal(handle);
+                        super.visitLdcInsn(name);
+                        pushVarHandleCoordinates(c0, c1, c1Type);
+                        loadLocal(resolvedOldLocal);
                         loadLocal(args[last]);
+                        box(value);
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                VARHANDLES,
+                                "computeUpdateNewValue",
+                                "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                                false
+                        );
+                    } else {
+                        loadLocal(handle);
+                        loadLocal(args[last]);
+                        box(value);
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                VARHANDLES,
+                                "normalizeValue",
+                                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                                false
+                        );
                     }
-                    box(value);
                     super.visitLdcInsn(name);
                     push(releaseHb);
                     pushFileLine();
@@ -6450,7 +6957,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;I)V",
                             false);
                     mark(skipWrite);
-                    if (!write) loadLocal(result);
+                    if (!write && !voidReturn) loadLocal(result);
                 }
                 goTo(done);
                 mark(normal);
@@ -6469,6 +6976,18 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
             if (instrument) mark(done);
             return true;
+        }
+
+        private static boolean isVarHandleAddMathType(Type t) {
+            int s = t.getSort();
+            return s == Type.BYTE || s == Type.SHORT || s == Type.CHAR
+                    || s == Type.INT || s == Type.LONG || s == Type.FLOAT || s == Type.DOUBLE;
+        }
+
+        private static boolean isVarHandleBitwiseMathType(Type t) {
+            int s = t.getSort();
+            return s == Type.BYTE || s == Type.SHORT || s == Type.CHAR
+                    || s == Type.INT || s == Type.LONG || s == Type.BOOLEAN;
         }
 
         private void jumpIfExchangeOutcome(
@@ -6537,7 +7056,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             Opcodes.INVOKESTATIC,
                             VARHANDLES,
                             "varHandleMaybeStaleInt",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;IZLjava/lang/String;I)I",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ILjava/lang/String;ZLjava/lang/String;I)I",
                             false
                     );
                     break;
@@ -6546,7 +7065,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             Opcodes.INVOKESTATIC,
                             VARHANDLES,
                             "varHandleMaybeStaleLong",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;JZLjava/lang/String;I)J",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;JLjava/lang/String;ZLjava/lang/String;I)J",
                             false
                     );
                     break;
@@ -6555,7 +7074,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             Opcodes.INVOKESTATIC,
                             VARHANDLES,
                             "varHandleMaybeStaleBoolean",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ZZLjava/lang/String;I)Z",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ZLjava/lang/String;ZLjava/lang/String;I)Z",
                             false
                     );
                     break;
@@ -6564,7 +7083,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             Opcodes.INVOKESTATIC,
                             VARHANDLES,
                             "varHandleMaybeStaleByte",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;BZLjava/lang/String;I)B",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;BLjava/lang/String;ZLjava/lang/String;I)B",
                             false
                     );
                     break;
@@ -6573,7 +7092,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             Opcodes.INVOKESTATIC,
                             VARHANDLES,
                             "varHandleMaybeStaleShort",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;SZLjava/lang/String;I)S",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;SLjava/lang/String;ZLjava/lang/String;I)S",
                             false
                     );
                     break;
@@ -6582,7 +7101,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             Opcodes.INVOKESTATIC,
                             VARHANDLES,
                             "varHandleMaybeStaleChar",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;CZLjava/lang/String;I)C",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;CLjava/lang/String;ZLjava/lang/String;I)C",
                             false
                     );
                     break;
@@ -6591,7 +7110,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             Opcodes.INVOKESTATIC,
                             VARHANDLES,
                             "varHandleMaybeStaleFloat",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;FZLjava/lang/String;I)F",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;FLjava/lang/String;ZLjava/lang/String;I)F",
                             false
                     );
                     break;
@@ -6600,7 +7119,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             Opcodes.INVOKESTATIC,
                             VARHANDLES,
                             "varHandleMaybeStaleDouble",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;DZLjava/lang/String;I)D",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;DLjava/lang/String;ZLjava/lang/String;I)D",
                             false
                     );
                     break;
@@ -6609,7 +7128,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             Opcodes.INVOKESTATIC,
                             VARHANDLES,
                             "varHandleMaybeStaleObject",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ZLjava/lang/String;I)Ljava/lang/Object;",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;I)Ljava/lang/Object;",
                             false
                     );
                     if (!"java/lang/Object".equals(retType.getInternalName())) {

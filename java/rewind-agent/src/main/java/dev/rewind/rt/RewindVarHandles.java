@@ -423,6 +423,37 @@ public final class RewindVarHandles {
         return RewindVarHandleSupport.varHandleExchangeSucceeded(vh, witness, expected);
     }
 
+    /** Native-witness-aware {@code compareAndExchange*} check (N-JVM-07, N-JVM-04). */
+    public static boolean varHandleExchangeSucceeded(
+            Object vh, Object witness, Object preOpNative, Object expected) {
+        return RewindVarHandleSupport.varHandleExchangeSucceeded(vh, witness, preOpNative, expected);
+    }
+
+    /** Normalizes a candidate value into {@code vh}'s underlying variable type (N-JVM-05). */
+    public static Object normalizeValue(Object vh, Object value) {
+        return RewindVarHandleSupport.normalizeVarHandleValue(vh, value);
+    }
+
+    /** Normalizes a witness into {@code vh}'s native type, rejecting lossy widening (N-JVM-05/07). */
+    public static Object normalizeOldValue(Object vh, Object witness) {
+        return RewindVarHandleSupport.normalizeWitnessValue(vh, witness);
+    }
+
+    /** Prefers a lossless witness over {@code preOpNative}, falling back to {@code preOpNative} when void/lossy. */
+    public static Object resolveOldValue(Object vh, Object preOpNative, Object witness) {
+        Object lossless = RewindVarHandleSupport.normalizeWitnessValue(vh, witness);
+        if (lossless != RewindScheduler.UNKNOWN_OLD_VALUE) {
+            return lossless;
+        }
+        return RewindVarHandleSupport.normalizeWitnessValue(vh, preOpNative);
+    }
+
+    /** Computes the post-operation value for an adapted or void-return VarHandle RMW (N-JVM-03/04/05). */
+    public static Object computeUpdateNewValue(
+            Object vh, String methodName, Object c0, Object c1, Object witness, Object operand) {
+        return RewindVarHandleSupport.computeUpdateValue(vh, methodName, c0, c1, witness, operand);
+    }
+
     /** Bitwise JVM {@code compareAndExchange} witness match for {@code float}. */
     public static boolean floatBitsEqual(float a, float b) {
         return Float.floatToRawIntBits(a) == Float.floatToRawIntBits(b);
@@ -488,6 +519,22 @@ public final class RewindVarHandles {
         if (!RewindHooks.STALE_READS_ACTIVE || !RewindScheduler.isActive() || vh == null) {
             return RewindScheduler.UNKNOWN_OLD_VALUE;
         }
+        return readPlain(vh, c0, c1);
+    }
+
+    /** Captures the native underlying value whenever VarHandle tracking is active (used for lossy/void exchanges). */
+    public static Object captureNative(Object vh, Object c0, Object c1) {
+        if (!tracking() || !RewindScheduler.isActive() || vh == null) {
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        return readPlain(vh, c0, c1);
+    }
+
+    /** Reads {@code vh}'s underlying location in its native type, or {@link RewindScheduler#UNKNOWN_OLD_VALUE}. */
+    public static Object readPlain(Object vh, Object c0, Object c1) {
+        if (vh == null) {
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
         Location loc = lookup(vh);
         if (loc == null || !loc.staleEligible()) {
             return RewindScheduler.UNKNOWN_OLD_VALUE;
@@ -516,21 +563,33 @@ public final class RewindVarHandles {
         }
     }
 
+    private static boolean isPlainAccessModeName(String methodName, boolean establishHb) {
+        if (establishHb) {
+            return false;
+        }
+        if (methodName == null || methodName.isEmpty()) {
+            return true;
+        }
+        return !methodName.endsWith("Opaque") && !methodName.startsWith("weakCompareAndSet");
+    }
+
     public static void varHandleRecordWrite(
             Object vh, Object c0, Object c1, Object oldVal, Object newVal, String methodName,
             boolean establishHb, String sourceFile, int line) {
         String opName = (methodName != null && !methodName.isEmpty()) ? methodName : "set";
         Object checkTarget = c0 != null ? c0 : vh;
+        boolean detectRaces = RewindScheduler.isDetectRacesActive();
+        boolean isPlain = isPlainAccessModeName(opName, establishHb);
         if ((RewindHooks.STALE_READS_ACTIVE
-                || (establishHb && (RewindScheduler.isDetectRacesActive()
-                        || RewindScheduler.isDetectCheckThenActActive())))
+                || (establishHb && (detectRaces || RewindScheduler.isDetectCheckThenActActive()))
+                || (isPlain && detectRaces))
                 && RewindScheduler.isActive() && vh != null) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
                 Resolved r = resolve(vh, c0, c1, sourceFile, line);
                 if (r.target != null) {
-                    sched.recordWeakWrite(r.target, r.fieldId, r.descriptor, oldVal, newVal, establishHb,
-                            RewindHooks.fileLoc(sourceFile, line), r.stale);
+                    sched.recordWeakWrite(r.target, r.fieldId, r.descriptor, oldVal, newVal, opName, establishHb,
+                            RewindHooks.fileLoc(sourceFile, line), r.stale, isPlain);
                 }
             }
         }
@@ -539,19 +598,31 @@ public final class RewindVarHandles {
 
     public static Object varHandleMaybeStaleObject(
             Object vh, Object c0, Object c1, Object actualVal, boolean establishHb, String sourceFile, int line) {
-        String opName = establishHb ? "getVolatile" : "get";
+        return varHandleMaybeStaleObject(
+                vh, c0, c1, actualVal, establishHb ? "getVolatile" : "get", establishHb, sourceFile, line);
+    }
+
+    public static Object varHandleMaybeStaleObject(
+            Object vh, Object c0, Object c1, Object actualVal, String methodName,
+            boolean establishHb, String sourceFile, int line) {
+        String opName = (methodName != null && !methodName.isEmpty())
+                ? methodName
+                : (establishHb ? "getVolatile" : "get");
         Object checkTarget = c0 != null ? c0 : vh;
         Object res = actualVal;
+        boolean detectRaces = RewindScheduler.isDetectRacesActive();
+        boolean isPlain = isPlainAccessModeName(opName, establishHb);
         if ((RewindHooks.STALE_READS_ACTIVE
-                || (establishHb && (RewindScheduler.isDetectRacesActive()
-                        || RewindScheduler.isDetectCheckThenActActive())))
+                || (establishHb && (detectRaces || RewindScheduler.isDetectCheckThenActActive()))
+                || (isPlain && detectRaces))
                 && RewindScheduler.isActive() && vh != null) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
                 Resolved r = resolve(vh, c0, c1, sourceFile, line);
                 if (r.target != null) {
-                    res = sched.maybeStaleWeakRead(r.target, r.fieldId, r.descriptor, actualVal, establishHb,
-                            RewindHooks.fileLoc(sourceFile, line), r.stale);
+                    boolean allowStale = r.stale && actualVal != RewindScheduler.UNKNOWN_OLD_VALUE;
+                    res = sched.maybeStaleWeakRead(r.target, r.fieldId, r.descriptor, actualVal, opName, establishHb,
+                            RewindHooks.fileLoc(sourceFile, line), allowStale, isPlain);
                 }
             }
         }
@@ -561,49 +632,113 @@ public final class RewindVarHandles {
 
     public static int varHandleMaybeStaleInt(
             Object vh, Object c0, Object c1, int actualVal, boolean establishHb, String sourceFile, int line) {
-        Object res = varHandleMaybeStaleObject(vh, c0, c1, Integer.valueOf(actualVal), establishHb, sourceFile, line);
+        return varHandleMaybeStaleInt(
+                vh, c0, c1, actualVal, establishHb ? "getVolatile" : "get", establishHb, sourceFile, line);
+    }
+
+    public static int varHandleMaybeStaleInt(
+            Object vh, Object c0, Object c1, int actualVal, String methodName,
+            boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(
+                vh, c0, c1, Integer.valueOf(actualVal), methodName, establishHb, sourceFile, line);
         return res instanceof Integer ? (Integer) res : actualVal;
     }
 
     public static long varHandleMaybeStaleLong(
             Object vh, Object c0, Object c1, long actualVal, boolean establishHb, String sourceFile, int line) {
-        Object res = varHandleMaybeStaleObject(vh, c0, c1, Long.valueOf(actualVal), establishHb, sourceFile, line);
+        return varHandleMaybeStaleLong(
+                vh, c0, c1, actualVal, establishHb ? "getVolatile" : "get", establishHb, sourceFile, line);
+    }
+
+    public static long varHandleMaybeStaleLong(
+            Object vh, Object c0, Object c1, long actualVal, String methodName,
+            boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(
+                vh, c0, c1, Long.valueOf(actualVal), methodName, establishHb, sourceFile, line);
         return res instanceof Long ? (Long) res : actualVal;
     }
 
     public static boolean varHandleMaybeStaleBoolean(
             Object vh, Object c0, Object c1, boolean actualVal, boolean establishHb, String sourceFile, int line) {
-        Object res = varHandleMaybeStaleObject(vh, c0, c1, Boolean.valueOf(actualVal), establishHb, sourceFile, line);
+        return varHandleMaybeStaleBoolean(
+                vh, c0, c1, actualVal, establishHb ? "getVolatile" : "get", establishHb, sourceFile, line);
+    }
+
+    public static boolean varHandleMaybeStaleBoolean(
+            Object vh, Object c0, Object c1, boolean actualVal, String methodName,
+            boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(
+                vh, c0, c1, Boolean.valueOf(actualVal), methodName, establishHb, sourceFile, line);
         return res instanceof Boolean ? (Boolean) res : actualVal;
     }
 
     public static byte varHandleMaybeStaleByte(
             Object vh, Object c0, Object c1, byte actualVal, boolean establishHb, String sourceFile, int line) {
-        Object res = varHandleMaybeStaleObject(vh, c0, c1, Byte.valueOf(actualVal), establishHb, sourceFile, line);
+        return varHandleMaybeStaleByte(
+                vh, c0, c1, actualVal, establishHb ? "getVolatile" : "get", establishHb, sourceFile, line);
+    }
+
+    public static byte varHandleMaybeStaleByte(
+            Object vh, Object c0, Object c1, byte actualVal, String methodName,
+            boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(
+                vh, c0, c1, Byte.valueOf(actualVal), methodName, establishHb, sourceFile, line);
         return res instanceof Byte ? (Byte) res : actualVal;
     }
 
     public static short varHandleMaybeStaleShort(
             Object vh, Object c0, Object c1, short actualVal, boolean establishHb, String sourceFile, int line) {
-        Object res = varHandleMaybeStaleObject(vh, c0, c1, Short.valueOf(actualVal), establishHb, sourceFile, line);
+        return varHandleMaybeStaleShort(
+                vh, c0, c1, actualVal, establishHb ? "getVolatile" : "get", establishHb, sourceFile, line);
+    }
+
+    public static short varHandleMaybeStaleShort(
+            Object vh, Object c0, Object c1, short actualVal, String methodName,
+            boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(
+                vh, c0, c1, Short.valueOf(actualVal), methodName, establishHb, sourceFile, line);
         return res instanceof Short ? (Short) res : actualVal;
     }
 
     public static char varHandleMaybeStaleChar(
             Object vh, Object c0, Object c1, char actualVal, boolean establishHb, String sourceFile, int line) {
-        Object res = varHandleMaybeStaleObject(vh, c0, c1, Character.valueOf(actualVal), establishHb, sourceFile, line);
+        return varHandleMaybeStaleChar(
+                vh, c0, c1, actualVal, establishHb ? "getVolatile" : "get", establishHb, sourceFile, line);
+    }
+
+    public static char varHandleMaybeStaleChar(
+            Object vh, Object c0, Object c1, char actualVal, String methodName,
+            boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(
+                vh, c0, c1, Character.valueOf(actualVal), methodName, establishHb, sourceFile, line);
         return res instanceof Character ? (Character) res : actualVal;
     }
 
     public static float varHandleMaybeStaleFloat(
             Object vh, Object c0, Object c1, float actualVal, boolean establishHb, String sourceFile, int line) {
-        Object res = varHandleMaybeStaleObject(vh, c0, c1, Float.valueOf(actualVal), establishHb, sourceFile, line);
+        return varHandleMaybeStaleFloat(
+                vh, c0, c1, actualVal, establishHb ? "getVolatile" : "get", establishHb, sourceFile, line);
+    }
+
+    public static float varHandleMaybeStaleFloat(
+            Object vh, Object c0, Object c1, float actualVal, String methodName,
+            boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(
+                vh, c0, c1, Float.valueOf(actualVal), methodName, establishHb, sourceFile, line);
         return res instanceof Float ? (Float) res : actualVal;
     }
 
     public static double varHandleMaybeStaleDouble(
             Object vh, Object c0, Object c1, double actualVal, boolean establishHb, String sourceFile, int line) {
-        Object res = varHandleMaybeStaleObject(vh, c0, c1, Double.valueOf(actualVal), establishHb, sourceFile, line);
+        return varHandleMaybeStaleDouble(
+                vh, c0, c1, actualVal, establishHb ? "getVolatile" : "get", establishHb, sourceFile, line);
+    }
+
+    public static double varHandleMaybeStaleDouble(
+            Object vh, Object c0, Object c1, double actualVal, String methodName,
+            boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(
+                vh, c0, c1, Double.valueOf(actualVal), methodName, establishHb, sourceFile, line);
         return res instanceof Double ? (Double) res : actualVal;
     }
 

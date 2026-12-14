@@ -112,6 +112,8 @@ pub struct BisectTasksReport {
     pub cache_hits: usize,
     pub truncated_by_budget: bool,
     pub failure_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub divergent_output_paths: Vec<String>,
     pub lazy_config_note: String,
     pub diagnosis: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,6 +429,7 @@ where
             cache_hits: runner.cache_hits,
             truncated_by_budget: true,
             failure_excerpt: None,
+            divergent_output_paths: Vec::new(),
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
             diagnosis: "Evaluation budget exhausted before baseline passing order could run."
                 .to_string(),
@@ -452,6 +455,7 @@ where
                 failure_excerpt: non_empty_string(&base_eval.excerpt).or_else(|| {
                     Some("Baseline identical-order evaluation failed with no output.".to_string())
                 }),
+                divergent_output_paths: Vec::new(),
                 lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
                 diagnosis: "Passing and failing task orders normalized to the identical order, and that baseline order failed; two distinct orders are required to bisect or establish a deterministic build failure.".to_string(),
                 snapshot_stats: None,
@@ -471,6 +475,7 @@ where
             cache_hits: runner.cache_hits,
             truncated_by_budget: false,
             failure_excerpt: None,
+            divergent_output_paths: Vec::new(),
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
             diagnosis: "Passing and failing task orders have zero inversions.".to_string(),
             snapshot_stats: None,
@@ -495,6 +500,7 @@ where
             failure_excerpt: (!base_eval.passed)
                 .then(|| non_empty_string(&base_eval.excerpt))
                 .flatten(),
+            divergent_output_paths: Vec::new(),
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
             diagnosis: "Evaluation budget exhausted before failing order could run.".to_string(),
             snapshot_stats: None,
@@ -534,6 +540,7 @@ where
             truncated_by_budget: false,
             failure_excerpt: non_empty_string(&base_eval.excerpt)
                 .or_else(|| non_empty_string(&end_eval.excerpt)),
+            divergent_output_paths: Vec::new(),
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
             diagnosis: diagnosis.to_string(),
             snapshot_stats: None,
@@ -553,6 +560,7 @@ where
             cache_hits: runner.cache_hits,
             truncated_by_budget: false,
             failure_excerpt: None,
+            divergent_output_paths: Vec::new(),
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
             diagnosis: "Supposed failing_order passed with identical outputs; no conflict reproduced."
                 .to_string(),
@@ -673,6 +681,7 @@ where
                         cache_hits: runner.cache_hits,
                         truncated_by_budget: false,
                         failure_excerpt: non_empty_string(&end_eval.excerpt),
+                        divergent_output_paths: Vec::new(),
                         lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
                         diagnosis: format!(
                             "Intermediate task order at interpolation step {mid}/{m} failed or diverged with a different failure identity than the original failing order; cannot isolate the original failure."
@@ -699,6 +708,7 @@ where
             cache_hits: runner.cache_hits,
             truncated_by_budget: true,
             failure_excerpt: last_failure_excerpt,
+            divergent_output_paths: Vec::new(),
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
             diagnosis: format!(
                 "Evaluation budget ({max_runs}) exhausted during binary search at window [{lo}..{hi}]."
@@ -834,6 +844,12 @@ where
         critical_pair.kotlin_fix
     );
 
+    let report_divergent_paths = if end_eval.passed {
+        divergent_output_paths(&base_eval.output_hashes, &end_eval.output_hashes)
+    } else {
+        Vec::new()
+    };
+
     Ok(BisectTasksReport {
         status: "found_critical_pair".to_string(),
         passing_order: norm_pass,
@@ -848,6 +864,7 @@ where
         cache_hits: runner.cache_hits,
         truncated_by_budget,
         failure_excerpt: last_failure_excerpt,
+        divergent_output_paths: report_divergent_paths,
         lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
         diagnosis,
         snapshot_stats: None,
@@ -1395,6 +1412,119 @@ pub(crate) fn validate_and_resolve_cow_clone_paths(
     if let Some(ref target_canon) = symlink_target {
         check_cow_path_overlap(&src_canon, target_canon, src, dst)?;
     }
+    Ok((src_canon, dst_resolved))
+}
+
+/// Validate a project-relative snapshot destination under `project_root`:
+/// rejects non-normal components (`..`, `.`, prefixes, roots, literal backslashes, non-UTF-8),
+/// rejects any symlink component (ancestor or leaf) at or below canonical `project_root`,
+/// and verifies the resolved destination stays strictly inside canonical `project_root`.
+pub(crate) fn validate_project_restore_destination(
+    project_root: &Path,
+    rel_dst: &Path,
+) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let root_canon = fs::canonicalize(project_root).with_context(|| {
+        format!(
+            "project root '{}' does not exist",
+            project_root.display()
+        )
+    })?;
+    if !root_canon.is_dir() {
+        bail!("project root '{}' is not a directory", project_root.display());
+    }
+
+    let mut clean_parts: Vec<&str> = Vec::new();
+    for comp in rel_dst.components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_str().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "snapshot destination '{}' contains non-UTF-8 path component",
+                        rel_dst.display()
+                    )
+                })?;
+                if s.is_empty() || s == "." || s == ".." || s.contains(['/', '\\', '\0']) {
+                    bail!(
+                        "invalid snapshot destination path component '{}' in '{}'",
+                        s,
+                        rel_dst.display()
+                    );
+                }
+                clean_parts.push(s);
+            }
+            _ => {
+                bail!(
+                    "snapshot destination '{}' must be a clean relative path",
+                    rel_dst.display()
+                );
+            }
+        }
+    }
+    if clean_parts.is_empty() {
+        bail!("snapshot destination relative path cannot be empty");
+    }
+
+    let mut cur = root_canon.clone();
+    for (idx, part) in clean_parts.iter().enumerate() {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing snapshot operation through symlink '{}'",
+                        cur.display()
+                    );
+                }
+                if idx + 1 < clean_parts.len() && !meta.is_dir() {
+                    bail!(
+                        "snapshot destination ancestor '{}' is not a directory",
+                        cur.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to inspect snapshot destination '{}'", cur.display())
+                });
+            }
+        }
+    }
+
+    let candidate = root_canon.join(rel_dst);
+    let (dst_resolved, symlink_target) = resolve_abs_via_nearest_ancestor(&candidate)?;
+    if symlink_target.is_some() {
+        bail!(
+            "refusing snapshot operation on symlink destination '{}'",
+            candidate.display()
+        );
+    }
+    if dst_resolved == root_canon || !dst_resolved.starts_with(&root_canon) {
+        bail!(
+            "snapshot destination '{}' escapes project root '{}'",
+            dst_resolved.display(),
+            root_canon.display()
+        );
+    }
+    Ok(dst_resolved)
+}
+
+/// Canonicalize `src` and validate `rel_dst` strictly inside `project_root` without symlink ancestors
+/// or source/destination overlap.
+pub(crate) fn validate_and_resolve_cow_restore_paths(
+    src: &Path,
+    project_root: &Path,
+    rel_dst: &Path,
+) -> Result<(PathBuf, PathBuf)> {
+    let src_canon = fs::canonicalize(src)
+        .with_context(|| format!("source directory '{}' does not exist", src.display()))?;
+    if !src_canon.is_dir() {
+        bail!("source directory '{}' does not exist", src.display());
+    }
+    let dst_resolved = validate_project_restore_destination(project_root, rel_dst)?;
+    check_cow_path_overlap(&src_canon, &dst_resolved, src, &dst_resolved)?;
     Ok((src_canon, dst_resolved))
 }
 
@@ -2652,6 +2782,14 @@ where
                     ready.norm_pass.len(),
                     critical_pair.kotlin_fix
                 );
+                let report_divergent_paths = if ready.end_eval.passed {
+                    divergent_output_paths(
+                        &ready.base_eval.output_hashes,
+                        &ready.end_eval.output_hashes,
+                    )
+                } else {
+                    Vec::new()
+                };
                 return Ok(BisectTasksReport {
                     status: "found_critical_pair".to_string(),
                     passing_order: ready.norm_pass,
@@ -2667,6 +2805,7 @@ where
                     truncated_by_budget: false,
                     failure_excerpt: non_empty_string(&f_eval.excerpt)
                         .or_else(|| non_empty_string(&ready.end_eval.excerpt)),
+                    divergent_output_paths: report_divergent_paths,
                     lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
                     diagnosis,
                     snapshot_stats: None,
@@ -2775,6 +2914,7 @@ pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
                         cache_hits: 0,
                         truncated_by_budget: false,
                         failure_excerpt,
+                        divergent_output_paths: Vec::new(),
                         lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
                         diagnosis: check_report.diagnosis,
                         snapshot_stats: None,
@@ -4728,5 +4868,96 @@ with open("build/reports/rewind/task-order.txt", "w") as out:
                 assert_eq!(report.status, "budget_exhausted");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_project_restore_destination_rejects_symlinks_and_parent_traversal() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(proj.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let escaped = validate_project_restore_destination(&proj, Path::new("../outside/build"));
+        assert!(escaped.is_err());
+
+        let abs = validate_project_restore_destination(&proj, Path::new("/tmp/abs/build"));
+        assert!(abs.is_err());
+
+        let backslash = validate_project_restore_destination(&proj, Path::new(r"sub\build"));
+        assert!(backslash.is_err());
+
+        symlink(&outside, proj.join("linked_sub")).unwrap();
+        let via_symlink_anc =
+            validate_project_restore_destination(&proj, Path::new("linked_sub/build"));
+        assert!(via_symlink_anc.is_err());
+
+        symlink(&outside, proj.join("linked_leaf")).unwrap();
+        let via_symlink_leaf =
+            validate_project_restore_destination(&proj, Path::new("linked_leaf"));
+        assert!(via_symlink_leaf.is_err());
+
+        let ok = validate_project_restore_destination(&proj, Path::new("sub/build")).unwrap();
+        assert_eq!(ok, fs::canonicalize(&proj).unwrap().join("sub/build"));
+    }
+
+    #[test]
+    fn bisect_task_order_carries_original_divergent_output_paths() {
+        let passing = s(&[":init", ":gen", ":use", ":assemble"]);
+        let failing = s(&[":assemble", ":use", ":gen", ":init"]);
+
+        let fail_exit_report = bisect_task_order_with_eval(&passing, &failing, 30, |order| {
+            let g = order.iter().position(|t| t == ":gen");
+            let u = order.iter().position(|t| t == ":use");
+            let ok = matches!((g, u), (Some(gi), Some(ui)) if gi < ui);
+            let mut output_hashes = BTreeMap::new();
+            output_hashes.insert(
+                "build/libs/app.jar".to_string(),
+                if ok { "sha256:clean" } else { "sha256:dirty" }.to_string(),
+            );
+            Ok(TaskOrderEval {
+                passed: ok,
+                output_hashes,
+                excerpt: if ok {
+                    String::new()
+                } else {
+                    "Execution failed for task ':use'".to_string()
+                },
+            })
+        })
+        .unwrap();
+        assert_eq!(fail_exit_report.status, "found_critical_pair");
+        assert!(fail_exit_report.divergent_output_paths.is_empty());
+
+        let div_report = bisect_task_order_with_eval(&passing, &failing, 30, |order| {
+            let g = order.iter().position(|t| t == ":gen");
+            let u = order.iter().position(|t| t == ":use");
+            let deterministic = matches!((g, u), (Some(gi), Some(ui)) if gi < ui);
+            let mut output_hashes = BTreeMap::new();
+            output_hashes.insert(
+                "build/libs/app.jar".to_string(),
+                if deterministic {
+                    "sha256:clean"
+                } else {
+                    "sha256:dirty"
+                }
+                .to_string(),
+            );
+            output_hashes.insert("build/libs/stable.jar".to_string(), "sha256:same".to_string());
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes,
+                excerpt: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(div_report.status, "found_critical_pair");
+        assert_eq!(
+            div_report.divergent_output_paths,
+            vec!["build/libs/app.jar".to_string()]
+        );
     }
 }

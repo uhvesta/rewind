@@ -309,12 +309,66 @@ fn push_unique_existing(entries: &mut Vec<PathBuf>, candidate: PathBuf) {
     }
 }
 
-fn finalize_classpath_entries(entries: Vec<PathBuf>, agent_jar: &Path) -> (Vec<PathBuf>, String) {
-    let mut full_cp_entries = entries.clone();
-    let agent_canon = fs_canon(agent_jar);
-    if !full_cp_entries.iter().any(|p| fs_canon(p) == agent_canon) {
-        full_cp_entries.push(agent_canon);
+fn is_java_classpath_wildcard(entry: &Path) -> bool {
+    entry == Path::new("*") || entry.file_name() == Some(std::ffi::OsStr::new("*"))
+}
+
+/// Expand Java classpath wildcard entries (`*` or `dir/*`) into sorted `.jar`/`.JAR` paths.
+/// Preserves entries whose target directory cannot be read so downstream input hashing treats
+/// them as unexpanded wildcards (cache-ineligible).
+pub fn expand_java_classpath_wildcards(entries: &[PathBuf], base_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if !is_java_classpath_wildcard(entry) {
+            out.push(entry.clone());
+            continue;
+        }
+        let raw_dir = entry
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir = if raw_dir == Path::new(".") {
+            base_dir.to_path_buf()
+        } else if raw_dir.is_relative() {
+            base_dir.join(raw_dir)
+        } else {
+            raw_dir.to_path_buf()
+        };
+        let Ok(rd) = fs::read_dir(&dir) else {
+            out.push(entry.clone());
+            continue;
+        };
+        let mut jars: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+        for sub in rd.flatten() {
+            let p = sub.path();
+            let is_jar = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| matches!(ext, "jar" | "JAR"));
+            if is_jar && p.is_file() {
+                jars.push((sub.file_name(), p));
+            }
+        }
+        jars.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, jar_path) in jars {
+            out.push(jar_path);
+        }
     }
+    out
+}
+
+fn finalize_classpath_entries(entries: Vec<PathBuf>, agent_jar: &Path) -> (Vec<PathBuf>, String) {
+    let agent_canon = fs_canon(agent_jar);
+    let mut full_cp_entries = entries.clone();
+    if !full_cp_entries.iter().any(|p| fs_canon(p) == agent_canon) {
+        full_cp_entries.push(agent_canon.clone());
+    }
+    // `agent_jar` is already passed separately and hashed by `hash_jvm_inputs_with_config`;
+    // excluding it from `hash_entries` keeps check and recorded-cp replay identical.
+    let hash_entries: Vec<PathBuf> = entries
+        .into_iter()
+        .filter(|p| fs_canon(p) != agent_canon)
+        .collect();
 
     let cp_str = env::join_paths(&full_cp_entries)
         .map(|os| os.to_string_lossy().into_owned())
@@ -326,7 +380,7 @@ fn finalize_classpath_entries(entries: Vec<PathBuf>, agent_jar: &Path) -> (Vec<P
                 .join(":")
         });
 
-    (entries, cp_str)
+    (hash_entries, cp_str)
 }
 
 pub fn resolve_classpath(cli_cp: Option<&str>, agent_jar: &Path, work_dir: &Path) -> (Vec<PathBuf>, String) {
@@ -345,11 +399,10 @@ fn resolve_classpath_for_target(
 
     let mut entries: Vec<PathBuf> = Vec::new();
     if let Some(cp) = raw_cp {
-        for part in env::split_paths(&cp) {
-            if !part.as_os_str().is_empty() {
-                entries.push(part);
-            }
-        }
+        let raw_parts: Vec<PathBuf> = env::split_paths(&cp)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        entries.extend(expand_java_classpath_wildcards(&raw_parts, work_dir));
     } else {
         for rel in ["build/classes/java/test", "build/classes/kotlin/test"] {
             push_unique_existing(&mut entries, work_dir.join(rel));
@@ -618,10 +671,11 @@ fn probe_maven_classpath(root: &Path, target: Option<&str>, no_cache: bool) -> R
                 out_file.display()
             )
         })?;
-        for part in env::split_paths(raw.trim()) {
-            if !part.as_os_str().is_empty() {
-                push_unique_existing(&mut entries, part);
-            }
+        let raw_parts: Vec<PathBuf> = env::split_paths(raw.trim())
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        for part in expand_java_classpath_wildcards(&raw_parts, root) {
+            push_unique_existing(&mut entries, part);
         }
     }
     Ok(entries)
@@ -760,7 +814,7 @@ pub(crate) fn resolve_launch(
     let (entries, cp) = if meta.classpath.is_empty() || cli_cp.is_some() {
         heuristic_classpath(cli_cp, agent_jar, root, task, target)
     } else {
-        let mut entries = meta.classpath.clone();
+        let mut entries = expand_java_classpath_wildcards(&meta.classpath, root);
         for dir in &meta.test_classes_dirs {
             if !entries.contains(dir) {
                 entries.push(dir.clone());
@@ -2079,6 +2133,53 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
                 ("--add-opens", "java.base/java.lang=ALL-UNNAMED"),
                 ("--add-opens", "java.base/java.util=ALL-UNNAMED"),
             ]
+        );
+    }
+
+    #[test]
+    fn expand_java_classpath_wildcards_resolves_jar_and_uppercase_jar_only() {
+        let dir = TestTempDir::new("cp-wildcard");
+        let root = fs_canon(dir.path());
+        let lib = root.join("lib");
+        write_fake_file(&lib.join("b.JAR"), b"PK\x03\x04b");
+        write_fake_file(&lib.join("a.jar"), b"PK\x03\x04a");
+        write_fake_file(&lib.join("readme.txt"), b"not-a-jar");
+        write_fake_file(&lib.join("nested/inner.jar"), b"PK\x03\x04nested");
+        let agent = root.join("agent.jar");
+        write_fake_file(&agent, b"PK\x03\x04agent");
+
+        let expanded = expand_java_classpath_wildcards(
+            &[PathBuf::from("lib/*"), PathBuf::from("missing/*")],
+            &root,
+        );
+        assert_eq!(
+            expanded,
+            vec![
+                lib.join("a.jar"),
+                lib.join("b.JAR"),
+                PathBuf::from("missing/*"),
+            ]
+        );
+
+        let _env = EnvVarGuard::acquire(&["CLASSPATH"]);
+        let env_cp = format!("{}:{}", lib.join("*").display(), agent.display());
+        env::set_var("CLASSPATH", &env_cp);
+        let (_, cp_str, _) = resolve_launch(
+            None,
+            &agent,
+            &root,
+            None,
+            &[],
+            None,
+            &ProbeContext::default(),
+        )
+        .unwrap();
+        let entries: Vec<PathBuf> = env::split_paths(&cp_str).collect();
+        assert!(entries.contains(&lib.join("a.jar")), "{entries:?}");
+        assert!(entries.contains(&lib.join("b.JAR")), "{entries:?}");
+        assert!(
+            !entries.iter().any(|p| p.to_string_lossy().ends_with('*')),
+            "{entries:?}"
         );
     }
 }

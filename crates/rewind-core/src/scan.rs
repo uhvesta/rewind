@@ -1521,6 +1521,34 @@ fn is_java_static_field_line(line: &str) -> bool {
     eq_idx.is_some() || trimmed.ends_with(';')
 }
 
+fn is_python_dunder_metadata_name(ident: &str) -> bool {
+    matches!(
+        ident,
+        "__all__"
+            | "__version__"
+            | "__version_info__"
+            | "__author__"
+            | "__authors__"
+            | "__email__"
+            | "__license__"
+            | "__copyright__"
+            | "__credits__"
+            | "__maintainer__"
+            | "__status__"
+            | "__title__"
+            | "__description__"
+            | "__url__"
+            | "__docformat__"
+    )
+}
+
+fn is_python_docs_conf_path(rel_file: &str) -> bool {
+    rel_file == "docs/conf.py"
+        || rel_file.ends_with("/docs/conf.py")
+        || rel_file == "doc/conf.py"
+        || rel_file.ends_with("/doc/conf.py")
+}
+
 fn detect_python_mutable_global(line: &str) -> bool {
     let trimmed = line.trim_start();
     if trimmed.starts_with("global ") {
@@ -1531,6 +1559,13 @@ fn detect_python_mutable_global(line: &str) -> bool {
         if let Some(eq_idx) = trimmed.find('=') {
             let lhs = trimmed[..eq_idx].trim();
             let rhs = trimmed[eq_idx + 1..].trim_start();
+            let ident = lhs
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+            if is_python_dunder_metadata_name(ident) {
+                return false;
+            }
             if !lhs.is_empty()
                 && !lhs.contains('(')
                 && !lhs.starts_with("if ")
@@ -2320,7 +2355,10 @@ pub fn scan_directory(root: &Path) -> Result<ScanReport> {
                         );
                     }
                 }
-                Lang::Python if detect_python_mutable_global(code_line) => {
+                Lang::Python
+                    if !is_python_docs_conf_path(&rel_file)
+                        && detect_python_mutable_global(code_line) =>
+                {
                     push_finding(
                         &mut findings,
                         SmellKind::MutableStaticField,
@@ -3452,5 +3490,49 @@ public class CleanControlTest {
         assert_eq!(sev(10), "medium", "public collection mutated by register()");
         assert_eq!(sev(11), "high", "private counter incremented in a method");
         assert_eq!(sev(12), "medium", "private cache mutated in a method");
+    }
+
+    #[test]
+    fn python_dunder_exports_and_docs_conf_are_exempt_from_mutable_static_field() {
+        let report = scan_files(&[
+            (
+                "src/pkg/__init__.py",
+                "__all__ = [\"Foo\", \"bar\"]\n__version__ = [\"1\", \"0\"]\n__author__ = {\"name\": \"Alice\"}\n",
+            ),
+            (
+                "src/pkg/typed_exports.py",
+                "__all__: list[str] = [\"Baz\"]\n__all__ += [\"Qux\"]\n__maintainer__ = [\"Bob\"]\n",
+            ),
+            (
+                "docs/conf.py",
+                "extensions = [\"sphinx.ext.autodoc\"]\nhtml_theme_options = {\"collapse\": False}\n",
+            ),
+            (
+                "subpkg/docs/conf.py",
+                "exclude_patterns = [\"_build\"]\n",
+            ),
+            (
+                "src/pkg/state.py",
+                "GLOBAL_CACHE = {}\n",
+            ),
+        ]);
+
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.file != "src/pkg/state.py" && f.kind == SmellKind::MutableStaticField),
+            "expected no MutableStaticField findings for Python dunders or docs/conf.py: {:#?}",
+            report.findings
+        );
+        assert!(
+            report.findings.iter().any(|f| {
+                f.file == "src/pkg/state.py"
+                    && f.line == 1
+                    && f.kind == SmellKind::MutableStaticField
+            }),
+            "expected normal Python module-level mutable global to remain flagged: {:#?}",
+            report.findings
+        );
     }
 }

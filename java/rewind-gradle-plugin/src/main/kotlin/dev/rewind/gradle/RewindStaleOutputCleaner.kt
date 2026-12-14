@@ -459,11 +459,16 @@ internal object RewindStaleOutputCleaner {
             val declaredDirLexSet = HashSet<Path>()
             val declaredDirCanonSet = HashSet<Path>()
             for (rawDirPath in entry.outputDirPaths) {
-                val dirLex = validateSafeOutputDirLexical(rawDirPath, approved, protectedLex, protectedCanon)
-                if (dirLex != null) {
-                    safeDeclaredOutputDirs.add(dirLex to approved)
-                    declaredDirLexSet.add(dirLex)
-                    canonicalPath(dirLex.toFile())?.let { declaredDirCanonSet.add(it) }
+                val validatedDir = validateSafeOutputDir(rawDirPath, approved, protectedLex, protectedCanon)
+                if (validatedDir != null) {
+                    safeDeclaredOutputDirs.add(validatedDir.dirLex to approved)
+                    if (validatedDir.dirCanon != null &&
+                        !Files.isSymbolicLink(validatedDir.dirLex) &&
+                        Files.isDirectory(validatedDir.dirLex, LinkOption.NOFOLLOW_LINKS)
+                    ) {
+                        declaredDirLexSet.add(validatedDir.dirLex)
+                        declaredDirCanonSet.add(validatedDir.dirCanon)
+                    }
                 }
             }
             for (rawOutputPath in allEntryPaths) {
@@ -526,20 +531,31 @@ internal object RewindStaleOutputCleaner {
         return false
     }
 
-    private fun validateSafeOutputDirLexical(
+    private data class ValidatedOutputDir(
+        val dirLex: Path,
+        val dirCanon: Path?
+    )
+
+    private fun validateSafeOutputDir(
         rawDirPath: String,
         approved: ApprovedBuildDir,
         protectedLex: Path,
         protectedCanon: Path
-    ): Path? {
+    ): ValidatedOutputDir? {
         val rawPath = runCatching { Paths.get(rawDirPath) }.getOrNull() ?: return null
         if (containsDotDotSegment(rawPath)) return null
         val dirLex = rawPath.toAbsolutePath().normalize()
         if (!isLexicallyInsideApprovedBuild(dirLex, approved)) return null
         if (unsafeIntermediatePathReason(dirLex, approved.buildLex) != null) return null
         if (isProtectedOrAncestor(dirLex, protectedLex)) return null
+        // Never treat a symlink leaf or non-directory path as a directory declaration.
+        if (Files.isSymbolicLink(dirLex)) return null
+        val existsNoFollow = Files.exists(dirLex, LinkOption.NOFOLLOW_LINKS)
+        val isActualDir = existsNoFollow && Files.isDirectory(dirLex, LinkOption.NOFOLLOW_LINKS)
+        if (existsNoFollow && !isActualDir) return null
         val parent = dirLex.parent ?: return null
         val parentCanon = runCatching { parent.toRealPath().normalize() }.getOrNull()
+        var validatedCanon: Path? = null
         if (parentCanon != null) {
             if (parentCanon != approved.buildCanon && !parentCanon.startsWith(approved.buildCanon)) {
                 return null
@@ -548,8 +564,11 @@ internal object RewindStaleOutputCleaner {
             if (!isSafeToDelete(canonCheck, approved.buildCanon, protectedCanon)) {
                 return null
             }
+            if (isActualDir && !Files.isSymbolicLink(dirLex) && Files.isDirectory(dirLex, LinkOption.NOFOLLOW_LINKS)) {
+                validatedCanon = canonCheck
+            }
         }
-        return dirLex
+        return ValidatedOutputDir(dirLex = dirLex, dirCanon = validatedCanon)
     }
 
     internal fun unsafeProjectBuildDirReason(
@@ -732,7 +751,9 @@ internal object RewindStaleOutputCleaner {
             absent.add(rawOutputPath)
             return
         }
-        val isDeclaredOutputDir = outputLex in declaredDirLexSet || outputCanon in declaredDirCanonSet
+        val isDeclaredOutputDir = !Files.isSymbolicLink(outputLex) &&
+            Files.isDirectory(outputLex, LinkOption.NOFOLLOW_LINKS) &&
+            (outputLex in declaredDirLexSet || outputCanon in declaredDirCanonSet)
         if (Files.isDirectory(outputLex, LinkOption.NOFOLLOW_LINKS) && !isDeclaredOutputDir) {
             protectedPaths.add(rawOutputPath)
             return

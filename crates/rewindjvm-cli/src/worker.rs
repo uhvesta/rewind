@@ -737,17 +737,13 @@ impl JvmWorker {
     }
 }
 
-impl WorkerAdapter for JvmWorker {
-    fn build_command(
+impl JvmWorker {
+    fn build_server_command_with_argfile(
         &self,
         req: &RunRequest,
         run_dir: &Path,
-        _config_path: &Path,
-    ) -> Result<WorkerCommand> {
-        self.build_command_with_argfile(req, run_dir, true)
-    }
-
-    fn build_server_command(&self, req: &RunRequest) -> Result<Option<WorkerCommand>> {
+        allow_argfile: bool,
+    ) -> Result<Option<WorkerCommand>> {
         // tz/locale chaos launch each seed with its own -Duser.timezone/-Duser.language; a pooled
         // JVM keeps the zone/locale it was started with, so those runs must launch cold.
         if req.perturbations.scrub_env
@@ -761,7 +757,7 @@ impl WorkerAdapter for JvmWorker {
         {
             return Ok(None);
         }
-        let mut cmd = self.build_command(req, Path::new(""), Path::new(""))?;
+        let mut cmd = self.build_command_with_argfile(req, run_dir, allow_argfile)?;
         if !has_user_tiered_flag(&self.jvm_args) {
             for arg in &mut cmd.args {
                 if arg == "-XX:TieredStopAtLevel=1" {
@@ -773,20 +769,44 @@ impl WorkerAdapter for JvmWorker {
         cmd.args.push("--server".to_string());
         Ok(Some(cmd))
     }
+}
+
+impl WorkerAdapter for JvmWorker {
+    fn build_command(
+        &self,
+        req: &RunRequest,
+        run_dir: &Path,
+        _config_path: &Path,
+    ) -> Result<WorkerCommand> {
+        self.build_command_with_argfile(req, run_dir, true)
+    }
+
+    fn build_server_command(&self, req: &RunRequest) -> Result<Option<WorkerCommand>> {
+        self.build_server_command_with_argfile(req, Path::new(""), true)
+    }
 
     /// The exact cold launch (java, agent, jvm args, classpath, env overrides, ambient overrides,
-    /// cwd) with any per-process `@argfile` normalized back to `-cp <classpath>`. The agent-jar and
-    /// classpath contents are already covered by `inputs_hash`.
+    /// cwd) with any per-process `@argfile` normalized back to `-cp <classpath>`, plus the warm
+    /// server launch mode/JIT flags when warm pooling is active. The agent-jar and classpath
+    /// contents are already covered by `inputs_hash`.
     fn launch_fingerprint(&self, req: &RunRequest) -> String {
         let Ok(cmd) = self.build_command_with_argfile(req, Path::new(""), false) else {
             return "jvm-launch:unbuildable".to_string();
+        };
+        let server_fp = match self.build_server_command_with_argfile(req, Path::new(""), false) {
+            Ok(Some(server_cmd)) => format!(
+                "warm:{}",
+                rewind_core::runner::worker_command_fingerprint(&server_cmd, &["jvm-server"])
+            ),
+            _ => "cold".to_string(),
         };
         let ambient: Vec<String> = rewind_core::runner::ambient_execution_override_entries(req)
             .into_iter()
             .map(|(k, v)| format!("ambient:{k}={v}"))
             .collect();
-        let mut extra: Vec<&str> = Vec::with_capacity(1 + ambient.len());
+        let mut extra: Vec<&str> = Vec::with_capacity(2 + ambient.len());
         extra.push("jvm");
+        extra.push(server_fp.as_str());
         for entry in &ambient {
             extra.push(entry.as_str());
         }
@@ -1766,6 +1786,32 @@ mod tests {
         assert_eq!(
             pinned_cmd.env,
             vec![("TZ".to_string(), "Europe/Paris".to_string())]
+        );
+    }
+
+    #[test]
+    fn jvm_worker_launch_fingerprint_separates_warm_and_cold_modes_without_temp_files() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&[
+            "REWIND_DISABLE_WARM_JVM",
+            "REWIND_NO_WARM_POOL",
+            "REWIND_WARM_POOL",
+        ]);
+        env::remove_var("REWIND_DISABLE_WARM_JVM");
+        env::remove_var("REWIND_NO_WARM_POOL");
+        env::remove_var("REWIND_WARM_POOL");
+
+        let worker = sample_worker(vec!["-Xmx256m"]);
+        let mut warm_req = sample_req();
+        warm_req.no_warm_pool = false;
+        let mut cold_req = sample_req();
+        cold_req.no_warm_pool = true;
+
+        let fp_warm = worker.launch_fingerprint(&warm_req);
+        let fp_cold = worker.launch_fingerprint(&cold_req);
+        assert_ne!(
+            fp_warm, fp_cold,
+            "warm and cold/--no-warm-pool JVM runs must have distinct launch fingerprints"
         );
     }
 }

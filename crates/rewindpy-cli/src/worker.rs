@@ -488,23 +488,182 @@ impl WorkerAdapter for PythonWorker {
     }
 
     /// Interpreter, module, env overrides (PYTHONPATH, venv, TZ/LC_ALL, stacklets, surgical),
-    /// active ambient execution overrides, cwd, plus a digest of the rewindpy sources the worker
-    /// will import (they live outside the project tree hashed into `inputs_hash`).
+    /// active ambient execution overrides, cwd, plus digests of the rewindpy sources and any
+    /// sibling/external PYTHONPATH `.py` source trees the worker can import.
     fn launch_fingerprint(&self, req: &RunRequest) -> String {
         let cmd = self.build_module_command(req, "rewindpy.worker");
         let rewindpy = rewindpy_sources_digest(self);
+        let pythonpath_deps = pythonpath_sources_digest(self);
         let ambient: Vec<String> = rewind_core::runner::ambient_execution_override_entries(req)
             .into_iter()
             .map(|(k, v)| format!("ambient:{k}={v}"))
             .collect();
-        let mut extra: Vec<&str> = Vec::with_capacity(3 + ambient.len());
+        let mut extra: Vec<&str> = Vec::with_capacity(4 + ambient.len());
         extra.push("python");
         extra.push(if self.has_rewindpy { "has" } else { "no" });
         extra.push(rewindpy.as_str());
+        extra.push(pythonpath_deps.as_str());
         for entry in &ambient {
             extra.push(entry.as_str());
         }
         rewind_core::runner::worker_command_fingerprint(&cmd, &extra)
+    }
+}
+
+/// Digest `.py` sources (plus symlink targets) under `pythonpath_entries` and ambient `PYTHONPATH`
+/// that lie outside `worker.project_root` (excluding venv site-packages, excluded dirs, and
+/// `rewindpy/` which is covered by `rewindpy_sources_digest`).
+fn pythonpath_sources_digest(worker: &PythonWorker) -> String {
+    use std::collections::HashSet;
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+    let proj_canon = fs::canonicalize(&worker.project_root).ok();
+    let venv_canon = worker
+        .venv_dir
+        .as_deref()
+        .and_then(|v| fs::canonicalize(v).ok());
+
+    let ambient_iter = env::var_os("PYTHONPATH")
+        .into_iter()
+        .flat_map(|os| env::split_paths(&os).collect::<Vec<_>>());
+    for entry in worker.pythonpath_entries.iter().cloned().chain(ambient_iter) {
+        if entry.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&entry) else {
+            continue;
+        };
+        if !canon.is_dir() {
+            continue;
+        }
+        if proj_canon
+            .as_ref()
+            .is_some_and(|p| &canon == p || canon.starts_with(p))
+        {
+            continue;
+        }
+        if venv_canon
+            .as_ref()
+            .is_some_and(|v| &canon == v || canon.starts_with(v))
+        {
+            continue;
+        }
+        if seen_roots.insert(canon.clone()) {
+            roots.push(canon);
+        }
+    }
+    if roots.is_empty() {
+        return String::new();
+    }
+    roots.sort();
+
+    let push_field = |buf: &mut Vec<u8>, bytes: &[u8]| {
+        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    };
+    let mut manifest: Vec<u8> = Vec::new();
+    for root in roots {
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        let mut symlinks: Vec<(String, String)> = Vec::new();
+        let mut ancestors = vec![root.clone()];
+        collect_pythonpath_tree(&root, &root, &mut ancestors, &mut files, &mut symlinks);
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        symlinks.sort();
+        push_field(&mut manifest, b"pp-root");
+        push_field(&mut manifest, root.to_string_lossy().as_bytes());
+        for (rel, path) in files {
+            push_field(&mut manifest, b"f");
+            push_field(&mut manifest, rel.as_bytes());
+            if let Ok(bytes) = fs::read(&path) {
+                push_field(&mut manifest, rewind_core::hash::sha256_hex(&bytes).as_bytes());
+            } else {
+                push_field(&mut manifest, b"unreadable");
+            }
+        }
+        for (rel, info) in symlinks {
+            push_field(&mut manifest, b"s");
+            push_field(&mut manifest, rel.as_bytes());
+            push_field(&mut manifest, info.as_bytes());
+        }
+    }
+    rewind_core::hash::sha256_hex(&manifest)
+}
+
+fn collect_pythonpath_tree(
+    root: &Path,
+    dir: &Path,
+    ancestors: &mut Vec<PathBuf>,
+    files: &mut Vec<(String, PathBuf)>,
+    symlinks: &mut Vec<(String, String)>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<fs::DirEntry> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            "rewindpy"
+                | ".venv"
+                | ".rewind"
+                | ".rewind-rt"
+                | "__pycache__"
+                | ".pytest_cache"
+                | ".git"
+                | "target"
+        ) {
+            continue;
+        }
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            let target = fs::read_link(&path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.is_dir() {
+                    if let Ok(canon) = fs::canonicalize(&path) {
+                        if !ancestors.contains(&canon) {
+                            symlinks.push((rel, format!("dir:{target}")));
+                            ancestors.push(canon);
+                            collect_pythonpath_tree(root, &path, ancestors, files, symlinks);
+                            ancestors.pop();
+                        } else {
+                            symlinks.push((rel, format!("cycle:{target}")));
+                        }
+                    }
+                } else if meta.is_file() && path.extension().is_some_and(|x| x == "py") {
+                    symlinks.push((rel.clone(), format!("file:{target}")));
+                    files.push((rel, path));
+                }
+            } else {
+                symlinks.push((rel, format!("unresolved:{target}")));
+            }
+        } else if ft.is_dir() {
+            let pushed = if let Ok(canon) = fs::canonicalize(&path) {
+                ancestors.push(canon);
+                true
+            } else {
+                false
+            };
+            collect_pythonpath_tree(root, &path, ancestors, files, symlinks);
+            if pushed {
+                ancestors.pop();
+            }
+        } else if ft.is_file() && path.extension().is_some_and(|x| x == "py") {
+            files.push((rel, path));
+        }
     }
 }
 
@@ -1332,5 +1491,45 @@ mod tests {
         let scrub_fp = worker.launch_fingerprint(&scrub_req);
         env::remove_var("REWIND_CLOCK_EPOCH_NS");
         assert_eq!(scrub_fp, worker.launch_fingerprint(&scrub_req));
+    }
+
+    #[test]
+    fn python_worker_launch_fingerprint_tracks_external_pythonpath_sources() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("pp_ws_fp");
+        let app = ws.path.join("app");
+        let sibling_src = ws.path.join("shared/src");
+        let ambient_src = ws.path.join("ambient/src");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(sibling_src.join("shared")).unwrap();
+        fs::create_dir_all(ambient_src.join("amb")).unwrap();
+        fs::write(sibling_src.join("shared/helper.py"), "X = 1\n").unwrap();
+        fs::write(ambient_src.join("amb/util.py"), "Y = 1\n").unwrap();
+
+        let mut worker = sample_worker(vec![app.clone(), sibling_src.clone()]);
+        worker.project_root = app;
+        let req = sample_req();
+
+        let fp1 = worker.launch_fingerprint(&req);
+        fs::write(sibling_src.join("shared/helper.py"), "X = 2\n").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp1, fp2,
+            "editing sibling package on worker pythonpath_entries must alter launch_fingerprint"
+        );
+
+        let joined_ambient = env::join_paths([&ambient_src]).unwrap();
+        env::set_var("PYTHONPATH", &joined_ambient);
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3);
+        fs::write(ambient_src.join("amb/util.py"), "Y = 2\n").unwrap();
+        let fp4 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp3, fp4,
+            "editing package on ambient PYTHONPATH must alter launch_fingerprint"
+        );
     }
 }

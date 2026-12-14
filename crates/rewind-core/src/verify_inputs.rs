@@ -2279,7 +2279,7 @@ impl TraceRingReader {
                 continue;
             }
             if opcode_raw == 0 || (slot_flags & TRACE_FLAG_COMMITTED) == 0 {
-                if header.slot_count == 0 {
+                if header.slot_count == 0 || header.head <= header.slot_count as u64 {
                     header.flags |= TRACE_HDR_FLAG_INCOMPLETE;
                 }
                 continue;
@@ -2350,18 +2350,78 @@ impl TraceRingReader {
         Ok((header, events))
     }
 
+    fn validate_complete_ring_trace(
+        source_desc: &str,
+        bytes: &[u8],
+        header: &TraceRingHeader,
+        pre_header: Option<&TraceRingHeader>,
+    ) -> Result<()> {
+        if pre_header.is_some_and(|h| h.has_sink_error() || h.is_incomplete())
+            || header.has_sink_error()
+        {
+            bail!(
+                "{source_desc} marked incomplete/sink_error (flags=0x{:x})",
+                header.flags
+            );
+        }
+        if header.slot_count > 0 {
+            if header.dropped > 0 {
+                bail!("{source_desc} dropped {} event(s)", header.dropped);
+            }
+            if header.head > header.slot_count as u64 {
+                bail!(
+                    "{source_desc} wrapped around (head={} > slot_count={})",
+                    header.head,
+                    header.slot_count
+                );
+            }
+            if header.written != header.head {
+                bail!(
+                    "{source_desc} has incomplete slot reservations (written={}, head={})",
+                    header.written,
+                    header.head
+                );
+            }
+            for idx in 0..(header.head as usize) {
+                let off = TRACE_RING_HEADER_SIZE + idx * TRACE_RING_SLOT_SIZE;
+                let slot = &bytes[off..off + TRACE_RING_SLOT_SIZE];
+                let opcode_raw = slot[0];
+                let slot_flags = slot[1];
+                let raw_path_len = u16::from_le_bytes([slot[2], slot[3]]) as usize;
+                if (slot_flags & TRACE_FLAG_IN_PROGRESS) != 0
+                    || (slot_flags & TRACE_FLAG_COMMITTED) == 0
+                    || opcode_raw == 0
+                {
+                    bail!(
+                        "{source_desc} has incomplete slot reservation at index {idx} (opcode={opcode_raw}, flags=0x{slot_flags:x})"
+                    );
+                }
+                if (slot_flags & !TRACE_FLAG_KNOWN_MASK) != 0
+                    || raw_path_len > TRACE_RING_SLOT_PATH_CAP
+                    || (opcode_raw != TRACE_OP_CONT && TraceOpcode::from_u8(opcode_raw).is_none())
+                {
+                    bail!(
+                        "{source_desc} has invalid slot record at index {idx} (opcode={opcode_raw}, flags=0x{slot_flags:x}, path_len={raw_path_len})"
+                    );
+                }
+            }
+        }
+        if header.is_incomplete() {
+            bail!(
+                "{source_desc} marked incomplete/sink_error (flags=0x{:x})",
+                header.flags
+            );
+        }
+        Ok(())
+    }
+
     /// Read and decode a single `RWTR0001` trace file from disk.
     pub fn read_file(path: &Path) -> Result<Vec<TraceEvent>> {
         let bytes = fs::read(path)
             .with_context(|| format!("failed to read trace file '{}'", path.display()))?;
         let (header, events) = Self::decode_bytes(&bytes)?;
-        if header.has_sink_error() || header.is_incomplete() {
-            bail!(
-                "trace file '{}' marked incomplete/sink_error (flags=0x{:x})",
-                path.display(),
-                header.flags
-            );
-        }
+        let source_desc = format!("trace file '{}'", path.display());
+        Self::validate_complete_ring_trace(&source_desc, &bytes, &header, None)?;
         Ok(events)
     }
 
@@ -2590,61 +2650,8 @@ impl TraceRingReader {
                 decoded_header.slot_count
             );
         }
-        if header.has_sink_error() || header.is_incomplete() || decoded_header.has_sink_error() {
-            bail!(
-                "SHM trace ring '{normalized}' marked incomplete/sink_error (flags=0x{:x})",
-                decoded_header.flags
-            );
-        }
-        if decoded_header.dropped > 0 {
-            bail!(
-                "SHM trace ring '{normalized}' dropped {} event(s)",
-                decoded_header.dropped
-            );
-        }
-        if decoded_header.head > decoded_header.slot_count as u64 {
-            bail!(
-                "SHM trace ring '{normalized}' wrapped around (head={} > slot_count={})",
-                decoded_header.head,
-                decoded_header.slot_count
-            );
-        }
-        if decoded_header.written != decoded_header.head {
-            bail!(
-                "SHM trace ring '{normalized}' has incomplete slot reservations (written={}, head={})",
-                decoded_header.written,
-                decoded_header.head
-            );
-        }
-        for idx in 0..(decoded_header.head as usize) {
-            let off = TRACE_RING_HEADER_SIZE + idx * TRACE_RING_SLOT_SIZE;
-            let slot = &buf[off..off + TRACE_RING_SLOT_SIZE];
-            let opcode_raw = slot[0];
-            let slot_flags = slot[1];
-            let raw_path_len = u16::from_le_bytes([slot[2], slot[3]]) as usize;
-            if (slot_flags & TRACE_FLAG_IN_PROGRESS) != 0
-                || (slot_flags & TRACE_FLAG_COMMITTED) == 0
-                || opcode_raw == 0
-            {
-                bail!(
-                    "SHM trace ring '{normalized}' has incomplete slot reservation at index {idx} (opcode={opcode_raw}, flags=0x{slot_flags:x})"
-                );
-            }
-            if (slot_flags & !TRACE_FLAG_KNOWN_MASK) != 0
-                || raw_path_len > TRACE_RING_SLOT_PATH_CAP
-                || (opcode_raw != TRACE_OP_CONT && TraceOpcode::from_u8(opcode_raw).is_none())
-            {
-                bail!(
-                    "SHM trace ring '{normalized}' has invalid slot record at index {idx} (opcode={opcode_raw}, flags=0x{slot_flags:x}, path_len={raw_path_len})"
-                );
-            }
-        }
-        if decoded_header.is_incomplete() {
-            bail!(
-                "SHM trace ring '{normalized}' marked incomplete/sink_error (flags=0x{:x})",
-                decoded_header.flags
-            );
-        }
+        let source_desc = format!("SHM trace ring '{normalized}'");
+        Self::validate_complete_ring_trace(&source_desc, &buf, &decoded_header, Some(&header))?;
         Ok(events)
     }
 
@@ -2912,11 +2919,21 @@ pub fn configure_trace_command_env(
     } else if cfg!(target_os = "linux") {
         cmd.env("LD_PRELOAD", lib_path);
     }
-    if let Some(file) = trace_file {
-        cmd.env("REWIND_TRACE_FILE", file);
+    match trace_file {
+        Some(file) => {
+            cmd.env("REWIND_TRACE_FILE", file);
+        }
+        None => {
+            cmd.env_remove("REWIND_TRACE_FILE");
+        }
     }
-    if let Some(shm) = trace_shm {
-        cmd.env("REWIND_TRACE_SHM", shm);
+    match trace_shm {
+        Some(shm) => {
+            cmd.env("REWIND_TRACE_SHM", shm);
+        }
+        None => {
+            cmd.env_remove("REWIND_TRACE_SHM");
+        }
     }
 }
 
@@ -5612,5 +5629,159 @@ mod tests {
         ));
         let err_flags = TraceRingReader::decode_bytes(&bad_flags_buf).unwrap_err();
         assert!(err_flags.to_string().contains("invalid trace slot flags"), "{err_flags}");
+    }
+
+    #[test]
+    fn trace_ring_reader_read_file_enforces_shm_ring_completeness_checks() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Valid exactly-full ring-format file (head == slot_count == 64, written == 64, dropped == 0) succeeds.
+        let mut full_ok = vec![0u8; TRACE_RING_HEADER_SIZE + 64 * TRACE_RING_SLOT_SIZE];
+        full_ok[0..64].copy_from_slice(&build_trace_header(64, 0, 64, 0, 64));
+        for idx in 0..64usize {
+            let off = TRACE_RING_HEADER_SIZE + idx * TRACE_RING_SLOT_SIZE;
+            full_ok[off..off + TRACE_RING_SLOT_SIZE].copy_from_slice(&build_trace_slot(
+                TraceOpcode::Open as u8,
+                TRACE_FLAG_COMMITTED,
+                71,
+                idx as u64,
+                format!("/proj/full_{idx}.txt").as_bytes(),
+            ));
+        }
+        let ok_path = dir.path().join("ring_full_ok.rwtr");
+        fs::write(&ok_path, &full_ok).unwrap();
+        let ok_events = TraceRingReader::read_file(&ok_path).unwrap();
+        assert_eq!(ok_events.len(), 64);
+
+        // 2. Ring-format file with dropped > 0 must be rejected.
+        let mut ring_dropped = full_ok.clone();
+        ring_dropped[0..64].copy_from_slice(&build_trace_header(64, 0, 64, 2, 64));
+        let drop_path = dir.path().join("ring_dropped.rwtr");
+        fs::write(&drop_path, &ring_dropped).unwrap();
+        let err_drop = TraceRingReader::read_file(&drop_path).unwrap_err();
+        assert!(err_drop.to_string().contains("dropped"), "{err_drop}");
+
+        // 3. Ring-format file with head > slot_count wraparound must be rejected by read_file()
+        //    while low-level decode_bytes() still supports rolling-window decoding.
+        let mut ring_wrap = full_ok.clone();
+        ring_wrap[0..64].copy_from_slice(&build_trace_header(64, 0, 65, 0, 65));
+        let (wrap_hdr, wrap_events) = TraceRingReader::decode_bytes(&ring_wrap).unwrap();
+        assert_eq!(wrap_hdr.head, 65);
+        assert_eq!(wrap_events.len(), 64);
+        let wrap_path = dir.path().join("ring_wrap.rwtr");
+        fs::write(&wrap_path, &ring_wrap).unwrap();
+        let err_wrap = TraceRingReader::read_file(&wrap_path).unwrap_err();
+        assert!(err_wrap.to_string().contains("wrapped around"), "{err_wrap}");
+
+        // 4. Ring-format file with written != head (incomplete slot reservations) must be rejected.
+        let mut ring_written_mismatch = full_ok.clone();
+        ring_written_mismatch[0..64].copy_from_slice(&build_trace_header(64, 0, 64, 0, 63));
+        let wm_path = dir.path().join("ring_wm.rwtr");
+        fs::write(&wm_path, &ring_written_mismatch).unwrap();
+        let err_wm = TraceRingReader::read_file(&wm_path).unwrap_err();
+        assert!(
+            err_wm.to_string().contains("incomplete slot reservations"),
+            "{err_wm}"
+        );
+
+        // 5. Ring-format file with uncommitted, zero-opcode, or IN_PROGRESS slot must be rejected.
+        for (tag, op, flags) in [
+            ("uncommitted", TraceOpcode::Open as u8, 0u8),
+            ("zero_opcode", 0u8, TRACE_FLAG_COMMITTED),
+            ("in_progress", TraceOpcode::Open as u8, TRACE_FLAG_IN_PROGRESS),
+        ] {
+            let mut bad_slot_ring = vec![0u8; TRACE_RING_HEADER_SIZE + 64 * TRACE_RING_SLOT_SIZE];
+            bad_slot_ring[0..64].copy_from_slice(&build_trace_header(64, 0, 1, 0, 1));
+            bad_slot_ring[64..128]
+                .copy_from_slice(&build_trace_slot(op, flags, 72, 0, b"/proj/slot.txt"));
+            let (dec_hdr, _) = TraceRingReader::decode_bytes(&bad_slot_ring).unwrap();
+            assert!(
+                dec_hdr.is_incomplete(),
+                "decode_bytes should mark {tag} unwrapped ring slot incomplete"
+            );
+            let bad_path = dir.path().join(format!("ring_{tag}.rwtr"));
+            fs::write(&bad_path, &bad_slot_ring).unwrap();
+            let err_slot = TraceRingReader::read_file(&bad_path).unwrap_err();
+            assert!(
+                err_slot.to_string().contains("incomplete slot reservation"),
+                "{tag}: {err_slot}"
+            );
+        }
+
+        // 6. Ring-format file with unfinished MORE chain must be rejected.
+        let mut ring_more = vec![0u8; TRACE_RING_HEADER_SIZE + 64 * TRACE_RING_SLOT_SIZE];
+        ring_more[0..64].copy_from_slice(&build_trace_header(64, 0, 1, 0, 1));
+        ring_more[64..128].copy_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED | TRACE_FLAG_MORE,
+            73,
+            0,
+            b"/proj/partial/",
+        ));
+        let more_path = dir.path().join("ring_more.rwtr");
+        fs::write(&more_path, &ring_more).unwrap();
+        let err_more = TraceRingReader::read_file(&more_path).unwrap_err();
+        assert!(err_more.to_string().contains("incomplete"), "{err_more}");
+    }
+
+    #[test]
+    fn configure_trace_command_env_removes_unrequested_sink_vars() {
+        let trace_file = Path::new("/tmp/rewind_trace_file.rwtr");
+        let lib_path = Path::new("/opt/librewind_trace.so");
+
+        // 1. File sink mode (trace_shm = None) must explicitly remove inherited/stale REWIND_TRACE_SHM.
+        let mut file_cmd = Command::new("echo");
+        file_cmd.env("REWIND_TRACE_SHM", "/inherited_shm_ring");
+        configure_trace_command_env(&mut file_cmd, lib_path, Some(trace_file), None);
+        let file_envs: BTreeMap<String, Option<String>> = file_cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_str()?.to_string(),
+                    v.and_then(|val| val.to_str().map(str::to_string)),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            file_envs.get("REWIND_TRACE_FILE"),
+            Some(&Some(trace_file.to_string_lossy().into_owned()))
+        );
+        assert_eq!(file_envs.get("REWIND_TRACE_SHM"), Some(&None));
+
+        // 2. SHM sink mode (trace_file = None) must explicitly remove inherited/stale REWIND_TRACE_FILE.
+        let mut shm_cmd = Command::new("echo");
+        shm_cmd.env("REWIND_TRACE_FILE", "/tmp/inherited.rwtr");
+        configure_trace_command_env(&mut shm_cmd, lib_path, None, Some("/rw_shm_active"));
+        let shm_envs: BTreeMap<String, Option<String>> = shm_cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_str()?.to_string(),
+                    v.and_then(|val| val.to_str().map(str::to_string)),
+                ))
+            })
+            .collect();
+        assert_eq!(shm_envs.get("REWIND_TRACE_FILE"), Some(&None));
+        assert_eq!(
+            shm_envs.get("REWIND_TRACE_SHM"),
+            Some(&Some("/rw_shm_active".to_string()))
+        );
+
+        // 3. Neither sink requested must explicitly remove both sink env vars.
+        let mut none_cmd = Command::new("echo");
+        none_cmd.env("REWIND_TRACE_FILE", "/tmp/stale.rwtr");
+        none_cmd.env("REWIND_TRACE_SHM", "/stale_shm");
+        configure_trace_command_env(&mut none_cmd, lib_path, None, None);
+        let none_envs: BTreeMap<String, Option<String>> = none_cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_str()?.to_string(),
+                    v.and_then(|val| val.to_str().map(str::to_string)),
+                ))
+            })
+            .collect();
+        assert_eq!(none_envs.get("REWIND_TRACE_FILE"), Some(&None));
+        assert_eq!(none_envs.get("REWIND_TRACE_SHM"), Some(&None));
     }
 }

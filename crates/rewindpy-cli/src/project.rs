@@ -140,6 +140,7 @@ pub struct DiscoveredPyProject {
     pub has_rewindpy: bool,
     pub python_version: String,
     pub pythonpath_entries: Vec<PathBuf>,
+    pub workspace_input_roots: Vec<PathBuf>,
 }
 
 /// Split a pytest nodeid on `::` ONLY when bracket nesting depth (`[` / `]`) is 0.
@@ -1155,7 +1156,15 @@ fn expand_workspace_members(
 
 /// Derive `PYTHONPATH` entries for single-package, `src/`, PEP 420 namespace, and uv/setuptools monorepo layouts.
 pub fn derive_pythonpath_entries(package_root: &Path, workspace_root: &Path) -> Vec<PathBuf> {
+    derive_pythonpath_and_workspace_roots(package_root, workspace_root).0
+}
+
+fn derive_pythonpath_and_workspace_roots(
+    package_root: &Path,
+    workspace_root: &Path,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut entries = Vec::new();
+    let mut workspace_roots = Vec::new();
     push_unique(&mut entries, package_root.to_path_buf());
 
     let pkg_src = package_root.join("src");
@@ -1165,9 +1174,11 @@ pub fn derive_pythonpath_entries(package_root: &Path, workspace_root: &Path) -> 
 
     if workspace_root != package_root {
         push_unique(&mut entries, workspace_root.to_path_buf());
+        push_unique(&mut workspace_roots, workspace_root.to_path_buf());
         let ws_src = workspace_root.join("src");
         if ws_src.is_dir() {
-            push_unique(&mut entries, ws_src);
+            push_unique(&mut entries, ws_src.clone());
+            push_unique(&mut workspace_roots, ws_src);
         }
     }
 
@@ -1195,7 +1206,8 @@ pub fn derive_pythonpath_entries(package_root: &Path, workspace_root: &Path) -> 
             for rel in where_dirs.into_vec() {
                 let cand = root.join(rel.trim());
                 if cand.is_dir() {
-                    push_unique(&mut entries, cand);
+                    push_unique(&mut entries, cand.clone());
+                    push_unique(&mut workspace_roots, cand);
                 }
             }
         }
@@ -1204,9 +1216,11 @@ pub fn derive_pythonpath_entries(package_root: &Path, workspace_root: &Path) -> 
             let members = ws.members.unwrap_or_default();
             let excludes = ws.exclude.unwrap_or_default();
             for member_dir in expand_workspace_members(root, &members, &excludes) {
+                push_unique(&mut workspace_roots, member_dir.clone());
                 let member_src = member_dir.join("src");
                 if member_src.is_dir() {
-                    push_unique(&mut entries, member_src);
+                    push_unique(&mut entries, member_src.clone());
+                    push_unique(&mut workspace_roots, member_src);
                 } else if has_python_package_or_namespace(&member_dir) {
                     push_unique(&mut entries, member_dir);
                 }
@@ -1220,7 +1234,7 @@ pub fn derive_pythonpath_entries(package_root: &Path, workspace_root: &Path) -> 
         }
     }
 
-    entries
+    (entries, workspace_roots)
 }
 
 pub fn query_python_version_and_rewindpy(python_exe: &Path) -> Result<(String, bool)> {
@@ -1289,7 +1303,8 @@ pub fn discover_project_in(
     )?;
     let (python_version, has_rewindpy) = query_python_version_and_rewindpy(&python_exe)?;
 
-    let mut pythonpath_entries = derive_pythonpath_entries(&package_root, &workspace_root);
+    let (mut pythonpath_entries, workspace_input_roots) =
+        derive_pythonpath_and_workspace_roots(&package_root, &workspace_root);
     if !has_rewindpy {
         if let Some(repo_py_src) = find_repo_python_src(&package_root) {
             push_unique(&mut pythonpath_entries, repo_py_src);
@@ -1307,6 +1322,7 @@ pub fn discover_project_in(
         has_rewindpy,
         python_version,
         pythonpath_entries,
+        workspace_input_roots,
     })
 }
 

@@ -2015,6 +2015,7 @@ abstract class RewindPlugin @Inject constructor(
                 return extra.get(name)?.toString()
             }
             return project.providers.gradleProperty(name).orNull
+                ?: project.providers.systemProperty(name).orNull
                 ?: project.gradle.startParameter.systemPropertiesArgs[name]
         }
 

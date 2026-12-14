@@ -30,6 +30,7 @@ pub enum TriageCategory {
     StatisticalHypothesis,
     ConcurrencyOrTiming,
     DeterministicFailure,
+    StepBudgetExhausted,
 }
 
 impl TriageCategory {
@@ -44,6 +45,7 @@ impl TriageCategory {
             TriageCategory::StatisticalHypothesis => "statistical_hypothesis",
             TriageCategory::ConcurrencyOrTiming => "concurrency_or_timing",
             TriageCategory::DeterministicFailure => "deterministic_failure",
+            TriageCategory::StepBudgetExhausted => "step_budget_exhausted",
         }
     }
 }
@@ -1044,8 +1046,60 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
         };
     }
 
-    let failing_obs = all_runs.iter().copied().find(|r| !r.record.status.is_pass());
+    let failing_obs = all_runs
+        .iter()
+        .copied()
+        .find(|r| classify_outcome(&r.record) == OutcomeClass::TargetFailure)
+        .or_else(|| all_runs.iter().copied().find(|r| !r.record.status.is_pass()));
     if let Some(fail_obs) = failing_obs {
+        if classify_outcome(&fail_obs.record) == OutcomeClass::StepBudgetExhausted {
+            let budget = fail_obs.record.max_steps;
+            let higher_steps = budget
+                .saturating_mul(2)
+                .max(budget.saturating_add(1000))
+                .max(1000);
+            diagnostics.push(format!(
+                "run {} exhausted the step budget (--max-steps {}): censored search-limit stop, not a prove-eligible product failure",
+                fail_obs.record.run_id, budget
+            ));
+
+            push_unique(
+                &mut next_commands,
+                format!("rewind inspect where {}", fail_obs.record.run_id),
+            );
+            if fail_obs.record.granularity != "sync" {
+                push_unique(
+                    &mut next_commands,
+                    format!("rewind check --granularity sync -- {}", obs.target),
+                );
+            }
+            push_unique(
+                &mut next_commands,
+                format!("rewind check --max-steps {higher_steps} -- {}", obs.target),
+            );
+
+            return TriageReport {
+                category: TriageCategory::StepBudgetExhausted,
+                target: obs.target.clone(),
+                summary: format!(
+                    "Run for '{}' exhausted the step budget (--max-steps {budget}) before completing; re-run with `--granularity sync` or a higher `--max-steps` instead of `rewind prove`.",
+                    obs.target
+                ),
+                runs_executed: obs.runs_executed,
+                order_dependent: false,
+                zero_steps,
+                unmanaged_threads_observed,
+                unmanaged_thread_names,
+                isolated_status,
+                isolated_run_id,
+                failing_run_id,
+                signatures,
+                recommended_verify_seeds: 0,
+                diagnostics,
+                next_commands,
+            };
+        }
+
         let (conc_first, _) = infer_concurrent_step_window(&fail_obs.events);
         let has_overlap = conc_first.is_some();
         let is_conc_status = matches!(
@@ -1342,7 +1396,10 @@ pub fn run_triage(
         && iso_obs.record.is_replayable()
         && iso_obs.record.unmanaged_threads_observed.unwrap_or(0) == 0;
 
-    if baseline_clean_pass || iso_obs.record.status.is_test_failure() {
+    if baseline_clean_pass
+        || (iso_obs.record.status.is_test_failure()
+            && classify_outcome(&iso_obs.record) != OutcomeClass::StepBudgetExhausted)
+    {
         if let Some(suite) = &req.suite_target {
             let mut suite_req = req.base_req.clone();
             suite_req.target = suite.clone();
@@ -2771,5 +2828,135 @@ fi
         }
         // Valid runs: 10 pass + 10 fail => p_hat = 0.5 => recommended_verify_seeds = 200 (not inflated by 200 harness errors)
         assert_eq!(compute_prior_recommended_seeds(target, &prior), 200);
+    }
+
+    #[test]
+    fn triage_classifies_step_budget_exhausted_without_prove_recommendation() {
+        let dir = tempdir().unwrap();
+        let mut budget_rec = dummy_record(
+            "budget_01",
+            "tests/test_long.py::test_step_limit",
+            RunStatus::Timeout,
+            100_000,
+        );
+        budget_rec.granularity = "full".to_string();
+        budget_rec.max_steps = 100_000;
+        budget_rec.failure = Some(FailureInfo {
+            kind: "step_budget_exhausted".to_string(),
+            message: "max_steps exceeded (100000)".to_string(),
+            step: Some(100_000),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+
+        let report = classify_triage_observations(&TriageObservations {
+            target: budget_rec.target.clone(),
+            suite_target: None,
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 1,
+            isolated_run: Some(TriageRunObservation {
+                record: budget_rec,
+                events: vec![
+                    step_event(1, "T0", EventKind::Step),
+                    step_event(2, "T1", EventKind::Step),
+                ],
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs: Vec::new(),
+        });
+
+        assert_eq!(report.category, TriageCategory::StepBudgetExhausted);
+        assert_eq!(report.recommended_verify_seeds, 0);
+        assert!(
+            !report.next_commands.iter().any(|c| {
+                c.contains("rewind prove")
+                    || c.contains("rewind check --all-deterministic")
+                    || c.contains("rewind check --seeds")
+            }),
+            "step_budget_exhausted must never recommend rewind prove or seed sweeps: {:?}",
+            report.next_commands
+        );
+        assert!(
+            report
+                .next_commands
+                .iter()
+                .any(|c| c.contains("--granularity sync")),
+            "{:?}",
+            report.next_commands
+        );
+        assert!(
+            report
+                .next_commands
+                .iter()
+                .any(|c| c.contains("--max-steps 200000")),
+            "{:?}",
+            report.next_commands
+        );
+        assert!(
+            report
+                .next_commands
+                .iter()
+                .any(|c| c.contains("rewind inspect where budget_01")),
+            "{:?}",
+            report.next_commands
+        );
+
+        // When already at `sync` granularity, omit redundant `--granularity sync` and still recommend higher `--max-steps`.
+        let mut sync_rec = dummy_record(
+            "budget_02",
+            "tests/test_long.py::test_step_limit",
+            RunStatus::Timeout,
+            50_000,
+        );
+        sync_rec.granularity = "sync".to_string();
+        sync_rec.max_steps = 50_000;
+        sync_rec.failure = Some(FailureInfo {
+            kind: "timeout".to_string(),
+            message: "max_steps exceeded".to_string(),
+            step: Some(50_000),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let sync_report = classify_triage_observations(&TriageObservations {
+            target: sync_rec.target.clone(),
+            suite_target: None,
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 1,
+            isolated_run: Some(TriageRunObservation {
+                record: sync_rec,
+                events: Vec::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs: Vec::new(),
+        });
+        assert_eq!(sync_report.category, TriageCategory::StepBudgetExhausted);
+        assert!(!sync_report
+            .next_commands
+            .iter()
+            .any(|c| c.contains("rewind prove") || c.contains("--granularity sync")));
+        assert!(sync_report
+            .next_commands
+            .iter()
+            .any(|c| c.contains("--max-steps 100000")));
     }
 }

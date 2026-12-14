@@ -9,7 +9,9 @@ use project::{
 };
 use rewind_cli_common::cli::{CheckArgs, CliStrategy};
 use rewind_cli_common::commands::{CliBackend, ExistingRunContext, ResolvedRunContext};
-use rewind_core::hash::hash_python_inputs_with_config;
+use rewind_core::hash::{
+    hash_python_inputs_with_workspace, is_uncacheable_inputs_hash, UNCACHEABLE_INPUTS_HASH_PREFIX,
+};
 use rewind_core::runner::WorkerAdapter;
 use rewind_core::schema::{
     RunRecord, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
@@ -21,11 +23,17 @@ fn fold_clock_epoch_ms_into_inputs_hash(inputs_hash: String, clock_epoch_ms: Opt
     let Some(epoch_ms) = clock_epoch_ms else {
         return inputs_hash;
     };
+    let uncacheable = is_uncacheable_inputs_hash(&inputs_hash);
     let mut material = Vec::with_capacity(inputs_hash.len() + 24);
     material.extend_from_slice(inputs_hash.as_bytes());
     material.extend_from_slice(b"\0clock_epoch_ms:");
     material.extend_from_slice(&epoch_ms.to_le_bytes());
-    format!("sha256:{}", rewind_core::hash::sha256_hex(&material))
+    let digest = format!("sha256:{}", rewind_core::hash::sha256_hex(&material));
+    if uncacheable {
+        format!("{UNCACHEABLE_INPUTS_HASH_PREFIX}{digest}")
+    } else {
+        digest
+    }
 }
 
 #[derive(Clone, Debug, Args)]
@@ -271,8 +279,9 @@ impl CliBackend for PythonBackend {
             args.all_deterministic,
         )?;
         let inputs_hash = fold_clock_epoch_ms_into_inputs_hash(
-            hash_python_inputs_with_config(
+            hash_python_inputs_with_workspace(
                 &proj.project_root,
+                &proj.workspace_input_roots,
                 &proj.python_version,
                 &target,
                 args.max_steps,
@@ -384,8 +393,9 @@ impl CliBackend for PythonBackend {
             &record.perturbations,
             record.seed,
         );
-        let recomputed_inputs_hash = hash_python_inputs_with_config(
+        let recomputed_inputs_hash = hash_python_inputs_with_workspace(
             &project_root,
+            &proj.workspace_input_roots,
             &proj.python_version,
             &record.target,
             record.max_steps,
@@ -1051,5 +1061,145 @@ mod tests {
         assert_eq!(resolved.target, format!("{target_str} -q"));
 
         let _ = std::fs::remove_dir_all(&proj_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uv_workspace_member_edits_invalidate_inputs_hash_and_match_existing() {
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_cli_common::commands::{detect_inputs_drift, CliBackend};
+        use rewind_core::runner::RunMode;
+        use rewind_core::schema::{
+            PerturbationConfig, RunRecord, RuntimeKind, StrategyKind, DEFAULT_LOCALE,
+            DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws_dir = std::env::temp_dir().join(format!(
+            "rewindpy_uv_workspace_hash_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&ws_dir);
+        let app_dir = ws_dir.join("packages/app");
+        let shared_src = ws_dir.join("packages/shared/src/shared");
+        std::fs::create_dir_all(app_dir.join("tests")).unwrap();
+        std::fs::create_dir_all(&shared_src).unwrap();
+
+        std::fs::write(
+            ws_dir.join("pyproject.toml"),
+            "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(ws_dir.join("uv.lock"), "version = 1\n").unwrap();
+        std::fs::write(app_dir.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        let test_file = app_dir.join("tests/test_app.py");
+        std::fs::write(&test_file, "from shared.helper import v\ndef test_a(): assert v() == 1\n").unwrap();
+        let shared_helper = shared_src.join("helper.py");
+        std::fs::write(&shared_helper, "def v(): return 1\n").unwrap();
+
+        let fake_py = ws_dir.join("fake_python.sh");
+        std::fs::write(&fake_py, "#!/bin/sh\necho '3.12.0'\necho '1'\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        let cli = RewindCli::<PythonCliExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--python",
+            fake_py.to_str().unwrap(),
+            "--",
+            &format!("{}::test_a", test_file.display()),
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let backend = PythonBackend { extra: cli.extra };
+        let resolved1 = backend.resolve_for_check(&check_args, 30_000_000_000).unwrap();
+
+        let rec = RunRecord {
+            format_version: 1,
+            run_id: "pyws01".to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: resolved1.runtime_version.clone(),
+            target: resolved1.target.clone(),
+            command: vec![
+                fake_py.to_string_lossy().into_owned(),
+                "-m".to_string(),
+                "rewindpy.fork_server".to_string(),
+                "--project-root".to_string(),
+                app_dir.to_string_lossy().into_owned(),
+            ],
+            inputs_hash: resolved1.inputs_hash.clone(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: check_args.max_steps,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: rewind_core::schema::RunStatus::Pass,
+            exit_code: 0,
+            steps: 1,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:11".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: {
+                let mut p = PerturbationConfig::default();
+                p.target_kind = Some(resolved1.target_kind.clone());
+                p.preempt_on = Some(resolved1.preempt_on.clone());
+                p
+            },
+        };
+        let plain = PythonBackend {
+            extra: PythonCliExtra::default(),
+        };
+        let unchanged = plain.resolve_for_existing_detailed(&rec).unwrap();
+        assert_eq!(
+            unchanged.inputs_hash.as_deref(),
+            Some(resolved1.inputs_hash.as_str())
+        );
+
+        // Editing imported sibling workspace package must invalidate both check and existing hashes.
+        std::fs::write(&shared_helper, "def v(): return 2\n").unwrap();
+        let resolved2 = backend.resolve_for_check(&check_args, 30_000_000_000).unwrap();
+        assert_ne!(resolved2.inputs_hash, resolved1.inputs_hash);
+        let mutated = plain.resolve_for_existing_detailed(&rec).unwrap();
+        let mutated_hash = mutated.inputs_hash.as_deref().unwrap();
+        assert_eq!(mutated_hash, resolved2.inputs_hash);
+        assert!(detect_inputs_drift(&rec.inputs_hash, mutated_hash).is_some());
+
+        let _ = RunMode::Check;
+        let _ = std::fs::remove_dir_all(&ws_dir);
     }
 }

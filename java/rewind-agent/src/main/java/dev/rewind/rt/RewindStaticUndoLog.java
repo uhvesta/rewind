@@ -82,7 +82,7 @@ public final class RewindStaticUndoLog {
             "Ljava/util/Locale;",
             "Ljava/util/regex/Pattern;"));
 
-    private static final ThreadLocal<ArrayList<Class<?>>> ACTIVE_CLINITS =
+    private static final ThreadLocal<ArrayList<Object>> ACTIVE_CLINITS =
             new ThreadLocal<>();
     private static final Map<Class<?>, Boolean> INITIALIZED_CLASSES = new WeakHashMap<>();
 
@@ -367,12 +367,24 @@ public final class RewindStaticUndoLog {
         if (owner == null) {
             return;
         }
-        ArrayList<Class<?>> stack = ACTIVE_CLINITS.get();
+        pushActiveClinitToken(owner);
+    }
+
+    /** Fallback for {@code <clinit>} in classfiles older than Java 5 (no class-constant {@code ldc}). */
+    public static void enterClinitName(String ownerInternalName) {
+        if (ownerInternalName == null || ownerInternalName.isEmpty()) {
+            return;
+        }
+        pushActiveClinitToken(normalizeOwner(ownerInternalName));
+    }
+
+    private static void pushActiveClinitToken(Object token) {
+        ArrayList<Object> stack = ACTIVE_CLINITS.get();
         if (stack == null) {
             stack = new ArrayList<>(4);
             ACTIVE_CLINITS.set(stack);
         }
-        stack.add(owner);
+        stack.add(token);
     }
 
     /** Balances {@link #enterClinit(Class)} on normal {@code <clinit>} completion. */
@@ -383,12 +395,24 @@ public final class RewindStaticUndoLog {
         synchronized (LOG_LOCK) {
             INITIALIZED_CLASSES.put(owner, Boolean.TRUE);
         }
-        ArrayList<Class<?>> stack = ACTIVE_CLINITS.get();
+        popActiveClinitToken(owner);
+    }
+
+    /** Balances {@link #enterClinitName(String)} on normal {@code <clinit>} completion. */
+    public static void exitClinitName(String ownerInternalName) {
+        if (ownerInternalName == null || ownerInternalName.isEmpty()) {
+            return;
+        }
+        popActiveClinitToken(normalizeOwner(ownerInternalName));
+    }
+
+    private static void popActiveClinitToken(Object token) {
+        ArrayList<Object> stack = ACTIVE_CLINITS.get();
         if (stack == null) {
             return;
         }
         for (int i = stack.size() - 1; i >= 0; i--) {
-            if (stack.get(i) == owner) {
+            if (token.equals(stack.get(i))) {
                 stack.remove(i);
                 break;
             }
@@ -412,12 +436,47 @@ public final class RewindStaticUndoLog {
         }
     }
 
-    private static Class<?> currentActiveClinit() {
-        ArrayList<Class<?>> stack = ACTIVE_CLINITS.get();
+    /** Exceptional exit counterpart to {@link #enterClinitName(String)}. */
+    public static void exitClinitNameExceptionally(String ownerInternalName) {
+        try {
+            String ownerName = (ownerInternalName != null && !ownerInternalName.isEmpty())
+                    ? ownerInternalName.replace('/', '.')
+                    : "<unknown>";
+            requireRetire("clinit_failed:" + ownerName);
+        } finally {
+            exitClinitName(ownerInternalName);
+        }
+    }
+
+    /** Whether the current thread is executing inside an instrumented {@code <clinit>}. */
+    public static boolean isClinitActive() {
+        ArrayList<Object> stack = ACTIVE_CLINITS.get();
+        return stack != null && !stack.isEmpty();
+    }
+
+    private static Object currentActiveClinitToken() {
+        ArrayList<Object> stack = ACTIVE_CLINITS.get();
         if (stack == null || stack.isEmpty()) {
             return null;
         }
         return stack.get(stack.size() - 1);
+    }
+
+    private static String activeClinitDisplayName(Object token) {
+        if (token instanceof Class<?>) {
+            return ((Class<?>) token).getName();
+        }
+        return token != null ? token.toString().replace('/', '.') : "<unknown>";
+    }
+
+    private static boolean isSameClinitTarget(Object token, Class<?> targetClass) {
+        if (token == null || targetClass == null) {
+            return false;
+        }
+        if (token instanceof Class<?>) {
+            return token == targetClass;
+        }
+        return token.equals(normalizeOwner(targetClass.getName()));
     }
 
     public static void onBeforeStaticSetterMethodHandle(Class<?> refc, String fieldName) {
@@ -474,7 +533,7 @@ public final class RewindStaticUndoLog {
         if (RewindVarHandles.isStaticUndoSkippedOwner(ownerInternal)) {
             return false;
         }
-        if (currentActiveClinit() == declaring) {
+        if (isSameClinitTarget(currentActiveClinitToken(), declaring)) {
             return false;
         }
         if (!isClassKnownInitialized(declaring) && !isSafelyAccessibleWithoutCallerCheck(field, declaring)) {
@@ -576,15 +635,15 @@ public final class RewindStaticUndoLog {
             requireRetire(failureReason);
         }
         Class<?> targetClass = declaringClass != null ? declaringClass : ownerClass;
-        Class<?> activeClinit = currentActiveClinit();
-        if (activeClinit != null && activeClinit == targetClass) {
+        Object activeClinit = currentActiveClinitToken();
+        if (isSameClinitTarget(activeClinit, targetClass)) {
             return;
         }
         if (declaringClass != null && resolvedField != null && entry.cachedOwnerClass != declaringClass) {
             ensureOwnerClassInitialized(declaringClass);
         }
-        if (activeClinit != null && targetClass != null && activeClinit != targetClass) {
-            requireRetire("clinit_foreign_write:" + activeClinit.getName() + "->"
+        if (activeClinit != null && targetClass != null && !isSameClinitTarget(activeClinit, targetClass)) {
+            requireRetire("clinit_foreign_write:" + activeClinitDisplayName(activeClinit) + "->"
                     + targetClass.getName() + "." + entry.fieldName);
         }
         int ep = currentEpoch;
@@ -893,8 +952,11 @@ public final class RewindStaticUndoLog {
      */
     public static void requireRetire(String reason) {
         synchronized (LOG_LOCK) {
-            if (pendingRetireReason == null) {
-                pendingRetireReason = reason != null && !reason.isEmpty() ? reason : "retire requested";
+            String normalized = reason != null && !reason.isEmpty() ? reason : "retire requested";
+            if (pendingRetireReason == null
+                    || (normalized.startsWith("clinit_failed:")
+                    && !pendingRetireReason.startsWith("clinit_failed:"))) {
+                pendingRetireReason = normalized;
             }
         }
     }

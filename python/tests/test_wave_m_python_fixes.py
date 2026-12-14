@@ -943,12 +943,13 @@ def test_m_py_08_nonprimitive_dict_keys_never_invoke_user_hash(tmp_path: Path) -
         rk = RaisingHashKey()
         uk = UnhashableUserKey()
 
-        # Monitor normalization must use identity for hashable user types and '*' for unhashable.
+        # Monitor normalization canonicalizes safe immutable built-ins by value and maps
+        # custom / unhashable non-primitive keys conservatively to '*' without calling user __hash__.
         k1 = mon._normalize_race_sub_key(rk, base_obj={})
         k2 = mon._normalize_race_sub_key(rk, base_obj={})
-        assert k1 == k2 and isinstance(k1, str) and k1.startswith("RaisingHashKey:")
-        assert mon._normalize_race_sub_key((1, rk), base_obj={}).startswith("tuple:")
-        assert mon._normalize_race_sub_key(frozenset(), base_obj={}).startswith("frozenset:")
+        assert k1 == k2 == "*"
+        assert mon._normalize_race_sub_key((1, rk), base_obj={}) == "*"
+        assert mon._normalize_race_sub_key(frozenset(), base_obj={}) == frozenset()
         assert mon._normalize_race_sub_key(uk, base_obj={}) == "*"
         assert mon._normalize_race_sub_key((1, uk), base_obj={}) == "*"
         assert mon._normalize_race_sub_key(slice(1, 2), base_obj={}) == "*"

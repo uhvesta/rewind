@@ -1,5 +1,10 @@
 package dev.rewind.rt;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.Method;
+
 /**
  * Java 8 fallback of the VarHandle helpers of {@link RewindVarHandles}; overridden in Java 9+ (META-INF/versions/9).
  * No VarHandle exists on Java 8, so nothing here is ever asked about a real handle.
@@ -42,5 +47,48 @@ final class RewindVarHandleSupport {
     /** Whether a {@code VarHandle.compareAndExchange*} witness matches {@code expected} under JVM semantics. */
     static boolean varHandleExchangeSucceeded(Object vh, Object witness, Object expected) {
         return witness == expected;
+    }
+
+    /** Native-witness-aware {@code compareAndExchange*} check (falls back on Java 8). */
+    static boolean varHandleExchangeSucceeded(
+            Object vh, Object witness, Object preOpNative, Object expected) {
+        Object effective = preOpNative != RewindScheduler.UNKNOWN_OLD_VALUE ? preOpNative : witness;
+        return effective != RewindScheduler.UNKNOWN_OLD_VALUE && effective == expected;
+    }
+
+    /** Normalizes a value to the VarHandle's underlying variable type, or {@link RewindScheduler#UNKNOWN_OLD_VALUE}. */
+    static Object normalizeVarHandleValue(Object vh, Object value) {
+        return RewindScheduler.UNKNOWN_OLD_VALUE;
+    }
+
+    /** Normalizes a witness to the VarHandle's underlying native type, rejecting lossy widening conversions. */
+    static Object normalizeWitnessValue(Object vh, Object witness) {
+        return RewindScheduler.UNKNOWN_OLD_VALUE;
+    }
+
+    /** Computes the post-operation value for an adapted or void-return VarHandle RMW. */
+    static Object computeUpdateValue(
+            Object vh, String methodName, Object c0, Object c1, Object witness, Object operand) {
+        return RewindScheduler.UNKNOWN_OLD_VALUE;
+    }
+
+    static MethodHandle afterLookupFindVirtual(
+            MethodHandles.Lookup lookup, Class<?> refc, String name, MethodType type, MethodHandle mh) {
+        return RewindHooks.wrapCommonLookupFindVirtual(lookup, refc, name, type, mh);
+    }
+
+    static MethodHandle afterLookupFindStatic(
+            MethodHandles.Lookup lookup, Class<?> refc, String name, MethodType type, MethodHandle mh) {
+        return RewindHooks.wrapCommonLookupFindStatic(lookup, refc, name, type, mh);
+    }
+
+    static MethodHandle afterLookupBind(
+            MethodHandles.Lookup lookup, Object receiver, String name, MethodType type, MethodHandle mh) {
+        return RewindHooks.wrapCommonLookupBind(lookup, receiver, name, type, mh);
+    }
+
+    static MethodHandle afterLookupUnreflect(
+            MethodHandles.Lookup lookup, Method method, MethodHandle mh) {
+        return RewindHooks.wrapCommonLookupUnreflect(lookup, method, mh);
     }
 }

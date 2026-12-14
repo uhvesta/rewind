@@ -7,7 +7,9 @@ use clap::{Args, ValueEnum};
 use rewind_cli_common::cli::CheckArgs;
 use rewind_cli_common::commands::{CliBackend, ExistingRunContext, ResolvedRunContext};
 use rewind_core::classpath_audit::{detect_classpath_duplicates, ClasspathDuplicate};
-use rewind_core::hash::hash_jvm_inputs_with_config;
+use rewind_core::hash::{
+    hash_jvm_inputs_with_config, is_uncacheable_inputs_hash, UNCACHEABLE_INPUTS_HASH_PREFIX,
+};
 use rewind_core::jdk_toolchain::{validate_jdk_version, JdkVendor};
 use rewind_core::runner::WorkerAdapter;
 use rewind_core::schema::{
@@ -44,11 +46,17 @@ fn fold_clock_epoch_ms_into_inputs_hash(inputs_hash: String, clock_epoch_ms: Opt
     let Some(epoch_ms) = clock_epoch_ms else {
         return inputs_hash;
     };
+    let uncacheable = is_uncacheable_inputs_hash(&inputs_hash);
     let mut material = Vec::with_capacity(inputs_hash.len() + 24);
     material.extend_from_slice(inputs_hash.as_bytes());
     material.extend_from_slice(b"\0clock_epoch_ms:");
     material.extend_from_slice(&epoch_ms.to_le_bytes());
-    format!("sha256:{}", rewind_core::hash::sha256_hex(&material))
+    let digest = format!("sha256:{}", rewind_core::hash::sha256_hex(&material));
+    if uncacheable {
+        format!("{UNCACHEABLE_INPUTS_HASH_PREFIX}{digest}")
+    } else {
+        digest
+    }
 }
 
 #[derive(Clone, Debug, Default, Args)]
@@ -249,10 +257,27 @@ fn warn_on_differing_classpath_duplicates(cp_entries: &[PathBuf]) {
     }
 }
 
+fn is_worker_synthesized_jvm_arg_for_inputs_hash(arg: &str) -> bool {
+    arg.starts_with("-Drewind.classpathOrigin=")
+        || arg.starts_with("-Drewind.granularity=")
+        || arg == "-XX:TieredStopAtLevel=1"
+        || arg == "-XX:+TieredCompilation"
+        || arg == "-XX:+UseSerialGC"
+        || arg == "-XX:-UsePerfData"
+        || arg == "-Duser.timezone=UTC"
+        || arg == "-Duser.timezone="
+        || arg == "-Dfile.encoding=UTF-8"
+        || arg.starts_with("-Duser.country=")
+        || arg.starts_with("-Duser.language=")
+        || arg.starts_with("-Duser.variant=")
+        || arg == "-Duser.variant"
+        || arg == "-ea"
+}
+
 fn jvm_args_for_inputs_hash(jvm_args: &[String]) -> Vec<String> {
     jvm_args
         .iter()
-        .filter(|arg| !arg.starts_with("-Drewind.classpathOrigin="))
+        .filter(|arg| !is_worker_synthesized_jvm_arg_for_inputs_hash(arg))
         .cloned()
         .collect()
 }
@@ -357,6 +382,31 @@ impl CliBackend for JvmBackend {
         args: &CheckArgs,
         timeout_virtual_ns: u64,
     ) -> Result<ResolvedRunContext> {
+        let work_dir = std::env::current_dir()?;
+        self.resolve_for_check_in(args, timeout_virtual_ns, &work_dir)
+    }
+
+    fn resolve_for_existing(
+        &self,
+        record: &RunRecord,
+    ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+        let ctx = self.resolve_for_existing_detailed(record)?;
+        Ok((ctx.adapter, ctx.target_kind, ctx.preempt_on))
+    }
+
+    fn resolve_for_existing_detailed(&self, record: &RunRecord) -> Result<ExistingRunContext> {
+        let work_dir = std::env::current_dir()?;
+        self.resolve_for_existing_detailed_in(record, &work_dir)
+    }
+}
+
+impl JvmBackend {
+    fn resolve_for_check_in(
+        &self,
+        args: &CheckArgs,
+        timeout_virtual_ns: u64,
+        work_dir: &std::path::Path,
+    ) -> Result<ResolvedRunContext> {
         if args.target.is_empty() {
             bail!("check requires a <TARGET> (e.g. dev.rewind.examples.CounterTest#testBuggy)");
         }
@@ -384,7 +434,8 @@ impl CliBackend for JvmBackend {
                 .or(env_bci.as_deref()),
         )?;
         let target = args.target.join(" ");
-        let mut env_info = agent::discover_launch(
+        let mut env_info = agent::discover_launch_at(
+            work_dir,
             self.extra.cp.as_deref(),
             self.extra.agent_jar.as_deref(),
             jdk_vendor,
@@ -476,16 +527,12 @@ impl CliBackend for JvmBackend {
         })
     }
 
-    fn resolve_for_existing(
+    fn resolve_for_existing_detailed_in(
         &self,
         record: &RunRecord,
-    ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
-        let ctx = self.resolve_for_existing_detailed(record)?;
-        Ok((ctx.adapter, ctx.target_kind, ctx.preempt_on))
-    }
-
-    fn resolve_for_existing_detailed(&self, record: &RunRecord) -> Result<ExistingRunContext> {
-        let work_dir = std::env::current_dir()?;
+        work_dir: &std::path::Path,
+    ) -> Result<ExistingRunContext> {
+        let work_dir = work_dir.to_path_buf();
 
         // Recover java, agent_jar, classpath, jvm_args, junit_mode from recorded command unless overridden.
         let recorded = parse_recorded_command(&record.command);
@@ -493,8 +540,8 @@ impl CliBackend for JvmBackend {
         let rec_cp = recorded.classpath;
         let rec_junit = recorded.junit;
         let mut rec_jvm_args = recorded.jvm_args;
-        // Strip chaos/Dst `-Duser.*` values that `JvmWorker` synthesized automatically before
-        // `-Drewind.classpathOrigin=`, while preserving user-pinned `--jvm-arg -Duser.*`.
+        // Strip worker-synthesized `-Duser.*` values emitted before `-Drewind.classpathOrigin=`,
+        // while preserving user-pinned `--jvm-arg -Duser.*` after `-Drewind.classpathOrigin=`.
         if !rec_jvm_args.is_empty() && !recorded.explicit_user_tz_after_origin {
             if record.perturbations.tz_chaos {
                 let chaos_tz =
@@ -503,12 +550,21 @@ impl CliBackend for JvmBackend {
                 rec_jvm_args.retain(|a| a != &expected);
             }
             if record.perturbations.clock_epoch == Some(rewind_core::schema::ClockEpoch::Dst)
-                && record.timezone == rewind_core::prng::perturbation_caps::DST_TIMEZONE
+                && (record.timezone == rewind_core::prng::perturbation_caps::DST_TIMEZONE
+                    || record.timezone.trim().is_empty()
+                    || record.timezone == DEFAULT_TIMEZONE)
             {
                 let expected = format!(
                     "-Duser.timezone={}",
                     rewind_core::prng::perturbation_caps::DST_TIMEZONE
                 );
+                rec_jvm_args.retain(|a| a != &expected);
+            }
+            if recorded.saw_classpath_origin
+                && !record.timezone.trim().is_empty()
+                && record.timezone != DEFAULT_TIMEZONE
+            {
+                let expected = format!("-Duser.timezone={}", record.timezone.trim());
                 rec_jvm_args.retain(|a| a != &expected);
             }
         }
@@ -549,6 +605,17 @@ impl CliBackend for JvmBackend {
             merge_recorded_and_cli_jvm_args(&rec_jvm_args, &self.extra.jvm_args)
         } else {
             self.extra.jvm_args.clone()
+        };
+        let probe_args = if self.extra.gradle_task.is_none()
+            && task.is_some()
+            && recorded.saw_classpath_origin
+        {
+            merge_recorded_and_cli_jvm_args(
+                &recorded.cli_jvm_args_after_origin,
+                &self.extra.jvm_args,
+            )
+        } else {
+            overrides.clone()
         };
         let effective_rec_cp = rec_cp.as_deref().map(|raw| {
             if record.perturbations.shuffle_classpath {
@@ -599,7 +666,7 @@ impl CliBackend for JvmBackend {
             &agent_jar,
             &work_dir,
             task,
-            &overrides,
+            &probe_args,
             Some(record.target.as_str()),
             &ctx,
         )?;
@@ -608,8 +675,20 @@ impl CliBackend for JvmBackend {
         {
             if let Some(cp) = effective_rec_cp {
                 classpath = cp;
-                classpath_entries = std::env::split_paths(&classpath)
+                let raw_entries: Vec<PathBuf> = std::env::split_paths(&classpath)
                     .filter(|p| !p.as_os_str().is_empty())
+                    .collect();
+                let agent_canon =
+                    std::fs::canonicalize(&agent_jar).unwrap_or_else(|_| agent_jar.clone());
+                let rec_agent_canon = rec_agent
+                    .as_deref()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+                classpath_entries = agent::expand_java_classpath_wildcards(&raw_entries, &work_dir)
+                    .into_iter()
+                    .filter(|p| {
+                        let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                        c != agent_canon && rec_agent_canon.as_ref().is_none_or(|ra| &c != ra)
+                    })
                     .collect();
                 used_recorded_cp = true;
             }
@@ -634,12 +713,8 @@ impl CliBackend for JvmBackend {
             self.extra.junit || record.target_kind().map_or(rec_junit, |k| k == "junit");
         let mut jvm_args = meta.jvm_args;
         if used_recorded_cp {
-            // The recorded classpath is the one the recorded task was probed for: keep both.
-            for arg in &mut jvm_args {
-                if arg.starts_with("-Drewind.classpathOrigin=") {
-                    *arg = "-Drewind.classpathOrigin=recorded".to_string();
-                }
-            }
+            jvm_args = overrides;
+            jvm_args.push("-Drewind.classpathOrigin=recorded".to_string());
             if let Some(task) = recorded_task {
                 if !jvm_args.iter().any(|a| a.starts_with("-Drewind.gradleTask=")) {
                     jvm_args.push(format!("-Drewind.gradleTask={task}"));
@@ -767,6 +842,8 @@ struct RecordedJvmArgs {
     classpath: Option<String>,
     junit: bool,
     jvm_args: Vec<String>,
+    cli_jvm_args_after_origin: Vec<String>,
+    saw_classpath_origin: bool,
     explicit_user_tz_after_origin: bool,
     explicit_user_locale_after_origin: bool,
 }
@@ -777,6 +854,7 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
     let mut rec_cp: Option<String> = None;
     let mut rec_junit = false;
     let mut rec_jvm_args: Vec<String> = Vec::new();
+    let mut cli_jvm_args_after_origin: Vec<String> = Vec::new();
     let mut saw_classpath_origin = false;
     let mut explicit_user_tz_after_origin = false;
     let mut explicit_user_locale_after_origin = false;
@@ -796,6 +874,9 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
                 rec_agent = Some(jar_path);
             } else {
                 rec_jvm_args.push(arg.clone());
+                if saw_classpath_origin {
+                    cli_jvm_args_after_origin.push(arg.clone());
+                }
             }
         } else if rewind_core::runner::is_rewind_argfile_token(arg) {
             rec_cp = worker::recorded_classpath(arg);
@@ -812,6 +893,7 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
             if saw_classpath_origin {
                 explicit_user_tz_after_origin = true;
                 rec_jvm_args.push(arg.clone());
+                cli_jvm_args_after_origin.push(arg.clone());
             } else if arg != "-Duser.timezone=UTC" && arg != "-Duser.timezone=" {
                 rec_jvm_args.push(arg.clone());
             }
@@ -819,6 +901,7 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
             if saw_classpath_origin {
                 explicit_user_locale_after_origin = true;
                 rec_jvm_args.push(arg.clone());
+                cli_jvm_args_after_origin.push(arg.clone());
             } else if arg != "-Duser.language=" && arg != "-Duser.country=" {
                 rec_jvm_args.push(arg.clone());
             }
@@ -833,6 +916,9 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
             break;
         } else {
             rec_jvm_args.push(arg.clone());
+            if saw_classpath_origin {
+                cli_jvm_args_after_origin.push(arg.clone());
+            }
         }
     }
 
@@ -841,6 +927,8 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
         classpath: rec_cp,
         junit: rec_junit,
         jvm_args: rec_jvm_args,
+        cli_jvm_args_after_origin,
+        saw_classpath_origin,
         explicit_user_tz_after_origin,
         explicit_user_locale_after_origin,
     }
@@ -2218,5 +2306,294 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
         ]);
         assert!(parsed_stale.classpath.is_none());
         assert!(!parsed_stale.jvm_args.contains(&missing_arg));
+    }
+
+    #[test]
+    fn gradle_probed_check_followed_by_resolve_for_existing_has_zero_inputs_drift() {
+        use crate::agent::tests::{
+            write_executable_java_stub, write_fake_file, EnvVarGuard, TestTempDir,
+        };
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_cli_common::commands::detect_inputs_drift;
+        use rewind_core::prng::perturbation_caps::DST_TIMEZONE;
+        use rewind_core::runner::RunMode;
+        use rewind_core::schema::ClockEpoch;
+
+        // First verify direct filtering contract on worker-synthesized vs user JVM args.
+        let sample_args = vec![
+            "-Dfile.encoding=UTF-8".to_string(),
+            "-Duser.country=US".to_string(),
+            "-Duser.language=en".to_string(),
+            "-Duser.variant=".to_string(),
+            "-ea".to_string(),
+            "-Drewind.gradleTask=:core:test".to_string(),
+            "-Drewind.classpathOrigin=gradle-probe".to_string(),
+            "-Drewind.granularity=full".to_string(),
+            "-XX:TieredStopAtLevel=1".to_string(),
+            "-XX:+TieredCompilation".to_string(),
+            "-XX:+UseSerialGC".to_string(),
+            "-XX:-UsePerfData".to_string(),
+            "-Duser.timezone=UTC".to_string(),
+            "-Xmx768m".to_string(),
+        ];
+        assert_eq!(
+            jvm_args_for_inputs_hash(&sample_args),
+            vec![
+                "-Drewind.gradleTask=:core:test".to_string(),
+                "-Xmx768m".to_string(),
+            ]
+        );
+
+        let _env = EnvVarGuard::acquire(&["JAVA_HOME", "REWIND_SKIP_GRADLE_PROBE"]);
+        let root = TestTempDir::new("oss02-gradle-probe-no-drift");
+        let jdk_dir = root.path().join("jdk");
+        let java_exe = jdk_dir.join("bin/java");
+        write_executable_java_stub(&java_exe, "21.0.5");
+        _env.set("JAVA_HOME", &jdk_dir);
+        _env.set("REWIND_SKIP_GRADLE_PROBE", std::path::Path::new("1"));
+
+        let agent_jar = root.path().join("agent.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+        let lib_dir = root.path().join("lib");
+        write_fake_file(&lib_dir.join("dep.jar"), b"PK\x03\x04dep");
+        let classes = root.path().join("classes");
+        write_fake_file(&classes.join("Example.class"), b"\xCA\xFE\xBA\xBE");
+        let cp_str = format!(
+            "{}{}{}",
+            classes.display(),
+            if cfg!(windows) { ";" } else { ":" },
+            lib_dir.join("*").display()
+        );
+
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--cp",
+            &cp_str,
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--jvm-arg",
+            "-Dfile.encoding=UTF-8",
+            "--jvm-arg",
+            "-Duser.country=US",
+            "--jvm-arg",
+            "-Duser.language=en",
+            "--jvm-arg",
+            "-Duser.variant=",
+            "--jvm-arg",
+            "-ea",
+            "--jvm-arg",
+            "-Drewind.gradleTask=:core:test",
+            "--",
+            "Example#test",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let resolved = (JvmBackend { extra: cli.extra })
+            .resolve_for_check(&check_args, 1_000_000)
+            .unwrap();
+
+        let mut req = dummy_run_request("Example#test");
+        req.mode = RunMode::Check;
+        req.timezone = resolved.timezone.clone();
+        req.locale = resolved.locale.clone();
+        let worker_cmd = resolved
+            .adapter
+            .build_command(&req, root.path(), &root.path().join(".worker_config.json"))
+            .unwrap();
+
+        let mut rec = dummy_run_record(&java_exe, &agent_jar);
+        rec.runtime_version = resolved.runtime_version.clone();
+        rec.target = resolved.target.clone();
+        rec.max_steps = check_args.max_steps;
+        rec.timeout_virtual_ns = 1_000_000;
+        rec.timezone = resolved.timezone.clone();
+        rec.locale = resolved.locale.clone();
+        rec.inputs_hash = resolved.inputs_hash.clone();
+        // Simulate Gradle-probe-originated recorded command (including worker-synthesized flags).
+        rec.command = std::iter::once(worker_cmd.program.clone())
+            .chain(worker_cmd.args.iter().map(|a| {
+                if a.starts_with("-Drewind.classpathOrigin=") {
+                    "-Drewind.classpathOrigin=gradle-probe".to_string()
+                } else {
+                    a.clone()
+                }
+            }))
+            .collect();
+
+        let plain = JvmBackend {
+            extra: JvmCliExtra::default(),
+        };
+        let existing = plain.resolve_for_existing_detailed(&rec).unwrap();
+        assert_eq!(
+            existing.inputs_hash.as_deref(),
+            Some(rec.inputs_hash.as_str()),
+            "immediate replay/prove after check must not report spurious inputsDrift"
+        );
+        assert!(detect_inputs_drift(&rec.inputs_hash, existing.inputs_hash.as_deref().unwrap()).is_none());
+
+        // Also check under non-default DST timezone (worker emits `-Duser.timezone=America/New_York` before origin).
+        let dst_cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--clock-epoch",
+            "dst",
+            "--cp",
+            &cp_str,
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--jvm-arg",
+            "-Dfile.encoding=UTF-8",
+            "--jvm-arg",
+            "-Duser.country=US",
+            "--jvm-arg",
+            "-Duser.language=en",
+            "--jvm-arg",
+            "-Duser.variant=",
+            "--jvm-arg",
+            "-ea",
+            "--jvm-arg",
+            "-Drewind.gradleTask=:core:test",
+            "--",
+            "Example#test",
+        ])
+        .unwrap();
+        let CliCommand::Check(dst_check_args) = dst_cli.command else {
+            unreachable!();
+        };
+        let dst_resolved = (JvmBackend { extra: dst_cli.extra })
+            .resolve_for_check(&dst_check_args, 1_000_000)
+            .unwrap();
+        let mut dst_req = dummy_run_request("Example#test");
+        dst_req.mode = RunMode::Check;
+        dst_req.timezone = rewind_cli_common::cli::effective_timezone_for_clock_epoch(
+            &dst_resolved.timezone,
+            dst_resolved.perturbations.clock_epoch,
+        );
+        dst_req.locale = dst_resolved.locale.clone();
+        dst_req.perturbations = dst_resolved.perturbations.clone();
+        let dst_cmd = dst_resolved
+            .adapter
+            .build_command(&dst_req, root.path(), &root.path().join(".worker_config.json"))
+            .unwrap();
+        let mut dst_rec = dummy_run_record(&java_exe, &agent_jar);
+        dst_rec.runtime_version = dst_resolved.runtime_version.clone();
+        dst_rec.target = dst_resolved.target.clone();
+        dst_rec.max_steps = dst_check_args.max_steps;
+        dst_rec.timeout_virtual_ns = 1_000_000;
+        dst_rec.timezone = dst_req.timezone.clone();
+        dst_rec.locale = dst_resolved.locale.clone();
+        dst_rec.perturbations = dst_resolved.perturbations.clone();
+        dst_rec.inputs_hash = dst_resolved.inputs_hash.clone();
+        dst_rec.command = std::iter::once(dst_cmd.program)
+            .chain(dst_cmd.args.into_iter().map(|a| {
+                if a.starts_with("-Drewind.classpathOrigin=") {
+                    "-Drewind.classpathOrigin=gradle-probe".to_string()
+                } else {
+                    a
+                }
+            }))
+            .collect();
+        let existing_dst = plain.resolve_for_existing_detailed(&dst_rec).unwrap();
+        assert_eq!(
+            existing_dst.inputs_hash.as_deref(),
+            Some(dst_rec.inputs_hash.as_str())
+        );
+        let _ = (DST_TIMEZONE, ClockEpoch::Dst);
+
+        // Live Gradle-probe check -> worker command -> live Gradle-probe resolve_for_existing_detailed_in
+        // (both check and replay succeed via `./gradlew`, zero `inputsDrift`).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let g_root = TestTempDir::new("oss02-live-gradlew");
+            let g_canon = std::fs::canonicalize(g_root.path()).unwrap();
+            let g_classes = g_canon.join("build/classes/java/test");
+            let g_dep = g_canon.join("libs/dep.jar");
+            write_fake_file(&g_classes.join("ExampleTest.class"), b"\xCA\xFE\xBA\xBE");
+            write_fake_file(&g_dep, b"PK\x03\x04dep");
+            let g_agent = g_canon.join("agent.jar");
+            write_fake_file(&g_agent, b"PK\x03\x04agent");
+            let gradlew = g_canon.join("gradlew");
+            let probe_log = g_canon.join("probe_calls.log");
+            std::fs::write(
+                &gradlew,
+                format!(
+                    "#!/bin/sh\n\
+                     printf 'call:%s\\n' \"$*\" >> {log}\n\
+                     echo 'REWIND_TEST_TASK_PATH=:core:test'\n\
+                     echo 'REWIND_TEST_PROJECT_DIR={r}'\n\
+                     echo 'REWIND_TEST_CLASSES_DIRS={cls}'\n\
+                     echo 'REWIND_TEST_CLASSPATH={cls}:{dep}'\n\
+                     echo 'REWIND_TEST_JVM_ARGS_JSON=[\"-ea\",\"-Xmx512m\"]'\n\
+                     echo 'REWIND_TEST_SYSPROPS_JSON={{\"file.encoding\":\"UTF-8\",\"user.country\":\"US\",\"user.language\":\"en\",\"user.variant\":\"\"}}'\n",
+                    log = probe_log.display(),
+                    r = g_canon.display(),
+                    cls = g_classes.display(),
+                    dep = g_dep.display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let g_cli = RewindCli::<JvmCliExtra>::try_parse_from([
+                "rewindjvm",
+                "check",
+                "--no-cache",
+                "--agent-jar",
+                g_agent.to_str().unwrap(),
+                "--",
+                "ExampleTest#m",
+            ])
+            .unwrap();
+            let CliCommand::Check(g_check) = g_cli.command else {
+                unreachable!();
+            };
+            let g_resolved = (JvmBackend { extra: g_cli.extra })
+                .resolve_for_check_in(&g_check, 1_000_000, &g_canon)
+                .unwrap();
+            let mut g_req = dummy_run_request("ExampleTest#m");
+            g_req.mode = RunMode::Check;
+            g_req.timezone = g_resolved.timezone.clone();
+            g_req.locale = g_resolved.locale.clone();
+            let g_cmd = g_resolved
+                .adapter
+                .build_command(&g_req, &g_canon, &g_canon.join(".worker_config.json"))
+                .unwrap();
+            assert!(
+                g_cmd
+                    .args
+                    .contains(&"-Drewind.classpathOrigin=gradle-probe".to_string()),
+                "{:?}",
+                g_cmd.args
+            );
+            let mut g_rec = dummy_run_record(&java_exe, &g_agent);
+            g_rec.runtime_version = g_resolved.runtime_version.clone();
+            g_rec.target = g_resolved.target.clone();
+            g_rec.max_steps = g_check.max_steps;
+            g_rec.timeout_virtual_ns = 1_000_000;
+            g_rec.timezone = g_resolved.timezone.clone();
+            g_rec.locale = g_resolved.locale.clone();
+            g_rec.inputs_hash = g_resolved.inputs_hash.clone();
+            g_rec.command = std::iter::once(g_cmd.program)
+                .chain(g_cmd.args)
+                .collect();
+
+            let g_existing = plain
+                .resolve_for_existing_detailed_in(&g_rec, &g_canon)
+                .unwrap();
+            assert_eq!(
+                g_existing.inputs_hash.as_deref(),
+                Some(g_rec.inputs_hash.as_str()),
+                "live Gradle-probed replay must produce zero inputsDrift"
+            );
+            assert!(
+                detect_inputs_drift(&g_rec.inputs_hash, g_existing.inputs_hash.as_deref().unwrap())
+                    .is_none()
+            );
+        }
     }
 }

@@ -582,6 +582,45 @@ fn is_dry_run_flag(tok: &str) -> bool {
     matches!(tok, "--dry-run" | "-m")
 }
 
+pub(crate) fn is_project_dir_override_flag(tok: &str) -> bool {
+    let t = tok.trim();
+    t == "-p"
+        || (t.starts_with("-p") && t.len() > 2)
+        || t == "--project-dir"
+        || t.starts_with("--project-dir=")
+}
+
+pub(crate) fn find_project_dir_override_flag<'a>(
+    tasks: &'a [String],
+    gradle_args: &'a [String],
+) -> Option<&'a str> {
+    gradle_args
+        .iter()
+        .chain(tasks.iter())
+        .find(|tok| is_project_dir_override_flag(tok))
+        .map(String::as_str)
+}
+
+pub(crate) fn strip_project_dir_override_args(tokens: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if is_project_dir_override_flag(tok) {
+            let trimmed = tok.trim();
+            if (trimmed == "-p" || trimmed == "--project-dir") && i + 1 < tokens.len() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(tok.clone());
+        i += 1;
+    }
+    out
+}
+
 fn build_cache_init_script(cache_dir: &Path) -> String {
     let escaped = cache_dir
         .to_string_lossy()
@@ -1113,11 +1152,13 @@ pub(crate) fn assemble_gradle_args(
             "--build-cache" | "--no-build-cache" | "--rerun-tasks"
         )
     });
+    let clean_tasks = strip_project_dir_override_args(tasks);
+    let clean_user_args = strip_project_dir_override_args(user_args);
 
     let mut parsed_user: Vec<(Option<SingletonGradleFlagGroup>, Vec<String>)> = Vec::new();
     let mut i = 0;
-    while i < user_args.len() {
-        let tok = &user_args[i];
+    while i < clean_user_args.len() {
+        let tok = &clean_user_args[i];
         if locks_cache_semantics
             && (matches!(
                 tok.as_str(),
@@ -1128,10 +1169,10 @@ pub(crate) fn assemble_gradle_args(
             i += 1;
             continue;
         }
-        if (tok == "--max-workers" || tok == "--console") && i + 1 < user_args.len() {
+        if (tok == "--max-workers" || tok == "--console") && i + 1 < clean_user_args.len() {
             parsed_user.push((
                 singleton_flag_group(tok),
-                vec![tok.clone(), user_args[i + 1].clone()],
+                vec![tok.clone(), clean_user_args[i + 1].clone()],
             ));
             i += 2;
         } else {
@@ -1158,12 +1199,12 @@ pub(crate) fn assemble_gradle_args(
     let mandatory_daemon = mandatory_has(SingletonGradleFlagGroup::Daemon);
     let mandatory_config_cache = mandatory_has(SingletonGradleFlagGroup::ConfigCache);
 
-    let mut args = tasks.to_vec();
+    let mut args = clean_tasks;
     args.extend(mandatory_flags.iter().cloned());
     if !mandatory_max_workers && last_max_workers.is_none() {
         args.push("--max-workers=2".to_string());
     }
-    append_hermetic_gradle_flags(&mut args, user_args);
+    append_hermetic_gradle_flags(&mut args, &clean_user_args);
 
     for (idx, (group, tokens)) in parsed_user.into_iter().enumerate() {
         let keep = match group {
@@ -1210,6 +1251,36 @@ where
         );
     }
     let explicit_outputs = relativize_output_paths(&cfg.project_dir, &cfg.output_paths)?;
+
+    if let Some(flag) = find_project_dir_override_flag(&cfg.tasks, &cfg.gradle_args) {
+        let reason = format!(
+            "Gradle flag '{flag}' overrides the project directory and would escape the isolated cache-verification workspace"
+        );
+        return Ok(VerifyCacheReport {
+            relocatable: false,
+            verdict: CacheRelocationVerdict::Inconclusive,
+            verdict_reason: Some(reason.clone()),
+            cache_entries_stored: 0,
+            compared_outputs: 0,
+            identical_outputs: 0,
+            non_reproducible_outputs: Vec::new(),
+            from_cache_observed: false,
+            embedded_absolute_path: false,
+            cache_dir: String::new(),
+            dir_a: String::new(),
+            dir_b: String::new(),
+            dir_b_clean: String::new(),
+            runs: Vec::new(),
+            diffs: Vec::new(),
+            categories: Vec::new(),
+            remediations: vec![
+                "Remove `-p` / `--project-dir` overrides from `--gradle-arg` or tasks and pass the target project root via `--dir` instead."
+                    .to_string(),
+            ],
+            failure_detail: None,
+            summary: format!("Build-cache relocatability INCONCLUSIVE: {reason}."),
+        });
+    }
 
     if let Some(flag) = cfg
         .gradle_args
@@ -3361,5 +3432,109 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
             CacheRelocationVerdict::NotRelocatable
         );
         assert_eq!(report_real_break.compared_outputs, 1);
+    }
+
+    #[test]
+    fn n_stat_04_rejects_project_dir_overrides_and_strips_in_assemble_args() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        let orig = tempfile::tempdir().unwrap();
+        let orig_str = orig.path().to_string_lossy().into_owned();
+
+        let override_cases = [
+            (
+                vec!["-p".to_string(), orig_str.clone()],
+                vec!["jar".to_string()],
+                "-p",
+            ),
+            (
+                vec![format!("-p{orig_str}")],
+                vec!["jar".to_string()],
+                "-p",
+            ),
+            (
+                vec!["--project-dir".to_string(), orig_str.clone()],
+                vec!["jar".to_string()],
+                "--project-dir",
+            ),
+            (
+                vec![format!("--project-dir={orig_str}")],
+                vec!["jar".to_string()],
+                "--project-dir=",
+            ),
+            (
+                Vec::new(),
+                vec!["jar".to_string(), "-p".to_string(), orig_str.clone()],
+                "-p",
+            ),
+            (
+                Vec::new(),
+                vec!["jar".to_string(), format!("-p{orig_str}")],
+                "-p",
+            ),
+            (
+                Vec::new(),
+                vec!["jar".to_string(), "--project-dir".to_string(), orig_str.clone()],
+                "--project-dir",
+            ),
+            (
+                Vec::new(),
+                vec!["jar".to_string(), format!("--project-dir={orig_str}")],
+                "--project-dir=",
+            ),
+        ];
+
+        for (gradle_args, tasks, expected_substr) in override_cases {
+            let cfg = VerifyCacheConfig {
+                project_dir: proj.path().to_path_buf(),
+                tasks: tasks.clone(),
+                output_paths: vec!["build/libs/app.txt".to_string()],
+                gradle_args: gradle_args.clone(),
+                max_diff_entries: 16,
+            };
+            let report = verify_build_cache_with_runner(&cfg, |_| {
+                panic!("runner must not execute when project-dir override is present");
+            })
+            .unwrap();
+            assert!(!report.relocatable);
+            assert_eq!(report.verdict, CacheRelocationVerdict::Inconclusive);
+            assert!(
+                report
+                    .verdict_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains(expected_substr)),
+                "{:?}",
+                report.verdict_reason
+            );
+            assert!(report.summary.contains("INCONCLUSIVE"), "{}", report.summary);
+
+            // Defense in depth: `assemble_gradle_args` also strips `-p` / `--project-dir` and their arguments.
+            let assembled = assemble_gradle_args(
+                &tasks,
+                &["--build-cache".to_string()],
+                &gradle_args,
+            );
+            assert!(
+                !assembled.iter().any(|a| is_project_dir_override_flag(a) || a == &orig_str),
+                "assembled args leaked project-dir override: {assembled:?}"
+            );
+        }
+
+        // Benign flags starting with `-P` or `--p` (`--parallel`, `--project-cache-dir`) are preserved.
+        let benign = assemble_gradle_args(
+            &["jar".to_string()],
+            &["--build-cache".to_string()],
+            &[
+                "-Pfoo=bar".to_string(),
+                "--parallel".to_string(),
+                "--project-cache-dir".to_string(),
+                "/tmp/cache".to_string(),
+                "--info".to_string(),
+            ],
+        );
+        assert!(benign.contains(&"-Pfoo=bar".to_string()), "{benign:?}");
+        assert!(benign.contains(&"--parallel".to_string()), "{benign:?}");
+        assert!(benign.contains(&"--project-cache-dir".to_string()), "{benign:?}");
+        assert!(benign.contains(&"/tmp/cache".to_string()), "{benign:?}");
     }
 }

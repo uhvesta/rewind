@@ -114,6 +114,7 @@ abstract class RewindIsolatedOrderGateService :
     private val anyFailed = AtomicBoolean(false)
     private val seedLoggedOnFailure = AtomicBoolean(false)
     private val seedNotEnforcedLogged = AtomicBoolean(false)
+    private val strictOrderFailureThrown = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
 
     @Volatile
@@ -507,10 +508,15 @@ abstract class RewindIsolatedOrderGateService :
             else -> null
         }
         if (detail != null) {
+            strictOrderFailureThrown.set(true)
             throw GradleException(
                 "[rewind] Strict task ordering could not be enforced: $detail"
             )
         }
+    }
+
+    internal fun markStrictOrderFailureThrown() {
+        strictOrderFailureThrown.set(true)
     }
 
     /**
@@ -703,13 +709,16 @@ abstract class RewindIsolatedOrderGateService :
     override fun onFinish(event: FinishEvent) {
         if (event !is TaskFinishEvent) return
         val taskPath = event.descriptor.taskPath
+        val result = event.result
+        if (result is TaskFailureResult) {
+            anyFailed.set(true)
+        }
         val leafName = taskPath.substringAfterLast(':')
         if (leafName == RewindStaleOutputCleaner.CLEAN_TASK_NAME ||
             leafName == RewindOrderGateValidator.VALIDATE_TASK_NAME
         ) {
             return
         }
-        val result = event.result
         if (result is TaskSuccessResult && (result.isUpToDate || result.isFromCache)) {
             sawUpToDateOrFromCache = true
         }
@@ -755,8 +764,7 @@ abstract class RewindIsolatedOrderGateService :
             condition.signalAll()
         }
 
-        val out = parameters.outputFile.orNull?.asFile ?: return
-        out.parentFile?.mkdirs()
+        val out = parameters.outputFile.orNull?.asFile
         val lines = ArrayList<String>()
         lines.add("# rewind task order seed=${spec.seed}")
         val swapVal = parameters.swapTaskPair.orNull?.trim()?.takeIf { it.isNotEmpty() }
@@ -814,6 +822,12 @@ abstract class RewindIsolatedOrderGateService :
         val rejectedSnapshot = rejectedOrderConstraints
         val expectedOrder = explicitOrder.ifEmpty { seededOrder }
         val violations = ArrayList(recordedViolations)
+        val orderFailureReasons = ArrayList<String>()
+        for (v in recordedViolations) {
+            if (!v.contains(":cleanStaleOutputs:") && !v.startsWith("cleanStaleOutputs:")) {
+                orderFailureReasons.add(v)
+            }
+        }
         var enforced = recordedEnforced
         var effectiveNotEnforcedReason = notEnforcedReason
         val isFromControl = synchronized(specLock) {
@@ -841,9 +855,9 @@ abstract class RewindIsolatedOrderGateService :
             if (missingEndpoints.isNotEmpty()) {
                 enforced = false
                 effectiveNotEnforcedReason = effectiveNotEnforcedReason ?: "unresolved_order_tokens"
-                violations.add(
-                    "orderEndpoints: requested task order endpoint(s) not present in scheduled graph: ${missingEndpoints.joinToString(", ")}"
-                )
+                val msg = "orderEndpoints: requested task order endpoint(s) not present in scheduled graph: ${missingEndpoints.joinToString(", ")}"
+                violations.add(msg)
+                orderFailureReasons.add(msg)
             }
         }
         if (effectiveCleanUnperformed != null) {
@@ -861,28 +875,36 @@ abstract class RewindIsolatedOrderGateService :
         }
         if (resolutionErr != null) {
             enforced = false
+            orderFailureReasons.add(resolutionErr)
         }
         if (rejectedSnapshot.isNotEmpty()) {
             enforced = false
+            orderFailureReasons.add("rejected forced-order constraint(s): ${rejectedSnapshot.joinToString("; ")}")
+        }
+        if (effectiveNotEnforcedReason != null && orderFailureReasons.isEmpty()) {
+            orderFailureReasons.add(effectiveNotEnforcedReason)
         }
         if (plannedSnapshot.isNotEmpty() && expectedOrder.isNotEmpty()) {
             val expectedSet = expectedOrder.toHashSet()
             val missingPlanned = plannedSnapshot.filter { it !in expectedSet }.sorted()
             if (missingPlanned.isNotEmpty()) {
                 enforced = false
-                violations.add(
-                    "plannedOrder: missing scheduled orderable task(s): ${missingPlanned.joinToString(", ")}"
-                )
+                val msg = "plannedOrder: missing scheduled orderable task(s): ${missingPlanned.joinToString(", ")}"
+                violations.add(msg)
+                orderFailureReasons.add(msg)
             }
         }
         if (executedSnapshot.isEmpty()) {
             enforced = false
-            violations.add("executedTasks: no tasks executed or recorded to verify order")
+            val msg = "executedTasks: no tasks executed or recorded to verify order"
+            violations.add(msg)
+            orderFailureReasons.add(msg)
         } else if (expectedOrder.isNotEmpty()) {
             val mismatches = RewindTaskOrderService.findCompletionOrderViolations(expectedOrder, executedSnapshot)
             if (mismatches.isNotEmpty()) {
                 enforced = false
                 violations.addAll(mismatches)
+                orderFailureReasons.addAll(mismatches)
             }
         }
         val dedupedViolations = violations.distinct()
@@ -912,7 +934,18 @@ abstract class RewindIsolatedOrderGateService :
             val outcome = outcomesSnapshot[taskPath] ?: "Executed"
             lines.add("$taskPath\t$outcome")
         }
-        out.writeText(lines.joinToString("\n", postfix = "\n"))
+        if (out != null) {
+            out.parentFile?.mkdirs()
+            out.writeText(lines.joinToString("\n", postfix = "\n"))
+        }
+        if (!anyFailed.get() && !strictOrderFailureThrown.get() && shouldFailOnOrderViolation()) {
+            val detail = orderFailureReasons.distinct().joinToString("; ").takeIf { it.isNotEmpty() }
+            if (detail != null) {
+                throw GradleException(
+                    "[rewind] Strict task ordering could not be enforced: $detail"
+                )
+            }
+        }
     }
 
     private data class Tuple9<A, B, C, D, E, F, G, H, I>(
@@ -1528,6 +1561,7 @@ class RewindIsolatedOrderGateEnterAction(
                         "no planned-task execution list is available to enforce seeded task order."
                     else -> outcome.orderFailure ?: "required predecessors did not complete cleanly."
                 }
+                service.markStrictOrderFailureThrown()
                 throw GradleException(
                     "[rewind] Strict task ordering could not be enforced before $taskPath: $detail"
                 )

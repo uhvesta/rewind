@@ -44,9 +44,11 @@ from .native_bridge import (
 )
 from .protocol import normalize_loc, normalize_preempt_on
 from .scheduler import (
+    _CANONICAL_MISSING,
     _INTERNAL_OS_IDENTS,
     RewindAbortError,
     RewindScheduler,
+    canonicalize_safe_race_key,
     is_safe_race_key_primitive,
     normalize_subscript_key,
     resolve_nonprimitive_race_key,
@@ -601,25 +603,29 @@ def _eval_mem_expr(expr: Any, frame: Any) -> Any:
         if base_val is _MISSING or key_val is _MISSING:
             return _MISSING
         if isinstance(base_val, dict):
+            base_type = type(base_val)
+            if base_type is not dict and (
+                inspect.getattr_static(base_type, "__missing__", None) is not None
+                or inspect.getattr_static(base_type, "__getitem__", None) is not dict.__getitem__
+            ):
+                return _MISSING
+            if canonicalize_safe_race_key(key_val) is _CANONICAL_MISSING:
+                return _MISSING
             try:
                 return dict.__getitem__(base_val, key_val)
             except Exception:
                 return _MISSING
-        if isinstance(base_val, list) and isinstance(key_val, int) and not isinstance(key_val, bool):
+        if isinstance(base_val, list) and type(key_val) is int:
             try:
                 return list.__getitem__(base_val, key_val)
             except IndexError:
                 return _MISSING
-        if (
-            isinstance(base_val, collections.deque)
-            and isinstance(key_val, int)
-            and not isinstance(key_val, bool)
-        ):
+        if isinstance(base_val, collections.deque) and type(key_val) is int:
             try:
                 return collections.deque.__getitem__(base_val, key_val)
             except IndexError:
                 return _MISSING
-        if isinstance(base_val, tuple) and isinstance(key_val, int) and not isinstance(key_val, bool):
+        if isinstance(base_val, tuple) and type(key_val) is int:
             try:
                 return tuple.__getitem__(base_val, key_val)
             except IndexError:
@@ -653,6 +659,7 @@ class RewindMonitor:
         self._prev_sys_trace: Any = None
         self._prev_threading_trace: Any = None
         self._has_saved_trace: bool = False
+        self._saved_frame_traces: list[tuple[Any, Any, bool]] = []
         self._tool_id: int | None = None
         self._local_event_flag: int = 0
         self._ignored_file_cache: dict[str, bool] = {}
@@ -1289,7 +1296,19 @@ class RewindMonitor:
             elif opname == "BINARY_SUBSCR" or (opname == "BINARY_OP" and arg == 26):
                 key_expr = stack.pop() if stack else _UNKNOWN_EXPR
                 base_expr = stack.pop() if stack else _UNKNOWN_EXPR
-                stack.append(("subscr", base_expr, key_expr))
+                if (
+                    base_expr == _UNKNOWN_EXPR
+                    or key_expr == _UNKNOWN_EXPR
+                    or (
+                        isinstance(key_expr, tuple)
+                        and len(key_expr) == 2
+                        and key_expr[0] == "const"
+                        and canonicalize_safe_race_key(key_expr[1]) is _CANONICAL_MISSING
+                    )
+                ):
+                    stack.append(_UNKNOWN_EXPR)
+                else:
+                    stack.append(("subscr", base_expr, key_expr))
             else:
                 _apply_effect(stack, fall_eff, opname)
 
@@ -1747,6 +1766,11 @@ class RewindMonitor:
         offset: int | None = None,
         is_rmw_commit: bool = False,
     ) -> None:
+        os_to_managed = self._os_to_managed
+        if os_to_managed is not None:
+            mt = os_to_managed.get(ident)
+            if getattr(mt, "in_bootstrap", False):
+                return
         if not self._has_peers():
             try:
                 self.scheduler._progress_counter += 1
@@ -1837,7 +1861,8 @@ class RewindMonitor:
 
         os_to_managed = self._os_to_managed
         if os_to_managed is not None:
-            if ident not in os_to_managed:
+            mt = os_to_managed.get(ident)
+            if mt is None or getattr(mt, "state", None) == "finished":
                 self._report_unmanaged_and_abort(ident, code.co_filename, line_number, code.co_name)
         elif not sched.is_managed_os_thread(ident):
             self._report_unmanaged_and_abort(ident, code.co_filename, line_number, code.co_name)
@@ -1914,7 +1939,8 @@ class RewindMonitor:
 
         os_to_managed = self._os_to_managed
         if os_to_managed is not None:
-            if ident not in os_to_managed:
+            mt = os_to_managed.get(ident)
+            if mt is None or getattr(mt, "state", None) == "finished":
                 self._report_unmanaged_and_abort(
                     ident,
                     code.co_filename,
@@ -2033,6 +2059,11 @@ class RewindMonitor:
         )
         return None
 
+    def _configure_trace_frame(self, frame: Any) -> Any:
+        if self.preempt_on in ("shared-op", "instruction") or self._race_monitoring_active():
+            frame.f_trace_opcodes = True
+        return self._trace_local
+
     def _trace_dispatch(self, frame: Any, event: str, arg: Any) -> Any:
         if not self._use_settrace or event != "call":
             return None
@@ -2045,9 +2076,7 @@ class RewindMonitor:
             self._report_unmanaged_and_abort(
                 ident, frame.f_code.co_filename, frame.f_lineno, frame.f_code.co_name
             )
-        if self.preempt_on in ("shared-op", "instruction") or self._race_monitoring_active():
-            frame.f_trace_opcodes = True
-        return self._trace_local
+        return self._configure_trace_frame(frame)
 
     def _trace_local(self, frame: Any, event: str, arg: Any) -> Any:
         if not self._use_settrace:
@@ -2170,7 +2199,12 @@ class RewindMonitor:
         ):
             return None
         managed = self._os_to_managed
-        if not (ident in managed if managed is not None else sched.is_managed_os_thread(ident)):
+        if managed is not None:
+            mt = managed.get(ident)
+            is_managed = mt is not None and getattr(mt, "state", None) != "finished"
+        else:
+            is_managed = sched.is_managed_os_thread(ident)
+        if not is_managed:
             self._report_unmanaged_and_abort(
                 ident, code.co_filename, self._offset_to_line(code, instruction_offset), code.co_name
             )
@@ -2186,6 +2220,19 @@ class RewindMonitor:
         return None
 
     _on_py_resume = _on_py_start
+
+    def _arm_existing_frames(self) -> None:
+        for frame in sys._current_frames().values():
+            while frame is not None:
+                code = frame.f_code
+                if not self._is_ignored_code(code):
+                    if code.co_cellvars and code not in self._closure_mutated_cells:
+                        self._index_closure_cells(code)
+                    if self._eligible(code):
+                        self._tracked_user_codes.add(code)
+                frame = frame.f_back
+        for code in list(self._tracked_user_codes):
+            self._arm(code)
 
     def on_concurrency_epoch_changed(self, concurrent: bool) -> None:
         previous = self._concurrent_epoch
@@ -2207,17 +2254,10 @@ class RewindMonitor:
         if self._tool_id is None or self._use_settrace or previous == self._concurrent_epoch:
             return
         if self._concurrent_epoch:
-            for frame in sys._current_frames().values():
-                while frame is not None:
-                    code = frame.f_code
-                    if not self._is_ignored_code(code):
-                        if code.co_cellvars and code not in self._closure_mutated_cells:
-                            self._index_closure_cells(code)
-                        if self._eligible(code):
-                            self._tracked_user_codes.add(code)
-                    frame = frame.f_back
-            for code in list(self._tracked_user_codes):
-                self._arm(code)
+            self._arm_existing_frames()
+            restart = getattr(sys.monitoring, "restart_events", None)
+            if restart is not None:
+                restart()
         else:
             for code in list(self._armed_codes):
                 sys.monitoring.set_local_events(self._tool_id, code, 0)
@@ -2255,6 +2295,8 @@ class RewindMonitor:
         m.register_callback(chosen_id, m.events.PY_RESUME, self._on_py_resume)
         self._concurrent_epoch = self._is_concurrent_now()
         m.set_events(chosen_id, m.events.PY_START | m.events.PY_RESUME)
+        if self._concurrent_epoch:
+            self._arm_existing_frames()
         m.restart_events()
 
     def _start_settrace(self) -> None:
@@ -2265,6 +2307,26 @@ class RewindMonitor:
                 if hasattr(threading, "gettrace")
                 else getattr(threading, "_trace_hook", None)
             )
+            self._saved_frame_traces = []
+            cur_ident = _orig_get_ident()
+            seen_frames: set[int] = set()
+            for tid, frame in sys._current_frames().items():
+                if self._is_internal_thread(tid):
+                    continue
+                if tid != cur_ident and not self.scheduler.is_managed_os_thread(tid):
+                    continue
+                while frame is not None:
+                    fid = id(frame)
+                    if fid not in seen_frames:
+                        seen_frames.add(fid)
+                        code = frame.f_code
+                        if not self._is_ignored_code(code) and self._eligible(code):
+                            self._saved_frame_traces.append(
+                                (frame, frame.f_trace, bool(frame.f_trace_opcodes))
+                            )
+                            self._configure_trace_frame(frame)
+                            frame.f_trace = self._trace_local
+                    frame = frame.f_back
             self._has_saved_trace = True
         self._use_settrace = True
         threading.settrace(self._trace_dispatch)
@@ -2288,6 +2350,20 @@ class RewindMonitor:
     def stop(self) -> None:
         if self._use_settrace or self._has_saved_trace:
             self._use_settrace = False
+            saved_frames = self._saved_frame_traces
+            self._saved_frame_traces = []
+            for frame, prev_trace, prev_opcodes in saved_frames:
+                try:
+                    cur_trace = frame.f_trace
+                    if cur_trace is None or (
+                        isinstance(cur_trace, types.MethodType)
+                        and cur_trace.__self__ is self
+                        and cur_trace.__func__ is RewindMonitor._trace_local
+                    ):
+                        frame.f_trace = prev_trace
+                        frame.f_trace_opcodes = prev_opcodes
+                except Exception:
+                    pass
             prev_sys = self._prev_sys_trace
             prev_threading = self._prev_threading_trace
             self._prev_sys_trace = None

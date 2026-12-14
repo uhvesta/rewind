@@ -367,6 +367,10 @@ class _PytestHarnessFailureError(RuntimeError):
     _rewind_failure_kind = "harness_error"
 
 
+class _PytestTargetNotFoundError(_PytestHarnessFailureError):
+    """Raised when pytest exits with code 4 (target not found or usage/collection error)."""
+
+
 class _UnconsumedPytestReturnError(_PytestHarnessFailureError):
     """Raised when a pytest test is a generator/asyncgen or returns an unconsumed value."""
 
@@ -993,6 +997,7 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             self.selected: int | None = None
             self.deselected = 0
             self.not_found: str | None = None
+            self.usage_error: str | None = None
             self.aborted = False
 
         def _stop_after_abort(self, session: Any) -> None:
@@ -1011,8 +1016,12 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             outcome = yield
             excinfo = getattr(outcome, "excinfo", None)
             exc = excinfo[1] if excinfo else None
-            if isinstance(exc, pytest.UsageError) and "not found" in str(exc):
-                self.not_found = str(exc).strip().splitlines()[0]
+            if isinstance(exc, pytest.UsageError):
+                text = str(exc).strip()
+                first_line = text.splitlines()[0] if text else "pytest usage error"
+                self.usage_error = first_line
+                if "not found" in text:
+                    self.not_found = first_line
 
         def pytest_deselected(self, items: Any) -> None:
             self.deselected += len(items)
@@ -1399,13 +1408,27 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             )
         raise RuntimeError("\n".join(plugin.unsupported_unittest_errors))
     not_found = rc == 4 and plugin.not_found is not None
+    usage_error = rc == 4 and not not_found
     unsupported_coro_only = (
         rc != 0
         and plugin.unsupported_coro > 0
         and plugin.first_failure is None
         and effective_executed == 0
     )
-    if rc not in (0, 5) and not not_found and not unsupported_coro_only:
+    if not_found or usage_error:
+        detail = (
+            plugin.not_found
+            or plugin.usage_error
+            or plugin.first_failure
+            or f"pytest exited with code {rc}"
+        )
+        why = f"no tests collected ({detail})" if not_found else detail
+        if effective_executed == 0:
+            mark_active_target_not_reached(f"{fallback_name} (not run: {why})")
+        raise _PytestTargetNotFoundError(
+            f"Target not found / collection error for {fallback_name}: {detail} (pytest exited with code {rc})"
+        )
+    if rc not in (0, 5) and not unsupported_coro_only:
         if effective_executed == 0:
             reason = plugin.first_failure or f"pytest exited with code {rc} before reaching target"
             mark_active_target_not_reached(f"{fallback_name} (not run: {reason})")
@@ -1672,14 +1695,20 @@ class _TargetTrackingTestResult(unittest.TextTestResult):
                 self.body_errors.append((subtest, tb_text))
 
 
-def _finalize_unittest_result(result: _TargetTrackingTestResult | None, target: str) -> None:
+def _finalize_unittest_result(
+    result: _TargetTrackingTestResult | None,
+    target: str,
+    *,
+    allow_not_reached: bool = True,
+) -> None:
     if result is None:
         why = "no test body ran"
         sys.stderr.write(f"rewindpy.worker: target not reached for {target}: {why}\n")
-        mark_active_target_not_reached(f"{target} (not run: {why})")
+        if allow_not_reached:
+            mark_active_target_not_reached(f"{target} (not run: {why})")
         return
     if result.harness_errors:
-        if result.executed == 0:
+        if result.executed == 0 and allow_not_reached:
             first_msg = result.harness_errors[0][1]
             mark_active_target_not_reached(f"{target} (not run: {first_msg})")
         details = "\n".join(f"{test}: {msg}" for test, msg in result.harness_errors)
@@ -1687,7 +1716,7 @@ def _finalize_unittest_result(result: _TargetTrackingTestResult | None, target: 
             f"unsupported async/generator unittest lifecycle method(s) for {target}:\n{details}"
         )
     if result.unsupported_errors:
-        if result.executed == 0:
+        if result.executed == 0 and allow_not_reached:
             first_msg = result.unsupported_errors[0][1]
             mark_active_target_not_reached(f"{target} (not run: {first_msg})")
         details = "\n".join(f"{test}: {msg}" for test, msg in result.unsupported_errors)
@@ -1695,7 +1724,7 @@ def _finalize_unittest_result(result: _TargetTrackingTestResult | None, target: 
             f"unsupported async/generator unittest method(s) for {target}:\n{details}"
         )
     if not result.wasSuccessful():
-        if result.executed == 0:
+        if result.executed == 0 and allow_not_reached:
             reason = "setUp failed before reaching target"
             if result.setup_errors:
                 first_tb = str(result.setup_errors[0][1]).strip().splitlines()
@@ -1716,7 +1745,8 @@ def _finalize_unittest_result(result: _TargetTrackingTestResult | None, target: 
     else:
         why = "no test body ran"
     sys.stderr.write(f"rewindpy.worker: target not reached for {target}: {why}\n")
-    mark_active_target_not_reached(f"{target} (not run: {why})")
+    if allow_not_reached:
+        mark_active_target_not_reached(f"{target} (not run: {why})")
 
 
 def _run_unittest_cli(unittest_args: list[str], project_root: Path, target: str) -> None:
@@ -1971,6 +2001,25 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
     return run_script, include_paths
 
 
+def _close_unconsumed_sync(ret: Any) -> None:
+    if inspect.iscoroutine(ret) or inspect.isgenerator(ret):
+        try:
+            ret.close()
+        except Exception:
+            pass
+
+
+def _check_without_pytest_return(ret: Any, target: str) -> Any:
+    if isinstance(ret, _UnconsumedTargetReturn):
+        return ret
+    unconsumed = classify_unconsumed_target_return(ret, allow_coroutine=False)
+    if unconsumed is None:
+        return ret
+    _close_unconsumed_sync(ret)
+    mark_active_target_not_reached(f"{target} (not run: un-consumed {unconsumed})")
+    return _UnconsumedTargetReturn(unconsumed)
+
+
 def _wrap_without_pytest_callable(
     fn: Any,
     *,
@@ -1996,7 +2045,13 @@ def _wrap_without_pytest_callable(
             await _call_lifecycle_hook_async(lifecycle_container, setup_attr, fn)
             mark_active_target_reached(target)
             try:
-                return await fn()
+                ret = await fn()
+                if inspect.isasyncgen(ret):
+                    try:
+                        await ret.aclose()
+                    except Exception:
+                        pass
+                return _check_without_pytest_return(ret, target)
             except Exception:
                 _log_target_failure(target)
                 raise
@@ -2018,18 +2073,7 @@ def _wrap_without_pytest_callable(
                 import asyncio
 
                 ret = asyncio.run(ret)
-            unconsumed = classify_unconsumed_target_return(ret, allow_coroutine=False)
-            if unconsumed is not None:
-                if inspect.iscoroutine(ret) or inspect.isgenerator(ret):
-                    try:
-                        ret.close()
-                    except Exception:
-                        pass
-                mark_active_target_not_reached(
-                    f"{target} (not run: un-consumed {unconsumed})"
-                )
-                return _UnconsumedTargetReturn(unconsumed)
-            return ret
+            return _check_without_pytest_return(ret, target)
         except Exception:
             _log_target_failure(target)
             raise
@@ -2039,97 +2083,331 @@ def _wrap_without_pytest_callable(
     return run_sync_target
 
 
+def _can_zero_arg_call(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for p in sig.parameters.values():
+        if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        if p.default is inspect.Parameter.empty:
+            return False
+    return True
+
+
+def _is_zero_arg_class_method(cls: type, m_name: str, m_val: Any) -> bool:
+    if isinstance(m_val, (staticmethod, classmethod)):
+        return _can_zero_arg_call(getattr(cls, m_name))
+    try:
+        sig = inspect.signature(m_val)
+    except (TypeError, ValueError):
+        return False
+    params = list(sig.parameters.values())
+    if not params:
+        return False
+    if params[0].kind in (
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.VAR_KEYWORD,
+    ):
+        return False
+    for p in params[1:]:
+        if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        if p.default is inspect.Parameter.empty:
+            return False
+    return True
+
+
+def _make_harness_error_callable(target: str, message: str) -> Callable[[], Any]:
+    def _raise_harness_error() -> None:
+        mark_active_target_not_reached(f"{target} (not run: {message})")
+        raise _PytestHarnessFailureError(message)
+
+    return _raise_harness_error
+
+
+def _run_without_pytest_item(item_fn: Callable[[], Any], target: str) -> Any:
+    import asyncio
+
+    ret = asyncio.run(item_fn()) if inspect.iscoroutinefunction(item_fn) else item_fn()
+    return _check_without_pytest_return(ret, target)
+
+
+def _run_in_module_and_class_scope(
+    mod: Any,
+    fn: Callable[[], Any],
+    *,
+    cls: Any = None,
+) -> Any:
+    _call_lifecycle_hook(mod, "setup_module", mod)
+    try:
+        if cls is not None:
+            _call_lifecycle_hook(cls, "setup_class", cls)
+            try:
+                return fn()
+            finally:
+                _call_lifecycle_hook(cls, "teardown_class", cls)
+        return fn()
+    finally:
+        _call_lifecycle_hook(mod, "teardown_module", mod)
+
+
+def _collect_without_pytest_class_methods(
+    cls: type, file_label: str, cls_name: str
+) -> tuple[list[tuple[str, str]], list[str]]:
+    method_specs: list[tuple[str, str]] = []
+    unrunnable: list[str] = []
+    raw_methods = [
+        (m_name, m_val)
+        for m_name, m_val in vars(cls).items()
+        if m_name.startswith("test_")
+        and callable(m_val)
+        and getattr(m_val, "__test__", True) is not False
+    ]
+    if not raw_methods:
+        return method_specs, unrunnable
+    if not _can_zero_arg_call(cls):
+        unrunnable.append(f"{file_label}::{cls_name} requires constructor arguments (needs pytest)")
+        return method_specs, unrunnable
+    for m_name, m_val in raw_methods:
+        m_target = f"{file_label}::{cls_name}::{m_name}"
+        if not _is_zero_arg_class_method(cls, m_name, m_val):
+            unrunnable.append(f"{m_target} requires pytest (unsupported parameters)")
+        else:
+            method_specs.append((m_name, m_target))
+    return method_specs, unrunnable
+
+
+def _run_without_pytest_class_methods(
+    cls: type, method_specs: list[tuple[str, str]]
+) -> tuple[Any, bool]:
+    last_ret: Any = None
+    ran_body = False
+    for m_name, m_target in method_specs:
+        inst = cls()
+        bound = getattr(inst, m_name)
+        wrapped = _wrap_without_pytest_callable(
+            bound,
+            lifecycle_container=inst,
+            setup_attr="setup_method",
+            teardown_attr="teardown_method",
+            target=m_target,
+        )
+        if wrapped is None:
+            if not ran_body:
+                mark_active_target_not_reached(f"{m_target} (not run: requires pytest)")
+            raise _PytestHarnessFailureError(f"{m_target} requires pytest (unsupported parameters)")
+        ran_body = True
+        last_ret = _run_without_pytest_item(wrapped, m_target)
+        if isinstance(last_ret, _UnconsumedTargetReturn):
+            return last_ret, ran_body
+    return last_ret, ran_body
+
+
 def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any], list[Path]]:
     parts = _split_nodeid(target)
     file_path = (project_root / parts[0]).resolve()
     include_paths = [project_root, file_path.parent]
-    if len(parts) > 1 and file_path.is_file() and "[" not in parts[-1]:
+    if len(parts) > 1 and file_path.is_file():
+        if "[" in parts[-1]:
+            return (
+                _make_harness_error_callable(
+                    target, f"pytest is required for parametrized target {target}"
+                ),
+                include_paths,
+            )
         try:
             mod = _load_module_from_path(file_path, project_root)
             obj: Any = mod
             if len(parts) == 2:
                 fn = getattr(obj, parts[1])
-                wrapped = _wrap_without_pytest_callable(
-                    fn,
-                    lifecycle_container=mod,
-                    setup_attr="setup_function",
-                    teardown_attr="teardown_function",
-                    target=target,
-                )
-                if wrapped is not None:
-                    return wrapped, include_paths
+                if isinstance(fn, type):
+                    if not issubclass(fn, unittest.TestCase):
+                        method_specs, unrunnable = _collect_without_pytest_class_methods(
+                            fn, parts[0], parts[1]
+                        )
+                        if unrunnable:
+                            return (
+                                _make_harness_error_callable(
+                                    target, f"pytest is required: {'; '.join(unrunnable)}"
+                                ),
+                                include_paths,
+                            )
+                        if method_specs:
+                            return (
+                                lambda: _run_in_module_and_class_scope(
+                                    mod,
+                                    lambda: _run_without_pytest_class_methods(fn, method_specs)[0],
+                                    cls=fn,
+                                ),
+                                include_paths,
+                            )
+                else:
+                    wrapped = _wrap_without_pytest_callable(
+                        fn,
+                        lifecycle_container=mod,
+                        setup_attr="setup_function",
+                        teardown_attr="teardown_function",
+                        target=target,
+                    )
+                    if wrapped is None:
+                        return (
+                            _make_harness_error_callable(
+                                target, f"{target} requires pytest (unsupported test signature)"
+                            ),
+                            include_paths,
+                        )
+                    return (
+                        lambda: _run_in_module_and_class_scope(
+                            mod, lambda: _run_without_pytest_item(wrapped, target)
+                        ),
+                        include_paths,
+                    )
             elif len(parts) == 3:
                 cls = getattr(obj, parts[1])
                 if not (isinstance(cls, type) and issubclass(cls, unittest.TestCase)):
-                    inst = cls()
-                    method = getattr(inst, parts[2])
-                    wrapped = _wrap_without_pytest_callable(
-                        method,
-                        lifecycle_container=inst,
-                        setup_attr="setup_method",
-                        teardown_attr="teardown_method",
-                        target=target,
+                    m_val = getattr(cls, parts[2])
+                    cls_dict_val = cls.__dict__.get(parts[2], m_val)
+                    if not _can_zero_arg_call(cls) or not _is_zero_arg_class_method(
+                        cls, parts[2], cls_dict_val
+                    ):
+                        return (
+                            _make_harness_error_callable(
+                                target, f"{target} requires pytest (unsupported test signature)"
+                            ),
+                            include_paths,
+                        )
+
+                    def _run_single_method() -> Any:
+                        inst = cls()
+                        method = getattr(inst, parts[2])
+                        wrapped = _wrap_without_pytest_callable(
+                            method,
+                            lifecycle_container=inst,
+                            setup_attr="setup_method",
+                            teardown_attr="teardown_method",
+                            target=target,
+                        )
+                        if wrapped is None:
+                            mark_active_target_not_reached(
+                                f"{target} (not run: requires pytest)"
+                            )
+                            raise _PytestHarnessFailureError(
+                                f"{target} requires pytest (unsupported test signature)"
+                            )
+                        return _run_without_pytest_item(wrapped, target)
+
+                    return (
+                        lambda: _run_in_module_and_class_scope(
+                            mod, _run_single_method, cls=cls
+                        ),
+                        include_paths,
                     )
-                    if wrapped is not None:
-                        return wrapped, include_paths
         except ImportError:
             pass
     elif len(parts) == 1 and file_path.is_file():
         try:
             mod = _load_module_from_path(file_path, project_root)
-            if unittest.TestLoader().loadTestsFromModule(mod).countTestCases() == 0:
-                items: list[Callable[[], Any]] = []
-                saw_unrunnable = False
-                for attr_name, attr_val in vars(mod).items():
-                    if getattr(attr_val, "__module__", None) != mod.__name__:
-                        continue
-                    if attr_name.startswith("test_") and callable(attr_val) and not isinstance(attr_val, type):
-                        wrapped = _wrap_without_pytest_callable(
-                            attr_val,
-                            lifecycle_container=mod,
-                            setup_attr="setup_function",
-                            teardown_attr="teardown_function",
-                            target=f"{parts[0]}::{attr_name}",
-                        )
-                        if wrapped is None:
-                            saw_unrunnable = True
-                        else:
-                            items.append(wrapped)
-                    elif (
-                        attr_name.startswith("Test")
-                        and isinstance(attr_val, type)
-                        and not issubclass(attr_val, unittest.TestCase)
-                    ):
-                        inst = attr_val()
-                        for m_name, m_val in vars(attr_val).items():
-                            if m_name.startswith("test_") and callable(m_val):
-                                bound = getattr(inst, m_name)
-                                wrapped = _wrap_without_pytest_callable(
-                                    bound,
-                                    lifecycle_container=inst,
-                                    setup_attr="setup_method",
-                                    teardown_attr="teardown_method",
-                                    target=f"{parts[0]}::{attr_name}::{m_name}",
-                                )
-                                if wrapped is None:
-                                    saw_unrunnable = True
-                                else:
-                                    items.append(wrapped)
-                if items and not saw_unrunnable:
-                    def run_module_items() -> Any:
-                        import asyncio
+            loader = unittest.TestLoader()
+            unittest_suite = loader.loadTestsFromModule(mod)
+            if loader.errors:
+                raise RuntimeError("\n".join(loader.errors))
+            unittest_count = unittest_suite.countTestCases()
 
+            pytest_entries: list[tuple[Any, ...]] = []
+            unrunnable: list[str] = []
+            for attr_name, attr_val in vars(mod).items():
+                if getattr(attr_val, "__module__", None) != mod.__name__:
+                    continue
+                if getattr(attr_val, "__test__", True) is False:
+                    continue
+                if attr_name.startswith("test_") and callable(attr_val) and not isinstance(attr_val, type):
+                    item_target = f"{parts[0]}::{attr_name}"
+                    wrapped = _wrap_without_pytest_callable(
+                        attr_val,
+                        lifecycle_container=mod,
+                        setup_attr="setup_function",
+                        teardown_attr="teardown_function",
+                        target=item_target,
+                    )
+                    if wrapped is None:
+                        unrunnable.append(f"{item_target} requires pytest (unsupported parameters)")
+                    else:
+                        pytest_entries.append(("fn", item_target, wrapped))
+                elif (
+                    attr_name.startswith("Test")
+                    and isinstance(attr_val, type)
+                    and not issubclass(attr_val, unittest.TestCase)
+                ):
+                    method_specs, cls_unrunnable = _collect_without_pytest_class_methods(
+                        attr_val, parts[0], attr_name
+                    )
+                    unrunnable.extend(cls_unrunnable)
+                    if method_specs:
+                        pytest_entries.append(("cls", attr_val, method_specs))
+
+            if unrunnable:
+                return (
+                    _make_harness_error_callable(
+                        target,
+                        f"pytest is required for unsupported test(s): {'; '.join(unrunnable)}",
+                    ),
+                    include_paths,
+                )
+
+            has_mod_hooks = callable(getattr(mod, "setup_module", None)) or callable(
+                getattr(mod, "teardown_module", None)
+            )
+            if pytest_entries or (unittest_count > 0 and has_mod_hooks):
+                def run_module_items() -> Any:
+                    def _run_body() -> Any:
                         last_ret: Any = None
-                        for item_fn in items:
-                            if inspect.iscoroutinefunction(item_fn):
-                                last_ret = asyncio.run(item_fn())
+                        ran_pytest_body = False
+                        for entry in pytest_entries:
+                            if entry[0] == "fn":
+                                _, item_target, item_fn = entry
+                                ran_pytest_body = True
+                                last_ret = _run_without_pytest_item(item_fn, item_target)
+                                if isinstance(last_ret, _UnconsumedTargetReturn):
+                                    return last_ret
                             else:
-                                last_ret = item_fn()
-                            if isinstance(last_ret, _UnconsumedTargetReturn):
-                                return last_ret
+                                _, cls_obj, method_specs = entry
+
+                                def _run_cls_group() -> Any:
+                                    nonlocal ran_pytest_body
+                                    cls_ret, cls_ran = _run_without_pytest_class_methods(
+                                        cls_obj, method_specs
+                                    )
+                                    if cls_ran:
+                                        ran_pytest_body = True
+                                    return cls_ret
+
+                                _call_lifecycle_hook(cls_obj, "setup_class", cls_obj)
+                                try:
+                                    last_ret = _run_cls_group()
+                                finally:
+                                    _call_lifecycle_hook(cls_obj, "teardown_class", cls_obj)
+                                if isinstance(last_ret, _UnconsumedTargetReturn):
+                                    return last_ret
+
+                        if unittest_count > 0:
+                            with _guard_sync_unittest_methods():
+                                ut_res = unittest.TextTestRunner(
+                                    stream=sys.stdout,
+                                    verbosity=2,
+                                    resultclass=_TargetTrackingTestResult,
+                                ).run(unittest_suite)
+                            _finalize_unittest_result(
+                                ut_res,
+                                target,
+                                allow_not_reached=not ran_pytest_body,
+                            )
                         return last_ret
 
-                    return run_module_items, include_paths
+                    return _run_in_module_and_class_scope(mod, _run_body)
+
+                return run_module_items, include_paths
         except (ImportError, TypeError):
             pass
 

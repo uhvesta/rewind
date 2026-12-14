@@ -739,7 +739,8 @@ abstract class RewindTaskOrderService :
             }
 
             if (plannedTasks.isEmpty()) {
-                val unqualified = rawTokens.map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith(":") }
+                val trimmedTokens = rawTokens.map { it.trim() }.filter { it.isNotEmpty() }
+                val unqualified = trimmedTokens.filter { !it.startsWith(":") }
                 if (unqualified.isNotEmpty()) {
                     return ResolvedTaskOrderSpec(
                         resolvedOrder = emptyList(),
@@ -747,8 +748,15 @@ abstract class RewindTaskOrderService :
                         reason = "unresolvable_unqualified_tokens_without_planned_tasks"
                     )
                 }
+                if (isSwap && trimmedTokens.size == 2 && trimmedTokens[0] == trimmedTokens[1]) {
+                    return ResolvedTaskOrderSpec(
+                        resolvedOrder = emptyList(),
+                        unresolvedTokens = listOf("${trimmedTokens[0]},${trimmedTokens[1]}"),
+                        reason = "swap_pair_resolved_to_same_task"
+                    )
+                }
                 return ResolvedTaskOrderSpec(
-                    resolvedOrder = rawTokens.map { it.trim() }.filter { it.isNotEmpty() },
+                    resolvedOrder = trimmedTokens,
                     unresolvedTokens = emptyList(),
                     reason = null
                 )

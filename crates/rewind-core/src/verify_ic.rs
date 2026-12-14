@@ -17,12 +17,14 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::verify_cache::{
     copy_project_for_build_excluding, copy_project_preserving_incremental_state,
-    parse_gradle_task_outcomes, run_gradlew_command, GradleInvocation, GradleInvocationOutput,
-    TempDirGuard,
+    find_project_dir_override_flag, parse_gradle_task_outcomes, run_gradlew_command,
+    strip_project_dir_override_args, GradleInvocation, GradleInvocationOutput, TempDirGuard,
 };
 
 const CLASS_FILE_MAGIC: u32 = 0xCAFE_BABE;
 const MAX_CP_RESOLVE_DEPTH: usize = 24;
+const MAX_CP_RESOLVE_NODES: usize = 131_072;
+const MAX_CP_RESOLVE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ANNOTATION_DEPTH: usize = 32;
 const DEFAULT_MAX_FINDINGS: usize = 128;
 
@@ -436,6 +438,30 @@ enum CpEntry {
     Package(u16),
 }
 
+impl CpEntry {
+    const fn jvms_tag(&self) -> u8 {
+        match self {
+            Self::Utf8(_) => 1,
+            Self::Integer(_) => 3,
+            Self::Float(_) => 4,
+            Self::Long(_) => 5,
+            Self::Double(_) => 6,
+            Self::Class(_) => 7,
+            Self::StringRef(_) => 8,
+            Self::Fieldref(_, _) => 9,
+            Self::Methodref(_, _) => 10,
+            Self::InterfaceMethodref(_, _) => 11,
+            Self::NameAndType(_, _) => 12,
+            Self::MethodHandle(_, _) => 15,
+            Self::MethodType(_) => 16,
+            Self::Dynamic(_, _) => 17,
+            Self::InvokeDynamic(_, _) => 18,
+            Self::Module(_) => 19,
+            Self::Package(_) => 20,
+        }
+    }
+}
+
 struct ConstantPool {
     entries: Vec<Option<CpEntry>>,
 }
@@ -527,6 +553,13 @@ impl ConstantPool {
         }
     }
 
+    fn resolve_class_utf8_entry(&self, index: u16) -> Result<&Mutf8String> {
+        match self.get(index)? {
+            CpEntry::Class(name_idx) => self.resolve_utf8_entry(*name_idx),
+            other => bail!("expected CONSTANT_Class at #{index}, found {other:?}"),
+        }
+    }
+
     fn resolve_name_and_type(&self, index: u16) -> Result<(String, String)> {
         match self.get(index)? {
             CpEntry::NameAndType(name_idx, desc_idx) => Ok((
@@ -542,6 +575,16 @@ impl ConstantPool {
             CpEntry::NameAndType(name_idx, desc_idx) => Ok((
                 self.resolve_utf8_hash_token(*name_idx)?,
                 self.resolve_utf8_hash_token(*desc_idx)?,
+            )),
+            other => bail!("expected CONSTANT_NameAndType at #{index}, found {other:?}"),
+        }
+    }
+
+    fn resolve_name_and_type_entries(&self, index: u16) -> Result<(&Mutf8String, &Mutf8String)> {
+        match self.get(index)? {
+            CpEntry::NameAndType(name_idx, desc_idx) => Ok((
+                self.resolve_utf8_entry(*name_idx)?,
+                self.resolve_utf8_entry(*desc_idx)?,
             )),
             other => bail!("expected CONSTANT_NameAndType at #{index}, found {other:?}"),
         }
@@ -578,8 +621,8 @@ impl ConstantPool {
                 Ok(format!("Double:{:?}(0x{bits:016x})", f64::from_bits(*bits)))
             }
             CpEntry::Class(name_idx) => {
-                let name = self.resolve_utf8_hash_token(*name_idx)?;
-                Ok(format!("Class:{name}"))
+                let name = self.resolve_utf8_entry(*name_idx)?;
+                Ok(format!("Class:{}", name.canonical_debug()))
             }
             CpEntry::StringRef(str_idx) => {
                 let s = self.resolve_utf8_entry(*str_idx)?;
@@ -722,6 +765,12 @@ struct ClassAttributes {
 fn feed_str(hasher: &mut Sha256, s: &str) {
     hasher.update((s.len() as u32).to_be_bytes());
     hasher.update(s.as_bytes());
+}
+
+fn feed_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    hasher.update(len.to_be_bytes());
+    hasher.update(bytes);
 }
 
 fn feed_opt_str(hasher: &mut Sha256, s: Option<&str>) {
@@ -1545,17 +1594,17 @@ fn canonicalize_code(
             DecodedInsnKind::OneByte(b) => hasher.update([*b]),
             DecodedInsnKind::TwoBytes(bs) => hasher.update(bs),
             DecodedInsnKind::CpIndex(idx) => {
-                let (resolved, _) = cp_resolver.resolve_cp(*idx, 0)?;
-                feed_str(&mut hasher, &resolved);
+                let (digest, _) = cp_resolver.resolve_cp(*idx, 0)?;
+                feed_bytes(&mut hasher, &digest);
             }
             DecodedInsnKind::CpInvokeTail(idx, tail) => {
-                let (resolved, _) = cp_resolver.resolve_cp(*idx, 0)?;
-                feed_str(&mut hasher, &resolved);
+                let (digest, _) = cp_resolver.resolve_cp(*idx, 0)?;
+                feed_bytes(&mut hasher, &digest);
                 hasher.update(tail);
             }
             DecodedInsnKind::MultiANewArray(idx, dims) => {
-                let (resolved, _) = cp_resolver.resolve_cp(*idx, 0)?;
-                feed_str(&mut hasher, &resolved);
+                let (digest, _) = cp_resolver.resolve_cp(*idx, 0)?;
+                feed_bytes(&mut hasher, &digest);
                 hasher.update([*dims]);
             }
             DecodedInsnKind::Branch(target_bci) => {
@@ -1882,38 +1931,80 @@ fn parse_class_attributes(
 struct CanonicalCpResolver<'a> {
     cp: &'a ConstantPool,
     raw_bsms: &'a [RawBootstrapMethod],
-    bsm_memo: Vec<Option<(String, usize)>>,
+    bsm_memo: Vec<Option<([u8; 32], usize)>>,
+    cp_memo: Vec<Option<([u8; 32], usize)>>,
     dynamic_ids: Vec<Option<usize>>,
     next_dynamic_id: usize,
     visiting_bsm: Vec<bool>,
     visiting_cp: Vec<bool>,
+    resolved_nodes: usize,
+    resolved_bytes: usize,
+    max_nodes: usize,
+    max_bytes: usize,
 }
 
 impl<'a> CanonicalCpResolver<'a> {
     fn new(cp: &'a ConstantPool, raw_bsms: &'a [RawBootstrapMethod]) -> Self {
+        Self::with_budget(cp, raw_bsms, MAX_CP_RESOLVE_NODES, MAX_CP_RESOLVE_BYTES)
+    }
+
+    fn with_budget(
+        cp: &'a ConstantPool,
+        raw_bsms: &'a [RawBootstrapMethod],
+        max_nodes: usize,
+        max_bytes: usize,
+    ) -> Self {
         Self {
             cp,
             raw_bsms,
             bsm_memo: vec![None; raw_bsms.len()],
+            cp_memo: vec![None; cp.entries.len()],
             dynamic_ids: vec![None; cp.entries.len()],
             next_dynamic_id: 0,
             visiting_bsm: vec![false; raw_bsms.len()],
             visiting_cp: vec![false; cp.entries.len()],
+            resolved_nodes: 0,
+            resolved_bytes: 0,
+            max_nodes,
+            max_bytes,
         }
     }
 
-    fn resolve_bsm(&mut self, bsm_idx: usize, depth: usize) -> Result<(String, usize)> {
+    fn charge_budget(&mut self, nodes: usize, bytes: usize) -> Result<()> {
+        let next_nodes = self.resolved_nodes.saturating_add(nodes);
+        if next_nodes > self.max_nodes {
+            bail!(
+                "constant pool / bootstrap resolution exceeded node budget ({next_nodes} > {})",
+                self.max_nodes
+            );
+        }
+        let next_bytes = self.resolved_bytes.saturating_add(bytes);
+        if next_bytes > self.max_bytes {
+            bail!(
+                "constant pool / bootstrap resolution exceeded byte budget ({next_bytes} > {})",
+                self.max_bytes
+            );
+        }
+        self.resolved_nodes = next_nodes;
+        self.resolved_bytes = next_bytes;
+        Ok(())
+    }
+
+    fn resolve_bsm(&mut self, bsm_idx: usize, depth: usize) -> Result<([u8; 32], usize)> {
         let Some(bsm) = self.raw_bsms.get(bsm_idx) else {
             bail!(
                 "bootstrap method index #{bsm_idx} out of bounds (count={})",
                 self.raw_bsms.len()
             );
         };
-        if let Some((cached, sub_depth)) = &self.bsm_memo[bsm_idx] {
-            if depth + *sub_depth > MAX_CP_RESOLVE_DEPTH {
+        if let Some((cached, sub_depth)) = self.bsm_memo[bsm_idx] {
+            if depth + sub_depth > MAX_CP_RESOLVE_DEPTH {
                 bail!("bootstrap method resolution exceeded max depth at #{bsm_idx}");
             }
-            return Ok((cached.clone(), *sub_depth));
+            if depth > 0 {
+                self.charge_budget(1, 32)?;
+            }
+            return Ok((cached, sub_depth));
         }
         if self.visiting_bsm[bsm_idx] {
             bail!("cyclic BootstrapMethods reference at index #{bsm_idx}");
@@ -1923,71 +2014,188 @@ impl<'a> CanonicalCpResolver<'a> {
         }
 
         self.visiting_bsm[bsm_idx] = true;
-        let result = (|| -> Result<(String, usize)> {
-            let (handle, h_depth) = self.resolve_cp(bsm.method_handle_idx, depth + 1)?;
+        let result = (|| -> Result<([u8; 32], usize)> {
+            let (handle_digest, h_depth) = self.resolve_cp(bsm.method_handle_idx, depth + 1)?;
+            let handle_tag = self.cp.get(bsm.method_handle_idx)?.jvms_tag();
+            let arg_count = u32::try_from(bsm.arg_indices.len())
+                .context("bootstrap method argument count overflow")?;
+            self.charge_budget(1, 1 + 4 + 32 + 4)?;
+
+            let mut h = Sha256::new();
+            h.update(b"rewind-cp-bsm-v1\0");
+            h.update([handle_tag]);
+            feed_bytes(&mut h, &handle_digest);
+            h.update(arg_count.to_be_bytes());
+
             let mut max_child_depth = h_depth;
-            let mut args = Vec::with_capacity(bsm.arg_indices.len());
             for &arg_idx in &bsm.arg_indices {
-                let (arg_str, a_depth) = self.resolve_cp(arg_idx, depth + 1)?;
+                let (arg_digest, a_depth) = self.resolve_cp(arg_idx, depth + 1)?;
+                let arg_tag = self.cp.get(arg_idx)?.jvms_tag();
+                self.charge_budget(0, 1 + 4)?;
                 max_child_depth = max_child_depth.max(a_depth);
-                args.push(arg_str);
+                h.update([arg_tag]);
+                feed_bytes(&mut h, &arg_digest);
             }
-            Ok((format!("{handle}({})", args.join(",")), 1 + max_child_depth))
+            let digest: [u8; 32] = h.finalize().into();
+            Ok((digest, 1 + max_child_depth))
         })();
         self.visiting_bsm[bsm_idx] = false;
 
-        let (resolved, sub_depth) = result?;
-        self.bsm_memo[bsm_idx] = Some((resolved.clone(), sub_depth));
-        Ok((resolved, sub_depth))
+        let (digest, sub_depth) = result?;
+        self.bsm_memo[bsm_idx] = Some((digest, sub_depth));
+        Ok((digest, sub_depth))
     }
 
-    fn resolve_cp(&mut self, cp_idx: u16, depth: usize) -> Result<(String, usize)> {
+    fn resolve_cp(&mut self, cp_idx: u16, depth: usize) -> Result<([u8; 32], usize)> {
         if depth > MAX_CP_RESOLVE_DEPTH {
             bail!("constant pool resolution exceeded max depth at #{cp_idx}");
         }
-        let _ = self.cp.get(cp_idx)?;
+        let entry = self.cp.get(cp_idx)?;
         let cp_usize = usize::from(cp_idx);
+        if let Some((cached, sub_depth)) = self.cp_memo[cp_usize] {
+            if depth + sub_depth > MAX_CP_RESOLVE_DEPTH {
+                bail!("constant pool resolution exceeded max depth at #{cp_idx}");
+            }
+            if depth > 0 {
+                self.charge_budget(1, 32)?;
+            }
+            return Ok((cached, sub_depth));
+        }
         if self.visiting_cp[cp_usize] {
             bail!("cyclic constant pool reference at #{cp_idx}");
         }
+
         self.visiting_cp[cp_usize] = true;
-        let result = match self.cp.get(cp_idx)? {
-            CpEntry::Dynamic(bsm_idx, nat_idx) => {
-                let (name, desc) = self.cp.resolve_name_and_type_hash_tokens(*nat_idx)?;
-                // Assign a class-wide canonical first-use identity per CONSTANT_Dynamic CP slot
-                // so distinct entries with identical bootstrap specs are never conflated (JVMS 5.4.3.6).
-                let dyn_id = if let Some(id) = self.dynamic_ids[cp_usize] {
-                    id
-                } else {
-                    let id = self.next_dynamic_id;
-                    self.next_dynamic_id += 1;
-                    self.dynamic_ids[cp_usize] = Some(id);
-                    id
-                };
-                let (resolved_bsm, bsm_depth) =
-                    self.resolve_bsm(usize::from(*bsm_idx), depth + 1)?;
-                Ok((
-                    format!("Dynamic#{dyn_id}:[{resolved_bsm}]:{name}:{desc}"),
-                    1 + bsm_depth,
-                ))
-            }
-            CpEntry::InvokeDynamic(bsm_idx, nat_idx) => {
-                let (name, desc) = self.cp.resolve_name_and_type_hash_tokens(*nat_idx)?;
-                let (resolved_bsm, bsm_depth) =
-                    self.resolve_bsm(usize::from(*bsm_idx), depth + 1)?;
-                Ok((
-                    format!("InvokeDynamic:[{resolved_bsm}]:{name}:{desc}"),
-                    1 + bsm_depth,
-                ))
-            }
-            CpEntry::MethodHandle(kind, ref_idx) => {
-                let (target, t_depth) = self.resolve_cp(*ref_idx, depth + 1)?;
-                Ok((format!("MethodHandle:{kind}:{target}"), 1 + t_depth))
-            }
-            _ => Ok((self.cp.resolve_canonical_depth(cp_idx, depth)?, 0)),
-        };
+        let result = (|| -> Result<([u8; 32], usize)> {
+            let mut h = Sha256::new();
+            h.update(b"rewind-cp-node-v1\0");
+            h.update([entry.jvms_tag()]);
+
+            let sub_depth = match entry {
+                CpEntry::Utf8(s) => {
+                    self.charge_budget(1, 4 + s.raw.len())?;
+                    feed_bytes(&mut h, &s.raw);
+                    0
+                }
+                CpEntry::Integer(v) => {
+                    self.charge_budget(1, 4)?;
+                    h.update(v.to_be_bytes());
+                    0
+                }
+                CpEntry::Float(bits) => {
+                    self.charge_budget(1, 4)?;
+                    h.update(bits.to_be_bytes());
+                    0
+                }
+                CpEntry::Long(v) => {
+                    self.charge_budget(1, 8)?;
+                    h.update(v.to_be_bytes());
+                    0
+                }
+                CpEntry::Double(bits) => {
+                    self.charge_budget(1, 8)?;
+                    h.update(bits.to_be_bytes());
+                    0
+                }
+                CpEntry::Class(name_idx) => {
+                    let name = self.cp.resolve_utf8_entry(*name_idx)?;
+                    self.charge_budget(1, 4 + name.raw.len())?;
+                    feed_bytes(&mut h, &name.raw);
+                    0
+                }
+                CpEntry::StringRef(str_idx) => {
+                    let s = self.cp.resolve_utf8_entry(*str_idx)?;
+                    self.charge_budget(1, 4 + s.raw.len())?;
+                    feed_bytes(&mut h, &s.raw);
+                    0
+                }
+                CpEntry::Fieldref(class_idx, nat_idx)
+                | CpEntry::Methodref(class_idx, nat_idx)
+                | CpEntry::InterfaceMethodref(class_idx, nat_idx) => {
+                    let cls = self.cp.resolve_class_utf8_entry(*class_idx)?;
+                    let (name, desc) = self.cp.resolve_name_and_type_entries(*nat_idx)?;
+                    self.charge_budget(
+                        1,
+                        12 + cls.raw.len() + name.raw.len() + desc.raw.len(),
+                    )?;
+                    feed_bytes(&mut h, &cls.raw);
+                    feed_bytes(&mut h, &name.raw);
+                    feed_bytes(&mut h, &desc.raw);
+                    0
+                }
+                CpEntry::NameAndType(name_idx, desc_idx) => {
+                    let name = self.cp.resolve_utf8_entry(*name_idx)?;
+                    let desc = self.cp.resolve_utf8_entry(*desc_idx)?;
+                    self.charge_budget(1, 8 + name.raw.len() + desc.raw.len())?;
+                    feed_bytes(&mut h, &name.raw);
+                    feed_bytes(&mut h, &desc.raw);
+                    0
+                }
+                CpEntry::MethodHandle(kind, ref_idx) => {
+                    let (target_digest, t_depth) = self.resolve_cp(*ref_idx, depth + 1)?;
+                    let target_tag = self.cp.get(*ref_idx)?.jvms_tag();
+                    self.charge_budget(1, 1 + 1 + 4 + 32)?;
+                    h.update([*kind]);
+                    h.update([target_tag]);
+                    feed_bytes(&mut h, &target_digest);
+                    1 + t_depth
+                }
+                CpEntry::MethodType(desc_idx) => {
+                    let desc = self.cp.resolve_utf8_entry(*desc_idx)?;
+                    self.charge_budget(1, 4 + desc.raw.len())?;
+                    feed_bytes(&mut h, &desc.raw);
+                    0
+                }
+                CpEntry::Dynamic(bsm_idx, nat_idx) => {
+                    let (name, desc) = self.cp.resolve_name_and_type_entries(*nat_idx)?;
+                    // Assign a class-wide canonical first-use identity per CONSTANT_Dynamic CP slot
+                    // so distinct entries with identical bootstrap specs are never conflated (JVMS 5.4.3.6).
+                    let dyn_id = if let Some(id) = self.dynamic_ids[cp_usize] {
+                        id
+                    } else {
+                        let id = self.next_dynamic_id;
+                        self.next_dynamic_id += 1;
+                        self.dynamic_ids[cp_usize] = Some(id);
+                        id
+                    };
+                    let (bsm_digest, bsm_depth) =
+                        self.resolve_bsm(usize::from(*bsm_idx), depth + 1)?;
+                    self.charge_budget(
+                        1,
+                        8 + 4 + 32 + 8 + name.raw.len() + desc.raw.len(),
+                    )?;
+                    h.update((dyn_id as u64).to_be_bytes());
+                    feed_bytes(&mut h, &bsm_digest);
+                    feed_bytes(&mut h, &name.raw);
+                    feed_bytes(&mut h, &desc.raw);
+                    1 + bsm_depth
+                }
+                CpEntry::InvokeDynamic(bsm_idx, nat_idx) => {
+                    let (name, desc) = self.cp.resolve_name_and_type_entries(*nat_idx)?;
+                    let (bsm_digest, bsm_depth) =
+                        self.resolve_bsm(usize::from(*bsm_idx), depth + 1)?;
+                    self.charge_budget(1, 4 + 32 + 8 + name.raw.len() + desc.raw.len())?;
+                    feed_bytes(&mut h, &bsm_digest);
+                    feed_bytes(&mut h, &name.raw);
+                    feed_bytes(&mut h, &desc.raw);
+                    1 + bsm_depth
+                }
+                CpEntry::Module(name_idx) | CpEntry::Package(name_idx) => {
+                    let name = self.cp.resolve_utf8_entry(*name_idx)?;
+                    self.charge_budget(1, 4 + name.raw.len())?;
+                    feed_bytes(&mut h, &name.raw);
+                    0
+                }
+            };
+
+            let digest: [u8; 32] = h.finalize().into();
+            Ok((digest, sub_depth))
+        })();
         self.visiting_cp[cp_usize] = false;
-        result
+
+        let (digest, sub_depth) = result?;
+        self.cp_memo[cp_usize] = Some((digest, sub_depth));
+        Ok((digest, sub_depth))
     }
 }
 
@@ -4386,23 +4594,25 @@ fn build_ic_gradle_args(
     gradle_args: &[String],
     extra_flags: &[&str],
 ) -> Vec<String> {
-    let mut args = tasks.to_vec();
+    let clean_tasks = strip_project_dir_override_args(tasks);
+    let clean_gradle_args = strip_project_dir_override_args(gradle_args);
+    let mut args = clean_tasks;
     for flag in extra_flags {
         args.push((*flag).to_string());
     }
-    if !gradle_args
+    if !clean_gradle_args
         .iter()
         .any(|a| a == "--daemon" || a == "--no-daemon")
     {
         args.push("--no-daemon".to_string());
     }
-    if !gradle_args
+    if !clean_gradle_args
         .iter()
         .any(|a| a == "--console" || a.starts_with("--console="))
     {
         args.push("--console=plain".to_string());
     }
-    args.extend(gradle_args.iter().cloned());
+    args.extend(clean_gradle_args);
     args
 }
 
@@ -4432,6 +4642,35 @@ where
         .iter()
         .map(|d| relativize_class_dir(&cfg.project_dir, d))
         .collect::<Result<_>>()?;
+
+    if let Some(flag) = find_project_dir_override_flag(&cfg.tasks, &cfg.gradle_args) {
+        let reason = format!(
+            "Gradle flag '{flag}' overrides the project directory and would escape the isolated verification workspace"
+        );
+        return Ok(VerifyIcReport {
+            clean_matches_incremental: false,
+            verdict: IcVerdict::Inconclusive,
+            verdict_reason: reason.clone(),
+            total_findings: 0,
+            scan_errors: Vec::new(),
+            incremental_exit_code: -1,
+            clean_exit_code: -1,
+            class_dirs_inspected: explicit_class_dirs
+                .iter()
+                .map(|p| to_posix_path(p))
+                .collect(),
+            classes_compared: 0,
+            exact_raw_matches: 0,
+            cp_reordered_identical_count: 0,
+            findings: Vec::new(),
+            truncated: false,
+            remediations: vec![
+                "Remove `-p` / `--project-dir` overrides from `--gradle-arg` or tasks and pass the target project root via `--dir` instead."
+                    .to_string(),
+            ],
+            summary: format!("Inconclusive: {reason}."),
+        });
+    }
 
     if let Some(flag) = cfg
         .gradle_args
@@ -8333,5 +8572,336 @@ mod tests {
             rep_app_only.class_dirs_inspected,
             vec!["app/build/classes/java/main".to_string()]
         );
+    }
+
+    #[test]
+    fn n_stat_02_merkle_cp_resolver_prevents_dag_amplification_and_enforces_budgets() {
+        let encode_bsm_attr = |bsms: &[(u16, Vec<u16>)]| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&(bsms.len() as u16).to_be_bytes());
+            for (mh, args) in bsms {
+                p.extend_from_slice(&mh.to_be_bytes());
+                p.extend_from_slice(&(args.len() as u16).to_be_bytes());
+                for a in args {
+                    p.extend_from_slice(&a.to_be_bytes());
+                }
+            }
+            p
+        };
+
+        // 1. 22-level 4-ary diamond DAG (4^22 = 17.6 trillion paths without Merkle memoization)
+        //    resolves instantly with fixed-size 32-byte memoized digests.
+        let mut dag_b = TestClassBuilder::new();
+        let u_this = dag_b.add_utf8("com/acme/BigDag");
+        let u_sup = dag_b.add_utf8("java/lang/Object");
+        let u_code = dag_b.add_utf8("Code");
+        let u_bsm_attr = dag_b.add_utf8("BootstrapMethods");
+        let u_mn = dag_b.add_utf8("dag");
+        let u_md = dag_b.add_utf8("()Ljava/lang/Object;");
+        let u_bsm_cls = dag_b.add_utf8("com/acme/Bsm");
+        let cls_bsm = dag_b.add_class(u_bsm_cls);
+        let u_bsm_m = dag_b.add_utf8("combine");
+        let u_bsm_d = dag_b.add_utf8("()Ljava/lang/Object;");
+        let nat_bsm = dag_b.add_name_and_type(u_bsm_m, u_bsm_d);
+        let mref_bsm = dag_b.add_methodref(cls_bsm, nat_bsm);
+        let mh_bsm = dag_b.add_method_handle(6, mref_bsm);
+        let nat_dyn = dag_b.add_name_and_type(u_mn, u_md);
+        dag_b.this_class_idx = dag_b.add_class(u_this);
+        dag_b.super_class_idx = dag_b.add_class(u_sup);
+
+        let mut dag_bsms = vec![(mh_bsm, vec![dag_b.add_int(42)])];
+        for level in 0..10u16 {
+            let prev_dyn = dag_b.add_dynamic(level, nat_dyn);
+            dag_bsms.push((mh_bsm, vec![prev_dyn, prev_dyn, prev_dyn, prev_dyn]));
+        }
+        let top_dyn = dag_b.add_dynamic(10, nat_dyn);
+        let dag_code = [0x13, (top_dyn >> 8) as u8, top_dyn as u8, 0xb0];
+        dag_b.methods.push(TestMethod {
+            access_flags: 0x0009,
+            name_idx: u_mn,
+            desc_idx: u_md,
+            attrs: vec![(u_code, encode_code_attr(2, 1, &dag_code, None))],
+        });
+        dag_b.class_attrs.push((u_bsm_attr, encode_bsm_attr(&dag_bsms)));
+        assert!(fingerprint_class_bytes(&dag_b.build()).is_ok());
+
+        // 2. Aggregate node budget rejects pathological BSM fanout exceeding MAX_CP_RESOLVE_NODES.
+        let mut fanout_b = TestClassBuilder::new();
+        let u_this = fanout_b.add_utf8("com/acme/Fanout");
+        let u_sup = fanout_b.add_utf8("java/lang/Object");
+        let u_bsm_attr = fanout_b.add_utf8("BootstrapMethods");
+        let u_bsm_cls = fanout_b.add_utf8("com/acme/Bsm");
+        let cls_bsm = fanout_b.add_class(u_bsm_cls);
+        let u_m = fanout_b.add_utf8("boot");
+        let u_d = fanout_b.add_utf8("()Ljava/lang/Object;");
+        let nat = fanout_b.add_name_and_type(u_m, u_d);
+        let mref = fanout_b.add_methodref(cls_bsm, nat);
+        let mh = fanout_b.add_method_handle(6, mref);
+        let arg_int = fanout_b.add_int(7);
+        fanout_b.this_class_idx = fanout_b.add_class(u_this);
+        fanout_b.super_class_idx = fanout_b.add_class(u_sup);
+
+        let args_512 = vec![arg_int; 512];
+        let bsms_300: Vec<(u16, Vec<u16>)> = (0..300).map(|_| (mh, args_512.clone())).collect();
+        fanout_b
+            .class_attrs
+            .push((u_bsm_attr, encode_bsm_attr(&bsms_300)));
+        let node_err = fingerprint_class_bytes(&fanout_b.build()).unwrap_err();
+        assert!(
+            node_err.to_string().contains("node budget"),
+            "expected node budget error, got: {node_err}"
+        );
+
+        // 3. Aggregate byte budget enforces cap on encoded bytes resolved.
+        let big_str = "x".repeat(4096);
+        let mut cp_entries = vec![None];
+        cp_entries.push(Some(CpEntry::Utf8(Mutf8String::from_mutf8(big_str.as_bytes()))));
+        cp_entries.push(Some(CpEntry::StringRef(1)));
+        let cp = ConstantPool { entries: cp_entries };
+        let mut tiny_budget_resolver = CanonicalCpResolver::with_budget(&cp, &[], 1024, 1024);
+        let byte_err = tiny_budget_resolver.resolve_cp(2, 0).unwrap_err();
+        assert!(
+            byte_err.to_string().contains("byte budget"),
+            "expected byte budget error, got: {byte_err}"
+        );
+    }
+
+    #[test]
+    fn n_stat_03_bootstrap_merkle_digest_is_injective_with_count_tags_and_length_framing() {
+        let encode_bsm_attr = |bsms: &[(u16, Vec<u16>)]| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&(bsms.len() as u16).to_be_bytes());
+            for (mh, args) in bsms {
+                p.extend_from_slice(&mh.to_be_bytes());
+                p.extend_from_slice(&(args.len() as u16).to_be_bytes());
+                for a in args {
+                    p.extend_from_slice(&a.to_be_bytes());
+                }
+            }
+            p
+        };
+
+        let build_with_bsm_args = |make_args: &dyn Fn(&mut TestClassBuilder) -> Vec<u16>,
+                                   dyn_name: &str,
+                                   dyn_desc: &str|
+         -> Vec<u8> {
+            let mut b = TestClassBuilder::new();
+            let u_this = b.add_utf8("com/acme/InjectiveBsm");
+            let u_sup = b.add_utf8("java/lang/Object");
+            let u_code = b.add_utf8("Code");
+            let u_bsm_attr = b.add_utf8("BootstrapMethods");
+            let u_mn = b.add_utf8("run");
+            let u_md = b.add_utf8("()Ljava/lang/Object;");
+            let u_bsm_cls = b.add_utf8("com/acme/Bsm");
+            let cls_bsm = b.add_class(u_bsm_cls);
+            let u_bsm_m = b.add_utf8("boot");
+            let u_bsm_d = b.add_utf8("()Ljava/lang/Object;");
+            let nat_bsm = b.add_name_and_type(u_bsm_m, u_bsm_d);
+            let mref_bsm = b.add_methodref(cls_bsm, nat_bsm);
+            let mh_bsm = b.add_method_handle(6, mref_bsm);
+
+            let u_dyn_name = b.add_utf8(dyn_name);
+            let u_dyn_desc = b.add_utf8(dyn_desc);
+            let nat_dyn = b.add_name_and_type(u_dyn_name, u_dyn_desc);
+
+            b.this_class_idx = b.add_class(u_this);
+            b.super_class_idx = b.add_class(u_sup);
+
+            let args = make_args(&mut b);
+            let indy = b.add_invoke_dynamic(0, nat_dyn);
+            let code = [0xba, (indy >> 8) as u8, indy as u8, 0, 0, 0xb0];
+            b.methods.push(TestMethod {
+                access_flags: 0x0009,
+                name_idx: u_mn,
+                desc_idx: u_md,
+                attrs: vec![(u_code, encode_code_attr(2, 1, &code, None))],
+            });
+            b.class_attrs
+                .push((u_bsm_attr, encode_bsm_attr(&[(mh_bsm, args)])));
+            b.build()
+        };
+
+        // 1. Two Class args [Class("A"), Class("B")] vs single [Class("A,Class:B")] must NOT collide.
+        let two_classes = fingerprint_class_bytes(&build_with_bsm_args(
+            &|b| {
+                let ua = b.add_utf8("A");
+                let ub = b.add_utf8("B");
+                vec![b.add_class(ua), b.add_class(ub)]
+            },
+            "call",
+            "()Ljava/lang/Object;",
+        ))
+        .unwrap();
+        let single_combined_class = fingerprint_class_bytes(&build_with_bsm_args(
+            &|b| {
+                let uab = b.add_utf8("A,Class:B");
+                vec![b.add_class(uab)]
+            },
+            "call",
+            "()Ljava/lang/Object;",
+        ))
+        .unwrap();
+        assert_ne!(
+            two_classes.bytecode_sha256,
+            single_combined_class.bytecode_sha256
+        );
+        let diff_cls = compare_class_fingerprints(
+            "InjectiveBsm.class",
+            "java",
+            &two_classes,
+            &single_combined_class,
+        )
+        .expect("two Class args vs single comma-joined Class arg must diverge");
+        assert_eq!(diff_cls.kind, IcDiscrepancyKind::InlineOrBytecodeDrift);
+
+        // 2. Two String args [Str("a"), Str("b")] vs single [Str("a\",Str:\"b")] must NOT collide.
+        let two_strs = fingerprint_class_bytes(&build_with_bsm_args(
+            &|b| {
+                let ua = b.add_utf8("a");
+                let ub = b.add_utf8("b");
+                vec![b.add_string(ua), b.add_string(ub)]
+            },
+            "call",
+            "()Ljava/lang/Object;",
+        ))
+        .unwrap();
+        let single_combined_str = fingerprint_class_bytes(&build_with_bsm_args(
+            &|b| {
+                let uab = b.add_utf8("a\",Str:\"b");
+                vec![b.add_string(uab)]
+            },
+            "call",
+            "()Ljava/lang/Object;",
+        ))
+        .unwrap();
+        assert_ne!(two_strs.bytecode_sha256, single_combined_str.bytecode_sha256);
+
+        // 3. Tag separation: [Class("X")] vs [StringRef("X")] must NOT collide.
+        let as_class = fingerprint_class_bytes(&build_with_bsm_args(
+            &|b| {
+                let ux = b.add_utf8("X");
+                vec![b.add_class(ux)]
+            },
+            "call",
+            "()Ljava/lang/Object;",
+        ))
+        .unwrap();
+        let as_string = fingerprint_class_bytes(&build_with_bsm_args(
+            &|b| {
+                let ux = b.add_utf8("X");
+                vec![b.add_string(ux)]
+            },
+            "call",
+            "()Ljava/lang/Object;",
+        ))
+        .unwrap();
+        assert_ne!(as_class.bytecode_sha256, as_string.bytecode_sha256);
+
+        // 4. InvokeDynamic NameAndType length framing: ("a:b", "c") vs ("a", "b:c") must NOT collide.
+        let nat_left = fingerprint_class_bytes(&build_with_bsm_args(&|_| vec![], "a:b", "c")).unwrap();
+        let nat_right =
+            fingerprint_class_bytes(&build_with_bsm_args(&|_| vec![], "a", "b:c")).unwrap();
+        assert_ne!(nat_left.bytecode_sha256, nat_right.bytecode_sha256);
+    }
+
+    #[test]
+    fn n_stat_04_verify_ic_rejects_project_dir_overrides_and_strips_in_arg_builder() {
+        let project = tempdir().unwrap();
+        let orig = tempdir().unwrap();
+        let orig_str = orig.path().to_string_lossy().into_owned();
+
+        let override_cases = [
+            (
+                vec!["-p".to_string(), orig_str.clone()],
+                vec!["classes".to_string()],
+                "-p",
+            ),
+            (
+                vec![format!("-p{orig_str}")],
+                vec!["classes".to_string()],
+                "-p",
+            ),
+            (
+                vec!["--project-dir".to_string(), orig_str.clone()],
+                vec!["classes".to_string()],
+                "--project-dir",
+            ),
+            (
+                vec![format!("--project-dir={orig_str}")],
+                vec!["classes".to_string()],
+                "--project-dir=",
+            ),
+            (
+                Vec::new(),
+                vec!["classes".to_string(), "-p".to_string(), orig_str.clone()],
+                "-p",
+            ),
+            (
+                Vec::new(),
+                vec!["classes".to_string(), format!("-p{orig_str}")],
+                "-p",
+            ),
+            (
+                Vec::new(),
+                vec![
+                    "classes".to_string(),
+                    "--project-dir".to_string(),
+                    orig_str.clone(),
+                ],
+                "--project-dir",
+            ),
+            (
+                Vec::new(),
+                vec!["classes".to_string(), format!("--project-dir={orig_str}")],
+                "--project-dir=",
+            ),
+        ];
+
+        for (gradle_args, tasks, expected_substr) in override_cases {
+            let cfg = VerifyIcConfig {
+                project_dir: project.path().to_path_buf(),
+                tasks: tasks.clone(),
+                gradle_args: gradle_args.clone(),
+                ..Default::default()
+            };
+            let report = verify_incremental_compilation_with(&cfg, |_| {
+                panic!("runner must not be called when project-dir override is present");
+            })
+            .unwrap();
+            assert_eq!(report.verdict, IcVerdict::Inconclusive);
+            assert!(!report.clean_matches_incremental);
+            assert!(
+                report.verdict_reason.contains(expected_substr),
+                "{}",
+                report.verdict_reason
+            );
+
+            // Defense in depth: `build_ic_gradle_args` also strips `-p` / `--project-dir` and their path args.
+            let built = build_ic_gradle_args(&tasks, &gradle_args, &[]);
+            assert!(
+                !built.iter().any(|a| a == "-p"
+                    || a.starts_with("-p")
+                    || a == "--project-dir"
+                    || a.starts_with("--project-dir=")
+                    || a == &orig_str),
+                "built IC args leaked project-dir override: {built:?}"
+            );
+        }
+
+        // Benign flags `-P...`, `--parallel`, `--project-cache-dir` are preserved.
+        let benign = build_ic_gradle_args(
+            &["classes".to_string()],
+            &[
+                "-Pfoo=bar".to_string(),
+                "--parallel".to_string(),
+                "--project-cache-dir".to_string(),
+                "/tmp/cache".to_string(),
+            ],
+            &[],
+        );
+        assert!(benign.contains(&"-Pfoo=bar".to_string()), "{benign:?}");
+        assert!(benign.contains(&"--parallel".to_string()), "{benign:?}");
+        assert!(benign.contains(&"--project-cache-dir".to_string()), "{benign:?}");
+        assert!(benign.contains(&"/tmp/cache".to_string()), "{benign:?}");
     }
 }

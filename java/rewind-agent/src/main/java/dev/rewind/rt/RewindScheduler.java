@@ -51,6 +51,12 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
@@ -1657,7 +1663,14 @@ public final class RewindScheduler {
             this.hbClock = hbClock;
         }
     }
-    private final WeakIdentityMap<Object, long[]> atomicHb = new WeakIdentityMap<>();
+    private final ReferenceQueue<Object> atomicHbQueue = new ReferenceQueue<>();
+    private final Map<FieldKey, HbClocks> atomicHb =
+            new LinkedHashMap<FieldKey, HbClocks>(512, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<FieldKey, HbClocks> eldest) {
+                    return size() > MAX_RACE_FIELD_ENTRIES;
+                }
+            };
 
     private volatile int nextThreadId = 0;
     private int nextMonitorId = 1;
@@ -1876,11 +1889,16 @@ public final class RewindScheduler {
             };
     private final Set<String> reportedRaceSites = new LinkedHashSet<>();
 
+    private static final class HbClocks {
+        long[] volatileClock;
+        long[] releaseClock;
+    }
+
     private final ReferenceQueue<Object> volatileHbQueue = new ReferenceQueue<>();
-    private final Map<FieldKey, long[]> volatileHb =
-            new LinkedHashMap<FieldKey, long[]>(1024, 0.75f, false) {
+    private final Map<FieldKey, HbClocks> volatileHb =
+            new LinkedHashMap<FieldKey, HbClocks>(1024, 0.75f, false) {
                 @Override
-                protected boolean removeEldestEntry(Map.Entry<FieldKey, long[]> eldest) {
+                protected boolean removeEldestEntry(Map.Entry<FieldKey, HbClocks> eldest) {
                     return size() > MAX_RACE_FIELD_ENTRIES;
                 }
             };
@@ -1972,11 +1990,13 @@ public final class RewindScheduler {
 
         final long[] writerHb;
         final boolean hasPreviousValue;
+        final boolean hasWrittenValue;
 
         WriteRecord(int writerTid, long writerEpoch, Object previousValue, Object writtenValue,
                     long[] writerHb, boolean hasPreviousValue) {
             this.writerHb = vcClone(writerHb);
             this.hasPreviousValue = hasPreviousValue;
+            this.hasWrittenValue = writtenValue != UNKNOWN_OLD_VALUE;
             this.writerTid = writerTid;
             this.writerEpoch = writerEpoch;
             this.previousValue = previousValue;
@@ -4910,6 +4930,64 @@ public final class RewindScheduler {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    private void expungeStaleAtomicHbLocked() {
+        FieldKey ref;
+        while ((ref = (FieldKey) atomicHbQueue.poll()) != null) {
+            atomicHb.remove(ref);
+        }
+    }
+
+    private static long[] joinClocks(long[] current, long[] addition) {
+        if (addition == null) {
+            return current;
+        }
+        return current == null ? vcClone(addition) : vcMerge(current, addition);
+    }
+
+    private void applyHbOperationLocked(
+            ThreadState me,
+            Map<FieldKey, HbClocks> map,
+            ReferenceQueue<Object> queue,
+            FieldKey lookup,
+            Object putTarget,
+            String putFieldId,
+            String putDescriptor,
+            boolean doRead,
+            boolean readIsVolatile,
+            boolean doWrite,
+            boolean writeIsVolatile,
+            boolean writeIsPureStore
+    ) {
+        if (doRead) {
+            HbClocks clocks = map.get(lookup);
+            if (clocks != null) {
+                if (readIsVolatile && clocks.volatileClock != null) {
+                    me.hbClock = vcMerge(me.hbClock, clocks.volatileClock);
+                }
+                if (clocks.releaseClock != null) {
+                    me.hbClock = vcMerge(me.hbClock, clocks.releaseClock);
+                }
+            }
+        }
+        if (doWrite) {
+            HbClocks clocks = map.get(lookup);
+            if (clocks == null) {
+                clocks = new HbClocks();
+                map.put(new FieldKey(putTarget, putFieldId, putDescriptor, queue), clocks);
+            }
+            if (writeIsVolatile) {
+                clocks.volatileClock = joinClocks(clocks.volatileClock, me.hbClock);
+                clocks.releaseClock = vcClone(me.hbClock);
+            } else if (writeIsPureStore) {
+                clocks.releaseClock = vcClone(me.hbClock);
+            } else {
+                clocks.releaseClock = joinClocks(clocks.releaseClock, me.hbClock);
+            }
+            me.hbClock = vcBump(me.hbClock, me.id);
+        }
+    }
+
     private void recordVolatileHbLocked(
             ThreadState me,
             Object target,
@@ -4922,20 +5000,9 @@ public final class RewindScheduler {
         String fieldId = (owner != null ? owner : "") + "#" + (name != null ? name : "");
         String safeDesc = descriptor != null ? descriptor : "";
         FieldKey lookup = new FieldKey(target, fieldId, safeDesc, null);
-        if (isWrite) {
-            long[] snapshot = vcClone(me.hbClock);
-            if (volatileHb.containsKey(lookup)) {
-                volatileHb.put(lookup, snapshot);
-            } else {
-                volatileHb.put(new FieldKey(target, fieldId, safeDesc, volatileHbQueue), snapshot);
-            }
-            me.hbClock = vcBump(me.hbClock, me.id);
-        } else {
-            long[] writeClock = volatileHb.get(lookup);
-            if (writeClock != null) {
-                me.hbClock = vcMerge(me.hbClock, writeClock);
-            }
-        }
+        applyHbOperationLocked(
+                me, volatileHb, volatileHbQueue, lookup, target, fieldId, safeDesc,
+                !isWrite, true, isWrite, true, false);
     }
 
     @SuppressWarnings("unchecked")
@@ -4990,7 +5057,7 @@ public final class RewindScheduler {
         }
         String safeOwner = canonicalOwner != null ? canonicalOwner : "";
         String safeName = name != null ? name : "";
-        recordWeakWrite(target, safeOwner + "#" + safeName, safeDesc, oldVal, newVal, false, loc, true);
+        recordWeakWrite(target, safeOwner + "#" + safeName, safeDesc, oldVal, newVal, "", false, loc, true, false);
     }
 
     public void recordWeakWrite(
@@ -5001,7 +5068,7 @@ public final class RewindScheduler {
             boolean establishHb,
             String loc
     ) {
-        recordWeakWrite(target, fieldId, "", oldVal, newVal, establishHb, loc, true);
+        recordWeakWrite(target, fieldId, "", oldVal, newVal, "", establishHb, loc, true, !establishHb);
     }
 
     /** {@code staleHistory == false}: location of unknown identity (A1:BC-11); happens-before only. */
@@ -5014,7 +5081,7 @@ public final class RewindScheduler {
             String loc,
             boolean staleHistory
     ) {
-        recordWeakWrite(target, fieldId, "", oldVal, newVal, establishHb, loc, staleHistory);
+        recordWeakWrite(target, fieldId, "", oldVal, newVal, "", establishHb, loc, staleHistory, !establishHb);
     }
 
     public void recordWeakWrite(
@@ -5027,8 +5094,25 @@ public final class RewindScheduler {
             String loc,
             boolean staleHistory
     ) {
+        recordWeakWrite(target, fieldId, descriptor, oldVal, newVal, "", establishHb, loc, staleHistory, !establishHb);
+    }
+
+    public void recordWeakWrite(
+            Object target,
+            String fieldId,
+            String descriptor,
+            Object oldVal,
+            Object newVal,
+            String methodName,
+            boolean establishHb,
+            String loc,
+            boolean staleHistory,
+            boolean recordRace
+    ) {
         if (Thread.currentThread() == FAST_SINGLE_THREAD || !isActive() || target == null
-                || !(config.staleReads || (establishHb && (config.detectRaces || config.detectCheckThenAct)))) {
+                || !(config.staleReads
+                        || ((establishHb || recordRace) && config.detectRaces)
+                        || (establishHb && config.detectCheckThenAct))) {
             return;
         }
         schedLock.lock();
@@ -5040,6 +5124,9 @@ public final class RewindScheduler {
             String safeFieldId = fieldId != null ? fieldId : "";
             String safeDesc = descriptor != null ? descriptor : "";
             FieldKey lookup = new FieldKey(target, safeFieldId, safeDesc, null);
+            if (recordRace && !establishHb && !isInTurboPrefixLocked() && config.detectRaces && nextThreadId > 1) {
+                recordWeakRaceAccessLocked(me, target, safeFieldId, safeDesc, true, loc);
+            }
             if (config.staleReads && staleHistory) {
                 ArrayDeque<WriteRecord> history = staleFieldWrites.get(lookup);
                 if (history == null) {
@@ -5051,22 +5138,26 @@ public final class RewindScheduler {
                 }
                 long epoch = vcGet(me.hbClock, me.id);
                 if (epoch == 0L) epoch = 1L;
-                boolean known = oldVal != UNKNOWN_OLD_VALUE;
-                Object previous = known ? oldVal : history.isEmpty() ? null : history.peekLast().writtenValue;
-                history.addLast(new WriteRecord(me.id, epoch, previous, newVal,
-                        me.hbClock, known || !history.isEmpty()));
+                boolean knownOld = oldVal != UNKNOWN_OLD_VALUE;
+                WriteRecord prevRec = history.isEmpty() ? null : history.peekLast();
+                boolean hasPrev = knownOld || (prevRec != null && prevRec.hasWrittenValue);
+                Object previous = knownOld
+                        ? oldVal
+                        : ((prevRec != null && prevRec.hasWrittenValue) ? prevRec.writtenValue : null);
+                history.addLast(new WriteRecord(me.id, epoch, previous, newVal, me.hbClock, hasPrev));
             }
             if (establishHb) {
                 expungeStaleVolatileHbLocked();
-                long[] snapshot = vcClone(me.hbClock);
-                if (volatileHb.containsKey(lookup)) {
-                    volatileHb.put(lookup, snapshot);
-                } else {
-                    volatileHb.put(new FieldKey(target, safeFieldId, safeDesc, volatileHbQueue), snapshot);
-                }
+                String safeMethod = methodName != null ? methodName : "";
+                boolean writeIsVolatile = !safeMethod.endsWith("Release");
+                boolean writeIsPureStore = "setRelease".equals(safeMethod);
+                applyHbOperationLocked(
+                        me, volatileHb, volatileHbQueue, lookup, target, safeFieldId, safeDesc,
+                        false, false, true, writeIsVolatile, writeIsPureStore);
+            } else {
+                // Distinguish successive plain writes even without an intervening release.
+                me.hbClock = vcBump(me.hbClock, me.id);
             }
-            // Distinguish successive writes even without an intervening release.
-            me.hbClock = vcBump(me.hbClock, me.id);
         } finally {
             schedLock.unlock();
         }
@@ -5127,7 +5218,7 @@ public final class RewindScheduler {
         }
         String safeOwner = canonicalOwner != null ? canonicalOwner : "";
         String safeName = name != null ? name : "";
-        return maybeStaleWeakRead(target, safeOwner + "#" + safeName, safeDesc, actualVal, false, loc, true);
+        return maybeStaleWeakRead(target, safeOwner + "#" + safeName, safeDesc, actualVal, "", false, loc, true, false);
     }
 
     public Object maybeStaleWeakRead(
@@ -5137,7 +5228,7 @@ public final class RewindScheduler {
             boolean establishHb,
             String loc
     ) {
-        return maybeStaleWeakRead(target, fieldId, "", actualVal, establishHb, loc, true);
+        return maybeStaleWeakRead(target, fieldId, "", actualVal, "", establishHb, loc, true, !establishHb);
     }
 
     /** {@code allowStale == false}: location of unknown identity (A1:BC-11); happens-before only. */
@@ -5149,7 +5240,7 @@ public final class RewindScheduler {
             String loc,
             boolean allowStale
     ) {
-        return maybeStaleWeakRead(target, fieldId, "", actualVal, establishHb, loc, allowStale);
+        return maybeStaleWeakRead(target, fieldId, "", actualVal, "", establishHb, loc, allowStale, !establishHb);
     }
 
     public Object maybeStaleWeakRead(
@@ -5161,8 +5252,24 @@ public final class RewindScheduler {
             String loc,
             boolean allowStale
     ) {
+        return maybeStaleWeakRead(target, fieldId, descriptor, actualVal, "", establishHb, loc, allowStale, !establishHb);
+    }
+
+    public Object maybeStaleWeakRead(
+            Object target,
+            String fieldId,
+            String descriptor,
+            Object actualVal,
+            String methodName,
+            boolean establishHb,
+            String loc,
+            boolean allowStale,
+            boolean recordRace
+    ) {
         if (Thread.currentThread() == FAST_SINGLE_THREAD || !isActive() || target == null
-                || !(config.staleReads || (establishHb && (config.detectRaces || config.detectCheckThenAct)))) {
+                || !(config.staleReads
+                        || ((establishHb || recordRace) && config.detectRaces)
+                        || (establishHb && config.detectCheckThenAct))) {
             return actualVal;
         }
         schedLock.lock();
@@ -5176,11 +5283,15 @@ public final class RewindScheduler {
             FieldKey lookup = new FieldKey(target, safeFieldId, safeDesc, null);
             if (establishHb) {
                 expungeStaleVolatileHbLocked();
-                long[] writeClock = volatileHb.get(lookup);
-                if (writeClock != null) {
-                    me.hbClock = vcMerge(me.hbClock, writeClock);
-                }
+                String safeMethod = methodName != null ? methodName : "";
+                boolean readIsVolatile = !safeMethod.endsWith("Acquire");
+                applyHbOperationLocked(
+                        me, volatileHb, volatileHbQueue, lookup, target, safeFieldId, safeDesc,
+                        true, readIsVolatile, false, false, false);
                 return actualVal;
+            }
+            if (recordRace && !isInTurboPrefixLocked() && config.detectRaces && nextThreadId > 1) {
+                recordWeakRaceAccessLocked(me, target, safeFieldId, safeDesc, false, loc);
             }
             if (!config.staleReads || !allowStale) return actualVal;
             ArrayDeque<WriteRecord> history = staleFieldWrites.get(lookup);
@@ -5188,7 +5299,7 @@ public final class RewindScheduler {
                 return actualVal;
             }
             WriteRecord first = history.peekFirst();
-            boolean initial = first.hasPreviousValue && !Objects.equals(first.previousValue, actualVal);
+            boolean initial = first.hasPreviousValue && !staleValuesEqual(first.previousValue, actualVal);
             for (WriteRecord write : history) {
                 if (write.happensBefore(me)) {
                     initial = false;
@@ -5200,7 +5311,8 @@ public final class RewindScheduler {
             if (initial) eligible.add(null); // The value before the first tracked write.
             candidates:
             for (WriteRecord write : history) {
-                if (Objects.equals(write.writtenValue, actualVal)
+                if (!write.hasWrittenValue
+                        || staleValuesEqual(write.writtenValue, actualVal)
                         || (!latestConcurrent && write.happensBefore(me))) continue;
                 for (WriteRecord later : history) {
                     if (write != later && later.happensBefore(me) && write.happensBefore(later)) {
@@ -5223,6 +5335,71 @@ public final class RewindScheduler {
             return actualVal;
         } finally {
             schedLock.unlock();
+        }
+    }
+
+    private static boolean staleValuesEqual(Object a, Object b) {
+        if (a == b) {
+            return true;
+        }
+        if (a == null || b == null) {
+            return false;
+        }
+        if (a instanceof Float && b instanceof Float) {
+            return Float.floatToRawIntBits((Float) a) == Float.floatToRawIntBits((Float) b);
+        }
+        if (a instanceof Double && b instanceof Double) {
+            return Double.doubleToRawLongBits((Double) a) == Double.doubleToRawLongBits((Double) b);
+        }
+        if (a instanceof Integer && b instanceof Integer) {
+            return ((Integer) a).intValue() == ((Integer) b).intValue();
+        }
+        if (a instanceof Long && b instanceof Long) {
+            return ((Long) a).longValue() == ((Long) b).longValue();
+        }
+        if (a instanceof Boolean && b instanceof Boolean) {
+            return ((Boolean) a).booleanValue() == ((Boolean) b).booleanValue();
+        }
+        if (a instanceof Byte && b instanceof Byte) {
+            return ((Byte) a).byteValue() == ((Byte) b).byteValue();
+        }
+        if (a instanceof Short && b instanceof Short) {
+            return ((Short) a).shortValue() == ((Short) b).shortValue();
+        }
+        if (a instanceof Character && b instanceof Character) {
+            return ((Character) a).charValue() == ((Character) b).charValue();
+        }
+        // N-JVM-11: compare non-primitive reference objects strictly by identity under schedLock.
+        return false;
+    }
+
+    private void recordWeakRaceAccessLocked(
+            ThreadState me,
+            Object target,
+            String fieldId,
+            String descriptor,
+            boolean isWrite,
+            String loc
+    ) {
+        if (target == null || fieldId == null) {
+            return;
+        }
+        if (fieldId.startsWith("[") && fieldId.endsWith("]") && target.getClass().isArray()) {
+            try {
+                int index = Integer.parseInt(fieldId.substring(1, fieldId.length() - 1));
+                if (index >= 0 && index < java.lang.reflect.Array.getLength(target)) {
+                    recordFieldAccessLocked(me, target, "array", Integer.toString(index), "", isWrite, loc);
+                }
+            } catch (NumberFormatException ignored) {
+            }
+            return;
+        }
+        int sep = fieldId.lastIndexOf('#');
+        if (sep > 0 && !fieldId.startsWith("vh#")) {
+            recordFieldAccessLocked(
+                    me, target, fieldId.substring(0, sep), fieldId.substring(sep + 1), descriptor, isWrite, loc);
+        } else {
+            recordFieldAccessLocked(me, target, "varhandle", fieldId, descriptor, isWrite, loc);
         }
     }
 
@@ -5460,11 +5637,33 @@ public final class RewindScheduler {
     }
 
     public void onAtomicCheckThenAct(Object target, String methodName, boolean isWrite, boolean isAtomicRmw, String loc) {
+        onAtomicCheckThenAct(target, null, methodName, isWrite, isAtomicRmw, loc);
+    }
+
+    public void onAtomicCheckThenAct(
+            Object target, Object locationArg, String methodName, boolean isWrite, boolean isAtomicRmw, String loc) {
         if (!active || !config.detectCheckThenAct || target == null) {
             return;
         }
         if (liveThreadCount <= 1 && pendingVirtualTimers.get() == 0 && unjoinedExitedThreads == 0 && nextThreadId <= 1) {
             return;
+        }
+        Object keyTarget = target;
+        String fieldId = "atomic";
+        String desc = "";
+        if ((target instanceof AtomicIntegerArray
+                || target instanceof AtomicLongArray
+                || target instanceof AtomicReferenceArray)
+                && locationArg instanceof Integer) {
+            fieldId = "atomic[" + ((Integer) locationArg).intValue() + "]";
+        } else if (isAtomicFieldUpdater(target)) {
+            if (locationArg == null) {
+                return;
+            }
+            RewindHooks.AtomicFieldInfo info = RewindHooks.resolveAtomicFieldUpdater(target);
+            keyTarget = locationArg;
+            fieldId = info != null ? info.fieldId : "updater";
+            desc = info != null ? info.descriptor : "";
         }
         schedLock.lock();
         try {
@@ -5472,17 +5671,25 @@ public final class RewindScheduler {
             if (me == null || me.clinitDepth > 0) return;
             checkAbortedLocked();
             expungeStaleCtaMapsLocked();
-            FieldKey lookup = new FieldKey(target, "atomic", null);
+            FieldKey lookup = new FieldKey(keyTarget, fieldId, desc, null);
             CheckThenActEntry entry = ctaFieldAccesses.get(lookup);
             if (entry == null) {
                 entry = new CheckThenActEntry();
-                ctaFieldAccesses.put(new FieldKey(target, "atomic", ctaFieldQueue), entry);
+                ctaFieldAccesses.put(new FieldKey(keyTarget, fieldId, desc, ctaFieldQueue), entry);
             }
-            String label = target.getClass().getName();
+            String label = isAtomicFieldUpdater(target)
+                    ? fieldId.replace('/', '.')
+                    : (fieldId.startsWith("atomic[") ? (target.getClass().getName() + fieldId.substring(6)) : target.getClass().getName());
             recordCheckThenActLocked(me, entry, label, isWrite, isAtomicRmw, loc);
         } finally {
             schedLock.unlock();
         }
+    }
+
+    private static boolean isAtomicFieldUpdater(Object target) {
+        return target instanceof AtomicIntegerFieldUpdater
+                || target instanceof AtomicLongFieldUpdater
+                || target instanceof AtomicReferenceFieldUpdater;
     }
 
     private void recordFieldCheckThenActLocked(
@@ -5730,6 +5937,10 @@ public final class RewindScheduler {
     }
 
     public void onAtomicAfter(Object target, String methodName, boolean succeeded) {
+        onAtomicAfter(target, null, methodName, succeeded);
+    }
+
+    public void onAtomicAfter(Object target, Object locationArg, String methodName, boolean succeeded) {
         // A2:JMM-03: synchronization edges are needed by the race detector as well as by stale-read injection.
         if (!isActive() || !(config.staleReads || config.detectRaces || config.detectCheckThenAct)
                 || target == null || methodName == null) {
@@ -5741,10 +5952,12 @@ public final class RewindScheduler {
                 || target instanceof java.util.concurrent.atomic.DoubleAccumulator) {
             return;
         }
-        // A2:JMM-05/06: explicit access-mode table (java.lang.invoke.VarHandle / j.u.c.atomic docs).
+        // A2:JMM-05/06 & N-JVM-09: explicit access-mode table (java.lang.invoke.VarHandle / j.u.c.atomic docs).
         // `succeeded` is false only for a CAS / compareAndExchange that did not write.
         boolean doRead;
         boolean doWrite;
+        boolean readIsVolatile;
+        boolean writeIsVolatile;
         boolean pureStore = false;
         if ("getPlain".equals(methodName) || "setPlain".equals(methodName)
                 || "getOpaque".equals(methodName) || "setOpaque".equals(methodName)
@@ -5752,50 +5965,77 @@ public final class RewindScheduler {
                 || "weakCompareAndSet".equals(methodName)) {
             // Plain/opaque modes, and the deprecated Atomic*.weakCompareAndSet (plain semantics): no edge.
             return;
-        } else if ("get".equals(methodName) || "getVolatile".equals(methodName) || "getAcquire".equals(methodName)) {
+        } else if ("get".equals(methodName) || "getVolatile".equals(methodName) || "getAcquire".equals(methodName)
+                || "intValue".equals(methodName) || "longValue".equals(methodName)
+                || "floatValue".equals(methodName) || "doubleValue".equals(methodName)) {
             doRead = true;
             doWrite = false;
+            readIsVolatile = !"getAcquire".equals(methodName);
+            writeIsVolatile = false;
         } else if ("set".equals(methodName) || "setVolatile".equals(methodName)
                 || "lazySet".equals(methodName) || "setRelease".equals(methodName)) {
             doRead = false;
             doWrite = true;
-            pureStore = true;
+            readIsVolatile = false;
+            writeIsVolatile = "set".equals(methodName) || "setVolatile".equals(methodName);
+            pureStore = !writeIsVolatile;
         } else if (methodName.endsWith("Acquire")) {
             // weakCompareAndSetAcquire, compareAndExchangeAcquire, getAndXAcquire: acquire only.
             doRead = true;
             doWrite = false;
+            readIsVolatile = false;
+            writeIsVolatile = false;
         } else if (methodName.endsWith("Release")) {
             // weakCompareAndSetRelease, compareAndExchangeRelease, getAndXRelease: release on success only.
             doRead = false;
             doWrite = succeeded;
+            readIsVolatile = false;
+            writeIsVolatile = false;
         } else if ("compareAndSet".equals(methodName) || "weakCompareAndSetVolatile".equals(methodName)
                 || "compareAndExchange".equals(methodName)) {
             // Volatile read of the witness always; volatile write only when it succeeded.
             doRead = true;
             doWrite = succeeded;
+            readIsVolatile = true;
+            writeIsVolatile = true;
         } else {
             // getAndSet, getAndAdd, incrementAndGet, updateAndGet, accumulateAndGet, getAndBitwise*, ...
             doRead = true;
             doWrite = true;
+            readIsVolatile = true;
+            writeIsVolatile = true;
+        }
+        boolean useVolatileMap = false;
+        Object keyTarget = target;
+        String keyFieldId = "";
+        String keyDesc = "";
+        if ((target instanceof AtomicIntegerArray
+                || target instanceof AtomicLongArray
+                || target instanceof AtomicReferenceArray)
+                && locationArg instanceof Integer) {
+            keyFieldId = "[" + ((Integer) locationArg).intValue() + "]";
+        } else if (isAtomicFieldUpdater(target) && locationArg != null) {
+            useVolatileMap = true;
+            RewindHooks.AtomicFieldInfo info = RewindHooks.resolveAtomicFieldUpdater(target);
+            keyTarget = locationArg;
+            keyFieldId = info != null ? info.fieldId : "updater";
+            keyDesc = info != null ? info.descriptor : "";
         }
         schedLock.lock();
         try {
             ThreadState me = requireManagedThreadLocked();
             if (me == null || me.clinitDepth > 0) return;
-            if (doRead) {
-                long[] prev = atomicHb.get(target);
-                if (prev != null) {
-                    me.hbClock = vcMerge(me.hbClock, prev);
-                }
-            }
-            if (doWrite) {
-                if (pureStore) {
-                    atomicHb.put(target, vcClone(me.hbClock));
-                } else {
-                    long[] prev = atomicHb.get(target);
-                    atomicHb.put(target, prev != null ? vcMerge(vcClone(prev), me.hbClock) : vcClone(me.hbClock));
-                }
-                me.hbClock = vcBump(me.hbClock, me.id);
+            FieldKey lookup = new FieldKey(keyTarget, keyFieldId, keyDesc, null);
+            if (useVolatileMap) {
+                expungeStaleVolatileHbLocked();
+                applyHbOperationLocked(
+                        me, volatileHb, volatileHbQueue, lookup, keyTarget, keyFieldId, keyDesc,
+                        doRead, readIsVolatile, doWrite, writeIsVolatile, pureStore);
+            } else {
+                expungeStaleAtomicHbLocked();
+                applyHbOperationLocked(
+                        me, atomicHb, atomicHbQueue, lookup, keyTarget, keyFieldId, keyDesc,
+                        doRead, readIsVolatile, doWrite, writeIsVolatile, pureStore);
             }
         } finally {
             schedLock.unlock();
@@ -5837,24 +6077,28 @@ public final class RewindScheduler {
         }
         boolean doRead = false;
         boolean doWrite = false;
-        boolean isRmw = false;
+        boolean readIsVolatile = false;
+        boolean writeIsVolatile = false;
+        boolean writeIsPureStore = false;
         if (opName.startsWith("getAndAdd") || opName.startsWith("getAndSet") || opName.startsWith("getAndBitwise")) {
             doRead = !opName.endsWith("Release");
             doWrite = !opName.endsWith("Acquire");
-            isRmw = true;
+            readIsVolatile = doRead && !opName.endsWith("Acquire");
+            writeIsVolatile = doWrite && !opName.endsWith("Release");
         } else if (opName.startsWith("get") && (opName.endsWith("Volatile") || opName.endsWith("Acquire"))) {
             doRead = true;
-            doWrite = false;
+            readIsVolatile = opName.endsWith("Volatile");
         } else if ((opName.startsWith("put") && (opName.endsWith("Volatile") || opName.endsWith("Release")))
                 || opName.startsWith("putOrdered")) {
-            doRead = false;
             doWrite = true;
-            isRmw = false;
+            writeIsVolatile = opName.endsWith("Volatile") && !opName.startsWith("putOrdered");
+            writeIsPureStore = !writeIsVolatile;
         } else if (opName.startsWith("compareAndSwap") || opName.startsWith("compareAndSet")
                 || opName.startsWith("weakCompareAndSet") || opName.startsWith("compareAndExchange")) {
             doRead = !opName.endsWith("Release") && !opName.endsWith("Plain") && !opName.endsWith("Opaque");
             doWrite = succeeded && !opName.endsWith("Acquire") && !opName.endsWith("Plain") && !opName.endsWith("Opaque");
-            isRmw = true;
+            readIsVolatile = doRead && !opName.endsWith("Acquire");
+            writeIsVolatile = doWrite && !opName.endsWith("Release");
         }
         if (!doRead && !doWrite) {
             return;
@@ -5867,22 +6111,9 @@ public final class RewindScheduler {
             String fieldId = "unsafe@" + offset;
             expungeStaleVolatileHbLocked();
             FieldKey lookup = new FieldKey(keyTarget, fieldId, null);
-            if (doRead) {
-                long[] prev = volatileHb.get(lookup);
-                if (prev != null) {
-                    me.hbClock = vcMerge(me.hbClock, prev);
-                }
-            }
-            if (doWrite) {
-                long[] prev = isRmw ? volatileHb.get(lookup) : null;
-                long[] snap = prev != null ? vcMerge(vcClone(prev), me.hbClock) : vcClone(me.hbClock);
-                if (volatileHb.containsKey(lookup)) {
-                    volatileHb.put(lookup, snap);
-                } else {
-                    volatileHb.put(new FieldKey(keyTarget, fieldId, volatileHbQueue), snap);
-                }
-                me.hbClock = vcBump(me.hbClock, me.id);
-            }
+            applyHbOperationLocked(
+                    me, volatileHb, volatileHbQueue, lookup, keyTarget, fieldId, "",
+                    doRead, readIsVolatile, doWrite, writeIsVolatile, writeIsPureStore);
         } finally {
             schedLock.unlock();
         }

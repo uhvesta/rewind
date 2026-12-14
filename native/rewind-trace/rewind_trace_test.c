@@ -85,6 +85,202 @@ static bool trace_file_contains_path(const char *file_path,
     return found;
 }
 
+#if defined(__APPLE__)
+#define TEST_CLOSE(fd) rewind_close(fd)
+#define TEST_DUP2(oldfd, newfd) rewind_dup2(oldfd, newfd)
+#else
+#define TEST_CLOSE(fd) close(fd)
+#define TEST_DUP2(oldfd, newfd) dup2(oldfd, newfd)
+#endif
+
+static void reset_trace_state_for_test(void) {
+    int old_tfd = atomic_exchange_explicit(&g_trace_fd, -1, memory_order_acq_rel);
+    if (old_tfd >= 0) {
+        (void)rewind_raw_close(old_tfd);
+    }
+    int old_hfd = atomic_exchange_explicit(&g_trace_header_fd, -1, memory_order_acq_rel);
+    if (old_hfd >= 0) {
+        (void)rewind_raw_close(old_hfd);
+    }
+    g_shm_ring = NULL;
+    g_shm_slot_mask = 0u;
+    atomic_store_explicit(&g_trace_fd_writers, 0u, memory_order_relaxed);
+    t_trace_fd_writer_depth = 0u;
+    t_in_hook = 0;
+    atomic_store_explicit(&g_trace_sink_error, false, memory_order_release);
+    atomic_store_explicit(&g_file_sink_configured, false, memory_order_release);
+    g_dropped_during_fd_swap = false;
+    g_trace_file_path[0] = '\0';
+    atomic_store_explicit(&g_file_seq, 0u, memory_order_relaxed);
+    for (uint32_t i = 0; i < REWIND_DEDUP_SIZE; i++) {
+        atomic_store_explicit(&g_dedup_table[i], 0u, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_init_state, 0, memory_order_release);
+}
+
+static void test_file_sink_invalidation_after_rename_and_unlink(const char *tmp_dir) {
+    /* A. Rename trace file before close(sink_fd): original inode must still be marked INCOMPLETE. */
+    reset_trace_state_for_test();
+    char rename_base[4096];
+    int n = snprintf(rename_base, sizeof(rename_base), "%s/rename_trace.rwtr", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(rename_base));
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, rename_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    CHECK(rewind_trace_sink_ready());
+    rewind_trace_emit(REWIND_TRACE_OP_OPEN, "/tmp/before_rename.txt");
+    int sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    int hdr_fd = atomic_load_explicit(&g_trace_header_fd, memory_order_acquire);
+    CHECK(sink_fd >= 0);
+    CHECK(hdr_fd >= 0);
+    CHECK(sink_fd != hdr_fd);
+
+    char renamed_path[4096];
+    n = snprintf(renamed_path, sizeof(renamed_path), "%s/renamed_trace.rwtr", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(renamed_path));
+    CHECK(rename(g_trace_file_path, renamed_path) == 0);
+
+    CHECK(TEST_CLOSE(sink_fd) == 0);
+    CHECK(!rewind_trace_sink_ready());
+    CHECK(atomic_load_explicit(&g_trace_header_fd, memory_order_acquire) == -1);
+
+    uint32_t hdr_flags = 0u;
+    CHECK(trace_file_contains_path(renamed_path, "/tmp/before_rename.txt", &hdr_flags));
+    CHECK((hdr_flags & REWIND_TRACE_HDR_FLAG_INCOMPLETE) != 0u);
+    CHECK(unlink(renamed_path) == 0);
+
+    /* B. Unlink trace file + failed dup2 + close(header_fd) relocation + close(sink_fd). */
+    reset_trace_state_for_test();
+    char unlink_base[4096];
+    n = snprintf(unlink_base, sizeof(unlink_base), "%s/unlink_trace.rwtr", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(unlink_base));
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, unlink_base, 1) == 0);
+
+    CHECK(rewind_trace_sink_ready());
+    rewind_trace_emit(REWIND_TRACE_OP_OPEN, "/tmp/before_unlink.txt");
+    sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    hdr_fd = atomic_load_explicit(&g_trace_header_fd, memory_order_acquire);
+    CHECK(sink_fd >= 0 && hdr_fd >= 0);
+
+    int ro_fd = rewind_raw_open(g_trace_file_path, O_RDONLY, 0);
+    CHECK(ro_fd >= 0);
+    CHECK(unlink(g_trace_file_path) == 0);
+
+    /* Failed dup2(-1, hdr_fd) must leave header_fd intact and trace still active. */
+    CHECK(TEST_DUP2(-1, hdr_fd) == -1);
+    CHECK(atomic_load_explicit(&g_trace_header_fd, memory_order_acquire) == hdr_fd);
+    CHECK(rewind_trace_sink_ready());
+
+    /* Closing hdr_fd must relocate g_trace_header_fd without disabling the sink. */
+    CHECK(TEST_CLOSE(hdr_fd) == 0);
+    int relocated_hfd = atomic_load_explicit(&g_trace_header_fd, memory_order_acquire);
+    CHECK(relocated_hfd >= 0 && relocated_hfd != hdr_fd);
+    CHECK(rewind_trace_sink_ready());
+
+    RewindTraceRingHeader hdr;
+    CHECK(rewind_pread_exact(ro_fd, &hdr, sizeof(hdr), 0));
+    CHECK(hdr.flags == 0u);
+
+    /* Closing sink_fd must mark the unlinked inode INCOMPLETE via the relocated header fd. */
+    CHECK(TEST_CLOSE(sink_fd) == 0);
+    CHECK(!rewind_trace_sink_ready());
+    CHECK(atomic_load_explicit(&g_trace_header_fd, memory_order_acquire) == -1);
+    CHECK(rewind_pread_exact(ro_fd, &hdr, sizeof(hdr), 0));
+    CHECK((hdr.flags & REWIND_TRACE_HDR_FLAG_INCOMPLETE) != 0u);
+    (void)rewind_raw_close(ro_fd);
+
+    /* C. Sink error after unlink must set INCOMPLETE | SINK_ERROR on original inode. */
+    reset_trace_state_for_test();
+    char err_base[4096];
+    n = snprintf(err_base, sizeof(err_base), "%s/err_trace.rwtr", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(err_base));
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, err_base, 1) == 0);
+
+    CHECK(rewind_trace_sink_ready());
+    ro_fd = rewind_raw_open(g_trace_file_path, O_RDONLY, 0);
+    CHECK(ro_fd >= 0);
+    CHECK(unlink(g_trace_file_path) == 0);
+
+    rewind_lock_trace_fd();
+    rewind_mark_file_sink_error_locked();
+    rewind_unlock_trace_fd();
+
+    CHECK(!rewind_trace_sink_ready());
+    CHECK(rewind_pread_exact(ro_fd, &hdr, sizeof(hdr), 0));
+    CHECK((hdr.flags & (REWIND_TRACE_HDR_FLAG_INCOMPLETE |
+                        REWIND_TRACE_HDR_FLAG_SINK_ERROR)) ==
+          (REWIND_TRACE_HDR_FLAG_INCOMPLETE | REWIND_TRACE_HDR_FLAG_SINK_ERROR));
+    (void)rewind_raw_close(ro_fd);
+}
+
+static void test_shm_acquire_slots_exact_full_ring(void) {
+    struct {
+        RewindTraceRingHeader hdr;
+        RewindTraceSlot slots[REWIND_TRACE_MIN_SLOTS];
+    } ring;
+
+    /* 1. Single-slot reservation when ring becomes exactly full (cur_head - base == slot_count). */
+    memset(&ring, 0, sizeof(ring));
+    memcpy(ring.hdr.magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN);
+    ring.hdr.version = REWIND_TRACE_VERSION;
+    ring.hdr.slot_size = REWIND_TRACE_SLOT_SIZE;
+    ring.hdr.slot_count = REWIND_TRACE_MIN_SLOTS;
+    atomic_store_explicit(&ring.hdr.head, (uint64_t)REWIND_TRACE_MIN_SLOTS,
+                          memory_order_relaxed);
+    CHECK(rewind_shm_acquire_slots(&ring.hdr, ring.slots,
+                                   REWIND_TRACE_MIN_SLOTS - 1u, 0u, 1u));
+    CHECK(atomic_load_explicit(&ring.slots[0].flags, memory_order_relaxed) ==
+          REWIND_TRACE_FLAG_IN_PROGRESS);
+
+    /* 2. Multi-slot reservation when ring becomes exactly full (cur_head - base == slot_count). */
+    memset(&ring, 0, sizeof(ring));
+    ring.hdr.slot_count = REWIND_TRACE_MIN_SLOTS;
+    atomic_store_explicit(&ring.hdr.head, (uint64_t)REWIND_TRACE_MIN_SLOTS + 2u,
+                          memory_order_relaxed);
+    CHECK(rewind_shm_acquire_slots(&ring.hdr, ring.slots,
+                                   REWIND_TRACE_MIN_SLOTS - 1u, 2u, 3u));
+    for (size_t i = 2u; i < 5u; i++) {
+        CHECK(atomic_load_explicit(&ring.slots[i].flags, memory_order_relaxed) ==
+              REWIND_TRACE_FLAG_IN_PROGRESS);
+    }
+
+    /* 3. Over-wrapped reservation (cur_head - base == slot_count + 1) must still fail cleanly. */
+    memset(&ring, 0, sizeof(ring));
+    ring.hdr.slot_count = REWIND_TRACE_MIN_SLOTS;
+    ring.hdr.flags = 0u;
+    atomic_store_explicit(&ring.slots[10].flags, 0u, memory_order_relaxed);
+    atomic_store_explicit(&ring.hdr.head, (uint64_t)REWIND_TRACE_MIN_SLOTS + 11u,
+                          memory_order_relaxed);
+    CHECK(!rewind_shm_acquire_slots(&ring.hdr, ring.slots,
+                                    REWIND_TRACE_MIN_SLOTS - 1u, 10u, 1u));
+    CHECK(atomic_load_explicit(&ring.slots[10].flags, memory_order_relaxed) == 0u);
+
+    /* 4. End-to-end emission filling all 64 slots of an SHM ring must drop 0 events. */
+    reset_trace_state_for_test();
+    memset(&ring, 0, sizeof(ring));
+    memcpy(ring.hdr.magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN);
+    ring.hdr.version = REWIND_TRACE_VERSION;
+    ring.hdr.slot_size = REWIND_TRACE_SLOT_SIZE;
+    ring.hdr.slot_count = REWIND_TRACE_MIN_SLOTS;
+    g_shm_ring = &ring.hdr;
+    g_shm_slot_mask = REWIND_TRACE_MIN_SLOTS - 1u;
+    atomic_store_explicit(&g_init_state, 1, memory_order_release);
+
+    for (uint32_t i = 0; i < REWIND_TRACE_MIN_SLOTS; i++) {
+        char p[64];
+        int pn = snprintf(p, sizeof(p), "/tmp/shm_full_%02u.txt", i);
+        CHECK(pn > 0 && (size_t)pn < sizeof(p));
+        rewind_trace_emit_resolved(REWIND_TRACE_OP_OPEN, p);
+    }
+    CHECK(atomic_load_explicit(&ring.hdr.head, memory_order_relaxed) ==
+          REWIND_TRACE_MIN_SLOTS);
+    CHECK(atomic_load_explicit(&ring.hdr.written, memory_order_relaxed) ==
+          REWIND_TRACE_MIN_SLOTS);
+    CHECK(atomic_load_explicit(&ring.hdr.dropped, memory_order_relaxed) == 0u);
+    g_shm_ring = NULL;
+    g_shm_slot_mask = 0u;
+}
+
 int main(void) {
     char tmp_dir[] = "/tmp/rewind-trace-test.XXXXXX";
     CHECK(mkdtemp(tmp_dir) != NULL);
@@ -170,6 +366,10 @@ int main(void) {
     CHECK((hdr_flags & REWIND_TRACE_HDR_FLAG_INCOMPLETE) != 0u);
 
     unlink(g_trace_file_path);
+
+    test_file_sink_invalidation_after_rename_and_unlink(tmp_dir);
+    test_shm_acquire_slots_exact_full_ring();
+
     rmdir(tmp_dir);
     printf("PASS: rewind_trace_test\n");
     return 0;

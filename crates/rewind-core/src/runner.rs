@@ -2083,6 +2083,7 @@ pub(crate) struct PreparedRun {
 /// Check `ResultCache` for a matching deterministic pass before launching a worker.
 ///
 /// `launch_fingerprint` is `WorkerAdapter::launch_fingerprint(req)` of the adapter that would run it.
+#[cfg(test)]
 pub(crate) fn check_result_cache(
     store: &RunStore,
     req: &RunRequest,
@@ -2096,6 +2097,24 @@ pub(crate) fn check_result_cache(
     )
 }
 
+pub(crate) fn check_warm_result_cache(
+    store: &RunStore,
+    req: &RunRequest,
+    launch_fingerprint: &str,
+    allocated_range: Option<PortRange>,
+) -> Result<(Option<(ResultCache, String)>, Option<SingleRunOutcome>)> {
+    let effective_port_range = resolve_effective_port_range(req, allocated_range)?;
+    check_result_cache_with_policy_range_and_mode(
+        store,
+        req,
+        launch_fingerprint,
+        &RecordedLaunchPolicy::default(),
+        effective_port_range,
+        true,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn check_result_cache_with_policy(
     store: &RunStore,
     req: &RunRequest,
@@ -2198,11 +2217,30 @@ pub(crate) fn check_result_cache_with_policy_and_range(
     launch_policy: &RecordedLaunchPolicy,
     effective_port_range: Option<PortRange>,
 ) -> Result<(Option<(ResultCache, String)>, Option<SingleRunOutcome>)> {
+    check_result_cache_with_policy_range_and_mode(
+        store,
+        req,
+        launch_fingerprint,
+        launch_policy,
+        effective_port_range,
+        false,
+    )
+}
+
+fn check_result_cache_with_policy_range_and_mode(
+    store: &RunStore,
+    req: &RunRequest,
+    launch_fingerprint: &str,
+    launch_policy: &RecordedLaunchPolicy,
+    effective_port_range: Option<PortRange>,
+    warm_pool: bool,
+) -> Result<(Option<(ResultCache, String)>, Option<SingleRunOutcome>)> {
     if req.mode != RunMode::Check
         || req.debug
         || req.no_cache
         || req.port_isolation
         || is_no_cache_env()
+        || crate::hash::is_uncacheable_inputs_hash(&req.inputs_hash)
         || req.forced_step.is_some()
         || req.forced_tid.is_some()
         || req.record_branch_points
@@ -2244,6 +2282,7 @@ pub(crate) fn check_result_cache_with_policy_and_range(
         first_concurrent_step: req.first_concurrent_step,
         last_concurrent_step: req.last_concurrent_step,
         pass_fast: req.pass_fast,
+        warm_pool,
         unmanaged_block_ms: req.unmanaged_block_ms,
         wall_timeout_ms: effective_wall_timeout_ms(req.wall_timeout_ms),
         port_isolation: req.port_isolation,
@@ -10693,5 +10732,48 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
             hit.record.command
         );
         assert!(hit.record.command.iter().all(|a| !is_rewind_argfile_token(a)));
+    }
+
+    #[test]
+    fn execute_single_run_bypasses_result_cache_when_inputs_hash_is_uncacheable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _no_cache_guard = lock_clear_no_cache();
+
+        struct CountingAdapter {
+            calls: AtomicUsize,
+        }
+        impl WorkerAdapter for CountingAdapter {
+            fn build_command(
+                &self,
+                _: &RunRequest,
+                _: &Path,
+                _: &Path,
+            ) -> Result<WorkerCommand> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let script = cache_test_script(Some(CACHE_TEST_EVENTS), true, CACHE_TEST_RESULT);
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = CountingAdapter {
+            calls: AtomicUsize::new(0),
+        };
+        let mut req = test_req(RunMode::Check, 1);
+        req.no_cache = false;
+        req.inputs_hash = format!("{}sha256:broken_link", crate::hash::UNCACHEABLE_INPUTS_HASH_PREFIX);
+
+        let r1 = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        let r2 = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!r1.cache_hit);
+        assert!(!r2.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
     }
 }

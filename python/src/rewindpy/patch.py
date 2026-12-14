@@ -7785,7 +7785,11 @@ def install_patches(
     os.scandir = _patched_scandir  # type: ignore[assignment]
     glob.glob = _patched_glob_glob  # type: ignore[assignment]
     glob.iglob = _patched_glob_iglob  # type: ignore[assignment]
-    if _orig._glob_StringGlobber is not None and _orig.orig_glob_StringGlobber_scandir is not None:
+    if (
+        _orig._glob_StringGlobber is not None
+        and _orig.orig_glob_StringGlobber_scandir is not None
+        and _orig.orig_glob_StringGlobber_scandir is _orig.orig_scandir
+    ):
         _orig._glob_StringGlobber.scandir = staticmethod(_patched_scandir)
     pathlib.Path.iterdir = _patched_Path_iterdir  # type: ignore[method-assign]
     pathlib.Path.glob = _patched_Path_glob  # type: ignore[method-assign]
@@ -8046,7 +8050,11 @@ def uninstall_patches() -> None:
     os.scandir = _orig.orig_scandir  # type: ignore[assignment]
     glob.glob = _orig.orig_glob_glob  # type: ignore[assignment]
     glob.iglob = _orig.orig_glob_iglob  # type: ignore[assignment]
-    if _orig._glob_StringGlobber is not None and _orig.orig_glob_StringGlobber_scandir is not None:
+    if (
+        _orig._glob_StringGlobber is not None
+        and _orig.orig_glob_StringGlobber_scandir is not None
+        and _orig.orig_glob_StringGlobber_scandir is _orig.orig_scandir
+    ):
         _orig._glob_StringGlobber.scandir = staticmethod(_orig.orig_glob_StringGlobber_scandir)
     pathlib.Path.iterdir = _orig.orig_Path_iterdir  # type: ignore[method-assign]
     pathlib.Path.glob = _orig.orig_Path_glob  # type: ignore[method-assign]
