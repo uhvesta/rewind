@@ -13,7 +13,6 @@
     "jvm",
     "gradle",
     "python",
-    "uv",
-    "mcp"
+    "uv"
   ]
 }

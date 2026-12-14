@@ -15,12 +15,11 @@
     "gradle",
     "python",
     "uv",
-    "pytest",
-    "mcp"
+    "pytest"
   ],
   "suggestedPrompts": [
-    "Reproduce this flaky test with rewind_check and pinpoint its decidingStep with rewind_where.",
-    "Check this multi-project Gradle build across 10 task-order seeds using rewind_gradle_check_build.",
+    "Reproduce this flaky test with rewind check and pinpoint its decidingStep with rewind where.",
+    "Check this multi-project Gradle build across 10 task-order seeds using rewind check-build.",
     "Verify my concurrency fix across 200 PCT seeds and confirm exact SHA-256 eventHash replay."
   ]
 }

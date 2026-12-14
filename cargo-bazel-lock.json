@@ -1,5 +1,5 @@
 {
-  "checksum": "8f6b7c4bebb1b966cbb0b8c11e1eb72d6b0ad0f065e8c8e87922b4256658c269",
+  "checksum": "961dbf8400f5ee71d5b281a8f8c1be53737bd536530b6f1be8f3bdde5a809829",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -2601,43 +2601,6 @@
       ],
       "version": "0.1.0"
     },
-    "rewind-mcp 0.1.0": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "anyhow 1.0.105",
-            "target": "anyhow"
-          },
-          {
-            "id": "hex 0.4.3",
-            "target": "hex"
-          },
-          {
-            "id": "serde 1.0.229",
-            "target": "serde"
-          },
-          {
-            "id": "serde_json 1.0.157",
-            "target": "serde_json"
-          },
-          {
-            "id": "sha2 0.10.9",
-            "target": "sha2"
-          }
-        ],
-        "deps_dev": [
-          {
-            "id": "tempfile 3.27.0",
-            "target": "tempfile"
-          }
-        ],
-        "edition": "2021"
-      },
-      "name": "rewind-mcp",
-      "repository": null,
-      "targets": [],
-      "version": "0.1.0"
-    },
     "rewindjvm-cli 0.1.0": {
       "build_script_attrs": {},
       "common_attrs": {
@@ -4572,7 +4535,6 @@
     "rewind-cli 0.1.0": "crates/rewind-cli",
     "rewind-cli-common 0.1.0": "crates/rewind-cli-common",
     "rewind-core 0.1.0": "crates/rewind-core",
-    "rewind-mcp 0.1.0": "crates/rewind-mcp",
     "rewindjvm-cli 0.1.0": "crates/rewindjvm-cli",
     "rewindpy-cli 0.1.0": "crates/rewindpy-cli"
   }

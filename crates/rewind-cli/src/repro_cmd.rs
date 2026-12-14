@@ -1897,7 +1897,7 @@ mod tests {
         assert_eq!(trusting.resolve_java_exe(&raw_plan).unwrap(), evil);
         assert!(!marker.exists());
 
-        // --trust-capsule flag parses; MCP never forwards it (see rewind-mcp tests).
+        // --trust-capsule and related override flags parse cleanly.
         use clap::Parser;
         #[derive(Parser)]
         struct Wrap {

@@ -54,7 +54,6 @@ if [[ "$BUILD_MODE" == "bazel" ]]; then
   echo "  - $REPO_ROOT/bazel-bin/crates/rewind-cli/rewind"
   echo "  - $REPO_ROOT/bazel-bin/crates/rewindjvm-cli/rewindjvm"
   echo "  - $REPO_ROOT/bazel-bin/crates/rewindpy-cli/rewindpy"
-  echo "  - $REPO_ROOT/bazel-bin/crates/rewind-mcp/rewind-mcp"
   echo "  - $REPO_ROOT/bazel-bin/java/rewind-agent/build/libs/rewind-agent-all.jar"
   echo "  - $REPO_ROOT/bazel-bin/java/rewind-gradle-plugin/build/libs/rewind-gradle-plugin-0.1.0.jar"
   echo "  - $REPO_ROOT/bazel-bin/java/rewind-diagnose-plugin/build/libs/rewind-diagnose-plugin-0.1.0.jar"
@@ -112,7 +111,7 @@ export REWIND_EMBED_DIAGNOSE_PLUGIN_JAR="$DIAGNOSE_PLUGIN_JAR"
 echo "==> Building Rust workspace (release) with embedded JVM JARs..."
 (cd "$REPO_ROOT" && cargo build --release --workspace)
 
-for bin_name in rewind rewindjvm rewindpy rewind-mcp; do
+for bin_name in rewind rewindjvm rewindpy; do
   if [[ ! -x "$REPO_ROOT/target/release/$bin_name" ]]; then
     echo "Error: missing built binary at $REPO_ROOT/target/release/$bin_name" >&2
     exit 1
@@ -123,7 +122,6 @@ echo "==> Build artifacts ready:"
 echo "  - $REPO_ROOT/target/release/rewind"
 echo "  - $REPO_ROOT/target/release/rewindjvm"
 echo "  - $REPO_ROOT/target/release/rewindpy"
-echo "  - $REPO_ROOT/target/release/rewind-mcp"
 echo "  - $AGENT_JAR"
 echo "  - $GRADLE_PLUGIN_JAR"
 echo "  - $DIAGNOSE_PLUGIN_JAR"

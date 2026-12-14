@@ -48,7 +48,7 @@ pub struct GradleCheckBuildParams {
 /// How check-build provides the task-order plugin and treats stale outputs. The default injects
 /// the rewind init script found by [`resolve_rewind_gradle_init_script`] when the build does not
 /// apply `dev.rewind.jvm`, and cleans outputs left by earlier seeds. Deserializes from the same
-/// arguments object as [`GradleCheckBuildParams`] (MCP).
+/// arguments object as [`GradleCheckBuildParams`].
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct CheckBuildOptions {
     /// Explicit rewind init script (`rewind-init.gradle.kts`) injected with `-I` so the build
@@ -775,7 +775,7 @@ fn not_verified_diagnosis(
     let head = format!(
         "No task-order permutation was verified: {passed}/{total_seeds} seeds passed and {failed} failed, but no seed wrote build/reports/rewind/task-order.txt (unique_task_orders=0)."
     );
-    let how = "Supply the plugin with `--init-script <rewind-init.gradle.kts>` (MCP: `init_script`), install one with `rewind install-gradle --dir <dir>` and pass `<dir>/gradle/rewind-init.gradle.kts`, or apply the `dev.rewind.jvm` plugin in the build.";
+    let how = "Supply the plugin with `--init-script <rewind-init.gradle.kts>`, install one with `rewind install-gradle --dir <dir>` and pass `<dir>/gradle/rewind-init.gradle.kts`, or apply the `dev.rewind.jvm` plugin in the build.";
     match provision {
         PluginProvision::Build => format!(
             "{head} The build applies dev.rewind.jvm, yet it recorded no task: check that the requested tasks actually executed and that the applied plugin version honours -Prewind.taskOrderSeed."

@@ -518,19 +518,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rewind-mcp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "hex",
- "rewind-core",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
 name = "rewindjvm-cli"
 version = "0.1.0"
 dependencies = [

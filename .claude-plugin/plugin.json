@@ -13,12 +13,10 @@
     "jvm",
     "gradle",
     "python",
-    "uv",
-    "mcp"
+    "uv"
   ],
   "skills": [
     "./skills/rewind-debug",
     "./skills/rewind-gradle-build"
-  ],
-  "mcpServers": "./.mcp.json"
+  ]
 }

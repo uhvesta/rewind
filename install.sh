@@ -6,7 +6,7 @@ REWIND_HOME="${REWIND_HOME:-$HOME/.rewind}"
 BIN_DIR="${REWIND_BIN_DIR:-$HOME/.local/bin}"
 PROFILE="${REWIND_INSTALL_PROFILE:-release}"
 GRADLE_MAX_WORKERS="${REWIND_GRADLE_MAX_WORKERS:-2}"
-BINS="rewind rewindjvm rewindpy rewind-mcp"
+BINS="rewind rewindjvm rewindpy"
 INSTALL_PLUGINS=false
 TMP_DIR=""
 WARNINGS=0
@@ -19,7 +19,7 @@ for arg in "$@"; do
 Usage: install.sh [--with-plugins]
 
 Builds and installs, from one source checkout:
-  REWIND_BIN_DIR/  rewind, rewindjvm, rewindpy, rewind-mcp
+  REWIND_BIN_DIR/  rewind, rewindjvm, rewindpy
   REWIND_HOME/lib/     rewind-agent-all.jar, rewind-gradle-plugin.jar,
                        rewind-diagnose-plugin.jar                 (needs java)
   REWIND_HOME/gradle/  rewind-init.gradle.kts, rewind-diagnose-init.gradle.kts,
@@ -206,7 +206,7 @@ else
   warn "java not found on PATH: the JVM agent, Gradle plugin and init scripts are NOT installed and the binaries embed no jars (Python-only install)."
 fi
 
-# 2. All four binaries from the same checkout, with the locked dependency graph.
+# 2. All three binaries from the same checkout, with the locked dependency graph.
 echo "Building Rust CLIs ($BINS, profile=$PROFILE)..."
 CARGO_BIN_ARGS=""
 for bin in $BINS; do
@@ -317,7 +317,7 @@ cat <<EOF
 
 Rewind installed (profile=$PROFILE, source=$SRC_DIR)
 
-  Binaries:      $BIN_DIR/{rewind,rewindjvm,rewindpy,rewind-mcp}
+  Binaries:      $BIN_DIR/{rewind,rewindjvm,rewindpy}
 $JVM_SUMMARY
   Python:        $REWIND_HOME/python/src/rewindpy
 

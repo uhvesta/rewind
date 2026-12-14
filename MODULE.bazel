@@ -62,7 +62,6 @@ crate.from_cargo(
         "//crates/rewind-cli-common:Cargo.toml",
         "//crates/rewindjvm-cli:Cargo.toml",
         "//crates/rewindpy-cli:Cargo.toml",
-        "//crates/rewind-mcp:Cargo.toml",
         "//crates/rewind-cli:Cargo.toml",
     ],
     # rules_rust matches crate selects on OS and CPU only, so the gnu triples

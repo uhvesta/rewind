@@ -294,7 +294,7 @@ impl CapsuleTrustPolicy {
 
     /// True when `entry` (relative paths resolve against the workspace) canonically lies inside
     /// the workspace, a `--trust-root`, a dependency cache, or a local JDK home. Used by callers
-    /// that must confine classpath/agent paths chosen by an automated client (MCP).
+    /// that must confine classpath/agent paths chosen by an automated caller.
     pub fn is_trusted_classpath_entry(&self, entry: &Path) -> bool {
         let p = if entry.is_absolute() {
             entry.to_path_buf()

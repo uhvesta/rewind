@@ -16,18 +16,14 @@ pub const SKILL_REWIND_BOUNDARY: &str =
 
 pub const ANTIGRAVITY_PLUGIN_JSON: &str =
     include_str!("../../../.agents/plugins/rewind/plugin.json");
-pub const ANTIGRAVITY_MCP_CONFIG: &str =
-    include_str!("../../../.agents/plugins/rewind/mcp_config.json");
 pub const ANTIGRAVITY_RULES_MD: &str =
     include_str!("../../../.agents/plugins/rewind/rules/AGENTS.md");
 
 pub const COPILOT_PLUGIN_JSON: &str = include_str!("../../../plugins/copilot/plugin.json");
-pub const COPILOT_MCP_JSON: &str = include_str!("../../../plugins/copilot/mcp.json");
 pub const COPILOT_AGENT_MD: &str =
     include_str!("../../../plugins/copilot/com.github.copilot/agents/rewind.agent.md");
 
 pub const CLAUDE_PLUGIN_JSON: &str = include_str!("../../../.claude-plugin/plugin.json");
-pub const CLAUDE_MCP_JSON: &str = include_str!("../../../.mcp.json");
 pub const CLAUDE_MD: &str = include_str!("../../../CLAUDE.md");
 
 pub const GRADLE_INIT_KTS: &str =
@@ -367,12 +363,10 @@ pub fn planned_plugin_files(
         match host {
             "antigravity" => {
                 files.push((root.join("plugin.json"), ANTIGRAVITY_PLUGIN_JSON));
-                files.push((root.join("mcp_config.json"), ANTIGRAVITY_MCP_CONFIG));
                 files.push((root.join("rules/AGENTS.md"), ANTIGRAVITY_RULES_MD));
             }
             "copilot" => {
                 files.push((root.join("plugin.json"), COPILOT_PLUGIN_JSON));
-                files.push((root.join("mcp.json"), COPILOT_MCP_JSON));
                 files.push((
                     root.join("com.github.copilot/agents/rewind.agent.md"),
                     COPILOT_AGENT_MD,
@@ -380,7 +374,6 @@ pub fn planned_plugin_files(
             }
             "claude" => {
                 files.push((root.join(".claude-plugin/plugin.json"), CLAUDE_PLUGIN_JSON));
-                files.push((root.join(".mcp.json"), CLAUDE_MCP_JSON));
                 files.push((root.join("CLAUDE.md"), CLAUDE_MD));
             }
             _ => {}
@@ -1529,10 +1522,6 @@ mod tests {
             ANTIGRAVITY_PLUGIN_JSON
         );
         assert_eq!(
-            fs::read_to_string(home.join(".gemini/config/plugins/rewind/mcp_config.json")).unwrap(),
-            ANTIGRAVITY_MCP_CONFIG
-        );
-        assert_eq!(
             fs::read_to_string(home.join(".gemini/config/plugins/rewind/rules/AGENTS.md")).unwrap(),
             ANTIGRAVITY_RULES_MD
         );
@@ -1569,10 +1558,6 @@ mod tests {
         assert_eq!(
             fs::read_to_string(home.join(".copilot/installed-plugins/rewind/plugin.json")).unwrap(),
             COPILOT_PLUGIN_JSON
-        );
-        assert_eq!(
-            fs::read_to_string(home.join(".copilot/installed-plugins/rewind/mcp.json")).unwrap(),
-            COPILOT_MCP_JSON
         );
         assert_eq!(
             fs::read_to_string(
@@ -1615,10 +1600,6 @@ mod tests {
             fs::read_to_string(home.join(".claude/plugins/rewind/.claude-plugin/plugin.json"))
                 .unwrap(),
             CLAUDE_PLUGIN_JSON
-        );
-        assert_eq!(
-            fs::read_to_string(home.join(".claude/plugins/rewind/.mcp.json")).unwrap(),
-            CLAUDE_MCP_JSON
         );
         assert_eq!(
             fs::read_to_string(home.join(".claude/plugins/rewind/CLAUDE.md")).unwrap(),

@@ -175,11 +175,11 @@ rewind verify-ic --dir . -- classes testClasses
 
 ## 5. Install the CLIs & Gradle Init Script
 
-**One-liner** (needs `cargo`; `java` 17+ for the JVM/Gradle parts). It builds the JVM jars first, then all four binaries with `cargo build --locked --release` from the same checkout, and installs:
+**One-liner** (needs `cargo`; `java` 17+ for the JVM/Gradle parts). It builds the JVM jars first, then all three binaries with `cargo build --locked --release` from the same checkout, and installs:
 
 | Where | What |
 | --- | --- |
-| `~/.local/bin/` (`REWIND_BIN_DIR`) | `rewind`, `rewindjvm`, `rewindpy`, `rewind-mcp` |
+| `~/.local/bin/` (`REWIND_BIN_DIR`) | `rewind`, `rewindjvm`, `rewindpy` |
 | `~/.rewind/lib/` (`REWIND_HOME`) | `rewind-agent-all.jar`, `rewind-gradle-plugin.jar`, `rewind-diagnose-plugin.jar` |
 | `~/.rewind/gradle/` | `rewind-init.gradle.kts`, `rewind-diagnose-init.gradle.kts`, `rewind-profile-init.gradle.kts` (the same set `rewind install-gradle` writes) |
 | `~/.rewind/python/src/` | the `rewindpy` runtime, used when the target interpreter cannot import `rewindpy` itself |
@@ -199,21 +199,21 @@ Or install the unified Rust CLI (or individual binaries) with Cargo. Binaries bu
 ```bash
 cargo install --git https://github.com/uhvesta/rewind.git rewind-cli
 # Or install individual binaries:
-cargo install --git https://github.com/uhvesta/rewind.git rewind-cli rewindjvm-cli rewindpy-cli rewind-mcp
+cargo install --git https://github.com/uhvesta/rewind.git rewind-cli rewindjvm-cli rewindpy-cli
 ```
 
 ---
 
 ## 6. Install the Agent Plugins
 
-From an interactive human terminal, run `rewind install-skills` (alias `rewind install-plugin`) to install the full Rewind plugin bundle (MCP config, rules/agent, and skills) for Antigravity, GitHub Copilot CLI, and Claude Code:
+From an interactive human terminal, run `rewind install-skills` (alias `rewind install-plugin`) to install the full Rewind plugin bundle (rules/agent and skills) for Antigravity, GitHub Copilot CLI, and Claude Code:
 
 ```bash
 rewind install-skills                # Interactive terminal prompt (supports --target all|copilot|claude|antigravity)
 rewind uninstall-plugin              # Cleanly removes only Rewind plugin directories
 ```
 
-Or with `rewind-mcp`, `rewindjvm`, and `rewindpy` on your `PATH`, install via each CLI's marketplace:
+Or with `rewind`, `rewindjvm`, and `rewindpy` on your `PATH`, install via each CLI's marketplace:
 
 **Claude Code:**
 ```bash
@@ -300,7 +300,7 @@ Then run:
 ./gradlew rewindCheckBuild -Prewind.buildTasks=:app:taskA,:app:taskB -Prewind.seeds=10  # Find flaky task-order dependencies
 ```
 
-For zero-overhead failure capture on every Gradle build, apply `id("dev.rewind.diagnose")` (writes `build/reports/rewind/failure-report.json` on failure); call the `rewind_gradle_diagnose` MCP tool first to triage either `failure-report.json` or plain JUnit `TEST-*.xml` into `rewind_check` / `rewind_gradle_check_build` next actions.
+For zero-overhead failure capture on every Gradle build, apply `id("dev.rewind.diagnose")` (writes `build/reports/rewind/failure-report.json` on failure); run `rewind diagnose --dir .` first to triage either `failure-report.json` or plain JUnit `TEST-*.xml` into `rewind check` / `rewind check-build` next actions.
 
 ### Add to a `uv` / Python Project (CPython 3.12+ with GIL)
 
@@ -374,7 +374,7 @@ Every layer is independently usable and communicates through stable, versioned c
 | **0. Failure Capture** | `dev.rewind.diagnose` (`java/rewind-diagnose-plugin`, 36 KB) | Nothing (0% pass overhead) | `build/reports/rewind/failure-report.json` (`rewind-diagnose/v1`) |
 | **1. Runtime & CLI** | `rewind-core`, `rewindjvm`, `rewindpy`, `rewind-agent-all.jar`, `rewindpy.RewindSession` | Nothing (works with Make, Maven, Bazel, Gradle, Poetry, raw scripts) | `rewind-rt/v1` (`run.json`, `schedule.bin`, `events.jsonl`) + `--json` CLI + Rust `WorkerBackend` trait |
 | **2. Gradle Plugin** | `dev.rewind.jvm` (`java/rewind-gradle-plugin`) | Layer 1 (zero coupling to `dev.rewind.diagnose`) | Language-agnostic Level 2 `rewindTaskOrder` / `rewindCheckBuild` + Level 1 `rewindCheck` |
-| **3. Agentic Adapter** | `rewind-mcp` + Antigravity / Claude / Copilot plugins | Layers 0–1 contracts (with JUnit XML fallback) | MCP stdio JSON-RPC (`rewind_gradle_diagnose`, `rewind_check`, `rewind_where`, ...) |
+| **3. Agent Skills & Plugins** | Antigravity / Claude / Copilot plugins + `rewind` CLI | Layers 0–1 contracts (with JUnit XML fallback) | Skills + `--json` CLI (`rewind diagnose`, `rewind check`, `rewind where`, ...) |
 
 ---
 

@@ -697,13 +697,13 @@ See Also:
         visible_alias = "install-plugin",
         long_about = "\
 Intent & Outcome:
-  Interactively install Rewind skills, MCP server configs, and optional Gradle
-  plugin bundles into human agent hosts (Antigravity, Copilot CLI, Claude Code).
+  Interactively install Rewind skills and optional Gradle plugin bundles into
+  human agent hosts (Antigravity, Copilot CLI, Claude Code).
 
 How It Works:
   Verifies an interactive human TTY (refusing non-TTY or agent environments) and
-  writes embedded skill files, MCP configs, and optionally `~/.rewind/` Gradle JARs
-  and init scripts for `--target`.",
+  writes embedded skill files, agent/rule configs, and optionally `~/.rewind/`
+  Gradle JARs and init scripts for `--target`.",
         after_help = "\
 Examples (must be run interactively in a human terminal):
   rewind install-skills
@@ -721,12 +721,12 @@ See Also:
         visible_alias = "uninstall-skills",
         long_about = "\
 Intent & Outcome:
-  Interactively remove Rewind plugin bundles, skills, and MCP registrations from
-  Antigravity, Copilot CLI, and/or Claude Code.
+  Interactively remove Rewind plugin bundles and skills from Antigravity,
+  Copilot CLI, and/or Claude Code.
 
 How It Works:
   Verifies an interactive human TTY (refusing non-TTY or agent environments) and
-  deletes installed Rewind skill/plugin directories and MCP entries for `--target`.",
+  deletes installed Rewind skill/plugin directories for `--target`.",
         after_help = "\
 Examples (must be run interactively in a human terminal):
   rewind uninstall-plugin
@@ -734,7 +734,7 @@ Examples (must be run interactively in a human terminal):
   rewind uninstall-plugin --target all
 
 See Also:
-  rewind install-skills --help  Install skills, MCP configs, and optional Gradle JARs"
+  rewind install-skills --help  Install skills, plugin configs, and optional Gradle JARs"
     )]
     UninstallPlugin(UninstallSkillsArgs),
 

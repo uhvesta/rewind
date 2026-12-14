@@ -145,7 +145,7 @@ else
   fi
 fi
 
-# 2. All four binaries are installed and answer --version / --help.
+# 2. All three binaries are installed and answer --version / --help.
 for b in rewind rewindjvm rewindpy; do
   if [[ -x "$BIN/$b" ]]; then
     pass "$b installed at $BIN/$b"
@@ -164,11 +164,6 @@ for b in rewind rewindjvm rewindpy; do
     fail "$b --help failed (see $LOGS/$b-help.txt)"
   fi
 done
-if [[ -x "$BIN/rewind-mcp" ]]; then
-  pass "rewind-mcp installed at $BIN/rewind-mcp"
-else
-  fail "rewind-mcp missing from $BIN"
-fi
 if clean 30 sh -c 'command -v rewind' 2>/dev/null | grep -qx "$BIN/rewind"; then
   pass "rewind resolves on the clean PATH to $BIN/rewind"
 else
@@ -197,10 +192,10 @@ for f in lib/rewind-agent-all.jar lib/rewind-gradle-plugin.jar lib/rewind-diagno
   fi
 done
 if [[ -z "$ARCHIVE" ]]; then
-  if clean 30 bash -c '. "$HOME/.rewind/env.sh" && command -v rewind-mcp' 2>/dev/null | grep -qx "$BIN/rewind-mcp"; then
+  if clean 30 bash -c '. "$HOME/.rewind/env.sh" && command -v rewind' 2>/dev/null | grep -qx "$BIN/rewind"; then
     pass "sourcing $RH/env.sh puts $BIN on PATH"
   else
-    fail "sourcing $RH/env.sh does not expose $BIN/rewind-mcp"
+    fail "sourcing $RH/env.sh does not expose $BIN/rewind"
   fi
 fi
 
@@ -301,46 +296,11 @@ else
   skip "rewindpy resolution check (no CPython >= 3.12 found; set REWIND_SMOKE_PYTHON)"
 fi
 
-# 8. rewind-mcp answers initialize + tools/list, and a CLI-backed tool finds `rewind`.
-# audit-bytecode refuses a classpath with no classes, so give it real ones: the JVM
-# fixture compiled above, else the installed agent jar.
-MCP_CP="$RH/lib/rewind-agent-all.jar"
-if [[ -f "$PROJ/jvm/classes/Smoke.class" ]]; then
-  MCP_CP="$PROJ/jvm/classes"
-fi
-MCP_IN="$WORK/mcp-in.jsonl"
-{
-  echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"install-smoke","version":"0"}}}'
-  echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-  echo '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-  echo "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"rewind_audit_bytecode\",\"arguments\":{\"classpath\":[\"$MCP_CP\"],\"working_dir\":\"$PROJ\"}}}"
-} >"$MCP_IN"
-if clean 60 rewind-mcp <"$MCP_IN" >"$LOGS/mcp.out" 2>"$LOGS/mcp.err"; then
-  :
-fi
-if grep '"id":1,' "$LOGS/mcp.out" | grep -q '"serverInfo"'; then
-  pass "rewind-mcp initialize: $(grep -o '"serverInfo":{[^}]*}' "$LOGS/mcp.out" | head -n 1)"
-else
-  fail "rewind-mcp did not answer initialize (see $LOGS/mcp.out / .err)"
-fi
-ntools="$(grep '"id":2,' "$LOGS/mcp.out" | grep -o '"name":"rewind_[a-z_]*"' | sort -u | wc -l | tr -d ' ')"
-if [[ "${ntools:-0}" -ge 24 ]] && grep '"id":2,' "$LOGS/mcp.out" | grep -q '"name":"rewind_check"'; then
-  pass "rewind-mcp tools/list returns $ntools tools including rewind_check"
-else
-  fail "rewind-mcp tools/list returned ${ntools:-0} tools (expected >= 24)"
-fi
-call_line="$(grep '"id":3,' "$LOGS/mcp.out" || true)"
-if printf '%s' "$call_line" | grep -q 'classesScanned' && ! printf '%s' "$call_line" | grep -q '"isError":true'; then
-  pass "rewind-mcp tools/call rewind_audit_bytecode ran the installed rewind CLI"
-else
-  fail "rewind-mcp tools/call rewind_audit_bytecode failed: $(printf '%s' "$call_line" | cut -c1-300)"
-fi
-
-# 9. Nothing written to the real HOME's Rewind install locations.
+# 8. Nothing written to the real HOME's Rewind install locations.
 leaked=""
 for p in "$REAL_HOME/.rewind/lib" "$REAL_HOME/.rewind/gradle" "$REAL_HOME/.rewind/python" \
          "$REAL_HOME/.rewind/env.sh" "$REAL_HOME/.local/bin/rewind" "$REAL_HOME/.local/bin/rewindjvm" \
-         "$REAL_HOME/.local/bin/rewindpy" "$REAL_HOME/.local/bin/rewind-mcp"; do
+         "$REAL_HOME/.local/bin/rewindpy"; do
   if [[ -e "$p" ]] && [[ -n "$(find "$p" -newer "$START_STAMP" -print 2>/dev/null | head -n 1)" ]]; then
     leaked="$leaked $p"
   fi

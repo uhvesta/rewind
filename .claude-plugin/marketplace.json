@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "rewind",
-      "description": "Deterministic concurrency exploration, deciding-step analysis, replay, forking, and Gradle build-order verification via rewind-mcp.",
+      "description": "Deterministic concurrency exploration, deciding-step analysis, replay, forking, and Gradle build-order verification.",
       "category": "testing",
       "source": "./"
     }

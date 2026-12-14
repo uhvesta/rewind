@@ -291,7 +291,7 @@ impl CliBackend for JvmBackend {
         if let Some(version) = self.extra.jdk_version {
             validate_jdk_version(version)?;
         }
-        // `REWIND_TARGET_BCI_SET` (used by MCP) may also be a file path: canonicalize it
+        // `REWIND_TARGET_BCI_SET` may also be a file path: canonicalize it
         // here too, so the worker's raw env forwarding never hands the agent a path.
         let env_bci = std::env::var("REWIND_TARGET_BCI_SET")
             .ok()

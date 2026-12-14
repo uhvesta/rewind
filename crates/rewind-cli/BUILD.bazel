@@ -14,13 +14,10 @@ _BUILD_SCRIPT_ENV = {
 
 _COMPILE_DATA = [
     "//:CLAUDE.md",
-    "//:.mcp.json",
     "//:.claude-plugin/plugin.json",
     "//:.agents/plugins/rewind/plugin.json",
-    "//:.agents/plugins/rewind/mcp_config.json",
     "//:.agents/plugins/rewind/rules/AGENTS.md",
     "//:plugins/copilot/plugin.json",
-    "//:plugins/copilot/mcp.json",
     "//:plugins/copilot/com.github.copilot/agents/rewind.agent.md",
     "//:skills/rewind-debug/SKILL.md",
     "//:skills/rewind-gradle-build/SKILL.md",

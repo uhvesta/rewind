@@ -5,7 +5,6 @@ members = [
   "crates/rewind-cli-common",
   "crates/rewindpy-cli",
   "crates/rewindjvm-cli",
-  "crates/rewind-mcp",
   "crates/rewind-cli",
 ]
 

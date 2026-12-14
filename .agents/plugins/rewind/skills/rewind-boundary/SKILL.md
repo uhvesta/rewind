@@ -8,7 +8,7 @@ description: >-
   in-process scheduling/timing/order flakes to `rewind-debug`, Gradle
   build/task/cache diagnosis to `rewind-gradle-build`, and `capsule-v1.json`
   reproduction to `rewind-repro`.
-compatibility: "Requires rewind / rewind-mcp on PATH; `check-build --vm-offline` needs a Lima host probed via rewind snapshot-doctor."
+compatibility: "Requires rewind on PATH; `check-build --vm-offline` needs a Lima host probed via rewind snapshot-doctor."
 ---
 
 # Rewind Boundary Perturbation, Snapshots & Hermetic Toolchains
@@ -17,7 +17,7 @@ compatibility: "Requires rewind / rewind-mcp on PATH; `check-build --vm-offline`
 
 Expose and prove concurrency, queue-delay, fixed-port, RPC/HTTP fault, and toolchain/OS boundary flakes by layering opt-in controls orthogonally onto scheduling and build commands without altering target semantics.
 
-- **Causal localization & proof**: Isolate the failure under the matching boundary flags, inspect `where` / `rewind_where` at `decidingStep` before editing source code, and verify fixes with `prove` -> `prove --verify` (`FIXED`).
+- **Causal localization & proof**: Isolate the failure under the matching boundary flags, inspect `rewind where` at `decidingStep` before editing source code, and verify fixes with `rewind prove` -> `rewind prove --verify` (`FIXED`).
 - **Proof bar**: Re-run under the active boundary flags for **`seeds >= 200`** (`failed == 0` over `valid_runs`, zero suppressed `unmanaged_error` or `divergence`) plus the uninstrumented suite for test flakes, or **`seeds >= 10`** (`failed == 0`, `output_variants <= 1`) for Gradle builds.
 
 ## Mental Model & Decision Flow
@@ -30,10 +30,9 @@ Boundary controls compose orthogonally onto `check`, `prove`, `fork`, `fork-swee
 - **Hermetic GPLv2+CE JDKs & Bazel `--run_under`**: `jdk-fetch` (paired with `--jdk-vendor` / `--jdk-version`) pins deterministic, offline-cached toolchains; `bazel-wrap` wraps `bazel test --run_under="rewind bazel-wrap ..."` for zero-pollution failure-capsule capture in Bazel tests.
 
 1. **Match boundary flags to symptom**: Select only the boundary family matching the symptom (async pool/delay, port/fault injection, chaos/wire-replay, turbo snapshot mode, hermetic JDK, or `bazel-wrap` for Bazel targets) and compose it onto `check`, `prove`, `fork`, `fork-sweep`, `minimize`, or Gradle build commands (`check-build`, `prove-build`, `bisect-tasks`).
-2. **Localize & prove**: Inspect `where` / `rewind_where` at `decidingStep` before editing source code, then construct and re-verify counterfactual proof (`prove` and `prove --verify` -> `FIXED`).
+2. **Localize & prove**: Inspect `rewind where` at `decidingStep` before editing source code, then construct and re-verify counterfactual proof (`rewind prove` and `rewind prove --verify` -> `FIXED`).
 3. **Verify under boundary**: Pass **`seeds >= 200`** (`failed == 0` over `valid_runs`) + uninstrumented suite for tests, or **`seeds >= 10`** (`failed == 0`, `output_variants <= 1`) for Gradle builds, keeping the same boundary flags active.
 
 ## SOT Pointers
 
-- **CLI self-help**: `rewind <cmd> --help` for `check`, `prove`, `sweep-queue-delay`, `fault-spec`, `snapshot-doctor`, `jdk-fetch`, `bazel-wrap`, `fork`, `fork-sweep`, `minimize`, `check-build`, `prove-build`, and `bisect-tasks`.
-- **MCP tool schemas**: `rewind_check`, `rewind_prove`, `rewind_why_no_repro`, and `rewind_where`.
+- **CLI self-help**: `rewind <cmd> --help` for `check`, `prove`, `sweep-queue-delay`, `fault-spec`, `snapshot-doctor`, `jdk-fetch`, `bazel-wrap`, `fork`, `fork-sweep`, `minimize`, `check-build`, `prove-build`, `bisect-tasks`, `where`, and `why-no-repro` (pass `--json` for structured output).

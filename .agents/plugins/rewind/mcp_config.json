@@ -1,9 +1,0 @@
-{
-  "mcpServers": {
-    "rewind": {
-      "command": "rewind-mcp",
-      "args": [],
-      "env": {}
-    }
-  }
-}

@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 /// File name of the per-run gap sidecar written next to `run.json`.
 pub const INSTRUMENTATION_GAPS_FILENAME: &str = "instrumentation_gaps.json";
 
-/// Upper bound on run ids kept in the process-local index (long-lived MCP servers).
+/// Upper bound on run ids kept in the process-local index.
 const MAX_INDEXED_RUNS: usize = 4096;
 
 fn index() -> &'static Mutex<HashMap<String, InstrumentationGaps>> {
