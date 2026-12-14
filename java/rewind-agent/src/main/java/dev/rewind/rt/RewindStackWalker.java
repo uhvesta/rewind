@@ -5,7 +5,39 @@ package dev.rewind.rt;
  */
 public final class RewindStackWalker {
 
+    private static final class ClassContextAccessor extends SecurityManager {
+        Class<?>[] stack() {
+            return getClassContext();
+        }
+    }
+
+    private static final ClassContextAccessor CLASS_CONTEXT = createClassContextAccessor();
+
+    private static ClassContextAccessor createClassContextAccessor() {
+        try {
+            return new ClassContextAccessor();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private RewindStackWalker() {
+    }
+
+    public static Class<?> findUserCallerClass() {
+        if (CLASS_CONTEXT == null) {
+            return null;
+        }
+        try {
+            for (Class<?> c : CLASS_CONTEXT.stack()) {
+                String cls = c.getName();
+                if (!cls.startsWith("dev.rewind.rt.") || cls.endsWith("Test") || cls.contains("Test$")) {
+                    return c;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     public static String findLockCallerLoc() {

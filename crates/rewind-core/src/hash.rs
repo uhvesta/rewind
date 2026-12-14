@@ -328,14 +328,24 @@ enum TreeWalkFilter {
     AllFiles,
 }
 
+fn is_python_config_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| matches!(n, "pytest.ini" | "setup.cfg" | "tox.ini"))
+}
+
 fn should_collect_file(path: &Path, filter: TreeWalkFilter) -> bool {
     match filter {
         TreeWalkFilter::PythonProject => {
             path.extension().and_then(|s| s.to_str()) == Some("py")
+                || is_python_config_filename(path)
         }
         TreeWalkFilter::PythonExtraRoot => {
             path.extension().and_then(|s| s.to_str()) == Some("py")
-                || path.file_name().and_then(|s| s.to_str())
+                || is_python_config_filename(path)
+                || path
+                    .file_name()
+                    .and_then(|s| s.to_str())
                     .is_some_and(|n| n == "pyproject.toml" || n == "uv.lock")
         }
         TreeWalkFilter::AllFiles => true,
@@ -601,6 +611,200 @@ pub fn hash_python_inputs_with_config(
     )
 }
 
+fn split_nodeid_file_part(target: &str) -> &str {
+    let mut depth = 0usize;
+    let bytes = target.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b':' if depth == 0 && bytes.get(i + 1) == Some(&b':') => {
+                return &target[..i];
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    target
+}
+
+fn split_cli_tokens_for_hash(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+                in_token = true;
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                } else {
+                    current.push(c);
+                }
+                in_token = true;
+            }
+            None => {
+                if c.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if c == '\'' || c == '"' {
+                    quote = Some(c);
+                    in_token = true;
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                    in_token = true;
+                } else {
+                    current.push(c);
+                    in_token = true;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn is_python_launcher_token(token: &str) -> bool {
+    let base = Path::new(token)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let lower = base.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem == "python" || stem == "python3" {
+        return true;
+    }
+    if let Some(suffix) = stem.strip_prefix("python") {
+        return !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    }
+    false
+}
+
+fn flag_takes_separate_value_for_hash(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-k" | "-m"
+            | "-c"
+            | "-o"
+            | "-W"
+            | "-p"
+            | "-n"
+            | "-t"
+            | "--rootdir"
+            | "--confcutdir"
+            | "--maxfail"
+            | "--tb"
+            | "--junitxml"
+            | "--junit-xml"
+            | "--capture"
+            | "--durations"
+            | "--basetemp"
+            | "--ignore"
+            | "--ignore-glob"
+            | "--deselect"
+            | "--pattern"
+            | "--start-directory"
+            | "--top-level-directory"
+    )
+}
+
+fn resolve_target_path(project_root: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        project_root.join(p)
+    }
+}
+
+fn extract_python_target_paths(project_root: &Path, target: &str) -> Vec<PathBuf> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let direct_fp = split_nodeid_file_part(trimmed);
+    if !direct_fp.is_empty() {
+        let direct_cand = resolve_target_path(project_root, direct_fp);
+        if fs::symlink_metadata(&direct_cand).is_ok() {
+            return vec![direct_cand];
+        }
+    }
+
+    let tokens = split_cli_tokens_for_hash(trimmed);
+    let slice: &[String] = if tokens.len() >= 2 && is_python_launcher_token(&tokens[0]) {
+        &tokens[1..]
+    } else {
+        &tokens
+    };
+
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < slice.len() {
+        let tok = slice[i].trim();
+        i += 1;
+        if tok.is_empty() || tok == "--" {
+            continue;
+        }
+        if tok == "-c" {
+            if let Some(cfg_val) = slice.get(i) {
+                let cfg_path = resolve_target_path(project_root, cfg_val.trim());
+                if fs::symlink_metadata(&cfg_path).is_ok() {
+                    out.push(cfg_path);
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(cfg_val) = tok.strip_prefix("-c=") {
+            let cfg_path = resolve_target_path(project_root, cfg_val.trim());
+            if fs::symlink_metadata(&cfg_path).is_ok() {
+                out.push(cfg_path);
+            }
+            continue;
+        }
+        if tok.starts_with('-') {
+            if !tok.contains('=') && flag_takes_separate_value_for_hash(tok) && i < slice.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let fp = split_nodeid_file_part(tok);
+        if !fp.is_empty() {
+            out.push(resolve_target_path(project_root, fp));
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn hash_python_inputs_with_workspace(
     project_root: &Path,
@@ -618,6 +822,9 @@ pub fn hash_python_inputs_with_workspace(
     let mut tree = TreeWalkOutput::default();
     collect_root_manifest_file(project_root, "pyproject.toml", &mut tree);
     collect_root_manifest_file(project_root, "uv.lock", &mut tree);
+    collect_root_manifest_file(project_root, "pytest.ini", &mut tree);
+    collect_root_manifest_file(project_root, "setup.cfg", &mut tree);
+    collect_root_manifest_file(project_root, "tox.ini", &mut tree);
 
     let canon_project_root = fs::canonicalize(project_root).ok();
     let mut ancestors = Vec::new();
@@ -688,6 +895,126 @@ pub fn hash_python_inputs_with_workspace(
         }
     }
 
+    // Independently resolve and hash any target file(s) / directories referenced by `target`
+    // that were not already collected from `project_root` or `extra_roots` (for example,
+    // external scripts outside `project_root` or non-`.py` executable script targets).
+    let mut seen_hashed_canon: HashSet<PathBuf> = tree
+        .files
+        .iter()
+        .chain(extra_tree.files.iter())
+        .map(|(_, path)| fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+        .collect();
+    let mut covered_roots: Vec<PathBuf> = Vec::new();
+    if let Some(ref proj_canon) = canon_project_root {
+        covered_roots.push(proj_canon.clone());
+    }
+    covered_roots.extend(filtered_extra_roots.iter().cloned());
+    let mut seen_target_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut target_tree = TreeWalkOutput::default();
+
+    for (pos, cand) in extract_python_target_paths(project_root, target)
+        .into_iter()
+        .enumerate()
+    {
+        let Ok(lmeta) = fs::symlink_metadata(&cand) else {
+            continue;
+        };
+        if lmeta.file_type().is_symlink() {
+            let target_str = fs::read_link(&cand)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+            let label = format!("target:{pos}:{}", cand.to_string_lossy());
+            match fs::metadata(&cand) {
+                Ok(rmeta) if rmeta.is_file() => {
+                    let canon = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+                    if seen_hashed_canon.insert(canon) {
+                        target_tree
+                            .symlink_entries
+                            .push((label.clone(), format!("file:{target_str}")));
+                        target_tree.files.push((label, cand));
+                    }
+                }
+                Ok(rmeta) if rmeta.is_dir() => {
+                    let canon = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+                    if covered_roots
+                        .iter()
+                        .all(|r| &canon != r && !canon.starts_with(r))
+                        && seen_target_dirs.insert(canon.clone())
+                    {
+                        target_tree
+                            .symlink_entries
+                            .push((label, format!("dir:{target_str}")));
+                        let mut sub_tree = TreeWalkOutput::default();
+                        let mut sub_ancestors = vec![canon];
+                        let mut sub_followed = 0usize;
+                        let prefix = format!("targetdir:{pos}:");
+                        collect_tree_recursive(
+                            &cand,
+                            &cand,
+                            &prefix,
+                            TreeWalkFilter::PythonProject,
+                            canon_project_root.as_deref(),
+                            &mut sub_ancestors,
+                            &mut sub_followed,
+                            &mut sub_tree,
+                        )?;
+                        target_tree.uncacheable |= sub_tree.uncacheable;
+                        target_tree.symlink_entries.extend(sub_tree.symlink_entries);
+                        for (rel, path) in sub_tree.files {
+                            let canon_file =
+                                fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                            if seen_hashed_canon.insert(canon_file) {
+                                target_tree.files.push((rel, path));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    target_tree
+                        .symlink_entries
+                        .push((label, format!("unresolved:{target_str}")));
+                    target_tree.uncacheable = true;
+                }
+            }
+        } else if lmeta.is_file() {
+            let canon = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+            if seen_hashed_canon.insert(canon) {
+                let label = format!("target:{pos}:{}", to_posix_relative(project_root, &cand));
+                target_tree.files.push((label, cand));
+            }
+        } else if lmeta.is_dir() {
+            let canon = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+            if covered_roots
+                .iter()
+                .all(|r| &canon != r && !canon.starts_with(r))
+                && seen_target_dirs.insert(canon.clone())
+            {
+                let mut sub_tree = TreeWalkOutput::default();
+                let mut sub_ancestors = vec![canon];
+                let mut sub_followed = 0usize;
+                let prefix = format!("targetdir:{pos}:");
+                collect_tree_recursive(
+                    &cand,
+                    &cand,
+                    &prefix,
+                    TreeWalkFilter::PythonProject,
+                    canon_project_root.as_deref(),
+                    &mut sub_ancestors,
+                    &mut sub_followed,
+                    &mut sub_tree,
+                )?;
+                target_tree.uncacheable |= sub_tree.uncacheable;
+                target_tree.symlink_entries.extend(sub_tree.symlink_entries);
+                for (rel, path) in sub_tree.files {
+                    let canon_file = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if seen_hashed_canon.insert(canon_file) {
+                        target_tree.files.push((rel, path));
+                    }
+                }
+            }
+        }
+    }
+
     let mut files = tree.files;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files.dedup_by(|a, b| a.0 == b.0);
@@ -696,12 +1023,17 @@ pub fn hash_python_inputs_with_workspace(
     extra_files.sort_by(|a, b| a.0.cmp(&b.0));
     extra_files.dedup_by(|a, b| a.0 == b.0);
 
+    let mut target_files = target_tree.files;
+    target_files.sort_by(|a, b| a.0.cmp(&b.0));
+    target_files.dedup_by(|a, b| a.0 == b.0);
+
     let mut symlink_entries = tree.symlink_entries;
     symlink_entries.extend(extra_tree.symlink_entries);
+    symlink_entries.extend(target_tree.symlink_entries);
     symlink_entries.sort();
     symlink_entries.dedup();
 
-    let uncacheable = tree.uncacheable || extra_tree.uncacheable;
+    let uncacheable = tree.uncacheable || extra_tree.uncacheable || target_tree.uncacheable;
 
     let hashed_files: Result<Vec<(String, [u8; 32])>> = files
         .into_par_iter()
@@ -720,6 +1052,15 @@ pub fn hash_python_inputs_with_workspace(
         })
         .collect();
     let hashed_extra_files = hashed_extra_files?;
+
+    let hashed_target_files: Result<Vec<(String, [u8; 32])>> = target_files
+        .into_par_iter()
+        .map(|(rel, path)| {
+            let digest = hash_file_sha256(&path)?;
+            Ok((rel, digest))
+        })
+        .collect();
+    let hashed_target_files = hashed_target_files?;
 
     let mut hasher = Sha256::new();
     feed_common_header(
@@ -748,6 +1089,12 @@ pub fn hash_python_inputs_with_workspace(
     }
     for (rel, digest) in hashed_extra_files {
         hasher.update(b"wsfile\0");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(digest);
+    }
+    for (rel, digest) in hashed_target_files {
+        hasher.update(b"targetfile\0");
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
         hasher.update(digest);
@@ -2093,5 +2440,130 @@ mod tests {
         )
         .unwrap();
         assert!(is_uncacheable_inputs_hash(&h_missing));
+    }
+
+    #[test]
+    fn o_rust_06_hash_python_inputs_hashes_external_target_files_and_nodeids() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let ext = dir.path().join("outside");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(ext.join("sub_suite")).unwrap();
+        fs::write(proj.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+
+        let ext_script = ext.join("run_external.py");
+        fs::write(&ext_script, "print('v1')\n").unwrap();
+        let ext_test = ext.join("test_ext.py");
+        fs::write(&ext_test, "def test_it(): assert 1 == 1\n").unwrap();
+        let ext_plain = ext.join("tool_script");
+        fs::write(&ext_plain, "#!/usr/bin/env python3\nx = 1\n").unwrap();
+        let ext_dir_py = ext.join("sub_suite/test_dir.py");
+        fs::write(&ext_dir_py, "def test_d(): assert True\n").unwrap();
+
+        let cfg = PerturbationConfig::default();
+        let hash_of = |target: &str| {
+            hash_python_inputs_with_workspace(
+                &proj,
+                &[],
+                "3.12.0",
+                target,
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &cfg,
+            )
+            .unwrap()
+        };
+
+        // 1. Absolute external script outside project_root
+        let h_script_1 = hash_of(&ext_script.to_string_lossy());
+        fs::write(&ext_script, "print('v2')\n").unwrap();
+        let h_script_2 = hash_of(&ext_script.to_string_lossy());
+        assert_ne!(h_script_1, h_script_2);
+
+        // 2. Relative external escape (`../outside/run_external.py`)
+        let h_rel_1 = hash_of("../outside/run_external.py");
+        fs::write(&ext_script, "print('v3')\n").unwrap();
+        let h_rel_2 = hash_of("../outside/run_external.py");
+        assert_ne!(h_rel_1, h_rel_2);
+
+        // 3. External pytest nodeid with extra args (`.../test_ext.py::test_it[a::b] -q`)
+        let nodeid_target = format!("{}::test_it[a::b] -q", ext_test.display());
+        let h_node_1 = hash_of(&nodeid_target);
+        fs::write(&ext_test, "def test_it(): assert 1 == 2\n").unwrap();
+        let h_node_2 = hash_of(&nodeid_target);
+        assert_ne!(h_node_1, h_node_2);
+
+        // 4. Extensionless external script
+        let h_plain_1 = hash_of(&ext_plain.to_string_lossy());
+        fs::write(&ext_plain, "#!/usr/bin/env python3\nx = 2\n").unwrap();
+        let h_plain_2 = hash_of(&ext_plain.to_string_lossy());
+        assert_ne!(h_plain_1, h_plain_2);
+
+        // 5. External directory target
+        let dir_target = ext.join("sub_suite").to_string_lossy().into_owned();
+        let h_dir_1 = hash_of(&dir_target);
+        fs::write(&ext_dir_py, "def test_d(): assert False\n").unwrap();
+        let h_dir_2 = hash_of(&dir_target);
+        assert_ne!(h_dir_1, h_dir_2);
+    }
+
+    #[test]
+    fn o_rust_07_hash_python_inputs_includes_pytest_ini_setup_cfg_and_tox_ini() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        let proj = ws.join("app");
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::write(proj.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        fs::write(proj.join("tests/test_a.py"), "def test_a(): assert True\n").unwrap();
+
+        let cfg = PerturbationConfig::default();
+        let hash_ws = || {
+            hash_python_inputs_with_workspace(
+                &proj,
+                std::slice::from_ref(&ws.to_path_buf()),
+                "3.12.0",
+                "tests/test_a.py",
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &cfg,
+            )
+            .unwrap()
+        };
+
+        let base = hash_ws();
+
+        fs::write(proj.join("pytest.ini"), "[pytest]\naddopts = -q\n").unwrap();
+        let with_ini = hash_ws();
+        assert_ne!(base, with_ini);
+        fs::write(proj.join("pytest.ini"), "[pytest]\naddopts = -v\n").unwrap();
+        let edited_ini = hash_ws();
+        assert_ne!(with_ini, edited_ini);
+
+        fs::write(proj.join("setup.cfg"), "[tool:pytest]\ntestpaths = tests\n").unwrap();
+        let with_cfg = hash_ws();
+        assert_ne!(edited_ini, with_cfg);
+        fs::write(proj.join("setup.cfg"), "[tool:pytest]\ntestpaths = unit\n").unwrap();
+        let edited_cfg = hash_ws();
+        assert_ne!(with_cfg, edited_cfg);
+
+        fs::write(ws.join("tox.ini"), "[pytest]\nxfail_strict = false\n").unwrap();
+        let with_tox = hash_ws();
+        assert_ne!(edited_cfg, with_tox);
+        fs::write(ws.join("tox.ini"), "[pytest]\nxfail_strict = true\n").unwrap();
+        let edited_tox = hash_ws();
+        assert_ne!(with_tox, edited_tox);
+
+        // Nested pytest.ini inside tests/ also affects hash.
+        fs::write(proj.join("tests/pytest.ini"), "[pytest]\nmarkers = slow\n").unwrap();
+        let nested_ini = hash_ws();
+        assert_ne!(edited_tox, nested_ini);
     }
 }

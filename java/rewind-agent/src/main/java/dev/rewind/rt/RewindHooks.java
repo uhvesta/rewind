@@ -393,7 +393,17 @@ public final class RewindHooks {
         return RewindLoc.fileLoc(sourceFile, line);
     }
 
-    private static String resolveCallerLoc(String sourceFile, int line) {
+    static String resolveLoc(String sourceFile, int line) {
+        if (line < 0) {
+            return sourceFile != null ? sourceFile : "";
+        }
+        return fileLoc(sourceFile, line);
+    }
+
+    static String resolveCallerLoc(String sourceFile, int line) {
+        if (line < 0 && sourceFile != null && !sourceFile.isEmpty()) {
+            return sourceFile;
+        }
         if ((sourceFile != null && !sourceFile.isEmpty()) || line > 0) {
             return fileLoc(sourceFile, line);
         }
@@ -592,7 +602,7 @@ public final class RewindHooks {
         String descriptor = RewindVarHandles.fieldDescriptor(field.getType());
         invalidateField(owner, name);
         onFieldAccess(
-                isStatic ? owner : (target != null ? target : owner),
+                isStatic ? field.getDeclaringClass() : (target != null ? target : field.getDeclaringClass()),
                 owner,
                 name,
                 descriptor,
@@ -1304,7 +1314,10 @@ public final class RewindHooks {
     }
 
     public static void onAtomicAfter(Object target, Object locationArg, String methodName, boolean succeeded) {
-        if ((!STALE_READS_ACTIVE && !RewindScheduler.isDetectRacesActive()) || !RewindScheduler.isActive()) return;
+        if ((!STALE_READS_ACTIVE
+                && !RewindScheduler.isDetectRacesActive()
+                && !RewindScheduler.isDetectCheckThenActActive())
+                || !RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.onAtomicAfter(target, locationArg, methodName, succeeded);
@@ -1315,7 +1328,7 @@ public final class RewindHooks {
         if (!RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
-            sched.onWeakMemOpAccess("varhandle.", owner, methodName, fileLoc(sourceFile, line));
+            sched.onWeakMemOpAccess("varhandle.", owner, methodName, resolveLoc(sourceFile, line));
         }
     }
 
@@ -1328,7 +1341,7 @@ public final class RewindHooks {
             return false;
         }
         String prefix = (owner != null && owner.contains("VarHandle")) ? "varhandle." : "atomic.";
-        String loc = fileLoc(sourceFile, line);
+        String loc = resolveLoc(sourceFile, line);
         sched.onWeakMemOpAccess(prefix, owner, methodName, loc);
         Object targetSentinel = owner != null ? owner : RewindHooks.class;
         return sched.shouldInjectWeakCasFailure(targetSentinel, prefix, methodName, loc);
@@ -1352,6 +1365,7 @@ public final class RewindHooks {
         if ("get".equals(methodName) || "getPlain".equals(methodName)
                 || "getAcquire".equals(methodName) || "getOpaque".equals(methodName)
                 || "getVolatile".equals(methodName)
+                || "getReference".equals(methodName) || "getStamp".equals(methodName) || "isMarked".equals(methodName)
                 || "intValue".equals(methodName) || "longValue".equals(methodName)
                 || "floatValue".equals(methodName) || "doubleValue".equals(methodName)) {
             isWrite = false;
@@ -1362,6 +1376,7 @@ public final class RewindHooks {
             isWrite = true;
             isAtomicRmw = false;
         } else if ("compareAndSet".equals(methodName)
+                || "attemptStamp".equals(methodName) || "attemptMark".equals(methodName)
                 || methodName.startsWith("weakCompareAndSet")
                 || methodName.startsWith("compareAndExchange")
                 || methodName.startsWith("getAnd")
@@ -1371,7 +1386,7 @@ public final class RewindHooks {
         } else {
             return;
         }
-        sched.onAtomicCheckThenAct(target, locationArg, methodName, isWrite, isAtomicRmw, fileLoc(sourceFile, line));
+        sched.onAtomicCheckThenAct(target, locationArg, methodName, isWrite, isAtomicRmw, resolveLoc(sourceFile, line));
     }
 
     public static void varHandleRecordWrite(
@@ -1380,14 +1395,16 @@ public final class RewindHooks {
         String opName = (methodName != null && !methodName.isEmpty()) ? methodName : "set";
         Object keyTarget = target != null ? target : vh;
         boolean isPlain = !establishHb && !opName.endsWith("Opaque") && !opName.startsWith("weakCompareAndSet");
-        if ((STALE_READS_ACTIVE || ((establishHb || isPlain) && RewindScheduler.isDetectRacesActive()))
+        if ((STALE_READS_ACTIVE
+                || RewindScheduler.isDetectRacesActive()
+                || RewindScheduler.isDetectCheckThenActActive())
                 && RewindScheduler.isActive() && keyTarget != null) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
                 String fieldId = "vh#" + identityHashCode(vh);
                 sched.recordWeakWrite(
                         keyTarget, fieldId, "", oldVal, boxedVal, opName,
-                        establishHb, fileLoc(sourceFile, line), true, isPlain);
+                        establishHb, resolveLoc(sourceFile, line), true, isPlain);
             }
         }
         onAtomicTarget(keyTarget, "java/lang/invoke/VarHandle", opName, sourceFile, line);
@@ -1406,7 +1423,7 @@ public final class RewindHooks {
                 String fieldId = "vh#" + identityHashCode(vh);
                 res = sched.maybeStaleWeakRead(
                         keyTarget, fieldId, "", actualVal, opName,
-                        establishHb, fileLoc(sourceFile, line), true, !establishHb);
+                        establishHb, resolveLoc(sourceFile, line), true, !establishHb);
             }
         }
         onAtomicTarget(keyTarget, "java/lang/invoke/VarHandle", opName, sourceFile, line);

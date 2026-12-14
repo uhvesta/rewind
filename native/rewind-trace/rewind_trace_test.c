@@ -213,6 +213,170 @@ static void test_file_sink_invalidation_after_rename_and_unlink(const char *tmp_
     (void)rewind_raw_close(ro_fd);
 }
 
+static int g_test_reuse_fd = -1;
+static char g_test_reuse_path[4096] = {0};
+static int g_test_close_errno = EIO;
+
+static int fake_ambiguous_close_and_reuse(int fd) {
+    CHECK(fd == g_test_reuse_fd);
+    CHECK(g_test_reuse_path[0] != '\0');
+    CHECK(rewind_raw_close(fd) == 0);
+    int tmp_fd = rewind_raw_open(g_test_reuse_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(tmp_fd >= 0);
+    if (tmp_fd != fd) {
+#if defined(__APPLE__)
+        CHECK(dup2(tmp_fd, fd) == fd);
+#else
+        rewind_real_dup2_t real_dup2 = resolve_real_dup2();
+        CHECK(real_dup2 != NULL);
+        CHECK(real_dup2(tmp_fd, fd) == fd);
+#endif
+        CHECK(rewind_raw_close(tmp_fd) == 0);
+    }
+    CHECK(fcntl(fd, F_GETFD) >= 0);
+    errno = g_test_close_errno;
+    return -1;
+}
+
+static void test_ambiguous_close_failure_does_not_adopt_reused_fd(const char *tmp_dir) {
+    /* A. Ambiguous close(sink_fd) failure after fd reuse must disable sink and mark trace incomplete
+     *    without adopting or writing into the unrelated reused fd. */
+    reset_trace_state_for_test();
+    char base_a[4096];
+    int n = snprintf(base_a, sizeof(base_a), "%s/ambig_sink.rwtr", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(base_a));
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, base_a, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    CHECK(rewind_trace_sink_ready());
+    rewind_trace_emit(REWIND_TRACE_OP_OPEN, "/tmp/before_ambig_close.txt");
+    int sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    int hdr_fd = atomic_load_explicit(&g_trace_header_fd, memory_order_acquire);
+    CHECK(sink_fd >= 0 && hdr_fd >= 0 && sink_fd != hdr_fd);
+
+    /* Direct guard check: fd_definitely_intact == false must never restore even an open fd. */
+    rewind_maybe_restore_trace_fd(hdr_fd, false);
+    CHECK(atomic_load_explicit(&g_trace_fd, memory_order_acquire) == sink_fd);
+
+    n = snprintf(g_test_reuse_path, sizeof(g_test_reuse_path), "%s/reused_sink_target.txt", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(g_test_reuse_path));
+    g_test_reuse_fd = sink_fd;
+    g_test_close_errno = EIO;
+
+    errno = 0;
+    int close_rc = rewind_close_impl(sink_fd, fake_ambiguous_close_and_reuse);
+    int close_err = errno;
+    CHECK(close_rc == -1);
+    CHECK(close_err == EIO);
+    CHECK(atomic_load_explicit(&g_trace_fd, memory_order_acquire) == -1);
+    CHECK(atomic_load_explicit(&g_trace_header_fd, memory_order_acquire) == -1);
+    CHECK(atomic_load_explicit(&g_trace_sink_error, memory_order_acquire));
+    CHECK(!rewind_trace_sink_ready());
+
+    /* Further emits must be dropped and must NEVER write into the reused fd. */
+    rewind_trace_emit(REWIND_TRACE_OP_OPEN, "/tmp/after_ambig_close.txt");
+
+    uint32_t hdr_flags = 0u;
+    CHECK(trace_file_contains_path(g_trace_file_path, "/tmp/before_ambig_close.txt", &hdr_flags));
+    CHECK(!trace_file_contains_path(g_trace_file_path, "/tmp/after_ambig_close.txt", NULL));
+    CHECK((hdr_flags & REWIND_TRACE_HDR_FLAG_INCOMPLETE) != 0u);
+
+    struct stat reused_st;
+    CHECK(fcntl(sink_fd, F_GETFD) >= 0);
+    CHECK(fstat(sink_fd, &reused_st) == 0);
+    CHECK(reused_st.st_size == 0);
+    CHECK(rewind_raw_close(sink_fd) == 0);
+    CHECK(unlink(g_test_reuse_path) == 0);
+    CHECK(unlink(g_trace_file_path) == 0);
+
+    /* B. Ambiguous close(hdr_fd) failure with backup header fd must relocate to backup_header_fd
+     *    instead of trusting F_GETFD on the reused hdr_fd. */
+    reset_trace_state_for_test();
+    char base_b[4096];
+    n = snprintf(base_b, sizeof(base_b), "%s/ambig_hdr_backup.rwtr", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(base_b));
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, base_b, 1) == 0);
+
+    CHECK(rewind_trace_sink_ready());
+    rewind_trace_emit(REWIND_TRACE_OP_OPEN, "/tmp/before_hdr_ambig.txt");
+    sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    hdr_fd = atomic_load_explicit(&g_trace_header_fd, memory_order_acquire);
+    CHECK(sink_fd >= 0 && hdr_fd >= 0 && sink_fd != hdr_fd);
+
+    n = snprintf(g_test_reuse_path, sizeof(g_test_reuse_path), "%s/reused_hdr_target.txt", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(g_test_reuse_path));
+    g_test_reuse_fd = hdr_fd;
+    g_test_close_errno = EIO;
+
+    errno = 0;
+    close_rc = rewind_close_impl(hdr_fd, fake_ambiguous_close_and_reuse);
+    close_err = errno;
+    CHECK(close_rc == -1);
+    CHECK(close_err == EIO);
+
+    int relocated_hfd = atomic_load_explicit(&g_trace_header_fd, memory_order_acquire);
+    CHECK(relocated_hfd >= 0 && relocated_hfd != hdr_fd);
+    CHECK(atomic_load_explicit(&g_trace_fd, memory_order_acquire) == sink_fd);
+    CHECK(rewind_trace_sink_ready());
+
+    /* Closing sink_fd must mark the trace file INCOMPLETE via relocated_hfd, leaving reused hdr_fd untouched. */
+    CHECK(TEST_CLOSE(sink_fd) == 0);
+    CHECK(!rewind_trace_sink_ready());
+    CHECK(atomic_load_explicit(&g_trace_header_fd, memory_order_acquire) == -1);
+    CHECK(trace_file_contains_path(g_trace_file_path, "/tmp/before_hdr_ambig.txt", &hdr_flags));
+    CHECK((hdr_flags & REWIND_TRACE_HDR_FLAG_INCOMPLETE) != 0u);
+
+    CHECK(fcntl(hdr_fd, F_GETFD) >= 0);
+    CHECK(fstat(hdr_fd, &reused_st) == 0);
+    CHECK(reused_st.st_size == 0);
+    CHECK(rewind_raw_close(hdr_fd) == 0);
+    CHECK(unlink(g_test_reuse_path) == 0);
+    CHECK(unlink(g_trace_file_path) == 0);
+
+    /* C. Ambiguous close(hdr_fd) failure without backup header fd (pre-patch fallback) must NOT
+     *    pwrite original header flags onto the reused fd and must disable the sink. */
+    reset_trace_state_for_test();
+    char base_c[4096];
+    n = snprintf(base_c, sizeof(base_c), "%s/ambig_hdr_nobackup.rwtr", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(base_c));
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, base_c, 1) == 0);
+
+    CHECK(rewind_trace_sink_ready());
+    rewind_trace_emit(REWIND_TRACE_OP_OPEN, "/tmp/before_hdr_nobackup.txt");
+    hdr_fd = atomic_load_explicit(&g_trace_header_fd, memory_order_acquire);
+    CHECK(hdr_fd >= 0);
+
+    n = snprintf(g_test_reuse_path, sizeof(g_test_reuse_path), "%s/reused_hdr_nobackup.txt", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(g_test_reuse_path));
+    g_test_reuse_fd = hdr_fd;
+    g_test_close_errno = EIO;
+
+    rewind_lock_trace_fd();
+    RewindFdGuard guard;
+    rewind_init_fd_guard(&guard);
+    guard.target_header_fd = hdr_fd;
+    CHECK(rewind_prepatch_header_incomplete_fd(
+        hdr_fd, &guard.orig_header_flags, &guard.pre_patched_header));
+    CHECK(guard.pre_patched_header);
+    close_rc = fake_ambiguous_close_and_reuse(hdr_fd);
+    CHECK(close_rc == -1);
+    rewind_finish_single_fd_op_locked(&guard, close_rc, false);
+    rewind_unlock_trace_fd();
+
+    CHECK(atomic_load_explicit(&g_trace_header_fd, memory_order_acquire) == -1);
+    CHECK(atomic_load_explicit(&g_trace_fd, memory_order_acquire) == -1);
+    CHECK(!rewind_trace_sink_ready());
+    CHECK(trace_file_contains_path(g_trace_file_path, "/tmp/before_hdr_nobackup.txt", &hdr_flags));
+    CHECK((hdr_flags & REWIND_TRACE_HDR_FLAG_INCOMPLETE) != 0u);
+
+    CHECK(fcntl(hdr_fd, F_GETFD) >= 0);
+    CHECK(fstat(hdr_fd, &reused_st) == 0);
+    CHECK(reused_st.st_size == 0);
+    CHECK(rewind_raw_close(hdr_fd) == 0);
+    CHECK(unlink(g_test_reuse_path) == 0);
+    CHECK(unlink(g_trace_file_path) == 0);
+}
+
 static void test_shm_acquire_slots_exact_full_ring(void) {
     struct {
         RewindTraceRingHeader hdr;
@@ -368,6 +532,7 @@ int main(void) {
     unlink(g_trace_file_path);
 
     test_file_sink_invalidation_after_rename_and_unlink(tmp_dir);
+    test_ambiguous_close_failure_does_not_adopt_reused_fd(tmp_dir);
     test_shm_acquire_slots_exact_full_ring();
 
     rmdir(tmp_dir);

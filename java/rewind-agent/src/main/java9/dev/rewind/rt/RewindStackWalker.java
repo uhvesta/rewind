@@ -6,8 +6,37 @@ package dev.rewind.rt;
 public final class RewindStackWalker {
 
     private static final StackWalker STACK_WALKER = StackWalker.getInstance();
+    private static final StackWalker CLASS_WALKER = createClassWalker();
+
+    private static StackWalker createClassWalker() {
+        try {
+            return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
 
     private RewindStackWalker() {
+    }
+
+    public static Class<?> findUserCallerClass() {
+        if (CLASS_WALKER == null) {
+            return null;
+        }
+        try {
+            return CLASS_WALKER.walk(frames -> frames
+                    .map(StackWalker.StackFrame::getDeclaringClass)
+                    .filter(c -> {
+                        String cls = c.getName();
+                        return !cls.startsWith("dev.rewind.rt.")
+                                || cls.endsWith("Test")
+                                || cls.contains("Test$");
+                    })
+                    .findFirst()
+                    .orElse(null));
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     public static String findLockCallerLoc() {

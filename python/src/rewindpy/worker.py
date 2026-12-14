@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import collections
 import contextlib
 import contextvars
 import functools
@@ -16,7 +17,7 @@ import sys
 import traceback
 import unittest
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from . import _orig
 from .patch import install_patches
@@ -956,6 +957,85 @@ def _guard_sync_unittest_methods(
                         _UNITTEST_GUARD_SINK.reset(sink_token)
 
 
+def _extract_collection_error_detail(longrepr_msg: str) -> str:
+    lines = [ln.strip() for ln in longrepr_msg.strip().splitlines() if ln.strip()]
+    if not lines:
+        return "collection error"
+    e_lines: list[str] = []
+    for ln in lines:
+        if ln.startswith(("E ", "E\t")):
+            stripped = ln[1:].strip()
+            if stripped:
+                e_lines.append(stripped)
+    for cand in reversed(e_lines):
+        if any(
+            tok in cand
+            for tok in (
+                "ModuleNotFoundError",
+                "ImportError",
+                "SyntaxError",
+                "Error:",
+                "Exception:",
+                "ERROR",
+            )
+        ):
+            return cand
+    if e_lines:
+        return e_lines[-1]
+    for ln in lines:
+        if any(tok in ln for tok in ("ModuleNotFoundError", "ImportError", "SyntaxError", "ERROR")):
+            return ln
+    return lines[-1]
+
+
+def _extract_stream_error_detail(stream_lines: Iterable[str]) -> str | None:
+    best_err: str | None = None
+    best_generic: str | None = None
+    for raw in stream_lines:
+        ln = raw.strip()
+        if not ln:
+            continue
+        cand = ln[1:].strip() if ln.startswith(("E ", "E\t")) else ln
+        if any(
+            tok in cand
+            for tok in ("ModuleNotFoundError:", "ImportError:", "SyntaxError:")
+        ):
+            best_err = cand
+        elif cand.startswith(("ImportError while", "ERROR:", "ERROR ")) or "ERROR:" in cand:
+            if best_generic is None:
+                best_generic = cand
+    return best_err or best_generic
+
+
+class _TeeTextStream:
+    """Lightweight stdout/stderr tee that captures lines without breaking fd/stream identity."""
+
+    def __init__(self, wrapped: Any, sink: collections.deque[str]) -> None:
+        self._wrapped = wrapped
+        self._sink = sink
+        self._buf = ""
+
+    def write(self, s: Any) -> int:
+        text = s if isinstance(s, str) else str(s)
+        if text:
+            self._buf += text
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                stripped = line.strip()
+                if stripped:
+                    self._sink.append(stripped)
+        return self._wrapped.write(s)
+
+    def flush(self) -> None:
+        if self._buf.strip():
+            self._sink.append(self._buf.strip())
+            self._buf = ""
+        self._wrapped.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+
 def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -> None:
     """Invoke pytest.main; the target counts as reached only when a test body ran to an outcome.
 
@@ -988,6 +1068,8 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             self.unconsumed_return_errors: list[str] = []
             self._unconsumed_return_reports: set[int] = set()
             self._unconsumed_return_nodeids: set[str] = set()
+            self.collect_errors: list[str] = []
+            self._collect_error_reports: set[int] = set()
             self._setup_error_reports: set[int] = set()
             self._setup_error_nodeids: set[str] = set()
             self._guard_rejected: list[tuple[str, str]] = []
@@ -1037,11 +1119,11 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             longrepr_msg = str(
                 getattr(report, "longreprtext", "") or getattr(report, "longrepr", "") or ""
             )
+            nodeid = getattr(report, "nodeid", None) or self.fallback_name
             if (
                 "'yield' keyword is allowed in fixtures, but not in tests" in longrepr_msg
                 or "yield tests were removed" in longrepr_msg
             ):
-                nodeid = getattr(report, "nodeid", None) or self.fallback_name
                 self._unconsumed_return_reports.add(id(report))
                 self._unconsumed_return_nodeids.add(nodeid)
                 lines = [ln.strip() for ln in longrepr_msg.strip().splitlines() if ln.strip()]
@@ -1057,6 +1139,17 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                     else "'yield' keyword is allowed in fixtures, but not in tests",
                 )
                 self.unconsumed_return_errors.append(f"{nodeid}: {detail}")
+                return
+            if id(report) not in self._collect_error_reports:
+                self._collect_error_reports.add(id(report))
+                detail = _extract_collection_error_detail(longrepr_msg)
+                entry = detail if (not nodeid or nodeid in detail) else f"{nodeid}: {detail}"
+                self.collect_errors.append(entry)
+
+        def pytest_internalerror(self, excrepr: Any, excinfo: Any = None) -> None:
+            detail = _extract_collection_error_detail(str(excrepr or ""))
+            if detail:
+                self.collect_errors.append(detail)
 
         @pytest.hookimpl(tryfirst=True)
         def pytest_runtest_protocol(self, item: Any, nextitem: Any) -> None:
@@ -1375,7 +1468,12 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
 
     tracker = _UnittestExecutionTracker()
     plugin = _TargetReachedPlugin(fallback_name, tracker)
+    stream_lines: collections.deque[str] = collections.deque(maxlen=256)
     saved_streams = _save_std_streams()
+    tee_out = _TeeTextStream(saved_streams[0], stream_lines)
+    tee_err = _TeeTextStream(saved_streams[1], stream_lines)
+    sys.stdout = tee_out
+    sys.stderr = tee_err
     try:
         with _guard_sync_unittest_methods(
             sink=plugin._guard_rejected,
@@ -1387,6 +1485,14 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 plugins=[plugin],
             )
     finally:
+        try:
+            tee_out.flush()
+        except Exception:
+            pass
+        try:
+            tee_err.flush()
+        except Exception:
+            pass
         _restore_std_streams(saved_streams)
     if plugin.aborted:
         return  # the scheduler's latched abort is the run's one result
@@ -1407,18 +1513,22 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 f"{fallback_name} (not run: {plugin.unsupported_unittest_errors[0]})"
             )
         raise RuntimeError("\n".join(plugin.unsupported_unittest_errors))
+    stream_err = _extract_stream_error_detail(stream_lines)
     not_found = rc == 4 and plugin.not_found is not None
     usage_error = rc == 4 and not not_found
     unsupported_coro_only = (
         rc != 0
         and plugin.unsupported_coro > 0
         and plugin.first_failure is None
+        and not plugin.collect_errors
         and effective_executed == 0
     )
     if not_found or usage_error:
         detail = (
             plugin.not_found
             or plugin.usage_error
+            or (plugin.collect_errors[0] if plugin.collect_errors else None)
+            or stream_err
             or plugin.first_failure
             or f"pytest exited with code {rc}"
         )
@@ -1429,6 +1539,17 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             f"Target not found / collection error for {fallback_name}: {detail} (pytest exited with code {rc})"
         )
     if rc not in (0, 5) and not unsupported_coro_only:
+        collect_detail = (
+            plugin.collect_errors[0]
+            if plugin.collect_errors
+            else (stream_err if rc in (2, 3, 4) else None)
+        )
+        if collect_detail is not None and plugin.first_failure is None:
+            if effective_executed == 0:
+                mark_active_target_not_reached(f"{fallback_name} (not run: {collect_detail})")
+            raise _PytestHarnessFailureError(
+                f"Pytest collection error for {fallback_name}: {collect_detail} (pytest exited with code {rc})"
+            )
         if effective_executed == 0:
             reason = plugin.first_failure or f"pytest exited with code {rc} before reaching target"
             mark_active_target_not_reached(f"{fallback_name} (not run: {reason})")
@@ -1439,6 +1560,10 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             raise RuntimeError(
                 f"pytest could not execute async def test(s) without an async plugin: "
                 f"{plugin.first_unsupported_coro} (pytest exited with code {rc})"
+            )
+        if rc == 2:
+            raise _PytestHarnessFailureError(
+                f"Pytest collection/interruption error for {fallback_name} (pytest exited with code {rc})"
             )
         exc_cls = AssertionError if plugin.has_assertion_failure else RuntimeError
         raise exc_cls(f"pytest exited with code {rc}")
@@ -1795,7 +1920,13 @@ def _run_unittest_cli(unittest_args: list[str], project_root: Path, target: str)
     _finalize_unittest_result(result, target)
 
 
-def _run_unittest_target(target: str, project_root: Path) -> None:
+def _run_unittest_target(
+    target: str,
+    project_root: Path,
+    *,
+    apply_module_hooks: bool = False,
+    preloaded_module: Any = None,
+) -> None:
     raw_args = _target_args(target, project_root)
     module_kind, normalized_args = _strip_module_invocation(raw_args)
     if module_kind == "unittest":
@@ -1814,26 +1945,46 @@ def _run_unittest_target(target: str, project_root: Path) -> None:
     loader = unittest.TestLoader()
     name, *selectors = _split_nodeid(target)
     path = project_root / name
+    loaded_module: Any = None
     if path.is_dir():
         suite = loader.discover(str(path))
     elif path.is_file():
-        module = _load_module_from_path(path, project_root)
-        suite = (loader.loadTestsFromName(".".join(selectors), module)
-                 if selectors else loader.loadTestsFromModule(module))
+        loaded_module = (
+            preloaded_module
+            if preloaded_module is not None
+            else _load_module_from_path(path, project_root)
+        )
+        suite = (
+            loader.loadTestsFromName(".".join(selectors), loaded_module)
+            if selectors
+            else loader.loadTestsFromModule(loaded_module)
+        )
     else:
         suite = loader.loadTestsFromName(".".join([name, *selectors]))
+        if apply_module_hooks:
+            loaded_module = sys.modules.get(name)
     if loader.errors:
         raise RuntimeError("\n".join(loader.errors))
     if not suite.countTestCases():
         raise RuntimeError(f"No unittest tests discovered for {target}")
 
-    with _guard_sync_unittest_methods():
-        result = unittest.TextTestRunner(
-            stream=sys.stdout,
-            verbosity=2,
-            resultclass=_TargetTrackingTestResult,
-        ).run(suite)
-    _finalize_unittest_result(result, target)
+    def _exec_suite() -> None:
+        with _guard_sync_unittest_methods():
+            result = unittest.TextTestRunner(
+                stream=sys.stdout,
+                verbosity=2,
+                resultclass=_TargetTrackingTestResult,
+            ).run(suite)
+        _finalize_unittest_result(result, target)
+
+    if apply_module_hooks and loaded_module is not None:
+        has_mod_hooks = callable(getattr(loaded_module, "setup_module", None)) or callable(
+            getattr(loaded_module, "teardown_module", None)
+        )
+        if has_mod_hooks:
+            _run_in_module_and_class_scope(loaded_module, _exec_suite)
+            return
+    _exec_suite()
 
 
 def _validate_script(body: Path) -> None:
@@ -2158,13 +2309,30 @@ def _collect_without_pytest_class_methods(
 ) -> tuple[list[tuple[str, str]], list[str]]:
     method_specs: list[tuple[str, str]] = []
     unrunnable: list[str] = []
-    raw_methods = [
-        (m_name, m_val)
-        for m_name, m_val in vars(cls).items()
-        if m_name.startswith("test_")
-        and callable(m_val)
-        and getattr(m_val, "__test__", True) is not False
-    ]
+    if getattr(cls, "__test__", True) is False:
+        return method_specs, unrunnable
+    seen: set[str] = set()
+    raw_methods: list[tuple[str, Any]] = []
+    for base in cls.__mro__:
+        if base is object:
+            continue
+        for m_name, m_val in vars(base).items():
+            if not m_name.startswith("test_") or m_name in seen:
+                continue
+            seen.add(m_name)
+            unwrapped = (
+                m_val.__func__
+                if isinstance(m_val, (classmethod, staticmethod))
+                else m_val
+            )
+            if not callable(unwrapped):
+                continue
+            if (
+                getattr(m_val, "__test__", True) is False
+                or getattr(unwrapped, "__test__", True) is False
+            ):
+                continue
+            raw_methods.append((m_name, m_val))
     if not raw_methods:
         return method_specs, unrunnable
     if not _can_zero_arg_call(cls):
@@ -2223,26 +2391,35 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
             if len(parts) == 2:
                 fn = getattr(obj, parts[1])
                 if isinstance(fn, type):
-                    if not issubclass(fn, unittest.TestCase):
-                        method_specs, unrunnable = _collect_without_pytest_class_methods(
-                            fn, parts[0], parts[1]
+                    if issubclass(fn, unittest.TestCase):
+                        return (
+                            lambda: _run_unittest_target(
+                                target,
+                                project_root,
+                                apply_module_hooks=True,
+                                preloaded_module=mod,
+                            ),
+                            include_paths,
                         )
-                        if unrunnable:
-                            return (
-                                _make_harness_error_callable(
-                                    target, f"pytest is required: {'; '.join(unrunnable)}"
-                                ),
-                                include_paths,
-                            )
-                        if method_specs:
-                            return (
-                                lambda: _run_in_module_and_class_scope(
-                                    mod,
-                                    lambda: _run_without_pytest_class_methods(fn, method_specs)[0],
-                                    cls=fn,
-                                ),
-                                include_paths,
-                            )
+                    method_specs, unrunnable = _collect_without_pytest_class_methods(
+                        fn, parts[0], parts[1]
+                    )
+                    if unrunnable:
+                        return (
+                            _make_harness_error_callable(
+                                target, f"pytest is required: {'; '.join(unrunnable)}"
+                            ),
+                            include_paths,
+                        )
+                    if method_specs:
+                        return (
+                            lambda: _run_in_module_and_class_scope(
+                                mod,
+                                lambda: _run_without_pytest_class_methods(fn, method_specs)[0],
+                                cls=fn,
+                            ),
+                            include_paths,
+                        )
                 else:
                     wrapped = _wrap_without_pytest_callable(
                         fn,
@@ -2266,9 +2443,19 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
                     )
             elif len(parts) == 3:
                 cls = getattr(obj, parts[1])
+                if isinstance(cls, type) and issubclass(cls, unittest.TestCase):
+                    return (
+                        lambda: _run_unittest_target(
+                            target,
+                            project_root,
+                            apply_module_hooks=True,
+                            preloaded_module=mod,
+                        ),
+                        include_paths,
+                    )
                 if not (isinstance(cls, type) and issubclass(cls, unittest.TestCase)):
                     m_val = getattr(cls, parts[2])
-                    cls_dict_val = cls.__dict__.get(parts[2], m_val)
+                    cls_dict_val = inspect.getattr_static(cls, parts[2], m_val)
                     if not _can_zero_arg_call(cls) or not _is_zero_arg_class_method(
                         cls, parts[2], cls_dict_val
                     ):
@@ -2411,7 +2598,9 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
         except (ImportError, TypeError):
             pass
 
-    return lambda: _run_unittest_target(target, project_root), include_paths
+    return lambda: _run_unittest_target(
+        target, project_root, apply_module_hooks=True
+    ), include_paths
 
 
 def _build_error_result(

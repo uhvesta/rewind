@@ -357,6 +357,67 @@ pub fn expand_java_classpath_wildcards(entries: &[PathBuf], base_dir: &Path) -> 
     out
 }
 
+fn lexical_normalize_path(path: PathBuf) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        path
+    } else {
+        out
+    }
+}
+
+fn lexical_absolutize_against(base_dir: &Path, entry: &Path) -> PathBuf {
+    if entry.is_absolute() {
+        return entry.to_path_buf();
+    }
+    let abs_base = if base_dir.is_absolute() {
+        base_dir.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(base_dir)
+    } else {
+        base_dir.to_path_buf()
+    };
+    lexical_normalize_path(abs_base.join(entry))
+}
+
+/// Expand Java classpath wildcards AND resolve any relative classpath entries (including
+/// non-wildcard entries and unexpanded wildcard directories) to absolute paths against `base_dir`
+/// so downstream hashing and worker launch resolve them against the same working directory.
+pub(crate) fn resolve_classpath_entries_against_base(
+    entries: &[PathBuf],
+    base_dir: &Path,
+) -> Vec<PathBuf> {
+    let expanded = expand_java_classpath_wildcards(entries, base_dir);
+    let mut out = Vec::with_capacity(expanded.len());
+    for entry in expanded {
+        if is_java_classpath_wildcard(&entry) {
+            let raw_dir = entry
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if raw_dir.is_relative() {
+                out.push(lexical_absolutize_against(base_dir, raw_dir).join("*"));
+            } else {
+                out.push(entry);
+            }
+        } else if entry.is_relative() {
+            out.push(lexical_absolutize_against(base_dir, &entry));
+        } else {
+            out.push(entry);
+        }
+    }
+    out
+}
+
 fn finalize_classpath_entries(entries: Vec<PathBuf>, agent_jar: &Path) -> (Vec<PathBuf>, String) {
     let agent_canon = fs_canon(agent_jar);
     let mut full_cp_entries = entries.clone();
@@ -396,31 +457,36 @@ fn resolve_classpath_for_target(
     let raw_cp = cli_cp
         .map(str::to_string)
         .or_else(|| env::var("CLASSPATH").ok().filter(|s| !s.trim().is_empty()));
+    let abs_work_dir = lexical_absolutize_against(Path::new("."), work_dir);
 
     let mut entries: Vec<PathBuf> = Vec::new();
     if let Some(cp) = raw_cp {
         let raw_parts: Vec<PathBuf> = env::split_paths(&cp)
             .filter(|p| !p.as_os_str().is_empty())
             .collect();
-        entries.extend(expand_java_classpath_wildcards(&raw_parts, work_dir));
+        entries.extend(resolve_classpath_entries_against_base(
+            &raw_parts,
+            &abs_work_dir,
+        ));
     } else {
         for rel in ["build/classes/java/test", "build/classes/kotlin/test"] {
-            push_unique_existing(&mut entries, work_dir.join(rel));
+            push_unique_existing(&mut entries, abs_work_dir.join(rel));
         }
-        for custom_dir in discover_custom_gradle_classes_dirs(&work_dir.join("build/classes/java"))
+        for custom_dir in
+            discover_custom_gradle_classes_dirs(&abs_work_dir.join("build/classes/java"))
         {
             push_unique_existing(&mut entries, custom_dir);
         }
         for custom_dir in
-            discover_custom_gradle_classes_dirs(&work_dir.join("build/classes/kotlin"))
+            discover_custom_gradle_classes_dirs(&abs_work_dir.join("build/classes/kotlin"))
         {
             push_unique_existing(&mut entries, custom_dir);
         }
         for default_rel in ["build/classes/java/main", "build/classes/kotlin/main"] {
-            push_unique_existing(&mut entries, work_dir.join(default_rel));
+            push_unique_existing(&mut entries, abs_work_dir.join(default_rel));
         }
-        if work_dir.join("pom.xml").is_file() {
-            let selected = select_maven_modules_for_target(work_dir, target)
+        if abs_work_dir.join("pom.xml").is_file() {
+            let selected = select_maven_modules_for_target(&abs_work_dir, target)
                 .ok()
                 .filter(|dirs| !dirs.is_empty());
             if let Some(mod_dirs) = selected {
@@ -429,20 +495,20 @@ fn resolve_classpath_for_target(
                     push_unique_existing(&mut entries, mod_dir.join("target/classes"));
                 }
             } else {
-                push_unique_existing(&mut entries, work_dir.join("target/test-classes"));
-                push_unique_existing(&mut entries, work_dir.join("target/classes"));
-                for mod_dir in discover_maven_module_dirs(work_dir) {
+                push_unique_existing(&mut entries, abs_work_dir.join("target/test-classes"));
+                push_unique_existing(&mut entries, abs_work_dir.join("target/classes"));
+                for mod_dir in discover_maven_module_dirs(&abs_work_dir) {
                     push_unique_existing(&mut entries, mod_dir.join("target/test-classes"));
                     push_unique_existing(&mut entries, mod_dir.join("target/classes"));
                 }
             }
         } else {
-            push_unique_existing(&mut entries, work_dir.join("target/test-classes"));
-            push_unique_existing(&mut entries, work_dir.join("target/classes"));
+            push_unique_existing(&mut entries, abs_work_dir.join("target/test-classes"));
+            push_unique_existing(&mut entries, abs_work_dir.join("target/classes"));
         }
-        push_unique_existing(&mut entries, work_dir.join("."));
+        push_unique_existing(&mut entries, abs_work_dir.clone());
         if entries.is_empty() {
-            entries.push(work_dir.to_path_buf());
+            entries.push(abs_work_dir);
         }
     }
 
@@ -674,7 +740,7 @@ fn probe_maven_classpath(root: &Path, target: Option<&str>, no_cache: bool) -> R
         let raw_parts: Vec<PathBuf> = env::split_paths(raw.trim())
             .filter(|p| !p.as_os_str().is_empty())
             .collect();
-        for part in expand_java_classpath_wildcards(&raw_parts, root) {
+        for part in resolve_classpath_entries_against_base(&raw_parts, root) {
             push_unique_existing(&mut entries, part);
         }
     }
@@ -811,13 +877,28 @@ pub(crate) fn resolve_launch(
         _ if explicit_cp => "cp",
         _ => "heuristic",
     };
+    let effective_work_dir = meta
+        .working_dir
+        .as_deref()
+        .map(|wd| lexical_absolutize_against(root, wd))
+        .unwrap_or_else(|| lexical_absolutize_against(Path::new("."), root));
     let (entries, cp) = if meta.classpath.is_empty() || cli_cp.is_some() {
-        heuristic_classpath(cli_cp, agent_jar, root, task, target)
+        heuristic_classpath_with_effective_dir(
+            cli_cp,
+            agent_jar,
+            root,
+            &effective_work_dir,
+            task,
+            target,
+        )
     } else {
-        let mut entries = expand_java_classpath_wildcards(&meta.classpath, root);
-        for dir in &meta.test_classes_dirs {
-            if !entries.contains(dir) {
-                entries.push(dir.clone());
+        let mut entries =
+            resolve_classpath_entries_against_base(&meta.classpath, &effective_work_dir);
+        for dir in
+            resolve_classpath_entries_against_base(&meta.test_classes_dirs, &effective_work_dir)
+        {
+            if !entries.contains(&dir) {
+                entries.push(dir);
             }
         }
         finalize_classpath_entries(entries, agent_jar)
@@ -899,18 +980,40 @@ fn heuristic_classpath(
     gradle_task: Option<&str>,
     target: Option<&str>,
 ) -> (Vec<PathBuf>, String) {
+    heuristic_classpath_with_effective_dir(
+        cli_cp,
+        agent_jar,
+        work_dir,
+        work_dir,
+        gradle_task,
+        target,
+    )
+}
+
+fn heuristic_classpath_with_effective_dir(
+    cli_cp: Option<&str>,
+    agent_jar: &Path,
+    project_root: &Path,
+    effective_work_dir: &Path,
+    gradle_task: Option<&str>,
+    target: Option<&str>,
+) -> (Vec<PathBuf>, String) {
     let raw_cp = cli_cp
         .map(str::to_string)
         .or_else(|| env::var("CLASSPATH").ok().filter(|s| !s.trim().is_empty()));
     let trimmed_task = gradle_task.map(str::trim).filter(|s| !s.is_empty());
-    if raw_cp.is_some() || trimmed_task.is_none() {
-        return resolve_classpath_for_target(cli_cp, agent_jar, work_dir, target);
+    if raw_cp.is_some() {
+        return resolve_classpath_for_target(cli_cp, agent_jar, effective_work_dir, target);
+    }
+    if trimmed_task.is_none() {
+        return resolve_classpath_for_target(None, agent_jar, project_root, target);
     }
 
-    let task_info = rewind_core::gradle::resolve_gradle_test_task(work_dir, trimmed_task);
+    let abs_root = lexical_absolutize_against(Path::new("."), project_root);
+    let task_info = rewind_core::gradle::resolve_gradle_test_task(&abs_root, trimmed_task);
     let mut entries: Vec<PathBuf> = Vec::new();
     for rel in &task_info.classes_dirs {
-        push_unique_existing(&mut entries, work_dir.join(rel));
+        push_unique_existing(&mut entries, abs_root.join(rel));
     }
     if let Some((proj_path, _)) = task_info.task_path.rsplit_once(':') {
         let rel_prefix = proj_path.trim_start_matches(':').replace(':', "/");
@@ -920,11 +1023,11 @@ fn heuristic_classpath(
                 format!("{rel_prefix}/build/classes/kotlin/main"),
                 format!("{rel_prefix}/build/resources/main"),
             ] {
-                push_unique_existing(&mut entries, work_dir.join(rel));
+                push_unique_existing(&mut entries, abs_root.join(rel));
             }
         }
     }
-    let (default_entries, _) = resolve_classpath_for_target(None, agent_jar, work_dir, target);
+    let (default_entries, _) = resolve_classpath_for_target(None, agent_jar, &abs_root, target);
     for p in default_entries {
         if !entries.contains(&p) {
             entries.push(p);
@@ -2181,5 +2284,87 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
             !entries.iter().any(|p| p.to_string_lossy().ends_with('*')),
             "{entries:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn o_rust_08_resolve_launch_resolves_relative_classpath_entries_against_gradle_work_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env = EnvVarGuard::acquire(&["REWIND_SKIP_GRADLE_PROBE"]);
+        _env.remove("REWIND_SKIP_GRADLE_PROBE");
+
+        let dir = TestTempDir::new("o-rust-08-rel-cp");
+        let root = fs_canon(dir.path());
+        let sub = root.join("subproject");
+        let agent = root.join("agent.jar");
+        write_fake_file(&agent, b"PK\x03\x04agent");
+        write_fake_file(&root.join("build/libs/wrong.jar"), b"cli-cwd-jar");
+        write_fake_file(&sub.join("build/libs/app.jar"), b"gradle-workdir-jar");
+        write_fake_file(&sub.join("custom/rel.jar"), b"custom-rel-jar");
+        write_fake_file(&sub.join("build/classes/java/test/AppTest.class"), b"\xCA\xFE\xBA\xBE");
+
+        let gradlew = root.join("gradlew");
+        fs::write(
+            &gradlew,
+            format!(
+                "#!/bin/sh\n\
+                 echo 'REWIND_TEST_TASK_PATH=:subproject:test'\n\
+                 echo 'REWIND_TEST_PROJECT_DIR={sub}'\n\
+                 echo 'REWIND_TEST_WORKING_DIR={sub}'\n\
+                 echo 'REWIND_TEST_CLASSES_DIRS=build/classes/java/test'\n\
+                 echo 'REWIND_TEST_CLASSPATH=build/libs/app.jar:build/classes/java/test'\n\
+                 echo 'REWIND_TEST_JVM_ARGS_JSON=[]'\n\
+                 echo 'REWIND_TEST_SYSPROPS_JSON={{}}'\n",
+                sub = sub.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (probed_entries, probed_cp, meta) = resolve_launch(
+            None,
+            &agent,
+            &root,
+            Some(":subproject:test"),
+            &[],
+            None,
+            &ProbeContext {
+                no_cache: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(meta.working_dir.as_deref(), Some(sub.as_path()));
+        assert!(probed_entries.iter().all(|p| p.is_absolute()), "{probed_entries:?}");
+        assert!(
+            probed_entries.contains(&sub.join("build/libs/app.jar")),
+            "{probed_entries:?}"
+        );
+        assert!(
+            probed_entries.contains(&sub.join("build/classes/java/test")),
+            "{probed_entries:?}"
+        );
+        let cp_paths: Vec<PathBuf> = env::split_paths(&probed_cp).collect();
+        assert!(cp_paths.iter().all(|p| p.is_absolute()), "{cp_paths:?}");
+        assert!(cp_paths.contains(&sub.join("build/libs/app.jar")), "{cp_paths:?}");
+
+        // Explicit relative --cp entry with Gradle working_dir also resolves against effective work_dir.
+        let (cli_entries, cli_cp, _) = resolve_launch(
+            Some("custom/rel.jar"),
+            &agent,
+            &root,
+            Some(":subproject:test"),
+            &[],
+            None,
+            &ProbeContext {
+                no_cache: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cli_entries, vec![sub.join("custom/rel.jar")]);
+        let cli_cp_paths: Vec<PathBuf> = env::split_paths(&cli_cp).collect();
+        assert!(cli_cp_paths.contains(&sub.join("custom/rel.jar")), "{cli_cp_paths:?}");
     }
 }

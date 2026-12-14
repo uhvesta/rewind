@@ -734,11 +734,11 @@ def canonicalize_safe_race_key(val: Any, *, _depth: int = 0) -> Any:
                 return _CANONICAL_MISSING
             out_items.append(canon_item)
         return tuple(out_items)
-    if isinstance(val, _orig.orig_builtins_frozenset) and (
+    if (
         val_type is _orig.orig_builtins_frozenset
         or (val_type.__module__ == "rewindpy.patch" and val_type.__name__ == "_RewindFrozenSet")
     ):
-        if _depth >= 8 or len(val) > 64:
+        if _depth >= 8 or _orig.orig_builtins_frozenset.__len__(val) > 64:
             return _CANONICAL_MISSING
         fs_items: list[Any] = []
         for item in _orig.orig_builtins_frozenset.__iter__(val):
@@ -748,6 +748,22 @@ def canonicalize_safe_race_key(val: Any, *, _depth: int = 0) -> Any:
             fs_items.append(canon_item)
         return _orig.orig_builtins_frozenset(fs_items)
     return _CANONICAL_MISSING
+
+
+def is_safe_dict_for_lookup(mapping: dict[Any, Any], *, max_keys: int = 256) -> bool:
+    """Return True iff mapping is small and every resident key is a known-safe built-in."""
+    try:
+        if dict.__len__(mapping) > max_keys:
+            return False
+        for rk in dict.keys(mapping):
+            rk_type = type(rk)
+            if rk_type in SAFE_RACE_KEY_TYPES or rk is None:
+                continue
+            if canonicalize_safe_race_key(rk) is _CANONICAL_MISSING:
+                return False
+        return True
+    except Exception:
+        return False
 
 
 def is_statically_hashable_nonprimitive(val: Any, *, _depth: int = 0) -> bool:
@@ -4229,7 +4245,8 @@ class RewindScheduler:
     _TIME_POLL_THRESHOLD = 64
     _TIME_POLL_LINEAR_ADVANCES = 64
     _TIME_POLL_BASE_QUANTUM_NS = 1_000_000
-    _TIME_POLL_MAX_QUANTUM_NS = 1_000_000_000
+    _TIME_POLL_SINGLE_THREAD_MAX_QUANTUM_NS = 20_000_000
+    _TIME_POLL_MAX_QUANTUM_NS = 100_000_000
     # Program clock reads (time.monotonic/perf_counter/time, loop.time); a read during a
     # spin resets its quantum so `while loop.time() < t` cannot overshoot t by a big jump.
     _clock_read_seq: int = 0
@@ -4273,17 +4290,26 @@ class RewindScheduler:
             return
         self._consecutive_time_polls = 0
         now = self.virtual_time_ns
-        quantum = self._time_poll_quantum_ns
         earliest = self._earliest_pending_timer_ns_locked()
+        # Keep single-threaded clock-poll jumps tightly bounded so tight loops and
+        # timing checks (e.g. Hypothesis deadlines) never experience 1s spikes; allow
+        # faster acceleration only when multiple threads or a pending timer exist.
+        has_peers_or_timer = self.live_thread_count > 1 or earliest is not None
+        max_quantum = (
+            self._TIME_POLL_MAX_QUANTUM_NS
+            if has_peers_or_timer
+            else self._TIME_POLL_SINGLE_THREAD_MAX_QUANTUM_NS
+        )
+        quantum = min(self._time_poll_quantum_ns, max_quantum)
         if earliest is not None and earliest > now:
             delta = max(1, min(earliest - now, quantum))
         else:
             delta = quantum
-        # Keep 1 ms resolution for short (< 64 ms) polling loops; after 64 consecutive
-        # poll advances without progress, grow quantum geometrically (cap at 1 s).
+        # Keep 1 ms resolution during the initial linear polling window; afterwards
+        # grow quantum geometrically up to the mode-appropriate cap.
         self._time_poll_advances += 1
         if self._time_poll_advances >= self._TIME_POLL_LINEAR_ADVANCES:
-            self._time_poll_quantum_ns = min(quantum * 2, self._TIME_POLL_MAX_QUANTUM_NS)
+            self._time_poll_quantum_ns = min(quantum * 2, max_quantum)
         else:
             self._time_poll_quantum_ns = self._TIME_POLL_BASE_QUANTUM_NS
         self._advance_clock_locked(delta)

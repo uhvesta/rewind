@@ -19,15 +19,12 @@ final class RewindVarHandleSupport {
 
     /** {@code VarHandle.hasInvokeExactBehavior()} (JDK 16+), or null. */
     private static final Method HAS_INVOKE_EXACT_BEHAVIOR = resolveHasInvokeExactBehavior();
-    private static final MethodHandle FILTER_TO_METHOD_HANDLE = resolveSelfStatic(
-            "filterToMethodHandle",
-            MethodType.methodType(void.class, VarHandle.class, VarHandle.AccessMode.class));
+    private static final MethodHandle FOLD_TO_METHOD_HANDLE = resolveSelfStatic(
+            "foldToMethodHandle",
+            MethodType.methodType(MethodHandle.class, MethodHandle.class, VarHandle.class, VarHandle.AccessMode.class));
     private static final MethodHandle FOLD_DERIVED_VH = resolveSelfStatic(
             "foldDerivedVarHandle",
             MethodType.methodType(VarHandle.class, VarHandle.class, VarHandle.class));
-    private static final MethodHandle FOLD_BOUND_INVOKER = resolveSelfStatic(
-            "foldBoundInvoker",
-            MethodType.methodType(void.class, VarHandle.class, VarHandle.AccessMode.class, MethodType.class));
     private static final MethodHandle FILTER_ARRAY_ELEMENT_VH = resolveSelfStatic(
             "filterArrayElementVarHandle",
             MethodType.methodType(VarHandle.class, VarHandle.class));
@@ -70,19 +67,16 @@ final class RewindVarHandleSupport {
     }
 
     @SuppressWarnings("unused")
-    private static void filterToMethodHandle(VarHandle vh, VarHandle.AccessMode mode) {
+    private static MethodHandle foldToMethodHandle(
+            MethodHandle mh, VarHandle vh, VarHandle.AccessMode mode) {
         RewindVarHandles.onToMethodHandle(vh, mode);
+        return RewindJava9Hooks.wrapToMethodHandle(mh, vh, mode);
     }
 
     @SuppressWarnings("unused")
     private static VarHandle foldDerivedVarHandle(VarHandle derived, VarHandle source) {
         RewindVarHandles.registerDerivedHandle(source, derived);
         return derived;
-    }
-
-    @SuppressWarnings("unused")
-    private static void foldBoundInvoker(VarHandle vh, VarHandle.AccessMode mode, MethodType type) {
-        RewindVarHandles.onVarHandleInvoker(vh, mode, type, false);
     }
 
     @SuppressWarnings("unused")
@@ -287,12 +281,12 @@ final class RewindVarHandleSupport {
         if (mh == null || name == null) {
             return mh;
         }
-        if ("toMethodHandle".equals(name) && FILTER_TO_METHOD_HANDLE != null) {
+        if ("toMethodHandle".equals(name) && FOLD_TO_METHOD_HANDLE != null) {
             if (boundReceiver == null) {
-                return MethodHandles.foldArguments(mh, FILTER_TO_METHOD_HANDLE);
+                return MethodHandles.foldArguments(FOLD_TO_METHOD_HANDLE, mh);
             }
             return MethodHandles.foldArguments(
-                    mh, MethodHandles.insertArguments(FILTER_TO_METHOD_HANDLE, 0, boundReceiver));
+                    MethodHandles.insertArguments(FOLD_TO_METHOD_HANDLE, 1, boundReceiver), mh);
         }
         if (("withInvokeExactBehavior".equals(name) || "withInvokeBehavior".equals(name))
                 && FOLD_DERIVED_VH != null) {
@@ -303,14 +297,11 @@ final class RewindVarHandleSupport {
                     mh, MethodHandles.insertArguments(FOLD_DERIVED_VH, 1, boundReceiver));
         }
         VarHandle.AccessMode mode = accessModeForMethodName(name);
-        if (mode != null && isMutatingAccessMode(mode)) {
+        if (mode != null) {
             if (boundReceiver == null) {
                 return RewindJava9Hooks.wrapVarHandleInvokerHandle(mh, mode, type, false);
             }
-            if (FOLD_BOUND_INVOKER != null) {
-                MethodHandle guard = MethodHandles.insertArguments(FOLD_BOUND_INVOKER, 0, boundReceiver, mode, type);
-                return MethodHandles.foldArguments(mh, guard);
-            }
+            return RewindJava9Hooks.wrapBoundVarHandleMethod(mh, boundReceiver, mode, type);
         }
         return mh;
     }

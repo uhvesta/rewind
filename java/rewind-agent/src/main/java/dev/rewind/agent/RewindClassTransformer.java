@@ -211,11 +211,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
     private static final Set<String> ATOMIC_METHODS = unmodifiableSet(
             "get", "getAcquire", "getOpaque", "getPlain",
+            "getReference", "getStamp", "isMarked",
             "set", "lazySet", "setRelease", "setOpaque", "setPlain",
             "getAndSet",
             "compareAndSet", "weakCompareAndSet",
             "weakCompareAndSetPlain", "weakCompareAndSetAcquire",
             "weakCompareAndSetRelease", "weakCompareAndSetVolatile",
+            "attemptStamp", "attemptMark",
             "compareAndExchange", "compareAndExchangeAcquire", "compareAndExchangeRelease",
             "getAndIncrement", "incrementAndGet",
             "getAndDecrement", "decrementAndGet",
@@ -3119,7 +3121,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 if (instrumentField) {
                     if (opcode == Opcodes.GETSTATIC) {
-                        super.visitLdcInsn(hookOwner);
+                        pushStaticFieldTarget(owner, hookOwner);
                         emitOnFieldAccess(hookOwner, name, descriptor, ownerCanonical, false, isVolatile);
                         super.visitFieldInsn(opcode, owner, name, descriptor);
                         if (staleReadsEnabled && !isVolatile) {
@@ -3129,7 +3131,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             Type fieldType = Type.getType(descriptor);
                             int valLocal = newLocal(fieldType);
                             storeLocal(valLocal);
-                            super.visitLdcInsn(hookOwner);
+                            pushStaticFieldTarget(owner, hookOwner);
                             super.visitLdcInsn(hookOwner);
                             super.visitLdcInsn(name);
                             super.visitLdcInsn(descriptor);
@@ -3141,7 +3143,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         }
                         return;
                     } else if (opcode == Opcodes.PUTSTATIC) {
-                        super.visitLdcInsn(hookOwner);
+                        pushStaticFieldTarget(owner, hookOwner);
                         emitOnFieldAccess(hookOwner, name, descriptor, ownerCanonical, true, isVolatile);
                         if (staleReadsEnabled && !isVolatile) {
                             Label skipStale = new Label();
@@ -3150,7 +3152,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             Type fieldType = Type.getType(descriptor);
                             int newValLocal = newLocal(fieldType);
                             storeLocal(newValLocal);
-                            super.visitLdcInsn(hookOwner);
+                            pushStaticFieldTarget(owner, hookOwner);
                             super.visitLdcInsn(hookOwner);
                             super.visitLdcInsn(name);
                             super.visitLdcInsn(descriptor);
@@ -3242,6 +3244,14 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 maybeEmitStaticUndoBarrier(owner, name, descriptor);
             }
             super.visitFieldInsn(opcode, owner, name, descriptor);
+        }
+
+        private void pushStaticFieldTarget(String symbolicOwner, String hookOwner) {
+            if ((classVersion & 0xFFFF) >= Opcodes.V1_5) {
+                super.visitLdcInsn(Type.getObjectType(symbolicOwner));
+            } else {
+                super.visitLdcInsn(hookOwner);
+            }
         }
 
         private void maybeEmitStaticUndoBarrier(String owner, String name, String descriptor) {
@@ -3461,6 +3471,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         public void visitInvokeDynamicInsn(String name, String descriptor, Handle bsm, Object... bsmArgs) {
             String effectiveDesc = descriptor;
             Object[] effectiveArgs = bsmArgs;
+            List<Handle> putStaticHandles = staticUndoLogEnabled
+                    ? collectPutStaticHandlesFromIndy(bsm, bsmArgs)
+                    : Collections.<Handle>emptyList();
             if (isSerializableLambda(bsm, bsmArgs)) {
                 // A1:BC-02: the serialized form names the implementation handle and javac's $deserializeLambda$
                 // matches it against the original, so the handle stays as compiled (the lambda body, a synthetic
@@ -3481,6 +3494,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     enclosing.probeOnlyBridges = false;
                 }
                 super.visitInvokeDynamicInsn(name, descriptor, bsm, bsmArgs);
+                for (Handle h : putStaticHandles) {
+                    emitStaticSetterHandleRetire(h);
+                }
                 return;
             }
             if (bsm != null && "java/lang/invoke/LambdaMetafactory".equals(bsm.getOwner()) && bsmArgs != null) {
@@ -3515,6 +3531,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
             }
             super.visitInvokeDynamicInsn(name, effectiveDesc, bsm, effectiveArgs);
+            for (Handle h : putStaticHandles) {
+                emitStaticSetterHandleRetire(h);
+            }
         }
 
         /** {@code LambdaMetafactory.altMetafactory} call site with {@code FLAG_SERIALIZABLE} set. */
@@ -4394,9 +4413,111 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return h;
         }
 
+        private boolean isStaticSetterSkippedOwner(String owner, String name, String descriptor) {
+            return owner == null
+                    || owner.isEmpty()
+                    || owner.startsWith("java/")
+                    || owner.startsWith("javax/")
+                    || owner.startsWith("org/jacoco/")
+                    || RewindTypeFilter.isJdkCore(owner)
+                    || isRewindInternal(owner)
+                    || fieldMetaCache.shouldSkipField(loader, owner, name, descriptor);
+        }
+
+        private List<Handle> collectPutStaticHandlesFromIndy(Handle bsm, Object[] bsmArgs) {
+            List<Handle> out = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            collectPutStaticHandles(bsm, out, seen);
+            if (bsmArgs != null) {
+                for (Object arg : bsmArgs) {
+                    collectPutStaticHandles(arg, out, seen);
+                }
+            }
+            return out;
+        }
+
+        private void collectPutStaticHandles(Object cst, List<Handle> out, Set<String> seen) {
+            if (cst instanceof Handle) {
+                Handle h = (Handle) cst;
+                if (h.getTag() == Opcodes.H_PUTSTATIC
+                        && !isStaticSetterSkippedOwner(h.getOwner(), h.getName(), h.getDesc())) {
+                    String key = h.getOwner() + "\u0000" + h.getName() + "\u0000" + h.getDesc();
+                    if (seen.add(key)) {
+                        out.add(h);
+                    }
+                }
+                return;
+            }
+            if (cst instanceof org.objectweb.asm.ConstantDynamic) {
+                org.objectweb.asm.ConstantDynamic condy = (org.objectweb.asm.ConstantDynamic) cst;
+                collectPutStaticHandles(condy.getBootstrapMethod(), out, seen);
+                int count = condy.getBootstrapMethodArgumentCount();
+                for (int i = 0; i < count; i++) {
+                    collectPutStaticHandles(condy.getBootstrapMethodArgument(i), out, seen);
+                }
+            }
+        }
+
+        private void emitStaticSetterHandleRetire(Handle h) {
+            if ((classVersion & 0xFFFF) >= Opcodes.V1_5) {
+                super.visitLdcInsn(Type.getObjectType(h.getOwner()));
+                super.visitLdcInsn(h.getName());
+                super.visitLdcInsn(h.getDesc());
+                super.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        "dev/rewind/rt/RewindStaticUndoLog",
+                        "onBeforeStaticSetterMethodHandle",
+                        "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;)V",
+                        false
+                );
+            } else {
+                super.visitLdcInsn(h.getOwner());
+                super.visitLdcInsn(h.getName());
+                super.visitLdcInsn(h.getDesc());
+                super.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        "dev/rewind/rt/RewindStaticUndoLog",
+                        "onBeforeStaticSetterMethodHandleName",
+                        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                        false
+                );
+            }
+        }
+
         @Override
         public void visitLdcInsn(Object value) {
             super.visitLdcInsn(value);
+            if (value instanceof Handle) {
+                Handle h = (Handle) value;
+                if (staticUndoLogEnabled
+                        && h.getTag() == Opcodes.H_PUTSTATIC
+                        && !isStaticSetterSkippedOwner(h.getOwner(), h.getName(), h.getDesc())) {
+                    if ((classVersion & 0xFFFF) >= Opcodes.V1_5) {
+                        super.visitLdcInsn(Type.getObjectType(h.getOwner()));
+                        super.visitLdcInsn(h.getName());
+                        super.visitLdcInsn(h.getDesc());
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                "dev/rewind/rt/RewindStaticUndoLog",
+                                "onLdcStaticSetterMethodHandle",
+                                "(Ljava/lang/invoke/MethodHandle;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/invoke/MethodHandle;",
+                                false
+                        );
+                    } else {
+                        super.visitLdcInsn(h.getOwner());
+                        super.visitLdcInsn(h.getName());
+                        super.visitLdcInsn(h.getDesc());
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                "dev/rewind/rt/RewindStaticUndoLog",
+                                "onLdcStaticSetterMethodHandleName",
+                                "(Ljava/lang/invoke/MethodHandle;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/invoke/MethodHandle;",
+                                false
+                        );
+                    }
+                }
+                return;
+            }
             if (value instanceof org.objectweb.asm.ConstantDynamic) {
                 org.objectweb.asm.ConstantDynamic condy = (org.objectweb.asm.ConstantDynamic) value;
                 Handle bsm = condy.getBootstrapMethod();
@@ -4430,6 +4551,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                                 "(Ljava/lang/Object;)V",
                                 false
                         );
+                    }
+                }
+                if (staticUndoLogEnabled) {
+                    List<Handle> putStaticHandles = new ArrayList<>();
+                    collectPutStaticHandles(condy, putStaticHandles, new HashSet<String>());
+                    for (Handle h : putStaticHandles) {
+                        emitStaticSetterHandleRetire(h);
                     }
                 }
             }
@@ -5327,7 +5455,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         // The success test below branches; COMPUTE_MAXS cannot emit its stack-map frames.
                         throw new RequiresComputeFramesException();
                     }
-                    boolean cas = ("compareAndSet".equals(name) || isWeakCas) && result.equals(Type.BOOLEAN_TYPE);
+                    boolean cas = ("compareAndSet".equals(name) || isWeakCas
+                            || "attemptStamp".equals(name) || "attemptMark".equals(name))
+                            && result.equals(Type.BOOLEAN_TYPE);
                     int witness = -1;
                     if (cas || exchange) {
                         witness = newLocal(result);
@@ -6561,17 +6691,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 if ("toMethodHandle".equals(name)
                         && "(Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodHandle;".equals(descriptor)) {
-                    int modeLocal = newLocal(Type.getObjectType("java/lang/invoke/VarHandle$AccessMode"));
-                    int vhLocal = newLocal(Type.getObjectType(VARHANDLE_OWNER));
-                    storeLocal(modeLocal);
-                    storeLocal(vhLocal);
-                    loadLocal(vhLocal);
-                    loadLocal(modeLocal);
-                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-                    loadLocal(vhLocal);
-                    loadLocal(modeLocal);
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "onToMethodHandle",
-                            "(Ljava/lang/Object;Ljava/lang/Object;)V", false);
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            JAVA9_HOOKS,
+                            "varHandleToMethodHandle",
+                            "(Ljava/lang/invoke/VarHandle;Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodHandle;",
+                            false);
                     return true;
                 }
             }

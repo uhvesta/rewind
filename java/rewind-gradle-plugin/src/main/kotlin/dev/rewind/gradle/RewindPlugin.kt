@@ -30,6 +30,7 @@ import org.gradle.tooling.events.OperationCompletionListener
 import org.gradle.tooling.events.task.TaskFailureResult
 import org.gradle.tooling.events.task.TaskFinishEvent
 import java.io.File
+import java.lang.ref.WeakReference
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -828,6 +829,7 @@ abstract class RewindPlugin @Inject constructor(
             val plannedPathsRef = AtomicReference<List<String>>(emptyList())
             val plannedPredsJsonRef = AtomicReference<String>("")
             val cleanPlanRef = cleanPlanRefFor(project.gradle)
+            val cleanPlanTasksRef = cleanPlanTasksRefFor(project.gradle)
             val unperformedCleanReason = if (isolatedProjects) "isolated_projects_unsupported" else null
 
             val cleanerProvider = if (cleanToken != null) {
@@ -836,6 +838,7 @@ abstract class RewindPlugin @Inject constructor(
                     token = cleanToken,
                     projectsToAttach = emptyList(),
                     externalCleanPlanRef = cleanPlanRef,
+                    externalCleanPlanTasksRef = cleanPlanTasksRef,
                     unperformedReason = unperformedCleanReason,
                     strictClean = strictCleanProp
                 )
@@ -892,7 +895,7 @@ abstract class RewindPlugin @Inject constructor(
                     plannedPathsRef = plannedPathsRef,
                     plannedPredsJsonRef = plannedPredsJsonRef,
                     cliExcludedTasks = cliExcludedTasks,
-                    cleanPlanRef = if (cleanToken != null) cleanPlanRef else null
+                    cleanPlanTasksRef = cleanPlanTasksRef
                 )
             }
             if (!isolatedProjects) {
@@ -1461,6 +1464,7 @@ abstract class RewindPlugin @Inject constructor(
                     val plannedPathsRef = AtomicReference<List<String>>(emptyList())
                     val plannedPredsJsonRef = AtomicReference<String>("")
                     val cleanPlanRef = cleanPlanRefFor(rootProject.gradle)
+                    val cleanPlanTasksRef = cleanPlanTasksRefFor(rootProject.gradle)
                     val cleanToken = if (cleanStaleOutputsRequested) {
                         cleanStaleOutputsTokenFor(rootProject.gradle)
                     } else {
@@ -1474,6 +1478,7 @@ abstract class RewindPlugin @Inject constructor(
                             token = cleanToken,
                             projectsToAttach = emptyList(),
                             externalCleanPlanRef = cleanPlanRef,
+                            externalCleanPlanTasksRef = cleanPlanTasksRef,
                             strictClean = strictCleanProp
                         ).also { provider ->
                             val cleanTask = RewindStaleOutputCleaner.ensureCleanTask(rootProject, provider)
@@ -1515,7 +1520,7 @@ abstract class RewindPlugin @Inject constructor(
                         plannedPathsRef = plannedPathsRef,
                         plannedPredsJsonRef = plannedPredsJsonRef,
                         cliExcludedTasks = cliExcludedTasks,
-                        cleanPlanRef = if (cleanToken != null) cleanPlanRef else null
+                        cleanPlanTasksRef = if (cleanToken != null) cleanPlanTasksRef else null
                     )
                     val requestedNames = rootProject.gradle.startParameter.taskNames.toSet()
                     for (proj in projectsToOrder) {
@@ -1581,6 +1586,7 @@ abstract class RewindPlugin @Inject constructor(
                         null
                     }
                     val cleanPlanRef = cleanPlanRefFor(rootProject.gradle)
+                    val cleanPlanTasksRef = cleanPlanTasksRefFor(rootProject.gradle)
                     val plannedTaskPathsRef = AtomicReference<List<String>>(emptyList())
                     val plannedPredsJsonRef = AtomicReference<String>("")
                     val expectedOrderableTargetPathsRef = AtomicReference<List<String>>(emptyList())
@@ -1641,6 +1647,7 @@ abstract class RewindPlugin @Inject constructor(
                             token = cleanStaleOutputsToken,
                             projectsToAttach = emptyList(),
                             externalCleanPlanRef = cleanPlanRef,
+                            externalCleanPlanTasksRef = cleanPlanTasksRef,
                             strictClean = strictCleanProp
                         ).also { provider ->
                             val cleanTask = RewindStaleOutputCleaner.ensureCleanTask(rootProject, provider)
@@ -1696,9 +1703,10 @@ abstract class RewindPlugin @Inject constructor(
                         val snapshot = collectOrderableGraphSnapshot(
                             graph = this,
                             cliExcludedTasks = cliExcludedTasks,
-                            cleanPlanRef = if (cleanStaleOutputsToken != null) cleanPlanRef else null,
+                            cleanPlanRef = null,
                             requestedNames = requestedNames,
-                            explicitOverridePaths = deterministicResult.explicitOverridePaths
+                            explicitOverridePaths = deterministicResult.explicitOverridePaths,
+                            cleanPlanTasksRef = if (cleanStaleOutputsToken != null) cleanPlanTasksRef else null
                         )
                         plannedTaskPathsRef.set(snapshot.orderablePaths)
                         plannedPredsJsonRef.set(snapshot.predecessorsJson)
@@ -2387,6 +2395,9 @@ abstract class RewindPlugin @Inject constructor(
 
         private val cleanStaleOutputsTokenByGradle = Collections.synchronizedMap(WeakHashMap<Gradle, String>())
         private val cleanPlanRefByGradle = Collections.synchronizedMap(WeakHashMap<Gradle, AtomicReference<String>>())
+        private val cleanPlanTasksRefByGradle = Collections.synchronizedMap(
+            WeakHashMap<Gradle, AtomicReference<WeakReference<List<Task>>?>>()
+        )
         private val cleanSkippedLoggedByGradle = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<Gradle, Boolean>()))
         private val attachedCleanerProjectsByGradle = Collections.synchronizedMap(WeakHashMap<Gradle, MutableSet<String>>())
         private val attachedIsolatedGateProjectsByGradle = Collections.synchronizedMap(WeakHashMap<Gradle, MutableSet<String>>())
@@ -2397,6 +2408,9 @@ abstract class RewindPlugin @Inject constructor(
 
         internal fun cleanPlanRefFor(gradle: Gradle): AtomicReference<String> =
             cleanPlanRefByGradle.computeIfAbsent(gradle) { AtomicReference("") }
+
+        internal fun cleanPlanTasksRefFor(gradle: Gradle): AtomicReference<WeakReference<List<Task>>?> =
+            cleanPlanTasksRefByGradle.computeIfAbsent(gradle) { AtomicReference(null) }
 
         internal fun shouldLogCleanSkipped(gradle: Gradle): Boolean =
             cleanSkippedLoggedByGradle.add(gradle)
@@ -2635,10 +2649,13 @@ abstract class RewindPlugin @Inject constructor(
             cliExcludedTasks: Set<String>,
             cleanPlanRef: AtomicReference<String>? = null,
             requestedNames: Set<String> = emptySet(),
-            explicitOverridePaths: Set<String> = emptySet()
+            explicitOverridePaths: Set<String> = emptySet(),
+            cleanPlanTasksRef: AtomicReference<WeakReference<List<Task>>?>? = null
         ): OrderableGraphSnapshot {
             val all = graph.allTasks
-            if (cleanPlanRef != null) {
+            if (cleanPlanTasksRef != null) {
+                cleanPlanTasksRef.set(WeakReference(all))
+            } else if (cleanPlanRef != null) {
                 val nonRewindTasks = all.filter { !isRewindOwnTaskName(it.name) }
                 cleanPlanRef.set(
                     RewindStaleOutputCleaner.serializeCleanPlan(
@@ -2709,13 +2726,15 @@ abstract class RewindPlugin @Inject constructor(
             plannedPathsRef: AtomicReference<List<String>>,
             plannedPredsJsonRef: AtomicReference<String>,
             cliExcludedTasks: Set<String>,
-            cleanPlanRef: AtomicReference<String>? = null
+            cleanPlanRef: AtomicReference<String>? = null,
+            cleanPlanTasksRef: AtomicReference<WeakReference<List<Task>>?>? = null
         ) {
             project.gradle.taskGraph.whenReady {
                 val snapshot = collectOrderableGraphSnapshot(
                     graph = this,
                     cliExcludedTasks = cliExcludedTasks,
-                    cleanPlanRef = cleanPlanRef
+                    cleanPlanRef = cleanPlanRef,
+                    cleanPlanTasksRef = cleanPlanTasksRef
                 )
                 plannedPathsRef.set(snapshot.orderablePaths)
                 plannedPredsJsonRef.set(snapshot.predecessorsJson)

@@ -670,20 +670,27 @@ impl JvmBackend {
             Some(record.target.as_str()),
             &ctx,
         )?;
+        let effective_work_dir = meta.working_dir.clone().unwrap_or_else(|| work_dir.clone());
         let mut used_recorded_cp = false;
         if meta.classpath.is_empty() && self.extra.gradle_task.is_none() && self.extra.cp.is_none()
         {
             if let Some(cp) = effective_rec_cp {
-                classpath = cp;
-                let raw_entries: Vec<PathBuf> = std::env::split_paths(&classpath)
+                let raw_entries: Vec<PathBuf> = std::env::split_paths(&cp)
                     .filter(|p| !p.as_os_str().is_empty())
                     .collect();
+                let resolved_entries = agent::resolve_classpath_entries_against_base(
+                    &raw_entries,
+                    &effective_work_dir,
+                );
+                classpath = std::env::join_paths(&resolved_entries)
+                    .map(|os| os.to_string_lossy().into_owned())
+                    .unwrap_or(cp);
                 let agent_canon =
                     std::fs::canonicalize(&agent_jar).unwrap_or_else(|_| agent_jar.clone());
                 let rec_agent_canon = rec_agent
                     .as_deref()
                     .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-                classpath_entries = agent::expand_java_classpath_wildcards(&raw_entries, &work_dir)
+                classpath_entries = resolved_entries
                     .into_iter()
                     .filter(|p| {
                         let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -729,7 +736,7 @@ impl JvmBackend {
             })
             .or_else(|| worker::parse_java_major_version(&record.runtime_version));
         append_wave2b_jvm_args(&mut jvm_args, &self.extra, None, jdk_major);
-        let work_dir = meta.working_dir.unwrap_or(work_dir);
+        let work_dir = effective_work_dir;
 
         let target_kind = if junit_mode {
             "junit".to_string()
@@ -2595,5 +2602,130 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
                     .is_none()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn o_rust_08_hashes_and_launches_relative_classpath_against_effective_gradle_work_dir() {
+        use crate::agent::tests::{
+            write_executable_java_stub, write_fake_file, EnvVarGuard, TestTempDir,
+        };
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_cli_common::commands::detect_inputs_drift;
+        use rewind_core::runner::RunMode;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env = EnvVarGuard::acquire(&["JAVA_HOME", "REWIND_SKIP_GRADLE_PROBE"]);
+        _env.remove("REWIND_SKIP_GRADLE_PROBE");
+
+        let root = TestTempDir::new("o-rust-08-gradle-wd");
+        let root_canon = std::fs::canonicalize(root.path()).unwrap();
+        let sub_dir = root_canon.join("subproject");
+        let jdk_dir = root_canon.join("jdk");
+        let java_exe = jdk_dir.join("bin/java");
+        write_executable_java_stub(&java_exe, "21.0.5");
+        _env.set("JAVA_HOME", &jdk_dir);
+
+        let agent_jar = root_canon.join("agent.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+
+        // Decoy relative jar at CLI CWD (`root_canon/libs/rel.jar`) vs real jar in Gradle working_dir (`sub_dir/libs/rel.jar`).
+        let cwd_decoy_jar = root_canon.join("libs/rel.jar");
+        let sub_real_jar = sub_dir.join("libs/rel.jar");
+        write_fake_file(&cwd_decoy_jar, b"decoy-v1");
+        write_fake_file(&sub_real_jar, b"real-v1");
+        write_fake_file(
+            &sub_dir.join("build/classes/java/test/SubTest.class"),
+            b"\xCA\xFE\xBA\xBE",
+        );
+
+        let gradlew = root_canon.join("gradlew");
+        std::fs::write(
+            &gradlew,
+            format!(
+                "#!/bin/sh\n\
+                 echo 'REWIND_TEST_TASK_PATH=:subproject:test'\n\
+                 echo 'REWIND_TEST_PROJECT_DIR={sub}'\n\
+                 echo 'REWIND_TEST_WORKING_DIR={sub}'\n\
+                 echo 'REWIND_TEST_CLASSES_DIRS=build/classes/java/test'\n\
+                 echo 'REWIND_TEST_CLASSPATH=libs/rel.jar:build/classes/java/test'\n\
+                 echo 'REWIND_TEST_JVM_ARGS_JSON=[]'\n\
+                 echo 'REWIND_TEST_SYSPROPS_JSON={{}}'\n",
+                sub = sub_dir.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--no-cache",
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--gradle-task",
+            ":subproject:test",
+            "--",
+            "SubTest#m",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let resolved1 = (JvmBackend { extra: cli.extra })
+            .resolve_for_check_in(&check_args, 1_000_000, &root_canon)
+            .unwrap();
+
+        let mut req = dummy_run_request("SubTest#m");
+        req.mode = RunMode::Check;
+        let cmd = resolved1
+            .adapter
+            .build_command(&req, &root_canon, &root_canon.join(".worker_config.json"))
+            .unwrap();
+        assert_eq!(cmd.cwd.as_deref(), Some(sub_dir.as_path()));
+        let cp_val = &cmd.args[cmd.args.iter().position(|a| a == "-cp").unwrap() + 1];
+        let cp_entries: Vec<std::path::PathBuf> = std::env::split_paths(cp_val).collect();
+        assert!(cp_entries.iter().all(|p| p.is_absolute()), "{cp_entries:?}");
+        assert!(cp_entries.contains(&sub_real_jar), "{cp_entries:?}");
+
+        // Mutating the decoy jar under CLI CWD must NOT change inputs_hash.
+        write_fake_file(&cwd_decoy_jar, b"decoy-v2");
+        let mut rec = dummy_run_record(&java_exe, &agent_jar);
+        rec.runtime_version = resolved1.runtime_version.clone();
+        rec.target = resolved1.target.clone();
+        rec.max_steps = check_args.max_steps;
+        rec.timeout_virtual_ns = 1_000_000;
+        rec.timezone = resolved1.timezone.clone();
+        rec.locale = resolved1.locale.clone();
+        rec.inputs_hash = resolved1.inputs_hash.clone();
+        rec.command = std::iter::once(cmd.program.clone())
+            .chain(cmd.args.clone())
+            .collect();
+
+        let plain = JvmBackend {
+            extra: JvmCliExtra::default(),
+        };
+        let unchanged = plain
+            .resolve_for_existing_detailed_in(&rec, &root_canon)
+            .unwrap();
+        assert_eq!(
+            unchanged.inputs_hash.as_deref(),
+            Some(resolved1.inputs_hash.as_str())
+        );
+
+        // Mutating the real jar in Gradle's working_dir MUST invalidate inputs_hash.
+        write_fake_file(&sub_real_jar, b"real-v2");
+        let mutated = plain
+            .resolve_for_existing_detailed_in(&rec, &root_canon)
+            .unwrap();
+        assert_ne!(
+            mutated.inputs_hash.as_deref(),
+            Some(resolved1.inputs_hash.as_str())
+        );
+        assert!(
+            detect_inputs_drift(&resolved1.inputs_hash, mutated.inputs_hash.as_deref().unwrap())
+                .is_some()
+        );
     }
 }

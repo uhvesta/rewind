@@ -1525,6 +1525,7 @@ fn is_python_dunder_metadata_name(ident: &str) -> bool {
     matches!(
         ident,
         "__all__"
+            | "__lazy_modules__"
             | "__version__"
             | "__version_info__"
             | "__author__"
@@ -3523,6 +3524,38 @@ public class CleanControlTest {
                 .iter()
                 .any(|f| f.file != "src/pkg/state.py" && f.kind == SmellKind::MutableStaticField),
             "expected no MutableStaticField findings for Python dunders or docs/conf.py: {:#?}",
+            report.findings
+        );
+        assert!(
+            report.findings.iter().any(|f| {
+                f.file == "src/pkg/state.py"
+                    && f.line == 1
+                    && f.kind == SmellKind::MutableStaticField
+            }),
+            "expected normal Python module-level mutable global to remain flagged: {:#?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn python_lazy_modules_pep810_is_exempt_from_mutable_static_field() {
+        let report = scan_files(&[
+            (
+                "src/pkg/lazy_mod.py",
+                "__lazy_modules__ = [\"json\", \"re\"]\n__lazy_modules__: list[str] = [\"math\"]\n__lazy_modules__ += [\"os\"]\n",
+            ),
+            (
+                "src/pkg/state.py",
+                "CACHE = []\n",
+            ),
+        ]);
+
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.file == "src/pkg/lazy_mod.py" && f.kind == SmellKind::MutableStaticField),
+            "expected PEP 810 __lazy_modules__ to be exempt from MutableStaticField: {:#?}",
             report.findings
         );
         assert!(

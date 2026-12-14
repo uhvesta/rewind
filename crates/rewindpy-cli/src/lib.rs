@@ -5,7 +5,7 @@ use anyhow::Result;
 use clap::Args;
 use project::{
     classify_target_kind, classify_target_kind_args, discover_project, discover_project_in,
-    extract_target_token, PreemptOn, RunnerMode,
+    extract_target_token, resolve_target_tokens_for_project, PreemptOn, RunnerMode,
 };
 use rewind_cli_common::cli::{CheckArgs, CliStrategy};
 use rewind_cli_common::commands::{CliBackend, ExistingRunContext, ResolvedRunContext};
@@ -236,90 +236,8 @@ impl CliBackend for PythonBackend {
         args: &CheckArgs,
         timeout_virtual_ns: u64,
     ) -> Result<ResolvedRunContext> {
-        let hint = extract_target_token(&args.target)
-            .or_else(|| args.target.first().map(|s| s.as_str()));
-        let proj = discover_project(
-            self.extra.python.as_deref(),
-            self.extra.venv.as_deref(),
-            hint,
-        )?;
-
-        let (target, target_kind) = if args.target.is_empty() {
-            let target = proj
-                .tool_config
-                .target
-                .clone()
-                .unwrap_or_else(|| ".".to_string());
-            let target_kind = classify_target_kind(
-                self.extra.runner,
-                &proj.tool_config,
-                &proj.project_root,
-                &target,
-            );
-            (target, target_kind)
-        } else {
-            let target_kind = classify_target_kind_args(
-                self.extra.runner,
-                &proj.tool_config,
-                &proj.project_root,
-                &args.target,
-            );
-            (join_target_args(&args.target), target_kind)
-        };
-
-        let preempt_on = resolve_preempt_on(
-            self.extra.preempt_on,
-            proj.tool_config.preempt_on.as_deref(),
-        );
-
-        let mut perturbations = args.try_resolved_perturbations()?;
-        rewind_core::prng::perturbation_caps::enforce_runtime_capabilities(
-            &mut perturbations,
-            RuntimeKind::Python,
-            args.all_deterministic,
-        )?;
-        let inputs_hash = fold_clock_epoch_ms_into_inputs_hash(
-            hash_python_inputs_with_workspace(
-                &proj.project_root,
-                &proj.workspace_input_roots,
-                &proj.python_version,
-                &target,
-                args.max_steps,
-                timeout_virtual_ns,
-                &[target_kind.clone(), preempt_on.clone()],
-                DEFAULT_VIRTUAL_CPUS,
-                DEFAULT_TIMEZONE,
-                DEFAULT_LOCALE,
-                &perturbations,
-            )?,
-            perturbations.clock_epoch_ms,
-        );
-
-        let runtime_opts = PythonRuntimeOptions::for_check_args(args);
-        let adapter = PythonWorker {
-            python_exe: proj.python_exe,
-            venv_dir: proj.venv_dir,
-            project_root: proj.project_root,
-            has_rewindpy: proj.has_rewindpy,
-            pythonpath_entries: proj.pythonpath_entries,
-            use_stacklets: runtime_opts.use_stacklets,
-            target_bci_set: runtime_opts.target_bci_set,
-            surgical: runtime_opts.surgical,
-        };
-
-        Ok(ResolvedRunContext {
-            runtime: RuntimeKind::Python,
-            runtime_version: proj.python_version,
-            target,
-            target_kind,
-            preempt_on,
-            inputs_hash,
-            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
-            timezone: DEFAULT_TIMEZONE.to_string(),
-            locale: DEFAULT_LOCALE.to_string(),
-            perturbations,
-            adapter: Box::new(adapter),
-        })
+        let cwd = std::env::current_dir()?;
+        self.resolve_for_check_in(args, timeout_virtual_ns, &cwd)
     }
 
     fn resolve_for_existing(
@@ -426,6 +344,103 @@ impl CliBackend for PythonBackend {
             preempt_on,
             inputs_hash: recomputed_inputs_hash,
             runtime_version: Some(proj.python_version),
+        })
+    }
+}
+
+impl PythonBackend {
+    fn resolve_for_check_in(
+        &self,
+        args: &CheckArgs,
+        timeout_virtual_ns: u64,
+        start_dir: &Path,
+    ) -> Result<ResolvedRunContext> {
+        let hint = extract_target_token(&args.target)
+            .or_else(|| args.target.first().map(|s| s.as_str()));
+        let proj = discover_project_in(
+            start_dir,
+            self.extra.python.as_deref(),
+            self.extra.venv.as_deref(),
+            hint,
+        )?;
+
+        let (target, target_kind) = if args.target.is_empty() {
+            let target = proj
+                .tool_config
+                .target
+                .clone()
+                .unwrap_or_else(|| ".".to_string());
+            let target_kind = classify_target_kind(
+                self.extra.runner,
+                &proj.tool_config,
+                &proj.project_root,
+                &target,
+            );
+            (target, target_kind)
+        } else {
+            let resolved_tokens =
+                resolve_target_tokens_for_project(&proj.project_root, start_dir, &args.target);
+            let target_kind = classify_target_kind_args(
+                self.extra.runner,
+                &proj.tool_config,
+                &proj.project_root,
+                &resolved_tokens,
+            );
+            (join_target_args(&resolved_tokens), target_kind)
+        };
+
+        let preempt_on = resolve_preempt_on(
+            self.extra.preempt_on,
+            proj.tool_config.preempt_on.as_deref(),
+        );
+
+        let mut perturbations = args.try_resolved_perturbations()?;
+        rewind_core::prng::perturbation_caps::enforce_runtime_capabilities(
+            &mut perturbations,
+            RuntimeKind::Python,
+            args.all_deterministic,
+        )?;
+        let inputs_hash = fold_clock_epoch_ms_into_inputs_hash(
+            hash_python_inputs_with_workspace(
+                &proj.project_root,
+                &proj.workspace_input_roots,
+                &proj.python_version,
+                &target,
+                args.max_steps,
+                timeout_virtual_ns,
+                &[target_kind.clone(), preempt_on.clone()],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &perturbations,
+            )?,
+            perturbations.clock_epoch_ms,
+        );
+
+        let runtime_opts = PythonRuntimeOptions::for_check_args(args);
+        let adapter = PythonWorker {
+            python_exe: proj.python_exe,
+            venv_dir: proj.venv_dir,
+            project_root: proj.project_root,
+            has_rewindpy: proj.has_rewindpy,
+            pythonpath_entries: proj.pythonpath_entries,
+            use_stacklets: runtime_opts.use_stacklets,
+            target_bci_set: runtime_opts.target_bci_set,
+            surgical: runtime_opts.surgical,
+        };
+
+        Ok(ResolvedRunContext {
+            runtime: RuntimeKind::Python,
+            runtime_version: proj.python_version,
+            target,
+            target_kind,
+            preempt_on,
+            inputs_hash,
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations,
+            adapter: Box::new(adapter),
         })
     }
 }
@@ -1201,5 +1216,162 @@ mod tests {
 
         let _ = RunMode::Check;
         let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn o_rust_06_and_07_external_script_and_pytest_ini_invalidate_inputs_hash() {
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_cli_common::commands::{detect_inputs_drift, CliBackend};
+        use rewind_core::schema::{
+            PerturbationConfig, RunRecord, RuntimeKind, StrategyKind, DEFAULT_LOCALE,
+            DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "rewindpy_ext_and_ini_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj_dir = base.join("proj");
+        let ext_dir = base.join("outside");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(proj_dir.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        std::fs::write(proj_dir.join("pytest.ini"), "[pytest]\naddopts = -q\n").unwrap();
+        let ext_script = ext_dir.join("ext_script.py");
+        std::fs::write(&ext_script, "x = 1\n").unwrap();
+
+        let fake_py = base.join("fake_python.sh");
+        std::fs::write(&fake_py, "#!/bin/sh\necho '3.12.0'\necho '1'\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        let cli = RewindCli::<PythonCliExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--python",
+            fake_py.to_str().unwrap(),
+            "--",
+            ext_script.to_str().unwrap(),
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let backend = PythonBackend { extra: cli.extra };
+        let resolved1 = backend
+            .resolve_for_check_in(&check_args, 30_000_000_000, &proj_dir)
+            .unwrap();
+
+        let rec = RunRecord {
+            format_version: 1,
+            run_id: "pyext01".to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: resolved1.runtime_version.clone(),
+            target: resolved1.target.clone(),
+            command: vec![
+                fake_py.to_string_lossy().into_owned(),
+                "-m".to_string(),
+                "rewindpy.fork_server".to_string(),
+                "--project-root".to_string(),
+                proj_dir.to_string_lossy().into_owned(),
+            ],
+            inputs_hash: resolved1.inputs_hash.clone(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: check_args.max_steps,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: rewind_core::schema::RunStatus::Pass,
+            exit_code: 0,
+            steps: 1,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:11".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: {
+                let mut p = PerturbationConfig::default();
+                p.target_kind = Some(resolved1.target_kind.clone());
+                p.preempt_on = Some(resolved1.preempt_on.clone());
+                p
+            },
+        };
+        let plain = PythonBackend {
+            extra: PythonCliExtra::default(),
+        };
+        let unchanged = plain.resolve_for_existing_detailed(&rec).unwrap();
+        assert_eq!(unchanged.inputs_hash.as_deref(), Some(resolved1.inputs_hash.as_str()));
+
+        // Editing the external target script changes inputs_hash and triggers inputsDrift.
+        std::fs::write(&ext_script, "x = 2\n").unwrap();
+        let after_ext = plain.resolve_for_existing_detailed(&rec).unwrap();
+        let h_ext = after_ext.inputs_hash.as_deref().unwrap();
+        assert_ne!(h_ext, resolved1.inputs_hash);
+        assert!(detect_inputs_drift(&resolved1.inputs_hash, h_ext).is_some());
+
+        // Editing pytest.ini also changes inputs_hash.
+        std::fs::write(proj_dir.join("pytest.ini"), "[pytest]\naddopts = -s\n").unwrap();
+        let after_ini = plain.resolve_for_existing_detailed(&rec).unwrap();
+        let h_ini = after_ini.inputs_hash.as_deref().unwrap();
+        assert_ne!(h_ini, h_ext);
+
+        // Relative target passed from a subdirectory that does not exist relative to project_root
+        // resolves to an absolute path so hash_python_inputs_with_workspace still hashes it.
+        let sub_dir = proj_dir.join("tools");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let sub_script = sub_dir.join("run_me.py");
+        std::fs::write(&sub_script, "y = 1\n").unwrap();
+        let sub_cli = RewindCli::<PythonCliExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--python",
+            fake_py.to_str().unwrap(),
+            "--",
+            "run_me.py",
+        ])
+        .unwrap();
+        let CliCommand::Check(sub_args) = sub_cli.command else {
+            unreachable!();
+        };
+        let sub_backend = PythonBackend { extra: sub_cli.extra };
+        let sub_resolved = sub_backend
+            .resolve_for_check_in(&sub_args, 30_000_000_000, &sub_dir)
+            .unwrap();
+        assert_eq!(sub_resolved.target, sub_script.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

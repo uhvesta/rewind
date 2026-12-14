@@ -383,13 +383,9 @@ pub fn infer_venv_dir_from_python(python_exe: &Path) -> Option<PathBuf> {
     None
 }
 
-fn lexical_absolutize(path: &Path) -> Result<PathBuf> {
-    if !path.is_relative() {
-        return Ok(path.to_path_buf());
-    }
-    let cwd = env::current_dir().context("failed to determine current working directory")?;
+fn lexical_normalize_abs(abs: PathBuf) -> PathBuf {
     let mut out = PathBuf::new();
-    for comp in cwd.join(path).components() {
+    for comp in abs.components() {
         match comp {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
@@ -398,7 +394,79 @@ fn lexical_absolutize(path: &Path) -> Result<PathBuf> {
             other => out.push(other),
         }
     }
-    Ok(out)
+    out
+}
+
+fn lexical_absolutize(path: &Path) -> Result<PathBuf> {
+    if !path.is_relative() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = env::current_dir().context("failed to determine current working directory")?;
+    Ok(lexical_normalize_abs(cwd.join(path)))
+}
+
+/// Resolve CWD-relative Python target path tokens to absolute paths when the caller invoked
+/// `rewindpy` from a directory different from `project_root` and the target does not exist
+/// relative to `project_root` (preserving in-project relative targets and nodeids verbatim).
+pub fn resolve_target_tokens_for_project(
+    project_root: &Path,
+    cwd: &Path,
+    tokens: &[String],
+) -> Vec<String> {
+    if cwd == project_root || tokens.is_empty() {
+        return tokens.to_vec();
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut skip_next = false;
+    let mut skip_launcher_checked = false;
+    for tok in tokens {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            out.push(tok.clone());
+            continue;
+        }
+        if skip_next {
+            skip_next = false;
+            out.push(tok.clone());
+            continue;
+        }
+        if !skip_launcher_checked {
+            skip_launcher_checked = true;
+            if is_python_launcher_token(trimmed) {
+                out.push(tok.clone());
+                continue;
+            }
+        }
+        if trimmed == "--" {
+            out.push(tok.clone());
+            continue;
+        }
+        if trimmed.starts_with('-') {
+            if !trimmed.contains('=') && flag_takes_separate_value(trimmed) {
+                skip_next = true;
+            }
+            out.push(tok.clone());
+            continue;
+        }
+        let parts = split_nodeid_outside_brackets(trimmed);
+        let fp = parts.first().copied().unwrap_or(trimmed);
+        let p = Path::new(fp);
+        if p.is_relative() && !project_root.join(p).exists() {
+            let from_cwd = cwd.join(p);
+            if from_cwd.exists() {
+                let abs = lexical_normalize_abs(from_cwd);
+                let mut rebuilt = abs.to_string_lossy().into_owned();
+                for suffix in &parts[1..] {
+                    rebuilt.push_str("::");
+                    rebuilt.push_str(suffix);
+                }
+                out.push(rebuilt);
+                continue;
+            }
+        }
+        out.push(tok.clone());
+    }
+    out
 }
 
 fn resolve_venv_python(venv_path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {

@@ -115,6 +115,7 @@ kt_jvm_library(
         ("wave_l_carbon_fixes_test", "dev.rewind.gradle.WaveLCarbonFixesTest", "large"),
         ("wave_m_carbon_fixes_test", "dev.rewind.gradle.WaveMCarbonFixesTest", "large"),
         ("wave_n_carbon_fixes_test", "dev.rewind.gradle.WaveNCarbonFixesTest", "large"),
+        ("wave_o_carbon_fixes_test", "dev.rewind.gradle.WaveOCarbonFixesTest", "large"),
         ("wave34_snapshot_and_repo_audit_test", "dev.rewind.gradle.Wave34SnapshotAndRepoAuditTest", "large"),
         ("rewind_check_cli_contract_test", "dev.rewind.gradle.RewindCheckCliContractTest", "large"),
         ("rewind_check_jobs_and_binary_test", "dev.rewind.gradle.RewindCheckJobsAndBinaryTest", "large"),

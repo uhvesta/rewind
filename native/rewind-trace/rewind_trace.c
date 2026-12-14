@@ -245,12 +245,12 @@ static int rewind_invalidate_trace_fd_if_matches(int target_fd) {
 }
 
 static bool rewind_dup_error_leaves_fd_intact(int err) {
-    return err == EBADF || err == EINVAL || err == EMFILE ||
-           err == ENOMEM || err == EBUSY;
+    return err == EBADF || err == EINVAL || err == EMFILE || err == ENOMEM;
 }
 
-static void rewind_maybe_restore_trace_fd(int invalidated_fd, bool fd_intact) {
-    if (invalidated_fd < 0 || !fd_intact) {
+static void rewind_maybe_restore_trace_fd(int invalidated_fd,
+                                          bool fd_definitely_intact) {
+    if (invalidated_fd < 0 || !fd_definitely_intact) {
         return;
     }
     int saved_errno = errno;
@@ -822,7 +822,7 @@ static void rewind_mark_file_sink_incomplete_locked(void) {
 
 static void rewind_handle_trace_fd_invalidation_locked(int invalidated_fd,
                                                        int rc,
-                                                       bool leaves_fd_intact) {
+                                                       bool fd_definitely_intact) {
     if (invalidated_fd < 0) {
         return;
     }
@@ -831,11 +831,14 @@ static void rewind_handle_trace_fd_invalidation_locked(int invalidated_fd,
     g_dropped_during_fd_swap = false;
     if (rc >= 0 || dropped_during_swap) {
         rewind_mark_file_sink_incomplete_locked();
-        if (rc < 0 && leaves_fd_intact && fcntl(invalidated_fd, F_GETFD) >= 0) {
+        if (rc < 0 && fd_definitely_intact && fcntl(invalidated_fd, F_GETFD) >= 0) {
             (void)rewind_raw_close(invalidated_fd);
         }
-    } else if (leaves_fd_intact && fcntl(invalidated_fd, F_GETFD) >= 0) {
+    } else if (fd_definitely_intact) {
         rewind_maybe_restore_trace_fd(invalidated_fd, true);
+        if (atomic_load_explicit(&g_trace_fd, memory_order_acquire) != invalidated_fd) {
+            rewind_mark_file_sink_incomplete_locked();
+        }
     } else {
         rewind_mark_file_sink_incomplete_locked();
     }
@@ -881,14 +884,14 @@ static void rewind_prepare_single_fd_op_locked(int target_fd, RewindFdGuard *gua
 
 static void rewind_finish_single_fd_op_locked(const RewindFdGuard *guard,
                                               int rc,
-                                              bool leaves_fd_intact) {
+                                              bool fd_definitely_intact) {
     if (guard->invalidated_trace_fd >= 0) {
         rewind_handle_trace_fd_invalidation_locked(
-            guard->invalidated_trace_fd, rc, leaves_fd_intact);
+            guard->invalidated_trace_fd, rc, fd_definitely_intact);
     }
     if (guard->target_header_fd >= 0) {
         int saved_errno = errno;
-        bool intact = rc < 0 && leaves_fd_intact &&
+        bool intact = rc < 0 && fd_definitely_intact &&
                       fcntl(guard->target_header_fd, F_GETFD) >= 0;
         if (intact) {
             if (guard->backup_header_fd >= 0) {
@@ -913,6 +916,21 @@ static void rewind_finish_single_fd_op_locked(const RewindFdGuard *guard,
         }
         errno = saved_errno;
     }
+}
+
+static int rewind_close_impl(int fd, int (*close_fn)(int)) {
+    int rc = -1;
+    rewind_lock_trace_fd();
+    pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
+    RewindFdGuard guard;
+    rewind_prepare_single_fd_op_locked(fd, &guard);
+    rc = close_fn(fd);
+    /* Linux (and POSIX/XNU) close() can release fd before returning a delayed
+     * error (e.g. EIO/EINTR/ENOSPC), so never treat fd as intact on close()
+     * failure based solely on F_GETFD. */
+    rewind_finish_single_fd_op_locked(&guard, rc, false);
+    pthread_cleanup_pop(1);
+    return rc;
 }
 
 #if defined(__linux__) && defined(__GLIBC__) && \
@@ -966,17 +984,17 @@ static void rewind_prepare_range_fd_op_locked(unsigned int first,
 
 static void rewind_finish_range_fd_op_locked(const RewindRangeFdGuard *guard,
                                              int rc,
-                                             bool leaves_fd_intact) {
+                                             bool fd_definitely_intact) {
     int saved_errno = errno;
     if (!guard->header_in_range) {
         if (guard->invalidated_trace_fd >= 0) {
             rewind_handle_trace_fd_invalidation_locked(
-                guard->invalidated_trace_fd, rc, leaves_fd_intact);
+                guard->invalidated_trace_fd, rc, fd_definitely_intact);
         }
         errno = saved_errno;
         return;
     }
-    bool intact = rc < 0 && leaves_fd_intact &&
+    bool intact = rc < 0 && fd_definitely_intact &&
                   fcntl(guard->header_fd, F_GETFD) >= 0;
     if (intact) {
         bool dropped_during_swap = g_dropped_during_fd_swap;
@@ -1001,9 +1019,6 @@ static void rewind_finish_range_fd_op_locked(const RewindRangeFdGuard *guard,
         (void)atomic_compare_exchange_strong_explicit(
             &g_trace_header_fd, &expected, -1,
             memory_order_acq_rel, memory_order_relaxed);
-        if (rc < 0 && fcntl(guard->header_fd, F_GETFD) >= 0) {
-            (void)rewind_raw_close(guard->header_fd);
-        }
         rewind_disable_file_sink_locked();
         if (guard->invalidated_trace_fd >= 0 && !guard->trace_in_range) {
             (void)rewind_raw_close(guard->invalidated_trace_fd);
@@ -1754,15 +1769,7 @@ static int rewind_renameat(int olddirfd, const char *oldpath,
 }
 
 static int rewind_close(int fd) {
-    int rc = -1;
-    rewind_lock_trace_fd();
-    pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
-    RewindFdGuard guard;
-    rewind_prepare_single_fd_op_locked(fd, &guard);
-    rc = close(fd);
-    rewind_finish_single_fd_op_locked(&guard, rc, true);
-    pthread_cleanup_pop(1);
-    return rc;
+    return rewind_close_impl(fd, rewind_raw_close);
 }
 
 static int rewind_dup2(int oldfd, int newfd) {
@@ -2047,15 +2054,7 @@ int close(int fd) {
         errno = ENOSYS;
         return -1;
     }
-    int rc = -1;
-    rewind_lock_trace_fd();
-    pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
-    RewindFdGuard guard;
-    rewind_prepare_single_fd_op_locked(fd, &guard);
-    rc = real_fn(fd);
-    rewind_finish_single_fd_op_locked(&guard, rc, true);
-    pthread_cleanup_pop(1);
-    return rc;
+    return rewind_close_impl(fd, real_fn);
 }
 
 __attribute__((visibility("default")))

@@ -3,10 +3,11 @@
 //! proof re-verification (`verify_proof`).
 
 use crate::bisect_tasks::{
-    bisect_task_order_with_eval, build_failure_identity_matches,
+    bisect_task_order_with_eval_and_outcome, build_failure_identity_matches,
     execute_gradle_task_order_with_cc_mode, execute_gradle_task_order_with_snapshot_control,
     execute_gradle_with_task_control_options_with_cc, find_single_adjacent_swap,
-    validate_real_gradle_project_dir, BisectTasksConfig, PreservedFileGuard, TaskOrderEval,
+    validate_real_gradle_project_dir, BisectTasksConfig, BuildDiscoveryOutcomeKind,
+    PreservedFileGuard, TaskOrderEval,
 };
 use crate::build_snapshot::{
     evaluate_task_order_with_snapshot_cache, AcceleratedEvalRequest, BuildPrefixSnapshotCache,
@@ -5486,12 +5487,14 @@ where
     F: FnMut(&[String]) -> Result<TaskOrderEval>,
     V: FnMut(&[String]) -> Result<TaskOrderEval>,
 {
-    let report = bisect_task_order_with_eval(
+    let bisect_outcome = bisect_task_order_with_eval_and_outcome(
         passing_order,
         failing_order,
         cfg.max_probes.max(1),
         &mut eval,
     )?;
+    let report = bisect_outcome.report;
+    let discovery_outcome = bisect_outcome.discovery_outcome;
 
     match report.status.as_str() {
         "both_orders_failed" | "passing_order_failed" | "baseline_failed" => {
@@ -5682,6 +5685,13 @@ where
                 return Ok(proof);
             }
 
+            let discovery_kind = discovery_outcome.unwrap_or_else(|| {
+                if report.failure_excerpt.is_some() {
+                    BuildDiscoveryOutcomeKind::BuildFailure
+                } else {
+                    BuildDiscoveryOutcomeKind::OutputDivergence
+                }
+            });
             let orig_fail_eval = report.failure_excerpt.as_deref().map(|ex| TaskOrderEval {
                 passed: false,
                 output_hashes: BTreeMap::new(),
@@ -5702,19 +5712,21 @@ where
                 && p2.passed
                 && p1.output_hashes == p2.output_hashes
                 && pass_missing.is_empty();
-            let matches_original_fail = match &orig_fail_eval {
-                Some(orig) => {
-                    !f1.passed
-                        && !f2.passed
-                        && build_failure_identity_matches(orig, &f1)
-                        && build_failure_identity_matches(orig, &f2)
+            let matches_original_fail = match discovery_kind {
+                BuildDiscoveryOutcomeKind::BuildFailure => {
+                    orig_fail_eval.as_ref().is_some_and(|orig| {
+                        !f1.passed
+                            && !f2.passed
+                            && build_failure_identity_matches(orig, &f1)
+                            && build_failure_identity_matches(orig, &f2)
+                    })
                 }
-                None => {
+                BuildDiscoveryOutcomeKind::OutputDivergence => {
                     f1.passed
                         && f2.passed
-                        && (expected_divergent_paths.is_empty()
-                            || (f1_divergent_paths == *expected_divergent_paths
-                                && f2_divergent_paths == *expected_divergent_paths))
+                        && !expected_divergent_paths.is_empty()
+                        && f1_divergent_paths == *expected_divergent_paths
+                        && f2_divergent_paths == *expected_divergent_paths
                 }
             };
             let fail_replayed_identical = build_eval_diverges(&f1, &p1)
@@ -5728,6 +5740,7 @@ where
                     && !f1.passed
                     && !f2.passed
                     && f1.output_hashes == f2.output_hashes
+                    && discovery_kind == BuildDiscoveryOutcomeKind::BuildFailure
                     && (!build_failure_identity_matches(&f1, &f2)
                         || orig_fail_eval.as_ref().is_some_and(|orig| {
                             !build_failure_identity_matches(orig, &f1)
@@ -5742,7 +5755,7 @@ where
                         ),
                     )
                 } else if pass_replayed_identical
-                    && orig_fail_eval.is_some()
+                    && discovery_kind == BuildDiscoveryOutcomeKind::BuildFailure
                     && f1.passed
                     && f2.passed
                     && build_eval_diverges(&f1, &p1)
@@ -5754,7 +5767,18 @@ where
                         ),
                     )
                 } else if pass_replayed_identical
-                    && orig_fail_eval.is_none()
+                    && discovery_kind == BuildDiscoveryOutcomeKind::OutputDivergence
+                    && !f1.passed
+                    && !f2.passed
+                {
+                    (
+                        "different_failures",
+                        format!(
+                            "Critical task swap ({task_a}, {task_b}) failed during confirmation instead of reproducing the original output-hash divergence."
+                        ),
+                    )
+                } else if pass_replayed_identical
+                    && discovery_kind == BuildDiscoveryOutcomeKind::OutputDivergence
                     && f1.passed
                     && f2.passed
                     && f1.output_hashes == f2.output_hashes
@@ -16993,5 +17017,82 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
             proven.build_evidence.as_ref().unwrap().divergent_output_paths,
             vec!["build/a.jar".to_string()]
         );
+    }
+
+    #[test]
+    fn o_rust_05_silent_build_failure_cannot_be_confirmed_by_passing_output_divergence() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let cfg = ProveBuildConfig {
+            project_dir: "/tmp/proj".into(),
+            tasks: s(&[":gen", ":use"]),
+            output_files: s(&["build/a.jar"]),
+            ..Default::default()
+        };
+        let mut clean = BTreeMap::new();
+        clean.insert("build/a.jar".to_string(), "sha256:aaa".to_string());
+        let mut dirty = BTreeMap::new();
+        dirty.insert("build/a.jar".to_string(), "sha256:bbb".to_string());
+
+        // Discovery (`eval`) reports a silent build failure (`passed == false`, empty excerpt).
+        let mut discover_silent_fail = |order: &[String]| -> Result<TaskOrderEval> {
+            let ok = order == [":gen", ":use"];
+            Ok(TaskOrderEval {
+                passed: ok,
+                output_hashes: if ok { clean.clone() } else { BTreeMap::new() },
+                excerpt: String::new(),
+            })
+        };
+        // Confirmation (`verify`) passes with output-hash divergence instead of failing.
+        let mut verify_passing_div = |order: &[String]| -> Result<TaskOrderEval> {
+            let ok = order == [":gen", ":use"];
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: if ok { clean.clone() } else { dirty.clone() },
+                excerpt: String::new(),
+            })
+        };
+
+        let rejected = prove_build_causation_with_eval_and_verify(
+            &s(&[":gen", ":use"]),
+            &s(&[":use", ":gen"]),
+            &cfg,
+            &mut discover_silent_fail,
+            &mut verify_passing_div,
+        )
+        .unwrap();
+        assert_eq!(rejected.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(rejected.cause_kind, "different_failures");
+
+        // Converse: discovery is OutputDivergence while confirmation fails (`passed == false`).
+        let mut discover_div = |order: &[String]| -> Result<TaskOrderEval> {
+            let ok = order == [":gen", ":use"];
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: if ok { clean.clone() } else { dirty.clone() },
+                excerpt: String::new(),
+            })
+        };
+        let mut verify_fail = |order: &[String]| -> Result<TaskOrderEval> {
+            let ok = order == [":gen", ":use"];
+            Ok(TaskOrderEval {
+                passed: ok,
+                output_hashes: if ok { clean.clone() } else { dirty.clone() },
+                excerpt: if ok {
+                    String::new()
+                } else {
+                    "Task :use FAILED".to_string()
+                },
+            })
+        };
+        let rejected_converse = prove_build_causation_with_eval_and_verify(
+            &s(&[":gen", ":use"]),
+            &s(&[":use", ":gen"]),
+            &cfg,
+            &mut discover_div,
+            &mut verify_fail,
+        )
+        .unwrap();
+        assert_eq!(rejected_converse.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(rejected_converse.cause_kind, "different_failures");
     }
 }

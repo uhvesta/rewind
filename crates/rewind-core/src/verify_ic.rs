@@ -2998,7 +2998,12 @@ fn should_visit_for_class_dir_discovery(project_dir: &Path, entry: &DirEntry) ->
     if entry.depth() == 0 {
         return true;
     }
-    if !entry.file_type().is_dir() {
+    let is_symlink_class_dir = entry.file_type().is_symlink()
+        && entry
+            .path()
+            .strip_prefix(project_dir)
+            .is_ok_and(is_compiled_class_dir_rel);
+    if !entry.file_type().is_dir() && !is_symlink_class_dir {
         return false;
     }
     let name = entry.file_name().to_string_lossy();
@@ -3046,11 +3051,13 @@ pub fn discover_compiled_class_dirs(project_dir: &Path) -> Vec<PathBuf> {
         .into_iter()
         .filter_entry(|e| should_visit_for_class_dir_discovery(project_dir, e));
     for entry in walker.flatten() {
-        if entry.depth() == 0 || !entry.file_type().is_dir() {
+        if entry.depth() == 0 {
             continue;
         }
         if let Ok(rel) = entry.path().strip_prefix(project_dir) {
-            if is_compiled_class_dir_rel(rel) {
+            if is_compiled_class_dir_rel(rel)
+                && (entry.file_type().is_dir() || entry.file_type().is_symlink())
+            {
                 found.insert(rel.to_path_buf());
             }
         }
@@ -3761,15 +3768,18 @@ fn has_gradle_build_script(inc_root: &Path, clean_root: &Path, dir_parts: &[Stri
     false
 }
 
-fn dir_contains_class_files(dir: &Path) -> bool {
-    WalkDir::new(dir)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
-        .any(|e| {
-            e.file_type().is_file()
-                && e.path().extension().and_then(|ext| ext.to_str()) == Some("class")
-        })
+fn dir_contains_class_files(root: &Path, rel_dir: &Path) -> bool {
+    let mut files = BTreeMap::new();
+    let mut scan_errors = Vec::new();
+    let mut blocked_paths = BTreeSet::new();
+    let present = collect_class_files_with_blocked(
+        root,
+        rel_dir,
+        &mut files,
+        &mut scan_errors,
+        &mut blocked_paths,
+    );
+    present && (!files.is_empty() || !scan_errors.is_empty())
 }
 
 fn parse_gradle_class_dir_components(rel: &Path) -> Option<(Vec<String>, String, String)> {
@@ -4004,7 +4014,7 @@ fn discover_effective_class_dirs_for_tasks(
             None => {
                 if has_unqualified_matcher_for(task_matchers, &lang, &source_set) {
                     selected.insert(inc_dir);
-                } else if dir_contains_class_files(&inc_root.join(&inc_dir)) {
+                } else if dir_contains_class_files(inc_root, &inc_dir) {
                     unattributed_inc_dirs.push(inc_dir);
                 }
             }
@@ -4043,47 +4053,381 @@ fn infer_class_name_from_rel(rel_inside_dir: &Path) -> String {
     s.strip_suffix(".class").unwrap_or(&s).to_string()
 }
 
-/// Collects `.class` files under `root/rel_dir`. Returns `false` when the directory does not exist;
-/// directory-walk errors are appended to `scan_errors` instead of being dropped.
-fn collect_class_files(
+fn format_full_rel(dir_posix: &str, rel_inside: &Path) -> String {
+    let inside_posix = to_posix_path(rel_inside);
+    if dir_posix == "." {
+        inside_posix
+    } else if inside_posix == "." || inside_posix.is_empty() {
+        dir_posix.to_string()
+    } else {
+        format!("{dir_posix}/{inside_posix}")
+    }
+}
+
+fn is_blocked_rel_path(rel_class_path: &str, blocked_paths: &BTreeSet<String>) -> bool {
+    blocked_paths.iter().any(|blocked| {
+        blocked == "."
+            || rel_class_path == blocked
+            || rel_class_path
+                .strip_prefix(blocked.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+enum ClassDirLookup {
+    Missing,
+    Invalid,
+    Ready {
+        canon_dir: PathBuf,
+        active_dirs: BTreeSet<PathBuf>,
+    },
+}
+
+fn resolve_class_dir_root(
+    root: &Path,
+    canon_root: &Path,
+    rel_dir: &Path,
+    dir_posix: &str,
+    scan_errors: &mut Vec<String>,
+    blocked_paths: &mut BTreeSet<String>,
+) -> ClassDirLookup {
+    let mut cur = root.to_path_buf();
+    let mut canon_cur = canon_root.to_path_buf();
+    let mut active_dirs = BTreeSet::new();
+    active_dirs.insert(canon_root.to_path_buf());
+
+    for comp in rel_dir.components() {
+        let Component::Normal(part) = comp else {
+            continue;
+        };
+        let parent_canon = canon_cur.clone();
+        cur.push(part);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return ClassDirLookup::Missing;
+            }
+            Err(err) => {
+                scan_errors.push(format!("failed to inspect '{}': {err}", cur.display()));
+                blocked_paths.insert(dir_posix.to_string());
+                return ClassDirLookup::Invalid;
+            }
+        };
+
+        if meta.file_type().is_symlink() {
+            let target = match fs::canonicalize(&cur) {
+                Ok(target) => target,
+                Err(err) => {
+                    scan_errors.push(format!(
+                        "failed to resolve symlink '{}': {err}",
+                        cur.display()
+                    ));
+                    blocked_paths.insert(dir_posix.to_string());
+                    return ClassDirLookup::Invalid;
+                }
+            };
+            if !target.starts_with(canon_root) {
+                scan_errors.push(format!(
+                    "symlink '{}' resolves to '{}' outside build root '{}'",
+                    cur.display(),
+                    target.display(),
+                    root.display()
+                ));
+                blocked_paths.insert(dir_posix.to_string());
+                return ClassDirLookup::Invalid;
+            }
+            let target_meta = match fs::metadata(&target) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    scan_errors.push(format!(
+                        "failed to inspect symlink target '{}': {err}",
+                        cur.display()
+                    ));
+                    blocked_paths.insert(dir_posix.to_string());
+                    return ClassDirLookup::Invalid;
+                }
+            };
+            if !target_meta.is_dir() {
+                scan_errors.push(format!("class dir '{}' is not a directory", cur.display()));
+                blocked_paths.insert(dir_posix.to_string());
+                return ClassDirLookup::Invalid;
+            }
+            if active_dirs.contains(&target) || parent_canon.starts_with(&target) {
+                scan_errors.push(format!(
+                    "symlink cycle detected at '{}' -> '{}'",
+                    cur.display(),
+                    target.display()
+                ));
+                blocked_paths.insert(dir_posix.to_string());
+                return ClassDirLookup::Invalid;
+            }
+            active_dirs.insert(target.clone());
+            canon_cur = target;
+        } else if meta.is_dir() {
+            let target = match fs::canonicalize(&cur) {
+                Ok(target) => target,
+                Err(err) => {
+                    scan_errors.push(format!(
+                        "failed to canonicalize directory '{}': {err}",
+                        cur.display()
+                    ));
+                    blocked_paths.insert(dir_posix.to_string());
+                    return ClassDirLookup::Invalid;
+                }
+            };
+            if !target.starts_with(canon_root) {
+                scan_errors.push(format!(
+                    "directory '{}' resolves to '{}' outside build root '{}'",
+                    cur.display(),
+                    target.display(),
+                    root.display()
+                ));
+                blocked_paths.insert(dir_posix.to_string());
+                return ClassDirLookup::Invalid;
+            }
+            active_dirs.insert(target.clone());
+            canon_cur = target;
+        } else {
+            scan_errors.push(format!("class dir '{}' is not a directory", cur.display()));
+            blocked_paths.insert(dir_posix.to_string());
+            return ClassDirLookup::Invalid;
+        }
+    }
+
+    ClassDirLookup::Ready {
+        canon_dir: canon_cur,
+        active_dirs,
+    }
+}
+
+struct ClassDirWalkCtx<'a> {
+    root_display: &'a Path,
+    canon_root: &'a Path,
+    dir_posix: &'a str,
+    lang_hint: &'a str,
+    active_dirs: BTreeSet<PathBuf>,
+    out: &'a mut BTreeMap<String, (String, PathBuf, String)>,
+    scan_errors: &'a mut Vec<String>,
+    blocked_paths: &'a mut BTreeSet<String>,
+}
+
+fn walk_class_dir(
+    ctx: &mut ClassDirWalkCtx<'_>,
+    logical_dir: &Path,
+    canon_dir: &Path,
+    rel_inside: &Path,
+) {
+    let read_dir = match fs::read_dir(canon_dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            ctx.scan_errors
+                .push(format!("failed to walk '{}': {err}", logical_dir.display()));
+            ctx.blocked_paths
+                .insert(format_full_rel(ctx.dir_posix, rel_inside));
+            return;
+        }
+    };
+    let mut entries = Vec::new();
+    for item in read_dir {
+        match item {
+            Ok(entry) => entries.push(entry),
+            Err(err) => {
+                ctx.scan_errors
+                    .push(format!("failed to walk '{}': {err}", logical_dir.display()));
+                ctx.blocked_paths
+                    .insert(format_full_rel(ctx.dir_posix, rel_inside));
+            }
+        }
+    }
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let file_name = entry.file_name();
+        if ctx.dir_posix == "." && rel_inside.as_os_str().is_empty() {
+            let name = file_name.to_string_lossy();
+            if matches!(name.as_ref(), ".git" | ".gradle") || name.starts_with(".rewind") {
+                continue;
+            }
+        }
+
+        let child_logical = logical_dir.join(&file_name);
+        let child_rel = rel_inside.join(&file_name);
+        let full_rel = format_full_rel(ctx.dir_posix, &child_rel);
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) => {
+                ctx.scan_errors.push(format!(
+                    "failed to inspect '{}': {err}",
+                    child_logical.display()
+                ));
+                ctx.blocked_paths.insert(full_rel);
+                continue;
+            }
+        };
+
+        if file_type.is_dir() {
+            let child_canon = match fs::canonicalize(entry.path()) {
+                Ok(c) => c,
+                Err(err) => {
+                    ctx.scan_errors.push(format!(
+                        "failed to walk '{}': {err}",
+                        child_logical.display()
+                    ));
+                    ctx.blocked_paths.insert(full_rel);
+                    continue;
+                }
+            };
+            if !child_canon.starts_with(ctx.canon_root) {
+                ctx.scan_errors.push(format!(
+                    "directory '{}' resolves to '{}' outside build root '{}'",
+                    child_logical.display(),
+                    child_canon.display(),
+                    ctx.root_display.display()
+                ));
+                ctx.blocked_paths.insert(full_rel);
+                continue;
+            }
+            if ctx.active_dirs.contains(&child_canon) {
+                ctx.scan_errors.push(format!(
+                    "directory cycle detected at '{}' -> '{}'",
+                    child_logical.display(),
+                    child_canon.display()
+                ));
+                ctx.blocked_paths.insert(full_rel);
+                continue;
+            }
+            ctx.active_dirs.insert(child_canon.clone());
+            walk_class_dir(ctx, &child_logical, &child_canon, &child_rel);
+            ctx.active_dirs.remove(&child_canon);
+        } else if file_type.is_file() {
+            if Path::new(&file_name).extension().and_then(|e| e.to_str()) == Some("class") {
+                let inferred_name = infer_class_name_from_rel(&child_rel);
+                ctx.out
+                    .insert(full_rel, (ctx.lang_hint.to_string(), entry.path(), inferred_name));
+            }
+        } else if file_type.is_symlink() {
+            let canon_target = match fs::canonicalize(entry.path()) {
+                Ok(t) => t,
+                Err(err) => {
+                    ctx.scan_errors.push(format!(
+                        "failed to resolve symlink '{}': {err}",
+                        child_logical.display()
+                    ));
+                    ctx.blocked_paths.insert(full_rel);
+                    continue;
+                }
+            };
+            if !canon_target.starts_with(ctx.canon_root) {
+                ctx.scan_errors.push(format!(
+                    "symlink '{}' resolves to '{}' outside build root '{}'",
+                    child_logical.display(),
+                    canon_target.display(),
+                    ctx.root_display.display()
+                ));
+                ctx.blocked_paths.insert(full_rel);
+                continue;
+            }
+            let target_meta = match fs::metadata(&canon_target) {
+                Ok(m) => m,
+                Err(err) => {
+                    ctx.scan_errors.push(format!(
+                        "failed to inspect symlink target '{}': {err}",
+                        child_logical.display()
+                    ));
+                    ctx.blocked_paths.insert(full_rel);
+                    continue;
+                }
+            };
+            if target_meta.is_dir() {
+                if ctx.active_dirs.contains(&canon_target) || canon_dir.starts_with(&canon_target) {
+                    ctx.scan_errors.push(format!(
+                        "symlink cycle detected at '{}' -> '{}'",
+                        child_logical.display(),
+                        canon_target.display()
+                    ));
+                    ctx.blocked_paths.insert(full_rel);
+                    continue;
+                }
+                ctx.active_dirs.insert(canon_target.clone());
+                walk_class_dir(ctx, &child_logical, &canon_target, &child_rel);
+                ctx.active_dirs.remove(&canon_target);
+            } else if target_meta.is_file() {
+                if Path::new(&file_name).extension().and_then(|e| e.to_str()) == Some("class") {
+                    let inferred_name = infer_class_name_from_rel(&child_rel);
+                    ctx.out.insert(
+                        full_rel,
+                        (ctx.lang_hint.to_string(), canon_target, inferred_name),
+                    );
+                }
+            } else {
+                ctx.scan_errors.push(format!(
+                    "unsupported symlink target type for '{}'",
+                    child_logical.display()
+                ));
+                ctx.blocked_paths.insert(full_rel);
+            }
+        } else if Path::new(&file_name).extension().and_then(|e| e.to_str()) == Some("class") {
+            ctx.scan_errors.push(format!(
+                "unsupported non-regular file type for '{}'",
+                child_logical.display()
+            ));
+            ctx.blocked_paths.insert(full_rel);
+        }
+    }
+}
+
+/// Collects `.class` files under `root/rel_dir`, following symlinked `.class` files and package
+/// directories contained within `root` with cycle detection. Returns `false` when the directory
+/// does not exist; escaping, dangling, cyclic, or unreadable entries are appended to `scan_errors`.
+fn collect_class_files_with_blocked(
     root: &Path,
     rel_dir: &Path,
     out: &mut BTreeMap<String, (String, PathBuf, String)>,
     scan_errors: &mut Vec<String>,
+    blocked_paths: &mut BTreeSet<String>,
 ) -> bool {
-    let dir = root.join(rel_dir);
-    if !dir.is_dir() {
-        return false;
-    }
     let dir_posix = to_posix_path(rel_dir);
+    let canon_root = match fs::canonicalize(root) {
+        Ok(c) => c,
+        Err(err) => {
+            scan_errors.push(format!(
+                "failed to canonicalize build root '{}': {err}",
+                root.display()
+            ));
+            blocked_paths.insert(dir_posix);
+            return true;
+        }
+    };
+
+    let (canon_dir, active_dirs) = match resolve_class_dir_root(
+        root,
+        &canon_root,
+        rel_dir,
+        &dir_posix,
+        scan_errors,
+        blocked_paths,
+    ) {
+        ClassDirLookup::Missing => return false,
+        ClassDirLookup::Invalid => return true,
+        ClassDirLookup::Ready {
+            canon_dir,
+            active_dirs,
+        } => (canon_dir, active_dirs),
+    };
+
+    let dir = root.join(rel_dir);
     let lang_hint = language_hint_for_class_dir(rel_dir).to_string();
-    for entry in WalkDir::new(&dir) {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                scan_errors.push(format!("failed to walk '{}': {err}", dir.display()));
-                continue;
-            }
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("class") {
-            continue;
-        }
-        let Ok(rel_inside) = path.strip_prefix(&dir) else {
-            continue;
-        };
-        let inside_posix = to_posix_path(rel_inside);
-        let full_rel = if dir_posix == "." {
-            inside_posix
-        } else {
-            format!("{dir_posix}/{inside_posix}")
-        };
-        let inferred_name = infer_class_name_from_rel(rel_inside);
-        out.insert(full_rel, (lang_hint.clone(), path.to_path_buf(), inferred_name));
-    }
+    let mut ctx = ClassDirWalkCtx {
+        root_display: root,
+        canon_root: &canon_root,
+        dir_posix: &dir_posix,
+        lang_hint: &lang_hint,
+        active_dirs,
+        out,
+        scan_errors,
+        blocked_paths,
+    };
+    walk_class_dir(&mut ctx, &dir, &canon_dir, Path::new(""));
     true
 }
 
@@ -4417,6 +4761,7 @@ fn compare_compiled_trees_impl(
     let mut inc_files = BTreeMap::new();
     let mut clean_files = BTreeMap::new();
     let mut scan_errors = Vec::new();
+    let mut blocked_paths = BTreeSet::new();
     for rel_dir in &dirs_to_scan {
         let inc_dir = incremental_root.join(rel_dir);
         let clean_dir = clean_root.join(rel_dir);
@@ -4429,8 +4774,20 @@ fn compare_compiled_trees_impl(
                 );
             }
         }
-        let inc_present = collect_class_files(incremental_root, rel_dir, &mut inc_files, &mut scan_errors);
-        let clean_present = collect_class_files(clean_root, rel_dir, &mut clean_files, &mut scan_errors);
+        let inc_present = collect_class_files_with_blocked(
+            incremental_root,
+            rel_dir,
+            &mut inc_files,
+            &mut scan_errors,
+            &mut blocked_paths,
+        );
+        let clean_present = collect_class_files_with_blocked(
+            clean_root,
+            rel_dir,
+            &mut clean_files,
+            &mut scan_errors,
+            &mut blocked_paths,
+        );
         if strict_missing_dirs {
             if !inc_present {
                 scan_errors.push(format!(
@@ -4457,21 +4814,26 @@ fn compare_compiled_trees_impl(
 
     let work_items: Vec<ClassPairWorkItem> = all_keys
         .into_iter()
-        .map(|rel_class_path| {
+        .filter_map(|rel_class_path| {
             let inc_entry = inc_files.get(&rel_class_path);
             let clean_entry = clean_files.get(&rel_class_path);
+            if (inc_entry.is_none() || clean_entry.is_none())
+                && is_blocked_rel_path(&rel_class_path, &blocked_paths)
+            {
+                return None;
+            }
             let (language_hint, inferred_class_name) = match (inc_entry, clean_entry) {
                 (_, Some((lang, _, name))) => (lang.clone(), name.clone()),
                 (Some((lang, _, name)), None) => (lang.clone(), name.clone()),
                 (None, None) => unreachable!(),
             };
-            ClassPairWorkItem {
+            Some(ClassPairWorkItem {
                 rel_class_path,
                 language_hint,
                 inferred_class_name,
                 inc_path: inc_entry.map(|(_, p, _)| p.clone()),
                 clean_path: clean_entry.map(|(_, p, _)| p.clone()),
-            }
+            })
         })
         .collect();
 
@@ -8903,5 +9265,322 @@ mod tests {
         assert!(benign.contains(&"--parallel".to_string()), "{benign:?}");
         assert!(benign.contains(&"--project-cache-dir".to_string()), "{benign:?}");
         assert!(benign.contains(&"/tmp/cache".to_string()), "{benign:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn o_stat_03_handles_symlinked_classes_and_package_dirs_safely() {
+        use std::os::unix::fs::symlink;
+
+        let fresh_bytes = build_sample_class(false, 10, 42, "fresh", "()V", &[], None);
+        let stale_bytes = build_sample_class(false, 10, 99, "stale", "()V", &[], None);
+
+        // 1. Contained symlinked `.class` files and symlinked package directories (including diamond
+        //    non-cyclic shared directories) are collected and compared cleanly.
+        let project = tempdir().unwrap();
+        let shared = project.path().join("shared");
+        let shared_pkg = shared.join("pkg");
+        fs::create_dir_all(&shared_pkg).unwrap();
+        fs::write(shared.join("AppTarget.class"), &fresh_bytes).unwrap();
+        fs::write(shared_pkg.join("Helper.class"), &fresh_bytes).unwrap();
+
+        let inc_main = project.path().join("build/classes/java/main");
+        fs::create_dir_all(inc_main.join("com/acme")).unwrap();
+        fs::create_dir_all(inc_main.join("com/diamond")).unwrap();
+        symlink(
+            shared.join("AppTarget.class"),
+            inc_main.join("com/acme/App.class"),
+        )
+        .unwrap();
+        symlink(&shared_pkg, inc_main.join("com/pkg")).unwrap();
+        symlink(&shared_pkg, inc_main.join("com/diamond/pkg")).unwrap();
+
+        let cfg = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            tasks: vec![":compileJava".to_string()],
+            ..Default::default()
+        };
+        let match_report = verify_incremental_compilation_with(&cfg, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let clean_main = inv.work_dir.join("build/classes/java/main");
+                fs::create_dir_all(clean_main.join("com/acme"))?;
+                fs::create_dir_all(clean_main.join("com/pkg"))?;
+                fs::create_dir_all(clean_main.join("com/diamond/pkg"))?;
+                fs::write(clean_main.join("com/acme/App.class"), &fresh_bytes)?;
+                fs::write(clean_main.join("com/pkg/Helper.class"), &fresh_bytes)?;
+                fs::write(clean_main.join("com/diamond/pkg/Helper.class"), &fresh_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(match_report.verdict, IcVerdict::Match, "{match_report:?}");
+        assert!(match_report.scan_errors.is_empty(), "{:?}", match_report.scan_errors);
+        assert_eq!(match_report.classes_compared, 3);
+
+        // Divergence inside a symlinked `.class` file is caught instead of silently skipped.
+        let diverged_report = verify_incremental_compilation_with(&cfg, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let clean_main = inv.work_dir.join("build/classes/java/main");
+                fs::create_dir_all(clean_main.join("com/acme"))?;
+                fs::create_dir_all(clean_main.join("com/pkg"))?;
+                fs::create_dir_all(clean_main.join("com/diamond/pkg"))?;
+                fs::write(clean_main.join("com/acme/App.class"), &stale_bytes)?;
+                fs::write(clean_main.join("com/pkg/Helper.class"), &fresh_bytes)?;
+                fs::write(clean_main.join("com/diamond/pkg/Helper.class"), &fresh_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(diverged_report.verdict, IcVerdict::Diverged);
+        assert_eq!(diverged_report.total_findings, 1);
+        assert_eq!(
+            diverged_report.findings[0].relative_class_path,
+            "build/classes/java/main/com/acme/App.class"
+        );
+
+        // 2. Unattributed incremental-only class dir holding only symlinked `.class` files is still
+        //    detected by `dir_contains_class_files` and surfaces as Inconclusive.
+        let unattr_proj = tempdir().unwrap();
+        fs::write(
+            unattr_proj.path().join("settings.gradle"),
+            "['subcustom'].each { name ->\n\
+               include \":$name\"\n\
+               project(\":$name\").projectDir = file(name)\n\
+             }\n",
+        )
+        .unwrap();
+        let unattr_shared = unattr_proj.path().join("shared");
+        fs::create_dir_all(&unattr_shared).unwrap();
+        fs::write(unattr_shared.join("Extra.class"), &fresh_bytes).unwrap();
+        fs::create_dir_all(unattr_proj.path().join("subcustom")).unwrap();
+        fs::write(unattr_proj.path().join("subcustom/build.gradle"), "// subcustom\n").unwrap();
+        let unattr_main = unattr_proj.path().join("subcustom/build/classes/java/main/com/acme");
+        fs::create_dir_all(&unattr_main).unwrap();
+        symlink(unattr_shared.join("Extra.class"), unattr_main.join("Extra.class")).unwrap();
+        let main_real = unattr_proj.path().join("build/classes/java/main/com/acme");
+        fs::create_dir_all(&main_real).unwrap();
+        fs::write(main_real.join("App.class"), &fresh_bytes).unwrap();
+        let unattr_cfg = VerifyIcConfig {
+            project_dir: unattr_proj.path().to_path_buf(),
+            tasks: vec![":compileJava".to_string()],
+            ..Default::default()
+        };
+        let unattr_report = verify_incremental_compilation_with(&unattr_cfg, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let clean_main = inv.work_dir.join("build/classes/java/main/com/acme");
+                fs::create_dir_all(&clean_main)?;
+                fs::write(clean_main.join("App.class"), &fresh_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(unattr_report.verdict, IcVerdict::Inconclusive);
+        assert!(
+            unattr_report.verdict_reason.contains("subcustom/build/classes/java/main"),
+            "{}",
+            unattr_report.verdict_reason
+        );
+
+        // 3. Escaping symlink (both `.class` file and package dir) records explicit scan_errors
+        //    and produces `Inconclusive` rather than reading outside the build root or falsely
+        //    reporting `MissingInIncremental`.
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("Secret.class"), &fresh_bytes).unwrap();
+        fs::create_dir_all(outside.path().join("ext_pkg")).unwrap();
+        fs::write(outside.path().join("ext_pkg/Ext.class"), &fresh_bytes).unwrap();
+
+        let esc_inc = tempdir().unwrap();
+        let esc_clean = tempdir().unwrap();
+        let esc_inc_pkg = esc_inc.path().join("build/classes/java/main/com/acme");
+        let esc_clean_pkg = esc_clean.path().join("build/classes/java/main/com/acme");
+        fs::create_dir_all(&esc_inc_pkg).unwrap();
+        fs::create_dir_all(&esc_clean_pkg).unwrap();
+        fs::create_dir_all(esc_clean.path().join("build/classes/java/main/com/ext")).unwrap();
+        symlink(outside.path().join("Secret.class"), esc_inc_pkg.join("Secret.class")).unwrap();
+        symlink(
+            outside.path().join("ext_pkg"),
+            esc_inc.path().join("build/classes/java/main/com/ext"),
+        )
+        .unwrap();
+        fs::write(esc_clean_pkg.join("Secret.class"), &fresh_bytes).unwrap();
+        fs::write(
+            esc_clean.path().join("build/classes/java/main/com/ext/Ext.class"),
+            &fresh_bytes,
+        )
+        .unwrap();
+
+        let esc_summary = compare_compiled_trees(esc_inc.path(), esc_clean.path(), &[], 16).unwrap();
+        assert_eq!(esc_summary.total_findings, 0, "{esc_summary:?}");
+        assert_eq!(esc_summary.scan_errors.len(), 2, "{esc_summary:?}");
+        assert!(
+            esc_summary
+                .scan_errors
+                .iter()
+                .all(|e| e.contains("outside build root")),
+            "{:?}",
+            esc_summary.scan_errors
+        );
+
+        let esc_proj = tempdir().unwrap();
+        let esc_cfg = VerifyIcConfig {
+            project_dir: esc_proj.path().to_path_buf(),
+            tasks: vec![":compileJava".to_string()],
+            ..Default::default()
+        };
+        let esc_report = verify_incremental_compilation_with(&esc_cfg, |inv| {
+            let pkg = inv.work_dir.join("build/classes/java/main/com/acme");
+            fs::create_dir_all(&pkg)?;
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                fs::write(pkg.join("Secret.class"), &fresh_bytes)?;
+            } else {
+                symlink(outside.path().join("Secret.class"), pkg.join("Secret.class"))?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(esc_report.verdict, IcVerdict::Inconclusive);
+        assert!(
+            esc_report
+                .scan_errors
+                .iter()
+                .any(|e| e.contains("outside build root")),
+            "{:?}",
+            esc_report.scan_errors
+        );
+
+        // 4. Dangling/broken `.class` symlink -> explicit scan error + Inconclusive.
+        let broken_report = verify_incremental_compilation_with(&esc_cfg, |inv| {
+            let pkg = inv.work_dir.join("build/classes/java/main/com/acme");
+            fs::create_dir_all(&pkg)?;
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                fs::write(pkg.join("Broken.class"), &fresh_bytes)?;
+            } else {
+                symlink(pkg.join("does-not-exist.class"), pkg.join("Broken.class"))?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(broken_report.verdict, IcVerdict::Inconclusive);
+        assert_eq!(broken_report.total_findings, 0);
+        assert!(
+            broken_report
+                .scan_errors
+                .iter()
+                .any(|e| e.contains("Broken.class")),
+            "{:?}",
+            broken_report.scan_errors
+        );
+
+        // 5. Directory symlink cycles (self-ancestor and mutual A<->B) terminate safely with
+        //    explicit cycle scan errors while still comparing sibling classes.
+        let cycle_report = verify_incremental_compilation_with(&esc_cfg, |inv| {
+            let pkg = inv.work_dir.join("build/classes/java/main/com/acme");
+            let dir_a = inv.work_dir.join("build/classes/java/main/com/a");
+            let dir_b = inv.work_dir.join("build/classes/java/main/com/b");
+            fs::create_dir_all(&pkg)?;
+            fs::create_dir_all(&dir_a)?;
+            fs::create_dir_all(&dir_b)?;
+            fs::write(pkg.join("App.class"), &fresh_bytes)?;
+            if !inv.args.iter().any(|a| a == "--rerun-tasks") {
+                symlink(&pkg, pkg.join("loop_self"))?;
+                symlink(&dir_b, dir_a.join("to_b"))?;
+                symlink(&dir_a, dir_b.join("to_a"))?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(cycle_report.verdict, IcVerdict::Inconclusive);
+        assert_eq!(cycle_report.exact_raw_matches, 1);
+        assert!(
+            cycle_report
+                .scan_errors
+                .iter()
+                .any(|e| e.contains("symlink cycle detected")),
+            "{:?}",
+            cycle_report.scan_errors
+        );
+
+        // 6. Symlinked class output dir itself (`build/classes/java/main -> ../../../shared_out`)
+        //    is discovered & compared when contained, and rejected when escaping the build root.
+        let out_link_proj = tempdir().unwrap();
+        let out_target = out_link_proj.path().join("shared_out/com/acme");
+        fs::create_dir_all(&out_target).unwrap();
+        fs::write(out_target.join("App.class"), &fresh_bytes).unwrap();
+        fs::create_dir_all(out_link_proj.path().join("build/classes/java")).unwrap();
+        symlink(
+            "../../../shared_out",
+            out_link_proj.path().join("build/classes/java/main"),
+        )
+        .unwrap();
+        let out_link_cfg = VerifyIcConfig {
+            project_dir: out_link_proj.path().to_path_buf(),
+            tasks: vec![":compileJava".to_string()],
+            ..Default::default()
+        };
+        let out_link_match = verify_incremental_compilation_with(&out_link_cfg, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let clean_main = inv.work_dir.join("build/classes/java/main/com/acme");
+                fs::create_dir_all(&clean_main)?;
+                fs::write(clean_main.join("App.class"), &fresh_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(out_link_match.verdict, IcVerdict::Match, "{out_link_match:?}");
+        assert_eq!(out_link_match.classes_compared, 1);
+
+        let esc_dir_inc = tempdir().unwrap();
+        let esc_dir_clean = tempdir().unwrap();
+        fs::create_dir_all(esc_dir_inc.path().join("build/classes/java")).unwrap();
+        symlink(
+            outside.path().join("ext_pkg"),
+            esc_dir_inc.path().join("build/classes/java/main"),
+        )
+        .unwrap();
+        fs::create_dir_all(esc_dir_clean.path().join("build/classes/java/main")).unwrap();
+        fs::write(
+            esc_dir_clean.path().join("build/classes/java/main/Ext.class"),
+            &fresh_bytes,
+        )
+        .unwrap();
+        let esc_dir_summary =
+            compare_compiled_trees(esc_dir_inc.path(), esc_dir_clean.path(), &[], 16).unwrap();
+        assert_eq!(esc_dir_summary.total_findings, 0, "{esc_dir_summary:?}");
+        assert!(
+            esc_dir_summary
+                .scan_errors
+                .iter()
+                .any(|e| e.contains("outside build root")),
+            "{:?}",
+            esc_dir_summary.scan_errors
+        );
     }
 }

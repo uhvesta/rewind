@@ -1833,7 +1833,9 @@ internal class RewindTaskOrderGateAction(
     private val cleanerServiceProvider: Provider<RewindStaleOutputCleanerService>? = null
 ) : Action<Task> {
     override fun execute(task: Task) {
-        cleanerServiceProvider?.orNull?.cleanOnce(RewindStaleOutputCleaner.isRerunTasksAtExecutionTime(task))
+        val cleaner = cleanerServiceProvider?.orNull
+        cleaner?.cleanOnce(RewindStaleOutputCleaner.isRerunTasksAtExecutionTime(task))
+        cleaner?.verifyTaskOutputsCovered(task, throwOnStrictFailure = false)
         val service = serviceProvider.get()
         val outcome = service.awaitTurnDetailed(taskPath)
         if (!outcome.enforced) {

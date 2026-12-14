@@ -633,10 +633,26 @@ impl JvmWorker {
         run_dir: &Path,
         allow_argfile: bool,
     ) -> Result<WorkerCommand> {
-        let effective_cp = if req.perturbations.shuffle_classpath && !self.classpath_already_shuffled {
-            shuffle_classpath_for_seed(&self.classpath, &self.agent_jar, req.seed)
+        let base_cp = if !self.work_dir.as_os_str().is_empty() {
+            let raw_entries: Vec<PathBuf> = env::split_paths(&self.classpath)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            if raw_entries.iter().any(|p| p.is_relative()) {
+                let resolved =
+                    crate::agent::resolve_classpath_entries_against_base(&raw_entries, &self.work_dir);
+                env::join_paths(&resolved)
+                    .map(|os| os.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| self.classpath.clone())
+            } else {
+                self.classpath.clone()
+            }
         } else {
             self.classpath.clone()
+        };
+        let effective_cp = if req.perturbations.shuffle_classpath && !self.classpath_already_shuffled {
+            shuffle_classpath_for_seed(&base_cp, &self.agent_jar, req.seed)
+        } else {
+            base_cp
         };
 
         let jdk_major = resolve_jdk_major_version(&self.java_exe, req);
@@ -1812,6 +1828,27 @@ mod tests {
         assert_ne!(
             fp_warm, fp_cold,
             "warm and cold/--no-warm-pool JVM runs must have distinct launch fingerprints"
+        );
+    }
+
+    #[test]
+    fn o_rust_08_jvm_worker_resolves_relative_classpath_entries_against_work_dir() {
+        let dir = crate::agent::tests::TestTempDir::new("worker-rel-cp");
+        let work_dir = dir.path().join("subproject");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let mut worker = sample_worker(vec![]);
+        worker.work_dir = work_dir.clone();
+        worker.classpath = format!("libs/a.jar{sep}classes", sep = if cfg!(windows) { ";" } else { ":" });
+
+        let req = sample_req();
+        let cmd = worker
+            .build_command(&req, dir.path(), &dir.path().join(".worker_config.json"))
+            .unwrap();
+        let cp_idx = cmd.args.iter().position(|a| a == "-cp").unwrap() + 1;
+        let cp_entries: Vec<PathBuf> = env::split_paths(&cmd.args[cp_idx]).collect();
+        assert_eq!(
+            cp_entries,
+            vec![work_dir.join("libs/a.jar"), work_dir.join("classes")]
         );
     }
 }

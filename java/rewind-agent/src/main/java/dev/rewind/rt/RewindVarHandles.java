@@ -80,7 +80,7 @@ public final class RewindVarHandles {
             this.fieldName = fieldName;
             this.fieldId = owner != null ? owner + "#" + fieldName : null;
             this.descriptor = descriptor != null ? descriptor : "";
-            this.staticTarget = kind == KIND_STATIC_FIELD && owner != null ? owner.intern() : null;
+            this.staticTarget = kind == KIND_STATIC_FIELD && owner != null ? owner : null;
             this.declaringClassRef = declaringClass != null ? new WeakReference<Class<?>>(declaringClass) : null;
             this.fieldAccess = fieldAccess;
             this.ownerIsEnum = ownerIsEnum;
@@ -287,8 +287,11 @@ public final class RewindVarHandles {
         Location loc = lookup(vh);
         if (loc != null) {
             switch (loc.kind) {
-                case KIND_STATIC_FIELD:
-                    return new Resolved(loc.staticTarget, loc.fieldId, loc.descriptor, loc.staleEligible());
+                case KIND_STATIC_FIELD: {
+                    Class<?> declaring = loc.declaringClassRef != null ? loc.declaringClassRef.get() : null;
+                    Object target = declaring != null ? declaring : loc.staticTarget;
+                    return new Resolved(target, loc.fieldId, loc.descriptor, loc.staleEligible());
+                }
                 case KIND_INSTANCE_FIELD:
                     return new Resolved(c0, loc.fieldId, loc.descriptor, loc.staleEligible());
                 case KIND_ARRAY_ELEMENT: {
@@ -581,15 +584,15 @@ public final class RewindVarHandles {
         boolean detectRaces = RewindScheduler.isDetectRacesActive();
         boolean isPlain = isPlainAccessModeName(opName, establishHb);
         if ((RewindHooks.STALE_READS_ACTIVE
-                || (establishHb && (detectRaces || RewindScheduler.isDetectCheckThenActActive()))
-                || (isPlain && detectRaces))
+                || detectRaces
+                || RewindScheduler.isDetectCheckThenActActive())
                 && RewindScheduler.isActive() && vh != null) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
                 Resolved r = resolve(vh, c0, c1, sourceFile, line);
                 if (r.target != null) {
                     sched.recordWeakWrite(r.target, r.fieldId, r.descriptor, oldVal, newVal, opName, establishHb,
-                            RewindHooks.fileLoc(sourceFile, line), r.stale, isPlain);
+                            RewindHooks.resolveLoc(sourceFile, line), r.stale, isPlain);
                 }
             }
         }
@@ -613,8 +616,8 @@ public final class RewindVarHandles {
         boolean detectRaces = RewindScheduler.isDetectRacesActive();
         boolean isPlain = isPlainAccessModeName(opName, establishHb);
         if ((RewindHooks.STALE_READS_ACTIVE
-                || (establishHb && (detectRaces || RewindScheduler.isDetectCheckThenActActive()))
-                || (isPlain && detectRaces))
+                || ((establishHb || isPlain) && detectRaces)
+                || (establishHb && RewindScheduler.isDetectCheckThenActActive()))
                 && RewindScheduler.isActive() && vh != null) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
@@ -622,7 +625,7 @@ public final class RewindVarHandles {
                 if (r.target != null) {
                     boolean allowStale = r.stale && actualVal != RewindScheduler.UNKNOWN_OLD_VALUE;
                     res = sched.maybeStaleWeakRead(r.target, r.fieldId, r.descriptor, actualVal, opName, establishHb,
-                            RewindHooks.fileLoc(sourceFile, line), allowStale, isPlain);
+                            RewindHooks.resolveLoc(sourceFile, line), allowStale, isPlain);
                 }
             }
         }
@@ -840,6 +843,6 @@ public final class RewindVarHandles {
             return;
         }
         String prefix = (owner != null && owner.contains("VarHandle")) ? "varhandle." : "atomic.";
-        sched.onWeakMemOpAccess(prefix, owner, methodName, RewindHooks.fileLoc(sourceFile, line));
+        sched.onWeakMemOpAccess(prefix, owner, methodName, RewindHooks.resolveLoc(sourceFile, line));
     }
 }

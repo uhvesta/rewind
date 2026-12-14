@@ -1784,9 +1784,23 @@ class CapsuleV2Recorder:
             dest = Path(output_path) if output_path is not None else self._output_path
             if dest is None:
                 return None
-            written = self._frozen_capsule.write_binary_file(dest)
-            self._session_failed_paths.add(str(written))
-            return written
+            capsule = self._frozen_capsule
+            freeze_epoch = self._freeze_epoch
+
+        # Perform serialization and disk I/O outside self._lock so audit/file/time
+        # hooks triggered during open() cannot deadlock re-entering this recorder.
+        written = capsule.write_binary_file(dest)
+
+        with self._lock:
+            if self._freeze_epoch == freeze_epoch and self._frozen:
+                self._session_failed_paths.add(str(written))
+                return written
+            if not self._frozen and str(written) not in self._session_failed_paths:
+                try:
+                    _orig.orig_os_unlink(str(written))
+                except OSError:
+                    pass
+            return None
 
     def reset_on_pass(
         self,

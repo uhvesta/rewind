@@ -260,7 +260,8 @@ pub struct ClasspathCopy {
     pub size: usize,
 }
 
-/// Method/field ABI differences for one shadowed `.class` copy relative to the classpath winner.
+/// Class hierarchy, flag, and member ABI differences for one shadowed `.class` copy relative to
+/// the classpath winner.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AbiCopyDiff {
@@ -275,6 +276,12 @@ pub struct AbiCopyDiff {
     pub extra_fields: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_flags_diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub super_class_diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_interfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_interfaces: Vec<String>,
 }
 
 /// Summary of ABI differences across duplicate `.class` copies on a classpath.
@@ -806,6 +813,11 @@ fn compute_abi_diff(copies: &[ScannedCopy]) -> Option<AbiDiff> {
     let winner = copies.first()?;
     let winner_parsed = parse_class_file(&winner.bytes).ok()?;
     let win_class_flags = linkage_relevant_class_flags(winner_parsed.access_flags);
+    let win_ifaces: BTreeSet<&str> = winner_parsed
+        .interfaces
+        .iter()
+        .map(String::as_str)
+        .collect();
     let (win_methods, win_fields) = member_maps(&winner_parsed);
 
     let mut diffs = Vec::new();
@@ -821,6 +833,26 @@ fn compute_abi_diff(copies: &[ScannedCopy]) -> Option<AbiDiff> {
                 format_class_linkage_flags(other_class_flags)
             )
         });
+        let super_class_diff = (winner_parsed.super_class != other_parsed.super_class).then(|| {
+            format!(
+                "winner [{}] vs shadowed [{}]",
+                winner_parsed.super_class.as_deref().unwrap_or("<none>"),
+                other_parsed.super_class.as_deref().unwrap_or("<none>")
+            )
+        });
+        let other_ifaces: BTreeSet<&str> = other_parsed
+            .interfaces
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let missing_interfaces: Vec<String> = other_ifaces
+            .difference(&win_ifaces)
+            .map(|s| (*s).to_string())
+            .collect();
+        let extra_interfaces: Vec<String> = win_ifaces
+            .difference(&other_ifaces)
+            .map(|s| (*s).to_string())
+            .collect();
         let (other_methods, other_fields) = member_maps(&other_parsed);
         let (missing_methods, extra_methods) = diff_member_maps(&win_methods, &other_methods, true);
         let (missing_fields, extra_fields) = diff_member_maps(&win_fields, &other_fields, false);
@@ -830,6 +862,9 @@ fn compute_abi_diff(copies: &[ScannedCopy]) -> Option<AbiDiff> {
             || !missing_fields.is_empty()
             || !extra_fields.is_empty()
             || class_flags_diff.is_some()
+            || super_class_diff.is_some()
+            || !missing_interfaces.is_empty()
+            || !extra_interfaces.is_empty()
         {
             diffs.push(AbiCopyDiff {
                 classpath_entry: copy.classpath_entry.clone(),
@@ -838,6 +873,9 @@ fn compute_abi_diff(copies: &[ScannedCopy]) -> Option<AbiDiff> {
                 missing_fields,
                 extra_fields,
                 class_flags_diff,
+                super_class_diff,
+                missing_interfaces,
+                extra_interfaces,
             });
         }
     }
@@ -4356,5 +4394,101 @@ mod tests {
         .unwrap();
         assert!(linked_report.entry_problems.is_empty(), "{:?}", linked_report.entry_problems);
         assert_eq!(linked_report.resolutions[0].winner_has_member, Some(true));
+    }
+
+    #[test]
+    fn o_stat_02_detects_super_class_and_interface_abi_conflicts() {
+        let dir = tempdir().unwrap();
+        let member_f = MemberSpec {
+            access_flags: 0x0001,
+            name: "f",
+            descriptor: "I",
+        };
+        let member_m = MemberSpec {
+            access_flags: 0x0001,
+            name: "call",
+            descriptor: "()V",
+        };
+
+        let run_pair = |tag: &str,
+                        win_super: &str,
+                        win_ifaces: &[&str],
+                        shadow_super: &str,
+                        shadow_ifaces: &[&str]| {
+            let c1 = build_minimal_class(
+                "com/acme/Hierarchy",
+                win_super,
+                win_ifaces,
+                &[member_f],
+                &[member_m],
+                false,
+            );
+            let c2 = build_minimal_class(
+                "com/acme/Hierarchy",
+                shadow_super,
+                shadow_ifaces,
+                &[member_f],
+                &[member_m],
+                false,
+            );
+            let j1 = dir.path().join(format!("{tag}-a.jar"));
+            let j2 = dir.path().join(format!("{tag}-b.jar"));
+            fs::write(&j1, build_stored_jar(&[("com/acme/Hierarchy.class", &c1)])).unwrap();
+            fs::write(&j2, build_stored_jar(&[("com/acme/Hierarchy.class", &c2)])).unwrap();
+            audit_classpath(&[j1, j2], &[]).unwrap()
+        };
+
+        // 1. Differing super_class with identical flags and members -> Conflict.
+        let super_rep = run_pair(
+            "super",
+            "com/acme/BaseA",
+            &["com/acme/Marker"],
+            "com/acme/BaseB",
+            &["com/acme/Marker"],
+        );
+        assert_eq!(super_rep.conflicting_duplicates, 1);
+        assert_eq!(super_rep.duplicate_pairs[0].abi_differ, 1);
+        assert_eq!(
+            super_rep.compute_verdict(false),
+            ClasspathAuditVerdict::Conflict
+        );
+        let super_diff = &super_rep.duplicates[0].abi_diff.as_ref().unwrap().diffs[0];
+        assert_eq!(
+            super_diff.super_class_diff.as_deref(),
+            Some("winner [com/acme/BaseA] vs shadowed [com/acme/BaseB]")
+        );
+        assert!(super_diff.missing_interfaces.is_empty());
+        assert!(super_diff.extra_interfaces.is_empty());
+
+        // 2. Differing direct interfaces with identical super_class, flags, and members -> Conflict.
+        let iface_rep = run_pair(
+            "ifaces",
+            "java/lang/Object",
+            &["com/acme/IfaceA", "com/acme/IfaceC"],
+            "java/lang/Object",
+            &["com/acme/IfaceA", "com/acme/IfaceB"],
+        );
+        assert_eq!(iface_rep.conflicting_duplicates, 1);
+        assert_eq!(iface_rep.duplicate_pairs[0].abi_differ, 1);
+        assert_eq!(
+            iface_rep.compute_verdict(false),
+            ClasspathAuditVerdict::Conflict
+        );
+        let iface_diff = &iface_rep.duplicates[0].abi_diff.as_ref().unwrap().diffs[0];
+        assert!(iface_diff.super_class_diff.is_none());
+        assert_eq!(iface_diff.missing_interfaces, vec!["com/acme/IfaceB"]);
+        assert_eq!(iface_diff.extra_interfaces, vec!["com/acme/IfaceC"]);
+
+        // 3. Reordered direct interfaces (same set) with identical super_class/flags/members -> Clean.
+        let reordered = run_pair(
+            "reordered",
+            "java/lang/Object",
+            &["com/acme/IfaceA", "com/acme/IfaceB"],
+            "java/lang/Object",
+            &["com/acme/IfaceB", "com/acme/IfaceA"],
+        );
+        assert_eq!(reordered.conflicting_duplicates, 0);
+        assert!(reordered.duplicates[0].abi_diff.is_none());
+        assert_eq!(reordered.compute_verdict(false), ClasspathAuditVerdict::Clean);
     }
 }

@@ -1885,7 +1885,29 @@ static PyMethodDef rewindpy_native_methods[] = {
     {NULL, NULL, 0, NULL},
 };
 
+typedef struct {
+    int active_registered;
+} RewindNativeModuleState;
+
 static int rewindpy_native_exec(PyObject *m) {
+#if PY_VERSION_HEX >= 0x03090000
+    if (PyInterpreterState_Get() != PyInterpreterState_Main()) {
+#else
+    if (PyThreadState_Get()->interp != PyInterpreterState_Main()) {
+#endif
+        PyErr_SetString(
+            PyExc_ImportError,
+            "rewindpy._native does not support subinterpreters"
+        );
+        return -1;
+    }
+
+    RewindNativeModuleState *st = (RewindNativeModuleState *)PyModule_GetState(m);
+    if (st == NULL) {
+        PyErr_SetString(PyExc_RuntimeError, "rewindpy._native missing module state");
+        return -1;
+    }
+
     if (PyType_Ready(&RewindBitmapTableType) < 0) {
         return -1;
     }
@@ -1923,14 +1945,22 @@ static int rewindpy_native_exec(PyObject *m) {
     registry_lock();
     table_registry_add_locked(&g_default_table);
     g_active_module_count++;
+    st->active_registered = 1;
     registry_unlock();
     watcher_unlock();
 
     return 0;
 }
 
-static void rewindpy_native_free(void *m) {
-    (void)m;
+static void rewindpy_native_free(void *m_void) {
+    PyObject *m = (PyObject *)m_void;
+    RewindNativeModuleState *st =
+        (m != NULL) ? (RewindNativeModuleState *)PyModule_GetState(m) : NULL;
+    if (st == NULL || !st->active_registered) {
+        return;
+    }
+    st->active_registered = 0;
+
     watcher_lock();
     registry_lock();
     if (g_active_module_count > 0) {
@@ -1976,7 +2006,7 @@ static struct PyModuleDef rewindpy_native_def = {
     PyModuleDef_HEAD_INIT,
     .m_name = "_native",
     .m_doc = "C11 fast-path action bitmap lookup, TLS state, and 2 MiB memory event ring.",
-    .m_size = 0,
+    .m_size = sizeof(RewindNativeModuleState),
     .m_methods = rewindpy_native_methods,
     .m_slots = rewindpy_native_slots,
     .m_free = rewindpy_native_free,

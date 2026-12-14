@@ -10776,4 +10776,85 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
         assert!(!r2.cache_hit);
         assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
     }
+
+    #[test]
+    fn o_rust_06_external_python_target_edit_invalidates_pass_cache_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _no_cache_guard = lock_clear_no_cache();
+
+        struct CountingAdapter(AtomicUsize);
+        impl WorkerAdapter for CountingAdapter {
+            fn build_command(
+                &self,
+                _: &RunRequest,
+                _: &Path,
+                _: &Path,
+            ) -> Result<WorkerCommand> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let script = cache_test_script(Some(CACHE_TEST_EVENTS), true, CACHE_TEST_RESULT);
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let ext = dir.path().join("ext");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&ext).unwrap();
+        fs::write(proj.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        let ext_script = ext.join("external_script.py");
+        fs::write(&ext_script, "print('v1')\n").unwrap();
+
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = CountingAdapter(AtomicUsize::new(0));
+        let mut req = test_req(RunMode::Check, 1);
+        req.runtime = RuntimeKind::Python;
+        req.runtime_version = "3.12.0".to_string();
+        req.target = ext_script.to_string_lossy().into_owned();
+        req.no_cache = false;
+        req.inputs_hash = crate::hash::hash_python_inputs_with_workspace(
+            &proj,
+            &[],
+            &req.runtime_version,
+            &req.target,
+            req.max_steps,
+            req.timeout_virtual_ns,
+            &[],
+            req.virtual_cpus,
+            &req.timezone,
+            &req.locale,
+            &req.perturbations,
+        )
+        .unwrap();
+
+        let first = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!first.cache_hit);
+        let hit = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(hit.cache_hit);
+
+        fs::write(&ext_script, "print('v2')\n").unwrap();
+        req.inputs_hash = crate::hash::hash_python_inputs_with_workspace(
+            &proj,
+            &[],
+            &req.runtime_version,
+            &req.target,
+            req.max_steps,
+            req.timeout_virtual_ns,
+            &[],
+            req.virtual_cpus,
+            &req.timezone,
+            &req.locale,
+            &req.perturbations,
+        )
+        .unwrap();
+        let after_edit = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!after_edit.cache_hit);
+        assert_eq!(adapter.0.load(Ordering::SeqCst), 2);
+    }
 }

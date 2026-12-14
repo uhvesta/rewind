@@ -2431,6 +2431,12 @@ public final class TwoPassMethodAnalyzer {
                         break;
                     case Opcodes.LDC: {
                         Object cst = ((LdcInsnNode) insn).cst;
+                        Handle putStatic = findNonSkippedPutStaticHandle(cst);
+                        if (putStatic != null) {
+                            out.retireReason = "clinit_methodhandle_static_setter:"
+                                    + putStatic.getOwner() + "." + putStatic.getName();
+                            return out;
+                        }
                         int tag = (cst instanceof ConstantDynamic) ? CL_DYNAMIC : CL_CONST;
                         int slots = (cst instanceof Long || cst instanceof Double) ? 2 : 1;
                         sp = pushInt(stack, sp, tag);
@@ -2863,6 +2869,20 @@ public final class TwoPassMethodAnalyzer {
                     }
                     case Opcodes.INVOKEDYNAMIC: {
                         InvokeDynamicInsnNode indy = (InvokeDynamicInsnNode) insn;
+                        Handle putStatic = findNonSkippedPutStaticHandle(indy.bsm);
+                        if (putStatic == null && indy.bsmArgs != null) {
+                            for (Object arg : indy.bsmArgs) {
+                                putStatic = findNonSkippedPutStaticHandle(arg);
+                                if (putStatic != null) {
+                                    break;
+                                }
+                            }
+                        }
+                        if (putStatic != null) {
+                            out.retireReason = "clinit_methodhandle_static_setter:"
+                                    + putStatic.getOwner() + "." + putStatic.getName();
+                            return out;
+                        }
                         Type[] paramTypes = Type.getArgumentTypes(indy.desc);
                         Type retType = Type.getReturnType(indy.desc);
                         int argSlots = 0;
@@ -3159,6 +3179,41 @@ public final class TwoPassMethodAnalyzer {
             return true;
         }
         return false;
+    }
+
+    private static Handle findNonSkippedPutStaticHandle(Object cst) {
+        if (cst instanceof Handle) {
+            Handle h = (Handle) cst;
+            if (h.getTag() == Opcodes.H_PUTSTATIC) {
+                String owner = h.getOwner();
+                if (owner != null && !owner.isEmpty()
+                        && !owner.startsWith("java/")
+                        && !owner.startsWith("javax/")
+                        && !owner.startsWith("jdk/")
+                        && !owner.startsWith("sun/")
+                        && !owner.startsWith("com/sun/")
+                        && !owner.startsWith("org/jacoco/")
+                        && !owner.startsWith("dev/rewind/")) {
+                    return h;
+                }
+            }
+            return null;
+        }
+        if (cst instanceof ConstantDynamic) {
+            ConstantDynamic condy = (ConstantDynamic) cst;
+            Handle h = findNonSkippedPutStaticHandle(condy.getBootstrapMethod());
+            if (h != null) {
+                return h;
+            }
+            int count = condy.getBootstrapMethodArgumentCount();
+            for (int i = 0; i < count; i++) {
+                h = findNonSkippedPutStaticHandle(condy.getBootstrapMethodArgument(i));
+                if (h != null) {
+                    return h;
+                }
+            }
+        }
+        return null;
     }
 
     private static boolean mergeClinitState(

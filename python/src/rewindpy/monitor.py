@@ -49,6 +49,7 @@ from .scheduler import (
     RewindAbortError,
     RewindScheduler,
     canonicalize_safe_race_key,
+    is_safe_dict_for_lookup,
     is_safe_race_key_primitive,
     normalize_subscript_key,
     resolve_nonprimitive_race_key,
@@ -318,10 +319,58 @@ _PURE_GETTER_ALLOWED_OPS = frozenset(
         "LOAD_DEREF",
         "LOAD_GLOBAL",
         "LOAD_CONST",
+        "RETURN_CONST",
         "RETURN_VALUE",
     }
 )
+_PURE_GETTER_NOP_OPS = frozenset({"RESUME", "CACHE", "NOP", "COPY_FREE_VARS"})
+_PURE_GETTER_FAST_OPS = frozenset({"LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_FAST_CHECK"})
 _PURE_GETTER_CACHE: _IdentityWeakCache[types.CodeType, bool] = _IdentityWeakCache()
+_PURE_GETTER_PLAN_CACHE: _IdentityWeakCache[types.CodeType, tuple[bool, bool, str | None]] = (
+    _IdentityWeakCache()
+)
+
+
+def _analyze_pure_property_getter(fget: Any) -> tuple[bool, bool, str | None]:
+    code = getattr(fget, "__code__", None)
+    if not isinstance(code, types.CodeType):
+        return (False, False, None)
+    cached = _PURE_GETTER_PLAN_CACHE.get(code)
+    if cached is not None:
+        return cached
+    try:
+        pure = True
+        has_load_attr = False
+        meaningful: list[dis.Instruction] = []
+        count = 0
+        for instr in dis.get_instructions(code):
+            count += 1
+            if count > 16 or instr.opname not in _PURE_GETTER_ALLOWED_OPS:
+                pure = False
+                break
+            if instr.opname == "LOAD_ATTR":
+                has_load_attr = True
+            if instr.opname not in _PURE_GETTER_NOP_OPS:
+                meaningful.append(instr)
+        single_self_attr: str | None = None
+        if pure and has_load_attr and len(meaningful) == 3:
+            ins0, ins1, ins2 = meaningful
+            if (
+                ins0.opname in _PURE_GETTER_FAST_OPS
+                and ins0.arg == 0
+                and code.co_argcount >= 1
+                and ins1.opname == "LOAD_ATTR"
+                and isinstance(ins1.argval, str)
+                and (sys.version_info < (3, 12) or ((ins1.arg or 0) & 1) == 0)
+                and ins2.opname == "RETURN_VALUE"
+            ):
+                single_self_attr = ins1.argval
+        plan = (pure, has_load_attr, single_self_attr)
+        _PURE_GETTER_PLAN_CACHE[code] = plan
+        _PURE_GETTER_CACHE[code] = pure
+        return plan
+    except Exception:
+        return (False, False, None)
 
 
 def _is_pure_property_getter(fget: Any) -> bool:
@@ -331,18 +380,83 @@ def _is_pure_property_getter(fget: Any) -> bool:
     cached = _PURE_GETTER_CACHE.get(code)
     if cached is not None:
         return cached
+    pure, _, _ = _analyze_pure_property_getter(fget)
+    return pure
+
+
+def _static_class_attr(cls: type, attr_name: str, default: Any = _MISSING) -> Any:
+    """Look up attr_name on cls.__mro__ without invoking __getattribute__ or descriptors."""
     try:
-        pure = True
-        count = 0
-        for instr in dis.get_instructions(code):
-            count += 1
-            if count > 16 or instr.opname not in _PURE_GETTER_ALLOWED_OPS:
-                pure = False
-                break
-        _PURE_GETTER_CACHE[code] = pure
-        return pure
+        mro = type.__getattribute__(cls, "__mro__")
+        for base in mro:
+            ns = type.__getattribute__(base, "__dict__")
+            if attr_name in ns:
+                return ns[attr_name]
     except Exception:
-        return False
+        pass
+    return default
+
+
+def _static_lookup_type_attr(obj: Any, attr_name: str, default: Any = _MISSING) -> Any:
+    """Look up attr_name statically via type(obj) (never touching obj.__class__)."""
+    obj_type = type(obj)
+    if issubclass(obj_type, type):
+        val = _static_class_attr(obj, attr_name, _MISSING)
+        if val is not _MISSING:
+            return val
+    return _static_class_attr(obj_type, attr_name, default)
+
+
+def _eval_passive_attr(base_val: Any, attr_name: str) -> Any:
+    """Resolve an attribute on base_val passively without running descriptors or __getattribute__."""
+    static_val = _static_lookup_type_attr(base_val, attr_name, _MISSING)
+    if type(static_val) is types.MemberDescriptorType:
+        try:
+            return static_val.__get__(base_val, type(base_val))
+        except Exception:
+            return _MISSING
+    if (
+        static_val is not _MISSING
+        and _static_class_attr(type(static_val), "__get__", _MISSING) is not _MISSING
+    ):
+        return _MISSING
+    try:
+        inst_dict = object.__getattribute__(base_val, "__dict__")
+        if (
+            type(inst_dict) is dict
+            and is_safe_dict_for_lookup(inst_dict)
+            and attr_name in inst_dict
+        ):
+            return dict.__getitem__(inst_dict, attr_name)
+    except Exception:
+        pass
+    return static_val
+
+
+def _eval_pure_property_getter(fget: Any, base_val: Any) -> Any:
+    pure, has_load_attr, single_self_attr = _analyze_pure_property_getter(fget)
+    if not pure:
+        return _MISSING
+    if not has_load_attr:
+        if not isinstance(fget, types.FunctionType):
+            return _MISSING
+        code = fget.__code__
+        if code.co_argcount < 1 or code.co_kwonlyargcount:
+            return _MISSING
+        try:
+            return fget(base_val)
+        except Exception:
+            return _MISSING
+    # Never speculatively call a Python fget containing LOAD_ATTR: doing so can
+    # invoke chained properties/descriptors or a custom __getattribute__ twice.
+    if single_self_attr is None:
+        return _MISSING
+    if (
+        _static_class_attr(type(base_val), "__getattribute__", object.__getattribute__)
+        is not object.__getattribute__
+    ):
+        return _MISSING
+    return _eval_passive_attr(base_val, single_self_attr)
 
 
 _PTR_SIZE = ctypes.sizeof(ctypes.c_void_p)
@@ -518,7 +632,7 @@ def _read_frame_cell(frame: Any, code: Any, varname: str) -> Any:
     slot = slot_map.get(varname)
     if slot is not None:
         val = _read_frame_slot(frame, slot)
-        if isinstance(val, types.CellType):
+        if type(val) is types.CellType:
             return val
     return None
 
@@ -542,7 +656,7 @@ def _eval_mem_expr(expr: Any, frame: Any) -> Any:
                 val = _read_frame_slot(frame, slot)
                 if val is _MISSING:
                     return _MISSING
-                if isinstance(val, types.CellType):
+                if type(val) is types.CellType:
                     try:
                         return val.cell_contents
                     except ValueError:
@@ -563,38 +677,46 @@ def _eval_mem_expr(expr: Any, frame: Any) -> Any:
         if base_val is _MISSING or base_val is None:
             return _MISSING
         attr_name = expr[2]
-        try:
-            inst_dict = object.__getattribute__(base_val, "__dict__")
-            if isinstance(inst_dict, dict) and attr_name in inst_dict:
-                return dict.__getitem__(inst_dict, attr_name)
-        except Exception:
-            pass
-        if isinstance(base_val, _orig.orig_local):
+        base_val_type = type(base_val)
+        if issubclass(base_val_type, _orig.orig_local):
             try:
                 tl_dict = base_val.__dict__
-                if isinstance(tl_dict, dict) and attr_name in tl_dict:
+                if (
+                    type(tl_dict) is dict
+                    and is_safe_dict_for_lookup(tl_dict)
+                    and attr_name in tl_dict
+                ):
                     return dict.__getitem__(tl_dict, attr_name)
             except Exception:
                 pass
-        try:
-            static_val = inspect.getattr_static(base_val, attr_name, _MISSING)
-        except Exception:
-            return _MISSING
-        if static_val is _MISSING:
-            return _MISSING
-        if isinstance(static_val, types.MemberDescriptorType):
+        static_val = _static_lookup_type_attr(base_val, attr_name, _MISSING)
+        static_val_type = type(static_val)
+        if static_val_type is types.MemberDescriptorType:
             try:
-                return static_val.__get__(base_val, type(base_val))
+                return static_val.__get__(base_val, base_val_type)
             except Exception:
                 return _MISSING
-        if isinstance(static_val, property) and static_val.fget is not None:
-            if _is_pure_property_getter(static_val.fget):
-                try:
-                    return static_val.fget(base_val)
-                except Exception:
-                    return _MISSING
+        if issubclass(static_val_type, property) and static_val.fget is not None:
+            return _eval_pure_property_getter(static_val.fget, base_val)
+        if static_val is not _MISSING:
+            if _static_class_attr(static_val_type, "__get__", _MISSING) is not _MISSING and (
+                _static_class_attr(static_val_type, "__set__", _MISSING) is not _MISSING
+                or _static_class_attr(static_val_type, "__delete__", _MISSING) is not _MISSING
+            ):
+                return _MISSING
+        try:
+            inst_dict = object.__getattribute__(base_val, "__dict__")
+            if (
+                type(inst_dict) is dict
+                and is_safe_dict_for_lookup(inst_dict)
+                and attr_name in inst_dict
+            ):
+                return dict.__getitem__(inst_dict, attr_name)
+        except Exception:
+            pass
+        if static_val is _MISSING:
             return _MISSING
-        if hasattr(type(static_val), "__get__"):
+        if _static_class_attr(static_val_type, "__get__", _MISSING) is not _MISSING:
             return _MISSING
         return static_val
     if tag == "subscr":
@@ -602,30 +724,33 @@ def _eval_mem_expr(expr: Any, frame: Any) -> Any:
         key_val = _eval_mem_expr(expr[2], frame)
         if base_val is _MISSING or key_val is _MISSING:
             return _MISSING
-        if isinstance(base_val, dict):
-            base_type = type(base_val)
+        base_type = type(base_val)
+        if issubclass(base_type, dict):
             if base_type is not dict and (
-                inspect.getattr_static(base_type, "__missing__", None) is not None
-                or inspect.getattr_static(base_type, "__getitem__", None) is not dict.__getitem__
+                _static_class_attr(base_type, "__missing__", None) is not None
+                or _static_class_attr(base_type, "__getitem__", None) is not dict.__getitem__
             ):
                 return _MISSING
-            if canonicalize_safe_race_key(key_val) is _CANONICAL_MISSING:
+            canon_key = canonicalize_safe_race_key(key_val)
+            if canon_key is _CANONICAL_MISSING:
                 return _MISSING
             try:
-                return dict.__getitem__(base_val, key_val)
+                if dict.__len__(base_val) == 0 or not is_safe_dict_for_lookup(base_val):
+                    return _MISSING
+                return dict.__getitem__(base_val, canon_key)
             except Exception:
                 return _MISSING
-        if isinstance(base_val, list) and type(key_val) is int:
+        if issubclass(base_type, list) and type(key_val) is int:
             try:
                 return list.__getitem__(base_val, key_val)
             except IndexError:
                 return _MISSING
-        if isinstance(base_val, collections.deque) and type(key_val) is int:
+        if issubclass(base_type, collections.deque) and type(key_val) is int:
             try:
                 return collections.deque.__getitem__(base_val, key_val)
             except IndexError:
                 return _MISSING
-        if isinstance(base_val, tuple) and type(key_val) is int:
+        if issubclass(base_type, tuple) and type(key_val) is int:
             try:
                 return tuple.__getitem__(base_val, key_val)
             except IndexError:
@@ -1639,7 +1764,7 @@ class RewindMonitor:
             if op_kind == "global_read":
                 if name not in f_globals:
                     return True
-                if isinstance(f_globals[name], _IGNORED_OBJ_TYPES):
+                if issubclass(type(f_globals[name]), _IGNORED_OBJ_TYPES):
                     return True
             loc = self._format_offset_loc(code, offset)
             mod_id = self.scheduler.alloc_race_obj_id(f_globals, "mod")
@@ -1663,14 +1788,15 @@ class RewindMonitor:
             base_obj = _eval_mem_expr(base_expr, frame)
             if base_obj is _MISSING or base_obj is None:
                 return True
+            base_obj_type = type(base_obj)
             if (
-                isinstance(base_obj, _IGNORED_OBJ_TYPES)
-                or isinstance(base_obj, _CONTAINER_TYPES)
-                or isinstance(base_obj, (frozenset, tuple))
-                or isinstance(base_obj, _PRIMITIVE_TYPES)
+                issubclass(base_obj_type, _IGNORED_OBJ_TYPES)
+                or issubclass(base_obj_type, _CONTAINER_TYPES)
+                or issubclass(base_obj_type, (frozenset, tuple))
+                or issubclass(base_obj_type, _PRIMITIVE_TYPES)
             ):
                 return True
-            mod_name = getattr(type(base_obj), "__module__", "") or ""
+            mod_name = getattr(base_obj_type, "__module__", "") or ""
             if _is_ignored_mod(mod_name) or mod_name == "_thread":
                 return True
             attr_name = attr_or_key_expr
@@ -1679,14 +1805,18 @@ class RewindMonitor:
             if op_kind == "attr_read":
                 if attr_name.startswith("__") and attr_name.endswith("__"):
                     return True
-                try:
-                    static_val = inspect.getattr_static(base_obj, attr_name, None)
-                except Exception:
-                    static_val = None
-                if isinstance(static_val, _ATTR_SKIP_STATIC_TYPES):
+                static_val = _static_lookup_type_attr(base_obj, attr_name, None)
+                if static_val is None:
+                    try:
+                        inst_dict = object.__getattribute__(base_obj, "__dict__")
+                        if type(inst_dict) is dict and attr_name in inst_dict:
+                            static_val = dict.__getitem__(inst_dict, attr_name)
+                    except Exception:
+                        pass
+                if issubclass(type(static_val), _ATTR_SKIP_STATIC_TYPES):
                     return True
             loc = self._format_offset_loc(code, offset)
-            obj_id = self.scheduler.alloc_race_obj_id(base_obj, type(base_obj).__name__)
+            obj_id = self.scheduler.alloc_race_obj_id(base_obj, base_obj_type.__name__)
             obj_key = ("attr", obj_id, attr_name)
             obj_label = f"{obj_id}.{attr_name}"
             is_write = op_kind == "attr_write"
@@ -1705,7 +1835,7 @@ class RewindMonitor:
 
         if op_kind in ("subscr_read", "subscr_write", "container_read", "container_write"):
             base_obj = _eval_mem_expr(base_expr, frame)
-            if base_obj is _MISSING or not isinstance(base_obj, _CONTAINER_TYPES):
+            if base_obj is _MISSING or not issubclass(type(base_obj), _CONTAINER_TYPES):
                 return True
             if base_obj is frame.f_globals:
                 return True
@@ -1717,7 +1847,7 @@ class RewindMonitor:
             if op_kind in ("container_read", "container_write"):
                 k: Any = "*"
             elif (
-                not isinstance(base_obj, dict)
+                not issubclass(type(base_obj), dict)
                 and offset in self._code_contains_ops_for(code)
             ):
                 k = "*"
@@ -2221,6 +2351,12 @@ class RewindMonitor:
 
     _on_py_resume = _on_py_start
 
+    def _on_py_throw(self, code: Any, instruction_offset: int, _exception: Any) -> Any:
+        # PEP 669 PY_THROW cannot return sys.monitoring.DISABLE (raises ValueError);
+        # run the same managed-thread validation & local arming and always return None.
+        self._on_py_start(code, instruction_offset)
+        return None
+
     def _arm_existing_frames(self) -> None:
         for frame in sys._current_frames().values():
             while frame is not None:
@@ -2293,8 +2429,9 @@ class RewindMonitor:
 
         m.register_callback(chosen_id, m.events.PY_START, self._on_py_start)
         m.register_callback(chosen_id, m.events.PY_RESUME, self._on_py_resume)
+        m.register_callback(chosen_id, m.events.PY_THROW, self._on_py_throw)
         self._concurrent_epoch = self._is_concurrent_now()
-        m.set_events(chosen_id, m.events.PY_START | m.events.PY_RESUME)
+        m.set_events(chosen_id, m.events.PY_START | m.events.PY_RESUME | m.events.PY_THROW)
         if self._concurrent_epoch:
             self._arm_existing_frames()
         m.restart_events()
@@ -2399,7 +2536,12 @@ class RewindMonitor:
                     pass
             self._armed_codes.clear()
             self._tracked_user_codes.clear()
-            events_to_clear = [m.events.PY_START, m.events.PY_RESUME, m.events.INSTRUCTION]
+            events_to_clear = [
+                m.events.PY_START,
+                m.events.PY_RESUME,
+                m.events.PY_THROW,
+                m.events.INSTRUCTION,
+            ]
             if local_flag & m.events.LINE:
                 events_to_clear.append(m.events.LINE)
             for ev in events_to_clear:

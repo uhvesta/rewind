@@ -3,6 +3,9 @@ package dev.rewind.rt;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.PrintStream;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -479,17 +482,95 @@ public final class RewindStaticUndoLog {
         return token.equals(normalizeOwner(targetClass.getName()));
     }
 
+    private static final MethodHandle STATIC_SETTER_WRAP_HOOK = resolveStaticSetterWrapHook(
+            "onBeforeStaticSetterMethodHandle",
+            MethodType.methodType(void.class, Class.class, String.class, String.class));
+    private static final MethodHandle STATIC_SETTER_NAME_WRAP_HOOK = resolveStaticSetterWrapHook(
+            "onBeforeStaticSetterMethodHandleName",
+            MethodType.methodType(void.class, String.class, String.class, String.class));
+
+    private static MethodHandle resolveStaticSetterWrapHook(String name, MethodType type) {
+        try {
+            return MethodHandles.lookup().findStatic(RewindStaticUndoLog.class, name, type);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     public static void onBeforeStaticSetterMethodHandle(Class<?> refc, String fieldName) {
+        onBeforeStaticSetterMethodHandle(refc, fieldName, null);
+    }
+
+    public static void onBeforeStaticSetterMethodHandle(Class<?> refc, String fieldName, String descriptor) {
         if (!ACTIVE || refc == null || fieldName == null) {
             return;
         }
-        Field declared = RewindScheduler.findDeclaringField(refc, fieldName, null);
+        Field declared = RewindScheduler.findDeclaringField(refc, fieldName, descriptor);
         Class<?> ownerCls = declared != null ? declared.getDeclaringClass() : refc;
         String ownerInternal = ownerCls.getName().replace('.', '/');
         if (RewindVarHandles.isStaticUndoSkippedOwner(ownerInternal)) {
             return;
         }
+        RewindHooks.onLookupFindSetter(ownerCls, fieldName);
         requireRetire("methodhandle_static_setter:" + ownerInternal + "." + fieldName);
+    }
+
+    public static void onBeforeStaticSetterMethodHandleName(
+            String ownerInternalName, String fieldName, String descriptor) {
+        if (!ACTIVE || ownerInternalName == null || fieldName == null) {
+            return;
+        }
+        String normOwner = normalizeOwner(ownerInternalName);
+        Class<?> refc = loadClassWithoutInit(normOwner);
+        if (refc != null) {
+            onBeforeStaticSetterMethodHandle(refc, fieldName, descriptor);
+            return;
+        }
+        if (RewindVarHandles.isStaticUndoSkippedOwner(normOwner)) {
+            return;
+        }
+        RewindHooks.invalidateField(normOwner, fieldName);
+        requireRetire("methodhandle_static_setter:" + normOwner + "." + fieldName);
+    }
+
+    public static MethodHandle onLdcStaticSetterMethodHandle(
+            MethodHandle mh, Class<?> refc, String fieldName, String descriptor) {
+        onBeforeStaticSetterMethodHandle(refc, fieldName, descriptor);
+        if (mh == null || refc == null || fieldName == null || STATIC_SETTER_WRAP_HOOK == null) {
+            return mh;
+        }
+        Field declared = RewindScheduler.findDeclaringField(refc, fieldName, descriptor);
+        Class<?> ownerCls = declared != null ? declared.getDeclaringClass() : refc;
+        String ownerInternal = ownerCls.getName().replace('.', '/');
+        if (RewindVarHandles.isStaticUndoSkippedOwner(ownerInternal)) {
+            return mh;
+        }
+        try {
+            MethodHandle pre = MethodHandles.insertArguments(
+                    STATIC_SETTER_WRAP_HOOK, 0, refc, fieldName, descriptor);
+            return MethodHandles.foldArguments(mh, pre);
+        } catch (Throwable ignored) {
+            return mh;
+        }
+    }
+
+    public static MethodHandle onLdcStaticSetterMethodHandleName(
+            MethodHandle mh, String ownerInternalName, String fieldName, String descriptor) {
+        onBeforeStaticSetterMethodHandleName(ownerInternalName, fieldName, descriptor);
+        if (mh == null || ownerInternalName == null || fieldName == null || STATIC_SETTER_NAME_WRAP_HOOK == null) {
+            return mh;
+        }
+        String normOwner = normalizeOwner(ownerInternalName);
+        if (RewindVarHandles.isStaticUndoSkippedOwner(normOwner)) {
+            return mh;
+        }
+        try {
+            MethodHandle pre = MethodHandles.insertArguments(
+                    STATIC_SETTER_NAME_WRAP_HOOK, 0, normOwner, fieldName, descriptor);
+            return MethodHandles.foldArguments(mh, pre);
+        } catch (Throwable ignored) {
+            return mh;
+        }
     }
 
     public static void onBeforeStaticSetterMethodHandle(Field field) {

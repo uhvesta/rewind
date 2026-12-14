@@ -48,6 +48,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1807,7 +1808,56 @@ public final class RewindScheduler {
     private final Set<String> reportedLockCycles = new LinkedHashSet<>();
 
     private static final int MAX_RACE_FIELD_ENTRIES = 65_536;
+    private static final Object BOOTSTRAP_LOADER_SENTINEL = new Object();
+
+    private static final class LegacyStaticTarget {
+        final WeakReference<ClassLoader> loaderRef;
+        final boolean bootstrapLoader;
+        final int loaderIdentityHash;
+        final String owner;
+
+        LegacyStaticTarget(ClassLoader loader, String owner) {
+            this.bootstrapLoader = (loader == null);
+            this.loaderRef = this.bootstrapLoader ? null : new WeakReference<>(loader);
+            this.loaderIdentityHash = System.identityHashCode(loader != null ? loader : BOOTSTRAP_LOADER_SENTINEL);
+            this.owner = owner != null ? owner : "";
+        }
+
+        Object weakKeyReferent() {
+            return bootstrapLoader ? BOOTSTRAP_LOADER_SENTINEL : loaderRef.get();
+        }
+    }
+
+    private final Map<ClassLoader, ConcurrentHashMap<String, LegacyStaticTarget>> legacyTargetsByLoader =
+            new WeakHashMap<>();
+    private final ConcurrentHashMap<String, LegacyStaticTarget> bootstrapLegacyTargets =
+            new ConcurrentHashMap<>();
+
+    private LegacyStaticTarget canonicalLegacyStaticTarget(ClassLoader loader, String owner) {
+        String safeOwner = owner != null ? owner : "";
+        ConcurrentHashMap<String, LegacyStaticTarget> byOwner;
+        if (loader == null) {
+            byOwner = bootstrapLegacyTargets;
+        } else {
+            synchronized (legacyTargetsByLoader) {
+                byOwner = legacyTargetsByLoader.get(loader);
+                if (byOwner == null) {
+                    byOwner = new ConcurrentHashMap<>();
+                    legacyTargetsByLoader.put(loader, byOwner);
+                }
+            }
+        }
+        LegacyStaticTarget existing = byOwner.get(safeOwner);
+        if (existing != null) {
+            return existing;
+        }
+        LegacyStaticTarget created = new LegacyStaticTarget(loader, safeOwner);
+        LegacyStaticTarget prev = byOwner.putIfAbsent(safeOwner, created);
+        return prev != null ? prev : created;
+    }
+
     private static final class FieldKey extends WeakReference<Object> {
+        final boolean hasWeakRef;
         final String stringTarget;
         final int targetHash;
         final String fieldId;
@@ -1819,11 +1869,18 @@ public final class RewindScheduler {
         }
 
         FieldKey(Object target, String fieldId, String descriptor, ReferenceQueue<Object> queue) {
-            super(target instanceof String ? null : target, queue);
+            super(weakReferentFor(target), queue);
             if (target instanceof String) {
+                this.hasWeakRef = false;
                 this.stringTarget = (String) target;
                 this.targetHash = this.stringTarget.hashCode();
+            } else if (target instanceof LegacyStaticTarget) {
+                LegacyStaticTarget legacy = (LegacyStaticTarget) target;
+                this.hasWeakRef = true;
+                this.stringTarget = legacy.owner;
+                this.targetHash = 31 * legacy.loaderIdentityHash + this.stringTarget.hashCode();
             } else {
+                this.hasWeakRef = true;
                 this.stringTarget = null;
                 this.targetHash = System.identityHashCode(target);
             }
@@ -1831,6 +1888,16 @@ public final class RewindScheduler {
             this.descriptor = descriptor != null ? descriptor : "";
             int h = 31 * targetHash + fieldId.hashCode();
             this.hash = 31 * h + this.descriptor.hashCode();
+        }
+
+        private static Object weakReferentFor(Object target) {
+            if (target instanceof String) {
+                return null;
+            }
+            if (target instanceof LegacyStaticTarget) {
+                return ((LegacyStaticTarget) target).weakKeyReferent();
+            }
+            return target;
         }
 
         @Override
@@ -1844,10 +1911,14 @@ public final class RewindScheduler {
             if (!(other instanceof FieldKey)) return false;
             FieldKey o = (FieldKey) other;
             if (this.targetHash != o.targetHash
+                    || this.hasWeakRef != o.hasWeakRef
                     || !this.fieldId.equals(o.fieldId)
                     || !this.descriptor.equals(o.descriptor)) return false;
-            if (this.stringTarget != null || o.stringTarget != null) {
-                return this.stringTarget != null && this.stringTarget.equals(o.stringTarget);
+            if (!Objects.equals(this.stringTarget, o.stringTarget)) {
+                return false;
+            }
+            if (!this.hasWeakRef) {
+                return true;
             }
             Object a = this.get();
             Object b = o.get();
@@ -3414,6 +3485,162 @@ public final class RewindScheduler {
     private final ConcurrentHashMap<String, String> canonicalFieldOwnerCache =
             new ConcurrentHashMap<>();
 
+    private static final ClassValue<ConcurrentHashMap<String, Object>> DECLARING_FIELD_OWNER_CACHE =
+            new ClassValue<ConcurrentHashMap<String, Object>>() {
+                @Override
+                protected ConcurrentHashMap<String, Object> computeValue(Class<?> type) {
+                    return new ConcurrentHashMap<>();
+                }
+            };
+    private static final Object UNRESOLVED_DECLARING_SENTINEL = new Object();
+
+    private static Class<?> resolveDeclaringClassCached(Class<?> symbolicCls, String name, String descriptor) {
+        if (symbolicCls == null || name == null || name.isEmpty()) {
+            return symbolicCls;
+        }
+        String key = (descriptor != null && !descriptor.isEmpty()) ? (name + "\u0000" + descriptor) : name;
+        ConcurrentHashMap<String, Object> map = DECLARING_FIELD_OWNER_CACHE.get(symbolicCls);
+        Object cached = map.get(key);
+        if (cached == UNRESOLVED_DECLARING_SENTINEL) {
+            return null;
+        }
+        if (cached instanceof Class<?>) {
+            return (Class<?>) cached;
+        }
+        Class<?> decl = findDeclaringFieldClass(symbolicCls, name, descriptor, new HashSet<Class<?>>());
+        map.putIfAbsent(key, decl != null ? decl : UNRESOLVED_DECLARING_SENTINEL);
+        return decl;
+    }
+
+    private static final class StaticTargetResolution {
+        final Object target;
+        final String canonicalOwner;
+
+        StaticTargetResolution(Object target, String canonicalOwner) {
+            this.target = target;
+            this.canonicalOwner = canonicalOwner;
+        }
+    }
+
+    private StaticTargetResolution resolveStaticTargetAndOwner(
+            Object target,
+            String owner,
+            String name,
+            String safeDesc,
+            boolean ownerCanonical
+    ) {
+        if (target instanceof Class<?>) {
+            Class<?> symbolicCls = (Class<?>) target;
+            String symbolicInternal = symbolicCls.getName().replace('.', '/');
+            if (ownerCanonical && owner != null && symbolicInternal.equals(owner)) {
+                return new StaticTargetResolution(symbolicCls, owner);
+            }
+            Class<?> declaring = resolveDeclaringClassCached(symbolicCls, name, safeDesc);
+            if (declaring != null) {
+                return new StaticTargetResolution(declaring, declaring.getName().replace('.', '/'));
+            }
+            String canonicalOwner = ownerCanonical ? owner : resolveCanonicalFieldOwner(symbolicCls, owner, name, safeDesc);
+            return new StaticTargetResolution(symbolicCls, canonicalOwner);
+        }
+        if (target instanceof String) {
+            String strTarget = (String) target;
+            Class<?> callerCls = RewindStackWalker.findUserCallerClass();
+            ClassLoader callerLoader = callerCls != null ? callerCls.getClassLoader() : null;
+            ClassLoader tccl = Thread.currentThread().getContextClassLoader();
+            if (!ownerCanonical) {
+                Class<?> loaded = loadStaticClassWithoutInit(strTarget, callerCls != null, callerLoader, tccl);
+                if (loaded != null) {
+                    Class<?> declaring = resolveDeclaringClassCached(loaded, name, safeDesc);
+                    Class<?> resolvedCls = declaring != null ? declaring : loaded;
+                    return new StaticTargetResolution(resolvedCls, resolvedCls.getName().replace('.', '/'));
+                }
+            }
+            String canonicalOwner = ownerCanonical ? owner : resolveCanonicalFieldOwner(target, owner, name, safeDesc);
+            ClassLoader effectiveLoader;
+            if (callerCls != null) {
+                effectiveLoader = (callerCls.getName().startsWith("dev.rewind.") && tccl != null)
+                        ? tccl
+                        : callerLoader;
+            } else {
+                effectiveLoader = tccl;
+            }
+            return new StaticTargetResolution(
+                    canonicalLegacyStaticTarget(effectiveLoader, canonicalOwner), canonicalOwner);
+        }
+        if (target instanceof LegacyStaticTarget) {
+            LegacyStaticTarget legacy = (LegacyStaticTarget) target;
+            String canonicalOwner = ownerCanonical ? owner : legacy.owner;
+            return new StaticTargetResolution(legacy, canonicalOwner);
+        }
+        String canonicalOwner = ownerCanonical ? owner : resolveCanonicalFieldOwner(target, owner, name, safeDesc);
+        return new StaticTargetResolution(target, canonicalOwner);
+    }
+
+    private Object resolveWeakStaticTarget(Object target, String fieldId, String descriptor) {
+        if (!(target instanceof String)) {
+            return target;
+        }
+        int sep = fieldId != null ? fieldId.lastIndexOf('#') : -1;
+        if (sep <= 0 || fieldId.startsWith("vh#") || (fieldId.startsWith("[") && fieldId.endsWith("]"))) {
+            return target;
+        }
+        String owner = fieldId.substring(0, sep);
+        String name = fieldId.substring(sep + 1);
+        return resolveStaticTargetAndOwner(target, owner, name, descriptor != null ? descriptor : "", true).target;
+    }
+
+    private static Class<?> loadStaticClassWithoutInit(
+            String internalOrBinaryName, boolean hasCallerClass, ClassLoader callerLoader, ClassLoader tccl) {
+        if (internalOrBinaryName == null || internalOrBinaryName.isEmpty()) {
+            return null;
+        }
+        String dotted = internalOrBinaryName.indexOf('/') >= 0
+                ? internalOrBinaryName.replace('/', '.')
+                : internalOrBinaryName;
+        if (hasCallerClass) {
+            try {
+                return Class.forName(dotted, false, callerLoader);
+            } catch (RewindAbortError | VirtualMachineError err) {
+                throw err;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (tccl != null && (!hasCallerClass || tccl != callerLoader)) {
+            try {
+                return Class.forName(dotted, false, tccl);
+            } catch (RewindAbortError | VirtualMachineError err) {
+                throw err;
+            } catch (Throwable ignored) {
+            }
+        }
+        ClassLoader own = RewindScheduler.class.getClassLoader();
+        if (own != null && own != callerLoader && own != tccl) {
+            try {
+                return Class.forName(dotted, false, own);
+            } catch (RewindAbortError | VirtualMachineError err) {
+                throw err;
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            return Class.forName(dotted, false, ClassLoader.getSystemClassLoader());
+        } catch (RewindAbortError | VirtualMachineError err) {
+            throw err;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String staticSiteScopeSuffix(Object target) {
+        if (target instanceof Class<?>) {
+            return "@" + System.identityHashCode(target);
+        }
+        if (target instanceof LegacyStaticTarget) {
+            return "@L" + ((LegacyStaticTarget) target).loaderIdentityHash;
+        }
+        return "";
+    }
+
     private String resolveCanonicalFieldOwner(Object target, String owner, String name) {
         return resolveCanonicalFieldOwner(target, owner, name, "");
     }
@@ -3424,17 +3651,27 @@ public final class RewindScheduler {
             return owner;
         }
         String safeDesc = descriptor != null ? descriptor : "";
-        boolean isInstance = target != null && !(target instanceof String);
+        boolean isClassTarget = target instanceof Class<?>;
+        boolean isInstance = target != null && !(target instanceof String)
+                && !isClassTarget && !(target instanceof LegacyStaticTarget);
         String cacheKey;
         Class<?> runtimeCls = null;
+        Class<?> callerCls = null;
+        ClassLoader callerLoader = null;
         ClassLoader tccl = null;
-        if (isInstance) {
-            runtimeCls = target.getClass();
-            cacheKey = "I|" + runtimeCls.getName() + "|" + System.identityHashCode(runtimeCls)
+        if (isInstance || isClassTarget) {
+            runtimeCls = isClassTarget ? (Class<?>) target : target.getClass();
+            cacheKey = (isClassTarget ? "C|" : "I|")
+                    + runtimeCls.getName() + "|" + System.identityHashCode(runtimeCls)
                     + "|" + owner + "|" + name + "|" + safeDesc;
         } else {
+            callerCls = RewindStackWalker.findUserCallerClass();
+            callerLoader = callerCls != null ? callerCls.getClassLoader() : null;
             tccl = Thread.currentThread().getContextClassLoader();
-            int loaderHash = tccl != null ? System.identityHashCode(tccl) : 0;
+            ClassLoader effectiveLoader = (callerCls != null && !callerCls.getName().startsWith("dev.rewind."))
+                    ? callerLoader
+                    : (tccl != null ? tccl : callerLoader);
+            int loaderHash = effectiveLoader != null ? System.identityHashCode(effectiveLoader) : 0;
             cacheKey = "S|" + loaderHash + "|" + owner + "|" + name + "|" + safeDesc;
         }
         String cached = canonicalFieldOwnerCache.get(cacheKey);
@@ -3443,9 +3680,9 @@ public final class RewindScheduler {
         }
         String resolved = owner;
         try {
-            Class<?> ownerCls = isInstance
+            Class<?> ownerCls = (isInstance || isClassTarget)
                     ? findClassInHierarchy(runtimeCls, owner)
-                    : loadClassWithoutInit(owner, tccl);
+                    : loadStaticClassWithoutInit(owner, callerCls != null, callerLoader, tccl);
             if (ownerCls != null) {
                 Class<?> declaring = findDeclaringFieldClass(ownerCls, name, safeDesc, new HashSet<Class<?>>());
                 if (declaring != null) {
@@ -4584,11 +4821,14 @@ public final class RewindScheduler {
             return;
         }
         String safeDesc = descriptor != null ? descriptor : "";
-        String canonicalOwner = ownerCanonical ? owner : resolveCanonicalFieldOwner(target, owner, name, safeDesc);
-        if (target instanceof String && target.equals(owner) && canonicalOwner != null && !canonicalOwner.equals(owner)) {
-            target = canonicalOwner;
+        if (target instanceof Class<?> || target instanceof String || target instanceof LegacyStaticTarget) {
+            StaticTargetResolution resolved = resolveStaticTargetAndOwner(
+                    target, owner, name, safeDesc, ownerCanonical);
+            target = resolved.target;
+            owner = resolved.canonicalOwner;
+        } else {
+            owner = ownerCanonical ? owner : resolveCanonicalFieldOwner(target, owner, name, safeDesc);
         }
-        owner = canonicalOwner;
         int filterAction = -1;
         if (config.sharedFieldsOnly
                 && !aborted
@@ -4684,6 +4924,15 @@ public final class RewindScheduler {
             if (isVolatile && (config.staleReads || config.detectRaces || config.detectCheckThenAct)
                     && nextThreadId > 1 && target != null) {
                 recordVolatileHbLocked(me, target, owner, name, safeDesc, isWrite);
+            }
+            if (!isVolatile && isWrite && (config.staleReads || config.detectRaces || config.detectCheckThenAct)
+                    && target != null && !volatileHb.isEmpty()) {
+                expungeStaleVolatileHbLocked();
+                String fieldId = (owner != null ? owner : "") + "#" + (name != null ? name : "");
+                HbClocks clocks = volatileHb.get(new FieldKey(target, fieldId, safeDesc, null));
+                if (clocks != null) {
+                    clocks.releaseClock = null;
+                }
             }
             if (!turbo && config.detectRaces && nextThreadId > 1 && target != null && !isVolatile) {
                 recordFieldAccessLocked(me, target, owner, name, safeDesc, isWrite, loc);
@@ -4959,6 +5208,26 @@ public final class RewindScheduler {
             boolean writeIsVolatile,
             boolean writeIsPureStore
     ) {
+        applyHbOperationLocked(
+                me, map, queue, lookup, putTarget, putFieldId, putDescriptor,
+                doRead, readIsVolatile, doWrite, writeIsVolatile, writeIsPureStore, false);
+    }
+
+    private void applyHbOperationLocked(
+            ThreadState me,
+            Map<FieldKey, HbClocks> map,
+            ReferenceQueue<Object> queue,
+            FieldKey lookup,
+            Object putTarget,
+            String putFieldId,
+            String putDescriptor,
+            boolean doRead,
+            boolean readIsVolatile,
+            boolean doWrite,
+            boolean writeIsVolatile,
+            boolean writeIsPureStore,
+            boolean clearRelease
+    ) {
         if (doRead) {
             HbClocks clocks = map.get(lookup);
             if (clocks != null) {
@@ -4985,6 +5254,11 @@ public final class RewindScheduler {
                 clocks.releaseClock = joinClocks(clocks.releaseClock, me.hbClock);
             }
             me.hbClock = vcBump(me.hbClock, me.id);
+        } else if (clearRelease) {
+            HbClocks clocks = map.get(lookup);
+            if (clocks != null) {
+                clocks.releaseClock = null;
+            }
         }
     }
 
@@ -5051,9 +5325,14 @@ public final class RewindScheduler {
             return;
         }
         String safeDesc = descriptor != null ? descriptor : "";
-        String canonicalOwner = ownerCanonical ? owner : resolveCanonicalFieldOwner(target, owner, name, safeDesc);
-        if (target instanceof String && target.equals(owner) && canonicalOwner != null && !canonicalOwner.equals(owner)) {
-            target = canonicalOwner;
+        String canonicalOwner;
+        if (target instanceof Class<?> || target instanceof String || target instanceof LegacyStaticTarget) {
+            StaticTargetResolution resolved = resolveStaticTargetAndOwner(
+                    target, owner, name, safeDesc, ownerCanonical);
+            target = resolved.target;
+            canonicalOwner = resolved.canonicalOwner;
+        } else {
+            canonicalOwner = ownerCanonical ? owner : resolveCanonicalFieldOwner(target, owner, name, safeDesc);
         }
         String safeOwner = canonicalOwner != null ? canonicalOwner : "";
         String safeName = name != null ? name : "";
@@ -5110,19 +5389,18 @@ public final class RewindScheduler {
             boolean recordRace
     ) {
         if (Thread.currentThread() == FAST_SINGLE_THREAD || !isActive() || target == null
-                || !(config.staleReads
-                        || ((establishHb || recordRace) && config.detectRaces)
-                        || (establishHb && config.detectCheckThenAct))) {
+                || !(config.staleReads || config.detectRaces || config.detectCheckThenAct)) {
             return;
         }
+        String safeFieldId = fieldId != null ? fieldId : "";
+        String safeDesc = descriptor != null ? descriptor : "";
+        target = resolveWeakStaticTarget(target, safeFieldId, safeDesc);
         schedLock.lock();
         try {
             ThreadState me = requireManagedThreadLocked(false);
             if (me == null || me.clinitDepth > 0) return;
             checkAbortedLocked();
             expungeStaleFieldWritesLocked();
-            String safeFieldId = fieldId != null ? fieldId : "";
-            String safeDesc = descriptor != null ? descriptor : "";
             FieldKey lookup = new FieldKey(target, safeFieldId, safeDesc, null);
             if (recordRace && !establishHb && !isInTurboPrefixLocked() && config.detectRaces && nextThreadId > 1) {
                 recordWeakRaceAccessLocked(me, target, safeFieldId, safeDesc, true, loc);
@@ -5155,6 +5433,11 @@ public final class RewindScheduler {
                         me, volatileHb, volatileHbQueue, lookup, target, safeFieldId, safeDesc,
                         false, false, true, writeIsVolatile, writeIsPureStore);
             } else {
+                expungeStaleVolatileHbLocked();
+                HbClocks clocks = volatileHb.get(lookup);
+                if (clocks != null) {
+                    clocks.releaseClock = null;
+                }
                 // Distinguish successive plain writes even without an intervening release.
                 me.hbClock = vcBump(me.hbClock, me.id);
             }
@@ -5212,9 +5495,14 @@ public final class RewindScheduler {
             return actualVal;
         }
         String safeDesc = descriptor != null ? descriptor : "";
-        String canonicalOwner = ownerCanonical ? owner : resolveCanonicalFieldOwner(target, owner, name, safeDesc);
-        if (target instanceof String && target.equals(owner) && canonicalOwner != null && !canonicalOwner.equals(owner)) {
-            target = canonicalOwner;
+        String canonicalOwner;
+        if (target instanceof Class<?> || target instanceof String || target instanceof LegacyStaticTarget) {
+            StaticTargetResolution resolved = resolveStaticTargetAndOwner(
+                    target, owner, name, safeDesc, ownerCanonical);
+            target = resolved.target;
+            canonicalOwner = resolved.canonicalOwner;
+        } else {
+            canonicalOwner = ownerCanonical ? owner : resolveCanonicalFieldOwner(target, owner, name, safeDesc);
         }
         String safeOwner = canonicalOwner != null ? canonicalOwner : "";
         String safeName = name != null ? name : "";
@@ -5272,14 +5560,15 @@ public final class RewindScheduler {
                         || (establishHb && config.detectCheckThenAct))) {
             return actualVal;
         }
+        String safeFieldId = fieldId != null ? fieldId : "";
+        String safeDesc = descriptor != null ? descriptor : "";
+        target = resolveWeakStaticTarget(target, safeFieldId, safeDesc);
         schedLock.lock();
         try {
             ThreadState me = requireManagedThreadLocked(false);
             if (me == null || me.clinitDepth > 0) return actualVal;
             checkAbortedLocked();
             expungeStaleFieldWritesLocked();
-            String safeFieldId = fieldId != null ? fieldId : "";
-            String safeDesc = descriptor != null ? descriptor : "";
             FieldKey lookup = new FieldKey(target, safeFieldId, safeDesc, null);
             if (establishHb) {
                 expungeStaleVolatileHbLocked();
@@ -5463,7 +5752,8 @@ public final class RewindScheduler {
         String safeDesc = descriptor != null ? descriptor : "";
         String fieldId = safeOwner + "#" + safeName;
         String res = safeOwner.replace('/', '.') + "#" + safeName;
-        String raceSiteKey = safeDesc.isEmpty() ? res : (res + ":" + safeDesc);
+        String baseSiteKey = safeDesc.isEmpty() ? res : (res + ":" + safeDesc);
+        String raceSiteKey = baseSiteKey + staticSiteScopeSuffix(target);
         FieldKey lookup = new FieldKey(target, fieldId, safeDesc, null);
         FieldAccessEntry entry = raceFieldAccesses.get(lookup);
         if (entry == null) {
@@ -5713,7 +6003,8 @@ public final class RewindScheduler {
             ctaFieldAccesses.put(new FieldKey(target, fieldId, safeDesc, ctaFieldQueue), entry);
         }
         String label = safeOwner.replace('/', '.') + "#" + safeName;
-        String siteKey = safeDesc.isEmpty() ? label : (label + ":" + safeDesc);
+        String baseSiteKey = safeDesc.isEmpty() ? label : (label + ":" + safeDesc);
+        String siteKey = baseSiteKey + staticSiteScopeSuffix(target);
         recordCheckThenActLocked(me, entry, label, siteKey, isWrite, false, loc);
     }
 
@@ -5868,6 +6159,9 @@ public final class RewindScheduler {
                 || "getAcquire".equals(safeMethod)
                 || "getOpaque".equals(safeMethod)
                 || "getPlain".equals(safeMethod)
+                || "getReference".equals(safeMethod)
+                || "getStamp".equals(safeMethod)
+                || "isMarked".equals(safeMethod)
                 || "sum".equals(safeMethod)
                 || "longValue".equals(safeMethod)
                 || "intValue".equals(safeMethod)
@@ -5954,45 +6248,42 @@ public final class RewindScheduler {
         }
         // A2:JMM-05/06 & N-JVM-09: explicit access-mode table (java.lang.invoke.VarHandle / j.u.c.atomic docs).
         // `succeeded` is false only for a CAS / compareAndExchange that did not write.
-        boolean doRead;
-        boolean doWrite;
-        boolean readIsVolatile;
-        boolean writeIsVolatile;
+        boolean doRead = false;
+        boolean doWrite = false;
+        boolean readIsVolatile = false;
+        boolean writeIsVolatile = false;
         boolean pureStore = false;
-        if ("getPlain".equals(methodName) || "setPlain".equals(methodName)
-                || "getOpaque".equals(methodName) || "setOpaque".equals(methodName)
-                || "weakCompareAndSetPlain".equals(methodName)
-                || "weakCompareAndSet".equals(methodName)) {
-            // Plain/opaque modes, and the deprecated Atomic*.weakCompareAndSet (plain semantics): no edge.
+        boolean clearRelease = false;
+        if ("getPlain".equals(methodName) || "getOpaque".equals(methodName)) {
             return;
+        } else if ("setPlain".equals(methodName) || "setOpaque".equals(methodName)) {
+            clearRelease = true;
+        } else if ("weakCompareAndSetPlain".equals(methodName) || "weakCompareAndSet".equals(methodName)) {
+            if (!succeeded) {
+                return;
+            }
+            clearRelease = true;
         } else if ("get".equals(methodName) || "getVolatile".equals(methodName) || "getAcquire".equals(methodName)
+                || "getReference".equals(methodName) || "getStamp".equals(methodName) || "isMarked".equals(methodName)
                 || "intValue".equals(methodName) || "longValue".equals(methodName)
                 || "floatValue".equals(methodName) || "doubleValue".equals(methodName)) {
             doRead = true;
-            doWrite = false;
             readIsVolatile = !"getAcquire".equals(methodName);
-            writeIsVolatile = false;
         } else if ("set".equals(methodName) || "setVolatile".equals(methodName)
                 || "lazySet".equals(methodName) || "setRelease".equals(methodName)) {
-            doRead = false;
             doWrite = true;
-            readIsVolatile = false;
             writeIsVolatile = "set".equals(methodName) || "setVolatile".equals(methodName);
             pureStore = !writeIsVolatile;
         } else if (methodName.endsWith("Acquire")) {
             // weakCompareAndSetAcquire, compareAndExchangeAcquire, getAndXAcquire: acquire only.
             doRead = true;
-            doWrite = false;
-            readIsVolatile = false;
-            writeIsVolatile = false;
+            clearRelease = succeeded && !"getAcquire".equals(methodName);
         } else if (methodName.endsWith("Release")) {
             // weakCompareAndSetRelease, compareAndExchangeRelease, getAndXRelease: release on success only.
-            doRead = false;
             doWrite = succeeded;
-            readIsVolatile = false;
-            writeIsVolatile = false;
         } else if ("compareAndSet".equals(methodName) || "weakCompareAndSetVolatile".equals(methodName)
-                || "compareAndExchange".equals(methodName)) {
+                || "compareAndExchange".equals(methodName)
+                || "attemptStamp".equals(methodName) || "attemptMark".equals(methodName)) {
             // Volatile read of the witness always; volatile write only when it succeeded.
             doRead = true;
             doWrite = succeeded;
@@ -6030,12 +6321,12 @@ public final class RewindScheduler {
                 expungeStaleVolatileHbLocked();
                 applyHbOperationLocked(
                         me, volatileHb, volatileHbQueue, lookup, keyTarget, keyFieldId, keyDesc,
-                        doRead, readIsVolatile, doWrite, writeIsVolatile, pureStore);
+                        doRead, readIsVolatile, doWrite, writeIsVolatile, pureStore, clearRelease);
             } else {
                 expungeStaleAtomicHbLocked();
                 applyHbOperationLocked(
                         me, atomicHb, atomicHbQueue, lookup, keyTarget, keyFieldId, keyDesc,
-                        doRead, readIsVolatile, doWrite, writeIsVolatile, pureStore);
+                        doRead, readIsVolatile, doWrite, writeIsVolatile, pureStore, clearRelease);
             }
         } finally {
             schedLock.unlock();
@@ -6080,11 +6371,13 @@ public final class RewindScheduler {
         boolean readIsVolatile = false;
         boolean writeIsVolatile = false;
         boolean writeIsPureStore = false;
+        boolean clearRelease = false;
         if (opName.startsWith("getAndAdd") || opName.startsWith("getAndSet") || opName.startsWith("getAndBitwise")) {
             doRead = !opName.endsWith("Release");
             doWrite = !opName.endsWith("Acquire");
             readIsVolatile = doRead && !opName.endsWith("Acquire");
             writeIsVolatile = doWrite && !opName.endsWith("Release");
+            clearRelease = !doWrite;
         } else if (opName.startsWith("get") && (opName.endsWith("Volatile") || opName.endsWith("Acquire"))) {
             doRead = true;
             readIsVolatile = opName.endsWith("Volatile");
@@ -6093,14 +6386,17 @@ public final class RewindScheduler {
             doWrite = true;
             writeIsVolatile = opName.endsWith("Volatile") && !opName.startsWith("putOrdered");
             writeIsPureStore = !writeIsVolatile;
+        } else if (opName.startsWith("put")) {
+            clearRelease = true;
         } else if (opName.startsWith("compareAndSwap") || opName.startsWith("compareAndSet")
                 || opName.startsWith("weakCompareAndSet") || opName.startsWith("compareAndExchange")) {
             doRead = !opName.endsWith("Release") && !opName.endsWith("Plain") && !opName.endsWith("Opaque");
             doWrite = succeeded && !opName.endsWith("Acquire") && !opName.endsWith("Plain") && !opName.endsWith("Opaque");
             readIsVolatile = doRead && !opName.endsWith("Acquire");
             writeIsVolatile = doWrite && !opName.endsWith("Release");
+            clearRelease = succeeded && !doWrite;
         }
-        if (!doRead && !doWrite) {
+        if (!doRead && !doWrite && !clearRelease) {
             return;
         }
         schedLock.lock();
@@ -6113,7 +6409,7 @@ public final class RewindScheduler {
             FieldKey lookup = new FieldKey(keyTarget, fieldId, null);
             applyHbOperationLocked(
                     me, volatileHb, volatileHbQueue, lookup, keyTarget, fieldId, "",
-                    doRead, readIsVolatile, doWrite, writeIsVolatile, writeIsPureStore);
+                    doRead, readIsVolatile, doWrite, writeIsVolatile, writeIsPureStore, clearRelease);
         } finally {
             schedLock.unlock();
         }

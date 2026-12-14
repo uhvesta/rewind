@@ -93,6 +93,21 @@ pub struct CriticalTaskPair {
     pub groovy_fix: String,
 }
 
+/// Explicit discovery outcome kind carried from `bisect_tasks` into `prove` so a silent
+/// build failure (`passed == false`, empty excerpt) can never be misclassified as an
+/// output-hash divergence during confirmation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BuildDiscoveryOutcomeKind {
+    BuildFailure,
+    OutputDivergence,
+}
+
+pub(crate) struct BisectTasksOutcome {
+    pub report: BisectTasksReport,
+    pub discovery_outcome: Option<BuildDiscoveryOutcomeKind>,
+}
+
 /// Report produced by task-order inversion interpolation + `ddmin` reduction.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -583,12 +598,25 @@ pub fn bisect_task_order_with_eval<F>(
     passing_order: &[String],
     failing_order: &[String],
     max_runs: usize,
-    mut eval: F,
+    eval: F,
 ) -> Result<BisectTasksReport>
 where
     F: FnMut(&[String]) -> Result<TaskOrderEval>,
 {
-    bisect_task_order_with_budgeted_eval(
+    bisect_task_order_with_eval_and_outcome(passing_order, failing_order, max_runs, eval)
+        .map(|outcome| outcome.report)
+}
+
+pub(crate) fn bisect_task_order_with_eval_and_outcome<F>(
+    passing_order: &[String],
+    failing_order: &[String],
+    max_runs: usize,
+    mut eval: F,
+) -> Result<BisectTasksOutcome>
+where
+    F: FnMut(&[String]) -> Result<TaskOrderEval>,
+{
+    bisect_task_order_with_budgeted_eval_and_outcome(
         passing_order,
         failing_order,
         max_runs,
@@ -602,12 +630,12 @@ where
     )
 }
 
-pub(crate) fn bisect_task_order_with_budgeted_eval<F>(
+pub(crate) fn bisect_task_order_with_budgeted_eval_and_outcome<F>(
     passing_order: &[String],
     failing_order: &[String],
     max_runs: usize,
     eval: F,
-) -> Result<BisectTasksReport>
+) -> Result<BisectTasksOutcome>
 where
     F: FnMut(&[String], &mut usize) -> Result<Option<TaskOrderEval>>,
 {
@@ -620,7 +648,18 @@ where
 
     let mut runner = CachedEvaluator::new(eval, max_runs);
     let ready = match prepare_bisection_baselines(&mut runner, passing_order, failing_order)? {
-        BaselinePreparation::EarlyReport(report) => return Ok(report),
+        BaselinePreparation::EarlyReport(report) => {
+            let discovery_outcome = match report.status.as_str() {
+                "both_orders_failed" | "baseline_failed" => {
+                    Some(BuildDiscoveryOutcomeKind::BuildFailure)
+                }
+                _ => None,
+            };
+            return Ok(BisectTasksOutcome {
+                report,
+                discovery_outcome,
+            });
+        }
         BaselinePreparation::Ready(ready) => ready,
     };
     bisect_ready_baselines(&mut runner, ready, max_runs)
@@ -630,7 +669,7 @@ fn bisect_ready_baselines<F>(
     runner: &mut CachedEvaluator<F>,
     ready: PreparedBaselines,
     max_runs: usize,
-) -> Result<BisectTasksReport>
+) -> Result<BisectTasksOutcome>
 where
     F: FnMut(&[String], &mut usize) -> Result<Option<TaskOrderEval>>,
 {
@@ -642,6 +681,11 @@ where
         end_eval,
     } = ready;
     let m = interp.len();
+    let discovery_outcome = if !end_eval.passed {
+        BuildDiscoveryOutcomeKind::BuildFailure
+    } else {
+        BuildDiscoveryOutcomeKind::OutputDivergence
+    };
 
     let mut last_failure_excerpt = non_empty_string(&end_eval.excerpt);
 
@@ -667,26 +711,29 @@ where
                     }
                     hi = mid;
                 } else {
-                    return Ok(BisectTasksReport {
-                        status: "different_failures".to_string(),
-                        passing_order: norm_pass,
-                        failing_order: norm_fail,
-                        interpolation_steps: m,
-                        transition_index: None,
-                        minimal_subset: Vec::new(),
-                        critical_pass_order: Vec::new(),
-                        critical_fail_order: Vec::new(),
-                        critical_pair: None,
-                        runs_executed: runner.runs_executed,
-                        cache_hits: runner.cache_hits,
-                        truncated_by_budget: false,
-                        failure_excerpt: non_empty_string(&end_eval.excerpt),
-                        divergent_output_paths: Vec::new(),
-                        lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
-                        diagnosis: format!(
-                            "Intermediate task order at interpolation step {mid}/{m} failed or diverged with a different failure identity than the original failing order; cannot isolate the original failure."
-                        ),
-                        snapshot_stats: None,
+                    return Ok(BisectTasksOutcome {
+                        report: BisectTasksReport {
+                            status: "different_failures".to_string(),
+                            passing_order: norm_pass,
+                            failing_order: norm_fail,
+                            interpolation_steps: m,
+                            transition_index: None,
+                            minimal_subset: Vec::new(),
+                            critical_pass_order: Vec::new(),
+                            critical_fail_order: Vec::new(),
+                            critical_pair: None,
+                            runs_executed: runner.runs_executed,
+                            cache_hits: runner.cache_hits,
+                            truncated_by_budget: false,
+                            failure_excerpt: non_empty_string(&end_eval.excerpt),
+                            divergent_output_paths: Vec::new(),
+                            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+                            diagnosis: format!(
+                                "Intermediate task order at interpolation step {mid}/{m} failed or diverged with a different failure identity than the original failing order; cannot isolate the original failure."
+                            ),
+                            snapshot_stats: None,
+                        },
+                        discovery_outcome: Some(discovery_outcome),
                     });
                 }
             }
@@ -694,26 +741,29 @@ where
     }
 
     if truncated_by_budget && lo + 1 < hi {
-        return Ok(BisectTasksReport {
-            status: "budget_exhausted".to_string(),
-            passing_order: norm_pass,
-            failing_order: norm_fail,
-            interpolation_steps: m,
-            transition_index: None,
-            minimal_subset: interp.state_at(hi),
-            critical_pass_order: Vec::new(),
-            critical_fail_order: Vec::new(),
-            critical_pair: None,
-            runs_executed: runner.runs_executed,
-            cache_hits: runner.cache_hits,
-            truncated_by_budget: true,
-            failure_excerpt: last_failure_excerpt,
-            divergent_output_paths: Vec::new(),
-            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
-            diagnosis: format!(
-                "Evaluation budget ({max_runs}) exhausted during binary search at window [{lo}..{hi}]."
-            ),
-            snapshot_stats: None,
+        return Ok(BisectTasksOutcome {
+            report: BisectTasksReport {
+                status: "budget_exhausted".to_string(),
+                passing_order: norm_pass,
+                failing_order: norm_fail,
+                interpolation_steps: m,
+                transition_index: None,
+                minimal_subset: interp.state_at(hi),
+                critical_pass_order: Vec::new(),
+                critical_fail_order: Vec::new(),
+                critical_pair: None,
+                runs_executed: runner.runs_executed,
+                cache_hits: runner.cache_hits,
+                truncated_by_budget: true,
+                failure_excerpt: last_failure_excerpt,
+                divergent_output_paths: Vec::new(),
+                lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+                diagnosis: format!(
+                    "Evaluation budget ({max_runs}) exhausted during binary search at window [{lo}..{hi}]."
+                ),
+                snapshot_stats: None,
+            },
+            discovery_outcome: Some(discovery_outcome),
         });
     }
 
@@ -850,24 +900,27 @@ where
         Vec::new()
     };
 
-    Ok(BisectTasksReport {
-        status: "found_critical_pair".to_string(),
-        passing_order: norm_pass,
-        failing_order: norm_fail,
-        interpolation_steps: m,
-        transition_index: Some(lo),
-        minimal_subset,
-        critical_pass_order,
-        critical_fail_order,
-        critical_pair: Some(critical_pair),
-        runs_executed: runner.runs_executed,
-        cache_hits: runner.cache_hits,
-        truncated_by_budget,
-        failure_excerpt: last_failure_excerpt,
-        divergent_output_paths: report_divergent_paths,
-        lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
-        diagnosis,
-        snapshot_stats: None,
+    Ok(BisectTasksOutcome {
+        report: BisectTasksReport {
+            status: "found_critical_pair".to_string(),
+            passing_order: norm_pass,
+            failing_order: norm_fail,
+            interpolation_steps: m,
+            transition_index: Some(lo),
+            minimal_subset,
+            critical_pass_order,
+            critical_fail_order,
+            critical_pair: Some(critical_pair),
+            runs_executed: runner.runs_executed,
+            cache_hits: runner.cache_hits,
+            truncated_by_budget,
+            failure_excerpt: last_failure_excerpt,
+            divergent_output_paths: report_divergent_paths,
+            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+            diagnosis,
+            snapshot_stats: None,
+        },
+        discovery_outcome: Some(discovery_outcome),
     })
 }
 
@@ -1465,6 +1518,30 @@ pub(crate) fn validate_project_restore_destination(
     if clean_parts.is_empty() {
         bail!("snapshot destination relative path cannot be empty");
     }
+    if clean_parts.len() == 1 {
+        if clean_parts[0] != "build" && clean_parts[0] != ".gradle" {
+            bail!(
+                "snapshot destination '{}' must end in 'build' (or be '.gradle')",
+                rel_dst.display()
+            );
+        }
+    } else {
+        if clean_parts.last() != Some(&"build") {
+            bail!(
+                "subproject snapshot destination '{}' must end in 'build'",
+                rel_dst.display()
+            );
+        }
+        if clean_parts[..clean_parts.len() - 1]
+            .iter()
+            .any(|seg| is_skipped_build_traversal_dir(OsStr::new(seg)))
+        {
+            bail!(
+                "subproject snapshot destination '{}' traverses a protected directory",
+                rel_dst.display()
+            );
+        }
+    }
 
     let mut cur = root_canon.clone();
     for (idx, part) in clean_parts.iter().enumerate() {
@@ -1507,6 +1584,21 @@ pub(crate) fn validate_project_restore_destination(
             dst_resolved.display(),
             root_canon.display()
         );
+    }
+    if clean_parts.len() >= 2 && is_real_gradle_project_dir(&root_canon) {
+        let owner_dir = dst_resolved.parent().ok_or_else(|| {
+            anyhow::anyhow!(
+                "subproject snapshot destination '{}' has no owning directory",
+                rel_dst.display()
+            )
+        })?;
+        if !can_clean_gradle_build_dir(owner_dir, false) {
+            bail!(
+                "refusing subproject snapshot destination '{}': owning directory '{}' is not a Gradle subproject or buildSrc",
+                rel_dst.display(),
+                owner_dir.display()
+            );
+        }
     }
     Ok(dst_resolved)
 }
@@ -1639,19 +1731,61 @@ fn has_max_workers_arg(gradle_args: &[String]) -> bool {
         .any(|a| a == "--max-workers" || a.starts_with("--max-workers="))
 }
 
-fn has_nested_gradle_project_marker(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_symlink() && ft.is_dir() && is_real_gradle_project_dir(&entry.path()) {
-            return true;
+fn has_gradle_marker_entry(dir: &Path) -> Result<bool> {
+    for marker in [
+        "settings.gradle.kts",
+        "settings.gradle",
+        "build.gradle.kts",
+        "build.gradle",
+    ] {
+        let candidate = dir.join(marker);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => return Ok(true),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to inspect Gradle marker '{}'", candidate.display())
+                });
+            }
         }
     }
-    false
+    Ok(false)
+}
+
+fn has_nested_gradle_project_marker_recursive(root: &Path) -> Result<bool> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).with_context(|| {
+            format!(
+                "failed to read directory '{}' while inspecting build dir",
+                dir.display()
+            )
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.with_context(|| {
+                format!("failed to read directory entry in '{}'", dir.display())
+            })?;
+            let ft = entry.file_type().with_context(|| {
+                format!(
+                    "failed to inspect file type of '{}'",
+                    entry.path().display()
+                )
+            })?;
+            if entry.file_name() == OsStr::new("src") && (ft.is_dir() || ft.is_symlink()) {
+                return Ok(true);
+            }
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let sub = entry.path();
+            if has_gradle_marker_entry(&sub)? {
+                return Ok(true);
+            }
+            stack.push(sub);
+        }
+    }
+    Ok(false)
 }
 
 /// Returns true when a directory name should never be traversed when searching for Gradle
@@ -1672,12 +1806,31 @@ pub(crate) fn can_clean_gradle_build_dir(dir: &Path, is_root: bool) -> bool {
         || is_real_gradle_project_dir(dir)
 }
 
+/// Fail-closed check for whether `build_dir` is protected (`settings.gradle[.kts]`,
+/// `build.gradle[.kts]`, `src/`, nested Gradle projects/source dirs at any depth, symlink/non-dir,
+/// or any filesystem inspection error).
+pub(crate) fn try_is_protected_build_dir(build_dir: &Path) -> Result<bool> {
+    match fs::symlink_metadata(build_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect build dir '{}'", build_dir.display()));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return Ok(true),
+        Ok(_) => {}
+    }
+    if has_gradle_marker_entry(build_dir)? {
+        return Ok(true);
+    }
+    has_nested_gradle_project_marker_recursive(build_dir)
+}
+
 /// Returns true when a `build/` directory itself looks like a Gradle included build or contains
-/// source code (`settings.gradle[.kts]`, `build.gradle[.kts]`, `src/`, or direct subprojects).
+/// source code (`settings.gradle[.kts]`, `build.gradle[.kts]`, `src/`, or nested subprojects).
+/// Fails closed (`true`) on inspection errors.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_protected_build_dir(build_dir: &Path) -> bool {
-    is_real_gradle_project_dir(build_dir)
-        || build_dir.join("src").exists()
-        || has_nested_gradle_project_marker(build_dir)
+    try_is_protected_build_dir(build_dir).unwrap_or(true)
 }
 
 fn clean_gradle_build_dirs_inner(dir: &Path, is_root: bool, removed: &mut usize) -> Result<()> {
@@ -1704,7 +1857,7 @@ fn clean_gradle_build_dirs_inner(dir: &Path, is_root: bool, removed: &mut usize)
         let name = entry.file_name();
         if name == OsStr::new("build") {
             let path = entry.path();
-            if can_clean_build_here && !is_protected_build_dir(&path) {
+            if can_clean_build_here && !try_is_protected_build_dir(&path)? {
                 fs::remove_dir_all(&path)
                     .with_context(|| format!("failed to clean build dir '{}'", path.display()))?;
                 *removed += 1;
@@ -2040,10 +2193,77 @@ fn execute_gradle_with_task_control_roots(
 }
 
 /// `build/reports/rewind/task-order.txt`, written by the rewind plugin for every ordered run.
+#[cfg(test)]
 const TASK_ORDER_REPORT_REL: &str = "build/reports/rewind/task-order.txt";
+const TASK_ORDER_REPORT_COMPONENTS: [&str; 4] = ["build", "reports", "rewind", "task-order.txt"];
+
+/// Validate every ancestor component of `build/reports/rewind/task-order.txt` against canonical
+/// `project_dir`, rejecting symlink ancestors or a symlink report leaf before removing/reading.
+/// Returns `Ok(None)` if any component along the path does not exist yet.
+fn validate_task_order_report_path(project_dir: &Path) -> Result<Option<PathBuf>> {
+    let root_canon = fs::canonicalize(project_dir).with_context(|| {
+        format!(
+            "Gradle project_dir '{}' does not exist",
+            project_dir.display()
+        )
+    })?;
+    if !root_canon.is_dir() {
+        bail!(
+            "Gradle project_dir '{}' is not a directory",
+            project_dir.display()
+        );
+    }
+
+    let mut cur = root_canon.clone();
+    for (idx, part) in TASK_ORDER_REPORT_COMPONENTS.iter().enumerate() {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing task-order report operation through symlink '{}'",
+                        cur.display()
+                    );
+                }
+                if idx + 1 < TASK_ORDER_REPORT_COMPONENTS.len() && !meta.is_dir() {
+                    bail!(
+                        "task-order report ancestor '{}' is not a directory",
+                        cur.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to inspect task-order report path '{}'", cur.display())
+                });
+            }
+        }
+    }
+
+    let parent = cur.parent().ok_or_else(|| {
+        anyhow::anyhow!("task-order report path '{}' has no parent", cur.display())
+    })?;
+    let parent_canon = fs::canonicalize(parent).with_context(|| {
+        format!(
+            "failed to canonicalize task-order report directory '{}'",
+            parent.display()
+        )
+    })?;
+    if !parent_canon.starts_with(&root_canon) || !cur.starts_with(&root_canon) {
+        bail!(
+            "task-order report '{}' escapes project root '{}'",
+            cur.display(),
+            root_canon.display()
+        );
+    }
+    Ok(Some(cur))
+}
 
 fn clear_stale_task_order_report(project_dir: &Path) -> Result<()> {
-    let report_path = project_dir.join(TASK_ORDER_REPORT_REL);
+    let Some(report_path) = validate_task_order_report_path(project_dir)? else {
+        return Ok(());
+    };
     match fs::remove_file(&report_path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -2111,12 +2331,27 @@ impl std::error::Error for OrderNotVerified {}
 /// - For a failing build (`passed == false`), require a non-empty valid prefix of the requested
 ///   order matching up to the failure point (reject empty/header-only logs and skipped tasks).
 fn verify_executed_task_order(project_dir: &Path, requested: &[String], passed: bool) -> Result<()> {
-    let Ok(raw) = fs::read_to_string(project_dir.join(TASK_ORDER_REPORT_REL)) else {
+    let Some(report_path) = validate_task_order_report_path(project_dir)? else {
         return Err(OrderNotVerified {
             requested: requested.to_vec(),
             passed,
         }
         .into());
+    };
+    let raw = match fs::read_to_string(&report_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(OrderNotVerified {
+                requested: requested.to_vec(),
+                passed,
+            }
+            .into());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to read task-order report '{}'", report_path.display())
+            });
+        }
     };
     let requested_set: BTreeSet<&str> = requested.iter().map(String::as_str).collect();
     let executed: Vec<String> = parse_task_order_text(&raw)
@@ -2345,6 +2580,52 @@ pub fn execute_gradle_task_order_with_snapshot_control(
     })
 }
 
+fn downgrade_snapshot_report_budget_exhausted(
+    mut report: BisectTasksReport,
+    stats: BuildSnapshotStats,
+    max_runs: usize,
+) -> BisectTasksReport {
+    let candidate = if !report.critical_fail_order.is_empty() {
+        std::mem::take(&mut report.critical_fail_order)
+    } else {
+        report.minimal_subset.clone()
+    };
+    report.status = "budget_exhausted".to_string();
+    report.transition_index = None;
+    report.minimal_subset = candidate;
+    report.critical_pass_order.clear();
+    report.critical_fail_order.clear();
+    report.critical_pair = None;
+    report.truncated_by_budget = true;
+    report.diagnosis = format!(
+        "Evaluation budget ({max_runs}) exhausted before full-order clean confirmation of both critical witnesses."
+    );
+    report.snapshot_stats = Some(stats);
+    report
+}
+
+fn downgrade_snapshot_report_unconfirmed(
+    mut report: BisectTasksReport,
+    stats: BuildSnapshotStats,
+    status: &str,
+    diagnosis: String,
+    failure_excerpt: Option<String>,
+) -> BisectTasksReport {
+    report.status = status.to_string();
+    report.transition_index = None;
+    report.minimal_subset.clear();
+    report.critical_pass_order.clear();
+    report.critical_fail_order.clear();
+    report.critical_pair = None;
+    report.divergent_output_paths.clear();
+    if let Some(ex) = failure_excerpt {
+        report.failure_excerpt = Some(ex);
+    }
+    report.diagnosis = diagnosis;
+    report.snapshot_stats = Some(stats);
+    report
+}
+
 fn run_bisect_tasks_with_cache<F>(
     project_dir: &Path,
     passing_order: &[String],
@@ -2356,11 +2637,13 @@ fn run_bisect_tasks_with_cache<F>(
 where
     F: FnMut(&[String], bool) -> Result<TaskOrderEval>,
 {
+    let max_runs = cfg.max_runs.max(1);
     let mut stats = BuildSnapshotStats::default();
-    let mut report = bisect_task_order_with_budgeted_eval(
+    let mut full_clean_orders: HashMap<Vec<String>, TaskOrderEval> = HashMap::new();
+    let outcome = bisect_task_order_with_budgeted_eval_and_outcome(
         passing_order,
         failing_order,
-        cfg.max_runs.max(1),
+        max_runs,
         |order, remaining| {
             let req = AcceleratedEvalRequest {
                 project_dir,
@@ -2375,10 +2658,162 @@ where
                 &mut stats,
                 &req,
                 remaining,
-                |tasks_to_run, reset_clean_before_run| eval(tasks_to_run, reset_clean_before_run),
+                |tasks_to_run, reset_clean_before_run| {
+                    let ev = eval(tasks_to_run, reset_clean_before_run)?;
+                    if reset_clean_before_run && tasks_to_run == order {
+                        full_clean_orders.insert(order.to_vec(), ev.clone());
+                    }
+                    Ok(ev)
+                },
             )
         },
     )?;
+
+    let mut report = outcome.report;
+    if report.status != "found_critical_pair" {
+        report.snapshot_stats = Some(stats);
+        return Ok(report);
+    }
+
+    let discovery_outcome = outcome.discovery_outcome.unwrap_or_else(|| {
+        if report.failure_excerpt.is_some() {
+            BuildDiscoveryOutcomeKind::BuildFailure
+        } else {
+            BuildDiscoveryOutcomeKind::OutputDivergence
+        }
+    });
+
+    let pass_witness = report.critical_pass_order.clone();
+    let fail_witness = report.critical_fail_order.clone();
+
+    let confirm_pass = if let Some(ev) = full_clean_orders.get(&pass_witness) {
+        ev.clone()
+    } else {
+        if report.runs_executed >= max_runs {
+            return Ok(downgrade_snapshot_report_budget_exhausted(
+                report, stats, max_runs,
+            ));
+        }
+        report.runs_executed += 1;
+        stats.full_runs += 1;
+        let ev = eval(&pass_witness, true)?;
+        full_clean_orders.insert(pass_witness.clone(), ev.clone());
+        ev
+    };
+
+    if !confirm_pass.passed {
+        return Ok(downgrade_snapshot_report_unconfirmed(
+            report,
+            stats,
+            "inconclusive",
+            format!(
+                "Full-order clean confirmation of bisected passing witness [{}] unexpectedly failed instead of passing.",
+                pass_witness.join(", ")
+            ),
+            non_empty_string(&confirm_pass.excerpt),
+        ));
+    }
+
+    let confirm_fail = if let Some(ev) = full_clean_orders.get(&fail_witness) {
+        ev.clone()
+    } else {
+        if report.runs_executed >= max_runs {
+            return Ok(downgrade_snapshot_report_budget_exhausted(
+                report, stats, max_runs,
+            ));
+        }
+        report.runs_executed += 1;
+        stats.full_runs += 1;
+        let ev = eval(&fail_witness, true)?;
+        full_clean_orders.insert(fail_witness.clone(), ev.clone());
+        ev
+    };
+
+    match discovery_outcome {
+        BuildDiscoveryOutcomeKind::BuildFailure => {
+            if confirm_fail.passed {
+                return Ok(downgrade_snapshot_report_unconfirmed(
+                    report,
+                    stats,
+                    if confirm_fail.output_hashes == confirm_pass.output_hashes {
+                        "inconclusive"
+                    } else {
+                        "different_failures"
+                    },
+                    format!(
+                        "Full-order clean confirmation of bisected failing witness [{}] passed instead of reproducing the discovered build failure.",
+                        fail_witness.join(", ")
+                    ),
+                    None,
+                ));
+            }
+            if let Some(ref expected_excerpt) = report.failure_excerpt {
+                let orig = TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: expected_excerpt.clone(),
+                };
+                if !build_failure_identity_matches(&orig, &confirm_fail) {
+                    return Ok(downgrade_snapshot_report_unconfirmed(
+                        report,
+                        stats,
+                        "different_failures",
+                        format!(
+                            "Full-order clean confirmation of bisected failing witness [{}] failed with a different or empty failure identity.",
+                            fail_witness.join(", ")
+                        ),
+                        non_empty_string(&confirm_fail.excerpt),
+                    ));
+                }
+            }
+        }
+        BuildDiscoveryOutcomeKind::OutputDivergence => {
+            if !confirm_fail.passed {
+                return Ok(downgrade_snapshot_report_unconfirmed(
+                    report,
+                    stats,
+                    "different_failures",
+                    format!(
+                        "Full-order clean confirmation of bisected failing witness [{}] failed instead of reproducing output-hash divergence.",
+                        fail_witness.join(", ")
+                    ),
+                    non_empty_string(&confirm_fail.excerpt),
+                ));
+            }
+            if is_equivalent_pass(&confirm_fail, &confirm_pass) {
+                return Ok(downgrade_snapshot_report_unconfirmed(
+                    report,
+                    stats,
+                    "inconclusive",
+                    format!(
+                        "Full-order clean confirmation of bisected failing witness [{}] passed with identical output hashes.",
+                        fail_witness.join(", ")
+                    ),
+                    None,
+                ));
+            }
+            let actual_div =
+                divergent_output_paths(&confirm_pass.output_hashes, &confirm_fail.output_hashes);
+            if !report.divergent_output_paths.is_empty()
+                && actual_div != report.divergent_output_paths
+            {
+                let diag = format!(
+                    "Full-order clean confirmation of bisected failing witness [{}] diverged on [{}] instead of discovered [{}].",
+                    fail_witness.join(", "),
+                    actual_div.join(", "),
+                    report.divergent_output_paths.join(", ")
+                );
+                return Ok(downgrade_snapshot_report_unconfirmed(
+                    report,
+                    stats,
+                    "different_failures",
+                    diag,
+                    None,
+                ));
+            }
+        }
+    }
+
     report.snapshot_stats = Some(stats);
     Ok(report)
 }
@@ -2814,7 +3249,7 @@ where
         }
     }
 
-    bisect_ready_baselines(&mut runner, ready, max_runs)
+    bisect_ready_baselines(&mut runner, ready, max_runs).map(|o| o.report)
 }
 
 /// Discover passing & failing Gradle task orders (via `run_gradle_check_build` if omitted)
@@ -4958,6 +5393,348 @@ with open("build/reports/rewind/task-order.txt", "w") as out:
         assert_eq!(
             div_report.divergent_output_paths,
             vec!["build/libs/app.jar".to_string()]
+        );
+    }
+
+    #[test]
+    fn o_rust_01_preserves_deep_nested_included_build_and_src_and_fails_closed() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(proj.join("build/tools/sub/src/main/java")).unwrap();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        fs::write(
+            proj.join("build/tools/sub/settings.gradle"),
+            "rootProject.name = 'nested-inc'\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("build/tools/sub/src/main/java/Tool.java"),
+            "class Tool {}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(proj.join("build/tools/sub/build/outputs")).unwrap();
+        fs::write(
+            proj.join("build/tools/sub/build/outputs/stale.jar"),
+            "stale",
+        )
+        .unwrap();
+
+        assert!(is_protected_build_dir(&proj.join("build")));
+        let removed = clean_all_gradle_build_dirs(&proj).unwrap();
+        assert_eq!(removed, 1);
+        assert!(proj.join("build/tools/sub/settings.gradle").is_file());
+        assert!(proj
+            .join("build/tools/sub/src/main/java/Tool.java")
+            .is_file());
+        assert!(!proj.join("build/tools/sub/build").exists());
+
+        // Deeply nested `src/` directory without any gradle marker also protects `build/`.
+        let proj_src = dir.path().join("proj-deep-src");
+        fs::create_dir_all(proj_src.join("build/tools/src")).unwrap();
+        fs::write(proj_src.join("build.gradle.kts"), "// root\n").unwrap();
+        fs::write(proj_src.join("build/tools/src/Keep.kt"), "object Keep {}\n").unwrap();
+        assert!(is_protected_build_dir(&proj_src.join("build")));
+        assert_eq!(clean_all_gradle_build_dirs(&proj_src).unwrap(), 0);
+        assert!(proj_src.join("build/tools/src/Keep.kt").is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            struct ModeGuard(PathBuf);
+            impl Drop for ModeGuard {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+            let locked_proj = dir.path().join("proj-locked");
+            let locked_sub = locked_proj.join("build/tools/locked");
+            fs::create_dir_all(&locked_sub).unwrap();
+            fs::write(locked_proj.join("build.gradle.kts"), "// root\n").unwrap();
+            fs::write(locked_proj.join("build/keep.txt"), "keep").unwrap();
+            fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000)).unwrap();
+            let _guard = ModeGuard(locked_sub.clone());
+            if fs::read_dir(&locked_sub).is_err() {
+                assert!(
+                    is_protected_build_dir(&locked_proj.join("build")),
+                    "inspection error must fail closed as protected"
+                );
+                assert!(
+                    clean_all_gradle_build_dirs(&locked_proj).is_err(),
+                    "cleanup must fail closed on unreadable nested directory"
+                );
+                assert!(locked_proj.join("build/keep.txt").is_file());
+            }
+        }
+    }
+
+    #[test]
+    fn o_rust_02_validate_project_restore_destination_requires_build_and_owning_gradle_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("gradle-proj");
+        fs::create_dir_all(proj.join("sub")).unwrap();
+        fs::create_dir_all(proj.join("docs")).unwrap();
+        fs::create_dir_all(proj.join("buildSrc")).unwrap();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        fs::write(proj.join("sub/build.gradle.kts"), "// sub\n").unwrap();
+
+        assert!(validate_project_restore_destination(&proj, Path::new("docs")).is_err());
+        assert!(validate_project_restore_destination(&proj, Path::new("sub/docs")).is_err());
+        assert!(validate_project_restore_destination(&proj, Path::new("src/pkg/build")).is_err());
+        assert!(validate_project_restore_destination(&proj, Path::new("docs/build")).is_err());
+
+        assert!(validate_project_restore_destination(&proj, Path::new("build")).is_ok());
+        assert!(validate_project_restore_destination(&proj, Path::new(".gradle")).is_ok());
+        assert!(validate_project_restore_destination(&proj, Path::new("sub/build")).is_ok());
+        assert!(validate_project_restore_destination(&proj, Path::new("buildSrc/build")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn o_rust_03_task_order_report_rejects_symlink_ancestors_and_leaf_before_remove_or_read() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(outside.join("reports/rewind")).unwrap();
+        fs::create_dir_all(outside.join("rewind")).unwrap();
+        let outside_report_1 = outside.join("reports/rewind/task-order.txt");
+        let outside_report_2 = outside.join("rewind/task-order.txt");
+        let outside_leaf_victim = outside.join("victim.txt");
+        fs::write(&outside_report_1, ":a\tSUCCESS\n").unwrap();
+        fs::write(&outside_report_2, ":a\tSUCCESS\n").unwrap();
+        fs::write(&outside_leaf_victim, "victim-keep\n").unwrap();
+
+        // 1. Symlink at `build`
+        let proj1 = dir.path().join("proj1");
+        fs::create_dir_all(&proj1).unwrap();
+        symlink(&outside, proj1.join("build")).unwrap();
+        let err1 = clear_stale_task_order_report(&proj1).unwrap_err();
+        assert!(err1.to_string().contains("symlink"), "{err1:#}");
+        assert_eq!(fs::read_to_string(&outside_report_1).unwrap(), ":a\tSUCCESS\n");
+        let v_err1 = verify_executed_task_order(&proj1, &s(&[":a"]), true).unwrap_err();
+        assert!(v_err1.to_string().contains("symlink"), "{v_err1:#}");
+
+        // 2. Symlink at `build/reports`
+        let proj2 = dir.path().join("proj2");
+        fs::create_dir_all(proj2.join("build")).unwrap();
+        symlink(&outside, proj2.join("build/reports")).unwrap();
+        let err2 = clear_stale_task_order_report(&proj2).unwrap_err();
+        assert!(err2.to_string().contains("symlink"), "{err2:#}");
+        assert_eq!(fs::read_to_string(&outside_report_2).unwrap(), ":a\tSUCCESS\n");
+        let v_err2 = verify_executed_task_order(&proj2, &s(&[":a"]), true).unwrap_err();
+        assert!(v_err2.to_string().contains("symlink"), "{v_err2:#}");
+
+        // 3. Symlink at leaf `build/reports/rewind/task-order.txt`
+        let proj3 = dir.path().join("proj3");
+        fs::create_dir_all(proj3.join("build/reports/rewind")).unwrap();
+        symlink(&outside_leaf_victim, proj3.join(TASK_ORDER_REPORT_REL)).unwrap();
+        let err3 = clear_stale_task_order_report(&proj3).unwrap_err();
+        assert!(err3.to_string().contains("symlink"), "{err3:#}");
+        assert_eq!(fs::read_to_string(&outside_leaf_victim).unwrap(), "victim-keep\n");
+        let v_err3 = verify_executed_task_order(&proj3, &s(&[":a"]), true).unwrap_err();
+        assert!(v_err3.to_string().contains("symlink"), "{v_err3:#}");
+    }
+
+    #[test]
+    fn o_rust_04_snapshot_bisection_requires_full_order_witness_confirmation() {
+        use std::cell::RefCell;
+
+        let proj = tempfile::tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "").unwrap();
+        fs::create_dir_all(proj.path().join("build")).unwrap();
+
+        let passing = s(&[":p1", ":gen", ":use"]);
+        let failing = s(&[":p1", ":use", ":gen"]);
+        let make_cfg = |max_runs: usize| BisectTasksConfig {
+            project_dir: proj.path().display().to_string(),
+            tasks: passing.clone(),
+            passing_order: Some(passing.clone()),
+            failing_order: Some(failing.clone()),
+            max_runs,
+            snapshot: crate::snapshot::SnapshotRunConfig {
+                mode: crate::snapshot::SnapshotMode::Turbo,
+                threshold_steps: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. With ample budget, both witnesses (`[":gen", ":use"]` and `[":use", ":gen"]`)
+        //    must be confirmed as complete unsplit clean invocations before `found_critical_pair`.
+        let calls: RefCell<Vec<(Vec<String>, bool)>> = RefCell::new(Vec::new());
+        let ok_report = run_bisect_tasks_with_eval_and_snapshots(
+            proj.path(),
+            &passing,
+            &failing,
+            &make_cfg(20),
+            |tasks, clean| {
+                calls.borrow_mut().push((tasks.to_vec(), clean));
+                if clean {
+                    let b = proj.path().join("build");
+                    if b.exists() {
+                        fs::remove_dir_all(&b).unwrap();
+                    }
+                    fs::create_dir_all(&b).unwrap();
+                }
+                let mut ok = true;
+                for t in tasks {
+                    if t == ":gen" {
+                        fs::write(proj.path().join("build/gen.txt"), "ok").unwrap();
+                    } else if t == ":use" && !proj.path().join("build/gen.txt").is_file() {
+                        ok = false;
+                        break;
+                    }
+                }
+                Ok(TaskOrderEval {
+                    passed: ok,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if ok {
+                        String::new()
+                    } else {
+                        "missing output".to_string()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_report.status, "found_critical_pair");
+        assert_eq!(ok_report.critical_pass_order, s(&[":gen", ":use"]));
+        assert_eq!(ok_report.critical_fail_order, s(&[":use", ":gen"]));
+        let recorded = calls.into_inner();
+        assert!(
+            recorded
+                .iter()
+                .any(|(t, clean)| *clean && t == &ok_report.critical_pass_order),
+            "expected full clean confirmation of critical_pass_order {:?}: {recorded:?}",
+            ok_report.critical_pass_order
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(t, clean)| *clean && t == &ok_report.critical_fail_order),
+            "expected full clean confirmation of critical_fail_order {:?}: {recorded:?}",
+            ok_report.critical_fail_order
+        );
+
+        // 2. When split discovery leaves zero budget for full-order confirmation (`max_runs = 3`),
+        //    must return `budget_exhausted` instead of certifying `found_critical_pair`.
+        let exhausted = run_bisect_tasks_with_eval_and_snapshots(
+            proj.path(),
+            &passing,
+            &failing,
+            &make_cfg(3),
+            |tasks, _clean| {
+                let g = tasks.iter().position(|t| t == ":gen");
+                let u = tasks.iter().position(|t| t == ":use");
+                let ok = !matches!((g, u), (Some(gi), Some(ui)) if gi > ui);
+                Ok(TaskOrderEval {
+                    passed: ok,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if ok {
+                        String::new()
+                    } else {
+                        "missing output".to_string()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(exhausted.status, "budget_exhausted");
+        assert!(exhausted.truncated_by_budget);
+        assert!(exhausted.critical_pair.is_none());
+        assert_eq!(exhausted.runs_executed, 3);
+
+        // 3. If clean full-order execution of the reduced fail witness passes (only failed in split
+        //    suffix mode), must reject `found_critical_pair`.
+        let unconfirmed = run_bisect_tasks_with_eval_and_snapshots(
+            proj.path(),
+            &passing,
+            &failing,
+            &make_cfg(20),
+            |tasks, clean| {
+                if clean {
+                    let b = proj.path().join("build");
+                    if b.exists() {
+                        fs::remove_dir_all(&b).unwrap();
+                    }
+                    fs::create_dir_all(&b).unwrap();
+                }
+                let ok = if clean && tasks == s(&[":use", ":gen"]).as_slice() {
+                    true
+                } else {
+                    let mut passed = true;
+                    for t in tasks {
+                        if t == ":gen" {
+                            fs::write(proj.path().join("build/gen.txt"), "ok").unwrap();
+                        } else if t == ":use" && !proj.path().join("build/gen.txt").is_file() {
+                            passed = false;
+                            break;
+                        }
+                    }
+                    passed
+                };
+                Ok(TaskOrderEval {
+                    passed: ok,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if ok {
+                        String::new()
+                    } else {
+                        "split-only failure".to_string()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert_ne!(unconfirmed.status, "found_critical_pair");
+        assert!(unconfirmed.critical_pair.is_none());
+    }
+
+    #[test]
+    fn o_rust_05_bisect_outcome_distinguishes_silent_build_failure_from_output_divergence() {
+        let passing = s(&[":gen", ":use"]);
+        let failing = s(&[":use", ":gen"]);
+
+        let silent_fail = bisect_task_order_with_eval_and_outcome(&passing, &failing, 10, |order| {
+            let ok = order == passing.as_slice();
+            Ok(TaskOrderEval {
+                passed: ok,
+                output_hashes: BTreeMap::new(),
+                excerpt: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(silent_fail.report.status, "found_critical_pair");
+        assert!(silent_fail.report.failure_excerpt.is_none());
+        assert_eq!(
+            silent_fail.discovery_outcome,
+            Some(BuildDiscoveryOutcomeKind::BuildFailure)
+        );
+
+        let div = bisect_task_order_with_eval_and_outcome(&passing, &failing, 10, |order| {
+            let mut hashes = BTreeMap::new();
+            hashes.insert(
+                "build/app.jar".to_string(),
+                if order == passing.as_slice() {
+                    "sha256:aaa"
+                } else {
+                    "sha256:bbb"
+                }
+                .to_string(),
+            );
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: hashes,
+                excerpt: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(div.report.status, "found_critical_pair");
+        assert_eq!(
+            div.discovery_outcome,
+            Some(BuildDiscoveryOutcomeKind::OutputDivergence)
         );
     }
 }

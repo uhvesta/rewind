@@ -11,7 +11,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::verify_cache::{run_gradlew_command, GradleInvocation, GradleInvocationOutput};
+use crate::verify_cache::{
+    find_project_dir_override_flag, run_gradlew_command, strip_project_dir_override_args,
+    GradleInvocation, GradleInvocationOutput,
+};
 
 /// How Gradle should handle configuration-cache problems during verification runs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -646,6 +649,12 @@ where
     if cfg.tasks.is_empty() {
         bail!("at least one Gradle task must be specified");
     }
+    if let Some(flag) = find_project_dir_override_flag(&cfg.tasks, &cfg.gradle_args) {
+        bail!(
+            "Gradle flag '{}' overrides the project directory and cannot be used with configuration-cache verification; pass the target project root via `--dir` instead",
+            flag
+        );
+    }
     if let Some(flag) = cfg
         .gradle_args
         .iter()
@@ -956,37 +965,35 @@ where
 }
 
 fn build_gradle_args(cfg: &VerifyConfigCacheConfig) -> Vec<String> {
-    let mut args = cfg.tasks.clone();
-    if !cfg
-        .gradle_args
+    let clean_tasks = strip_project_dir_override_args(&cfg.tasks);
+    let clean_gradle_args = strip_project_dir_override_args(&cfg.gradle_args);
+    let mut args = clean_tasks;
+    if !clean_gradle_args
         .iter()
         .any(|arg| arg == "--configuration-cache")
     {
         args.push("--configuration-cache".to_string());
     }
     if cfg.problems_mode == ConfigCacheProblemsMode::Warn
-        && !cfg
-            .gradle_args
+        && !clean_gradle_args
             .iter()
             .any(|arg| arg.starts_with("--configuration-cache-problems"))
     {
         args.push("--configuration-cache-problems=warn".to_string());
     }
-    if !cfg
-        .gradle_args
+    if !clean_gradle_args
         .iter()
         .any(|arg| arg == "--daemon" || arg == "--no-daemon")
     {
         args.push("--no-daemon".to_string());
     }
-    if !cfg
-        .gradle_args
+    if !clean_gradle_args
         .iter()
         .any(|arg| arg == "--console" || arg.starts_with("--console="))
     {
         args.push("--console=plain".to_string());
     }
-    args.extend(cfg.gradle_args.iter().cloned());
+    args.extend(clean_gradle_args);
     args
 }
 
@@ -3214,5 +3221,118 @@ mod tests {
             internal_file.is_file(),
             "internal symlink target contents must not be deleted"
         );
+    }
+
+    #[test]
+    fn o_stat_01_rejects_project_dir_overrides_before_clearing_cache_and_strips_args() {
+        let project = make_project_dir();
+        let other = make_project_dir();
+        let other_str = other.path().to_string_lossy().into_owned();
+
+        let cache_dir = project.path().join(".gradle/configuration-cache");
+        fs::create_dir_all(&cache_dir).expect("create configuration-cache dir");
+        let cache_entry = cache_dir.join("entry.bin");
+        fs::write(&cache_entry, b"keep-me").expect("write cache entry");
+
+        let override_cases = [
+            (
+                vec!["-p".to_string(), other_str.clone()],
+                vec!["build".to_string()],
+                "-p",
+            ),
+            (
+                vec![format!("-p{other_str}")],
+                vec!["build".to_string()],
+                "-p",
+            ),
+            (
+                vec!["--project-dir".to_string(), other_str.clone()],
+                vec!["build".to_string()],
+                "--project-dir",
+            ),
+            (
+                vec![format!("--project-dir={other_str}")],
+                vec!["build".to_string()],
+                "--project-dir=",
+            ),
+            (
+                Vec::new(),
+                vec!["build".to_string(), "-p".to_string(), other_str.clone()],
+                "-p",
+            ),
+            (
+                Vec::new(),
+                vec!["build".to_string(), format!("-p{other_str}")],
+                "-p",
+            ),
+            (
+                Vec::new(),
+                vec![
+                    "build".to_string(),
+                    "--project-dir".to_string(),
+                    other_str.clone(),
+                ],
+                "--project-dir",
+            ),
+            (
+                Vec::new(),
+                vec!["build".to_string(), format!("--project-dir={other_str}")],
+                "--project-dir=",
+            ),
+        ];
+
+        for (gradle_args, tasks, expected_substr) in override_cases {
+            let cfg = VerifyConfigCacheConfig {
+                project_dir: project.path().to_path_buf(),
+                tasks: tasks.clone(),
+                gradle_args: gradle_args.clone(),
+                clear_cache_before_cold_run: true,
+                ..Default::default()
+            };
+            let err = verify_config_cache_with(&cfg, |_| {
+                panic!("runner must not execute when project-dir override is present");
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(expected_substr),
+                "unexpected error: {err}"
+            );
+            assert!(
+                cache_entry.is_file(),
+                "cfg.project_dir configuration cache must not be cleared when override flag is rejected"
+            );
+
+            // Defense in depth: `build_gradle_args` strips `-p` / `--project-dir` and their path args.
+            let built = build_gradle_args(&cfg);
+            assert!(
+                !built.iter().any(|a| a == "-p"
+                    || a.starts_with("-p")
+                    || a == "--project-dir"
+                    || a.starts_with("--project-dir=")
+                    || a == &other_str),
+                "built config-cache args leaked project-dir override: {built:?}"
+            );
+        }
+
+        // Benign flags (`-P...`, `--parallel`, `--project-cache-dir`) are preserved.
+        let benign_cfg = VerifyConfigCacheConfig {
+            project_dir: project.path().to_path_buf(),
+            tasks: vec!["build".to_string()],
+            gradle_args: vec![
+                "-Pfoo=bar".to_string(),
+                "--parallel".to_string(),
+                "--project-cache-dir".to_string(),
+                "/tmp/cache".to_string(),
+            ],
+            ..Default::default()
+        };
+        let built_benign = build_gradle_args(&benign_cfg);
+        assert!(built_benign.contains(&"-Pfoo=bar".to_string()), "{built_benign:?}");
+        assert!(built_benign.contains(&"--parallel".to_string()), "{built_benign:?}");
+        assert!(
+            built_benign.contains(&"--project-cache-dir".to_string()),
+            "{built_benign:?}"
+        );
+        assert!(built_benign.contains(&"/tmp/cache".to_string()), "{built_benign:?}");
     }
 }

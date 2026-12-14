@@ -523,7 +523,174 @@ fn verify_sandbox_destination_strictly_beneath(
     Ok((clean_rel, dst))
 }
 
-fn create_symlink_or_copy(
+fn ensure_owner_writable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("failed to stat staged path '{}'", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let mode = meta.permissions().mode();
+        let needed = if meta.is_dir() { 0o700 } else { 0o200 };
+        if (mode & needed) != needed {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode | needed)).with_context(
+                || format!("failed to make staged path '{}' writable", path.display()),
+            )?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("failed to stat staged path '{}'", path.display()))?;
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms).with_context(|| {
+                format!("failed to make staged path '{}' writable", path.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_file_cow_writable(src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, CString};
+        use std::os::unix::ffi::OsStrExt;
+
+        extern "C" {
+            fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> i32;
+        }
+
+        if let (Ok(c_src), Ok(c_dst)) = (
+            CString::new(src.as_os_str().as_bytes()),
+            CString::new(dst.as_os_str().as_bytes()),
+        ) {
+            let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+            if rc == 0 {
+                return ensure_owner_writable(dst);
+            }
+            let _ = fs::remove_file(dst);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        extern "C" {
+            fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+        }
+        const FICLONE: std::ffi::c_ulong = 0x4004_9409;
+
+        if let Ok(src_file) = fs::File::open(src) {
+            if let Ok(dst_file) = fs::File::create(dst) {
+                let rc = unsafe { ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+                if rc == 0 {
+                    if let Ok(meta) = src_file.metadata() {
+                        let _ = dst_file.set_permissions(meta.permissions());
+                    }
+                    drop(dst_file);
+                    drop(src_file);
+                    return ensure_owner_writable(dst);
+                }
+                drop(dst_file);
+                let _ = fs::remove_file(dst);
+            }
+        }
+    }
+
+    fs::copy(src, dst).with_context(|| {
+        format!(
+            "failed to copy '{}' to '{}'",
+            src.display(),
+            dst.display()
+        )
+    })?;
+    ensure_owner_writable(dst)
+}
+
+fn copy_dir_private(
+    src_dir: &Path,
+    dst_dir: &Path,
+    active_ancestors: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    let canon_src = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
+    if !active_ancestors.insert(canon_src.clone()) {
+        return Ok(());
+    }
+
+    let result = (|| -> Result<()> {
+        match fs::symlink_metadata(dst_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "staged destination directory '{}' must not be a symlink",
+                        dst_dir.display()
+                    );
+                }
+                if !meta.is_dir() {
+                    return Ok(());
+                }
+                ensure_owner_writable(dst_dir)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(dst_dir).with_context(|| {
+                    format!("failed to create staged directory '{}'", dst_dir.display())
+                })?;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to inspect staged directory '{}'", dst_dir.display())
+                });
+            }
+        }
+
+        let mut entries: Vec<fs::DirEntry> = fs::read_dir(src_dir)
+            .with_context(|| format!("failed to read staged source dir '{}'", src_dir.display()))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| {
+                format!(
+                    "failed to iterate staged source dir '{}'",
+                    src_dir.display()
+                )
+            })?;
+        entries.sort_by_key(|e| e.file_name());
+
+        for entry in entries {
+            let entry_src = entry.path();
+            let entry_dst = dst_dir.join(entry.file_name());
+            let ftype = entry
+                .file_type()
+                .with_context(|| format!("failed to inspect '{}'", entry_src.display()))?;
+            if ftype.is_dir() {
+                copy_dir_private(&entry_src, &entry_dst, active_ancestors)?;
+            } else if ftype.is_file() {
+                if fs::symlink_metadata(&entry_dst).is_err() {
+                    copy_file_cow_writable(&entry_src, &entry_dst)?;
+                }
+            } else if ftype.is_symlink() {
+                // Materialize intra-checkout symlinks as private copies rather than symlinks into checkout.
+                if let Ok(resolved) = fs::canonicalize(&entry_src) {
+                    if resolved.is_dir() {
+                        copy_dir_private(&resolved, &entry_dst, active_ancestors)?;
+                    } else if resolved.is_file() && fs::symlink_metadata(&entry_dst).is_err() {
+                        copy_file_cow_writable(&resolved, &entry_dst)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    active_ancestors.remove(&canon_src);
+    result
+}
+
+fn stage_private_copy(
     src: &Path,
     sandbox_dir: &Path,
     canonical_sandbox: &Path,
@@ -544,26 +711,26 @@ fn create_symlink_or_copy(
             );
         }
     }
-    if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
+
+    let resolved_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    if resolved_src.is_dir() {
+        let mut active_ancestors = BTreeSet::new();
+        return copy_dir_private(&resolved_src, &dst, &mut active_ancestors);
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&dst) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "staged destination '{}' must not be a symlink in sandbox '{}'",
+                rel.display(),
+                sandbox_dir.display()
+            );
+        }
         return Ok(());
     }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(src, &dst).with_context(|| {
-            format!(
-                "failed to symlink '{}' -> '{}'",
-                dst.display(),
-                src.display()
-            )
-        })?;
-    }
-    #[cfg(not(unix))]
-    {
-        if src.is_dir() {
-            fs::create_dir_all(&dst)?;
-        } else if src.is_file() {
-            fs::copy(src, &dst)?;
-        }
+
+    if resolved_src.is_file() {
+        copy_file_cow_writable(&resolved_src, &dst)?;
     }
     Ok(())
 }
@@ -576,7 +743,7 @@ fn is_scaffolding_filename(name: &str) -> bool {
         || name.ends_with(".gradle.kts")
 }
 
-fn populate_scaffolding_symlinks(
+fn populate_scaffolding_copies(
     project_dir: &Path,
     sandbox_dir: &Path,
     recorded: &mut BTreeSet<String>,
@@ -638,7 +805,7 @@ fn populate_scaffolding_symlinks(
         {
             let canonical_src = fs::canonicalize(entry.path())
                 .unwrap_or_else(|_| entry.path().to_path_buf());
-            create_symlink_or_copy(&canonical_src, sandbox_dir, &canonical_sandbox, rel)?;
+            stage_private_copy(&canonical_src, sandbox_dir, &canonical_sandbox, rel)?;
             recorded.insert(rel_norm);
             allowlisted_real_paths.insert(canonical_src);
         }
@@ -727,7 +894,7 @@ fn stage_allowed_input_path(
                 }
             });
             if !covered_by_staged_dir {
-                create_symlink_or_copy(&real_src, sandbox_dir, canonical_sandbox, &rel)?;
+                stage_private_copy(&real_src, sandbox_dir, canonical_sandbox, &rel)?;
                 if real_src.is_dir() {
                     staged_dirs.push((rel.clone(), real_src.clone()));
                 }
@@ -746,7 +913,7 @@ fn stage_allowed_input_path(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn populate_declared_input_symlinks(
+fn populate_declared_input_copies(
     project_dir: &Path,
     canonical_project: &Path,
     sandbox_dir: &Path,
@@ -963,10 +1130,9 @@ fn build_seatbelt_profile(
         denied_projects.insert(alias.clone());
     }
     for alias in &denied_projects {
-        profile.push_str(&format!(
-            "(deny file-read* (subpath \"{}\"))\n",
-            escape_seatbelt_path(alias)
-        ));
+        let escaped = escape_seatbelt_path(alias);
+        profile.push_str(&format!("(deny file-read* (subpath \"{escaped}\"))\n"));
+        profile.push_str(&format!("(deny file-write* (subpath \"{escaped}\"))\n"));
     }
 
     // Explicit toolchain dyld shared cache & JDK library read allows.
@@ -997,10 +1163,14 @@ fn build_seatbelt_profile(
 
     let mut ancestors = BTreeSet::new();
     for sb_alias in macos_seatbelt_path_aliases(sandbox_dir) {
-        profile.push_str(&format!(
-            "(allow file-read* (subpath \"{}\"))\n",
-            escape_seatbelt_path(&sb_alias)
-        ));
+        let escaped = escape_seatbelt_path(&sb_alias);
+        let covers_project = project_aliases
+            .iter()
+            .any(|proj| proj == &sb_alias || proj.starts_with(&sb_alias));
+        if !covers_project {
+            profile.push_str(&format!("(allow file-read* (subpath \"{escaped}\"))\n"));
+            profile.push_str(&format!("(allow file-write* (subpath \"{escaped}\"))\n"));
+        }
         ancestors.extend(sb_alias.ancestors().skip(1).map(Path::to_path_buf));
     }
 
@@ -1955,13 +2125,13 @@ where
     let mut symlinked_inputs = BTreeSet::new();
     let mut allowlisted_real_paths = BTreeSet::new();
 
-    populate_scaffolding_symlinks(
+    populate_scaffolding_copies(
         &canonical_project,
         &sandbox_dir,
         &mut symlinked_scaffolding,
         &mut allowlisted_real_paths,
     )?;
-    populate_declared_input_symlinks(
+    populate_declared_input_copies(
         &cfg.project_dir,
         &canonical_project,
         &sandbox_dir,
@@ -3860,7 +4030,7 @@ mod tests {
             fs::write(path, "").unwrap();
         }
         let mut paths = BTreeSet::new();
-        populate_scaffolding_symlinks(tmp.path(), out.path(), &mut paths, &mut BTreeSet::new())
+        populate_scaffolding_copies(tmp.path(), out.path(), &mut paths, &mut BTreeSet::new())
             .unwrap();
         assert!(paths.contains("build-logic/build.gradle.kts"));
         assert!(paths.contains("build-logic/src/main/kotlin/Conventions.kt"));
@@ -3889,7 +4059,7 @@ mod tests {
             fs::write(path, "").unwrap();
         }
         let mut paths = BTreeSet::new();
-        populate_scaffolding_symlinks(tmp.path(), out.path(), &mut paths, &mut BTreeSet::new())
+        populate_scaffolding_copies(tmp.path(), out.path(), &mut paths, &mut BTreeSet::new())
             .unwrap();
         assert_eq!(paths.len(), 3);
         assert!(!paths.contains("buildSrc/build/stale"));
@@ -4337,7 +4507,7 @@ mod tests {
         ));
         for line in weird_profile.lines() {
             // Every non-header rule line must be balanced on a single line.
-            if line.starts_with("(deny") || line.starts_with("(allow file-read") {
+            if line.starts_with("(deny") || line.starts_with("(allow file-read") || line.starts_with("(allow file-write") {
                 assert!(line.ends_with(')'), "malformed multi-line rule: {line}");
             }
         }
@@ -4533,7 +4703,7 @@ mod tests {
             fs::create_dir_all(&outside_dir).unwrap();
             symlink(&outside_dir, sandbox.path().join("escape_dir")).unwrap();
 
-            let err = create_symlink_or_copy(
+            let err = stage_private_copy(
                 &proj.path().join("src/main/resources/declared.txt"),
                 sandbox.path(),
                 &canon_sandbox,
@@ -5783,5 +5953,182 @@ mod tests {
             .collect();
         assert_eq!(none_envs.get("REWIND_TRACE_FILE"), Some(&None));
         assert_eq!(none_envs.get("REWIND_TRACE_SHM"), Some(&None));
+    }
+
+    #[test]
+    fn staged_inputs_and_scaffolding_are_independent_writable_copies() {
+        let proj = tempfile::tempdir().unwrap();
+        let root = proj.path();
+        write_test_project(root);
+        fs::create_dir_all(root.join("src/main/resources/nested_dir")).unwrap();
+        fs::write(
+            root.join("src/main/resources/nested_dir/item.txt"),
+            "original-item\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/main/resources/readonly.txt"), "readonly-orig\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            fs::set_permissions(
+                root.join("gradlew"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            fs::set_permissions(
+                root.join("src/main/resources/readonly.txt"),
+                fs::Permissions::from_mode(0o444),
+            )
+            .unwrap();
+            symlink(
+                root.join("src/main/resources/declared.txt"),
+                root.join("src/main/resources/nested_dir/linked_input.txt"),
+            )
+            .unwrap();
+        }
+
+        let manifest = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":processCustom",
+                    "inputFiles": [
+                        "src/main/resources/declared.txt",
+                        "src/main/resources/readonly.txt",
+                        "src/main/resources/nested_dir"
+                    ]
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":processCustom".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            let staged_declared = inv.work_dir.join("src/main/resources/declared.txt");
+            let staged_readonly = inv.work_dir.join("src/main/resources/readonly.txt");
+            let staged_dir_item = inv.work_dir.join("src/main/resources/nested_dir/item.txt");
+            let staged_scaffolding = inv.work_dir.join("build.gradle");
+            let staged_gradlew = inv.work_dir.join("gradlew");
+
+            // No staged file or directory may be a symlink pointing into the checkout.
+            for p in [
+                &staged_declared,
+                &staged_readonly,
+                &staged_dir_item,
+                &staged_scaffolding,
+                &staged_gradlew,
+                &inv.work_dir.join("src/main/resources/nested_dir"),
+            ] {
+                let meta = fs::symlink_metadata(p).unwrap();
+                assert!(
+                    !meta.file_type().is_symlink(),
+                    "staged path '{}' must be an independent copy, not a symlink",
+                    p.display()
+                );
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let staged_linked = inv
+                    .work_dir
+                    .join("src/main/resources/nested_dir/linked_input.txt");
+                let linked_meta = fs::symlink_metadata(&staged_linked).unwrap();
+                assert!(!linked_meta.file_type().is_symlink());
+                fs::write(&staged_linked, "rewritten-from-linked-copy\n").unwrap();
+
+                let gw_mode = fs::metadata(&staged_gradlew).unwrap().permissions().mode();
+                assert_ne!(gw_mode & 0o111, 0, "gradlew must remain executable");
+            }
+
+            // Simulate a task (e.g. formatter/rewriter) mutating staged inputs & scaffolding.
+            fs::write(&staged_declared, "formatted-declared\n").unwrap();
+            fs::write(&staged_readonly, "formatted-readonly\n").unwrap();
+            fs::write(&staged_dir_item, "formatted-item\n").unwrap();
+            fs::write(&staged_scaffolding, "// mutated in sandbox\n").unwrap();
+
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :processCustom\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert!(report.passed);
+        // Original checkout files MUST remain completely untouched.
+        assert_eq!(
+            fs::read_to_string(root.join("src/main/resources/declared.txt")).unwrap(),
+            "ok\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/main/resources/readonly.txt")).unwrap(),
+            "readonly-orig\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/main/resources/nested_dir/item.txt")).unwrap(),
+            "original-item\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("build.gradle")).unwrap(),
+            "// root\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orig_ro_mode = fs::metadata(root.join("src/main/resources/readonly.txt"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(orig_ro_mode & 0o222, 0);
+            fs::set_permissions(
+                root.join("src/main/resources/readonly.txt"),
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn seatbelt_profile_denies_writes_to_project_and_allows_sandbox_writes_only() {
+        let proj = Path::new("/var/folders/x/proj");
+        let sandbox = Path::new("/tmp/rewind-sbx");
+        let declared_file = Path::new("/var/folders/x/proj/src/declared.txt");
+        let declared_dir = Path::new("/var/folders/x/proj/src/resources");
+        let allowlisted = BTreeSet::from([declared_file.to_path_buf(), declared_dir.to_path_buf()]);
+
+        let profile = build_seatbelt_profile(proj, sandbox, &allowlisted);
+        assert!(profile.contains("(deny file-write* (subpath \"/var/folders/x/proj\"))"));
+        assert!(profile.contains("(deny file-write* (subpath \"/private/var/folders/x/proj\"))"));
+        assert!(profile.contains("(deny file-read* (subpath \"/var/folders/x/proj\"))"));
+        assert!(profile.contains("(deny file-read* (subpath \"/private/var/folders/x/proj\"))"));
+
+        assert!(profile.contains("(allow file-write* (subpath \"/tmp/rewind-sbx\"))"));
+        assert!(profile.contains("(allow file-write* (subpath \"/private/tmp/rewind-sbx\"))"));
+
+        // Allowlisted inputs inside project_dir may be readable if referenced directly,
+        // but must NEVER be granted file-write*.
+        assert!(!profile.contains("(allow file-write* (literal \"/var/folders/x/proj/src/declared.txt\"))"));
+        assert!(!profile.contains("(allow file-write* (subpath \"/var/folders/x/proj/src/resources\"))"));
+        assert!(!profile.contains("(allow file-write* (subpath \"/var/folders/x/proj\"))"));
+
+        // If sandbox_dir were ever an ancestor of project_dir, do not re-allow writes over project_dir.
+        let nested_proj = Path::new("/tmp/parent/proj");
+        let ancestor_sbx = Path::new("/tmp/parent");
+        let nested_profile = build_seatbelt_profile(nested_proj, ancestor_sbx, &BTreeSet::new());
+        assert!(nested_profile.contains("(deny file-write* (subpath \"/tmp/parent/proj\"))"));
+        assert!(!nested_profile.contains("(allow file-write* (subpath \"/tmp/parent\"))"));
+        assert!(!nested_profile.contains("(allow file-read* (subpath \"/tmp/parent\"))"));
     }
 }

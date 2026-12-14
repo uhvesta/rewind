@@ -185,7 +185,7 @@ def test_epoch():
     m.start()
     try:
         tid = m._tool_id
-        assert api.get_events(tid) == api.events.PY_START | api.events.PY_RESUME
+        assert api.get_events(tid) == api.events.PY_START | api.events.PY_RESUME | api.events.PY_THROW
         sample({"x": 1})
         assert sample.__code__ in m._tracked_user_codes
         assert api.get_local_events(tid, sample.__code__) == 0

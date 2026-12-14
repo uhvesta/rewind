@@ -16,6 +16,7 @@ import org.gradle.api.tasks.TaskAction
 import org.gradle.api.tasks.TaskProvider
 import java.io.File
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -54,12 +55,20 @@ internal object RewindStaleOutputCleaner {
         val projectDirPath: String,
         val buildDirPath: String,
         val outputPaths: List<String>,
-        val outputDirPaths: List<String> = emptyList()
+        val outputDirPaths: List<String> = emptyList(),
+        val taskPath: String = ""
     )
 
     internal data class CleanPlan(
         val taskCount: Int,
-        val entries: List<CleanTargetEntry>
+        val entries: List<CleanTargetEntry>,
+        val captureErrors: List<String> = emptyList()
+    )
+
+    internal data class TaskOutputsCapture(
+        val outputPaths: List<String>,
+        val outputDirPaths: List<String>,
+        val captureErrors: List<String> = emptyList()
     )
 
     internal data class CleanResult(
@@ -168,10 +177,12 @@ internal object RewindStaleOutputCleaner {
         token: String,
         projectsToAttach: Collection<Project> = emptyList(),
         externalCleanPlanRef: AtomicReference<String>? = null,
+        externalCleanPlanTasksRef: AtomicReference<WeakReference<List<Task>>?>? = null,
         unperformedReason: String? = null,
         strictClean: Boolean = false
     ): Provider<RewindStaleOutputCleanerService> {
         val cleanPlanRef = externalCleanPlanRef ?: AtomicReference("")
+        val cleanPlanTasksRef = externalCleanPlanTasksRef ?: AtomicReference<WeakReference<List<Task>>?>(null)
         val protectedDir = rootProject.layout.buildDirectory.dir("reports/rewind").get().asFile
         val rootProjectDir = rootProject.projectDir
         val serviceProvider = registerService(
@@ -180,16 +191,30 @@ internal object RewindStaleOutputCleaner {
             protectedDir = protectedDir,
             rootProjectDir = rootProjectDir,
             rerunTasks = rootProject.gradle.startParameter.isRerunTasks,
-            cleanPlanJson = rootProject.providers.provider { cleanPlanRef.get() },
+            cleanPlanJson = rootProject.providers.provider {
+                val explicit = cleanPlanRef.get()
+                if (explicit.isNotBlank()) {
+                    explicit
+                } else {
+                    val rawTasks = cleanPlanTasksRef.getAndSet(null)?.get()
+                    if (rawTasks == null) {
+                        ""
+                    } else {
+                        val nonRewindTasks = rawTasks.filter { !RewindPlugin.isRewindOwnTaskName(it.name) }
+                        val serialized = serializeCleanPlan(buildCleanPlan(nonRewindTasks))
+                        cleanPlanRef.set(serialized)
+                        serialized
+                    }
+                }
+            },
             unperformedReason = unperformedReason,
             strictClean = strictClean
         )
-        if (unperformedReason == null && externalCleanPlanRef == null) {
+        if (unperformedReason == null && externalCleanPlanRef == null && externalCleanPlanTasksRef == null) {
             rootProject.gradle.taskGraph.whenReady(
                 object : Action<TaskExecutionGraph> {
                     override fun execute(graph: TaskExecutionGraph) {
-                        val tasks = graph.allTasks.filter { !RewindPlugin.isRewindOwnTaskName(it.name) }
-                        cleanPlanRef.set(serializeCleanPlan(buildCleanPlan(tasks)))
+                        cleanPlanTasksRef.set(WeakReference(graph.allTasks))
                     }
                 }
             )
@@ -268,36 +293,95 @@ internal object RewindStaleOutputCleaner {
                     if (RewindPlugin.isRewindOwnTaskName(task.name)) return
                     task.usesService(serviceProvider)
                     task.dependsOn(resolvedCleanTask)
+                    task.doFirst(RewindVerifyCleanedOutputsAction(serviceProvider))
                 }
             }
         )
     }
 
+    internal fun normalizePathKey(rawPath: String): String =
+        runCatching { Paths.get(rawPath).toAbsolutePath().normalize().toString() }
+            .getOrDefault(rawPath)
+
+    internal fun captureTaskDeclaredOutputs(task: Task): TaskOutputsCapture {
+        val (outputDirPaths, dirErrors) = extractDeclaredOutputDirPathsDetailed(task)
+        val errors = ArrayList<String>(dirErrors.size + 1)
+        errors.addAll(dirErrors)
+        val baseOutputPaths = runCatching {
+            task.outputs.files.files.map { it.absolutePath }
+        }.getOrElse { ex ->
+            errors.add("outputs.files failed: ${ex.message ?: ex.javaClass.simpleName}")
+            emptyList()
+        }
+        val outputPaths = (baseOutputPaths + outputDirPaths).distinct()
+        return TaskOutputsCapture(
+            outputPaths = outputPaths,
+            outputDirPaths = outputDirPaths,
+            captureErrors = errors
+        )
+    }
+
     internal fun buildCleanPlan(tasks: Collection<Task>): CleanPlan {
         val entries = ArrayList<CleanTargetEntry>(tasks.size)
+        val captureErrors = ArrayList<String>()
         for (task in tasks) {
-            val projectPath = runCatching { task.project.path }.getOrNull() ?: continue
-            val projectDirPath = runCatching { task.project.projectDir.absolutePath }.getOrNull() ?: continue
-            val buildDirPath = runCatching { task.project.layout.buildDirectory.get().asFile.absolutePath }.getOrNull() ?: continue
-            val outputDirPaths = extractDeclaredOutputDirPaths(task)
-            val baseOutputPaths = runCatching { task.outputs.files.files }.getOrDefault(emptySet())
-                .map { it.absolutePath }
-            val outputPaths = (baseOutputPaths + outputDirPaths).distinct()
+            val taskPath = try {
+                task.path
+            } catch (ex: Throwable) {
+                captureErrors.add("<unknown>: failed to resolve task.path (${ex.message ?: ex.javaClass.simpleName})")
+                continue
+            }
+            val projectPath = try {
+                task.project.path
+            } catch (ex: Throwable) {
+                captureErrors.add("$taskPath: failed to resolve task.project.path (${ex.message ?: ex.javaClass.simpleName})")
+                continue
+            }
+            val projectDirPath = try {
+                task.project.projectDir.absolutePath
+            } catch (ex: Throwable) {
+                captureErrors.add("$taskPath: failed to resolve projectDir (${ex.message ?: ex.javaClass.simpleName})")
+                continue
+            }
+            val buildDirPath = try {
+                task.project.layout.buildDirectory.get().asFile.absolutePath
+            } catch (ex: Throwable) {
+                captureErrors.add("$taskPath: failed to resolve buildDirectory (${ex.message ?: ex.javaClass.simpleName})")
+                continue
+            }
+            val capture = captureTaskDeclaredOutputs(task)
+            for (err in capture.captureErrors) {
+                captureErrors.add("$taskPath: $err")
+            }
             entries.add(
                 CleanTargetEntry(
                     projectPath = projectPath,
                     projectDirPath = projectDirPath,
                     buildDirPath = buildDirPath,
-                    outputPaths = outputPaths,
-                    outputDirPaths = outputDirPaths
+                    outputPaths = capture.outputPaths,
+                    outputDirPaths = capture.outputDirPaths,
+                    taskPath = taskPath
                 )
             )
         }
-        return CleanPlan(taskCount = tasks.size, entries = entries)
+        return CleanPlan(
+            taskCount = tasks.size,
+            entries = entries,
+            captureErrors = captureErrors
+        )
     }
 
-    private fun extractDeclaredOutputDirPaths(task: Task): List<String> {
-        return runCatching {
+    private fun extractDeclaredOutputDirPathsDetailed(task: Task): Pair<List<String>, List<String>> {
+        val errors = ArrayList<String>()
+        val hasDeclaredOutputs = runCatching { task.outputs.hasOutput }.getOrElse { ex ->
+            errors.add("outputs.hasOutput failed: ${ex.message ?: ex.javaClass.simpleName}")
+            true
+        }
+        if (!hasDeclaredOutputs) {
+            return emptyList<String>() to errors
+        }
+        val dirs = LinkedHashSet<String>()
+        try {
             val outputs = task.outputs
             val loader = outputs.javaClass.classLoader
             val outputSpecClass = Class.forName(
@@ -314,29 +398,46 @@ internal object RewindStaleOutputCleaner {
             val getOutputType = outputSpecClass.getMethod("getOutputType")
             val getOutputFile = outputSpecClass.getMethod("getOutputFile")
             val getPropertyFiles = fileSpecClass.getMethod("getPropertyFiles")
-            val specs = getFileProperties.invoke(outputs) as? Iterable<*> ?: return emptyList()
-            val dirs = LinkedHashSet<String>()
+            val specs = getFileProperties.invoke(outputs) as? Iterable<*>
+            if (specs == null) {
+                errors.add("outputs.getFileProperties() returned null")
+                return emptyList<String>() to errors
+            }
             for (spec in specs) {
                 if (spec == null || !outputSpecClass.isInstance(spec)) continue
-                val outputType = runCatching { getOutputType.invoke(spec)?.toString() }.getOrNull()
+                val outputType = runCatching { getOutputType.invoke(spec)?.toString() }.getOrElse { ex ->
+                    errors.add("outputType failed: ${ex.message ?: ex.javaClass.simpleName}")
+                    null
+                }
                 if (outputType == "DIRECTORY") {
-                    val propFiles = runCatching {
+                    val propFilesResult = runCatching {
                         (getPropertyFiles.invoke(spec) as? org.gradle.api.file.FileCollection)?.files
-                    }.getOrNull()
+                    }
+                    val propFiles = propFilesResult.getOrNull()
+                    if (propFilesResult.isFailure) {
+                        val ex = propFilesResult.exceptionOrNull()
+                        errors.add("outputDir propertyFiles failed: ${ex?.message ?: ex?.javaClass?.simpleName}")
+                    }
                     if (propFiles != null && propFiles.isNotEmpty()) {
                         for (f in propFiles) {
                             dirs.add(f.absolutePath)
                         }
-                    } else {
-                        val single = runCatching { getOutputFile.invoke(spec) as? File }.getOrNull()
-                        if (single != null) {
-                            dirs.add(single.absolutePath)
+                    } else if (propFilesResult.isSuccess) {
+                        val singleResult = runCatching { getOutputFile.invoke(spec) as? File }
+                        if (singleResult.isFailure) {
+                            val ex = singleResult.exceptionOrNull()
+                            errors.add("outputDir outputFile failed: ${ex?.message ?: ex?.javaClass?.simpleName}")
+                        } else {
+                            singleResult.getOrNull()?.let { dirs.add(it.absolutePath) }
                         }
                     }
                 }
             }
-            dirs.toList()
-        }.getOrDefault(emptyList())
+        } catch (ex: Throwable) {
+            val rootEx = (ex as? java.lang.reflect.InvocationTargetException)?.targetException ?: ex
+            errors.add(rootEx.message ?: rootEx.javaClass.simpleName)
+        }
+        return dirs.toList() to errors
     }
 
     internal fun serializeCleanPlan(plan: CleanPlan): String {
@@ -349,9 +450,17 @@ internal object RewindStaleOutputCleaner {
                     "buildDirPath" to entry.buildDirPath,
                     "outputPaths" to entry.outputPaths,
                     "outputDirPaths" to entry.outputDirPaths
-                )
+                ).apply {
+                    if (entry.taskPath.isNotBlank()) {
+                        put("taskPath", entry.taskPath)
+                    }
+                }
             }
-        )
+        ).apply {
+            if (plan.captureErrors.isNotEmpty()) {
+                put("captureErrors", plan.captureErrors)
+            }
+        }
         return RewindJson.write(payload)
     }
 
@@ -367,15 +476,18 @@ internal object RewindStaleOutputCleaner {
                 val buildDirPath = RewindJson.asString(obj["buildDirPath"]) ?: return@mapNotNull null
                 val outputPaths = RewindJson.asStringList(obj["outputPaths"])
                 val outputDirPaths = RewindJson.asStringList(obj["outputDirPaths"])
+                val taskPath = RewindJson.asString(obj["taskPath"]).orEmpty()
                 CleanTargetEntry(
                     projectPath = projectPath,
                     projectDirPath = projectDirPath,
                     buildDirPath = buildDirPath,
                     outputPaths = outputPaths,
-                    outputDirPaths = outputDirPaths
+                    outputDirPaths = outputDirPaths,
+                    taskPath = taskPath
                 )
             }
-            CleanPlan(taskCount = taskCount, entries = entries)
+            val captureErrors = RewindJson.asStringList(root["captureErrors"])
+            CleanPlan(taskCount = taskCount, entries = entries, captureErrors = captureErrors)
         }.getOrNull()
     }
 
@@ -984,7 +1096,13 @@ abstract class RewindStaleOutputCleanerService :
 
     private val lock = ReentrantLock()
     private var completed = false
+    private var planExecuted = false
     private var strictFailureMessage: String? = null
+    private var lastRemovedCount = 0
+    private var lastIncompleteReason: String? = null
+    private var capturedOutputsByTask: Map<String, Set<String>> = emptyMap()
+    private var fallbackCapturedOutputs: Set<String>? = null
+    private val verifiedTaskPaths = HashSet<String>()
 
     fun cleanOnce(executionRerunTasks: Boolean? = null) {
         val failureToThrow: String? = lock.withLock {
@@ -1028,12 +1146,54 @@ abstract class RewindStaleOutputCleanerService :
                                 ) { msg ->
                                     logger.lifecycle(msg)
                                 }
+                                planExecuted = true
+                                lastRemovedCount = result.removedCount
+                                val byTask = HashMap<String, MutableSet<String>>(plan.entries.size)
+                                for (entry in plan.entries) {
+                                    if (entry.taskPath.isNotBlank()) {
+                                        val set = byTask.getOrPut(entry.taskPath) { HashSet() }
+                                        for (p in entry.outputPaths) {
+                                            set.add(RewindStaleOutputCleaner.normalizePathKey(p))
+                                        }
+                                        for (p in entry.outputDirPaths) {
+                                            set.add(RewindStaleOutputCleaner.normalizePathKey(p))
+                                        }
+                                    }
+                                }
+                                capturedOutputsByTask = byTask
+                                fallbackCapturedOutputs = if (
+                                    plan.entries.isNotEmpty() &&
+                                    plan.entries.all { it.taskPath.isBlank() }
+                                ) {
+                                    plan.entries.flatMap { it.outputPaths + it.outputDirPaths }
+                                        .mapTo(HashSet()) { RewindStaleOutputCleaner.normalizePathKey(it) }
+                                } else {
+                                    null
+                                }
+
+                                val incompleteReasons = ArrayList<String>()
                                 if (result.failed.isNotEmpty()) {
                                     val sample = result.failed.take(3).joinToString(", ") { p ->
                                         val err = result.failureReasons[p]
                                         if (err != null) "$p ($err)" else p
                                     }
-                                    val reason = "failed_to_delete_${result.failed.size}_output(s): $sample"
+                                    incompleteReasons.add("failed_to_delete_${result.failed.size}_output(s): $sample")
+                                }
+                                if (plan.captureErrors.isNotEmpty()) {
+                                    val sample = plan.captureErrors.take(3).joinToString("; ")
+                                    incompleteReasons.add(
+                                        "incomplete_output_capture_${plan.captureErrors.size}_error(s): $sample"
+                                    )
+                                }
+                                if (plan.entries.size < plan.taskCount) {
+                                    incompleteReasons.add(
+                                        "captured_${plan.entries.size}_of_${plan.taskCount}_scheduled_tasks"
+                                    )
+                                }
+
+                                if (incompleteReasons.isNotEmpty()) {
+                                    val reason = incompleteReasons.joinToString("; ")
+                                    lastIncompleteReason = reason
                                     RewindStaleOutputCleaner.recordIncompleteCleanup(
                                         token = token,
                                         removedCount = result.removedCount,
@@ -1041,7 +1201,7 @@ abstract class RewindStaleOutputCleanerService :
                                     )
                                     logger.warn(
                                         "[rewind] cleanStaleOutputs: INCOMPLETE " +
-                                            "(removed ${result.removedCount}, failed ${result.failed.size}: $sample)"
+                                            "(removed ${result.removedCount}, $reason)"
                                     )
                                     incompleteFailure = reason
                                 } else {
@@ -1065,6 +1225,91 @@ abstract class RewindStaleOutputCleanerService :
                 }
             }
             strictFailureMessage
+        }
+        if (failureToThrow != null) {
+            throw GradleException(failureToThrow)
+        }
+    }
+
+    /**
+     * Execution-time verification before [task] executes: confirms all final declared outputs of
+     * [task] were captured in the executed clean plan, recording incomplete cleanup (and throwing
+     * when [throwOnStrictFailure] and `strictClean` are true) if any output declaration was missed.
+     */
+    fun verifyTaskOutputsCovered(task: Task, throwOnStrictFailure: Boolean = true) {
+        val taskPath = task.path
+        val shouldCheck = lock.withLock {
+            if (!completed || !planExecuted) return
+            if (strictFailureMessage != null) {
+                if (throwOnStrictFailure) {
+                    throw GradleException(strictFailureMessage!!)
+                }
+                return
+            }
+            verifiedTaskPaths.add(taskPath)
+        }
+        if (!shouldCheck) return
+
+        val capture = RewindStaleOutputCleaner.captureTaskDeclaredOutputs(task)
+        val normalizedCurrent = capture.outputPaths.map { RewindStaleOutputCleaner.normalizePathKey(it) }
+
+        val failureToThrow: String? = lock.withLock {
+            if (!planExecuted) return@withLock null
+            val issues = ArrayList<String>()
+            if (capture.captureErrors.isNotEmpty()) {
+                issues.add(
+                    "incomplete_output_capture_before_${taskPath}: ${capture.captureErrors.take(3).joinToString("; ")}"
+                )
+            }
+            val fallback = fallbackCapturedOutputs
+            if (fallback != null) {
+                val uncovered = normalizedCurrent.filter { it !in fallback }
+                if (uncovered.isNotEmpty()) {
+                    issues.add(
+                        "uncleaned_late_outputs_for_${taskPath}: ${uncovered.take(3).joinToString(", ")}"
+                    )
+                }
+            } else {
+                val expectedForTask = capturedOutputsByTask[taskPath]
+                if (expectedForTask == null) {
+                    issues.add("task_missing_from_clean_plan:$taskPath")
+                } else {
+                    val uncovered = normalizedCurrent.filter { it !in expectedForTask }
+                    if (uncovered.isNotEmpty()) {
+                        issues.add(
+                            "uncleaned_late_outputs_for_${taskPath}: ${uncovered.take(3).joinToString(", ")}"
+                        )
+                    }
+                }
+            }
+
+            if (issues.isNotEmpty()) {
+                val newReason = issues.joinToString("; ")
+                val combinedReason = listOfNotNull(lastIncompleteReason, newReason)
+                    .distinct()
+                    .joinToString("; ")
+                lastIncompleteReason = combinedReason
+                val token = parameters.token.orNull?.takeIf { it.isNotBlank() }
+                if (token != null) {
+                    RewindStaleOutputCleaner.recordIncompleteCleanup(
+                        token = token,
+                        removedCount = lastRemovedCount,
+                        reason = combinedReason
+                    )
+                }
+                Logging.getLogger(RewindStaleOutputCleanerService::class.java).warn(
+                    "[rewind] cleanStaleOutputs: INCOMPLETE before $taskPath ($newReason)"
+                )
+                if (parameters.strictClean.getOrElse(false)) {
+                    val msg = "[rewind] Strict cleanStaleOutputs was incomplete before $taskPath: $combinedReason"
+                    strictFailureMessage = msg
+                    if (throwOnStrictFailure) msg else null
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
         }
         if (failureToThrow != null) {
             throw GradleException(failureToThrow)
@@ -1100,5 +1345,17 @@ internal class RewindCleanStaleOutputsAction(
 ) : Action<Task> {
     override fun execute(task: Task) {
         serviceProvider.get().cleanOnce(RewindStaleOutputCleaner.isRerunTasksAtExecutionTime(task))
+    }
+}
+
+/**
+ * Configuration-Cache-safe `doFirst` action verifying that a task's final declared outputs were
+ * captured by [RewindStaleOutputCleanerService] before the task body executes.
+ */
+internal class RewindVerifyCleanedOutputsAction(
+    private val serviceProvider: Provider<RewindStaleOutputCleanerService>
+) : Action<Task> {
+    override fun execute(task: Task) {
+        serviceProvider.get().verifyTaskOutputsCovered(task, throwOnStrictFailure = true)
     }
 }
