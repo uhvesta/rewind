@@ -2342,6 +2342,121 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return new Handle(Opcodes.H_INVOKESTATIC, className, name, bridgeDesc, isInterface);
         }
 
+        Handle reflectiveMethodInvokeBridge(int line) {
+            String bridgeDesc = "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;";
+            if (probeOnlyBridges) {
+                return new Handle(Opcodes.H_INVOKESTATIC, className, "$rewind$reflective_method_invoke$probe",
+                        bridgeDesc, isInterface);
+            }
+            if (computeMaxsMode) {
+                throw new RequiresComputeFramesException();
+            }
+            String name = nextBridgeName("reflective_method_invoke");
+            int access = Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC
+                    | (isInterface ? Opcodes.ACC_PUBLIC : Opcodes.ACC_PRIVATE);
+            MethodVisitor bridge = super.visitMethod(access, name, bridgeDesc, null, null);
+            bridge.visitCode();
+            Label directLabel = new Label();
+            bridge.visitVarInsn(Opcodes.ALOAD, 0);
+            bridge.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "shouldInterceptMethodInvoke",
+                    "(Ljava/lang/reflect/Method;)Z", false);
+            bridge.visitJumpInsn(Opcodes.IFEQ, directLabel);
+            bridge.visitVarInsn(Opcodes.ALOAD, 0);
+            bridge.visitVarInsn(Opcodes.ALOAD, 1);
+            bridge.visitVarInsn(Opcodes.ALOAD, 2);
+            bridge.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "methodInvoke", bridgeDesc, false);
+            bridge.visitInsn(Opcodes.ARETURN);
+            bridge.visitLabel(directLabel);
+            bridge.visitVarInsn(Opcodes.ALOAD, 0);
+            bridge.visitVarInsn(Opcodes.ALOAD, 1);
+            bridge.visitVarInsn(Opcodes.ALOAD, 2);
+            bridge.visitLdcInsn(sourceFile);
+            bridge.visitLdcInsn(Integer.valueOf(line));
+            bridge.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onMethodInvokeBefore",
+                    "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/String;I)Z", false);
+            bridge.visitVarInsn(Opcodes.ISTORE, 3);
+            bridge.visitVarInsn(Opcodes.ALOAD, 0);
+            bridge.visitVarInsn(Opcodes.ALOAD, 1);
+            bridge.visitVarInsn(Opcodes.ALOAD, 2);
+            bridge.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/reflect/Method", "invoke",
+                    "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", false);
+            bridge.visitVarInsn(Opcodes.ASTORE, 4);
+            bridge.visitVarInsn(Opcodes.ILOAD, 3);
+            bridge.visitVarInsn(Opcodes.ALOAD, 4);
+            bridge.visitVarInsn(Opcodes.ALOAD, 0);
+            bridge.visitVarInsn(Opcodes.ALOAD, 1);
+            bridge.visitVarInsn(Opcodes.ALOAD, 2);
+            bridge.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onMethodInvokeAfter",
+                    "(ZLjava/lang/Object;Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                    false);
+            bridge.visitInsn(Opcodes.ARETURN);
+            bridge.visitMaxs(0, 0);
+            bridge.visitEnd();
+            return new Handle(Opcodes.H_INVOKESTATIC, className, name, bridgeDesc, isInterface);
+        }
+
+        Handle byteBufferAliasBridge(String owner, String methodName, String methodDesc) {
+            String bridgeDesc = "(L" + owner + ";" + methodDesc.substring(1);
+            if (probeOnlyBridges) {
+                return new Handle(Opcodes.H_INVOKESTATIC, className, "$rewind$bb_" + methodName + "$probe",
+                        bridgeDesc, isInterface);
+            }
+            String name = nextBridgeName("bb_" + methodName);
+            int access = Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC
+                    | (isInterface ? Opcodes.ACC_PUBLIC : Opcodes.ACC_PRIVATE);
+            MethodVisitor bridge = super.visitMethod(access, name, bridgeDesc, null, null);
+            bridge.visitCode();
+            Type[] argTypes = Type.getArgumentTypes(bridgeDesc);
+            int posSlot = 0;
+            for (Type t : argTypes) {
+                posSlot += t.getSize();
+            }
+            boolean isDupOrRo = "duplicate".equals(methodName) || "asReadOnlyBuffer".equals(methodName);
+            boolean isSlice0 = "slice".equals(methodName) && argTypes.length == 1;
+            boolean isSlice2 = "slice".equals(methodName) && argTypes.length == 3;
+            boolean isAligned = "alignedSlice".equals(methodName) && argTypes.length == 2;
+            if (isSlice0 || isAligned) {
+                bridge.visitVarInsn(Opcodes.ALOAD, 0);
+                bridge.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "captureByteBufferPosition",
+                        "(Ljava/nio/ByteBuffer;)I", false);
+                bridge.visitVarInsn(Opcodes.ISTORE, posSlot);
+            }
+            int slot = 0;
+            for (Type arg : argTypes) {
+                bridge.visitVarInsn(arg.getOpcode(Opcodes.ILOAD), slot);
+                slot += arg.getSize();
+            }
+            bridge.visitMethodInsn(Opcodes.INVOKEVIRTUAL, owner, methodName, methodDesc, false);
+            bridge.visitInsn(Opcodes.DUP);
+            bridge.visitVarInsn(Opcodes.ALOAD, 0);
+            bridge.visitInsn(Opcodes.SWAP);
+            if (isDupOrRo) {
+                bridge.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES,
+                        "registerByteBufferDuplicateOrReadOnly",
+                        "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)V", false);
+            } else if (isSlice0) {
+                bridge.visitVarInsn(Opcodes.ILOAD, posSlot);
+                bridge.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES,
+                        "registerByteBufferSlice",
+                        "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;I)V", false);
+            } else if (isSlice2) {
+                bridge.visitVarInsn(Opcodes.ILOAD, 1);
+                bridge.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES,
+                        "registerByteBufferSlice",
+                        "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;I)V", false);
+            } else if (isAligned) {
+                bridge.visitVarInsn(Opcodes.ILOAD, posSlot);
+                bridge.visitVarInsn(Opcodes.ILOAD, 1);
+                bridge.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES,
+                        "registerByteBufferAlignedSlice",
+                        "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;II)V", false);
+            }
+            bridge.visitInsn(Opcodes.ARETURN);
+            bridge.visitMaxs(0, 0);
+            bridge.visitEnd();
+            return new Handle(Opcodes.H_INVOKESTATIC, className, name, bridgeDesc, isInterface);
+        }
+
         @Override
         public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
             if ((access & Opcodes.ACC_NATIVE) != 0 && className != null) {
@@ -3884,6 +3999,14 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("java/lang/reflect/Field".equals(owner) && isFieldReflectiveSetMethod(name, desc)) {
                     return enclosing.reflectiveFieldSetBridge(name, desc, currentLine);
                 }
+                if ("java/lang/reflect/Method".equals(owner)
+                        && "invoke".equals(name)
+                        && "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;".equals(desc)) {
+                    return enclosing.reflectiveMethodInvokeBridge(currentLine);
+                }
+                if (isByteBufferAliasCall(owner, name, desc)) {
+                    return enclosing.byteBufferAliasBridge(owner, name, desc);
+                }
                 if ("java/lang/invoke/MethodHandles$Lookup".equals(owner)) {
                     if ("findStaticSetter".equals(name)
                             && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;".equals(desc)) {
@@ -4908,17 +5031,51 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
             }
 
-            // Reflective Method.invoke (also active in <clinit>, @CallerSensitive-safe)
-            if ((!isInit || methodEntered)
-                    && opcode == Opcodes.INVOKEVIRTUAL
+            // Reflective Method.invoke (also active in <clinit> and pre-super <init>, @CallerSensitive-safe)
+            if (opcode == Opcodes.INVOKEVIRTUAL
                     && "java/lang/reflect/Method".equals(owner)
                     && "invoke".equals(name)
                     && "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;".equals(descriptor)) {
+                if (isInit && !methodEntered) {
+                    int argsLocal = newLocal(Type.getType("[Ljava/lang/Object;"));
+                    int targetLocal = newLocal(Type.getType(Object.class));
+                    int methodLocal = newLocal(Type.getObjectType("java/lang/reflect/Method"));
+                    int deferLocal = newLocal(Type.BOOLEAN_TYPE);
+                    int resLocal = newLocal(Type.getType(Object.class));
+                    storeLocal(argsLocal);
+                    storeLocal(targetLocal);
+                    mv.visitInsn(Opcodes.DUP);
+                    storeLocal(methodLocal);
+                    loadLocal(targetLocal);
+                    loadLocal(argsLocal);
+                    pushFileLineToMv();
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onMethodInvokeBefore",
+                            "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/String;I)Z",
+                            false);
+                    storeLocal(deferLocal);
+                    loadLocal(methodLocal);
+                    loadLocal(targetLocal);
+                    loadLocal(argsLocal);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    storeLocal(resLocal);
+                    loadLocal(deferLocal);
+                    loadLocal(resLocal);
+                    loadLocal(methodLocal);
+                    loadLocal(targetLocal);
+                    loadLocal(argsLocal);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onMethodInvokeAfter",
+                            "(ZLjava/lang/Object;Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                            false);
+                    return;
+                }
                 if (enclosing.computeMaxsMode) {
                     throw new RequiresComputeFramesException();
                 }
                 int argsLocal = newLocal(Type.getType("[Ljava/lang/Object;"));
                 int targetLocal = newLocal(Type.getType(Object.class));
+                int methodLocal = newLocal(Type.getObjectType("java/lang/reflect/Method"));
+                int deferLocal = newLocal(Type.BOOLEAN_TYPE);
+                int resLocal = newLocal(Type.getType(Object.class));
                 storeLocal(argsLocal);
                 storeLocal(targetLocal);
                 super.visitInsn(Opcodes.DUP);
@@ -4933,9 +5090,28 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", false);
                 super.visitJumpInsn(Opcodes.GOTO, doneLabel);
                 super.visitLabel(directLabel);
+                storeLocal(methodLocal);
+                loadLocal(methodLocal);
+                loadLocal(targetLocal);
+                loadLocal(argsLocal);
+                pushFileLine();
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onMethodInvokeBefore",
+                        "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/String;I)Z",
+                        false);
+                storeLocal(deferLocal);
+                loadLocal(methodLocal);
                 loadLocal(targetLocal);
                 loadLocal(argsLocal);
                 super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                storeLocal(resLocal);
+                loadLocal(deferLocal);
+                loadLocal(resLocal);
+                loadLocal(methodLocal);
+                loadLocal(targetLocal);
+                loadLocal(argsLocal);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onMethodInvokeAfter",
+                        "(ZLjava/lang/Object;Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                        false);
                 super.visitLabel(doneLabel);
                 return;
             }
@@ -4986,6 +5162,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 return;
             }
             if (tryRegisterVarHandleFactory(opcode, owner, name, descriptor, isInterface)) {
+                return;
+            }
+            if (tryHookByteBufferAlias(opcode, owner, name, descriptor, isInterface)) {
                 return;
             }
 
@@ -6559,7 +6738,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("findVirtual".equals(name)
                         && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"
                         .equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lookupFindVirtual",
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lookupFindVirtual",
                             "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
                             false);
                     return true;
@@ -6567,7 +6746,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("findStatic".equals(name)
                         && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"
                         .equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lookupFindStatic",
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lookupFindStatic",
                             "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
                             false);
                     return true;
@@ -6575,14 +6754,14 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("bind".equals(name)
                         && "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"
                         .equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lookupBind",
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lookupBind",
                             "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
                             false);
                     return true;
                 }
                 if ("unreflect".equals(name)
                         && "(Ljava/lang/reflect/Method;)Ljava/lang/invoke/MethodHandle;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lookupUnreflect",
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lookupUnreflect",
                             "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Method;)Ljava/lang/invoke/MethodHandle;",
                             false);
                     return true;
@@ -6678,15 +6857,23 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 if (("byteArrayViewVarHandle".equals(name) || "byteBufferViewVarHandle".equals(name))
                         && "(Ljava/lang/Class;Ljava/nio/ByteOrder;)Ljava/lang/invoke/VarHandle;".equals(descriptor)) {
+                    int orderLocal = newLocal(Type.getObjectType("java/nio/ByteOrder"));
+                    storeLocal(orderLocal);
+                    int viewArrayLocal = newLocal(Type.getType(Class.class));
+                    storeLocal(viewArrayLocal);
+                    loadLocal(viewArrayLocal);
+                    loadLocal(orderLocal);
                     super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                     mv.visitInsn(Opcodes.DUP);
+                    loadLocal(viewArrayLocal);
+                    loadLocal(orderLocal);
                     mv.visitMethodInsn(
                             Opcodes.INVOKESTATIC,
                             VARHANDLES,
                             "byteArrayViewVarHandle".equals(name)
                                     ? "registerByteArrayViewHandle"
                                     : "registerByteBufferViewHandle",
-                            "(Ljava/lang/Object;)V",
+                            "(Ljava/lang/Object;Ljava/lang/Class;Ljava/nio/ByteOrder;)V",
                             false);
                     return true;
                 }
@@ -6717,6 +6904,131 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             false);
                     return true;
                 }
+            }
+            return false;
+        }
+
+        private static boolean isByteBufferAliasCall(String owner, String name, String descriptor) {
+            if ((!"java/nio/ByteBuffer".equals(owner) && !"java/nio/MappedByteBuffer".equals(owner))
+                    || name == null || descriptor == null) {
+                return false;
+            }
+            if ("duplicate".equals(name) || "asReadOnlyBuffer".equals(name) || "slice".equals(name)) {
+                if ("()Ljava/nio/ByteBuffer;".equals(descriptor)
+                        || "()Ljava/nio/MappedByteBuffer;".equals(descriptor)) {
+                    return true;
+                }
+                return "slice".equals(name)
+                        && ("(II)Ljava/nio/ByteBuffer;".equals(descriptor)
+                        || "(II)Ljava/nio/MappedByteBuffer;".equals(descriptor));
+            }
+            return "alignedSlice".equals(name) && "(I)Ljava/nio/ByteBuffer;".equals(descriptor);
+        }
+
+        private boolean tryHookByteBufferAlias(
+                int opcode,
+                String owner,
+                String name,
+                String descriptor,
+                boolean isInterface
+        ) {
+            if (opcode != Opcodes.INVOKEVIRTUAL || !isByteBufferAliasCall(owner, name, descriptor)) {
+                return false;
+            }
+            if ("duplicate".equals(name) || "asReadOnlyBuffer".equals(name)) {
+                int sourceLocal = newLocal(Type.getObjectType(owner));
+                storeLocal(sourceLocal);
+                loadLocal(sourceLocal);
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                mv.visitInsn(Opcodes.DUP);
+                loadLocal(sourceLocal);
+                mv.visitInsn(Opcodes.SWAP);
+                mv.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        VARHANDLES,
+                        "registerByteBufferDuplicateOrReadOnly",
+                        "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)V",
+                        false);
+                return true;
+            }
+            if ("slice".equals(name) && descriptor.startsWith("()")) {
+                int sourceLocal = newLocal(Type.getObjectType(owner));
+                int posLocal = newLocal(Type.INT_TYPE);
+                storeLocal(sourceLocal);
+                loadLocal(sourceLocal);
+                mv.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        VARHANDLES,
+                        "captureByteBufferPosition",
+                        "(Ljava/nio/ByteBuffer;)I",
+                        false);
+                storeLocal(posLocal);
+                loadLocal(sourceLocal);
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                mv.visitInsn(Opcodes.DUP);
+                loadLocal(sourceLocal);
+                mv.visitInsn(Opcodes.SWAP);
+                loadLocal(posLocal);
+                mv.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        VARHANDLES,
+                        "registerByteBufferSlice",
+                        "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;I)V",
+                        false);
+                return true;
+            }
+            if ("slice".equals(name) && descriptor.startsWith("(II)")) {
+                int lenLocal = newLocal(Type.INT_TYPE);
+                int idxLocal = newLocal(Type.INT_TYPE);
+                int sourceLocal = newLocal(Type.getObjectType(owner));
+                storeLocal(lenLocal);
+                storeLocal(idxLocal);
+                storeLocal(sourceLocal);
+                loadLocal(sourceLocal);
+                loadLocal(idxLocal);
+                loadLocal(lenLocal);
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                mv.visitInsn(Opcodes.DUP);
+                loadLocal(sourceLocal);
+                mv.visitInsn(Opcodes.SWAP);
+                loadLocal(idxLocal);
+                mv.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        VARHANDLES,
+                        "registerByteBufferSlice",
+                        "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;I)V",
+                        false);
+                return true;
+            }
+            if ("alignedSlice".equals(name)) {
+                int unitLocal = newLocal(Type.INT_TYPE);
+                int sourceLocal = newLocal(Type.getObjectType(owner));
+                int posLocal = newLocal(Type.INT_TYPE);
+                storeLocal(unitLocal);
+                storeLocal(sourceLocal);
+                loadLocal(sourceLocal);
+                mv.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        VARHANDLES,
+                        "captureByteBufferPosition",
+                        "(Ljava/nio/ByteBuffer;)I",
+                        false);
+                storeLocal(posLocal);
+                loadLocal(sourceLocal);
+                loadLocal(unitLocal);
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                mv.visitInsn(Opcodes.DUP);
+                loadLocal(sourceLocal);
+                mv.visitInsn(Opcodes.SWAP);
+                loadLocal(posLocal);
+                loadLocal(unitLocal);
+                mv.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        VARHANDLES,
+                        "registerByteBufferAlignedSlice",
+                        "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;II)V",
+                        false);
+                return true;
             }
             return false;
         }

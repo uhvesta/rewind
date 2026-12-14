@@ -362,23 +362,120 @@ pub(crate) fn hash_output_files(project_dir: &Path, output_files: &[String]) -> 
     Ok(hashes)
 }
 
+/// Returns `true` when a Gradle log line is generic summary/help boilerplate that carries no
+/// task- or cause-specific failure identity.
+pub(crate) fn is_gradle_boilerplate_line(line: &str) -> bool {
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return true;
+    }
+    let without_bullet = collapsed
+        .trim_start_matches(['>', '*'])
+        .trim_start();
+
+    if collapsed == "BUILD FAILED"
+        || collapsed.starts_with("BUILD FAILED in ")
+        || collapsed == "BUILD SUCCESSFUL"
+        || collapsed.starts_with("BUILD SUCCESSFUL in ")
+        || collapsed == "FAILURE: Build failed with an exception."
+        || matches!(
+            collapsed.as_str(),
+            "* Where:" | "* What went wrong:" | "* Try:" | "* Exception is:"
+        )
+    {
+        return true;
+    }
+
+    if without_bullet.starts_with("Run with --stacktrace")
+        || without_bullet.starts_with("Run with --info")
+        || without_bullet.starts_with("Run with --debug")
+        || without_bullet.starts_with("Run with --scan")
+        || without_bullet.starts_with("Get more help at ")
+        || without_bullet.starts_with("See https://docs.gradle.org/")
+        || without_bullet.starts_with("For more on this, please refer to https://docs.gradle.org/")
+    {
+        return true;
+    }
+
+    if collapsed.starts_with("Deprecated Gradle features were used in this build")
+        || collapsed.starts_with("You can use '--warning-mode all'")
+        || collapsed.starts_with("Starting a Gradle Daemon")
+        || collapsed.starts_with("Daemon will be stopped at the end of the build")
+        || collapsed.starts_with("To honour the JVM settings for this build")
+        || collapsed.starts_with("[rewind-diagnose] Failure report:")
+        || collapsed == "Reusing configuration cache."
+        || collapsed == "Configuration cache entry stored."
+        || collapsed == "Configuration cache entry reused."
+        || collapsed.starts_with("Calculating task graph as ")
+        || collapsed == "0 problems were found storing the configuration cache."
+        || collapsed == "0 problems were found reusing the configuration cache."
+    {
+        return true;
+    }
+
+    if let Some((first, rest)) = collapsed.split_once(' ') {
+        if !first.is_empty()
+            && first.bytes().all(|b| b.is_ascii_digit())
+            && (rest.starts_with("actionable task:") || rest.starts_with("actionable tasks:"))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Normalize a Gradle build failure excerpt after stripping summary/boilerplate lines.
+/// Returns `None` when no substantive failure lines remain.
+pub(crate) fn normalize_build_failure_identity(excerpt: &str) -> Option<String> {
+    let normalized_lines: Vec<String> = excerpt
+        .lines()
+        .filter(|line| !is_gradle_boilerplate_line(line))
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect();
+    if normalized_lines.is_empty() {
+        None
+    } else {
+        Some(normalized_lines.join("\n"))
+    }
+}
+
+fn tail_excerpt_from_lines(lines: &[&str]) -> String {
+    let tail = if lines.len() > 40 {
+        &lines[lines.len() - 40..]
+    } else {
+        lines
+    };
+    let joined = tail.join("\n");
+    tail_on_char_boundary(&joined, 2000).to_string()
+}
+
 pub(crate) fn build_error_excerpt(stdout: &[u8], stderr: &[u8]) -> String {
     let err_str = String::from_utf8_lossy(stderr);
     let out_str = String::from_utf8_lossy(stdout);
-    let source = if !err_str.trim().is_empty() {
+    let err_substantive: Vec<&str> = err_str
+        .lines()
+        .filter(|l| !is_gradle_boilerplate_line(l))
+        .collect();
+    if !err_substantive.is_empty() {
+        return tail_excerpt_from_lines(&err_substantive);
+    }
+    let out_substantive: Vec<&str> = out_str
+        .lines()
+        .filter(|l| !is_gradle_boilerplate_line(l))
+        .collect();
+    if !out_substantive.is_empty() {
+        return tail_excerpt_from_lines(&out_substantive);
+    }
+
+    let raw_source = if !err_str.trim().is_empty() {
         err_str.as_ref()
     } else {
         out_str.as_ref()
     };
-
-    let lines: Vec<&str> = source.lines().collect();
-    let tail = if lines.len() > 40 {
-        &lines[lines.len() - 40..]
-    } else {
-        &lines[..]
-    };
-    let joined = tail.join("\n");
-    tail_on_char_boundary(&joined, 2000).to_string()
+    let raw_lines: Vec<&str> = raw_source.lines().collect();
+    tail_excerpt_from_lines(&raw_lines)
 }
 
 /// Last `max_bytes` bytes of `s`, moved forward to the next UTF-8 character boundary.
@@ -7693,6 +7790,59 @@ exit 0
         }
         assert_eq!(tail_on_char_boundary("ab€", 2), "");
         assert_eq!(tail_on_char_boundary("ab€", 3), "€");
+    }
+
+    #[test]
+    fn q_rust_03_strips_gradle_boilerplate_and_rejects_boilerplate_only_identity() {
+        let boilerplate_a = "\
+FAILURE: Build failed with an exception.
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+> Run with --info or --debug option to get more log output.
+> Run with --scan to get full insights.
+> Get more help at https://help.gradle.org.
+
+Deprecated Gradle features were used in this build, making it incompatible with Gradle 9.0.
+You can use '--warning-mode all' to show the individual deprecation warnings.
+See https://docs.gradle.org/8.10/userguide/command_line_interface.html#sec:command_line_warnings
+1 actionable task: 1 executed
+
+BUILD FAILED in 3s
+";
+        let boilerplate_b = "BUILD FAILED in 8s\n> Run with --stacktrace option to get the stack trace.\n";
+        assert_eq!(normalize_build_failure_identity(boilerplate_a), None);
+        assert_eq!(normalize_build_failure_identity(boilerplate_b), None);
+
+        // When stderr contains only boilerplate while stdout carries the task failure,
+        // build_error_excerpt recovers the substantive failure from stdout.
+        let excerpt_from_stdout = build_error_excerpt(
+            b"> Task :compileJava FAILED\nerror: cannot find symbol\nBUILD FAILED in 2s\n",
+            boilerplate_a.as_bytes(),
+        );
+        assert!(excerpt_from_stdout.contains(":compileJava FAILED"), "{excerpt_from_stdout}");
+        assert!(excerpt_from_stdout.contains("cannot find symbol"), "{excerpt_from_stdout}");
+        assert!(!excerpt_from_stdout.contains("BUILD FAILED"), "{excerpt_from_stdout}");
+
+        // Substantive failure in stderr is preserved without boilerplate noise pushing it out.
+        let mut long_stderr = String::from(
+            "Execution failed for task ':app:use'.\n> Missing build/gen.txt\n\n* Try:\n",
+        );
+        for i in 0..50 {
+            long_stderr.push_str(&format!(
+                "> Run with --stacktrace option to get the stack trace. ({i})\n"
+            ));
+        }
+        long_stderr.push_str("> Get more help at https://help.gradle.org.\nBUILD FAILED in 9s\n");
+        let excerpt_from_stderr = build_error_excerpt(b"", long_stderr.as_bytes());
+        assert!(
+            excerpt_from_stderr.contains("Execution failed for task ':app:use'."),
+            "{excerpt_from_stderr}"
+        );
+        assert!(
+            excerpt_from_stderr.contains("Missing build/gen.txt"),
+            "{excerpt_from_stderr}"
+        );
     }
 
     #[test]

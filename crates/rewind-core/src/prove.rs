@@ -6,8 +6,8 @@ use crate::bisect_tasks::{
     bisect_task_order_with_eval_and_outcome, build_failure_identity_matches,
     execute_gradle_task_order_with_cc_mode, execute_gradle_task_order_with_snapshot_control,
     execute_gradle_with_task_control_options_with_cc, find_single_adjacent_swap,
-    validate_real_gradle_project_dir, BisectTasksConfig, BuildDiscoveryOutcomeKind,
-    PreservedFileGuard, TaskOrderEval,
+    has_substantive_build_failure_identity, validate_real_gradle_project_dir, BisectTasksConfig,
+    BuildDiscoveryOutcomeKind, PreservedFileGuard, TaskOrderEval,
 };
 use crate::build_snapshot::{
     evaluate_task_order_with_snapshot_cache, AcceleratedEvalRequest, BuildPrefixSnapshotCache,
@@ -5593,10 +5593,22 @@ where
                 return Ok(proof);
             }
             let (cause_kind, explanation) = if !recheck_a.passed && !recheck_b.passed {
-                (
-                    "different_failures",
-                    "Both distinct task orders failed on re-evaluation, but with different failure identities; cannot conclude a deterministic build failure.".to_string(),
-                )
+                if !has_substantive_build_failure_identity(&recheck_a.excerpt)
+                    || !has_substantive_build_failure_identity(&recheck_b.excerpt)
+                    || orig_fail_eval
+                        .as_ref()
+                        .is_some_and(|orig| !has_substantive_build_failure_identity(&orig.excerpt))
+                {
+                    (
+                        "insufficient_failure_identity",
+                        "Both distinct task orders failed, but substantive failure identity could not be established (empty or Gradle boilerplate-only output); cannot conclude a deterministic build failure.".to_string(),
+                    )
+                } else {
+                    (
+                        "different_failures",
+                        "Both distinct task orders failed on re-evaluation, but with different failure identities; cannot conclude a deterministic build failure.".to_string(),
+                    )
+                }
             } else {
                 (
                     "non_deterministic_build",
@@ -9949,6 +9961,21 @@ fn verify_build_causal_proof(
                 probes,
             ));
         }
+    } else if !fail_eval.passed && !has_substantive_build_failure_identity(&fail_eval.excerpt) {
+        return Ok(build_verify_inconclusive(
+            proof,
+            "verification_unexpected_failure",
+            format!(
+                "Build verification is inconclusive: swapped task order [{}] failed without establishing substantive failure identity ({}).",
+                evidence.fail_order.join(", "),
+                if fail_eval.excerpt.trim().is_empty() {
+                    "<empty>".to_string()
+                } else {
+                    fail_eval.excerpt.trim().to_string()
+                },
+            ),
+            probes,
+        ));
     }
 
     let mut out = proof.clone();
@@ -10093,9 +10120,10 @@ fn verify_build_deterministic_proof(
         ));
     }
 
-    let matches_stored = stored_fail_eval
-        .as_ref()
-        .is_none_or(|orig| build_failure_identity_matches(orig, &ev1));
+    let matches_stored = has_substantive_build_failure_identity(&ev1.excerpt)
+        && stored_fail_eval
+            .as_ref()
+            .is_none_or(|orig| build_failure_identity_matches(orig, &ev1));
     if !matches_stored {
         return Ok(build_verify_inconclusive(
             proof,
@@ -17095,5 +17123,141 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         .unwrap();
         assert_eq!(rejected_converse.verdict, ProofVerdict::Inconclusive);
         assert_eq!(rejected_converse.cause_kind, "different_failures");
+    }
+
+    #[test]
+    fn q_rust_03_prove_and_verify_reject_boilerplate_only_gradle_failure_tails() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let cfg = ProveBuildConfig {
+            project_dir: "/tmp/proj".to_string(),
+            tasks: s(&[":gen", ":use"]),
+            ..Default::default()
+        };
+        let tail_a = "FAILURE: Build failed with an exception.\n\n* Try:\n> Run with --stacktrace option to get the stack trace.\n> Get more help at https://help.gradle.org.\n\nBUILD FAILED in 3s";
+        let tail_b = "* Try:\n> Run with --stacktrace option to get the stack trace.\n> Run with --info or --debug option to get more log output.\n> Get more help at https://help.gradle.org.\n\nBUILD FAILED in 8s";
+
+        // 1. Two distinct failing task orders with boilerplate-only tails -> Inconclusive, never ProvenDeterministic.
+        let det_boilerplate = prove_build_causation_with_eval(
+            &s(&[":gen", ":use"]),
+            &s(&[":use", ":gen"]),
+            &cfg,
+            |order| {
+                let excerpt = if order.first().map(String::as_str) == Some(":gen") {
+                    tail_a
+                } else {
+                    tail_b
+                };
+                Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: excerpt.to_string(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(det_boilerplate.verdict, ProofVerdict::Inconclusive);
+
+        // 2. Critical swap failing with boilerplate-only tails -> Inconclusive, never ProvenBuildCausal.
+        let swap_boilerplate = prove_build_causation_with_eval(
+            &s(&[":gen", ":use"]),
+            &s(&[":use", ":gen"]),
+            &cfg,
+            |order| {
+                let ok = order == [":gen", ":use"];
+                Ok(TaskOrderEval {
+                    passed: ok,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if ok {
+                        String::new()
+                    } else {
+                        tail_a.to_string()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(swap_boilerplate.verdict, ProofVerdict::Inconclusive);
+
+        // 3. verify_proof rejects stored boilerplate-only failure_excerpt on ProvenDeterministic and ProvenBuildCausal.
+        let mut det_proof = build_inconclusive_proof(
+            "deterministic_build_failure",
+            "Failed deterministically.".to_string(),
+            None,
+            Some(":gen :use".to_string()),
+            None,
+            2,
+        );
+        det_proof.verdict = ProofVerdict::ProvenDeterministic;
+        det_proof.build_evidence = Some(BuildCausalEvidence {
+            project_dir: "/tmp/proj".to_string(),
+            tasks: s(&[":gen", ":use"]),
+            fail_order: s(&[":use", ":gen"]),
+            second_fail_order: s(&[":gen", ":use"]),
+            failure_excerpt: Some(tail_a.to_string()),
+            ..Default::default()
+        });
+        let mut eval_boilerplate = |_order: &[String]| -> Result<TaskOrderEval> {
+            Ok(TaskOrderEval {
+                passed: false,
+                output_hashes: BTreeMap::new(),
+                excerpt: tail_b.to_string(),
+            })
+        };
+        let verified_det2 =
+            verify_proof(None, None, &det_proof, Some(&mut eval_boilerplate)).unwrap();
+        assert_eq!(verified_det2.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(verified_det2.cause_kind, "verification_unexpected_failure");
+
+        // Legacy 1-order deterministic proof with failure_excerpt=None and boilerplate eval -> Inconclusive.
+        let mut det_legacy = det_proof.clone();
+        let ev = det_legacy.build_evidence.as_mut().unwrap();
+        ev.second_fail_order.clear();
+        ev.failure_excerpt = None;
+        let verified_det1 =
+            verify_proof(None, None, &det_legacy, Some(&mut eval_boilerplate)).unwrap();
+        assert_eq!(verified_det1.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(verified_det1.cause_kind, "verification_unexpected_failure");
+
+        let mut causal_proof = make_build_causal_proof_with_outputs("/tmp/proj", "build/out.txt");
+        causal_proof.build_evidence.as_mut().unwrap().failure_excerpt = Some(tail_a.to_string());
+        let mut eval_causal_boilerplate = |order: &[String]| -> Result<TaskOrderEval> {
+            let mut hashes = BTreeMap::new();
+            hashes.insert("build/out.txt".to_string(), "sha256:aaa".to_string());
+            let pass = order == [":gen", ":use"];
+            Ok(TaskOrderEval {
+                passed: pass,
+                output_hashes: hashes,
+                excerpt: if pass {
+                    String::new()
+                } else {
+                    tail_b.to_string()
+                },
+            })
+        };
+        let verified_causal =
+            verify_proof(None, None, &causal_proof, Some(&mut eval_causal_boilerplate)).unwrap();
+        assert_eq!(verified_causal.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(verified_causal.cause_kind, "verification_unexpected_failure");
+
+        // Also reject ProvenBuildCausal when stored failure_excerpt is None, no hash divergence,
+        // and re-evaluation fails with only boilerplate.
+        let mut causal_no_excerpt = causal_proof;
+        let cev = causal_no_excerpt.build_evidence.as_mut().unwrap();
+        cev.failure_excerpt = None;
+        cev.pass_output_hashes.clear();
+        cev.fail_output_hashes.clear();
+        cev.divergent_output_paths.clear();
+        let verified_causal_no_excerpt = verify_proof(
+            None,
+            None,
+            &causal_no_excerpt,
+            Some(&mut eval_causal_boilerplate),
+        )
+        .unwrap();
+        assert_eq!(verified_causal_no_excerpt.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(
+            verified_causal_no_excerpt.cause_kind,
+            "verification_unexpected_failure"
+        );
     }
 }

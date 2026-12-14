@@ -5,6 +5,7 @@ import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicIntegerArray;
@@ -59,13 +60,18 @@ public final class RewindVarHandles {
         final int fieldAccess;
         final boolean ownerIsEnum;
         final boolean resolvedDeclaring;
+        final ByteOrder byteOrder;
 
         Location(int kind, String owner, String fieldName) {
-            this(kind, owner, fieldName, "", null, 0, false, false);
+            this(kind, owner, fieldName, "", null, 0, false, false, null);
         }
 
         Location(int kind, String owner, String fieldName, String descriptor) {
-            this(kind, owner, fieldName, descriptor, null, 0, false, false);
+            this(kind, owner, fieldName, descriptor, null, 0, false, false, null);
+        }
+
+        Location(int kind, String owner, String fieldName, String descriptor, ByteOrder byteOrder) {
+            this(kind, owner, fieldName, descriptor, null, 0, false, false, byteOrder);
         }
 
         Location(
@@ -78,6 +84,20 @@ public final class RewindVarHandles {
                 boolean ownerIsEnum,
                 boolean resolvedDeclaring
         ) {
+            this(kind, owner, fieldName, descriptor, declaringClass, fieldAccess, ownerIsEnum, resolvedDeclaring, null);
+        }
+
+        Location(
+                int kind,
+                String owner,
+                String fieldName,
+                String descriptor,
+                Class<?> declaringClass,
+                int fieldAccess,
+                boolean ownerIsEnum,
+                boolean resolvedDeclaring,
+                ByteOrder byteOrder
+        ) {
             this.kind = kind;
             this.owner = owner;
             this.fieldName = fieldName;
@@ -88,14 +108,19 @@ public final class RewindVarHandles {
             this.fieldAccess = fieldAccess;
             this.ownerIsEnum = ownerIsEnum;
             this.resolvedDeclaring = resolvedDeclaring;
+            this.byteOrder = byteOrder;
         }
 
         /**
          * Known locations take part in stale reads. (Open, pre-existing: plain writes of a volatile field are not
          * recorded in stale history, so a VarHandle plain-mode read of a volatile field that is also written
          * plainly can be offered a value a happens-before-later volatile write overwrote; see F-JVMSEM-06.)
+         * View handles with unknown byte order never take part in stale substitution.
          */
         boolean staleEligible() {
+            if ((kind == KIND_BYTE_ARRAY_VIEW || kind == KIND_BYTE_BUFFER_VIEW) && byteOrder == null) {
+                return false;
+            }
             return true;
         }
     }
@@ -126,11 +151,27 @@ public final class RewindVarHandles {
         }
     }
 
+    private static final class BufferRoot {
+    }
+
+    private static final class BufferBacking {
+        final Object root;
+        final long baseOffset;
+
+        BufferBacking(Object root, long baseOffset) {
+            this.root = root;
+            this.baseOffset = baseOffset;
+        }
+    }
+
     private static final Object LOCK = new Object();
     private static final ReferenceQueue<Object> QUEUE = new ReferenceQueue<Object>();
     private static final Map<Key, Location> REGISTRY = new HashMap<Key, Location>();
     /** Unknown handles already reported as a coverage gap (identity, weak). */
     private static final Map<Key, Boolean> REPORTED_UNKNOWN = new HashMap<Key, Boolean>();
+    private static final ReferenceQueue<Object> BUFFER_QUEUE = new ReferenceQueue<Object>();
+    /** Weak lineage map for ByteBuffer instances -> (canonical backing root, byte offset). */
+    private static final Map<Key, BufferBacking> BUFFER_BACKINGS = new HashMap<Key, BufferBacking>();
 
     private RewindVarHandles() {
     }
@@ -222,28 +263,113 @@ public final class RewindVarHandles {
 
     /** After {@code MethodHandles.byteArrayViewVarHandle}. */
     public static void registerByteArrayViewHandle(Object vh) {
-        registerByteArrayViewHandle(vh, null);
+        registerByteArrayViewHandle(vh, null, null);
     }
 
     /** After {@code MethodHandles.byteArrayViewVarHandle}. */
     public static void registerByteArrayViewHandle(Object vh, Class<?> viewArrayClass) {
+        registerByteArrayViewHandle(vh, viewArrayClass, null);
+    }
+
+    /** After {@code MethodHandles.byteArrayViewVarHandle}. */
+    public static void registerByteArrayViewHandle(Object vh, Class<?> viewArrayClass, ByteOrder byteOrder) {
         if (vh == null) {
             return;
         }
-        put(vh, new Location(KIND_BYTE_ARRAY_VIEW, null, null, viewElementDescriptor(vh, viewArrayClass)));
+        put(vh, new Location(
+                KIND_BYTE_ARRAY_VIEW, null, null, viewElementDescriptor(vh, viewArrayClass), byteOrder));
     }
 
     /** After {@code MethodHandles.byteBufferViewVarHandle}. */
     public static void registerByteBufferViewHandle(Object vh) {
-        registerByteBufferViewHandle(vh, null);
+        registerByteBufferViewHandle(vh, null, null);
     }
 
     /** After {@code MethodHandles.byteBufferViewVarHandle}. */
     public static void registerByteBufferViewHandle(Object vh, Class<?> viewArrayClass) {
+        registerByteBufferViewHandle(vh, viewArrayClass, null);
+    }
+
+    /** After {@code MethodHandles.byteBufferViewVarHandle}. */
+    public static void registerByteBufferViewHandle(Object vh, Class<?> viewArrayClass, ByteOrder byteOrder) {
         if (vh == null) {
             return;
         }
-        put(vh, new Location(KIND_BYTE_BUFFER_VIEW, null, null, viewElementDescriptor(vh, viewArrayClass)));
+        put(vh, new Location(
+                KIND_BYTE_BUFFER_VIEW, null, null, viewElementDescriptor(vh, viewArrayClass), byteOrder));
+    }
+
+    public static int captureByteBufferPosition(ByteBuffer bb) {
+        return bb != null ? bb.position() : 0;
+    }
+
+    public static void registerByteBufferDuplicateOrReadOnly(ByteBuffer source, ByteBuffer derived) {
+        registerByteBufferAlias(source, derived, 0L);
+    }
+
+    public static void registerByteBufferSlice(ByteBuffer source, ByteBuffer derived, int offset) {
+        if (offset < 0) {
+            return;
+        }
+        registerByteBufferAlias(source, derived, (long) offset);
+    }
+
+    public static void registerByteBufferAlignedSlice(
+            ByteBuffer source, ByteBuffer derived, int pos, int unitSize) {
+        if (source == null || derived == null) {
+            return;
+        }
+        long alignedOffset = RewindVarHandleSupport.byteBufferAlignedOffset(source, pos, unitSize);
+        if (alignedOffset >= 0L) {
+            registerByteBufferAlias(source, derived, alignedOffset);
+        }
+    }
+
+    private static void registerByteBufferAlias(ByteBuffer source, ByteBuffer derived, long deltaOffset) {
+        if (source == null || derived == null || source == derived || deltaOffset < 0L) {
+            return;
+        }
+        byte[] arr = null;
+        int arrOffset = 0;
+        if (source.hasArray()) {
+            try {
+                arr = source.array();
+                if (arr != null) {
+                    arrOffset = source.arrayOffset();
+                }
+            } catch (Throwable ignored) {
+                arr = null;
+            }
+        }
+        synchronized (LOCK) {
+            expungeLocked();
+            BufferBacking base = BUFFER_BACKINGS.get(new Key(source, null));
+            if (base == null) {
+                if (arr != null) {
+                    base = new BufferBacking(arr, (long) arrOffset);
+                } else {
+                    base = new BufferBacking(new BufferRoot(), 0L);
+                }
+                BUFFER_BACKINGS.put(new Key(source, BUFFER_QUEUE), base);
+            }
+            long derivedOffset = base.baseOffset + deltaOffset;
+            if (derivedOffset >= 0L) {
+                BUFFER_BACKINGS.put(new Key(derived, BUFFER_QUEUE), new BufferBacking(base.root, derivedOffset));
+            }
+        }
+    }
+
+    private static BufferBacking getOrCreateBufferBacking(ByteBuffer bb) {
+        synchronized (LOCK) {
+            expungeLocked();
+            BufferBacking existing = BUFFER_BACKINGS.get(new Key(bb, null));
+            if (existing != null) {
+                return existing;
+            }
+            BufferBacking created = new BufferBacking(new BufferRoot(), 0L);
+            BUFFER_BACKINGS.put(new Key(bb, BUFFER_QUEUE), created);
+            return created;
+        }
     }
 
     private static String viewElementDescriptor(Object vh, Class<?> viewArrayClass) {
@@ -290,6 +416,9 @@ public final class RewindVarHandles {
             REGISTRY.remove(r);
             REPORTED_UNKNOWN.remove(r);
         }
+        while ((r = BUFFER_QUEUE.poll()) != null) {
+            BUFFER_BACKINGS.remove(r);
+        }
     }
 
     /** Test-only. */
@@ -297,6 +426,7 @@ public final class RewindVarHandles {
         synchronized (LOCK) {
             REGISTRY.clear();
             REPORTED_UNKNOWN.clear();
+            BUFFER_BACKINGS.clear();
         }
     }
 
@@ -310,12 +440,18 @@ public final class RewindVarHandles {
         final String fieldId;
         final String descriptor;
         final boolean stale;
+        final ByteOrder byteOrder;
 
         Resolved(Object target, String fieldId, String descriptor, boolean stale) {
+            this(target, fieldId, descriptor, stale, null);
+        }
+
+        Resolved(Object target, String fieldId, String descriptor, boolean stale, ByteOrder byteOrder) {
             this.target = target;
             this.fieldId = fieldId;
             this.descriptor = descriptor != null ? descriptor : "";
             this.stale = stale;
+            this.byteOrder = byteOrder;
         }
     }
 
@@ -369,7 +505,7 @@ public final class RewindVarHandles {
                         reportDegraded(vh, "unsupported_coordinates", sourceFile, line);
                         return new Resolved(null, null, "", false);
                     }
-                    return new Resolved(c0, "view#" + offset.intValue(), loc.descriptor, loc.staleEligible());
+                    return new Resolved(c0, "view#" + offset.intValue(), loc.descriptor, loc.staleEligible(), loc.byteOrder);
                 }
                 case KIND_BYTE_BUFFER_VIEW: {
                     Integer offset = arrayIndex(c1);
@@ -415,14 +551,21 @@ public final class RewindVarHandles {
                 if (backing != null) {
                     long effectiveOffset = ((long) bb.arrayOffset()) + ((long) offset);
                     if (effectiveOffset < 0L) {
-                        return new Resolved(null, null, "", false);
+                        return new Resolved(null, null, "", false, null);
                     }
-                    return new Resolved(backing, "view#" + effectiveOffset, loc.descriptor, loc.staleEligible());
+                    return new Resolved(
+                            backing, "view#" + effectiveOffset, loc.descriptor, loc.staleEligible(), loc.byteOrder);
                 }
             } catch (Throwable ignored) {
             }
         }
-        return new Resolved(bb, "view#" + offset, loc.descriptor, loc.staleEligible());
+        BufferBacking backing = getOrCreateBufferBacking(bb);
+        long effectiveOffset = backing.baseOffset + ((long) offset);
+        if (effectiveOffset < 0L) {
+            return new Resolved(null, null, "", false, null);
+        }
+        return new Resolved(
+                backing.root, "view#" + effectiveOffset, loc.descriptor, loc.staleEligible(), loc.byteOrder);
     }
 
     /** An int index coordinate as the access converts it ({@code asType} widening of byte/short/char). */
@@ -725,8 +868,11 @@ public final class RewindVarHandles {
             if (sched != null) {
                 Resolved r = resolve(vh, c0, c1, sourceFile, line);
                 if (r.target != null) {
+                    if (c0 instanceof ByteBuffer) {
+                        checkTarget = r.target;
+                    }
                     sched.recordWeakWrite(r.target, r.fieldId, r.descriptor, oldVal, newVal, opName, establishHb,
-                            RewindHooks.resolveLoc(sourceFile, line), r.stale, isPlain);
+                            RewindHooks.resolveLoc(sourceFile, line), r.stale, isPlain, r.byteOrder);
                 }
             }
         }
@@ -757,9 +903,12 @@ public final class RewindVarHandles {
             if (sched != null) {
                 Resolved r = resolve(vh, c0, c1, sourceFile, line);
                 if (r.target != null) {
+                    if (c0 instanceof ByteBuffer) {
+                        checkTarget = r.target;
+                    }
                     boolean allowStale = r.stale && actualVal != RewindScheduler.UNKNOWN_OLD_VALUE;
                     res = sched.maybeStaleWeakRead(r.target, r.fieldId, r.descriptor, actualVal, opName, establishHb,
-                            RewindHooks.resolveLoc(sourceFile, line), allowStale, isPlain);
+                            RewindHooks.resolveLoc(sourceFile, line), allowStale, isPlain, r.byteOrder);
                 }
             }
         }

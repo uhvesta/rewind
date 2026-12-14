@@ -418,6 +418,19 @@ pub(crate) fn resolve_classpath_entries_against_base(
     out
 }
 
+/// Resolve a relative non-rewind `@argfile` JVM argument token against `base_dir`, preserving
+/// Rewind's own ephemeral `@...rewind-*.args` tokens and non-argfile options unchanged.
+pub(crate) fn resolve_jvm_argfile_token_against_base(arg: &str, base_dir: &Path) -> String {
+    let Some(path) = rewind_core::runner::non_rewind_argfile_path(arg) else {
+        return arg.to_string();
+    };
+    if path.is_relative() {
+        format!("@{}", lexical_absolutize_against(base_dir, path).display())
+    } else {
+        arg.to_string()
+    }
+}
+
 fn finalize_classpath_entries(entries: Vec<PathBuf>, agent_jar: &Path) -> (Vec<PathBuf>, String) {
     let agent_canon = fs_canon(agent_jar);
     let mut full_cp_entries = entries.clone();
@@ -935,7 +948,10 @@ pub(crate) fn resolve_launch(
                 continue;
             }
         }
-        sanitized_jvm_args.push(arg.clone());
+        sanitized_jvm_args.push(resolve_jvm_argfile_token_against_base(
+            arg,
+            &effective_work_dir,
+        ));
         idx += 1;
     }
     meta.jvm_args = sanitized_jvm_args;
@@ -965,8 +981,11 @@ pub(crate) fn resolve_launch(
             arg_idx += 2;
             continue;
         }
-        if !arg.starts_with("-P") && !meta.jvm_args.contains(arg) {
-            meta.jvm_args.push(arg.clone());
+        if !arg.starts_with("-P") {
+            let resolved = resolve_jvm_argfile_token_against_base(arg, &effective_work_dir);
+            if !meta.jvm_args.contains(&resolved) {
+                meta.jvm_args.push(resolved);
+            }
         }
         arg_idx += 1;
     }
@@ -2366,5 +2385,76 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
         assert_eq!(cli_entries, vec![sub.join("custom/rel.jar")]);
         let cli_cp_paths: Vec<PathBuf> = env::split_paths(&cli_cp).collect();
         assert!(cli_cp_paths.contains(&sub.join("custom/rel.jar")), "{cli_cp_paths:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn q_rust_02_resolve_launch_resolves_relative_argfile_against_effective_work_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env = EnvVarGuard::acquire(&["REWIND_SKIP_GRADLE_PROBE"]);
+        _env.remove("REWIND_SKIP_GRADLE_PROBE");
+
+        let dir = TestTempDir::new("q-rust-02-argfile");
+        let root = fs_canon(dir.path());
+        let sub = root.join("subproject");
+        let agent = root.join("agent.jar");
+        write_fake_file(&agent, b"PK\x03\x04agent");
+        write_fake_file(&sub.join("build/classes/java/test/AppTest.class"), b"\xCA\xFE\xBA\xBE");
+        write_fake_file(&sub.join("options.args"), b"-Xmx256m\n");
+        write_fake_file(&sub.join("probe.args"), b"-DfromProbe=1\n");
+
+        let gradlew = root.join("gradlew");
+        fs::write(
+            &gradlew,
+            format!(
+                "#!/bin/sh\n\
+                 echo 'REWIND_TEST_TASK_PATH=:subproject:test'\n\
+                 echo 'REWIND_TEST_PROJECT_DIR={sub}'\n\
+                 echo 'REWIND_TEST_WORKING_DIR={sub}'\n\
+                 echo 'REWIND_TEST_CLASSES_DIRS=build/classes/java/test'\n\
+                 echo 'REWIND_TEST_CLASSPATH=build/classes/java/test'\n\
+                 echo 'REWIND_TEST_JVM_ARGS_JSON=[\"@probe.args\"]'\n\
+                 echo 'REWIND_TEST_SYSPROPS_JSON={{}}'\n",
+                sub = sub.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli_args = vec![
+            "@options.args".to_string(),
+            "@probe.args".to_string(),
+            "@/tmp/rewind-123-0-abcd000011112222.args".to_string(),
+        ];
+        let (_, _, meta) = resolve_launch(
+            None,
+            &agent,
+            &root,
+            Some(":subproject:test"),
+            &cli_args,
+            None,
+            &ProbeContext {
+                no_cache: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let expected_opt = format!("@{}", sub.join("options.args").display());
+        let expected_probe = format!("@{}", sub.join("probe.args").display());
+        assert!(meta.jvm_args.contains(&expected_opt), "{:?}", meta.jvm_args);
+        assert_eq!(
+            meta.jvm_args.iter().filter(|a| *a == &expected_probe).count(),
+            1,
+            "resolved probe.args and cli @probe.args must deduplicate: {:?}",
+            meta.jvm_args
+        );
+        assert!(
+            meta.jvm_args
+                .contains(&"@/tmp/rewind-123-0-abcd000011112222.args".to_string()),
+            "{:?}",
+            meta.jvm_args
+        );
     }
 }

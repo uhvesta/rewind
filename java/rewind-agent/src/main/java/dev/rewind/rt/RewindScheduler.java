@@ -18,6 +18,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.SocketAddress;
+import java.nio.ByteOrder;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
@@ -2062,9 +2063,12 @@ public final class RewindScheduler {
         final long[] writerHb;
         final boolean hasPreviousValue;
         final boolean hasWrittenValue;
+        final ByteOrder previousByteOrder;
+        final ByteOrder writtenByteOrder;
 
         WriteRecord(int writerTid, long writerEpoch, Object previousValue, Object writtenValue,
-                    long[] writerHb, boolean hasPreviousValue) {
+                    long[] writerHb, boolean hasPreviousValue,
+                    ByteOrder previousByteOrder, ByteOrder writtenByteOrder) {
             this.writerHb = vcClone(writerHb);
             this.hasPreviousValue = hasPreviousValue;
             this.hasWrittenValue = writtenValue != UNKNOWN_OLD_VALUE;
@@ -2072,6 +2076,8 @@ public final class RewindScheduler {
             this.writerEpoch = writerEpoch;
             this.previousValue = previousValue;
             this.writtenValue = writtenValue;
+            this.previousByteOrder = previousByteOrder;
+            this.writtenByteOrder = writtenByteOrder;
         }
 
         boolean happensBefore(ThreadState reader) {
@@ -5388,6 +5394,24 @@ public final class RewindScheduler {
             boolean staleHistory,
             boolean recordRace
     ) {
+        recordWeakWrite(
+                target, fieldId, descriptor, oldVal, newVal, methodName, establishHb, loc,
+                staleHistory, recordRace, null);
+    }
+
+    public void recordWeakWrite(
+            Object target,
+            String fieldId,
+            String descriptor,
+            Object oldVal,
+            Object newVal,
+            String methodName,
+            boolean establishHb,
+            String loc,
+            boolean staleHistory,
+            boolean recordRace,
+            ByteOrder valueOrder
+    ) {
         if (Thread.currentThread() == FAST_SINGLE_THREAD || !isActive() || target == null
                 || !(config.staleReads || config.detectRaces || config.detectCheckThenAct)) {
             return;
@@ -5422,7 +5446,11 @@ public final class RewindScheduler {
                 Object previous = knownOld
                         ? oldVal
                         : ((prevRec != null && prevRec.hasWrittenValue) ? prevRec.writtenValue : null);
-                history.addLast(new WriteRecord(me.id, epoch, previous, newVal, me.hbClock, hasPrev));
+                ByteOrder prevOrder = knownOld
+                        ? valueOrder
+                        : ((prevRec != null && prevRec.hasWrittenValue) ? prevRec.writtenByteOrder : null);
+                history.addLast(new WriteRecord(
+                        me.id, epoch, previous, newVal, me.hbClock, hasPrev, prevOrder, valueOrder));
             }
             if (establishHb) {
                 expungeStaleVolatileHbLocked();
@@ -5554,6 +5582,22 @@ public final class RewindScheduler {
             boolean allowStale,
             boolean recordRace
     ) {
+        return maybeStaleWeakRead(
+                target, fieldId, descriptor, actualVal, methodName, establishHb, loc, allowStale, recordRace, null);
+    }
+
+    public Object maybeStaleWeakRead(
+            Object target,
+            String fieldId,
+            String descriptor,
+            Object actualVal,
+            String methodName,
+            boolean establishHb,
+            String loc,
+            boolean allowStale,
+            boolean recordRace,
+            ByteOrder readerOrder
+    ) {
         if (Thread.currentThread() == FAST_SINGLE_THREAD || !isActive() || target == null
                 || !(config.staleReads
                         || ((establishHb || recordRace) && config.detectRaces)
@@ -5594,7 +5638,12 @@ public final class RewindScheduler {
                 return actualVal;
             }
             WriteRecord first = history.peekFirst();
-            boolean initial = first.hasPreviousValue && !staleValuesEqual(first.previousValue, actualVal);
+            Object adaptedFirstPrev = first.hasPreviousValue
+                    ? adaptValueForReader(first.previousValue, first.previousByteOrder, safeDesc, readerOrder)
+                    : UNKNOWN_OLD_VALUE;
+            boolean initial = first.hasPreviousValue
+                    && adaptedFirstPrev != UNKNOWN_OLD_VALUE
+                    && !staleValuesEqual(adaptedFirstPrev, actualVal);
             for (WriteRecord write : history) {
                 if (write.happensBefore(me)) {
                     initial = false;
@@ -5606,9 +5655,14 @@ public final class RewindScheduler {
             if (initial) eligible.add(null); // The value before the first tracked write.
             candidates:
             for (WriteRecord write : history) {
-                if (!write.hasWrittenValue
-                        || staleValuesEqual(write.writtenValue, actualVal)
-                        || (!latestConcurrent && write.happensBefore(me))) continue;
+                if (!write.hasWrittenValue || (!latestConcurrent && write.happensBefore(me))) {
+                    continue;
+                }
+                Object adaptedWritten = adaptValueForReader(
+                        write.writtenValue, write.writtenByteOrder, safeDesc, readerOrder);
+                if (adaptedWritten == UNKNOWN_OLD_VALUE || staleValuesEqual(adaptedWritten, actualVal)) {
+                    continue;
+                }
                 for (WriteRecord later : history) {
                     if (write != later && later.happensBefore(me) && write.happensBefore(later)) {
                         continue candidates;
@@ -5618,7 +5672,9 @@ public final class RewindScheduler {
             }
             if (!eligible.isEmpty() && staleReadRng.nextIntBound(100) < 50) {
                 WriteRecord chosen = eligible.get(staleReadRng.nextIntBound(eligible.size()));
-                Object value = chosen == null ? first.previousValue : chosen.writtenValue;
+                Object value = chosen == null
+                        ? adaptedFirstPrev
+                        : adaptValueForReader(chosen.writtenValue, chosen.writtenByteOrder, safeDesc, readerOrder);
                 String safeLoc = loc != null ? loc : "";
                 String res = safeFieldId.replace('/', '.');
                 String detail = "stale=" + formatDeterministicValue(value)
@@ -5631,6 +5687,47 @@ public final class RewindScheduler {
         } finally {
             schedLock.unlock();
         }
+    }
+
+    private static Object adaptValueForReader(
+            Object value, ByteOrder valueOrder, String descriptor, ByteOrder readerOrder) {
+        if (value == UNKNOWN_OLD_VALUE) {
+            return UNKNOWN_OLD_VALUE;
+        }
+        if (readerOrder == null && valueOrder == null) {
+            return value;
+        }
+        if (value == null || readerOrder == null || valueOrder == null) {
+            return UNKNOWN_OLD_VALUE;
+        }
+        if (readerOrder.equals(valueOrder)) {
+            return value;
+        }
+        return swapByteOrder(value, descriptor);
+    }
+
+    private static Object swapByteOrder(Object value, String descriptor) {
+        if ("I".equals(descriptor) && value instanceof Integer) {
+            return Integer.valueOf(Integer.reverseBytes(((Integer) value).intValue()));
+        }
+        if ("J".equals(descriptor) && value instanceof Long) {
+            return Long.valueOf(Long.reverseBytes(((Long) value).longValue()));
+        }
+        if ("S".equals(descriptor) && value instanceof Short) {
+            return Short.valueOf(Short.reverseBytes(((Short) value).shortValue()));
+        }
+        if ("C".equals(descriptor) && value instanceof Character) {
+            return Character.valueOf(Character.reverseBytes(((Character) value).charValue()));
+        }
+        if ("F".equals(descriptor) && value instanceof Float) {
+            int bits = Integer.reverseBytes(Float.floatToRawIntBits(((Float) value).floatValue()));
+            return Float.valueOf(Float.intBitsToFloat(bits));
+        }
+        if ("D".equals(descriptor) && value instanceof Double) {
+            long bits = Long.reverseBytes(Double.doubleToRawLongBits(((Double) value).doubleValue()));
+            return Double.valueOf(Double.longBitsToDouble(bits));
+        }
+        return UNKNOWN_OLD_VALUE;
     }
 
     private static boolean isPureStoreMethodName(String methodName) {

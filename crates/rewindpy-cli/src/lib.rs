@@ -1521,4 +1521,181 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn q_rust_01_dot_pytest_ini_and_nested_pyproject_toml_invalidate_inputs_hash() {
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_cli_common::commands::{detect_inputs_drift, CliBackend};
+        use rewind_core::schema::{
+            PerturbationConfig, RunRecord, RuntimeKind, StrategyKind, DEFAULT_LOCALE,
+            DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "rewindpy_q_rust_01_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj_dir = base.join("proj");
+        std::fs::create_dir_all(proj_dir.join("tests/sub")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("subpkg")).unwrap();
+        std::fs::write(proj_dir.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        std::fs::write(
+            proj_dir.join("tests/test_a.py"),
+            "def test_one(): assert True\n",
+        )
+        .unwrap();
+
+        let fake_py = base.join("fake_python.sh");
+        std::fs::write(&fake_py, "#!/bin/sh\necho '3.12.0'\necho '1'\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        let cli = RewindCli::<PythonCliExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--python",
+            fake_py.to_str().unwrap(),
+            "--",
+            "tests/test_a.py::test_one",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let backend = PythonBackend { extra: cli.extra };
+        let resolved = backend
+            .resolve_for_check_in(&check_args, 30_000_000_000, &proj_dir)
+            .unwrap();
+
+        let rec = RunRecord {
+            format_version: 1,
+            run_id: "qrust01".to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: resolved.runtime_version.clone(),
+            target: resolved.target.clone(),
+            command: vec![
+                fake_py.to_string_lossy().into_owned(),
+                "-m".to_string(),
+                "rewindpy.fork_server".to_string(),
+                "--project-root".to_string(),
+                proj_dir.to_string_lossy().into_owned(),
+            ],
+            inputs_hash: resolved.inputs_hash.clone(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: check_args.max_steps,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: rewind_core::schema::RunStatus::Pass,
+            exit_code: 0,
+            steps: 1,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:11".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: {
+                let mut p = PerturbationConfig::default();
+                p.target_kind = Some(resolved.target_kind.clone());
+                p.preempt_on = Some(resolved.preempt_on.clone());
+                p
+            },
+        };
+
+        let plain = PythonBackend {
+            extra: PythonCliExtra::default(),
+        };
+        let unchanged = plain.resolve_for_existing_detailed(&rec).unwrap();
+        assert_eq!(
+            unchanged.inputs_hash.as_deref(),
+            Some(resolved.inputs_hash.as_str())
+        );
+
+        // Creating and editing `.pytest.ini` invalidates inputs_hash.
+        std::fs::write(proj_dir.join(".pytest.ini"), "[pytest]\naddopts = -q\n").unwrap();
+        let h_dot_ini_1 = plain
+            .resolve_for_existing_detailed(&rec)
+            .unwrap()
+            .inputs_hash
+            .unwrap();
+        assert_ne!(h_dot_ini_1, resolved.inputs_hash);
+        assert!(detect_inputs_drift(&resolved.inputs_hash, &h_dot_ini_1).is_some());
+
+        std::fs::write(proj_dir.join(".pytest.ini"), "[pytest]\naddopts = -v\n").unwrap();
+        let h_dot_ini_2 = plain
+            .resolve_for_existing_detailed(&rec)
+            .unwrap()
+            .inputs_hash
+            .unwrap();
+        assert_ne!(h_dot_ini_2, h_dot_ini_1);
+
+        // Creating and editing nested `.pytest.ini` invalidates inputs_hash.
+        std::fs::write(proj_dir.join("tests/sub/.pytest.ini"), "[pytest]\nmarkers = slow\n").unwrap();
+        let h_nested_ini = plain
+            .resolve_for_existing_detailed(&rec)
+            .unwrap()
+            .inputs_hash
+            .unwrap();
+        assert_ne!(h_nested_ini, h_dot_ini_2);
+
+        // Creating and editing nested `pyproject.toml` invalidates inputs_hash.
+        std::fs::write(
+            proj_dir.join("subpkg/pyproject.toml"),
+            "[tool.pytest.ini_options]\naddopts = \"-ra\"\n",
+        )
+        .unwrap();
+        let h_nested_pyproject_1 = plain
+            .resolve_for_existing_detailed(&rec)
+            .unwrap()
+            .inputs_hash
+            .unwrap();
+        assert_ne!(h_nested_pyproject_1, h_nested_ini);
+
+        std::fs::write(
+            proj_dir.join("subpkg/pyproject.toml"),
+            "[tool.pytest.ini_options]\naddopts = \"-x\"\n",
+        )
+        .unwrap();
+        let h_nested_pyproject_2 = plain
+            .resolve_for_existing_detailed(&rec)
+            .unwrap()
+            .inputs_hash
+            .unwrap();
+        assert_ne!(h_nested_pyproject_2, h_nested_pyproject_1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

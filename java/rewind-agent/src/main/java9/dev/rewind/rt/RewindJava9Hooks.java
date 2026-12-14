@@ -335,13 +335,13 @@ public final class RewindJava9Hooks {
 
     public static VarHandle byteArrayViewVarHandle(Class<?> viewArrayClass, ByteOrder byteOrder) {
         VarHandle vh = MethodHandles.byteArrayViewVarHandle(viewArrayClass, byteOrder);
-        RewindVarHandles.registerByteArrayViewHandle(vh, viewArrayClass);
+        RewindVarHandles.registerByteArrayViewHandle(vh, viewArrayClass, byteOrder);
         return vh;
     }
 
     public static VarHandle byteBufferViewVarHandle(Class<?> viewArrayClass, ByteOrder byteOrder) {
         VarHandle vh = MethodHandles.byteBufferViewVarHandle(viewArrayClass, byteOrder);
-        RewindVarHandles.registerByteBufferViewHandle(vh, viewArrayClass);
+        RewindVarHandles.registerByteBufferViewHandle(vh, viewArrayClass, byteOrder);
         return vh;
     }
 

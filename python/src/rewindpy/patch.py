@@ -3540,9 +3540,14 @@ def _patched_socket_accept(self: Any) -> Any:
             pass
 
 
-def _cooperative_socket_recv(self: Any, recv_fn: Callable[[], Any]) -> Any:
+def _cooperative_socket_recv(
+    self: Any, recv_fn: Callable[[], Any], flags: int = 0
+) -> Any:
     sched = get_active_scheduler()
     if sched is None or sched.live_thread_count <= 1:
+        return recv_fn()
+    dontwait = getattr(socket, "MSG_DONTWAIT", 0)
+    if dontwait and (flags & dontwait):
         return recv_fn()
     orig_timeout = self.gettimeout()
     if orig_timeout is not None and orig_timeout <= 0:
@@ -3606,7 +3611,9 @@ def _patched_socket_recv(self: Any, bufsize: int, flags: int = 0) -> bytes:
         and bufsize > 1
     ):
         eff_bufsize = sched.next_tcp_partial_read_cap(bufsize, loc=_external_caller_loc(sched))
-    data = _cooperative_socket_recv(self, lambda: _orig.orig_socket_recv(self, eff_bufsize, flags))
+    data = _cooperative_socket_recv(
+        self, lambda: _orig.orig_socket_recv(self, eff_bufsize, flags), flags=flags
+    )
     if sota_cfg is not None and sota_cfg.net_record and data:
         wire = get_active_wire_controller()
         wire.record(
@@ -3639,7 +3646,7 @@ def _patched_socket_recv_into(self: Any, buffer: Any, nbytes: int = 0, flags: in
     ):
         eff_nbytes = sched.next_tcp_partial_read_cap(req_n, loc=_external_caller_loc(sched))
     count = _cooperative_socket_recv(
-        self, lambda: _orig.orig_socket_recv_into(self, buffer, eff_nbytes, flags)
+        self, lambda: _orig.orig_socket_recv_into(self, buffer, eff_nbytes, flags), flags=flags
     )
     if sota_cfg is not None and sota_cfg.net_record and count > 0:
         wire = get_active_wire_controller()

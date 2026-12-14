@@ -6,6 +6,7 @@ import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -94,15 +95,15 @@ final class RewindVarHandleSupport {
 
     @SuppressWarnings("unused")
     private static VarHandle foldByteArrayViewVarHandle(
-            VarHandle vh, Class<?> viewArrayClass, ByteOrder ignoredOrder) {
-        RewindVarHandles.registerByteArrayViewHandle(vh, viewArrayClass);
+            VarHandle vh, Class<?> viewArrayClass, ByteOrder byteOrder) {
+        RewindVarHandles.registerByteArrayViewHandle(vh, viewArrayClass, byteOrder);
         return vh;
     }
 
     @SuppressWarnings("unused")
     private static VarHandle foldByteBufferViewVarHandle(
-            VarHandle vh, Class<?> viewArrayClass, ByteOrder ignoredOrder) {
-        RewindVarHandles.registerByteBufferViewHandle(vh, viewArrayClass);
+            VarHandle vh, Class<?> viewArrayClass, ByteOrder byteOrder) {
+        RewindVarHandles.registerByteBufferViewHandle(vh, viewArrayClass, byteOrder);
         return vh;
     }
 
@@ -320,6 +321,57 @@ final class RewindVarHandleSupport {
             return wrapConstantBootstrapsMethod(wrapped, name);
         }
         return wrapped;
+    }
+
+    static Object afterLookupFindVarHandle(
+            MethodHandles.Lookup lookup, Class<?> recv, String name, Class<?> type, Object vh) {
+        RewindVarHandles.registerFieldHandle(vh, recv, name, type, false);
+        return vh;
+    }
+
+    static Object afterLookupFindStaticVarHandle(
+            MethodHandles.Lookup lookup, Class<?> recv, String name, Class<?> type, Object vh) {
+        RewindVarHandles.registerFieldHandle(vh, recv, name, type, true);
+        return vh;
+    }
+
+    static Object afterLookupUnreflectVarHandle(
+            MethodHandles.Lookup lookup, Field field, Object vh) {
+        RewindHooks.onFieldSetAccessible(field, true);
+        RewindVarHandles.registerReflectedFieldHandle(vh, field);
+        return vh;
+    }
+
+    static Object afterByteArrayViewVarHandle(
+            Class<?> viewArrayClass, ByteOrder byteOrder, Object vh) {
+        RewindVarHandles.registerByteArrayViewHandle(vh, viewArrayClass, byteOrder);
+        return vh;
+    }
+
+    static Object afterByteBufferViewVarHandle(
+            Class<?> viewArrayClass, ByteOrder byteOrder, Object vh) {
+        RewindVarHandles.registerByteBufferViewHandle(vh, viewArrayClass, byteOrder);
+        return vh;
+    }
+
+    static Object afterArrayElementVarHandle(Object vh) {
+        RewindVarHandles.registerArrayElementHandle(vh);
+        return vh;
+    }
+
+    static long byteBufferAlignedOffset(ByteBuffer source, int pos, int unitSize) {
+        if (source == null || pos < 0 || unitSize <= 0) {
+            return -1L;
+        }
+        try {
+            int mod = source.alignmentOffset(pos, unitSize);
+            if (mod < 0) {
+                return -1L;
+            }
+            return mod > 0 ? ((long) pos) + ((long) (unitSize - mod)) : (long) pos;
+        } catch (Throwable t) {
+            return -1L;
+        }
     }
 
     private static MethodHandle wrapVarHandleMethod(

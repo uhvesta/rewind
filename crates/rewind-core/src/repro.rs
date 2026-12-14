@@ -1224,6 +1224,55 @@ fn victim_failure<'a>(
         })
 }
 
+fn structured_failure_exception_type(f: &UninstrumentedTestFailure) -> Option<String> {
+    f.failure_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            f.message
+                .as_deref()
+                .and_then(parse_exception_type_from_message)
+        })
+}
+
+fn exception_type_matches(expected: &str, observed: &str) -> bool {
+    let exp = expected.trim().to_ascii_lowercase();
+    let obs = observed.trim().to_ascii_lowercase();
+    if exp.is_empty() || obs.is_empty() {
+        return false;
+    }
+    if obs == exp {
+        return true;
+    }
+    if !exp.contains('.') && obs.rsplit('.').next() == Some(exp.as_str()) {
+        return true;
+    }
+    if !obs.contains('.') && exp.rsplit('.').next() == Some(obs.as_str()) {
+        return true;
+    }
+    false
+}
+
+fn structured_exception_contradicts_signature(
+    f: &UninstrumentedTestFailure,
+    sig: &ExpectedSignature,
+) -> bool {
+    let Some(expected_exc) = sig
+        .exception_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(observed_exc) = structured_failure_exception_type(f) else {
+        return false;
+    };
+    !exception_type_matches(expected_exc, &observed_exc)
+}
+
 fn failure_matches_expected_signature(
     f: &UninstrumentedTestFailure,
     run: &UninstrumentedRunResult,
@@ -1232,9 +1281,14 @@ fn failure_matches_expected_signature(
     let Some(sig) = sig.filter(|s| !s.is_empty()) else {
         return true;
     };
-    let mut matched = matches_expected_signature_text(sig, &uninstrumented_failure_text(f));
+    if f.stack_excerpt.trim().is_empty() && structured_exception_contradicts_signature(f, sig) {
+        return false;
+    }
+    let failure_text = uninstrumented_failure_text(f);
+    let mut matched = matches_expected_signature_text(sig, &failure_text);
     if !matched && f.stack_excerpt.trim().is_empty() && run.failed_tests.len() == 1 {
-        matched = matches_expected_signature_text(sig, &format!("{}\n{}", run.stdout, run.stderr));
+        let combined = format!("{failure_text}\n{}\n{}", run.stdout, run.stderr);
+        matched = matches_expected_signature_text(sig, &combined);
     }
     matched
 }
@@ -5839,5 +5893,94 @@ mod tests {
                 other => panic!("expected Inconclusive verdict, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn q_rust_04_contradictory_structured_exception_never_overridden_by_stdout_stderr() {
+        let dir = tempdir().unwrap();
+        let (cap, cap_path) = sample_capsule(dir.path());
+        let sig = extract_expected_signature_from_capsule(&cap).expect("capsule signature");
+        assert_eq!(sig.exception_type.as_deref(), Some("AssertionError"));
+
+        // 1. Structured victim failure with `OtherError`, empty `stack_excerpt`, and single
+        // failed test must NEVER become `FailedMatching` even when process-wide stdout/stderr
+        // contain unrelated logs matching the capsule signature.
+        let mut run_with_other_error = victim_pass_run(&[A.to_string(), VICTIM.to_string()]);
+        run_with_other_error.passed = false;
+        run_with_other_error.exit_code = Some(1);
+        run_with_other_error.passed_tests.retain(|t| t != VICTIM);
+        run_with_other_error.failed_tests.push(UninstrumentedTestFailure {
+            test_id: VICTIM.to_string(),
+            failure_class: Some("com.example.OtherError".to_string()),
+            message: Some("unrelated crash".to_string()),
+            stack_excerpt: String::new(),
+        });
+        run_with_other_error.stdout =
+            "INFO unrelated log: AssertionError: stale read at com.example.RaceTest.testRace(RaceTest.java:88)\n"
+                .to_string();
+        run_with_other_error.stderr =
+            "WARN cached log: java.lang.AssertionError: stale read at com.example.RaceTest.testRace(RaceTest.java:88)\n"
+                .to_string();
+
+        assert_eq!(
+            classify_victim_outcome(&run_with_other_error, VICTIM, Some(&sig)),
+            VictimOutcome::FailedUnmatched
+        );
+
+        // Same when `failure_class` is None and the contradictory exception type is in `message`.
+        let mut run_msg_other = run_with_other_error.clone();
+        run_msg_other.failed_tests[0].failure_class = None;
+        run_msg_other.failed_tests[0].message = Some("OtherError: different bug".to_string());
+        assert_eq!(
+            classify_victim_outcome(&run_msg_other, VICTIM, Some(&sig)),
+            VictimOutcome::FailedUnmatched
+        );
+
+        // Stage 2 & Stage 3 must classify all reruns as unmatched and return Inconclusive
+        // (never `all_failed`, `DeterministicFailure`, or `FlakeProven(Order)`).
+        let cfg = repro_cfg(dir.path(), cap_path);
+        let exec = ScriptedExecutor::new(move |order| {
+            let mut r = victim_pass_run(order);
+            if order.len() > 1 {
+                r.passed = false;
+                r.exit_code = Some(1);
+                r.passed_tests.retain(|t| t != VICTIM);
+                r.failed_tests.push(UninstrumentedTestFailure {
+                    test_id: VICTIM.to_string(),
+                    failure_class: Some("OtherError".to_string()),
+                    message: Some("unrelated crash".to_string()),
+                    stack_excerpt: String::new(),
+                });
+                r.stdout = format!("log: {VICTIM_FAILURE}");
+            }
+            r
+        });
+        let report =
+            execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec).unwrap();
+        assert!(
+            matches!(report.verdict, ReproVerdict::Inconclusive { .. }),
+            "expected Inconclusive verdict, got {:?}",
+            report.verdict
+        );
+        assert_eq!(report.unmatched_failures, 3);
+        assert_eq!(report.signature_matched_runs, 0);
+
+        // 2. When the structured exception type MATCHES `sig.exception_type` and `stack_excerpt`
+        // is empty (e.g. ASSERTION_ENTRY without `.worker_result.json`), fallback to stderr works.
+        let mut run_matching_exc = victim_pass_run(&[VICTIM.to_string()]);
+        run_matching_exc.passed = false;
+        run_matching_exc.exit_code = Some(1);
+        run_matching_exc.passed_tests.clear();
+        run_matching_exc.failed_tests.push(UninstrumentedTestFailure {
+            test_id: VICTIM.to_string(),
+            failure_class: Some("java.lang.AssertionError".to_string()),
+            message: None,
+            stack_excerpt: String::new(),
+        });
+        run_matching_exc.stderr = VICTIM_FAILURE.to_string();
+        assert_eq!(
+            classify_victim_outcome(&run_matching_exc, VICTIM, Some(&sig)),
+            VictimOutcome::FailedMatching
+        );
     }
 }

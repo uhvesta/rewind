@@ -17,6 +17,7 @@ import java.lang.invoke.MethodType;
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
@@ -35,6 +36,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.channels.Channel;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.FileChannel;
@@ -729,10 +731,272 @@ public final class RewindHooks {
         }
     }
 
+    private static final MethodHandle DISPATCH_REFLECTIVE_FIELD_SET = findHookStatic(
+            "dispatchReflectiveFieldSet",
+            MethodType.methodType(Object.class, Field.class, MethodHandle.class, Object[].class));
+    private static final MethodHandle DISPATCH_FIELD_SET_ACCESSIBLE = findHookStatic(
+            "dispatchFieldSetAccessible",
+            MethodType.methodType(Object.class, Field.class, MethodHandle.class, Object[].class));
+    private static final MethodHandle DISPATCH_METHOD_INVOKE = findHookStatic(
+            "dispatchMethodInvoke",
+            MethodType.methodType(Object.class, Method.class, MethodHandle.class, Object[].class));
+    private static final MethodHandle DISPATCH_BYTE_BUFFER_ALIAS = findHookStatic(
+            "dispatchByteBufferAlias",
+            MethodType.methodType(Object.class, ByteBuffer.class, String.class, MethodHandle.class, Object[].class));
+
+    @SuppressWarnings("unused")
+    private static Object dispatchReflectiveFieldSet(
+            Field boundField, MethodHandle mhBoxed, Object[] args) throws Throwable {
+        Field field;
+        Object target;
+        if (boundField != null) {
+            field = boundField;
+            target = (args != null && args.length >= 1) ? args[0] : null;
+        } else {
+            field = (args != null && args.length >= 1 && args[0] instanceof Field) ? (Field) args[0] : null;
+            target = (args != null && args.length >= 2) ? args[1] : null;
+        }
+        boolean deferredRetire = onReflectiveFieldWriteBefore(field, target, "", 0);
+        Object res = mhBoxed.invokeExact(args);
+        onReflectiveFieldWriteAfter(deferredRetire, field);
+        return res;
+    }
+
+    @SuppressWarnings("unused")
+    private static Object dispatchFieldSetAccessible(
+            Field boundField, MethodHandle mhBoxed, Object[] args) throws Throwable {
+        Field field;
+        Object flagArg;
+        if (boundField != null) {
+            field = boundField;
+            flagArg = (args != null && args.length >= 1) ? args[0] : null;
+        } else {
+            field = (args != null && args.length >= 1 && args[0] instanceof Field) ? (Field) args[0] : null;
+            flagArg = (args != null && args.length >= 2) ? args[1] : null;
+        }
+        Object res = mhBoxed.invokeExact(args);
+        if (field != null && Boolean.TRUE.equals(flagArg)) {
+            onFieldSetAccessible(field, true);
+        }
+        return res;
+    }
+
+    @SuppressWarnings("unused")
+    private static Object dispatchMethodInvoke(
+            Method boundMethod, MethodHandle mhBoxed, Object[] args) throws Throwable {
+        Method m;
+        Object target;
+        Object[] invokeArgs;
+        if (boundMethod != null) {
+            m = boundMethod;
+            target = (args != null && args.length >= 1) ? args[0] : null;
+            invokeArgs = (args != null && args.length >= 2 && args[1] instanceof Object[])
+                    ? (Object[]) args[1]
+                    : null;
+        } else {
+            m = (args != null && args.length >= 1 && args[0] instanceof Method) ? (Method) args[0] : null;
+            target = (args != null && args.length >= 2) ? args[1] : null;
+            invokeArgs = (args != null && args.length >= 3 && args[2] instanceof Object[])
+                    ? (Object[]) args[2]
+                    : null;
+        }
+        if (shouldInterceptMethodInvoke(m)) {
+            return methodInvoke(m, target, invokeArgs);
+        }
+        boolean defer = onMethodInvokeBefore(m, target, invokeArgs, "", 0);
+        Object res = mhBoxed.invokeExact(args);
+        return onMethodInvokeAfter(defer, res, m, target, invokeArgs);
+    }
+
+    @SuppressWarnings("unused")
+    private static Object dispatchByteBufferAlias(
+            ByteBuffer boundBuf, String methodName, MethodHandle mhBoxed, Object[] args) throws Throwable {
+        ByteBuffer source;
+        int argOffset;
+        if (boundBuf != null) {
+            source = boundBuf;
+            argOffset = 0;
+        } else {
+            source = (args != null && args.length >= 1 && args[0] instanceof ByteBuffer)
+                    ? (ByteBuffer) args[0]
+                    : null;
+            argOffset = 1;
+        }
+        int argCount = args != null ? args.length - argOffset : 0;
+        int pos = 0;
+        if (source != null
+                && (("slice".equals(methodName) && argCount == 0) || "alignedSlice".equals(methodName))) {
+            pos = source.position();
+        }
+        Object res = mhBoxed.invokeExact(args);
+        if (source != null && res instanceof ByteBuffer) {
+            ByteBuffer derived = (ByteBuffer) res;
+            if ("duplicate".equals(methodName) || "asReadOnlyBuffer".equals(methodName)) {
+                RewindVarHandles.registerByteBufferDuplicateOrReadOnly(source, derived);
+            } else if ("slice".equals(methodName)) {
+                if (argCount == 2 && args[argOffset] instanceof Integer) {
+                    RewindVarHandles.registerByteBufferSlice(
+                            source, derived, ((Integer) args[argOffset]).intValue());
+                } else if (argCount == 0) {
+                    RewindVarHandles.registerByteBufferSlice(source, derived, pos);
+                }
+            } else if ("alignedSlice".equals(methodName)
+                    && argCount == 1 && args[argOffset] instanceof Integer) {
+                RewindVarHandles.registerByteBufferAlignedSlice(
+                        source, derived, pos, ((Integer) args[argOffset]).intValue());
+            }
+        }
+        return res;
+    }
+
+    private static MethodHandle wrapWithArrayDispatcher(MethodHandle mh, MethodHandle boundDispatcher) {
+        if (mh == null || boundDispatcher == null) {
+            return mh;
+        }
+        try {
+            MethodType origType = mh.type();
+            int n = origType.parameterCount();
+            MethodHandle mhBoxed = mh.asSpreader(Object[].class, n)
+                    .asType(MethodType.methodType(Object.class, Object[].class));
+            MethodHandle dispatcher = boundDispatcher.bindTo(mhBoxed);
+            MethodHandle wrapped = dispatcher.asCollector(Object[].class, n).asType(origType);
+            if (mh.isVarargsCollector() && n > 0 && origType.parameterType(n - 1).isArray()) {
+                wrapped = wrapped.asVarargsCollector(origType.parameterType(n - 1));
+            }
+            return wrapped;
+        } catch (Throwable t) {
+            return mh;
+        }
+    }
+
+    private static MethodHandle wrapReflectiveFieldSet(MethodHandle mh, Field boundField) {
+        if (DISPATCH_REFLECTIVE_FIELD_SET == null) {
+            return mh;
+        }
+        return wrapWithArrayDispatcher(mh, DISPATCH_REFLECTIVE_FIELD_SET.bindTo(boundField));
+    }
+
+    private static MethodHandle wrapFieldSetAccessible(MethodHandle mh, Field boundField) {
+        if (DISPATCH_FIELD_SET_ACCESSIBLE == null) {
+            return mh;
+        }
+        return wrapWithArrayDispatcher(mh, DISPATCH_FIELD_SET_ACCESSIBLE.bindTo(boundField));
+    }
+
+    private static MethodHandle wrapMethodInvoke(MethodHandle mh, Method boundMethod) {
+        if (DISPATCH_METHOD_INVOKE == null) {
+            return mh;
+        }
+        return wrapWithArrayDispatcher(mh, DISPATCH_METHOD_INVOKE.bindTo(boundMethod));
+    }
+
+    private static MethodHandle wrapByteBufferAlias(
+            MethodHandle mh, ByteBuffer boundBuf, String methodName) {
+        if (DISPATCH_BYTE_BUFFER_ALIAS == null) {
+            return mh;
+        }
+        MethodHandle bound = MethodHandles.insertArguments(
+                DISPATCH_BYTE_BUFFER_ALIAS, 0, boundBuf, methodName);
+        return wrapWithArrayDispatcher(mh, bound);
+    }
+
+    private static boolean isFieldReflectiveSetMethod(Method method) {
+        if (method == null || method.getDeclaringClass() != Field.class
+                || method.getReturnType() != void.class
+                || method.getParameterCount() != 2) {
+            return false;
+        }
+        Class<?>[] params = method.getParameterTypes();
+        return isFieldReflectiveSetSignature(method.getName(), params[0], params[1]);
+    }
+
+    private static boolean isFieldReflectiveSetMethod(String name, MethodType type) {
+        if (name == null || type == null || type.returnType() != void.class || type.parameterCount() != 2) {
+            return false;
+        }
+        return isFieldReflectiveSetSignature(name, type.parameterType(0), type.parameterType(1));
+    }
+
+    private static boolean isFieldReflectiveSetSignature(String name, Class<?> p0, Class<?> p1) {
+        if (p0 != Object.class || p1 == null || name == null) {
+            return false;
+        }
+        switch (name) {
+            case "set":
+                return p1 == Object.class;
+            case "setBoolean":
+                return p1 == boolean.class;
+            case "setByte":
+                return p1 == byte.class;
+            case "setChar":
+                return p1 == char.class;
+            case "setShort":
+                return p1 == short.class;
+            case "setInt":
+                return p1 == int.class;
+            case "setLong":
+                return p1 == long.class;
+            case "setFloat":
+                return p1 == float.class;
+            case "setDouble":
+                return p1 == double.class;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isSetAccessibleSingleType(MethodType type) {
+        return type != null
+                && type.returnType() == void.class
+                && type.parameterCount() == 1
+                && type.parameterType(0) == boolean.class;
+    }
+
+    private static boolean isMethodInvokeType(MethodType type) {
+        return type != null
+                && type.returnType() == Object.class
+                && type.parameterCount() == 2
+                && type.parameterType(0) == Object.class
+                && type.parameterType(1) == Object[].class;
+    }
+
+    private static boolean isByteBufferAliasMethod(String name, MethodType type) {
+        if (name == null || type == null || !ByteBuffer.class.isAssignableFrom(type.returnType())) {
+            return false;
+        }
+        int n = type.parameterCount();
+        if ("duplicate".equals(name) || "asReadOnlyBuffer".equals(name)) {
+            return n == 0;
+        }
+        if ("slice".equals(name)) {
+            return n == 0 || (n == 2 && type.parameterType(0) == int.class && type.parameterType(1) == int.class);
+        }
+        if ("alignedSlice".equals(name)) {
+            return n == 1 && type.parameterType(0) == int.class;
+        }
+        return false;
+    }
+
     static MethodHandle wrapCommonLookupFindVirtual(
             MethodHandles.Lookup lookup, Class<?> refc, String name, MethodType type, MethodHandle mh) {
-        if (refc == MethodHandles.Lookup.class && mh != null && name != null) {
+        if (mh == null || refc == null || name == null) {
+            return mh;
+        }
+        if (refc == MethodHandles.Lookup.class) {
             return redirectLookupMethod(lookup, name, type, null, mh);
+        }
+        if (refc == Field.class && isFieldReflectiveSetMethod(name, type)) {
+            return wrapReflectiveFieldSet(mh, null);
+        }
+        if ((refc == Field.class || refc == AccessibleObject.class)
+                && "setAccessible".equals(name) && isSetAccessibleSingleType(type)) {
+            return wrapFieldSetAccessible(mh, null);
+        }
+        if (refc == Method.class && "invoke".equals(name) && isMethodInvokeType(type)) {
+            return wrapMethodInvoke(mh, null);
+        }
+        if (ByteBuffer.class.isAssignableFrom(refc) && isByteBufferAliasMethod(name, type)) {
+            return wrapByteBufferAlias(mh, null, name);
         }
         return mh;
     }
@@ -775,8 +1039,26 @@ public final class RewindHooks {
 
     static MethodHandle wrapCommonLookupBind(
             MethodHandles.Lookup lookup, Object receiver, String name, MethodType type, MethodHandle mh) {
-        if (receiver instanceof MethodHandles.Lookup && mh != null && name != null) {
+        if (receiver == null || mh == null || name == null) {
+            return mh;
+        }
+        if (receiver instanceof MethodHandles.Lookup) {
             return redirectLookupMethod(lookup, name, type, (MethodHandles.Lookup) receiver, mh);
+        }
+        if (receiver instanceof Field) {
+            Field boundField = (Field) receiver;
+            if (isFieldReflectiveSetMethod(name, type)) {
+                return wrapReflectiveFieldSet(mh, boundField);
+            }
+            if ("setAccessible".equals(name) && isSetAccessibleSingleType(type)) {
+                return wrapFieldSetAccessible(mh, boundField);
+            }
+        }
+        if (receiver instanceof Method && "invoke".equals(name) && isMethodInvokeType(type)) {
+            return wrapMethodInvoke(mh, (Method) receiver);
+        }
+        if (receiver instanceof ByteBuffer && isByteBufferAliasMethod(name, type)) {
+            return wrapByteBufferAlias(mh, (ByteBuffer) receiver, name);
         }
         return mh;
     }
@@ -791,6 +1073,21 @@ public final class RewindHooks {
         MethodType type = MethodType.methodType(method.getReturnType(), method.getParameterTypes());
         if (decl == MethodHandles.Lookup.class) {
             return redirectLookupMethod(lookup, name, type, null, mh);
+        }
+        if (!Modifier.isStatic(method.getModifiers())) {
+            if (decl == Field.class && isFieldReflectiveSetMethod(method)) {
+                return wrapReflectiveFieldSet(mh, null);
+            }
+            if ((decl == Field.class || decl == AccessibleObject.class)
+                    && "setAccessible".equals(name) && isSetAccessibleSingleType(type)) {
+                return wrapFieldSetAccessible(mh, null);
+            }
+            if (decl == Method.class && "invoke".equals(name) && isMethodInvokeType(type)) {
+                return wrapMethodInvoke(mh, null);
+            }
+            if (ByteBuffer.class.isAssignableFrom(decl) && isByteBufferAliasMethod(name, type)) {
+                return wrapByteBufferAlias(mh, null, name);
+            }
         }
         return wrapCommonLookupFindStatic(lookup, decl, name, type, mh);
     }
@@ -6084,6 +6381,192 @@ public final class RewindHooks {
         auditFs("fs.delete", source, sourceFile, line);
         auditFs("fs.write", target, sourceFile, line);
         return Files.move(source, target, options);
+    }
+
+    private static final int MAX_METHOD_INVOKE_UNWRAP = 8;
+
+    private static boolean isMetaMethodInvoke(Method m) {
+        return m != null
+                && m.getDeclaringClass() == Method.class
+                && "invoke".equals(m.getName())
+                && m.getParameterCount() == 2;
+    }
+
+    public static boolean onMethodInvokeBefore(
+            Method method, Object target, Object[] args, String sourceFile, int line) {
+        if (method == null) {
+            return false;
+        }
+        Class<?> decl = method.getDeclaringClass();
+        if (decl != Field.class && decl != Method.class) {
+            return false;
+        }
+        int depth = 0;
+        while (isMetaMethodInvoke(method) && depth++ < MAX_METHOD_INVOKE_UNWRAP) {
+            if (!(target instanceof Method) || args == null || args.length != 2) {
+                return false;
+            }
+            if (args[1] != null && !(args[1] instanceof Object[])) {
+                return false;
+            }
+            method = (Method) target;
+            target = args[0];
+            args = (Object[]) args[1];
+        }
+        if (method.getDeclaringClass() == Field.class
+                && isFieldReflectiveSetMethod(method)
+                && target instanceof Field
+                && args != null
+                && args.length == 2) {
+            return onReflectiveFieldWriteBefore((Field) target, args[0], sourceFile, line);
+        }
+        return false;
+    }
+
+    public static Object onMethodInvokeAfter(
+            boolean deferredRetire, Object result, Method method, Object target, Object[] args) {
+        if (method == null) {
+            return result;
+        }
+        Class<?> decl = method.getDeclaringClass();
+        if (!deferredRetire
+                && decl != Field.class
+                && decl != AccessibleObject.class
+                && decl != Method.class
+                && decl != MethodHandles.Lookup.class
+                && decl != MethodHandles.class
+                && !ByteBuffer.class.isAssignableFrom(decl)) {
+            return result;
+        }
+        int depth = 0;
+        while (isMetaMethodInvoke(method) && depth++ < MAX_METHOD_INVOKE_UNWRAP) {
+            if (!(target instanceof Method) || args == null || args.length != 2) {
+                return result;
+            }
+            if (args[1] != null && !(args[1] instanceof Object[])) {
+                return result;
+            }
+            method = (Method) target;
+            target = args[0];
+            args = (Object[]) args[1];
+        }
+        decl = method.getDeclaringClass();
+        String name = method.getName();
+        if (decl == Field.class && isFieldReflectiveSetMethod(method) && target instanceof Field) {
+            onReflectiveFieldWriteAfter(deferredRetire, (Field) target);
+            return result;
+        }
+        if (deferredRetire && target instanceof Field) {
+            onReflectiveFieldWriteAfter(true, (Field) target);
+        }
+        if ((decl == Field.class || decl == AccessibleObject.class) && "setAccessible".equals(name)) {
+            if (method.getParameterCount() == 1 && target instanceof Field
+                    && args != null && args.length == 1 && Boolean.TRUE.equals(args[0])) {
+                onFieldSetAccessible((Field) target, true);
+            } else if (decl == AccessibleObject.class && method.getParameterCount() == 2
+                    && args != null && args.length == 2
+                    && args[0] instanceof AccessibleObject[] && Boolean.TRUE.equals(args[1])) {
+                for (AccessibleObject ao : (AccessibleObject[]) args[0]) {
+                    if (ao instanceof Field) {
+                        onFieldSetAccessible((Field) ao, true);
+                    }
+                }
+            }
+            return result;
+        }
+        if (decl == MethodHandles.Lookup.class && target instanceof MethodHandles.Lookup && args != null) {
+            MethodHandles.Lookup lookup = (MethodHandles.Lookup) target;
+            if ("findStaticSetter".equals(name) && args.length == 3
+                    && args[0] instanceof Class<?> && args[1] instanceof String && args[2] instanceof Class<?>
+                    && result instanceof MethodHandle) {
+                return onLookupFindStaticSetter(
+                        (MethodHandle) result, (Class<?>) args[0], (String) args[1], (Class<?>) args[2]);
+            }
+            if ("unreflectSetter".equals(name) && args.length == 1 && args[0] instanceof Field
+                    && result instanceof MethodHandle) {
+                Field f = (Field) args[0];
+                onFieldSetAccessible(f, true);
+                return onUnreflectSetter((MethodHandle) result, f);
+            }
+            if ("findSetter".equals(name) && args.length >= 2
+                    && args[0] instanceof Class<?> && args[1] instanceof String) {
+                onLookupFindSetter((Class<?>) args[0], (String) args[1]);
+                return result;
+            }
+            if ("findVirtual".equals(name) && args.length == 3
+                    && args[0] instanceof Class<?> && args[1] instanceof String && args[2] instanceof MethodType
+                    && result instanceof MethodHandle) {
+                return RewindVarHandleSupport.afterLookupFindVirtual(
+                        lookup, (Class<?>) args[0], (String) args[1], (MethodType) args[2], (MethodHandle) result);
+            }
+            if ("findStatic".equals(name) && args.length == 3
+                    && args[0] instanceof Class<?> && args[1] instanceof String && args[2] instanceof MethodType
+                    && result instanceof MethodHandle) {
+                return RewindVarHandleSupport.afterLookupFindStatic(
+                        lookup, (Class<?>) args[0], (String) args[1], (MethodType) args[2], (MethodHandle) result);
+            }
+            if ("bind".equals(name) && args.length == 3
+                    && args[1] instanceof String && args[2] instanceof MethodType
+                    && result instanceof MethodHandle) {
+                return RewindVarHandleSupport.afterLookupBind(
+                        lookup, args[0], (String) args[1], (MethodType) args[2], (MethodHandle) result);
+            }
+            if ("unreflect".equals(name) && args.length == 1 && args[0] instanceof Method
+                    && result instanceof MethodHandle) {
+                return RewindVarHandleSupport.afterLookupUnreflect(
+                        lookup, (Method) args[0], (MethodHandle) result);
+            }
+            if ("findVarHandle".equals(name) && args.length == 3
+                    && args[0] instanceof Class<?> && args[1] instanceof String && args[2] instanceof Class<?>) {
+                return RewindVarHandleSupport.afterLookupFindVarHandle(
+                        lookup, (Class<?>) args[0], (String) args[1], (Class<?>) args[2], result);
+            }
+            if ("findStaticVarHandle".equals(name) && args.length == 3
+                    && args[0] instanceof Class<?> && args[1] instanceof String && args[2] instanceof Class<?>) {
+                return RewindVarHandleSupport.afterLookupFindStaticVarHandle(
+                        lookup, (Class<?>) args[0], (String) args[1], (Class<?>) args[2], result);
+            }
+            if ("unreflectVarHandle".equals(name) && args.length == 1 && args[0] instanceof Field) {
+                return RewindVarHandleSupport.afterLookupUnreflectVarHandle(lookup, (Field) args[0], result);
+            }
+            return result;
+        }
+        if (decl == MethodHandles.class && args != null) {
+            if ("arrayElementVarHandle".equals(name) && args.length == 1) {
+                return RewindVarHandleSupport.afterArrayElementVarHandle(result);
+            }
+            if ("byteArrayViewVarHandle".equals(name) && args.length == 2
+                    && args[0] instanceof Class<?> && args[1] instanceof ByteOrder) {
+                return RewindVarHandleSupport.afterByteArrayViewVarHandle(
+                        (Class<?>) args[0], (ByteOrder) args[1], result);
+            }
+            if ("byteBufferViewVarHandle".equals(name) && args.length == 2
+                    && args[0] instanceof Class<?> && args[1] instanceof ByteOrder) {
+                return RewindVarHandleSupport.afterByteBufferViewVarHandle(
+                        (Class<?>) args[0], (ByteOrder) args[1], result);
+            }
+        }
+        if (ByteBuffer.class.isAssignableFrom(decl)
+                && target instanceof ByteBuffer
+                && result instanceof ByteBuffer) {
+            ByteBuffer source = (ByteBuffer) target;
+            ByteBuffer derived = (ByteBuffer) result;
+            if ("duplicate".equals(name) || "asReadOnlyBuffer".equals(name)) {
+                RewindVarHandles.registerByteBufferDuplicateOrReadOnly(source, derived);
+            } else if ("slice".equals(name)) {
+                if (method.getParameterCount() == 2 && args != null && args.length == 2
+                        && args[0] instanceof Integer) {
+                    RewindVarHandles.registerByteBufferSlice(source, derived, ((Integer) args[0]).intValue());
+                } else if (method.getParameterCount() == 0) {
+                    RewindVarHandles.registerByteBufferSlice(source, derived, source.position());
+                }
+            } else if ("alignedSlice".equals(name) && method.getParameterCount() == 1
+                    && args != null && args.length == 1 && args[0] instanceof Integer) {
+                RewindVarHandles.registerByteBufferAlignedSlice(
+                        source, derived, source.position(), ((Integer) args[0]).intValue());
+            }
+        }
+        return result;
     }
 
     public static boolean shouldInterceptMethodInvoke(Method method) {

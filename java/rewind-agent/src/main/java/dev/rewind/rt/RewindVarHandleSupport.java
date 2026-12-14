@@ -3,7 +3,10 @@ package dev.rewind.rt;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /**
  * Java 8 fallback of the VarHandle helpers of {@link RewindVarHandles}; overridden in Java 9+ (META-INF/versions/9).
@@ -100,5 +103,38 @@ final class RewindVarHandleSupport {
     static MethodHandle afterLookupUnreflect(
             MethodHandles.Lookup lookup, Method method, MethodHandle mh) {
         return RewindHooks.wrapCommonLookupUnreflect(lookup, method, mh);
+    }
+
+    static Object afterLookupFindVarHandle(
+            MethodHandles.Lookup lookup, Class<?> recv, String name, Class<?> type, Object vh) {
+        return vh;
+    }
+
+    static Object afterLookupFindStaticVarHandle(
+            MethodHandles.Lookup lookup, Class<?> recv, String name, Class<?> type, Object vh) {
+        return vh;
+    }
+
+    static Object afterLookupUnreflectVarHandle(
+            MethodHandles.Lookup lookup, Field field, Object vh) {
+        return vh;
+    }
+
+    static Object afterByteArrayViewVarHandle(
+            Class<?> viewArrayClass, ByteOrder byteOrder, Object vh) {
+        return vh;
+    }
+
+    static Object afterByteBufferViewVarHandle(
+            Class<?> viewArrayClass, ByteOrder byteOrder, Object vh) {
+        return vh;
+    }
+
+    static Object afterArrayElementVarHandle(Object vh) {
+        return vh;
+    }
+
+    static long byteBufferAlignedOffset(ByteBuffer source, int pos, int unitSize) {
+        return -1L;
     }
 }

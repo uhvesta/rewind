@@ -732,7 +732,14 @@ impl JvmWorker {
             args.push(format!("-Duser.country={country}"));
         }
         for jvm_arg in &self.jvm_args {
-            args.push(jvm_arg.clone());
+            if !self.work_dir.as_os_str().is_empty() {
+                args.push(crate::agent::resolve_jvm_argfile_token_against_base(
+                    jvm_arg,
+                    &self.work_dir,
+                ));
+            } else {
+                args.push(jvm_arg.clone());
+            }
         }
         if allow_argfile {
             args.extend(classpath_args_for_jdk(&effective_cp, run_dir, jdk_major)?);
@@ -1849,6 +1856,34 @@ mod tests {
         assert_eq!(
             cp_entries,
             vec![work_dir.join("libs/a.jar"), work_dir.join("classes")]
+        );
+    }
+
+    #[test]
+    fn q_rust_02_jvm_worker_resolves_non_rewind_argfile_and_tracks_content_in_fingerprint() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = crate::agent::tests::TestTempDir::new("worker-argfile");
+        let work_dir = dir.path().join("subproject");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let argfile = work_dir.join("options.args");
+        std::fs::write(&argfile, "-Xmx256m\n").unwrap();
+
+        let mut worker = sample_worker(vec!["@options.args"]);
+        worker.work_dir = work_dir.clone();
+
+        let req = sample_req();
+        let cmd = worker
+            .build_command(&req, dir.path(), &dir.path().join(".worker_config.json"))
+            .unwrap();
+        let expected_token = format!("@{}", argfile.display());
+        assert!(cmd.args.contains(&expected_token), "{:?}", cmd.args);
+
+        let fp1 = worker.launch_fingerprint(&req);
+        std::fs::write(&argfile, "-Xmx512m\n").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp1, fp2,
+            "mutating resolved @argfile contents must invalidate JvmWorker launch_fingerprint"
         );
     }
 }

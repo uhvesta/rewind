@@ -331,7 +331,7 @@ enum TreeWalkFilter {
 fn is_python_config_filename(path: &Path) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
-        .is_some_and(|n| matches!(n, "pytest.ini" | "setup.cfg" | "tox.ini"))
+        .is_some_and(|n| matches!(n, "pytest.ini" | ".pytest.ini" | "setup.cfg" | "tox.ini"))
 }
 
 fn should_collect_file(path: &Path, filter: TreeWalkFilter) -> bool {
@@ -339,6 +339,10 @@ fn should_collect_file(path: &Path, filter: TreeWalkFilter) -> bool {
         TreeWalkFilter::PythonProject => {
             path.extension().and_then(|s| s.to_str()) == Some("py")
                 || is_python_config_filename(path)
+                || path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n == "pyproject.toml")
         }
         TreeWalkFilter::PythonExtraRoot => {
             path.extension().and_then(|s| s.to_str()) == Some("py")
@@ -844,6 +848,7 @@ pub fn hash_python_inputs_with_workspace(
     collect_root_manifest_file(project_root, "pyproject.toml", &mut tree);
     collect_root_manifest_file(project_root, "uv.lock", &mut tree);
     collect_root_manifest_file(project_root, "pytest.ini", &mut tree);
+    collect_root_manifest_file(project_root, ".pytest.ini", &mut tree);
     collect_root_manifest_file(project_root, "setup.cfg", &mut tree);
     collect_root_manifest_file(project_root, "tox.ini", &mut tree);
 
@@ -1406,6 +1411,68 @@ pub fn hash_jvm_inputs_with_config(
         })
         .collect();
     let hashed_items = hashed_items?;
+
+    enum JvmArgfileHashState {
+        Hashed([u8; 32]),
+        Missing,
+        Unreadable,
+        NonFile,
+    }
+
+    let mut jvm_argfile_entries: Vec<(usize, String, JvmArgfileHashState)> = Vec::new();
+    for (idx, arg) in jvm_args.iter().enumerate() {
+        let Some(argfile_path) = crate::runner::non_rewind_argfile_path(arg) else {
+            continue;
+        };
+        let path_str = argfile_path.to_string_lossy().into_owned();
+        let state = match fs::symlink_metadata(argfile_path) {
+            Ok(lmeta) if lmeta.file_type().is_symlink() => {
+                let target_str = fs::read_link(argfile_path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+                match fs::metadata(argfile_path) {
+                    Ok(rm) if rm.is_file() => {
+                        symlink_entries.push((
+                            format!("jvmarg:{idx}:argfile:{path_str}"),
+                            format!("file:{target_str}"),
+                        ));
+                        match hash_file_sha256(argfile_path) {
+                            Ok(digest) => JvmArgfileHashState::Hashed(digest),
+                            Err(_) => {
+                                uncacheable = true;
+                                JvmArgfileHashState::Unreadable
+                            }
+                        }
+                    }
+                    _ => {
+                        symlink_entries.push((
+                            format!("jvmarg:{idx}:argfile:{path_str}"),
+                            format!("unresolved:{target_str}"),
+                        ));
+                        uncacheable = true;
+                        JvmArgfileHashState::Missing
+                    }
+                }
+            }
+            Ok(lmeta) if lmeta.is_file() => match hash_file_sha256(argfile_path) {
+                Ok(digest) => JvmArgfileHashState::Hashed(digest),
+                Err(_) => {
+                    uncacheable = true;
+                    JvmArgfileHashState::Unreadable
+                }
+            },
+            Ok(_) => {
+                uncacheable = true;
+                JvmArgfileHashState::NonFile
+            }
+            Err(_) => {
+                uncacheable = true;
+                JvmArgfileHashState::Missing
+            }
+        };
+        jvm_argfile_entries.push((idx, path_str, state));
+    }
+
     symlink_entries.sort();
     symlink_entries.dedup();
 
@@ -1426,6 +1493,23 @@ pub fn hash_jvm_inputs_with_config(
     for arg in jvm_args {
         hasher.update(b"jvmarg\0");
         hasher.update(arg.as_bytes());
+        hasher.update(b"\0");
+    }
+    for (idx, path_str, state) in jvm_argfile_entries {
+        hasher.update(b"jvmarg_argfile\0");
+        hasher.update((idx as u64).to_le_bytes());
+        hasher.update(b"\0");
+        hasher.update(path_str.as_bytes());
+        hasher.update(b"\0");
+        match state {
+            JvmArgfileHashState::Hashed(d) => {
+                hasher.update(b"1:");
+                hasher.update(d);
+            }
+            JvmArgfileHashState::Missing => hasher.update(b"0:missing"),
+            JvmArgfileHashState::Unreadable => hasher.update(b"0:unreadable"),
+            JvmArgfileHashState::NonFile => hasher.update(b"0:nonfile"),
+        }
         hasher.update(b"\0");
     }
     feed_perturbations(&mut hasher, perturbations);
@@ -2674,5 +2758,144 @@ mod tests {
             extracted_both,
             vec![proj.join("dir with spaces/test_space.py"), ext_test_b]
         );
+    }
+
+    #[test]
+    fn q_rust_01_hash_python_inputs_includes_dot_pytest_ini_and_nested_pyproject_toml() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(proj.join("tests/nested")).unwrap();
+        fs::create_dir_all(proj.join("subpkg")).unwrap();
+        fs::create_dir_all(proj.join(".venv/site-packages/pkg")).unwrap();
+        fs::write(proj.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        fs::write(proj.join("tests/test_a.py"), "def test_a(): assert True\n").unwrap();
+        fs::write(proj.join(".venv/site-packages/pkg/pyproject.toml"), "[project]\nname=\"ignored\"\n").unwrap();
+        fs::write(proj.join(".venv/site-packages/pkg/.pytest.ini"), "[pytest]\naddopts=-x\n").unwrap();
+
+        let cfg = PerturbationConfig::default();
+        let hash_proj = || {
+            hash_python_inputs_with_workspace(
+                &proj,
+                &[],
+                "3.12.0",
+                "tests/test_a.py",
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &cfg,
+            )
+            .unwrap()
+        };
+
+        let base = hash_proj();
+
+        // Excluded `.venv` config files must not affect hash.
+        fs::write(proj.join(".venv/site-packages/pkg/pyproject.toml"), "[project]\nname=\"changed\"\n").unwrap();
+        fs::write(proj.join(".venv/site-packages/pkg/.pytest.ini"), "[pytest]\naddopts=-q\n").unwrap();
+        assert_eq!(base, hash_proj());
+
+        // Root `.pytest.ini` creation and mutation must invalidate inputsHash.
+        fs::write(proj.join(".pytest.ini"), "[pytest]\naddopts = -q\n").unwrap();
+        let with_root_dot_ini = hash_proj();
+        assert_ne!(base, with_root_dot_ini);
+        fs::write(proj.join(".pytest.ini"), "[pytest]\naddopts = -v\n").unwrap();
+        let edited_root_dot_ini = hash_proj();
+        assert_ne!(with_root_dot_ini, edited_root_dot_ini);
+
+        // Nested `.pytest.ini` must invalidate inputsHash.
+        fs::write(proj.join("tests/nested/.pytest.ini"), "[pytest]\nmarkers = slow\n").unwrap();
+        let with_nested_dot_ini = hash_proj();
+        assert_ne!(edited_root_dot_ini, with_nested_dot_ini);
+        fs::write(proj.join("tests/nested/.pytest.ini"), "[pytest]\nmarkers = fast\n").unwrap();
+        let edited_nested_dot_ini = hash_proj();
+        assert_ne!(with_nested_dot_ini, edited_nested_dot_ini);
+
+        // Nested `pyproject.toml` inside primary `project_root` must invalidate inputsHash.
+        fs::write(proj.join("subpkg/pyproject.toml"), "[tool.pytest.ini_options]\naddopts = \"-ra\"\n").unwrap();
+        let with_nested_pyproject = hash_proj();
+        assert_ne!(edited_nested_dot_ini, with_nested_pyproject);
+        fs::write(proj.join("subpkg/pyproject.toml"), "[tool.pytest.ini_options]\naddopts = \"-x\"\n").unwrap();
+        let edited_nested_pyproject = hash_proj();
+        assert_ne!(with_nested_pyproject, edited_nested_pyproject);
+    }
+
+    #[test]
+    fn q_rust_02_hash_jvm_inputs_hashes_non_rewind_argfile_and_marks_missing_uncacheable() {
+        let dir = tempdir().unwrap();
+        let agent = dir.path().join("agent.jar");
+        let classes = dir.path().join("classes");
+        fs::create_dir_all(&classes).unwrap();
+        fs::write(&agent, b"PK\x03\x04agent").unwrap();
+        fs::write(classes.join("App.class"), b"\xCA\xFE\xBA\xBE").unwrap();
+
+        let argfile = dir.path().join("options.args");
+        fs::write(&argfile, "-Xmx256m\n-Dmode=alpha\n").unwrap();
+        let jvm_args = vec![format!("@{}", argfile.display())];
+
+        let hash_with = |args: &[String]| {
+            hash_jvm_inputs_with_config(
+                &agent,
+                std::slice::from_ref(&classes),
+                "21.0.5",
+                "App#test",
+                1000,
+                30_000,
+                args,
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+            )
+            .unwrap()
+        };
+
+        let h1 = hash_with(&jvm_args);
+        assert!(!is_uncacheable_inputs_hash(&h1));
+
+        // Mutating argfile contents changes inputsHash.
+        fs::write(&argfile, "-Xmx512m\n-Dmode=beta\n").unwrap();
+        let h2 = hash_with(&jvm_args);
+        assert!(!is_uncacheable_inputs_hash(&h2));
+        assert_ne!(h1, h2);
+
+        // Missing argfile marks inputsHash uncacheable.
+        let missing_args = vec![format!("@{}", dir.path().join("missing.args").display())];
+        let h_missing = hash_with(&missing_args);
+        assert!(is_uncacheable_inputs_hash(&h_missing));
+
+        // Directory passed as @argfile marks inputsHash uncacheable.
+        let dir_args = vec![format!("@{}", classes.display())];
+        let h_dir = hash_with(&dir_args);
+        assert!(is_uncacheable_inputs_hash(&h_dir));
+
+        // Broken symlink @argfile marks inputsHash uncacheable; valid symlink hashes target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_path = dir.path().join("linked.args");
+            symlink(&argfile, &link_path).unwrap();
+            let link_args = vec![format!("@{}", link_path.display())];
+            let h_link_1 = hash_with(&link_args);
+            assert!(!is_uncacheable_inputs_hash(&h_link_1));
+            fs::write(&argfile, "-Xmx1g\n").unwrap();
+            let h_link_2 = hash_with(&link_args);
+            assert_ne!(h_link_1, h_link_2);
+
+            let broken_link = dir.path().join("broken.args");
+            symlink(dir.path().join("nonexistent.args"), &broken_link).unwrap();
+            let h_broken = hash_with(&[format!("@{}", broken_link.display())]);
+            assert!(is_uncacheable_inputs_hash(&h_broken));
+        }
+
+        // Ephemeral @rewind-*.args token is ignored by non-rewind argfile hashing.
+        let rewind_arg = vec![format!(
+            "@{}",
+            dir.path().join("rewind-123-0-abcd000011112222.args").display()
+        )];
+        let h_rewind = hash_with(&rewind_arg);
+        assert!(!is_uncacheable_inputs_hash(&h_rewind));
     }
 }

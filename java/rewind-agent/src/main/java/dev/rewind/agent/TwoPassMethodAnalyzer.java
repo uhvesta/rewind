@@ -1994,6 +1994,18 @@ public final class TwoPassMethodAnalyzer {
         if ("java/lang/reflect/Field".equals(owner) && name.startsWith("set")) {
             return true;
         }
+        if ("java/lang/reflect/Method".equals(owner) && "invoke".equals(name)) {
+            return true;
+        }
+        if ("java/lang/invoke/MethodHandles".equals(owner)
+                && ("byteArrayViewVarHandle".equals(name) || "byteBufferViewVarHandle".equals(name))) {
+            return true;
+        }
+        if (("java/nio/ByteBuffer".equals(owner) || "java/nio/MappedByteBuffer".equals(owner))
+                && ("duplicate".equals(name) || "slice".equals(name)
+                        || "asReadOnlyBuffer".equals(name) || "alignedSlice".equals(name))) {
+            return true;
+        }
         if ("java/lang/invoke/MethodHandles$Lookup".equals(owner)
                 && (name.startsWith("find") || name.startsWith("unreflect"))) {
             return true;

@@ -335,7 +335,10 @@ def _is_unsupported_coroutine_call_failure(
 _UNSUPPORTED_UNITTEST_PREFIX = "Synchronous unittest.TestCase method"
 _UNSUPPORTED_ISOLATED_UNITTEST_PREFIX = "unittest.IsolatedAsyncioTestCase method"
 _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX = "Synchronous unittest lifecycle method"
+_UNSUPPORTED_PYTEST_LIFECYCLE_PREFIX = "Synchronous pytest lifecycle hook"
 _UNCONSUMED_PYTEST_RETURN_PREFIX = "Unconsumed pytest test return"
+_MODULE_SETUP_HOOK_PRECEDENCE = ("setUpModule", "setup_module")
+_MODULE_TEARDOWN_HOOK_PRECEDENCE = ("tearDownModule", "teardown_module")
 _STDLIB_TESTCASE_CALL_SETUP = unittest.TestCase._callSetUp
 _STDLIB_TESTCASE_CALL_METHOD = unittest.TestCase._callTestMethod
 _STDLIB_TESTCASE_CALL_TEARDOWN = unittest.TestCase._callTearDown
@@ -376,6 +379,19 @@ _UNITTEST_HARNESS_SINK: contextvars.ContextVar[list[tuple[str, str]] | None] = (
 _UNITTEST_GUARD_TRACKER: contextvars.ContextVar[_UnittestExecutionTracker | None] = (
     contextvars.ContextVar("_UNITTEST_GUARD_TRACKER", default=None)
 )
+_SUPPRESSED_UNITTEST_MODULE_HOOKS: contextvars.ContextVar[frozenset[int]] = (
+    contextvars.ContextVar("_SUPPRESSED_UNITTEST_MODULE_HOOKS", default=frozenset())
+)
+
+
+@contextlib.contextmanager
+def _suppress_unittest_module_hooks(mod: Any) -> Iterator[None]:
+    cur = _SUPPRESSED_UNITTEST_MODULE_HOOKS.get()
+    token = _SUPPRESSED_UNITTEST_MODULE_HOOKS.set(cur | {id(mod)})
+    try:
+        yield
+    finally:
+        _SUPPRESSED_UNITTEST_MODULE_HOOKS.reset(token)
 
 
 class _PytestHarnessFailureError(RuntimeError):
@@ -392,8 +408,16 @@ class _UnconsumedPytestReturnError(_PytestHarnessFailureError):
     """Raised when a pytest test is a generator/asyncgen or returns an unconsumed value."""
 
 
-class _UnsupportedUnittestLifecycleError(_PytestHarnessFailureError):
+class _UnsupportedLifecycleError(_PytestHarnessFailureError):
+    """Raised when a synchronous unittest or pytest lifecycle hook is async/generator or returns unconsumed."""
+
+
+class _UnsupportedUnittestLifecycleError(_UnsupportedLifecycleError):
     """Raised when a synchronous unittest lifecycle method is async/generator or returns unconsumed."""
+
+
+class _UnsupportedPytestLifecycleError(_UnsupportedLifecycleError):
+    """Raised when a synchronous pytest xUnit lifecycle hook is async/generator or returns unconsumed."""
 
 
 class _UnsupportedUnittestMethodError(RuntimeError):
@@ -537,6 +561,13 @@ def _has_unsupported_unittest_msg(text: str) -> bool:
     )
 
 
+def _has_unsupported_lifecycle_msg(text: str) -> bool:
+    return (
+        _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX in text
+        or _UNSUPPORTED_PYTEST_LIFECYCLE_PREFIX in text
+    )
+
+
 def _record_guarded_unittest_rejection(test_id: str, msg: str) -> None:
     sink = _UNITTEST_GUARD_SINK.get()
     if sink is not None:
@@ -596,27 +627,108 @@ def _call_validated_suite_lifecycle(
     invoke_fn: Callable[[], Any],
     *,
     method_label: str,
+    runner_label: str = "unittest",
+    prefix: str = _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX,
+    exc_cls: type[_UnsupportedLifecycleError] = _UnsupportedUnittestLifecycleError,
 ) -> Any:
     callable_kind = _is_unsupported_sync_unittest_callable(fn)
     if callable_kind is not None:
         msg = (
-            f"{_UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX} {owner_label}.{method_label} is a "
-            f"{callable_kind} and cannot be driven synchronously by unittest"
+            f"{prefix} {owner_label}.{method_label} is a "
+            f"{callable_kind} and cannot be driven synchronously by {runner_label}"
         )
-        err = _UnsupportedUnittestLifecycleError(msg)
+        err = exc_cls(msg)
         _record_guarded_unittest_harness(owner_label, msg)
         raise err
     res = invoke_fn()
     ret_kind = _is_unsupported_sync_unittest_return(res)
     if ret_kind is not None:
         msg = (
-            f"{_UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX} {owner_label}.{method_label} returned an "
-            f"unconsumed {ret_kind} that unittest discards"
+            f"{prefix} {owner_label}.{method_label} returned an "
+            f"unconsumed {ret_kind} that {runner_label} discards"
         )
-        err = _UnsupportedUnittestLifecycleError(msg)
+        err = exc_cls(msg)
         _record_guarded_unittest_harness(owner_label, msg)
         raise err
     return res
+
+
+def _call_validated_xunit_hook(
+    owner_label: str,
+    fn: Any,
+    invoke_fn: Callable[[], Any],
+    *,
+    method_label: str,
+) -> Any:
+    is_ut = method_label in ("setUpModule", "tearDownModule", "setUpClass", "tearDownClass")
+    return _call_validated_suite_lifecycle(
+        owner_label,
+        fn,
+        invoke_fn,
+        method_label=method_label,
+        runner_label="unittest" if is_ut else "pytest",
+        prefix=(
+            _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX
+            if is_ut
+            else _UNSUPPORTED_PYTEST_LIFECYCLE_PREFIX
+        ),
+        exc_cls=(
+            _UnsupportedUnittestLifecycleError if is_ut else _UnsupportedPytestLifecycleError
+        ),
+    )
+
+
+def _call_xunit_hook_raw(hook: Any, arg: Any) -> Any:
+    code = getattr(hook, "__code__", None)
+    if code is not None:
+        arg_count = code.co_argcount
+        if inspect.ismethod(hook):
+            arg_count -= 1
+        return hook(arg) if arg_count else hook()
+    try:
+        params = inspect.signature(hook).parameters.values()
+        accepts_pos = any(
+            p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+            for p in params
+        )
+    except (TypeError, ValueError):
+        accepts_pos = False
+    return hook(arg) if accepts_pos else hook()
+
+
+def _wrap_xunit_lifecycle_fixture(
+    setup_step: Callable[[Any], None] | None,
+    teardown_step: Callable[[Any], None] | None,
+    *,
+    skip_if: Callable[[Any], bool] | None = None,
+) -> Callable[[Any], Any]:
+    def _guarded(request: Any) -> Any:
+        if skip_if is not None and skip_if(request):
+            yield
+            return
+        if setup_step is not None:
+            setup_step(request)
+        yield
+        if teardown_step is not None:
+            teardown_step(request)
+
+    setattr(_guarded, "_rewind_guarded_suite_fixture", True)
+    return _guarded
+
+
+def _first_non_fixture_hook(
+    obj: Any, names: tuple[str, ...], fixtures_mod: Any
+) -> tuple[str | None, Any]:
+    for name in names:
+        meth = getattr(obj, name, None)
+        if meth is not None and fixtures_mod.getfixturemarker(meth) is None:
+            return name, meth
+    return None, None
 
 
 def _guarded_call_setup(test_self: unittest.TestCase) -> Any:
@@ -1058,6 +1170,8 @@ def _guarded_handle_module_fixture(
         module = sys.modules[current_module]
     except KeyError:
         return None
+    if id(module) in _SUPPRESSED_UNITTEST_MODULE_HOOKS.get():
+        return None
     set_up_module = getattr(module, "setUpModule", None)
     if set_up_module is not None:
         unittest.suite._call_if_exists(result, "_setupStdout")
@@ -1105,9 +1219,12 @@ def _guarded_handle_module_teardown(
     except KeyError:
         return None
 
+    suppress_hooks = id(module) in _SUPPRESSED_UNITTEST_MODULE_HOOKS.get()
     unittest.suite._call_if_exists(result, "_setupStdout")
     try:
-        tear_down_module = getattr(module, "tearDownModule", None)
+        tear_down_module = (
+            None if suppress_hooks else getattr(module, "tearDownModule", None)
+        )
         if tear_down_module is not None:
             try:
                 _call_validated_suite_lifecycle(
@@ -1450,6 +1567,62 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
 
         def pytest_collection_finish(self, session: Any) -> None:
             self.selected = len(session.items)
+            self._guard_package_setup_hooks(session)
+
+        def _guard_package_setup_hooks(self, session: Any) -> None:
+            from _pytest import fixtures as _pytest_fixtures
+            from _pytest import python as _pytest_python
+
+            package_cls = getattr(_pytest_python, "Package", None)
+            importtestmodule = getattr(_pytest_python, "importtestmodule", None)
+            if package_cls is None or importtestmodule is None:
+                return
+            seen: set[int] = set()
+            for item in getattr(session, "items", ()):
+                listchain = getattr(item, "listchain", None)
+                if listchain is None:
+                    continue
+                for col in listchain():
+                    if (
+                        isinstance(col, package_cls)
+                        and id(col) not in seen
+                        and type(col).setup is package_cls.setup
+                    ):
+                        seen.add(id(col))
+                        orig_setup = getattr(col, "setup", None)
+                        if orig_setup is None or getattr(
+                            orig_setup, "_rewind_guarded_package_setup", False
+                        ):
+                            continue
+
+                        def _guarded_package_setup(pkg: Any = col) -> None:
+                            init_mod = importtestmodule(pkg.path / "__init__.py", pkg.config)
+                            mod_label = getattr(init_mod, "__name__", None) or str(init_mod)
+                            setup_name, setup_hook = _first_non_fixture_hook(
+                                init_mod, _MODULE_SETUP_HOOK_PRECEDENCE, _pytest_fixtures
+                            )
+                            if setup_hook is not None and setup_name is not None:
+                                _call_validated_xunit_hook(
+                                    mod_label,
+                                    setup_hook,
+                                    lambda: _call_xunit_hook_raw(setup_hook, init_mod),
+                                    method_label=setup_name,
+                                )
+                            td_name, td_hook = _first_non_fixture_hook(
+                                init_mod, _MODULE_TEARDOWN_HOOK_PRECEDENCE, _pytest_fixtures
+                            )
+                            if td_hook is not None and td_name is not None:
+                                pkg.addfinalizer(
+                                    lambda m=init_mod, h=td_hook, n=td_name, lbl=mod_label: _call_validated_xunit_hook(
+                                        lbl,
+                                        h,
+                                        lambda: _call_xunit_hook_raw(h, m),
+                                        method_label=n,
+                                    )
+                                )
+
+                        setattr(_guarded_package_setup, "_rewind_guarded_package_setup", True)
+                        col.setup = _guarded_package_setup
 
         def pytest_collectreport(self, report: Any) -> None:
             if not getattr(report, "failed", False):
@@ -1594,8 +1767,8 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 getattr(report, "longreprtext", "") or getattr(report, "longrepr", "") or ""
             )
             if report.when in ("setup", "call", "teardown") and (
-                _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX in wasxfail_msg
-                or _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX in longrepr_msg
+                _has_unsupported_lifecycle_msg(wasxfail_msg)
+                or _has_unsupported_lifecycle_msg(longrepr_msg)
             ):
                 self._harness_unittest_reports.add(id(report))
                 detail = wasxfail_msg or longrepr_msg.strip().splitlines()[-1]
@@ -1715,73 +1888,191 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
 
                     setattr(_guarded_class_fixture, "_rewind_guarded_suite_fixture", True)
                     fixturedef.func = _guarded_class_fixture
+            elif argname.startswith("_unittest_setup_method_fixture_"):
+                cls = getattr(request, "cls", None)
+                if cls is not None and isinstance(cls, type) and issubclass(cls, unittest.TestCase):
+                    setup_fn = getattr(cls, "setup_method", None)
+                    teardown_fn = getattr(cls, "teardown_method", None)
+                    if setup_fn is None and teardown_fn is None:
+                        return
+
+                    def _guarded_unittest_method_fixture(request: Any) -> Any:
+                        inst = request.instance
+                        if getattr(inst, "__unittest_skip__", False):
+                            reason = getattr(inst, "__unittest_skip_why__", "")
+                            raise pytest.skip.Exception(reason, _use_item_location=True)
+                        owner_label = unittest.util.strclass(type(inst))
+                        if setup_fn is not None:
+                            _call_validated_xunit_hook(
+                                owner_label,
+                                setup_fn,
+                                lambda: setup_fn(inst, request.function),
+                                method_label="setup_method",
+                            )
+                        yield
+                        if teardown_fn is not None:
+                            _call_validated_xunit_hook(
+                                owner_label,
+                                teardown_fn,
+                                lambda: teardown_fn(inst, request.function),
+                                method_label="teardown_method",
+                            )
+
+                    setattr(_guarded_unittest_method_fixture, "_rewind_guarded_suite_fixture", True)
+                    fixturedef.func = _guarded_unittest_method_fixture
             elif argname.startswith("_xunit_setup_module_fixture_"):
                 mod = getattr(request, "module", None)
                 if mod is None:
                     return
                 from _pytest import fixtures as _pytest_fixtures
+
+                setup_name, setup_hook = _first_non_fixture_hook(
+                    mod, _MODULE_SETUP_HOOK_PRECEDENCE, _pytest_fixtures
+                )
+                teardown_name, teardown_hook = _first_non_fixture_hook(
+                    mod, _MODULE_TEARDOWN_HOOK_PRECEDENCE, _pytest_fixtures
+                )
+                if setup_hook is None and teardown_hook is None:
+                    return
+
+                def _invoke_mod_hook(
+                    req: Any, hook_name: str, hook_fn: Any
+                ) -> None:
+                    module_obj = req.module
+                    mod_label = getattr(module_obj, "__name__", None) or str(module_obj)
+                    _call_validated_xunit_hook(
+                        mod_label,
+                        hook_fn,
+                        lambda: _call_xunit_hook_raw(hook_fn, module_obj),
+                        method_label=hook_name,
+                    )
+
+                fixturedef.func = _wrap_xunit_lifecycle_fixture(
+                    (
+                        lambda req, n=setup_name, h=setup_hook: _invoke_mod_hook(req, n, h)
+                    )
+                    if setup_hook is not None and setup_name is not None
+                    else None,
+                    (
+                        lambda req, n=teardown_name, h=teardown_hook: _invoke_mod_hook(req, n, h)
+                    )
+                    if teardown_hook is not None and teardown_name is not None
+                    else None,
+                )
+            elif argname.startswith("_xunit_setup_function_fixture_"):
+                mod = getattr(request, "module", None)
+                if mod is None:
+                    return
+                from _pytest import fixtures as _pytest_fixtures
+
+                _, setup_fn = _first_non_fixture_hook(
+                    mod, ("setup_function",), _pytest_fixtures
+                )
+                _, teardown_fn = _first_non_fixture_hook(
+                    mod, ("teardown_function",), _pytest_fixtures
+                )
+                if setup_fn is None and teardown_fn is None:
+                    return
+
+                def _invoke_fn_hook(
+                    req: Any, hook_name: str, hook_fn: Any
+                ) -> None:
+                    module_obj = req.module
+                    mod_label = getattr(module_obj, "__name__", None) or str(module_obj)
+                    function_obj = req.function
+                    _call_validated_xunit_hook(
+                        mod_label,
+                        hook_fn,
+                        lambda: _call_xunit_hook_raw(hook_fn, function_obj),
+                        method_label=hook_name,
+                    )
+
+                fixturedef.func = _wrap_xunit_lifecycle_fixture(
+                    (lambda req, h=setup_fn: _invoke_fn_hook(req, "setup_function", h))
+                    if setup_fn is not None
+                    else None,
+                    (lambda req, h=teardown_fn: _invoke_fn_hook(req, "teardown_function", h))
+                    if teardown_fn is not None
+                    else None,
+                    skip_if=lambda req: req.instance is not None,
+                )
+            elif argname.startswith("_xunit_setup_class_fixture_"):
+                cls = getattr(request, "cls", None)
+                if cls is None:
+                    return
+                from _pytest import fixtures as _pytest_fixtures
                 from _pytest import python as _pytest_python
 
-                def _first_non_fixture(name: str) -> Any:
-                    meth = getattr(mod, name, None)
-                    if meth is not None and _pytest_fixtures.getfixturemarker(meth) is None:
-                        return meth
-                    return None
-
-                ut_setup = _first_non_fixture("setUpModule")
-                ut_teardown = _first_non_fixture("tearDownModule")
-                if ut_setup is None and ut_teardown is None:
+                _, setup_attr = _first_non_fixture_hook(
+                    cls, ("setup_class",), _pytest_fixtures
+                )
+                _, teardown_attr = _first_non_fixture_hook(
+                    cls, ("teardown_class",), _pytest_fixtures
+                )
+                if setup_attr is None and teardown_attr is None:
                     return
-                pt_setup = None if ut_setup is not None else _first_non_fixture("setup_module")
-                pt_teardown = None if ut_teardown is not None else _first_non_fixture("teardown_module")
 
-                def _call_mod_hook_raw(hook: Any, module_obj: Any) -> Any:
-                    code = getattr(hook, "__code__", None)
-                    if code is not None:
-                        arg_count = code.co_argcount
-                        if inspect.ismethod(hook):
-                            arg_count -= 1
-                        return hook(module_obj) if arg_count else hook()
-                    try:
-                        params = inspect.signature(hook).parameters.values()
-                        accepts_pos = any(
-                            p.kind
-                            in (
-                                inspect.Parameter.POSITIONAL_ONLY,
-                                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                                inspect.Parameter.VAR_POSITIONAL,
-                            )
-                            for p in params
-                        )
-                    except (TypeError, ValueError):
-                        accepts_pos = False
-                    return hook(module_obj) if accepts_pos else hook()
+                def _invoke_cls_hook(
+                    req: Any, hook_name: str, attr_val: Any
+                ) -> None:
+                    eff_cls = req.cls
+                    cls_label = getattr(eff_cls, "__qualname__", None) or str(eff_cls)
+                    hook_func = _pytest_python.getimfunc(attr_val)
+                    _call_validated_xunit_hook(
+                        cls_label,
+                        hook_func,
+                        lambda: _call_xunit_hook_raw(hook_func, eff_cls),
+                        method_label=hook_name,
+                    )
 
-                def _guarded_module_fixture(request: Any) -> Any:
-                    module_obj = request.module
-                    mod_label = getattr(module_obj, "__name__", None) or str(module_obj)
-                    if ut_setup is not None:
-                        _call_validated_suite_lifecycle(
-                            mod_label,
-                            ut_setup,
-                            lambda: _call_mod_hook_raw(ut_setup, module_obj),
-                            method_label="setUpModule",
-                        )
-                    elif pt_setup is not None:
-                        _pytest_python._call_with_optional_argument(pt_setup, module_obj)
-                    yield
-                    if ut_teardown is not None:
-                        _call_validated_suite_lifecycle(
-                            mod_label,
-                            ut_teardown,
-                            lambda: _call_mod_hook_raw(ut_teardown, module_obj),
-                            method_label="tearDownModule",
-                        )
-                    elif pt_teardown is not None:
-                        _pytest_python._call_with_optional_argument(pt_teardown, module_obj)
+                fixturedef.func = _wrap_xunit_lifecycle_fixture(
+                    (lambda req, a=setup_attr: _invoke_cls_hook(req, "setup_class", a))
+                    if setup_attr is not None
+                    else None,
+                    (lambda req, a=teardown_attr: _invoke_cls_hook(req, "teardown_class", a))
+                    if teardown_attr is not None
+                    else None,
+                )
+            elif argname.startswith("_xunit_setup_method_fixture_"):
+                cls = getattr(request, "cls", None)
+                if cls is None:
+                    inst = getattr(request, "instance", None)
+                    cls = type(inst) if inst is not None else None
+                if cls is None:
+                    return
+                from _pytest import fixtures as _pytest_fixtures
 
-                setattr(_guarded_module_fixture, "_rewind_guarded_suite_fixture", True)
-                fixturedef.func = _guarded_module_fixture
+                _, setup_attr = _first_non_fixture_hook(
+                    cls, ("setup_method",), _pytest_fixtures
+                )
+                _, teardown_attr = _first_non_fixture_hook(
+                    cls, ("teardown_method",), _pytest_fixtures
+                )
+                if setup_attr is None and teardown_attr is None:
+                    return
+
+                def _invoke_method_hook(req: Any, hook_name: str) -> None:
+                    instance = req.instance
+                    target_owner = instance if instance is not None else req.cls
+                    method_obj = req.function
+                    owner_cls = type(instance) if instance is not None else req.cls
+                    owner_label = getattr(owner_cls, "__qualname__", None) or str(target_owner)
+                    hook_func = getattr(target_owner, hook_name)
+                    _call_validated_xunit_hook(
+                        owner_label,
+                        hook_func,
+                        lambda: _call_xunit_hook_raw(hook_func, method_obj),
+                        method_label=hook_name,
+                    )
+
+                fixturedef.func = _wrap_xunit_lifecycle_fixture(
+                    (lambda req: _invoke_method_hook(req, "setup_method"))
+                    if setup_attr is not None
+                    else None,
+                    (lambda req: _invoke_method_hook(req, "teardown_method"))
+                    if teardown_attr is not None
+                    else None,
+                )
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_makereport(self, item: Any, call: Any) -> Any:
@@ -1827,9 +2118,9 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 return
             if getattr(rep, "when", None) in ("setup", "call", "teardown") and (
                 len(self._harness_rejected) > self._seen_harness_rejected
-                or isinstance(exc_val, _UnsupportedUnittestLifecycleError)
-                or _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX in wasxfail_msg
-                or _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX in longrepr_msg
+                or isinstance(exc_val, _UnsupportedLifecycleError)
+                or _has_unsupported_lifecycle_msg(wasxfail_msg)
+                or _has_unsupported_lifecycle_msg(longrepr_msg)
             ):
                 self._harness_unittest_reports.add(id(rep))
                 if len(self._harness_rejected) > self._seen_harness_rejected:
@@ -1839,7 +2130,7 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 else:
                     detail = (
                         str(exc_val)
-                        if isinstance(exc_val, _UnsupportedUnittestLifecycleError)
+                        if isinstance(exc_val, _UnsupportedLifecycleError)
                         else (wasxfail_msg or longrepr_msg.strip().splitlines()[-1])
                     )
                 testcase = getattr(item, "instance", None)
@@ -2447,10 +2738,8 @@ def _run_unittest_target(
         _finalize_unittest_result(result, target)
 
     if apply_module_hooks and loaded_module is not None:
-        has_mod_hooks = callable(getattr(loaded_module, "setup_module", None)) or callable(
-            getattr(loaded_module, "teardown_module", None)
-        )
-        if has_mod_hooks:
+        setup_attr, teardown_attr = _resolve_module_lifecycle_attrs(loaded_module)
+        if setup_attr == "setup_module" or teardown_attr == "teardown_module":
             _run_in_module_and_class_scope(loaded_module, _exec_suite)
             return
     _exec_suite()
@@ -2754,23 +3043,55 @@ def _run_without_pytest_item(item_fn: Callable[[], Any], target: str) -> Any:
     return _check_without_pytest_return(ret, target)
 
 
+def _resolve_module_lifecycle_attr(mod: Any, names: tuple[str, ...]) -> str | None:
+    for name in names:
+        if callable(getattr(mod, name, None)):
+            return name
+    return None
+
+
+def _resolve_module_lifecycle_attrs(mod: Any) -> tuple[str | None, str | None]:
+    return (
+        _resolve_module_lifecycle_attr(mod, _MODULE_SETUP_HOOK_PRECEDENCE),
+        _resolve_module_lifecycle_attr(mod, _MODULE_TEARDOWN_HOOK_PRECEDENCE),
+    )
+
+
+def _call_module_lifecycle_hook(mod: Any, attr_name: str | None) -> None:
+    if attr_name is None:
+        return
+    if attr_name in ("setUpModule", "tearDownModule"):
+        hook = getattr(mod, attr_name)
+        mod_label = getattr(mod, "__name__", None) or str(mod)
+        _call_validated_suite_lifecycle(
+            mod_label,
+            hook,
+            lambda: _invoke_lifecycle_hook_raw(mod, attr_name, mod),
+            method_label=attr_name,
+        )
+        return
+    _call_lifecycle_hook(mod, attr_name, mod)
+
+
 def _run_in_module_and_class_scope(
     mod: Any,
     fn: Callable[[], Any],
     *,
     cls: Any = None,
 ) -> Any:
-    _call_lifecycle_hook(mod, "setup_module", mod)
+    setup_attr, teardown_attr = _resolve_module_lifecycle_attrs(mod)
+    _call_module_lifecycle_hook(mod, setup_attr)
     try:
-        if cls is not None:
-            _call_lifecycle_hook(cls, "setup_class", cls)
-            try:
-                return fn()
-            finally:
-                _call_lifecycle_hook(cls, "teardown_class", cls)
-        return fn()
+        with _suppress_unittest_module_hooks(mod):
+            if cls is not None:
+                _call_lifecycle_hook(cls, "setup_class", cls)
+                try:
+                    return fn()
+                finally:
+                    _call_lifecycle_hook(cls, "teardown_class", cls)
+            return fn()
     finally:
-        _call_lifecycle_hook(mod, "teardown_module", mod)
+        _call_module_lifecycle_hook(mod, teardown_attr)
 
 
 def _collect_without_pytest_class_methods(
@@ -3012,8 +3333,9 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
                     include_paths,
                 )
 
-            has_mod_hooks = callable(getattr(mod, "setup_module", None)) or callable(
-                getattr(mod, "teardown_module", None)
+            setup_attr, teardown_attr = _resolve_module_lifecycle_attrs(mod)
+            has_mod_hooks = (
+                setup_attr == "setup_module" or teardown_attr == "teardown_module"
             )
             if pytest_entries or (unittest_count > 0 and has_mod_hooks):
                 def run_module_items() -> Any:

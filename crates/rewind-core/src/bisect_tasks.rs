@@ -4,9 +4,9 @@ use crate::build_snapshot::{
 };
 use crate::gradle::{
     apply_snapshot_command_spec, auto_rewind_init_script_with, build_error_excerpt,
-    discover_targeted_overlap_pairs, hash_output_files, parse_task_order_text,
-    resolve_jdk_env_for_snapshot,
-    resolve_gradlew, run_gradle_check_build, GradleCheckBuildParams, InitScriptLookupRoots,
+    discover_targeted_overlap_pairs, hash_output_files, normalize_build_failure_identity,
+    parse_task_order_text, resolve_gradlew, resolve_jdk_env_for_snapshot, run_gradle_check_build,
+    GradleCheckBuildParams, InitScriptLookupRoots,
 };
 use crate::jdk_toolchain::default_toolchains_root;
 use crate::runner::env_is_truthy;
@@ -334,36 +334,26 @@ pub fn find_single_adjacent_swap(
     Some((idx, a.clone(), b.clone()))
 }
 
-fn normalize_build_excerpt_line(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.starts_with("BUILD FAILED in ") {
-        return Some("BUILD FAILED".to_string());
-    }
-    if trimmed.starts_with("BUILD SUCCESSFUL in ") {
-        return Some("BUILD SUCCESSFUL".to_string());
-    }
-    Some(trimmed.split_whitespace().collect::<Vec<_>>().join(" "))
+/// Returns `true` when `excerpt` contains at least one non-boilerplate line establishing a
+/// substantive build failure identity.
+pub(crate) fn has_substantive_build_failure_identity(excerpt: &str) -> bool {
+    normalize_build_failure_identity(excerpt).is_some()
 }
 
-/// Normalize a failing Gradle error excerpt and compare failure identity across two evaluations.
-/// Both runs must fail (`!passed`) with non-empty normalized excerpts that match.
+/// Normalize a failing Gradle error excerpt (stripping summary/boilerplate lines) and compare
+/// substantive failure identity across two evaluations.
+/// Both runs must fail (`!passed`) with matching non-empty substantive failure identities.
 pub(crate) fn build_failure_identity_matches(a: &TaskOrderEval, b: &TaskOrderEval) -> bool {
     if a.passed || b.passed {
         return false;
     }
-    let norm = |excerpt: &str| -> String {
-        excerpt
-            .lines()
-            .filter_map(normalize_build_excerpt_line)
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let na = norm(&a.excerpt);
-    let nb = norm(&b.excerpt);
-    !na.is_empty() && na == nb
+    match (
+        normalize_build_failure_identity(&a.excerpt),
+        normalize_build_failure_identity(&b.excerpt),
+    ) {
+        (Some(na), Some(nb)) => na == nb,
+        _ => false,
+    }
 }
 
 /// Sorted relative output paths whose SHA-256 digests differ (or appear on only one side)
@@ -533,16 +523,21 @@ where
         std::mem::swap(&mut base_eval, &mut end_eval);
         interp = build_inversion_interpolation(&norm_pass, &norm_fail);
     } else if !base_eval.passed && !end_eval.passed {
-        let same_failure = build_failure_identity_matches(&base_eval, &end_eval);
-        let status = if same_failure {
-            "both_orders_failed"
-        } else {
-            "different_failures"
-        };
-        let diagnosis = if same_failure {
-            "Both distinct task orders failed with matching failure identity; build failure may be task-order independent."
-        } else {
-            "Both distinct task orders failed, but with different failure identities; cannot bisect a pass-to-fail transition or conclude a deterministic build failure."
+        let base_id = normalize_build_failure_identity(&base_eval.excerpt);
+        let end_id = normalize_build_failure_identity(&end_eval.excerpt);
+        let (status, diagnosis) = match (base_id, end_id) {
+            (Some(na), Some(nb)) if na == nb => (
+                "both_orders_failed",
+                "Both distinct task orders failed with matching failure identity; build failure may be task-order independent.",
+            ),
+            (Some(_), Some(_)) => (
+                "different_failures",
+                "Both distinct task orders failed, but with different failure identities; cannot bisect a pass-to-fail transition or conclude a deterministic build failure.",
+            ),
+            _ => (
+                "inconclusive",
+                "Both distinct task orders failed, but substantive failure identity could not be established (empty or Gradle boilerplate-only output); cannot bisect or conclude a deterministic build failure.",
+            ),
         };
         return Ok(BaselinePreparation::EarlyReport(BisectTasksReport {
             status: status.to_string(),
@@ -715,9 +710,28 @@ where
                     }
                     hi = mid;
                 } else {
+                    let insufficient_identity = !end_eval.passed
+                        && !mid_eval.passed
+                        && (!has_substantive_build_failure_identity(&end_eval.excerpt)
+                            || !has_substantive_build_failure_identity(&mid_eval.excerpt));
+                    let (status, diagnosis) = if insufficient_identity {
+                        (
+                            "inconclusive",
+                            format!(
+                                "Intermediate task order at interpolation step {mid}/{m} failed without establishing substantive failure identity (empty or Gradle boilerplate-only output); cannot isolate the original failure."
+                            ),
+                        )
+                    } else {
+                        (
+                            "different_failures",
+                            format!(
+                                "Intermediate task order at interpolation step {mid}/{m} failed or diverged with a different failure identity than the original failing order; cannot isolate the original failure."
+                            ),
+                        )
+                    };
                     return Ok(BisectTasksOutcome {
                         report: BisectTasksReport {
-                            status: "different_failures".to_string(),
+                            status: status.to_string(),
                             passing_order: norm_pass,
                             failing_order: norm_fail,
                             interpolation_steps: m,
@@ -732,9 +746,7 @@ where
                             failure_excerpt: non_empty_string(&end_eval.excerpt),
                             divergent_output_paths: Vec::new(),
                             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
-                            diagnosis: format!(
-                                "Intermediate task order at interpolation step {mid}/{m} failed or diverged with a different failure identity than the original failing order; cannot isolate the original failure."
-                            ),
+                            diagnosis,
                             snapshot_stats: None,
                         },
                         discovery_outcome: Some(discovery_outcome),
@@ -6165,5 +6177,56 @@ exit 0
             after.iter().any(|(o, _)| o == &[":gen", ":use"]),
             "pass witness must be re-evaluated under Some(false): {after:?}"
         );
+    }
+
+    #[test]
+    fn q_rust_03_rejects_boilerplate_only_tails_and_returns_inconclusive() {
+        let ord1 = s(&[":a", ":b"]);
+        let ord2 = s(&[":b", ":a"]);
+
+        // Two distinct failures whose excerpts only retain Gradle boilerplate tails
+        // (`BUILD FAILED in 3s` vs `BUILD FAILED in 8s` + Run with --stacktrace + Get more help)
+        // must NEVER match as `both_orders_failed`; they must return `inconclusive`.
+        let boilerplate_only = bisect_task_order_with_eval(&ord1, &ord2, 10, |order| {
+            let excerpt = if order[0] == ":a" {
+                "FAILURE: Build failed with an exception.\n\n* Try:\n> Run with --stacktrace option to get the stack trace.\n> Get more help at https://help.gradle.org.\n\nBUILD FAILED in 3s"
+            } else {
+                "FAILURE: Build failed with an exception.\n\n* Try:\n> Run with --stacktrace option to get the stack trace.\n> Run with --info or --debug option to get more log output.\n> Get more help at https://help.gradle.org.\n\nBUILD FAILED in 8s"
+            };
+            Ok(TaskOrderEval {
+                passed: false,
+                output_hashes: BTreeMap::new(),
+                excerpt: excerpt.to_string(),
+            })
+        })
+        .unwrap();
+        assert_eq!(boilerplate_only.status, "inconclusive");
+
+        // Identical boilerplate-only strings (even exact same duration) also cannot certify `both_orders_failed`.
+        let identical_boilerplate = bisect_task_order_with_eval(&ord1, &ord2, 10, |_| {
+            Ok(TaskOrderEval {
+                passed: false,
+                output_hashes: BTreeMap::new(),
+                excerpt: "BUILD FAILED in 3s\n> Run with --stacktrace option to get the stack trace.\n> Get more help at https://help.gradle.org.".to_string(),
+            })
+        })
+        .unwrap();
+        assert_eq!(identical_boilerplate.status, "inconclusive");
+
+        // Substantive failure lines followed by different boilerplate tails DO match.
+        let matching_with_different_boilerplate = bisect_task_order_with_eval(&ord1, &ord2, 10, |order| {
+            let excerpt = if order[0] == ":a" {
+                "Execution failed for task ':compileJava'.\n> bad type\n* Try:\n> Run with --stacktrace option to get the stack trace.\nBUILD FAILED in 3s"
+            } else {
+                "Execution failed for task ':compileJava'.\n> bad type\n> Get more help at https://help.gradle.org.\nBUILD FAILED in 8s"
+            };
+            Ok(TaskOrderEval {
+                passed: false,
+                output_hashes: BTreeMap::new(),
+                excerpt: excerpt.to_string(),
+            })
+        })
+        .unwrap();
+        assert_eq!(matching_with_different_boilerplate.status, "both_orders_failed");
     }
 }
