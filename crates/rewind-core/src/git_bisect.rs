@@ -252,15 +252,21 @@ where
     }
 
     let range = format!("{}..{}", cfg.good_rev, cfg.bad_rev);
-    let rev_list_out = run_git(&cfg.repo_dir, &["rev-list", "--reverse", &range])?;
-    let shas: Vec<String> = rev_list_out
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(ToString::to_string)
-        .collect();
+    let rev_list_out = run_git(
+        &cfg.repo_dir,
+        &["rev-list", "--parents", "--topo-order", "--reverse", &range],
+    )?;
+    let mut parsed_entries: Vec<(String, Vec<String>)> = Vec::new();
+    for line in rev_list_out.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(sha) = parts.next() else {
+            continue;
+        };
+        let parents = parts.map(ToString::to_string).collect();
+        parsed_entries.push((sha.to_string(), parents));
+    }
 
-    if shas.is_empty() {
+    if parsed_entries.is_empty() {
         bail!(
             "no commits found in range '{}' in '{}'",
             range,
@@ -268,19 +274,40 @@ where
         );
     }
 
-    let mut commits = Vec::with_capacity(shas.len());
-    for sha in &shas {
+    let n = parsed_entries.len();
+    let mut sha_to_idx = std::collections::HashMap::with_capacity(n);
+    let mut commits = Vec::with_capacity(n);
+    for (idx, (sha, _)) in parsed_entries.iter().enumerate() {
+        sha_to_idx.insert(sha.clone(), idx);
         commits.push(load_commit_info(&cfg.repo_dir, sha)?);
     }
 
-    let mut last_good_commit = load_commit_info(&cfg.repo_dir, &cfg.good_rev).ok();
-    let mut first_bad_idx: Option<usize> = None;
+    let parent_indices: Vec<Vec<usize>> = parsed_entries
+        .iter()
+        .map(|(_, parents)| {
+            parents
+                .iter()
+                .filter_map(|p| sha_to_idx.get(p).copied())
+                .collect()
+        })
+        .collect();
+    let ancestors = build_ancestor_bitsets(&parent_indices);
+
+    let words = n.div_ceil(64);
+    let mut active = vec![!0u64; words];
+    if n % 64 != 0 {
+        active[words - 1] = (1u64 << (n % 64)) - 1;
+    }
+    let mut active_count = n;
+
+    let baseline_good = load_commit_info(&cfg.repo_dir, &cfg.good_rev).ok();
+    let mut best_bad_idx: Option<usize> = None;
+    let mut tested_good_indices: Vec<usize> = Vec::new();
     let mut steps = Vec::new();
 
-    let mut lo = 0usize;
-    let mut hi = commits.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+    while active_count > 0 {
+        let mid = select_bisect_candidate(&ancestors, &active, active_count)
+            .expect("non-empty active set must yield candidate");
         let commit = &commits[mid];
         let snap_temp = TempDirGuard::new("git-bisect-snap")?;
         export_git_archive(&cfg.repo_dir, &commit.sha, snap_temp.path())?;
@@ -296,15 +323,34 @@ where
         });
 
         if outcome.passed {
-            last_good_commit = Some(commit.clone());
-            lo = mid + 1;
+            tested_good_indices.push(mid);
+            for w in 0..words {
+                active[w] &= !ancestors[mid][w];
+            }
         } else {
-            first_bad_idx = Some(mid);
-            hi = mid;
+            best_bad_idx = Some(mid);
+            for w in 0..words {
+                active[w] &= ancestors[mid][w];
+            }
+            clear_bit(&mut active, mid);
         }
+        active_count = count_bits(&active);
     }
 
-    let first_bad_commit = first_bad_idx.map(|idx| commits[idx].clone());
+    let first_bad_commit = best_bad_idx.map(|idx| commits[idx].clone());
+    let last_good_commit = match best_bad_idx {
+        Some(bad_idx) => tested_good_indices
+            .iter()
+            .rev()
+            .copied()
+            .find(|&g_idx| has_bit(&ancestors[bad_idx], g_idx))
+            .map(|g_idx| commits[g_idx].clone())
+            .or(baseline_good),
+        None => tested_good_indices
+            .last()
+            .map(|&g_idx| commits[g_idx].clone())
+            .or(baseline_good),
+    };
     let summary = match &first_bad_commit {
         Some(bad) => format!(
             "First bad commit is {} ({}) after testing {} of {} commit(s) in {}..{}.",
@@ -333,6 +379,98 @@ where
         steps,
         summary,
     })
+}
+
+fn has_bit(bits: &[u64], idx: usize) -> bool {
+    (bits[idx / 64] & (1u64 << (idx % 64))) != 0
+}
+
+fn set_bit(bits: &mut [u64], idx: usize) {
+    bits[idx / 64] |= 1u64 << (idx % 64);
+}
+
+fn clear_bit(bits: &mut [u64], idx: usize) {
+    bits[idx / 64] &= !(1u64 << (idx % 64));
+}
+
+fn count_bits(bits: &[u64]) -> usize {
+    bits.iter().map(|w| w.count_ones() as usize).sum()
+}
+
+fn count_intersection(a: &[u64], b: &[u64]) -> usize {
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x & y).count_ones() as usize)
+        .sum()
+}
+
+/// Build reflexive transitive ancestor bitsets over the commits in `good..bad`.
+fn build_ancestor_bitsets(parent_indices: &[Vec<usize>]) -> Vec<Vec<u64>> {
+    let n = parent_indices.len();
+    let words = n.div_ceil(64);
+    let mut ancestors = vec![vec![0u64; words]; n];
+    let mut needs_fixpoint = false;
+    for (idx, parents) in parent_indices.iter().enumerate() {
+        set_bit(&mut ancestors[idx], idx);
+        for &p_idx in parents {
+            if p_idx < idx {
+                let (left, right) = ancestors.split_at_mut(idx);
+                for (dst, src) in right[0].iter_mut().zip(left[p_idx].iter()) {
+                    *dst |= *src;
+                }
+            } else if p_idx != idx {
+                needs_fixpoint = true;
+            }
+        }
+    }
+    while needs_fixpoint {
+        needs_fixpoint = false;
+        for (idx, parents) in parent_indices.iter().enumerate() {
+            for &p_idx in parents {
+                if p_idx == idx {
+                    continue;
+                }
+                for w in 0..words {
+                    let merged = ancestors[idx][w] | ancestors[p_idx][w];
+                    if merged != ancestors[idx][w] {
+                        ancestors[idx][w] = merged;
+                        needs_fixpoint = true;
+                    }
+                }
+            }
+        }
+    }
+    ancestors
+}
+
+/// Choose the active commit whose worst-case remaining candidate count after pass/fail is smallest.
+fn select_bisect_candidate(
+    ancestors: &[Vec<u64>],
+    active: &[u64],
+    active_count: usize,
+) -> Option<usize> {
+    let mut best: Option<(usize, usize, usize)> = None;
+    for (idx, anc) in ancestors.iter().enumerate() {
+        if !has_bit(active, idx) {
+            continue;
+        }
+        let anc_count = count_intersection(anc, active);
+        let pass_rem = active_count.saturating_sub(anc_count);
+        let fail_rem = anc_count.saturating_sub(1);
+        let worst = pass_rem.max(fail_rem);
+        let balance = pass_rem.abs_diff(fail_rem);
+        let replace = match best {
+            None => true,
+            Some((b_worst, b_balance, b_idx)) => {
+                (worst, balance) < (b_worst, b_balance)
+                    || ((worst, balance) == (b_worst, b_balance) && idx > b_idx)
+            }
+        };
+        if replace {
+            best = Some((worst, balance, idx));
+        }
+    }
+    best.map(|(_, _, idx)| idx)
 }
 
 #[cfg(test)]
@@ -435,6 +573,197 @@ mod tests {
         assert_eq!(
             fs::read_to_string(repo.path().join("UNCOMMITTED.txt")).unwrap(),
             "keep-me"
+        );
+    }
+
+    fn git_at(repo: &Path, iso_date: &str, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Rewind Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@rewind.dev")
+            .env("GIT_COMMITTER_NAME", "Rewind Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@rewind.dev")
+            .env("GIT_AUTHOR_DATE", iso_date)
+            .env("GIT_COMMITTER_DATE", iso_date)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn eval_status_txt(snapshot_dir: &Path) -> Result<BisectEvalOutcome> {
+        let val = fs::read_to_string(snapshot_dir.join("status.txt"))?;
+        let passed = val.trim() != "BROKEN";
+        Ok(BisectEvalOutcome {
+            passed,
+            exit_code: if passed { 0 } else { 1 },
+            detail: format!("status={}", val.trim()),
+        })
+    }
+
+    #[test]
+    fn r_rust_04_merge_history_pinpoints_branch_regression_despite_later_mainline_commits() {
+        let repo = tempfile::tempdir().unwrap();
+        git_at(repo.path(), "2026-01-01T00:00:00Z", &["init", "-b", "main"]);
+        git_at(repo.path(), "2026-01-01T00:00:00Z", &["config", "user.name", "Rewind Tester"]);
+        git_at(repo.path(), "2026-01-01T00:00:00Z", &["config", "user.email", "tester@rewind.dev"]);
+
+        fs::write(repo.path().join("status.txt"), "good\n").unwrap();
+        git_at(repo.path(), "2026-01-01T00:00:00Z", &["add", "."]);
+        git_at(repo.path(), "2026-01-01T00:00:00Z", &["commit", "-m", "m0: baseline"]);
+        let m0 = git(repo.path(), &["rev-parse", "HEAD"]);
+
+        // Feature branch commits have EARLIER timestamps than subsequent mainline commits.
+        git_at(repo.path(), "2026-01-01T00:01:00Z", &["checkout", "-b", "feat"]);
+        fs::write(repo.path().join("feat.txt"), "step1\n").unwrap();
+        git_at(repo.path(), "2026-01-01T00:01:00Z", &["add", "."]);
+        git_at(repo.path(), "2026-01-01T00:01:00Z", &["commit", "-m", "b1: branch good"]);
+        let b1 = git(repo.path(), &["rev-parse", "HEAD"]);
+
+        fs::write(repo.path().join("status.txt"), "BROKEN\n").unwrap();
+        git_at(repo.path(), "2026-01-01T00:02:00Z", &["add", "."]);
+        git_at(repo.path(), "2026-01-01T00:02:00Z", &["commit", "-m", "b2: branch regression"]);
+        let b2 = git(repo.path(), &["rev-parse", "HEAD"]);
+
+        // Mainline commits have LATER timestamps and remain good until merge.
+        git_at(repo.path(), "2026-01-01T00:03:00Z", &["checkout", "main"]);
+        fs::write(repo.path().join("docs1.txt"), "ok1\n").unwrap();
+        git_at(repo.path(), "2026-01-01T00:03:00Z", &["add", "."]);
+        git_at(repo.path(), "2026-01-01T00:03:00Z", &["commit", "-m", "m1: mainline good 1"]);
+
+        fs::write(repo.path().join("docs2.txt"), "ok2\n").unwrap();
+        git_at(repo.path(), "2026-01-01T00:04:00Z", &["add", "."]);
+        git_at(repo.path(), "2026-01-01T00:04:00Z", &["commit", "-m", "m2: mainline good 2"]);
+
+        git_at(
+            repo.path(),
+            "2026-01-01T00:05:00Z",
+            &["merge", "--no-ff", "feat", "-m", "m3: merge feat"],
+        );
+        let m3 = git(repo.path(), &["rev-parse", "HEAD"]);
+
+        // Confirm naive `rev-list --reverse` is non-monotonic (`b2` precedes `m1`/`m2`).
+        let naive_order = git(repo.path(), &["rev-list", "--reverse", &format!("{m0}..{m3}")]);
+        let naive_shas: Vec<&str> = naive_order.lines().collect();
+        assert_eq!(naive_shas[1], b2);
+
+        let cfg = BisectChangeConfig {
+            repo_dir: repo.path().to_path_buf(),
+            good_rev: m0,
+            bad_rev: m3,
+            command: Vec::new(),
+        };
+        let report = bisect_change_with_eval(&cfg, |dir, _| eval_status_txt(dir)).unwrap();
+        let first_bad = report.first_bad_commit.expect("must find b2");
+        assert_eq!(first_bad.sha, b2, "must blame branch commit b2, not merge commit m3");
+        assert_eq!(
+            report.last_good_commit.as_ref().map(|c| c.sha.as_str()),
+            Some(b1.as_str())
+        );
+    }
+
+    #[test]
+    fn r_rust_04_merge_history_pinpoints_mainline_regression_and_merge_only_conflict() {
+        let repo = tempfile::tempdir().unwrap();
+        git_at(repo.path(), "2026-01-01T00:00:00Z", &["init", "-b", "main"]);
+        git_at(repo.path(), "2026-01-01T00:00:00Z", &["config", "user.name", "Rewind Tester"]);
+        git_at(repo.path(), "2026-01-01T00:00:00Z", &["config", "user.email", "tester@rewind.dev"]);
+
+        fs::write(repo.path().join("status.txt"), "good\n").unwrap();
+        git_at(repo.path(), "2026-01-01T00:00:00Z", &["add", "."]);
+        git_at(repo.path(), "2026-01-01T00:00:00Z", &["commit", "-m", "m0: baseline"]);
+        let m0 = git(repo.path(), &["rev-parse", "HEAD"]);
+
+        // Mainline introduces regression at an EARLIER timestamp than side-branch good commits.
+        fs::write(repo.path().join("status.txt"), "BROKEN\n").unwrap();
+        git_at(repo.path(), "2026-01-01T00:01:00Z", &["add", "."]);
+        git_at(repo.path(), "2026-01-01T00:01:00Z", &["commit", "-m", "m1: mainline regression"]);
+        let m1 = git(repo.path(), &["rev-parse", "HEAD"]);
+
+        git_at(repo.path(), "2026-01-01T00:02:00Z", &["checkout", "-b", "good-branch", &m0]);
+        fs::write(repo.path().join("branch1.txt"), "ok1\n").unwrap();
+        git_at(repo.path(), "2026-01-01T00:02:00Z", &["add", "."]);
+        git_at(repo.path(), "2026-01-01T00:02:00Z", &["commit", "-m", "b1: later good 1"]);
+        fs::write(repo.path().join("branch2.txt"), "ok2\n").unwrap();
+        git_at(repo.path(), "2026-01-01T00:03:00Z", &["add", "."]);
+        git_at(repo.path(), "2026-01-01T00:03:00Z", &["commit", "-m", "b2: later good 2"]);
+
+        git_at(repo.path(), "2026-01-01T00:04:00Z", &["checkout", "main"]);
+        git_at(
+            repo.path(),
+            "2026-01-01T00:04:00Z",
+            &["merge", "--no-ff", "good-branch", "-m", "m2: merge good-branch"],
+        );
+        let m2 = git(repo.path(), &["rev-parse", "HEAD"]);
+
+        let cfg = BisectChangeConfig {
+            repo_dir: repo.path().to_path_buf(),
+            good_rev: m0.clone(),
+            bad_rev: m2,
+            command: Vec::new(),
+        };
+        let report = bisect_change_with_eval(&cfg, |dir, _| eval_status_txt(dir)).unwrap();
+        let first_bad = report.first_bad_commit.expect("must find m1");
+        assert_eq!(first_bad.sha, m1, "must blame mainline commit m1, not merge commit m2");
+        assert_eq!(
+            report.last_good_commit.as_ref().map(|c| c.sha.as_str()),
+            Some(m0.as_str())
+        );
+
+        // Merge-only regression: both parents pass, only the merge commit fails.
+        let repo2 = tempfile::tempdir().unwrap();
+        git_at(repo2.path(), "2026-01-01T00:00:00Z", &["init", "-b", "main"]);
+        git_at(repo2.path(), "2026-01-01T00:00:00Z", &["config", "user.name", "Rewind Tester"]);
+        git_at(repo2.path(), "2026-01-01T00:00:00Z", &["config", "user.email", "tester@rewind.dev"]);
+        fs::write(repo2.path().join("a.txt"), "ok\n").unwrap();
+        fs::write(repo2.path().join("b.txt"), "ok\n").unwrap();
+        git_at(repo2.path(), "2026-01-01T00:00:00Z", &["add", "."]);
+        git_at(repo2.path(), "2026-01-01T00:00:00Z", &["commit", "-m", "base"]);
+        let base = git(repo2.path(), &["rev-parse", "HEAD"]);
+
+        git_at(repo2.path(), "2026-01-01T00:01:00Z", &["checkout", "-b", "side"]);
+        fs::write(repo2.path().join("b.txt"), "trigger\n").unwrap();
+        git_at(repo2.path(), "2026-01-01T00:01:00Z", &["add", "."]);
+        git_at(repo2.path(), "2026-01-01T00:01:00Z", &["commit", "-m", "side change"]);
+
+        git_at(repo2.path(), "2026-01-01T00:02:00Z", &["checkout", "main"]);
+        fs::write(repo2.path().join("a.txt"), "trigger\n").unwrap();
+        git_at(repo2.path(), "2026-01-01T00:02:00Z", &["add", "."]);
+        git_at(repo2.path(), "2026-01-01T00:02:00Z", &["commit", "-m", "main change"]);
+
+        git_at(
+            repo2.path(),
+            "2026-01-01T00:03:00Z",
+            &["merge", "--no-ff", "side", "-m", "merge conflict in semantics"],
+        );
+        let merge_sha = git(repo2.path(), &["rev-parse", "HEAD"]);
+
+        let cfg2 = BisectChangeConfig {
+            repo_dir: repo2.path().to_path_buf(),
+            good_rev: base,
+            bad_rev: merge_sha.clone(),
+            command: Vec::new(),
+        };
+        let report2 = bisect_change_with_eval(&cfg2, |dir, _| {
+            let a = fs::read_to_string(dir.join("a.txt"))?;
+            let b = fs::read_to_string(dir.join("b.txt"))?;
+            let passed = !(a.trim() == "trigger" && b.trim() == "trigger");
+            Ok(BisectEvalOutcome {
+                passed,
+                exit_code: if passed { 0 } else { 1 },
+                detail: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            report2.first_bad_commit.as_ref().map(|c| c.sha.as_str()),
+            Some(merge_sha.as_str())
         );
     }
 }

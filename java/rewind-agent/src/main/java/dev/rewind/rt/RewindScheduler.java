@@ -5598,6 +5598,24 @@ public final class RewindScheduler {
             boolean recordRace,
             ByteOrder readerOrder
     ) {
+        return maybeStaleWeakRead(
+                target, fieldId, descriptor, actualVal, methodName, establishHb, loc, allowStale, recordRace,
+                readerOrder, null);
+    }
+
+    public Object maybeStaleWeakRead(
+            Object target,
+            String fieldId,
+            String descriptor,
+            Object actualVal,
+            String methodName,
+            boolean establishHb,
+            String loc,
+            boolean allowStale,
+            boolean recordRace,
+            ByteOrder readerOrder,
+            Class<?> readerType
+    ) {
         if (Thread.currentThread() == FAST_SINGLE_THREAD || !isActive() || target == null
                 || !(config.staleReads
                         || ((establishHb || recordRace) && config.detectRaces)
@@ -5639,7 +5657,7 @@ public final class RewindScheduler {
             }
             WriteRecord first = history.peekFirst();
             Object adaptedFirstPrev = first.hasPreviousValue
-                    ? adaptValueForReader(first.previousValue, first.previousByteOrder, safeDesc, readerOrder)
+                    ? adaptValueForReader(first.previousValue, first.previousByteOrder, safeDesc, readerOrder, readerType)
                     : UNKNOWN_OLD_VALUE;
             boolean initial = first.hasPreviousValue
                     && adaptedFirstPrev != UNKNOWN_OLD_VALUE
@@ -5659,7 +5677,7 @@ public final class RewindScheduler {
                     continue;
                 }
                 Object adaptedWritten = adaptValueForReader(
-                        write.writtenValue, write.writtenByteOrder, safeDesc, readerOrder);
+                        write.writtenValue, write.writtenByteOrder, safeDesc, readerOrder, readerType);
                 if (adaptedWritten == UNKNOWN_OLD_VALUE || staleValuesEqual(adaptedWritten, actualVal)) {
                     continue;
                 }
@@ -5674,7 +5692,11 @@ public final class RewindScheduler {
                 WriteRecord chosen = eligible.get(staleReadRng.nextIntBound(eligible.size()));
                 Object value = chosen == null
                         ? adaptedFirstPrev
-                        : adaptValueForReader(chosen.writtenValue, chosen.writtenByteOrder, safeDesc, readerOrder);
+                        : adaptValueForReader(
+                                chosen.writtenValue, chosen.writtenByteOrder, safeDesc, readerOrder, readerType);
+                if (value == UNKNOWN_OLD_VALUE) {
+                    return actualVal;
+                }
                 String safeLoc = loc != null ? loc : "";
                 String res = safeFieldId.replace('/', '.');
                 String detail = "stale=" + formatDeterministicValue(value)
@@ -5690,20 +5712,113 @@ public final class RewindScheduler {
     }
 
     private static Object adaptValueForReader(
-            Object value, ByteOrder valueOrder, String descriptor, ByteOrder readerOrder) {
+            Object value, ByteOrder valueOrder, String descriptor, ByteOrder readerOrder, Class<?> readerType) {
         if (value == UNKNOWN_OLD_VALUE) {
             return UNKNOWN_OLD_VALUE;
         }
+        Object nativeAdapted;
         if (readerOrder == null && valueOrder == null) {
-            return value;
+            nativeAdapted = value;
+        } else if (value == null || readerOrder == null || valueOrder == null) {
+            return UNKNOWN_OLD_VALUE;
+        } else if (readerOrder.equals(valueOrder)) {
+            nativeAdapted = value;
+        } else {
+            nativeAdapted = swapByteOrder(value, descriptor);
         }
-        if (value == null || readerOrder == null || valueOrder == null) {
+        if (nativeAdapted == UNKNOWN_OLD_VALUE) {
             return UNKNOWN_OLD_VALUE;
         }
-        if (readerOrder.equals(valueOrder)) {
-            return value;
+        return readerType != null ? coerceVarHandleReadValue(readerType, nativeAdapted) : nativeAdapted;
+    }
+
+    /**
+     * Converts a candidate value to {@code readerType} per VarHandle {@code asType} widening/boxing/unboxing rules,
+     * or returns {@link #UNKNOWN_OLD_VALUE} if the conversion is not valid.
+     */
+    public static Object coerceVarHandleReadValue(Class<?> readerType, Object candidate) {
+        if (candidate == UNKNOWN_OLD_VALUE || readerType == void.class) {
+            return UNKNOWN_OLD_VALUE;
         }
-        return swapByteOrder(value, descriptor);
+        if (readerType == null || readerType == Object.class) {
+            return candidate;
+        }
+        if (!readerType.isPrimitive()) {
+            return (candidate == null || readerType.isInstance(candidate)) ? candidate : UNKNOWN_OLD_VALUE;
+        }
+        if (candidate == null) {
+            return UNKNOWN_OLD_VALUE;
+        }
+        if (readerType == boolean.class) {
+            return candidate instanceof Boolean ? candidate : UNKNOWN_OLD_VALUE;
+        }
+        if (readerType == byte.class) {
+            return candidate instanceof Byte ? candidate : UNKNOWN_OLD_VALUE;
+        }
+        if (readerType == short.class) {
+            if (candidate instanceof Short) {
+                return candidate;
+            }
+            if (candidate instanceof Byte) {
+                return Short.valueOf(((Byte) candidate).shortValue());
+            }
+            return UNKNOWN_OLD_VALUE;
+        }
+        if (readerType == char.class) {
+            return candidate instanceof Character ? candidate : UNKNOWN_OLD_VALUE;
+        }
+        if (readerType == int.class) {
+            if (candidate instanceof Integer) {
+                return candidate;
+            }
+            if (candidate instanceof Byte || candidate instanceof Short) {
+                return Integer.valueOf(((Number) candidate).intValue());
+            }
+            if (candidate instanceof Character) {
+                return Integer.valueOf((int) ((Character) candidate).charValue());
+            }
+            return UNKNOWN_OLD_VALUE;
+        }
+        if (readerType == long.class) {
+            if (candidate instanceof Long) {
+                return candidate;
+            }
+            if (candidate instanceof Byte || candidate instanceof Short || candidate instanceof Integer) {
+                return Long.valueOf(((Number) candidate).longValue());
+            }
+            if (candidate instanceof Character) {
+                return Long.valueOf((long) ((Character) candidate).charValue());
+            }
+            return UNKNOWN_OLD_VALUE;
+        }
+        if (readerType == float.class) {
+            if (candidate instanceof Float) {
+                return candidate;
+            }
+            if (candidate instanceof Byte || candidate instanceof Short
+                    || candidate instanceof Integer || candidate instanceof Long) {
+                return Float.valueOf(((Number) candidate).floatValue());
+            }
+            if (candidate instanceof Character) {
+                return Float.valueOf((float) ((Character) candidate).charValue());
+            }
+            return UNKNOWN_OLD_VALUE;
+        }
+        if (readerType == double.class) {
+            if (candidate instanceof Double) {
+                return candidate;
+            }
+            if (candidate instanceof Byte || candidate instanceof Short
+                    || candidate instanceof Integer || candidate instanceof Long
+                    || candidate instanceof Float) {
+                return Double.valueOf(((Number) candidate).doubleValue());
+            }
+            if (candidate instanceof Character) {
+                return Double.valueOf((double) ((Character) candidate).charValue());
+            }
+            return UNKNOWN_OLD_VALUE;
+        }
+        return UNKNOWN_OLD_VALUE;
     }
 
     private static Object swapByteOrder(Object value, String descriptor) {

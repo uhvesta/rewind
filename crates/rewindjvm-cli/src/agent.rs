@@ -418,12 +418,13 @@ pub(crate) fn resolve_classpath_entries_against_base(
     out
 }
 
-/// Resolve a relative non-rewind `@argfile` JVM argument token against `base_dir`, preserving
-/// Rewind's own ephemeral `@...rewind-*.args` tokens and non-argfile options unchanged.
+/// Resolve a relative `@argfile` JVM argument token against `base_dir` so downstream hashing
+/// and worker launch read the exact same file regardless of CLI working directory.
 pub(crate) fn resolve_jvm_argfile_token_against_base(arg: &str, base_dir: &Path) -> String {
-    let Some(path) = rewind_core::runner::non_rewind_argfile_path(arg) else {
+    let Some(raw_path) = arg.strip_prefix('@').filter(|s| !s.is_empty()) else {
         return arg.to_string();
     };
+    let path = Path::new(raw_path);
     if path.is_relative() {
         format!("@{}", lexical_absolutize_against(base_dir, path).display())
     } else {
@@ -2456,5 +2457,30 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
             "{:?}",
             meta.jvm_args
         );
+    }
+
+    #[test]
+    fn r_rust_01_resolve_jvm_argfile_resolves_relative_user_rewind_named_argfile() {
+        let dir = TestTempDir::new("r-rust-01-argfile");
+        let sub = dir.path().join("subproject");
+        write_fake_file(&sub.join("rewind-custom.args"), b"-Xmx256m\n");
+        let real_rewind_cp = dir.path().join("rewind-123-0-abcd000011112222.args");
+        write_fake_file(&real_rewind_cp, b"-cp \"/opt/a.jar\"\n");
+
+        assert_eq!(
+            resolve_jvm_argfile_token_against_base("@rewind-custom.args", &sub),
+            format!("@{}", sub.join("rewind-custom.args").display())
+        );
+        assert_eq!(
+            resolve_jvm_argfile_token_against_base("@rewind-missing.args", &sub),
+            format!("@{}", sub.join("rewind-missing.args").display())
+        );
+        let abs_rewind = format!("@{}", real_rewind_cp.display());
+        assert_eq!(
+            resolve_jvm_argfile_token_against_base(&abs_rewind, &sub),
+            abs_rewind
+        );
+        assert_eq!(resolve_jvm_argfile_token_against_base("-Xmx512m", &sub), "-Xmx512m");
+        assert_eq!(resolve_jvm_argfile_token_against_base("@", &sub), "@");
     }
 }

@@ -3145,4 +3145,96 @@ mod tests {
         let exit_code = handle_bisect_tasks(&parsed.args).unwrap();
         assert_eq!(exit_code, 2, "identical silent baseline failure must exit non-zero");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn r_rust_04_handle_bisect_change_pinpoints_branch_regression_across_merge() {
+        use clap::Parser;
+        use std::process::Command;
+
+        #[derive(Parser)]
+        struct Bc {
+            #[command(flatten)]
+            args: BisectChangeArgs,
+        }
+
+        let repo = tempdir().unwrap();
+        let git_at = |iso_date: &str, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(repo.path())
+                .env("GIT_AUTHOR_NAME", "CI")
+                .env("GIT_AUTHOR_EMAIL", "ci@example.com")
+                .env("GIT_COMMITTER_NAME", "CI")
+                .env("GIT_COMMITTER_EMAIL", "ci@example.com")
+                .env("GIT_AUTHOR_DATE", iso_date)
+                .env("GIT_COMMITTER_DATE", iso_date)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git_at("2026-01-01T00:00:00Z", &["init", "-b", "main"]);
+        fs::write(repo.path().join("status.txt"), "good\n").unwrap();
+        git_at("2026-01-01T00:00:00Z", &["add", "."]);
+        git_at("2026-01-01T00:00:00Z", &["commit", "-m", "m0"]);
+        let m0 = git_at("2026-01-01T00:00:00Z", &["rev-parse", "HEAD"]);
+
+        git_at("2026-01-01T00:01:00Z", &["checkout", "-b", "feat"]);
+        fs::write(repo.path().join("feat.txt"), "ok\n").unwrap();
+        git_at("2026-01-01T00:01:00Z", &["add", "."]);
+        git_at("2026-01-01T00:01:00Z", &["commit", "-m", "b1"]);
+        fs::write(repo.path().join("status.txt"), "bad\n").unwrap();
+        git_at("2026-01-01T00:02:00Z", &["add", "."]);
+        git_at("2026-01-01T00:02:00Z", &["commit", "-m", "b2: bad"]);
+        let b2 = git_at("2026-01-01T00:02:00Z", &["rev-parse", "HEAD"]);
+
+        git_at("2026-01-01T00:03:00Z", &["checkout", "main"]);
+        fs::write(repo.path().join("doc.txt"), "ok\n").unwrap();
+        git_at("2026-01-01T00:03:00Z", &["add", "."]);
+        git_at("2026-01-01T00:03:00Z", &["commit", "-m", "m1"]);
+        git_at("2026-01-01T00:04:00Z", &["merge", "--no-ff", "feat", "-m", "m2: merge"]);
+
+        let dir = repo.path().to_string_lossy().into_owned();
+        let parsed = Bc::try_parse_from([
+            "bisect-change",
+            "--dir",
+            &dir,
+            "--good",
+            &m0,
+            "--bad",
+            "HEAD",
+            "--json",
+            "--",
+            "grep",
+            "-q",
+            "good",
+            "status.txt",
+        ])
+        .unwrap();
+        assert_eq!(handle_bisect_change(&parsed.args).unwrap(), 1);
+
+        let report = bisect_change(&BisectChangeConfig {
+            repo_dir: repo.path().to_path_buf(),
+            good_rev: m0,
+            bad_rev: "HEAD".to_string(),
+            command: vec![
+                "grep".to_string(),
+                "-q".to_string(),
+                "good".to_string(),
+                "status.txt".to_string(),
+            ],
+        })
+        .unwrap();
+        assert_eq!(
+            report.first_bad_commit.as_ref().map(|c| c.sha.as_str()),
+            Some(b2.as_str())
+        );
+    }
 }

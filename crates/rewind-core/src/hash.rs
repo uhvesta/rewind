@@ -2890,12 +2890,34 @@ mod tests {
             assert!(is_uncacheable_inputs_hash(&h_broken));
         }
 
-        // Ephemeral @rewind-*.args token is ignored by non-rewind argfile hashing.
-        let rewind_arg = vec![format!(
+        // Only genuine readable Rewind `-cp "..."\n` argfiles are ignored by user-argfile hashing;
+        // missing or user-supplied `@rewind-*.args` files must be hashed or marked uncacheable.
+        let missing_rewind_arg = vec![format!(
             "@{}",
             dir.path().join("rewind-123-0-abcd000011112222.args").display()
         )];
-        let h_rewind = hash_with(&rewind_arg);
-        assert!(!is_uncacheable_inputs_hash(&h_rewind));
+        let h_missing_rewind = hash_with(&missing_rewind_arg);
+        assert!(is_uncacheable_inputs_hash(&h_missing_rewind));
+
+        let real_rewind_path = dir.path().join("rewind-123-0-abcd000011112222.args");
+        fs::write(&real_rewind_path, "-cp \"/opt/a.jar:/opt/b.jar\"\n").unwrap();
+        let h_real_rewind = hash_with(&missing_rewind_arg);
+        assert!(!is_uncacheable_inputs_hash(&h_real_rewind));
+
+        let custom_rewind_path = dir.path().join("rewind-custom.args");
+        fs::write(&custom_rewind_path, "-Xmx256m\n").unwrap();
+        let custom_rewind_arg = vec![format!("@{}", custom_rewind_path.display())];
+        let h_custom_1 = hash_with(&custom_rewind_arg);
+        assert!(!is_uncacheable_inputs_hash(&h_custom_1));
+        fs::write(&custom_rewind_path, "-Xmx512m\n").unwrap();
+        let h_custom_2 = hash_with(&custom_rewind_arg);
+        assert_ne!(h_custom_1, h_custom_2);
+
+        fs::write(&custom_rewind_path, "-cp \"a.jar\" -Dfoo=\"bar\"\n").unwrap();
+        let h_multi_1 = hash_with(&custom_rewind_arg);
+        assert!(!is_uncacheable_inputs_hash(&h_multi_1));
+        fs::write(&custom_rewind_path, "-cp \"a.jar\" -Dfoo=\"baz\"\n").unwrap();
+        let h_multi_2 = hash_with(&custom_rewind_arg);
+        assert_ne!(h_multi_1, h_multi_2);
     }
 }

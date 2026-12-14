@@ -1178,12 +1178,18 @@ fn mix_launch_policy_fingerprint(inner_fp: String, policy: &RecordedLaunchPolicy
         return inner_fp;
     }
     use sha2::{Digest, Sha256};
+    let uncacheable = crate::hash::is_uncacheable_inputs_hash(&inner_fp);
     let mut h = Sha256::new();
     h.update(b"rewind-launch-policy-v1\0");
     h.update((inner_fp.len() as u64).to_le_bytes());
     h.update(inner_fp.as_bytes());
     h.update([u8::from(policy.empty_home), u8::from(policy.empty_path)]);
-    format!("sha256:{}", hex::encode(h.finalize()))
+    let digest = format!("sha256:{}", hex::encode(h.finalize()));
+    if uncacheable {
+        format!("{}{digest}", crate::hash::UNCACHEABLE_INPUTS_HASH_PREFIX)
+    } else {
+        digest
+    }
 }
 
 impl WorkerAdapter for LaunchPolicyAdapter {
@@ -1317,38 +1323,32 @@ pub fn maybe_wrap_launch_policy_adapter(
     }
 }
 
-/// Returns `true` when `arg` is an ephemeral `@...rewind-*.args` JVM argfile token.
-pub fn is_rewind_argfile_token(arg: &str) -> bool {
-    let Some(raw_path) = arg.strip_prefix('@') else {
-        return false;
-    };
-    Path::new(raw_path)
-        .file_name()
+fn is_rewind_argfile_path(path: &Path) -> bool {
+    path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name.starts_with("rewind-") && name.ends_with(".args"))
 }
 
-/// Returns `Some(path)` when `arg` is a non-rewind `@argfile` token (starts with `@`, has a
-/// non-empty path, and is not an ephemeral Rewind `@...rewind-*.args` file).
-pub fn non_rewind_argfile_path(arg: &str) -> Option<&Path> {
-    let raw_path = arg.strip_prefix('@')?;
-    if raw_path.is_empty() || is_rewind_argfile_token(arg) {
-        return None;
-    }
-    Some(Path::new(raw_path))
+/// Returns `true` when `arg` is syntactically an `@...rewind-*.args` JVM argfile token.
+pub fn is_rewind_argfile_token(arg: &str) -> bool {
+    let Some(raw_path) = arg.strip_prefix('@') else {
+        return false;
+    };
+    is_rewind_argfile_path(Path::new(raw_path))
 }
 
-/// Read an ephemeral `@...rewind-*.args` classpath file and recover its unescaped classpath.
-pub fn parse_rewind_cp_argfile_token(arg: &str) -> Option<String> {
-    if !is_rewind_argfile_token(arg) {
+fn parse_rewind_cp_argfile_path(path: &Path) -> Option<String> {
+    if !is_rewind_argfile_path(path) {
         return None;
     }
-    let path = Path::new(arg.strip_prefix('@')?);
     let content = fs::read_to_string(path).ok()?;
     let inner = content.strip_prefix("-cp \"")?.strip_suffix("\"\n")?;
     let mut chars = inner.chars();
     let mut cp = String::new();
     while let Some(c) = chars.next() {
+        if c == '"' || c == '\n' || c == '\r' {
+            return None;
+        }
         cp.push(if c == '\\' {
             match chars.next()? {
                 'n' => '\n',
@@ -1360,6 +1360,23 @@ pub fn parse_rewind_cp_argfile_token(arg: &str) -> Option<String> {
         });
     }
     Some(cp)
+}
+
+/// Returns `Some(path)` when `arg` is a user `@argfile` token (starts with `@`, has a
+/// non-empty path, and does not parse as an internally generated Rewind classpath
+/// `@...rewind-*.args` file).
+pub fn non_rewind_argfile_path(arg: &str) -> Option<&Path> {
+    let raw_path = arg.strip_prefix('@')?;
+    if raw_path.is_empty() || parse_rewind_cp_argfile_token(arg).is_some() {
+        return None;
+    }
+    Some(Path::new(raw_path))
+}
+
+/// Read an ephemeral `@...rewind-*.args` classpath file and recover its unescaped classpath.
+pub fn parse_rewind_cp_argfile_token(arg: &str) -> Option<String> {
+    let raw_path = arg.strip_prefix('@')?;
+    parse_rewind_cp_argfile_path(Path::new(raw_path))
 }
 
 /// Expand any readable `@...rewind-*.args` classpath tokens in `command` into durable `["-cp", cp]` pairs.
@@ -1387,21 +1404,36 @@ pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String
     };
     feed("rewind-launch-v1");
     feed(&cmd.program);
-    let expanded_args = expand_rewind_argfiles_in_command(&cmd.args);
-    feed(&expanded_args.len().to_string());
-    for a in &expanded_args {
-        feed(a);
-        if let Some(argfile_path) = non_rewind_argfile_path(a) {
-            let resolved = if argfile_path.is_relative() {
-                match cmd.cwd.as_deref().filter(|c| !c.as_os_str().is_empty()) {
-                    Some(cwd) => cwd.join(argfile_path),
-                    None => argfile_path.to_path_buf(),
-                }
+    let resolve_argfile = |raw_path: &Path| -> PathBuf {
+        if raw_path.is_relative() {
+            match cmd.cwd.as_deref().filter(|c| !c.as_os_str().is_empty()) {
+                Some(cwd) => cwd.join(raw_path),
+                None => raw_path.to_path_buf(),
+            }
+        } else {
+            raw_path.to_path_buf()
+        }
+    };
+    let mut expanded_args: Vec<(String, Option<PathBuf>)> = Vec::with_capacity(cmd.args.len());
+    for arg in &cmd.args {
+        if let Some(raw_path) = arg.strip_prefix('@').filter(|s| !s.is_empty()) {
+            let resolved = resolve_argfile(Path::new(raw_path));
+            if let Some(cp) = parse_rewind_cp_argfile_path(&resolved) {
+                expanded_args.push(("-cp".to_string(), None));
+                expanded_args.push((cp, None));
             } else {
-                argfile_path.to_path_buf()
-            };
-            match fs::metadata(&resolved) {
-                Ok(m) if m.is_file() => match fs::read(&resolved) {
+                expanded_args.push((arg.clone(), Some(resolved)));
+            }
+        } else {
+            expanded_args.push((arg.clone(), None));
+        }
+    }
+    feed(&expanded_args.len().to_string());
+    for (a, user_argfile) in &expanded_args {
+        feed(a);
+        if let Some(resolved) = user_argfile {
+            match fs::metadata(resolved) {
+                Ok(m) if m.is_file() => match fs::read(resolved) {
                     Ok(bytes) => {
                         feed("argfile-sha256");
                         feed(&crate::hash::sha256_hex(&bytes));
@@ -2271,6 +2303,7 @@ fn check_result_cache_with_policy_range_and_mode(
         || req.port_isolation
         || is_no_cache_env()
         || crate::hash::is_uncacheable_inputs_hash(&req.inputs_hash)
+        || crate::hash::is_uncacheable_inputs_hash(launch_fingerprint)
         || req.forced_step.is_some()
         || req.forced_tid.is_some()
         || req.record_branch_points
@@ -4064,6 +4097,9 @@ pub fn create_warm_pool_with_options(
         return Ok(None);
     }
     if !adapter.supports_warm_pool(template_req) {
+        return Ok(None);
+    }
+    if crate::hash::is_uncacheable_inputs_hash(&adapter.launch_fingerprint(template_req)) {
         return Ok(None);
     }
     let Some(server_cmd) = adapter.build_server_command(template_req)? else {
@@ -10897,10 +10933,6 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
         assert_eq!(non_rewind_argfile_path("@"), None);
         assert_eq!(non_rewind_argfile_path("-Xmx256m"), None);
         assert_eq!(
-            non_rewind_argfile_path("@/tmp/rewind-123-0-abcd000011112222.args"),
-            None
-        );
-        assert_eq!(
             non_rewind_argfile_path("@options.args"),
             Some(Path::new("options.args"))
         );
@@ -10914,6 +10946,19 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
         fs::write(classes.join("App.class"), b"\xCA\xFE\xBA\xBE").unwrap();
         let argfile = proj.join("options.args");
         fs::write(&argfile, "-Xmx256m\n").unwrap();
+
+        // Only actual readable `-cp "..."\n` Rewind argfiles are excluded by `non_rewind_argfile_path`.
+        let missing_rewind = dir.path().join("rewind-123-0-abcd000011112222.args");
+        assert_eq!(
+            non_rewind_argfile_path(&format!("@{}", missing_rewind.display())),
+            Some(missing_rewind.as_path())
+        );
+        let real_rewind = dir.path().join("rewind-123-0-0000111122223333.args");
+        fs::write(&real_rewind, "-cp \"/opt/a.jar:/opt/b.jar\"\n").unwrap();
+        assert_eq!(
+            non_rewind_argfile_path(&format!("@{}", real_rewind.display())),
+            None
+        );
 
         let cmd = WorkerCommand {
             program: "/usr/bin/java".to_string(),
@@ -11012,5 +11057,165 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
         assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
         assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
         assert_eq!(adapter.0.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn r_rust_01_user_rewind_named_argfile_hashed_in_fingerprint_and_inputs_hash() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _no_cache_guard = lock_clear_no_cache();
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let classes = proj.join("classes");
+        let agent = dir.path().join("agent.jar");
+        fs::create_dir_all(&classes).unwrap();
+        fs::write(&agent, b"PK\x03\x04agent").unwrap();
+        fs::write(classes.join("App.class"), b"\xCA\xFE\xBA\xBE").unwrap();
+
+        // User-supplied argfile whose basename happens to match `rewind-*.args`.
+        let custom_argfile = proj.join("rewind-custom.args");
+        fs::write(&custom_argfile, "-Xmx256m\n").unwrap();
+        let custom_abs_tok = format!("@{}", custom_argfile.display());
+        assert_eq!(
+            non_rewind_argfile_path(&custom_abs_tok),
+            Some(custom_argfile.as_path())
+        );
+        assert_eq!(parse_rewind_cp_argfile_token(&custom_abs_tok), None);
+
+        // Multi-option line starting with `-cp "` and ending with `"\n` must NOT parse as an internal cp argfile.
+        let multi_argfile = proj.join("rewind-multi.args");
+        fs::write(&multi_argfile, "-cp \"a.jar\" -Dfoo=\"bar\"\n").unwrap();
+        let multi_abs_tok = format!("@{}", multi_argfile.display());
+        assert_eq!(parse_rewind_cp_argfile_token(&multi_abs_tok), None);
+        assert_eq!(
+            non_rewind_argfile_path(&multi_abs_tok),
+            Some(multi_argfile.as_path())
+        );
+
+        let cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec![
+                "@rewind-custom.args".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: Some(proj.clone()),
+        };
+        let fp1 = worker_command_fingerprint(&cmd, &["jvm"]);
+        fs::write(&custom_argfile, "-Xmx512m\n").unwrap();
+        let fp2 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(
+            fp1, fp2,
+            "mutating @rewind-custom.args must invalidate worker_command_fingerprint"
+        );
+
+        let mut req = test_req(RunMode::Check, 1);
+        req.runtime = RuntimeKind::Jvm;
+        req.runtime_version = "21.0.5".to_string();
+        req.no_cache = false;
+
+        let hash_for = |arg_tok: &str| {
+            crate::hash::hash_jvm_inputs_with_config(
+                &agent,
+                std::slice::from_ref(&classes),
+                &req.runtime_version,
+                &req.target,
+                req.max_steps,
+                req.timeout_virtual_ns,
+                &[arg_tok.to_string()],
+                req.virtual_cpus,
+                &req.timezone,
+                &req.locale,
+                &req.perturbations,
+            )
+            .unwrap()
+        };
+
+        let ih1 = hash_for(&custom_abs_tok);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&ih1));
+        fs::write(&custom_argfile, "-Xmx1g\n").unwrap();
+        let ih2 = hash_for(&custom_abs_tok);
+        assert_ne!(
+            ih1, ih2,
+            "mutating @rewind-custom.args must invalidate hash_jvm_inputs_with_config"
+        );
+
+        // Missing @rewind-missing.args must mark inputs_hash uncacheable and bypass ResultCache.
+        let missing_tok = format!("@{}", proj.join("rewind-missing.args").display());
+        req.inputs_hash = hash_for(&missing_tok);
+        assert!(crate::hash::is_uncacheable_inputs_hash(&req.inputs_hash));
+
+        struct SimpleAdapter(AtomicUsize, String);
+        impl WorkerAdapter for SimpleAdapter {
+            fn build_command(
+                &self,
+                _: &RunRequest,
+                _: &Path,
+                _: &Path,
+            ) -> Result<WorkerCommand> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let script = cache_test_script(Some(CACHE_TEST_EVENTS), true, CACHE_TEST_RESULT);
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script, self.1.clone()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = SimpleAdapter(AtomicUsize::new(0), missing_tok);
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert_eq!(adapter.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn r_rust_02_uncacheable_launch_fingerprint_bypasses_result_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _no_cache_guard = lock_clear_no_cache();
+
+        struct UncacheableLaunchAdapter(AtomicUsize);
+        impl WorkerAdapter for UncacheableLaunchAdapter {
+            fn build_command(
+                &self,
+                _: &RunRequest,
+                _: &Path,
+                _: &Path,
+            ) -> Result<WorkerCommand> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let script = cache_test_script(Some(CACHE_TEST_EVENTS), true, CACHE_TEST_RESULT);
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+
+            fn launch_fingerprint(&self, _req: &RunRequest) -> String {
+                format!(
+                    "{}sha256:broken_pythonpath",
+                    crate::hash::UNCACHEABLE_INPUTS_HASH_PREFIX
+                )
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = UncacheableLaunchAdapter(AtomicUsize::new(0));
+        let wrapped = LaunchPolicyAdapter::empty_home_path(Box::new(UncacheableLaunchAdapter(AtomicUsize::new(0))), true, false);
+        let mut req = test_req(RunMode::Check, 1);
+        req.no_cache = false;
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&req.inputs_hash));
+        assert!(crate::hash::is_uncacheable_inputs_hash(
+            &wrapped.launch_fingerprint(&req)
+        ));
+
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert_eq!(adapter.0.load(Ordering::SeqCst), 2);
     }
 }

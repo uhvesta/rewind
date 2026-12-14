@@ -59,11 +59,13 @@ public final class FieldMetaCache {
     private static final class FieldSpec {
         final int access;
         final boolean skip;
+        final boolean skipStaticUndo;
         final boolean isVolatile;
 
-        FieldSpec(int access, boolean skip, boolean isVolatile) {
+        FieldSpec(int access, boolean skip, boolean skipStaticUndo, boolean isVolatile) {
             this.access = access;
             this.skip = skip;
+            this.skipStaticUndo = skipStaticUndo;
             this.isVolatile = isVolatile;
         }
     }
@@ -229,6 +231,22 @@ public final class FieldMetaCache {
             return skipFields.contains(fieldName);
         }
 
+        boolean isSkipStaticUndoField(String fieldName, String descriptor) {
+            if (fieldName == null || !hasDescriptorSpecs) {
+                return false;
+            }
+            if (descriptor != null) {
+                FieldSpec spec = fieldSpecs.get(new FieldKey(fieldName, descriptor));
+                return spec != null && spec.skipStaticUndo;
+            }
+            for (Map.Entry<FieldKey, FieldSpec> entry : fieldSpecs.entrySet()) {
+                if (fieldName.equals(entry.getKey().name)) {
+                    return entry.getValue().skipStaticUndo;
+                }
+            }
+            return false;
+        }
+
         boolean isVolatileField(String fieldName, String descriptor) {
             if (fieldName == null) {
                 return false;
@@ -300,19 +318,43 @@ public final class FieldMetaCache {
             int access,
             String fieldName,
             String descriptor) {
-        if ((access & Opcodes.ACC_SYNTHETIC) != 0) {
-            return true;
+        if ((access & Opcodes.ACC_STATIC) != 0) {
+            return isVerifiedSyntheticStaticField(ownerInternalName, ownerIsEnum, access, fieldName, descriptor);
         }
-        if (fieldName == null) {
+        return (access & Opcodes.ACC_SYNTHETIC) != 0;
+    }
+
+    static boolean isVerifiedSyntheticStaticField(
+            String ownerInternalName,
+            boolean ownerIsEnum,
+            int access,
+            String fieldName,
+            String descriptor) {
+        if ((access & Opcodes.ACC_STATIC) == 0 || fieldName == null) {
             return false;
         }
-        if (ownerIsEnum
-                && (access & Opcodes.ACC_STATIC) != 0
-                && (access & Opcodes.ACC_FINAL) != 0
-                && ("$VALUES".equals(fieldName) || "ENUM$VALUES".equals(fieldName))
+        boolean isSynthetic = (access & Opcodes.ACC_SYNTHETIC) != 0;
+        boolean isFinal = (access & Opcodes.ACC_FINAL) != 0;
+        if ("$assertionsDisabled".equals(fieldName) && "Z".equals(descriptor)) {
+            return isSynthetic && isFinal;
+        }
+        if (("$VALUES".equals(fieldName) || "ENUM$VALUES".equals(fieldName))
+                && ownerIsEnum
+                && isFinal
                 && ownerInternalName != null
                 && ("[L" + ownerInternalName + ";").equals(descriptor)) {
             return true;
+        }
+        if (fieldName.startsWith("$SwitchMap$") && "[I".equals(descriptor)) {
+            return isSynthetic && isFinal;
+        }
+        if (fieldName.startsWith("$SWITCH_TABLE$") && "[I".equals(descriptor)) {
+            return isSynthetic && (isFinal || (access & Opcodes.ACC_PRIVATE) != 0);
+        }
+        if ("$jacocoData".equals(fieldName) && "[Z".equals(descriptor)) {
+            return isSynthetic && (isFinal
+                    || (access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_TRANSIENT))
+                    == (Opcodes.ACC_PRIVATE | Opcodes.ACC_TRANSIENT));
         }
         return false;
     }
@@ -328,6 +370,16 @@ public final class FieldMetaCache {
         }
         ClassFieldInfo declaring = findDeclaringClassInfo(loader, ownerInternalName, fieldName, descriptor);
         return declaring != null && declaring.isSkipField(fieldName, descriptor);
+    }
+
+    /** Whether static-undo barriers may exempt this field as an immutable compiler-synthetic static. */
+    public boolean shouldSkipStaticUndoField(
+            ClassLoader loader, String ownerInternalName, String fieldName, String descriptor) {
+        if (fieldName == null) {
+            return false;
+        }
+        ClassFieldInfo declaring = findDeclaringClassInfo(loader, ownerInternalName, fieldName, descriptor);
+        return declaring != null && declaring.isSkipStaticUndoField(fieldName, descriptor);
     }
 
     /** Resolves declaring-class metadata for {@code fieldName} in {@code ownerInternalName}'s hierarchy, or null. */
@@ -589,12 +641,16 @@ public final class FieldMetaCache {
             declared.add(name);
             accessByName.put(name, Integer.valueOf(access));
             boolean synthetic = isVerifiedSyntheticField(ownerInternalName, ownerIsEnum, access, name, safeDesc);
+            boolean skipStaticUndo = isVerifiedSyntheticStaticField(
+                    ownerInternalName, ownerIsEnum, access, name, safeDesc);
             boolean immutableBinding = (access & Opcodes.ACC_FINAL) != 0;
             boolean skipField = synthetic || immutableBinding;
             boolean volField = !skipField && (access & Opcodes.ACC_VOLATILE) != 0;
             if (skipField) skip.add(name);
             else if (volField) volatiles.add(name);
-            fieldSpecs.put(new FieldKey(name, safeDesc), new FieldSpec(access, skipField, volField));
+            fieldSpecs.put(
+                    new FieldKey(name, safeDesc),
+                    new FieldSpec(access, skipField, skipStaticUndo, volField));
             if (!synthetic && (access & Opcodes.ACC_STATIC) != 0
                     && (!immutableBinding || mutableReference(safeDesc))) mutable = true;
         }

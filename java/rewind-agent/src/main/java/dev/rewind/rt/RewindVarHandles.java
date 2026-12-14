@@ -888,6 +888,13 @@ public final class RewindVarHandles {
     public static Object varHandleMaybeStaleObject(
             Object vh, Object c0, Object c1, Object actualVal, String methodName,
             boolean establishHb, String sourceFile, int line) {
+        return varHandleMaybeStaleObject(
+                vh, c0, c1, actualVal, methodName, establishHb, sourceFile, line, Object.class);
+    }
+
+    public static Object varHandleMaybeStaleObject(
+            Object vh, Object c0, Object c1, Object actualVal, String methodName,
+            boolean establishHb, String sourceFile, int line, Class<?> readerType) {
         String opName = (methodName != null && !methodName.isEmpty())
                 ? methodName
                 : (establishHb ? "getVolatile" : "get");
@@ -907,13 +914,23 @@ public final class RewindVarHandles {
                         checkTarget = r.target;
                     }
                     boolean allowStale = r.stale && actualVal != RewindScheduler.UNKNOWN_OLD_VALUE;
-                    res = sched.maybeStaleWeakRead(r.target, r.fieldId, r.descriptor, actualVal, opName, establishHb,
-                            RewindHooks.resolveLoc(sourceFile, line), allowStale, isPlain, r.byteOrder);
+                    res = sched.maybeStaleWeakRead(
+                            r.target, r.fieldId, r.descriptor, actualVal, opName, establishHb,
+                            RewindHooks.resolveLoc(sourceFile, line), allowStale, isPlain, r.byteOrder,
+                            readerType);
                 }
             }
         }
         RewindHooks.onAtomicTarget(checkTarget, VARHANDLE_OWNER, opName, sourceFile, line);
         return res;
+    }
+
+    public static Object coerceReturnValue(Class<?> retType, Object candidate, Object fallback) {
+        if (retType == void.class) {
+            return null;
+        }
+        Object coerced = RewindScheduler.coerceVarHandleReadValue(retType, candidate);
+        return coerced != RewindScheduler.UNKNOWN_OLD_VALUE ? coerced : fallback;
     }
 
     public static int varHandleMaybeStaleInt(
@@ -926,8 +943,8 @@ public final class RewindVarHandles {
             Object vh, Object c0, Object c1, int actualVal, String methodName,
             boolean establishHb, String sourceFile, int line) {
         Object res = varHandleMaybeStaleObject(
-                vh, c0, c1, Integer.valueOf(actualVal), methodName, establishHb, sourceFile, line);
-        return res instanceof Integer ? (Integer) res : actualVal;
+                vh, c0, c1, Integer.valueOf(actualVal), methodName, establishHb, sourceFile, line, int.class);
+        return ((Integer) coerceReturnValue(int.class, res, Integer.valueOf(actualVal))).intValue();
     }
 
     public static long varHandleMaybeStaleLong(
@@ -940,8 +957,8 @@ public final class RewindVarHandles {
             Object vh, Object c0, Object c1, long actualVal, String methodName,
             boolean establishHb, String sourceFile, int line) {
         Object res = varHandleMaybeStaleObject(
-                vh, c0, c1, Long.valueOf(actualVal), methodName, establishHb, sourceFile, line);
-        return res instanceof Long ? (Long) res : actualVal;
+                vh, c0, c1, Long.valueOf(actualVal), methodName, establishHb, sourceFile, line, long.class);
+        return ((Long) coerceReturnValue(long.class, res, Long.valueOf(actualVal))).longValue();
     }
 
     public static boolean varHandleMaybeStaleBoolean(
@@ -954,8 +971,8 @@ public final class RewindVarHandles {
             Object vh, Object c0, Object c1, boolean actualVal, String methodName,
             boolean establishHb, String sourceFile, int line) {
         Object res = varHandleMaybeStaleObject(
-                vh, c0, c1, Boolean.valueOf(actualVal), methodName, establishHb, sourceFile, line);
-        return res instanceof Boolean ? (Boolean) res : actualVal;
+                vh, c0, c1, Boolean.valueOf(actualVal), methodName, establishHb, sourceFile, line, boolean.class);
+        return ((Boolean) coerceReturnValue(boolean.class, res, Boolean.valueOf(actualVal))).booleanValue();
     }
 
     public static byte varHandleMaybeStaleByte(
@@ -968,8 +985,8 @@ public final class RewindVarHandles {
             Object vh, Object c0, Object c1, byte actualVal, String methodName,
             boolean establishHb, String sourceFile, int line) {
         Object res = varHandleMaybeStaleObject(
-                vh, c0, c1, Byte.valueOf(actualVal), methodName, establishHb, sourceFile, line);
-        return res instanceof Byte ? (Byte) res : actualVal;
+                vh, c0, c1, Byte.valueOf(actualVal), methodName, establishHb, sourceFile, line, byte.class);
+        return ((Byte) coerceReturnValue(byte.class, res, Byte.valueOf(actualVal))).byteValue();
     }
 
     public static short varHandleMaybeStaleShort(
@@ -982,8 +999,8 @@ public final class RewindVarHandles {
             Object vh, Object c0, Object c1, short actualVal, String methodName,
             boolean establishHb, String sourceFile, int line) {
         Object res = varHandleMaybeStaleObject(
-                vh, c0, c1, Short.valueOf(actualVal), methodName, establishHb, sourceFile, line);
-        return res instanceof Short ? (Short) res : actualVal;
+                vh, c0, c1, Short.valueOf(actualVal), methodName, establishHb, sourceFile, line, short.class);
+        return ((Short) coerceReturnValue(short.class, res, Short.valueOf(actualVal))).shortValue();
     }
 
     public static char varHandleMaybeStaleChar(
@@ -996,8 +1013,8 @@ public final class RewindVarHandles {
             Object vh, Object c0, Object c1, char actualVal, String methodName,
             boolean establishHb, String sourceFile, int line) {
         Object res = varHandleMaybeStaleObject(
-                vh, c0, c1, Character.valueOf(actualVal), methodName, establishHb, sourceFile, line);
-        return res instanceof Character ? (Character) res : actualVal;
+                vh, c0, c1, Character.valueOf(actualVal), methodName, establishHb, sourceFile, line, char.class);
+        return ((Character) coerceReturnValue(char.class, res, Character.valueOf(actualVal))).charValue();
     }
 
     public static float varHandleMaybeStaleFloat(
@@ -1010,8 +1027,8 @@ public final class RewindVarHandles {
             Object vh, Object c0, Object c1, float actualVal, String methodName,
             boolean establishHb, String sourceFile, int line) {
         Object res = varHandleMaybeStaleObject(
-                vh, c0, c1, Float.valueOf(actualVal), methodName, establishHb, sourceFile, line);
-        return res instanceof Float ? (Float) res : actualVal;
+                vh, c0, c1, Float.valueOf(actualVal), methodName, establishHb, sourceFile, line, float.class);
+        return ((Float) coerceReturnValue(float.class, res, Float.valueOf(actualVal))).floatValue();
     }
 
     public static double varHandleMaybeStaleDouble(
@@ -1024,8 +1041,8 @@ public final class RewindVarHandles {
             Object vh, Object c0, Object c1, double actualVal, String methodName,
             boolean establishHb, String sourceFile, int line) {
         Object res = varHandleMaybeStaleObject(
-                vh, c0, c1, Double.valueOf(actualVal), methodName, establishHb, sourceFile, line);
-        return res instanceof Double ? (Double) res : actualVal;
+                vh, c0, c1, Double.valueOf(actualVal), methodName, establishHb, sourceFile, line, double.class);
+        return ((Double) coerceReturnValue(double.class, res, Double.valueOf(actualVal))).doubleValue();
     }
 
     // ---------------------------------------------------------------------------------------------------------

@@ -229,6 +229,141 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "longValue", "intValue", "doubleValue", "floatValue"
     );
 
+    private static final Map<String, Set<String>> ATOMIC_API_METHODS = buildAtomicApiMethods();
+
+    private static Map<String, Set<String>> buildAtomicApiMethods() {
+        Map<String, Set<String>> m = new HashMap<>();
+        m.put("java/util/concurrent/atomic/AtomicInteger", buildStandardAtomicMethods(
+                "", "I", "Ljava/util/function/IntUnaryOperator;",
+                "Ljava/util/function/IntBinaryOperator;", true, true, true));
+        m.put("java/util/concurrent/atomic/AtomicLong", buildStandardAtomicMethods(
+                "", "J", "Ljava/util/function/LongUnaryOperator;",
+                "Ljava/util/function/LongBinaryOperator;", true, true, true));
+        m.put("java/util/concurrent/atomic/AtomicBoolean", buildStandardAtomicMethods(
+                "", "Z", null, null, true, false, false));
+        m.put("java/util/concurrent/atomic/AtomicReference", buildStandardAtomicMethods(
+                "", "Ljava/lang/Object;", "Ljava/util/function/UnaryOperator;",
+                "Ljava/util/function/BinaryOperator;", true, false, false));
+        m.put("java/util/concurrent/atomic/AtomicIntegerArray", buildStandardAtomicMethods(
+                "I", "I", "Ljava/util/function/IntUnaryOperator;",
+                "Ljava/util/function/IntBinaryOperator;", true, true, false));
+        m.put("java/util/concurrent/atomic/AtomicLongArray", buildStandardAtomicMethods(
+                "I", "J", "Ljava/util/function/LongUnaryOperator;",
+                "Ljava/util/function/LongBinaryOperator;", true, true, false));
+        m.put("java/util/concurrent/atomic/AtomicReferenceArray", buildStandardAtomicMethods(
+                "I", "Ljava/lang/Object;", "Ljava/util/function/UnaryOperator;",
+                "Ljava/util/function/BinaryOperator;", true, false, false));
+        m.put("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", buildStandardAtomicMethods(
+                "Ljava/lang/Object;", "I", "Ljava/util/function/IntUnaryOperator;",
+                "Ljava/util/function/IntBinaryOperator;", false, true, false));
+        m.put("java/util/concurrent/atomic/AtomicLongFieldUpdater", buildStandardAtomicMethods(
+                "Ljava/lang/Object;", "J", "Ljava/util/function/LongUnaryOperator;",
+                "Ljava/util/function/LongBinaryOperator;", false, true, false));
+        m.put("java/util/concurrent/atomic/AtomicReferenceFieldUpdater", buildStandardAtomicMethods(
+                "Ljava/lang/Object;", "Ljava/lang/Object;", "Ljava/util/function/UnaryOperator;",
+                "Ljava/util/function/BinaryOperator;", false, false, false));
+        m.put("java/util/concurrent/atomic/AtomicStampedReference", unmodifiableSet(
+                "getReference()Ljava/lang/Object;",
+                "getStamp()I",
+                "get([I)Ljava/lang/Object;",
+                "set(Ljava/lang/Object;I)V",
+                "compareAndSet(Ljava/lang/Object;Ljava/lang/Object;II)Z",
+                "weakCompareAndSet(Ljava/lang/Object;Ljava/lang/Object;II)Z",
+                "attemptStamp(Ljava/lang/Object;I)Z"
+        ));
+        m.put("java/util/concurrent/atomic/AtomicMarkableReference", unmodifiableSet(
+                "getReference()Ljava/lang/Object;",
+                "isMarked()Z",
+                "get([Z)Ljava/lang/Object;",
+                "set(Ljava/lang/Object;Z)V",
+                "compareAndSet(Ljava/lang/Object;Ljava/lang/Object;ZZ)Z",
+                "weakCompareAndSet(Ljava/lang/Object;Ljava/lang/Object;ZZ)Z",
+                "attemptMark(Ljava/lang/Object;Z)Z"
+        ));
+        m.put("java/util/concurrent/atomic/LongAdder", unmodifiableSet(
+                "add(J)V", "increment()V", "decrement()V",
+                "sum()J", "reset()V", "sumThenReset()J",
+                "intValue()I", "longValue()J", "floatValue()F", "doubleValue()D"
+        ));
+        m.put("java/util/concurrent/atomic/DoubleAdder", unmodifiableSet(
+                "add(D)V", "sum()D", "reset()V", "sumThenReset()D",
+                "intValue()I", "longValue()J", "floatValue()F", "doubleValue()D"
+        ));
+        m.put("java/util/concurrent/atomic/LongAccumulator", unmodifiableSet(
+                "accumulate(J)V", "get()J", "reset()V", "getThenReset()J",
+                "intValue()I", "longValue()J", "floatValue()F", "doubleValue()D"
+        ));
+        m.put("java/util/concurrent/atomic/DoubleAccumulator", unmodifiableSet(
+                "accumulate(D)V", "get()D", "reset()V", "getThenReset()D",
+                "intValue()I", "longValue()J", "floatValue()F", "doubleValue()D"
+        ));
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static Set<String> buildStandardAtomicMethods(
+            String prefix,
+            String val,
+            String unaryOp,
+            String binaryOp,
+            boolean includeVarHandleModes,
+            boolean includeMathOps,
+            boolean includeNumberOps
+    ) {
+        Set<String> s = new HashSet<>();
+        s.add("get(" + prefix + ")" + val);
+        s.add("set(" + prefix + val + ")V");
+        s.add("lazySet(" + prefix + val + ")V");
+        s.add("getAndSet(" + prefix + val + ")" + val);
+        s.add("compareAndSet(" + prefix + val + val + ")Z");
+        s.add("weakCompareAndSet(" + prefix + val + val + ")Z");
+        if (includeVarHandleModes) {
+            s.add("getAcquire(" + prefix + ")" + val);
+            s.add("getOpaque(" + prefix + ")" + val);
+            s.add("getPlain(" + prefix + ")" + val);
+            s.add("setRelease(" + prefix + val + ")V");
+            s.add("setOpaque(" + prefix + val + ")V");
+            s.add("setPlain(" + prefix + val + ")V");
+            s.add("weakCompareAndSetPlain(" + prefix + val + val + ")Z");
+            s.add("weakCompareAndSetAcquire(" + prefix + val + val + ")Z");
+            s.add("weakCompareAndSetRelease(" + prefix + val + val + ")Z");
+            s.add("weakCompareAndSetVolatile(" + prefix + val + val + ")Z");
+            s.add("compareAndExchange(" + prefix + val + val + ")" + val);
+            s.add("compareAndExchangeAcquire(" + prefix + val + val + ")" + val);
+            s.add("compareAndExchangeRelease(" + prefix + val + val + ")" + val);
+        }
+        if (includeMathOps) {
+            s.add("getAndIncrement(" + prefix + ")" + val);
+            s.add("incrementAndGet(" + prefix + ")" + val);
+            s.add("getAndDecrement(" + prefix + ")" + val);
+            s.add("decrementAndGet(" + prefix + ")" + val);
+            s.add("getAndAdd(" + prefix + val + ")" + val);
+            s.add("addAndGet(" + prefix + val + ")" + val);
+        }
+        if (unaryOp != null) {
+            s.add("getAndUpdate(" + prefix + unaryOp + ")" + val);
+            s.add("updateAndGet(" + prefix + unaryOp + ")" + val);
+        }
+        if (binaryOp != null) {
+            s.add("getAndAccumulate(" + prefix + val + binaryOp + ")" + val);
+            s.add("accumulateAndGet(" + prefix + val + binaryOp + ")" + val);
+        }
+        if (includeNumberOps) {
+            s.add("intValue()I");
+            s.add("longValue()J");
+            s.add("floatValue()F");
+            s.add("doubleValue()D");
+        }
+        return Collections.unmodifiableSet(s);
+    }
+
+    private static boolean isAtomicApiMethod(String atomicFamily, String name, String descriptor) {
+        if (atomicFamily == null || name == null || descriptor == null) {
+            return false;
+        }
+        Set<String> signatures = ATOMIC_API_METHODS.get(atomicFamily);
+        return signatures != null && signatures.contains(name + descriptor);
+    }
+
     private static final String VARHANDLE_OWNER = "java/lang/invoke/VarHandle";
     private static final String VARHANDLES = "dev/rewind/rt/RewindVarHandles";
 
@@ -2395,6 +2530,52 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return new Handle(Opcodes.H_INVOKESTATIC, className, name, bridgeDesc, isInterface);
         }
 
+        Handle atomicBridge(
+                String owner,
+                String atomicFamily,
+                String name,
+                String descriptor,
+                int line
+        ) {
+            String bridgeDesc = "(L" + owner + ";" + descriptor.substring(1);
+            if (probeOnlyBridges) {
+                return new Handle(Opcodes.H_INVOKESTATIC, className, "$rewind$atomic_" + name + "$probe",
+                        bridgeDesc, isInterface);
+            }
+            Type[] argTypes = Type.getArgumentTypes(descriptor);
+            Type retType = Type.getReturnType(descriptor);
+            boolean isWeakCas = name.startsWith("weakCompareAndSet")
+                    && retType.getSort() == Type.BOOLEAN;
+            boolean isExchange = name.startsWith("compareAndExchange") && argTypes.length >= 2
+                    && retType.equals(argTypes[argTypes.length - 2]);
+            if (computeMaxsMode && (isWeakCas || isExchange)) {
+                throw new RequiresComputeFramesException();
+            }
+            String bridgeName = nextBridgeName("atomic_" + name);
+            int access = Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC
+                    | (isInterface ? Opcodes.ACC_PUBLIC : Opcodes.ACC_PRIVATE);
+            MethodVisitor rawBridge = super.visitMethod(access, bridgeName, bridgeDesc, null, null);
+            org.objectweb.asm.commons.GeneratorAdapter ga = new org.objectweb.asm.commons.GeneratorAdapter(
+                    rawBridge, access, bridgeName, bridgeDesc);
+            ga.visitCode();
+            int targetLocal = ga.newLocal(Type.getObjectType(owner));
+            ga.loadArg(0);
+            ga.storeLocal(targetLocal);
+            int[] argLocals = new int[argTypes.length];
+            for (int i = 0; i < argTypes.length; i++) {
+                argLocals[i] = ga.newLocal(argTypes[i]);
+                ga.loadArg(i + 1);
+                ga.storeLocal(argLocals[i]);
+            }
+            RewindMethodVisitor.emitInstrumentedAtomicCall(
+                    ga, rawBridge, Opcodes.INVOKEVIRTUAL, owner, atomicFamily, name, descriptor, false,
+                    sourceFile, line, computeMaxsMode, targetLocal, argLocals, argTypes);
+            ga.returnValue();
+            ga.visitMaxs(0, 0);
+            ga.visitEnd();
+            return new Handle(Opcodes.H_INVOKESTATIC, className, bridgeName, bridgeDesc, isInterface);
+        }
+
         Handle byteBufferAliasBridge(String owner, String methodName, String methodDesc) {
             String bridgeDesc = "(L" + owner + ";" + methodDesc.substring(1);
             if (probeOnlyBridges) {
@@ -3379,7 +3560,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     || owner.startsWith("org/jacoco/")
                     || RewindTypeFilter.isJdkCore(owner)
                     || isRewindInternal(owner)
-                    || fieldMetaCache.shouldSkipField(loader, owner, name, descriptor)) {
+                    || fieldMetaCache.shouldSkipStaticUndoField(loader, owner, name, descriptor)) {
                 return;
             }
             FieldMetaCache.ClassFieldInfo declaringMeta =
@@ -4397,6 +4578,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                                 "(Ljava/util/concurrent/Future;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;", false);
                     }
                 }
+                if (ATOMIC_METHODS.contains(name)) {
+                    String atomicFamily = resolveAtomicFamily(owner);
+                    if (isAtomicApiMethod(atomicFamily, name, desc)) {
+                        return enclosing.atomicBridge(owner, atomicFamily, name, desc, currentLine);
+                    }
+                }
                 if ("java/util/TimerTask".equals(owner)) {
                     if ("cancel".equals(name) && "()Z".equals(desc)) {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "timerTaskCancel",
@@ -4548,7 +4735,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     || owner.startsWith("org/jacoco/")
                     || RewindTypeFilter.isJdkCore(owner)
                     || isRewindInternal(owner)
-                    || fieldMetaCache.shouldSkipField(loader, owner, name, descriptor);
+                    || fieldMetaCache.shouldSkipStaticUndoField(loader, owner, name, descriptor);
         }
 
         private List<Handle> collectPutStaticHandlesFromIndy(Handle bsm, Object[] bsmArgs) {
@@ -5569,110 +5756,32 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
 
             // Atomic* pre-access preemption hook
-            if (opcode == Opcodes.INVOKEVIRTUAL && ATOMIC_METHODS.contains(name) && isSubclassOf(owner, ATOMIC_OWNERS)) {
-                if (isInit && !methodEntered) {
-                    super.visitLdcInsn(owner);
-                    super.visitLdcInsn(name);
-                    pushFileLine();
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicAccess",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
-                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+            if (opcode == Opcodes.INVOKEVIRTUAL && ATOMIC_METHODS.contains(name)) {
+                String atomicFamily = resolveAtomicFamily(owner);
+                if (isAtomicApiMethod(atomicFamily, name, descriptor)) {
+                    if (isInit && !methodEntered) {
+                        super.visitLdcInsn(owner);
+                        super.visitLdcInsn(name);
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicAccess",
+                                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
+                        super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                        return;
+                    }
+                    Type[] argTypes = Type.getArgumentTypes(descriptor);
+                    int[] argLocals = new int[argTypes.length];
+                    for (int i = argTypes.length - 1; i >= 0; i--) {
+                        argLocals[i] = newLocal(argTypes[i]);
+                        storeLocal(argLocals[i]);
+                    }
+                    int targetLocal = newLocal(Type.getObjectType(owner));
+                    storeLocal(targetLocal);
+                    emitInstrumentedAtomicCall(
+                            this, mv, opcode, owner, atomicFamily, name, descriptor, isInterface,
+                            sourceFile, currentLine, enclosing.computeMaxsMode,
+                            targetLocal, argLocals, argTypes);
                     return;
                 }
-                boolean isWeakCas = name.startsWith("weakCompareAndSet")
-                        && Type.getReturnType(descriptor).getSort() == Type.BOOLEAN;
-                Type[] argTypes = Type.getArgumentTypes(descriptor);
-                int[] argLocals = new int[argTypes.length];
-                for (int i = argTypes.length - 1; i >= 0; i--) {
-                    argLocals[i] = newLocal(argTypes[i]);
-                    storeLocal(argLocals[i]);
-                }
-                int targetLocal = newLocal(Type.getObjectType(owner));
-                super.visitInsn(Opcodes.DUP);
-                storeLocal(targetLocal);
-                boolean isAtomicArray = isSubclassOf(owner, ATOMIC_ARRAY_OWNERS);
-                boolean isFieldUpdater = !isAtomicArray && isSubclassOf(owner, ATOMIC_FIELD_UPDATER_OWNERS);
-                int locArgLocal = -1;
-                if (isAtomicArray && argTypes.length >= 1 && argTypes[0].getSort() == Type.INT) {
-                    locArgLocal = newLocal(Type.getType(Object.class));
-                    loadLocal(argLocals[0]);
-                    box(Type.INT_TYPE);
-                    storeLocal(locArgLocal);
-                } else if (isFieldUpdater && argTypes.length >= 1 && isReference(argTypes[0])) {
-                    locArgLocal = argLocals[0];
-                }
-                for (int i = 0; i < argTypes.length; i++) {
-                    loadLocal(argLocals[i]);
-                }
-                if (!isWeakCas) {
-                    super.visitLdcInsn(owner);
-                    super.visitLdcInsn(name);
-                    pushFileLine();
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicAccess",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
-                }
-                loadLocal(targetLocal);
-                if (locArgLocal >= 0) {
-                    loadLocal(locArgLocal);
-                }
-                super.visitLdcInsn(owner);
-                super.visitLdcInsn(name);
-                pushFileLine();
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicTarget",
-                        locArgLocal >= 0
-                                ? "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V"
-                                : "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
-                        false);
-                if (isWeakCas) {
-                    emitWeakCasOrInvoke(opcode, owner, name, descriptor, isInterface, targetLocal, argLocals, argTypes);
-                } else {
-                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-                }
-                // A2:JMM-03: emitted unconditionally; the runtime takes the edge when detectRaces OR staleReads
-                // is on (both are per-session, so a transform-time flag cannot decide this).
-                {
-                    Type result = Type.getReturnType(descriptor);
-                    boolean exchange = name.startsWith("compareAndExchange") && argTypes.length >= 2
-                            && result.equals(argTypes[argTypes.length - 2]);
-                    if (exchange && enclosing.computeMaxsMode) {
-                        // The success test below branches; COMPUTE_MAXS cannot emit its stack-map frames.
-                        throw new RequiresComputeFramesException();
-                    }
-                    boolean cas = ("compareAndSet".equals(name) || isWeakCas
-                            || "attemptStamp".equals(name) || "attemptMark".equals(name))
-                            && result.equals(Type.BOOLEAN_TYPE);
-                    int witness = -1;
-                    if (cas || exchange) {
-                        witness = newLocal(result);
-                        super.visitInsn(result.getSize() == 2 ? Opcodes.DUP2 : Opcodes.DUP);
-                        storeLocal(witness);
-                    }
-                    loadLocal(targetLocal);
-                    if (locArgLocal >= 0) {
-                        loadLocal(locArgLocal);
-                    }
-                    super.visitLdcInsn(name);
-                    if (cas) {
-                        loadLocal(witness);
-                    } else if (exchange) {
-                        Label equal = new Label();
-                        Label done = new Label();
-                        jumpIfExchangeOutcome(result, witness, argLocals[argTypes.length - 2], true, equal);
-                        push(false);
-                        goTo(done);
-                        mark(equal);
-                        push(true);
-                        mark(done);
-                    } else {
-                        push(true);
-                    }
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicAfter",
-                            locArgLocal >= 0
-                                    ? "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;Z)V"
-                                    : "(Ljava/lang/Object;Ljava/lang/String;Z)V",
-                            false);
-                }
-                return;
             }
 
             // Random
@@ -6629,7 +6738,133 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 int[] argLocals,
                 Type[] argTypes
         ) {
-            if (enclosing.computeMaxsMode) {
+            emitWeakCasOrInvoke(
+                    this, mv, opcode, owner, name, descriptor, isInterface,
+                    sourceFile, currentLine, enclosing.computeMaxsMode,
+                    receiverLocal, argLocals, argTypes);
+        }
+
+        private static void emitInstrumentedAtomicCall(
+                org.objectweb.asm.commons.GeneratorAdapter ga,
+                MethodVisitor outMv,
+                int opcode,
+                String owner,
+                String atomicFamily,
+                String name,
+                String descriptor,
+                boolean isInterface,
+                String sourceFile,
+                int line,
+                boolean computeMaxsMode,
+                int targetLocal,
+                int[] argLocals,
+                Type[] argTypes
+        ) {
+            boolean isWeakCas = name.startsWith("weakCompareAndSet")
+                    && Type.getReturnType(descriptor).getSort() == Type.BOOLEAN;
+            boolean isAtomicArray = ATOMIC_ARRAY_OWNERS.contains(atomicFamily);
+            boolean isFieldUpdater = !isAtomicArray && ATOMIC_FIELD_UPDATER_OWNERS.contains(atomicFamily);
+            int locArgLocal = -1;
+            if (isAtomicArray && argTypes.length >= 1 && argTypes[0].getSort() == Type.INT) {
+                locArgLocal = ga.newLocal(Type.getType(Object.class));
+                ga.loadLocal(argLocals[0]);
+                ga.box(Type.INT_TYPE);
+                ga.storeLocal(locArgLocal);
+            } else if (isFieldUpdater && argTypes.length >= 1 && isReference(argTypes[0])) {
+                locArgLocal = argLocals[0];
+            }
+            if (!isWeakCas) {
+                outMv.visitLdcInsn(owner);
+                outMv.visitLdcInsn(name);
+                outMv.visitLdcInsn(sourceFile);
+                emitInt(outMv, line);
+                outMv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicAccess",
+                        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
+            }
+            ga.loadLocal(targetLocal);
+            if (locArgLocal >= 0) {
+                ga.loadLocal(locArgLocal);
+            }
+            outMv.visitLdcInsn(owner);
+            outMv.visitLdcInsn(name);
+            outMv.visitLdcInsn(sourceFile);
+            emitInt(outMv, line);
+            outMv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicTarget",
+                    locArgLocal >= 0
+                            ? "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V"
+                            : "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
+                    false);
+            ga.loadLocal(targetLocal);
+            for (int i = 0; i < argLocals.length; i++) {
+                ga.loadLocal(argLocals[i]);
+            }
+            if (isWeakCas) {
+                emitWeakCasOrInvoke(
+                        ga, outMv, opcode, owner, name, descriptor, isInterface,
+                        sourceFile, line, computeMaxsMode, targetLocal, argLocals, argTypes);
+            } else {
+                outMv.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+            }
+            // A2:JMM-03: emitted unconditionally; the runtime takes the edge when detectRaces OR staleReads
+            // is on (both are per-session, so a transform-time flag cannot decide this).
+            Type result = Type.getReturnType(descriptor);
+            boolean exchange = name.startsWith("compareAndExchange") && argTypes.length >= 2
+                    && result.equals(argTypes[argTypes.length - 2]);
+            if (exchange && computeMaxsMode) {
+                // The success test below branches; COMPUTE_MAXS cannot emit its stack-map frames.
+                throw new RequiresComputeFramesException();
+            }
+            boolean cas = ("compareAndSet".equals(name) || isWeakCas
+                    || "attemptStamp".equals(name) || "attemptMark".equals(name))
+                    && result.equals(Type.BOOLEAN_TYPE);
+            int witness = -1;
+            if (cas || exchange) {
+                witness = ga.newLocal(result);
+                outMv.visitInsn(result.getSize() == 2 ? Opcodes.DUP2 : Opcodes.DUP);
+                ga.storeLocal(witness);
+            }
+            ga.loadLocal(targetLocal);
+            if (locArgLocal >= 0) {
+                ga.loadLocal(locArgLocal);
+            }
+            outMv.visitLdcInsn(name);
+            if (cas) {
+                ga.loadLocal(witness);
+            } else if (exchange) {
+                Label equal = new Label();
+                Label done = new Label();
+                jumpIfExchangeOutcome(ga, outMv, result, witness, argLocals[argTypes.length - 2], true, equal);
+                ga.push(false);
+                ga.goTo(done);
+                ga.mark(equal);
+                ga.push(true);
+                ga.mark(done);
+            } else {
+                ga.push(true);
+            }
+            outMv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicAfter",
+                    locArgLocal >= 0
+                            ? "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;Z)V"
+                            : "(Ljava/lang/Object;Ljava/lang/String;Z)V",
+                    false);
+        }
+
+        private static void emitWeakCasOrInvoke(
+                org.objectweb.asm.commons.GeneratorAdapter ga,
+                MethodVisitor outMv,
+                int opcode,
+                String owner,
+                String name,
+                String descriptor,
+                boolean isInterface,
+                String sourceFile,
+                int line,
+                boolean computeMaxsMode,
+                int receiverLocal,
+                int[] argLocals,
+                Type[] argTypes
+        ) {
+            if (computeMaxsMode) {
                 throw new RequiresComputeFramesException();
             }
             // Receiver and arguments are on the stack and also in the given locals.
@@ -6638,55 +6873,57 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             Label doRealLabel = new Label();
             Label endLabel = new Label();
             Label noInjectLabel = new Label();
-            super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "armed", "()Z", false);
-            super.visitJumpInsn(Opcodes.IFEQ, doRealLabel);
-            loadLocal(receiverLocal);
-            push(argLocals.length);
-            newArray(Type.getType(Object.class));
+            outMv.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "armed", "()Z", false);
+            outMv.visitJumpInsn(Opcodes.IFEQ, doRealLabel);
+            ga.loadLocal(receiverLocal);
+            ga.push(argLocals.length);
+            ga.newArray(Type.getType(Object.class));
             for (int i = 0; i < argLocals.length; i++) {
-                dup();
-                push(i);
-                loadLocal(argLocals[i]);
-                box(argTypes[i]);
-                arrayStore(Type.getType(Object.class));
+                ga.dup();
+                ga.push(i);
+                ga.loadLocal(argLocals[i]);
+                ga.box(argTypes[i]);
+                ga.arrayStore(Type.getType(Object.class));
             }
-            super.visitLdcInsn(owner);
-            super.visitLdcInsn(name);
-            super.visitLdcInsn(descriptor);
-            super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "weakCasLegal",
+            outMv.visitLdcInsn(owner);
+            outMv.visitLdcInsn(name);
+            outMv.visitLdcInsn(descriptor);
+            outMv.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "weakCasLegal",
                     "(Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z",
                     false);
-            super.visitJumpInsn(Opcodes.IFEQ, noInjectLabel);
-            super.visitLdcInsn(owner);
-            super.visitLdcInsn(name);
-            pushFileLine();
-            super.visitMethodInsn(
+            outMv.visitJumpInsn(Opcodes.IFEQ, noInjectLabel);
+            outMv.visitLdcInsn(owner);
+            outMv.visitLdcInsn(name);
+            outMv.visitLdcInsn(sourceFile);
+            emitInt(outMv, line);
+            outMv.visitMethodInsn(
                     Opcodes.INVOKESTATIC,
                     HOOKS,
                     "shouldInjectWeakCasBefore",
                     "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Z",
                     false
             );
-            super.visitJumpInsn(Opcodes.IFEQ, doRealLabel);
+            outMv.visitJumpInsn(Opcodes.IFEQ, doRealLabel);
 
             for (int i = argTypes.length - 1; i >= 0; i--) {
-                super.visitInsn(argTypes[i].getSize() == 2 ? Opcodes.POP2 : Opcodes.POP);
+                outMv.visitInsn(argTypes[i].getSize() == 2 ? Opcodes.POP2 : Opcodes.POP);
             }
-            super.visitInsn(Opcodes.POP);
-            super.visitInsn(Opcodes.ICONST_0);
-            super.visitJumpInsn(Opcodes.GOTO, endLabel);
+            outMv.visitInsn(Opcodes.POP);
+            outMv.visitInsn(Opcodes.ICONST_0);
+            outMv.visitJumpInsn(Opcodes.GOTO, endLabel);
 
             // Same scheduling point the injection probe would have taken.
-            super.visitLabel(noInjectLabel);
-            super.visitLdcInsn(owner);
-            super.visitLdcInsn(name);
-            pushFileLine();
-            super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "weakCasAccess",
+            outMv.visitLabel(noInjectLabel);
+            outMv.visitLdcInsn(owner);
+            outMv.visitLdcInsn(name);
+            outMv.visitLdcInsn(sourceFile);
+            emitInt(outMv, line);
+            outMv.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "weakCasAccess",
                     "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
 
-            super.visitLabel(doRealLabel);
-            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-            super.visitLabel(endLabel);
+            outMv.visitLabel(doRealLabel);
+            outMv.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+            outMv.visitLabel(endLabel);
         }
 
         /**
@@ -7454,23 +7691,35 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 boolean jumpIfEqual,
                 Label target
         ) {
+            jumpIfExchangeOutcome(this, mv, valueType, witnessLocal, expectedLocal, jumpIfEqual, target);
+        }
+
+        private static void jumpIfExchangeOutcome(
+                org.objectweb.asm.commons.GeneratorAdapter ga,
+                MethodVisitor outMv,
+                Type valueType,
+                int witnessLocal,
+                int expectedLocal,
+                boolean jumpIfEqual,
+                Label target
+        ) {
             if (valueType.getSort() == Type.FLOAT) {
-                loadLocal(witnessLocal);
-                loadLocal(expectedLocal);
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "floatBitsEqual", "(FF)Z", false);
-                ifZCmp(jumpIfEqual ? NE : EQ, target);
+                ga.loadLocal(witnessLocal);
+                ga.loadLocal(expectedLocal);
+                outMv.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "floatBitsEqual", "(FF)Z", false);
+                ga.ifZCmp(jumpIfEqual ? NE : EQ, target);
                 return;
             }
             if (valueType.getSort() == Type.DOUBLE) {
-                loadLocal(witnessLocal);
-                loadLocal(expectedLocal);
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "doubleBitsEqual", "(DD)Z", false);
-                ifZCmp(jumpIfEqual ? NE : EQ, target);
+                ga.loadLocal(witnessLocal);
+                ga.loadLocal(expectedLocal);
+                outMv.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "doubleBitsEqual", "(DD)Z", false);
+                ga.ifZCmp(jumpIfEqual ? NE : EQ, target);
                 return;
             }
-            loadLocal(witnessLocal);
-            loadLocal(expectedLocal);
-            ifCmp(valueType, jumpIfEqual ? EQ : NE, target);
+            ga.loadLocal(witnessLocal);
+            ga.loadLocal(expectedLocal);
+            ga.ifCmp(valueType, jumpIfEqual ? EQ : NE, target);
         }
 
         private static boolean isReference(Type type) {
@@ -7581,13 +7830,27 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     );
                     break;
                 default:
-                    super.visitMethodInsn(
-                            Opcodes.INVOKESTATIC,
-                            VARHANDLES,
-                            "varHandleMaybeStaleObject",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;I)Ljava/lang/Object;",
-                            false
-                    );
+                    if ((classVersion & 0xFFFF) >= Opcodes.V1_5
+                            && (retType.getSort() == Type.ARRAY
+                                    || (retType.getSort() == Type.OBJECT
+                                            && !"java/lang/Object".equals(retType.getInternalName())))) {
+                        super.visitLdcInsn(retType);
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                VARHANDLES,
+                                "varHandleMaybeStaleObject",
+                                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;ILjava/lang/Class;)Ljava/lang/Object;",
+                                false
+                        );
+                    } else {
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                VARHANDLES,
+                                "varHandleMaybeStaleObject",
+                                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;I)Ljava/lang/Object;",
+                                false
+                        );
+                    }
                     if (!"java/lang/Object".equals(retType.getInternalName())) {
                         super.visitTypeInsn(Opcodes.CHECKCAST, retType.getInternalName());
                     }
@@ -7747,6 +8010,28 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
             if (dev.rewind.rt.RewindJniObserver.isDeclaredNative(owner, name, descriptor)) {
                 return "user_native";
+            }
+            return null;
+        }
+
+        private String resolveAtomicFamily(String owner) {
+            if (owner == null) {
+                return null;
+            }
+            if (ATOMIC_OWNERS.contains(owner)) {
+                return owner;
+            }
+            String cur = owner;
+            Set<String> visited = new HashSet<>();
+            for (int depth = 0; cur != null && !"java/lang/Object".equals(cur) && depth < 32 && visited.add(cur); depth++) {
+                if (ATOMIC_OWNERS.contains(cur)) {
+                    return cur;
+                }
+                TypeInfo info = readTypeInfo(loader, cur);
+                if (info == null) {
+                    return null;
+                }
+                cur = info.superName;
             }
             return null;
         }

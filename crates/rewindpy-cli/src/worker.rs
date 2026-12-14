@@ -310,21 +310,73 @@ fn parse_env_bool(name: &str) -> Option<bool> {
     }
 }
 
+fn lexical_normalize_path(path: PathBuf) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        path
+    } else {
+        out
+    }
+}
+
+fn resolve_pythonpath_entry(project_root: &Path, entry: &Path) -> PathBuf {
+    if entry.is_absolute() {
+        return entry.to_path_buf();
+    }
+    let abs_base = if project_root.is_absolute() {
+        project_root.to_path_buf()
+    } else if project_root.as_os_str().is_empty() {
+        env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(project_root)
+    } else {
+        project_root.to_path_buf()
+    };
+    lexical_normalize_path(abs_base.join(entry))
+}
+
 impl PythonWorker {
     /// Deterministic `PYTHONHASHSEED` string expected for `seed`.
     pub fn expected_python_hash_seed(seed: u64) -> String {
         SplitMix64::python_hash_seed(seed).to_string()
     }
 
-    fn build_python_env(&self, req: &RunRequest) -> Vec<(String, String)> {
-        let mut pp: Vec<PathBuf> = self.pythonpath_entries.clone();
-        if let Some(existing) = env::var_os("PYTHONPATH") {
-            for p in env::split_paths(&existing) {
-                if !pp.contains(&p) {
-                    pp.push(p);
-                }
+    fn resolved_pythonpath_entries(&self) -> Vec<PathBuf> {
+        let mut pp: Vec<PathBuf> = Vec::new();
+        let ambient_iter = env::var_os("PYTHONPATH")
+            .into_iter()
+            .flat_map(|os| env::split_paths(&os).collect::<Vec<_>>());
+        for entry in self.pythonpath_entries.iter().cloned().chain(ambient_iter) {
+            if entry.as_os_str().is_empty() {
+                continue;
+            }
+            let resolved = resolve_pythonpath_entry(&self.project_root, &entry);
+            if !pp.contains(&resolved) {
+                pp.push(resolved);
             }
         }
+        pp
+    }
+
+    fn build_python_env(&self, req: &RunRequest) -> Vec<(String, String)> {
+        let pp = self.resolved_pythonpath_entries();
         let pythonpath = env::join_paths(pp)
             .map(|os| os.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -416,6 +468,7 @@ impl PythonWorker {
                 || self
                     .pythonpath_entries
                     .iter()
+                    .map(|p| resolve_pythonpath_entry(&self.project_root, p))
                     .any(|p| p.join("rewindpy/fork_server.py").is_file()))
     }
 }
@@ -489,7 +542,8 @@ impl WorkerAdapter for PythonWorker {
 
     /// Interpreter, module, env overrides (PYTHONPATH, venv, TZ/LC_ALL, stacklets, surgical),
     /// active ambient execution overrides, cwd, plus digests of the rewindpy sources and any
-    /// sibling/external PYTHONPATH `.py` source trees the worker can import.
+    /// sibling/external PYTHONPATH `.py` source trees or file/archive entries (`.zip`/`.whl`/`.egg`)
+    /// the worker can import.
     fn launch_fingerprint(&self, req: &RunRequest) -> String {
         let cmd = self.build_module_command(req, "rewindpy.worker");
         let rewindpy = rewindpy_sources_digest(self);
@@ -502,72 +556,162 @@ impl WorkerAdapter for PythonWorker {
         extra.push("python");
         extra.push(if self.has_rewindpy { "has" } else { "no" });
         extra.push(rewindpy.as_str());
-        extra.push(pythonpath_deps.as_str());
+        extra.push(pythonpath_deps.digest.as_str());
         for entry in &ambient {
             extra.push(entry.as_str());
         }
-        rewind_core::runner::worker_command_fingerprint(&cmd, &extra)
+        let fp = rewind_core::runner::worker_command_fingerprint(&cmd, &extra);
+        if pythonpath_deps.uncacheable {
+            format!("{}{fp}", rewind_core::hash::UNCACHEABLE_INPUTS_HASH_PREFIX)
+        } else {
+            fp
+        }
     }
 }
 
-/// Digest `.py` sources (plus symlink targets) under `pythonpath_entries` and ambient `PYTHONPATH`
-/// that lie outside `worker.project_root` (excluding venv site-packages, excluded dirs, and
-/// `rewindpy/` which is covered by `rewindpy_sources_digest`).
-fn pythonpath_sources_digest(worker: &PythonWorker) -> String {
+struct PythonpathSourcesDigest {
+    digest: String,
+    uncacheable: bool,
+}
+
+/// Digest `.py` source trees (under `pythonpath_entries` and ambient `PYTHONPATH` outside
+/// `worker.project_root` / `venv_dir`) and file entries on `PYTHONPATH` (e.g. `.zip`/`.whl`/`.egg`
+/// archives, including inside `worker.project_root`), resolving relative paths against
+/// `worker.project_root` and flagging unreadable/broken entries uncacheable.
+fn pythonpath_sources_digest(worker: &PythonWorker) -> PythonpathSourcesDigest {
     use std::collections::HashSet;
 
-    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut dir_roots: Vec<PathBuf> = Vec::new();
     let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+    let mut file_entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let mut entry_symlinks: Vec<(String, String)> = Vec::new();
+    let mut uncacheable = false;
     let proj_canon = fs::canonicalize(&worker.project_root).ok();
     let venv_canon = worker
         .venv_dir
         .as_deref()
         .and_then(|v| fs::canonicalize(v).ok());
 
-    let ambient_iter = env::var_os("PYTHONPATH")
-        .into_iter()
-        .flat_map(|os| env::split_paths(&os).collect::<Vec<_>>());
-    for entry in worker.pythonpath_entries.iter().cloned().chain(ambient_iter) {
-        if entry.as_os_str().is_empty() {
-            continue;
-        }
-        let Ok(canon) = fs::canonicalize(&entry) else {
-            continue;
+    for resolved in worker.resolved_pythonpath_entries() {
+        let lmeta = match fs::symlink_metadata(&resolved) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                uncacheable = true;
+                continue;
+            }
         };
-        if !canon.is_dir() {
-            continue;
-        }
-        if proj_canon
-            .as_ref()
-            .is_some_and(|p| &canon == p || canon.starts_with(p))
-        {
-            continue;
-        }
-        if venv_canon
-            .as_ref()
-            .is_some_and(|v| &canon == v || canon.starts_with(v))
-        {
-            continue;
-        }
-        if seen_roots.insert(canon.clone()) {
-            roots.push(canon);
+        if lmeta.file_type().is_symlink() {
+            let target = fs::read_link(&resolved)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+            let label = resolved.to_string_lossy().into_owned();
+            match fs::metadata(&resolved) {
+                Ok(rmeta) if rmeta.is_file() => {
+                    entry_symlinks.push((label.clone(), format!("file:{target}")));
+                    match fs::canonicalize(&resolved) {
+                        Ok(canon) => {
+                            if seen_files.insert(canon.clone()) {
+                                file_entries.push((label, canon));
+                            }
+                        }
+                        Err(_) => uncacheable = true,
+                    }
+                }
+                Ok(rmeta) if rmeta.is_dir() => {
+                    let Ok(canon) = fs::canonicalize(&resolved) else {
+                        entry_symlinks.push((label, format!("unresolved-dir:{target}")));
+                        uncacheable = true;
+                        continue;
+                    };
+                    if proj_canon
+                        .as_ref()
+                        .is_some_and(|p| &canon == p || canon.starts_with(p))
+                    {
+                        continue;
+                    }
+                    if venv_canon
+                        .as_ref()
+                        .is_some_and(|v| &canon == v || canon.starts_with(v))
+                    {
+                        continue;
+                    }
+                    entry_symlinks.push((label, format!("dir:{target}")));
+                    if seen_roots.insert(canon.clone()) {
+                        dir_roots.push(canon);
+                    }
+                }
+                Ok(_) => {
+                    entry_symlinks.push((label, format!("special:{target}")));
+                    uncacheable = true;
+                }
+                Err(_) => {
+                    entry_symlinks.push((label, format!("unresolved:{target}")));
+                    uncacheable = true;
+                }
+            }
+        } else if lmeta.is_file() {
+            match fs::canonicalize(&resolved) {
+                Ok(canon) => {
+                    if seen_files.insert(canon.clone()) {
+                        file_entries.push((resolved.to_string_lossy().into_owned(), canon));
+                    }
+                }
+                Err(_) => uncacheable = true,
+            }
+        } else if lmeta.is_dir() {
+            let Ok(canon) = fs::canonicalize(&resolved) else {
+                uncacheable = true;
+                continue;
+            };
+            if proj_canon
+                .as_ref()
+                .is_some_and(|p| &canon == p || canon.starts_with(p))
+            {
+                continue;
+            }
+            if venv_canon
+                .as_ref()
+                .is_some_and(|v| &canon == v || canon.starts_with(v))
+            {
+                continue;
+            }
+            if seen_roots.insert(canon.clone()) {
+                dir_roots.push(canon);
+            }
+        } else {
+            uncacheable = true;
         }
     }
-    if roots.is_empty() {
-        return String::new();
+    if dir_roots.is_empty() && file_entries.is_empty() && entry_symlinks.is_empty() && !uncacheable
+    {
+        return PythonpathSourcesDigest {
+            digest: String::new(),
+            uncacheable: false,
+        };
     }
-    roots.sort();
+    dir_roots.sort();
+    file_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entry_symlinks.sort();
 
     let push_field = |buf: &mut Vec<u8>, bytes: &[u8]| {
         buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         buf.extend_from_slice(bytes);
     };
     let mut manifest: Vec<u8> = Vec::new();
-    for root in roots {
+    for root in dir_roots {
         let mut files: Vec<(String, PathBuf)> = Vec::new();
         let mut symlinks: Vec<(String, String)> = Vec::new();
         let mut ancestors = vec![root.clone()];
-        collect_pythonpath_tree(&root, &root, &mut ancestors, &mut files, &mut symlinks);
+        collect_pythonpath_tree(
+            &root,
+            &root,
+            &mut ancestors,
+            &mut files,
+            &mut symlinks,
+            &mut uncacheable,
+        );
         files.sort_by(|a, b| a.0.cmp(&b.0));
         symlinks.sort();
         push_field(&mut manifest, b"pp-root");
@@ -578,6 +722,7 @@ fn pythonpath_sources_digest(worker: &PythonWorker) -> String {
             if let Ok(bytes) = fs::read(&path) {
                 push_field(&mut manifest, rewind_core::hash::sha256_hex(&bytes).as_bytes());
             } else {
+                uncacheable = true;
                 push_field(&mut manifest, b"unreadable");
             }
         }
@@ -587,7 +732,28 @@ fn pythonpath_sources_digest(worker: &PythonWorker) -> String {
             push_field(&mut manifest, info.as_bytes());
         }
     }
-    rewind_core::hash::sha256_hex(&manifest)
+    for (label, path) in file_entries {
+        push_field(&mut manifest, b"pp-file");
+        push_field(&mut manifest, label.as_bytes());
+        if let Ok(bytes) = fs::read(&path) {
+            push_field(&mut manifest, rewind_core::hash::sha256_hex(&bytes).as_bytes());
+        } else {
+            uncacheable = true;
+            push_field(&mut manifest, b"unreadable");
+        }
+    }
+    for (label, info) in entry_symlinks {
+        push_field(&mut manifest, b"pp-symlink");
+        push_field(&mut manifest, label.as_bytes());
+        push_field(&mut manifest, info.as_bytes());
+    }
+    if uncacheable {
+        push_field(&mut manifest, b"uncacheable");
+    }
+    PythonpathSourcesDigest {
+        digest: rewind_core::hash::sha256_hex(&manifest),
+        uncacheable,
+    }
 }
 
 fn collect_pythonpath_tree(
@@ -596,11 +762,19 @@ fn collect_pythonpath_tree(
     ancestors: &mut Vec<PathBuf>,
     files: &mut Vec<(String, PathBuf)>,
     symlinks: &mut Vec<(String, String)>,
+    uncacheable: &mut bool,
 ) {
     let Ok(rd) = fs::read_dir(dir) else {
+        *uncacheable = true;
         return;
     };
-    let mut entries: Vec<fs::DirEntry> = rd.flatten().collect();
+    let mut entries: Vec<fs::DirEntry> = Vec::new();
+    for item in rd {
+        match item {
+            Ok(e) => entries.push(e),
+            Err(_) => *uncacheable = true,
+        }
+    }
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let name = entry.file_name();
@@ -625,39 +799,57 @@ fn collect_pythonpath_tree(
             .to_string_lossy()
             .into_owned();
         let Ok(ft) = entry.file_type() else {
+            *uncacheable = true;
             continue;
         };
         if ft.is_symlink() {
             let target = fs::read_link(&path)
                 .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
             if let Ok(meta) = fs::metadata(&path) {
                 if meta.is_dir() {
                     if let Ok(canon) = fs::canonicalize(&path) {
                         if !ancestors.contains(&canon) {
                             symlinks.push((rel, format!("dir:{target}")));
                             ancestors.push(canon);
-                            collect_pythonpath_tree(root, &path, ancestors, files, symlinks);
+                            collect_pythonpath_tree(
+                                root,
+                                &path,
+                                ancestors,
+                                files,
+                                symlinks,
+                                uncacheable,
+                            );
                             ancestors.pop();
                         } else {
                             symlinks.push((rel, format!("cycle:{target}")));
+                            *uncacheable = true;
                         }
+                    } else {
+                        *uncacheable = true;
                     }
-                } else if meta.is_file() && path.extension().is_some_and(|x| x == "py") {
-                    symlinks.push((rel.clone(), format!("file:{target}")));
-                    files.push((rel, path));
+                } else if meta.is_file() {
+                    if path.extension().is_some_and(|x| x == "py") {
+                        symlinks.push((rel.clone(), format!("file:{target}")));
+                        files.push((rel, path));
+                    }
+                } else {
+                    symlinks.push((rel, format!("special:{target}")));
+                    *uncacheable = true;
                 }
             } else {
                 symlinks.push((rel, format!("unresolved:{target}")));
+                *uncacheable = true;
             }
         } else if ft.is_dir() {
             let pushed = if let Ok(canon) = fs::canonicalize(&path) {
                 ancestors.push(canon);
                 true
             } else {
+                *uncacheable = true;
                 false
             };
-            collect_pythonpath_tree(root, &path, ancestors, files, symlinks);
+            collect_pythonpath_tree(root, &path, ancestors, files, symlinks, uncacheable);
             if pushed {
                 ancestors.pop();
             }
@@ -677,7 +869,7 @@ fn rewindpy_sources_digest(worker: &PythonWorker) -> String {
     let mut roots: Vec<PathBuf> = worker
         .pythonpath_entries
         .iter()
-        .map(|p| p.join("rewindpy"))
+        .map(|p| resolve_pythonpath_entry(&worker.project_root, p).join("rewindpy"))
         .collect();
     if let Some(venv) = &worker.venv_dir {
         for lib in ["lib", "Lib"] {
@@ -1530,6 +1722,180 @@ mod tests {
         assert_ne!(
             fp3, fp4,
             "editing package on ambient PYTHONPATH must alter launch_fingerprint"
+        );
+    }
+
+    #[test]
+    fn r_rust_02_pythonpath_archives_hashed_and_broken_entries_uncacheable() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("pp_archives_uncacheable");
+        let app = ws.path.join("app");
+        let ext = ws.path.join("ext");
+        let vendor = app.join("vendor");
+        fs::create_dir_all(&vendor).unwrap();
+        fs::create_dir_all(&ext).unwrap();
+
+        let zip_dep = ext.join("bundle.zip");
+        let egg_dep = ext.join("pkg.egg");
+        let whl_inside_proj = vendor.join("inner.whl");
+        fs::write(&zip_dep, b"PK\x03\x04zip-v1").unwrap();
+        fs::write(&egg_dep, b"PK\x03\x04egg-v1").unwrap();
+        fs::write(&whl_inside_proj, b"PK\x03\x04whl-v1").unwrap();
+
+        let mut worker = sample_worker(vec![app.clone(), zip_dep.clone()]);
+        worker.project_root = app.clone();
+        let req = sample_req();
+
+        let joined_ambient = env::join_paths([&egg_dep, &whl_inside_proj]).unwrap();
+        env::set_var("PYTHONPATH", &joined_ambient);
+
+        let fp1 = worker.launch_fingerprint(&req);
+        assert!(
+            !rewind_core::hash::is_uncacheable_inputs_hash(&fp1),
+            "valid archive entries on PYTHONPATH must be cacheable: {fp1}"
+        );
+
+        // Mutating `.zip` in `pythonpath_entries` must change launch_fingerprint.
+        fs::write(&zip_dep, b"PK\x03\x04zip-v2").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2, "editing .zip on PYTHONPATH must alter launch_fingerprint");
+
+        // Mutating `.egg` on ambient PYTHONPATH must change launch_fingerprint.
+        fs::write(&egg_dep, b"PK\x03\x04egg-v2").unwrap();
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3, "editing .egg on PYTHONPATH must alter launch_fingerprint");
+
+        // Mutating `.whl` inside `project_root` on PYTHONPATH must change launch_fingerprint.
+        fs::write(&whl_inside_proj, b"PK\x03\x04whl-v2").unwrap();
+        let fp4 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp3, fp4,
+            "editing .whl inside project_root on PYTHONPATH must alter launch_fingerprint"
+        );
+
+        // Broken symlink on PYTHONPATH marks launch_fingerprint uncacheable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            let broken_link = ext.join("broken.whl");
+            symlink(ext.join("does_not_exist.whl"), &broken_link).unwrap();
+            env::set_var("PYTHONPATH", &broken_link);
+            let fp_broken = worker.launch_fingerprint(&req);
+            assert!(
+                rewind_core::hash::is_uncacheable_inputs_hash(&fp_broken),
+                "broken symlink on PYTHONPATH must mark launch_fingerprint uncacheable: {fp_broken}"
+            );
+
+            // Broken symlink inside an external PYTHONPATH dir marks uncacheable.
+            let broken_dir = ext.join("broken_dir");
+            fs::create_dir_all(&broken_dir).unwrap();
+            symlink(ext.join("missing.py"), broken_dir.join("dangling.py")).unwrap();
+            env::set_var("PYTHONPATH", &broken_dir);
+            let fp_broken_dir = worker.launch_fingerprint(&req);
+            assert!(
+                rewind_core::hash::is_uncacheable_inputs_hash(&fp_broken_dir),
+                "broken symlink inside external PYTHONPATH dir must mark uncacheable: {fp_broken_dir}"
+            );
+            fs::remove_dir_all(&broken_dir).unwrap();
+
+            // Unreadable `.zip` file (`chmod 000`) marks launch_fingerprint uncacheable when enforced.
+            let locked_zip = ext.join("locked.zip");
+            fs::write(&locked_zip, b"PK\x03\x04locked").unwrap();
+            fs::set_permissions(&locked_zip, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&locked_zip).is_err() {
+                env::set_var("PYTHONPATH", &locked_zip);
+                let fp_locked = worker.launch_fingerprint(&req);
+                assert!(
+                    rewind_core::hash::is_uncacheable_inputs_hash(&fp_locked),
+                    "unreadable archive on PYTHONPATH must mark uncacheable: {fp_locked}"
+                );
+            }
+            let _ = fs::set_permissions(&locked_zip, fs::Permissions::from_mode(0o644));
+
+            // Unreadable external PYTHONPATH directory (`chmod 000`) marks uncacheable when enforced.
+            let locked_dir = ext.join("locked_dir");
+            fs::create_dir_all(&locked_dir).unwrap();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read_dir(&locked_dir).is_err() {
+                env::set_var("PYTHONPATH", &locked_dir);
+                let fp_locked_dir = worker.launch_fingerprint(&req);
+                assert!(
+                    rewind_core::hash::is_uncacheable_inputs_hash(&fp_locked_dir),
+                    "unreadable directory on PYTHONPATH must mark uncacheable: {fp_locked_dir}"
+                );
+            }
+            let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[test]
+    fn r_rust_03_relative_ambient_pythonpath_resolved_against_project_root() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("pp_rel_project_root");
+        let app = ws.path.join("app");
+        let vendor = app.join("vendor");
+        let shared_src = ws.path.join("shared/src");
+        fs::create_dir_all(&vendor).unwrap();
+        fs::create_dir_all(shared_src.join("shared")).unwrap();
+
+        let rel_whl = vendor.join("dep.whl");
+        let shared_py = shared_src.join("shared/mod_a.py");
+        fs::write(&rel_whl, b"PK\x03\x04rel-whl-v1").unwrap();
+        fs::write(&shared_py, "VAL = 1\n").unwrap();
+
+        // `ws` lives in temp_dir, distinct from CLI CWD (`env::current_dir()`).
+        assert_ne!(env::current_dir().unwrap(), app);
+
+        let mut worker = sample_worker(vec![app.clone()]);
+        worker.project_root = app.clone();
+        let req = sample_req();
+
+        let rel_entries = env::join_paths(["vendor/dep.whl", "../shared/src"]).unwrap();
+        env::set_var("PYTHONPATH", &rel_entries);
+
+        // Launch command receives the exact resolved paths rooted at `self.project_root`.
+        let cmd = worker
+            .build_command(
+                &req,
+                Path::new("/tmp/run"),
+                Path::new("/tmp/run/.worker_config.json"),
+            )
+            .unwrap();
+        assert_eq!(cmd.cwd.as_deref(), Some(app.as_path()));
+        let launched_pp = cmd
+            .env
+            .iter()
+            .find(|(k, _)| k == "PYTHONPATH")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        let launched_paths: Vec<PathBuf> = env::split_paths(launched_pp).collect();
+        assert_eq!(
+            launched_paths,
+            vec![app.clone(), rel_whl.clone(), shared_src.clone()],
+            "relative PYTHONPATH entries must resolve against self.project_root"
+        );
+
+        // Hashing resolves against `self.project_root` identically, so edits invalidate launch_fingerprint.
+        let fp1 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+        fs::write(&rel_whl, b"PK\x03\x04rel-whl-v2").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp1, fp2,
+            "mutating relative vendor/dep.whl resolved against project_root must change launch_fingerprint"
+        );
+        fs::write(&shared_py, "VAL = 2\n").unwrap();
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp2, fp3,
+            "mutating relative ../shared/src resolved against project_root must change launch_fingerprint"
         );
     }
 }

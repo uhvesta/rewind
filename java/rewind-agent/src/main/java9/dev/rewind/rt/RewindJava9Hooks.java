@@ -172,10 +172,11 @@ public final class RewindJava9Hooks {
             Object actualForRead = voidReturn
                     ? (read ? RewindScheduler.UNKNOWN_OLD_VALUE : oldVal)
                     : result;
+            Class<?> readerType = (read && !voidReturn) ? origType.returnType() : Object.class;
             Object maybeStale = RewindVarHandles.varHandleMaybeStaleObject(
-                    vh, c0, c1, actualForRead, methodName, acquireHb, callerLoc, -1);
+                    vh, c0, c1, actualForRead, methodName, acquireHb, callerLoc, -1, readerType);
             if (read && !voidReturn) {
-                result = coerceReturnValue(origType.returnType(), maybeStale, result);
+                result = RewindVarHandles.coerceReturnValue(origType.returnType(), maybeStale, result);
             }
         }
         if (!read) {
@@ -214,24 +215,6 @@ public final class RewindJava9Hooks {
             }
         }
         return result;
-    }
-
-    private static Object coerceReturnValue(Class<?> retType, Object candidate, Object fallback) {
-        if (retType == void.class) {
-            return null;
-        }
-        if (!retType.isPrimitive()) {
-            return (candidate == null || retType.isInstance(candidate)) ? candidate : fallback;
-        }
-        if (retType == int.class) return candidate instanceof Integer ? candidate : fallback;
-        if (retType == long.class) return candidate instanceof Long ? candidate : fallback;
-        if (retType == boolean.class) return candidate instanceof Boolean ? candidate : fallback;
-        if (retType == byte.class) return candidate instanceof Byte ? candidate : fallback;
-        if (retType == short.class) return candidate instanceof Short ? candidate : fallback;
-        if (retType == char.class) return candidate instanceof Character ? candidate : fallback;
-        if (retType == float.class) return candidate instanceof Float ? candidate : fallback;
-        if (retType == double.class) return candidate instanceof Double ? candidate : fallback;
-        return fallback;
     }
 
     private static MethodHandle wrapVarHandleMethodHandle(

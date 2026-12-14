@@ -588,6 +588,7 @@ public final class TwoPassMethodAnalyzer {
         Set<String> privateStaticCandidates = new HashSet<>();
         Set<String> privateInstanceCandidates = new HashSet<>();
 
+        boolean ownerIsEnum = (classNode.access & Opcodes.ACC_ENUM) != 0;
         if (classNode.fields != null) {
             for (FieldNode fn : classNode.fields) {
                 if (fn == null || fn.name == null) {
@@ -599,8 +600,12 @@ public final class TwoPassMethodAnalyzer {
                 if ((fn.access & Opcodes.ACC_VOLATILE) != 0) {
                     volatileFields.add(fn.name);
                 }
-                if ((fn.access & Opcodes.ACC_SYNTHETIC) != 0 || fn.name.startsWith("$")) {
+                String fnDesc = fn.desc != null ? fn.desc : "";
+                if (FieldMetaCache.isVerifiedSyntheticField(className, ownerIsEnum, fn.access, fn.name, fnDesc)) {
                     syntheticFields.add(fn.name);
+                    continue;
+                }
+                if ((fn.access & Opcodes.ACC_SYNTHETIC) != 0 || fn.name.startsWith("$")) {
                     continue;
                 }
                 if ((fn.access & Opcodes.ACC_PRIVATE) == 0) {
@@ -1835,6 +1840,9 @@ public final class TwoPassMethodAnalyzer {
                 FieldInsnNode fin = (FieldInsnNode) insn;
                 boolean isSkippedField = isSkippedNonSharedField(
                         className, fin.owner, fin.name, finalFields, syntheticFields, localEfFields, summaryIndex);
+                if (op == Opcodes.PUTSTATIC && !(className.equals(fin.owner) && syntheticFields.contains(fin.name))) {
+                    flags |= ClassSummaryIndex.FLAG_WRITES_SHARED;
+                }
                 if (!isSkippedField) {
                     if (op == Opcodes.GETFIELD || op == Opcodes.GETSTATIC) {
                         flags |= ClassSummaryIndex.FLAG_READS_SHARED;
@@ -2202,7 +2210,7 @@ public final class TwoPassMethodAnalyzer {
             Set<String> localEfFields,
             ClassSummaryIndex summaryIndex
     ) {
-        if (fieldName == null || fieldName.startsWith("$")) {
+        if (fieldName == null) {
             return true;
         }
         if (currentClass.equals(owner)) {
@@ -2630,7 +2638,7 @@ public final class TwoPassMethodAnalyzer {
                         }
                         sp -= fSlots;
                         boolean verifiedSafeSynth = fin.owner.equals(className)
-                                && isVerifiedSafeSyntheticClinitField(ownerIsEnum, fin.name, fin.desc, ownFields);
+                                && isVerifiedSafeSyntheticClinitField(className, ownerIsEnum, fin.name, fin.desc, ownFields);
                         boolean knownImmutableOrSelf = dev.rewind.rt.RewindStaticUndoLog.isKnownImmutableDescriptor(fin.desc);
                         if (!verifiedSafeSynth && (dynFlow || valTag != CL_CONST) && knownImmutableOrSelf) {
                             out.retireReason = "clinit_dynamic_putstatic:" + fin.owner + "." + fin.name;
@@ -3121,26 +3129,12 @@ public final class TwoPassMethodAnalyzer {
     }
 
     private static boolean isVerifiedSafeSyntheticClinitField(
-            boolean ownerIsEnum, String name, String desc, Map<String, FieldNode> ownFields) {
+            String className, boolean ownerIsEnum, String name, String desc, Map<String, FieldNode> ownFields) {
         FieldNode fn = ownFields.get(name + ":" + desc);
         if (fn == null) {
             return false;
         }
-        boolean isSynth = (fn.access & Opcodes.ACC_SYNTHETIC) != 0;
-        boolean isFinal = (fn.access & Opcodes.ACC_FINAL) != 0;
-        if ("$assertionsDisabled".equals(name) && "Z".equals(desc)) {
-            return isSynth && isFinal;
-        }
-        if (("$VALUES".equals(name) || "ENUM$VALUES".equals(name)) && ownerIsEnum && isFinal) {
-            return isSynth || desc.startsWith("[L");
-        }
-        if ((name.startsWith("$SwitchMap$") || name.startsWith("$SWITCH_TABLE$")) && "[I".equals(desc)) {
-            return isSynth;
-        }
-        if ("$jacocoData".equals(name) && "[Z".equals(desc)) {
-            return isSynth;
-        }
-        return false;
+        return FieldMetaCache.isVerifiedSyntheticStaticField(className, ownerIsEnum, fn.access, name, desc);
     }
 
     private static boolean isClinitEnvOrNondetCall(String owner, String name, String desc) {

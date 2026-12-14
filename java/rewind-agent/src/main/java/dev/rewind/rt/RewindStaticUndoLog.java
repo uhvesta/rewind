@@ -287,15 +287,23 @@ public final class RewindStaticUndoLog {
             boolean ownerIsEnum) {
         boolean isSynthetic = (fieldAccess & ACCESS_SYNTHETIC) != 0;
         boolean isFinal = (fieldAccess & ACCESS_FINAL) != 0;
+        if ("$assertionsDisabled".equals(fieldName) && "Z".equals(descriptor)) {
+            return isSynthetic && isFinal;
+        }
         if (isSyntheticEnumValuesArray(fieldName, descriptor)) {
             boolean ownEnumArray = !normOwner.isEmpty() && ("[L" + normOwner + ";").equals(descriptor);
-            return ownEnumArray && (isSynthetic || (ownerIsEnum && isFinal));
+            return ownEnumArray && ownerIsEnum && isFinal;
         }
         if (isSyntheticSwitchMapArray(fieldName, descriptor)) {
-            return isSynthetic;
+            if (fieldName.startsWith("$SwitchMap$")) {
+                return isSynthetic && isFinal;
+            }
+            return isSynthetic && (isFinal || (fieldAccess & ACCESS_PRIVATE) != 0);
         }
         if (isJacocoDataArray(fieldName, descriptor)) {
-            return isSynthetic;
+            return isSynthetic && (isFinal
+                    || (fieldAccess & (ACCESS_PRIVATE | ACCESS_TRANSIENT))
+                    == (ACCESS_PRIVATE | ACCESS_TRANSIENT));
         }
         return false;
     }
