@@ -1137,10 +1137,14 @@ class RewindBarrier:
         self._action = action
         self._timeout = timeout
         self._fallback: Any = None
+        self._committed_broken: bool = False
 
     def _get_fallback(self) -> Any:
         if self._fallback is None:
-            self._fallback = _orig.orig_Barrier(self._parties, self._action, self._timeout)
+            fb = _orig.orig_Barrier(self._parties, self._action, self._timeout)
+            if self._committed_broken:
+                fb.abort()
+            self._fallback = fb
         return self._fallback
 
     @property
@@ -1153,15 +1157,23 @@ class RewindBarrier:
         if sched is not None:
             st = sched._barrier_states.get(id(self))
             return st.count if st is not None else 0
-        return self._get_fallback().n_waiting
+        if self._fallback is not None:
+            return self._fallback.n_waiting
+        return 0
 
     @property
     def broken(self) -> bool:
         sched = get_active_scheduler()
         if sched is not None:
             st = sched._barrier_states.get(id(self))
-            return st.broken if st is not None else False
-        return self._get_fallback().broken
+            if st is not None:
+                return st.broken
+            if self._fallback is not None:
+                return bool(self._fallback.broken)
+            return self._committed_broken
+        if self._fallback is not None:
+            return bool(self._fallback.broken)
+        return self._committed_broken
 
     def wait(self, timeout: float | None = None) -> int:
         sched = get_active_scheduler()
@@ -1174,21 +1186,45 @@ class RewindBarrier:
                 call_timeout=timeout,
                 loc=_caller_loc(sched),
             )
-        return self._get_fallback().wait(timeout=timeout)
+        fb = self._get_fallback()
+        try:
+            return fb.wait(timeout=timeout)
+        finally:
+            self._committed_broken = bool(fb.broken)
 
     def reset(self) -> None:
         sched = get_active_scheduler()
         if sched is not None:
             sched.barrier_reset(self, self._parties, self._action, self._timeout)
             return
-        self._get_fallback().reset()
+        fb = self._get_fallback()
+        try:
+            fb.reset()
+        finally:
+            self._committed_broken = bool(fb.broken)
 
     def abort(self) -> None:
         sched = get_active_scheduler()
         if sched is not None:
             sched.barrier_abort(self, self._parties, self._action, self._timeout)
             return
-        self._get_fallback().abort()
+        fb = self._get_fallback()
+        try:
+            fb.abort()
+        finally:
+            self._committed_broken = bool(fb.broken)
+
+    def _sync_broken(self, broken: bool) -> None:
+        self._committed_broken = bool(broken)
+        if self._fallback is not None:
+            try:
+                if self._committed_broken:
+                    if not self._fallback.broken:
+                        self._fallback.abort()
+                elif self._fallback.broken:
+                    self._fallback.reset()
+            except Exception:
+                pass
 
 
 def _rewind_current_thread() -> Any:

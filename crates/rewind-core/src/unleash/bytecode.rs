@@ -1032,6 +1032,8 @@ fn resolve_static_field<'a>(
 struct ArrayVal {
     /// Known project static-array fields this value may alias.
     static_keys: BTreeSet<String>,
+    /// Known project static-collection fields this value may alias.
+    collection_keys: BTreeSet<String>,
     /// True if this value may originate from an unescaped local array allocation.
     may_be_local_fresh: bool,
     /// Allocation site bitmask used to propagate aliasing if a fresh array escapes.
@@ -1078,6 +1080,11 @@ impl ArrayVal {
         let mut changed = false;
         for k in &other.static_keys {
             if self.static_keys.insert(k.clone()) {
+                changed = true;
+            }
+        }
+        for k in &other.collection_keys {
+            if self.collection_keys.insert(k.clone()) {
                 changed = true;
             }
         }
@@ -1224,7 +1231,23 @@ fn analyze_array_mutations_in_method(
                     Operand::CpIndex(_) | Operand::InvokeInterface { .. }
                 ))
     });
-    if !has_array_store_or_copy {
+    let has_collection_mutator_call = !in_clinit
+        && instrs.iter().any(|ins| {
+            if !matches!(ins.opcode, 0xb6..=0xb9) {
+                return false;
+            }
+            let cp_idx = match ins.operand {
+                Operand::CpIndex(ix) => Some(ix),
+                Operand::InvokeInterface { cp_index, .. } => Some(cp_index),
+                _ => None,
+            };
+            cp_idx
+                .and_then(|ix| cv.cp.member_ref(ix).ok())
+                .is_some_and(|mr| {
+                    mr.owner.starts_with("java/util/") && COLLECTION_MUTATORS.contains(&&*mr.name)
+                })
+        });
+    if !has_array_store_or_copy && !has_collection_mutator_call {
         return;
     }
 
@@ -1324,6 +1347,7 @@ fn analyze_array_mutations_in_method(
     worklist.push_back(0usize);
 
     let mut astore_obs: BTreeMap<usize, ArrayVal> = BTreeMap::new();
+    let mut coll_mut_obs: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     let mut alloc_bits: BTreeMap<usize, u64> = BTreeMap::new();
     let mut next_bit_idx = 0usize;
     let mut alloc_bit_for = |idx: usize| -> u64 {
@@ -1363,15 +1387,17 @@ fn analyze_array_mutations_in_method(
             break;
         };
         if visits[idx] >= 32 {
-            facts.mutation_unknown = true;
-            facts.mutation_unknown_note.get_or_insert_with(|| {
-                format!(
-                    "array-origin dataflow exceeded visit cap in {}.{}{}",
-                    dotted(&cv.this_class),
-                    method.name,
-                    method.descriptor
-                )
-            });
+            if has_array_store_or_copy {
+                facts.mutation_unknown = true;
+                facts.mutation_unknown_note.get_or_insert_with(|| {
+                    format!(
+                        "array-origin dataflow exceeded visit cap in {}.{}{}",
+                        dotted(&cv.this_class),
+                        method.name,
+                        method.descriptor
+                    )
+                });
+            }
             break;
         }
         visits[idx] += 1;
@@ -1439,6 +1465,7 @@ fn analyze_array_mutations_in_method(
                 let arr = pop_arr_or_unknown(&mut state.stack);
                 state.stack.push(ArrayVal {
                     static_keys: arr.static_keys,
+                    collection_keys: BTreeSet::new(),
                     may_be_local_fresh: arr.may_be_local_fresh,
                     fresh_ids: arr.fresh_ids,
                     may_be_unknown: arr.may_be_unknown,
@@ -1654,26 +1681,40 @@ fn analyze_array_mutations_in_method(
             0xb2 => {
                 if let Some(mr) = cp_idx.and_then(|ix| cv.cp.member_ref(ix).ok()) {
                     let desc = &*mr.descriptor;
-                    if may_hold_array_type(desc) {
-                        if is_project(&*mr.owner) {
-                            let (decl_owner, _) = resolve_static_field(
-                                &mr.owner,
-                                &mr.name,
-                                desc,
-                                super_of,
-                                interfaces_of,
-                                index_fields,
-                            );
+                    let resolved = if is_project(&*mr.owner) {
+                        Some(resolve_static_field(
+                            &mr.owner,
+                            &mr.name,
+                            desc,
+                            super_of,
+                            interfaces_of,
+                            index_fields,
+                        ))
+                    } else {
+                        None
+                    };
+                    let field_desc = resolved
+                        .and_then(|(_, f)| f.map(|ff| ff.descriptor.as_str()))
+                        .unwrap_or(desc);
+                    let mut val = if may_hold_array_type(desc) || may_hold_array_type(field_desc) {
+                        if let Some((decl_owner, _)) = resolved {
                             let key = format!("{}.{}", dotted(decl_owner), mr.name);
-                            state.stack.push(ArrayVal::static_field(key));
+                            ArrayVal::static_field(key)
                         } else {
-                            state.stack.push(ArrayVal::unknown(false));
+                            ArrayVal::unknown(false)
                         }
                     } else {
-                        state
-                            .stack
-                            .push(ArrayVal::scalar(matches!(desc, "J" | "D")));
+                        ArrayVal::scalar(matches!(desc, "J" | "D"))
+                    };
+                    if let Some((decl_owner, _)) = resolved {
+                        if (field_desc.starts_with('L') && !field_desc.starts_with("["))
+                            || (desc.starts_with('L') && !desc.starts_with("["))
+                        {
+                            val.collection_keys
+                                .insert(format!("{}.{}", dotted(decl_owner), mr.name));
+                        }
                     }
+                    state.stack.push(val);
                 } else {
                     state.stack.push(ArrayVal::unknown(false));
                 }
@@ -1779,6 +1820,27 @@ fn analyze_array_mutations_in_method(
                             .or_insert_with(|| arr.clone());
                     }
                 }
+                if !in_clinit
+                    && owner.starts_with("java/util/")
+                    && COLLECTION_MUTATORS.contains(&name)
+                {
+                    let target_collection = if ins.opcode == 0xb8 {
+                        (owner == "java/util/Collections"
+                            && matches!(name, "addAll" | "replaceAll"))
+                        .then(|| args.first())
+                        .flatten()
+                    } else {
+                        recv.as_ref()
+                    };
+                    if let Some(target) = target_collection {
+                        if !target.collection_keys.is_empty() {
+                            coll_mut_obs
+                                .entry(idx)
+                                .or_default()
+                                .extend(target.collection_keys.iter().cloned());
+                        }
+                    }
+                }
                 if !is_readonly_array_call(owner, name) {
                     let mut escape_mask = recv.as_ref().map_or(0, |r| r.fresh_ids);
                     for a in &args {
@@ -1788,13 +1850,45 @@ fn analyze_array_mutations_in_method(
                 }
                 let ret = descriptor_return_type(&mr.descriptor);
                 if ret != "V" {
-                    if may_hold_array_type(ret) {
-                        state.stack.push(ArrayVal::unknown(false));
+                    let view_keys = if owner.starts_with("java/util/") && ins.opcode != 0xb8 {
+                        if matches!(
+                            name,
+                            "subList"
+                                | "keySet"
+                                | "values"
+                                | "entrySet"
+                                | "headSet"
+                                | "tailSet"
+                                | "subSet"
+                                | "headMap"
+                                | "tailMap"
+                                | "subMap"
+                                | "descendingSet"
+                                | "descendingMap"
+                        ) {
+                            recv.as_ref()
+                                .map(|r| r.collection_keys.clone())
+                                .unwrap_or_default()
+                        } else {
+                            BTreeSet::new()
+                        }
+                    } else if ins.opcode == 0xb8
+                        && owner == "java/util/Collections"
+                        && name.starts_with("synchronized")
+                    {
+                        args.first()
+                            .map(|a| a.collection_keys.clone())
+                            .unwrap_or_default()
                     } else {
-                        state
-                            .stack
-                            .push(ArrayVal::scalar(matches!(ret, "J" | "D")));
-                    }
+                        BTreeSet::new()
+                    };
+                    let mut ret_val = if may_hold_array_type(ret) {
+                        ArrayVal::unknown(false)
+                    } else {
+                        ArrayVal::scalar(matches!(ret, "J" | "D"))
+                    };
+                    ret_val.collection_keys = view_keys;
+                    state.stack.push(ret_val);
                 }
             }
             0xba => {
@@ -1857,6 +1951,12 @@ fn analyze_array_mutations_in_method(
     }
 
     if !in_clinit {
+        for keys in coll_mut_obs.into_values() {
+            if !keys.is_empty() {
+                facts.risk.static_writes += 1;
+                facts.static_written_keys.extend(keys);
+            }
+        }
         for arr in astore_obs.into_values() {
             if !arr.static_keys.is_empty() {
                 facts.risk.static_writes += 1;
@@ -1938,8 +2038,7 @@ fn compute_facts(
             &mut facts,
         );
         let in_clinit = m.name == "<clinit>";
-        let mut pending_static_collection: Option<(String, usize)> = None;
-        for (i, ins) in instrs.iter().enumerate() {
+        for ins in &instrs {
             let cp_idx = match ins.operand {
                 Operand::CpIndex(ix) => Some(ix),
                 Operand::InvokeInterface { cp_index, .. } => Some(cp_index),
@@ -1978,14 +2077,9 @@ fn compute_facts(
                             facts.risk.static_writes += 1;
                             facts.static_written_keys.insert(key);
                         }
-                    } else {
-                        if !is_final || collection {
-                            facts.risk.static_reads += 1;
-                            facts.static_read_keys.insert(key.clone());
-                        }
-                        if collection && !in_clinit {
-                            pending_static_collection = Some((key, i));
-                        }
+                    } else if !is_final || collection {
+                        facts.risk.static_reads += 1;
+                        facts.static_read_keys.insert(key);
                     }
                 }
                 0xb6..=0xb9 => {
@@ -1993,18 +2087,6 @@ fn compute_facts(
                         continue;
                     };
                     classify_member(&mut facts.risk, ins.opcode, &mr.owner, &mr.name, &mr.descriptor);
-                    if let Some((key, at)) = pending_static_collection.as_ref() {
-                        if i - at <= 8
-                            && mr.owner.starts_with("java/util/")
-                            && COLLECTION_MUTATORS.contains(&&*mr.name)
-                        {
-                            facts.risk.static_writes += 1;
-                            facts.static_written_keys.insert(key.clone());
-                            pending_static_collection = None;
-                        } else if i - at > 8 {
-                            pending_static_collection = None;
-                        }
-                    }
                 }
                 0xba => {
                     if let Operand::InvokeDynamic { cp_index } = ins.operand {
@@ -3691,5 +3773,152 @@ mod tests {
                 && e.reader_test == "fx.ArrReaderTest"
                 && e.resource_key == "fx.ArrState.VALUES"
         }));
+    }
+
+    #[test]
+    fn l_stat_07_collection_mutations_track_receiver_origin_via_stack_not_lookback() {
+        let mut holder = ClassBuilder::new("fx/CollHolder");
+        holder.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "DEST", "Ljava/util/List;");
+        holder.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "SOURCE", "Ljava/util/List;");
+        holder.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "MAP_DEST", "Ljava/util/Map;");
+
+        // 1. DEST.addAll(SOURCE) -> MUST attribute write ONLY to DEST, never SOURCE!
+        let mut dest_add_all = ClassBuilder::new("fx/CollDestAddAllTest");
+        let f_dest = dest_add_all.add_fieldref("fx/CollHolder", "DEST", "Ljava/util/List;");
+        let f_src = dest_add_all.add_fieldref("fx/CollHolder", "SOURCE", "Ljava/util/List;");
+        let m_add_all = dest_add_all.add_interface_methodref(
+            "java/util/List",
+            "addAll",
+            "(Ljava/util/Collection;)Z",
+        );
+        let mut code1 = Vec::new();
+        code1.extend_from_slice(&op_u16(0xb2, f_dest)); // getstatic DEST
+        code1.extend_from_slice(&op_u16(0xb2, f_src)); // getstatic SOURCE
+        code1.extend_from_slice(&op_u16(0xb9, m_add_all)); // invokeinterface addAll(Collection)Z
+        code1.push(1);
+        code1.push(0);
+        code1.push(0x57); // pop
+        code1.push(0xb1); // return
+        add_annotated_test_method(
+            &mut dest_add_all,
+            "destAddAllSource",
+            "Lorg/junit/jupiter/api/Test;",
+            code1,
+        );
+
+        // 2. local.addAll(SOURCE) where `local = new ArrayList()` -> MUST NOT mark SOURCE as written!
+        let mut local_add_all = ClassBuilder::new("fx/CollLocalAddAllTest");
+        let c_al = local_add_all.add_class("java/util/ArrayList");
+        let m_al_init = local_add_all.add_methodref("java/util/ArrayList", "<init>", "()V");
+        let f_lsrc = local_add_all.add_fieldref("fx/CollHolder", "SOURCE", "Ljava/util/List;");
+        let m_ladd_all = local_add_all.add_interface_methodref(
+            "java/util/List",
+            "addAll",
+            "(Ljava/util/Collection;)Z",
+        );
+        let mut code2 = Vec::new();
+        code2.extend_from_slice(&op_u16(0xbb, c_al)); // new ArrayList
+        code2.push(0x59); // dup
+        code2.extend_from_slice(&op_u16(0xb7, m_al_init)); // invokespecial <init>()V
+        code2.push(0x4c); // astore_1
+        code2.push(0x2b); // aload_1
+        code2.extend_from_slice(&op_u16(0xb2, f_lsrc)); // getstatic SOURCE
+        code2.extend_from_slice(&op_u16(0xb9, m_ladd_all)); // invokeinterface addAll(Collection)Z
+        code2.push(1);
+        code2.push(0);
+        code2.push(0x57); // pop
+        code2.push(0xb1); // return
+        add_annotated_test_method(
+            &mut local_add_all,
+            "localAddAllSource",
+            "Lorg/junit/jupiter/api/Test;",
+            code2,
+        );
+
+        // 3. Alias stored in local across >8 instructions + Map.put(long, SOURCE) with 2-slot arg:
+        //    List alias = DEST; (10 nops); alias.add("x"); MAP_DEST.put(0L, SOURCE);
+        let mut long_and_alias = ClassBuilder::new("fx/CollAliasAndMapTest");
+        let f_adest = long_and_alias.add_fieldref("fx/CollHolder", "DEST", "Ljava/util/List;");
+        let f_amap = long_and_alias.add_fieldref("fx/CollHolder", "MAP_DEST", "Ljava/util/Map;");
+        let f_asrc = long_and_alias.add_fieldref("fx/CollHolder", "SOURCE", "Ljava/util/List;");
+        let c_x = long_and_alias.add_string("x");
+        let m_add = long_and_alias.add_interface_methodref(
+            "java/util/List",
+            "add",
+            "(Ljava/lang/Object;)Z",
+        );
+        let m_put = long_and_alias.add_interface_methodref(
+            "java/util/Map",
+            "put",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let m_long_val = long_and_alias.add_methodref("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;");
+        let mut code3 = Vec::new();
+        code3.extend_from_slice(&op_u16(0xb2, f_adest)); // getstatic DEST
+        code3.push(0x4c); // astore_1
+        for _ in 0..10 {
+            code3.push(0x00); // >8 instructions gap between getstatic and add
+        }
+        code3.push(0x2b); // aload_1
+        code3.push(0x12); // ldc "x"
+        code3.push(c_x as u8);
+        code3.extend_from_slice(&op_u16(0xb9, m_add));
+        code3.push(2);
+        code3.push(0);
+        code3.push(0x57); // pop
+        code3.extend_from_slice(&op_u16(0xb2, f_amap)); // getstatic MAP_DEST
+        code3.push(0x09); // lconst_0 (cat2!)
+        code3.extend_from_slice(&op_u16(0xb8, m_long_val)); // Long.valueOf(J) -> pops cat2, pushes ref
+        code3.extend_from_slice(&op_u16(0xb2, f_asrc)); // getstatic SOURCE
+        code3.extend_from_slice(&op_u16(0xb9, m_put)); // put(k, v)
+        code3.push(3);
+        code3.push(0);
+        code3.push(0x57); // pop
+        code3.push(0xb1);
+        add_annotated_test_method(
+            &mut long_and_alias,
+            "aliasAndMapPut",
+            "Lorg/junit/jupiter/api/Test;",
+            code3,
+        );
+
+        let mut idx = ClassIndex::default();
+        idx.insert_bytes("", holder.build());
+        idx.insert_bytes("", dest_add_all.build());
+        idx.insert_bytes("", local_add_all.build());
+        idx.insert_bytes("", long_and_alias.build());
+
+        let table = ClassFactsTable::build(&idx);
+        let names: BTreeSet<String> = idx.class_names().cloned().collect();
+        let classes = enumerate_test_classes(&table, &names, "m");
+        let by_name: BTreeMap<&str, &TestClassInfo> =
+            classes.iter().map(|c| (c.class_name.as_str(), c)).collect();
+
+        let t1 = by_name["fx.CollDestAddAllTest"];
+        assert!(
+            t1.profile.static_written_keys.contains("fx.CollHolder.DEST"),
+            "DEST.addAll(SOURCE) must mark DEST as written: {:?}",
+            t1.profile.static_written_keys
+        );
+        assert!(
+            !t1.profile.static_written_keys.contains("fx.CollHolder.SOURCE"),
+            "DEST.addAll(SOURCE) must NOT attribute write to argument SOURCE: {:?}",
+            t1.profile.static_written_keys
+        );
+        assert!(t1.profile.static_read_keys.contains("fx.CollHolder.SOURCE"));
+
+        let t2 = by_name["fx.CollLocalAddAllTest"];
+        assert!(
+            !t2.profile.static_written_keys.contains("fx.CollHolder.SOURCE"),
+            "local.addAll(SOURCE) must NOT mark SOURCE as written: {:?}",
+            t2.profile.static_written_keys
+        );
+        assert_eq!(t2.profile.risk.static_writes, 0);
+        assert!(!t2.risk_unknown);
+
+        let t3 = by_name["fx.CollAliasAndMapTest"];
+        assert!(t3.profile.static_written_keys.contains("fx.CollHolder.DEST"));
+        assert!(t3.profile.static_written_keys.contains("fx.CollHolder.MAP_DEST"));
+        assert!(!t3.profile.static_written_keys.contains("fx.CollHolder.SOURCE"));
     }
 }

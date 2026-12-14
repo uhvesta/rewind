@@ -1,6 +1,7 @@
 package dev.rewind.gradle
 
 import org.gradle.api.Action
+import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.Task
@@ -10,6 +11,9 @@ import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.services.BuildService
 import org.gradle.api.services.BuildServiceParameters
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.TaskAction
+import org.gradle.api.tasks.TaskProvider
 import java.io.File
 import java.io.IOException
 import java.nio.file.FileVisitResult
@@ -38,6 +42,7 @@ internal object RewindStaleOutputCleaner {
     internal const val PROPERTY = "rewind.cleanStaleOutputs"
     internal const val STRICT_PROPERTY = "rewind.strictCleanStaleOutputs"
     internal const val SERVICE_NAME = "rewindStaleOutputCleanerService"
+    internal const val CLEAN_TASK_NAME = "rewindCleanStaleOutputs"
 
     private val cleanedCountByToken = ConcurrentHashMap<String, Int>()
     private val unperformedReasonByToken = ConcurrentHashMap<String, String>()
@@ -221,16 +226,48 @@ internal object RewindStaleOutputCleaner {
         }
     }
 
+    internal fun ensureCleanTask(
+        hostProject: Project,
+        serviceProvider: Provider<RewindStaleOutputCleanerService>
+    ): TaskProvider<RewindCleanStaleOutputsTask> {
+        val configureTask: (RewindCleanStaleOutputsTask) -> Unit = { task ->
+            task.group = "verification"
+            task.description = "Cleans stale declared outputs before participating task actions execute."
+            task.cleanerService.set(serviceProvider)
+            task.usesService(serviceProvider)
+            task.outputs.upToDateWhen { false }
+            task.outputs.cacheIf { false }
+        }
+        return if (CLEAN_TASK_NAME in hostProject.tasks.names) {
+            hostProject.tasks.named(CLEAN_TASK_NAME, RewindCleanStaleOutputsTask::class.java).apply {
+                configure(configureTask)
+            }
+        } else {
+            hostProject.tasks.register(CLEAN_TASK_NAME, RewindCleanStaleOutputsTask::class.java) {
+                configureTask(this)
+            }
+        }
+    }
+
     internal fun attachToProject(
         project: Project,
-        serviceProvider: Provider<RewindStaleOutputCleanerService>
+        serviceProvider: Provider<RewindStaleOutputCleanerService>,
+        cleanTaskProvider: Provider<out Task>? = null
     ) {
+        val resolvedCleanTask: Provider<out Task> = cleanTaskProvider ?: run {
+            val hostProject = if (RewindPlugin.isIsolatedProjectsEnabled(project)) {
+                project
+            } else {
+                project.rootProject
+            }
+            ensureCleanTask(hostProject, serviceProvider)
+        }
         project.tasks.configureEach(
             object : Action<Task> {
                 override fun execute(task: Task) {
                     if (RewindPlugin.isRewindOwnTaskName(task.name)) return
                     task.usesService(serviceProvider)
-                    task.doFirst(RewindCleanStaleOutputsAction(serviceProvider))
+                    task.dependsOn(resolvedCleanTask)
                 }
             }
         )
@@ -991,6 +1028,20 @@ abstract class RewindStaleOutputCleanerService :
     override fun close() {
         // Execution-time skip vs cleanup tracking is recorded via cleanOnce() and evaluated
         // against observed task outcomes in RewindIsolatedOrderGateService/RewindTaskOrderService.
+    }
+}
+
+/**
+ * Dedicated prerequisite task performing pre-task stale output cleanup before any participating
+ * task's actions (including late-registered `doFirst` blocks) can execute.
+ */
+abstract class RewindCleanStaleOutputsTask : DefaultTask() {
+    @get:Internal
+    abstract val cleanerService: Property<RewindStaleOutputCleanerService>
+
+    @TaskAction
+    fun cleanStaleOutputs() {
+        cleanerService.get().cleanOnce(RewindStaleOutputCleaner.isRerunTasksAtExecutionTime(this))
     }
 }
 

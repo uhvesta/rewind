@@ -218,6 +218,8 @@ def _is_unsupported_coroutine_call_failure(
 
 
 _UNSUPPORTED_UNITTEST_PREFIX = "Synchronous unittest.TestCase method"
+_UNSUPPORTED_ISOLATED_UNITTEST_PREFIX = "unittest.IsolatedAsyncioTestCase method"
+_UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX = "Synchronous unittest lifecycle method"
 _UNCONSUMED_PYTEST_RETURN_PREFIX = "Unconsumed pytest test return"
 _STDLIB_TESTCASE_CALL_SETUP = unittest.TestCase._callSetUp
 _STDLIB_TESTCASE_CALL_METHOD = unittest.TestCase._callTestMethod
@@ -240,6 +242,9 @@ _ORIG_ISOLATED_CALL_CLEANUP: Any = None
 _UNITTEST_GUARD_SINK: contextvars.ContextVar[list[tuple[str, str]] | None] = (
     contextvars.ContextVar("_UNITTEST_GUARD_SINK", default=None)
 )
+_UNITTEST_HARNESS_SINK: contextvars.ContextVar[list[tuple[str, str]] | None] = (
+    contextvars.ContextVar("_UNITTEST_HARNESS_SINK", default=None)
+)
 _UNITTEST_GUARD_TRACKER: contextvars.ContextVar[_UnittestExecutionTracker | None] = (
     contextvars.ContextVar("_UNITTEST_GUARD_TRACKER", default=None)
 )
@@ -255,8 +260,12 @@ class _UnconsumedPytestReturnError(_PytestHarnessFailureError):
     """Raised when a pytest test is a generator/asyncgen or returns an unconsumed value."""
 
 
+class _UnsupportedUnittestLifecycleError(_PytestHarnessFailureError):
+    """Raised when a synchronous unittest lifecycle method is async/generator or returns unconsumed."""
+
+
 class _UnsupportedUnittestMethodError(RuntimeError):
-    """Raised when synchronous unittest.TestCase._callTestMethod gets coroutine/generator/asyncgen."""
+    """Raised when unittest._callTestMethod gets unsupported coroutine/generator/asyncgen/return."""
 
 
 class _UnittestExecutionTracker:
@@ -346,7 +355,9 @@ def _unwrap_callable_target(fn: Any) -> Any:
     return target
 
 
-def _is_unsupported_sync_unittest_callable(method: Any) -> str | None:
+def _is_unsupported_sync_unittest_callable(
+    method: Any, *, allow_coroutine: bool = False
+) -> str | None:
     target = _unwrap_callable_target(method)
     if (
         not inspect.isroutine(target)
@@ -358,7 +369,7 @@ def _is_unsupported_sync_unittest_callable(method: Any) -> str | None:
         call_attr = getattr(type(target), "__call__", None)
         if call_attr is not None:
             target = _unwrap_callable_target(call_attr)
-    if inspect.iscoroutinefunction(target):
+    if not allow_coroutine and inspect.iscoroutinefunction(target):
         return "coroutine function"
     if inspect.isasyncgenfunction(target):
         return "async generator function"
@@ -387,23 +398,91 @@ def _is_unsupported_sync_unittest_return(val: Any) -> str | None:
     return None
 
 
+def _has_unsupported_unittest_msg(text: str) -> bool:
+    return (
+        _UNSUPPORTED_UNITTEST_PREFIX in text
+        or _UNSUPPORTED_ISOLATED_UNITTEST_PREFIX in text
+    )
+
+
 def _record_guarded_unittest_rejection(test_id: str, msg: str) -> None:
     sink = _UNITTEST_GUARD_SINK.get()
     if sink is not None:
         sink.append((test_id, msg))
 
 
+def _record_guarded_unittest_harness(test_id: str, msg: str) -> None:
+    sink = _UNITTEST_HARNESS_SINK.get()
+    if sink is not None:
+        sink.append((test_id, msg))
+
+
+def _call_validated_sync_lifecycle(
+    test_self: unittest.TestCase,
+    fn: Any,
+    invoke_fn: Callable[[], Any],
+    *,
+    phase: str,
+    method_label: str,
+    tracker: _UnittestExecutionTracker | None,
+) -> Any:
+    test_id = test_self.id() if hasattr(test_self, "id") else repr(test_self)
+    callable_kind = _is_unsupported_sync_unittest_callable(fn)
+    if callable_kind is not None:
+        msg = (
+            f"{_UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX} {test_id}.{method_label} is a "
+            f"{callable_kind} and cannot be driven synchronously by unittest.TestCase"
+        )
+        err = _UnsupportedUnittestLifecycleError(msg)
+        _record_guarded_unittest_harness(test_id, msg)
+        if tracker is not None:
+            tracker.record_exception_phase(err, phase)
+        raise err
+    try:
+        res = invoke_fn()
+    except BaseException as exc:
+        if tracker is not None:
+            tracker.record_exception_phase(exc, phase)
+        raise
+    ret_kind = _is_unsupported_sync_unittest_return(res)
+    if ret_kind is not None:
+        msg = (
+            f"{_UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX} {test_id}.{method_label} returned an "
+            f"unconsumed {ret_kind} that unittest.TestCase discards"
+        )
+        err = _UnsupportedUnittestLifecycleError(msg)
+        _record_guarded_unittest_harness(test_id, msg)
+        if tracker is not None:
+            tracker.record_exception_phase(err, phase)
+        raise err
+    return res
+
+
 def _guarded_call_setup(test_self: unittest.TestCase) -> Any:
     tracker = _UNITTEST_GUARD_TRACKER.get()
     if tracker is not None:
         tracker.reset_for_setup(test_self)
-    orig_fn = _ORIG_TESTCASE_CALL_SETUP or _STDLIB_TESTCASE_CALL_SETUP
-    try:
-        res = orig_fn(test_self)
-    except BaseException as exc:
-        if tracker is not None:
-            tracker.record_exception_phase(exc, "setup")
-        raise
+    orig_fn = _ORIG_TESTCASE_CALL_SETUP
+    if orig_fn is None or orig_fn is _STDLIB_TESTCASE_CALL_SETUP:
+        setup_fn = getattr(test_self, "setUp", None)
+        if setup_fn is not None:
+            res = _call_validated_sync_lifecycle(
+                test_self,
+                setup_fn,
+                setup_fn,
+                phase="setup",
+                method_label="setUp",
+                tracker=tracker,
+            )
+        else:
+            res = None
+    else:
+        try:
+            res = orig_fn(test_self)
+        except BaseException as exc:
+            if tracker is not None:
+                tracker.record_exception_phase(exc, "setup")
+            raise
     if tracker is not None:
         tracker.mark_setup_finished(test_self)
     return res
@@ -413,13 +492,47 @@ def _guarded_isolated_call_setup(test_self: unittest.IsolatedAsyncioTestCase) ->
     tracker = _UNITTEST_GUARD_TRACKER.get()
     if tracker is not None:
         tracker.reset_for_setup(test_self)
-    orig_fn = _ORIG_ISOLATED_CALL_SETUP or _STDLIB_ISOLATED_CALL_SETUP
-    try:
-        res = orig_fn(test_self)
-    except BaseException as exc:
-        if tracker is not None:
-            tracker.record_exception_phase(exc, "setup")
-        raise
+    orig_fn = _ORIG_ISOLATED_CALL_SETUP
+    if orig_fn is None or orig_fn is _STDLIB_ISOLATED_CALL_SETUP:
+        runner = getattr(test_self, "_asyncioRunner", None)
+        if runner is not None:
+            runner.get_loop()
+        setup_fn = getattr(test_self, "setUp", None)
+        ctx = getattr(test_self, "_asyncioTestContext", None)
+        if setup_fn is not None:
+            _call_validated_sync_lifecycle(
+                test_self,
+                setup_fn,
+                (lambda: ctx.run(setup_fn)) if ctx is not None else setup_fn,
+                phase="setup",
+                method_label="setUp",
+                tracker=tracker,
+            )
+        try:
+            res = test_self._callAsync(test_self.asyncSetUp)
+        except BaseException as exc:
+            if tracker is not None:
+                tracker.record_exception_phase(exc, "setup")
+            raise
+        ret_kind = _is_unsupported_sync_unittest_return(res)
+        if ret_kind is not None:
+            test_id = test_self.id() if hasattr(test_self, "id") else repr(test_self)
+            msg = (
+                f"{_UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX} {test_id}.asyncSetUp returned an "
+                f"unconsumed {ret_kind} that unittest.IsolatedAsyncioTestCase discards"
+            )
+            err = _UnsupportedUnittestLifecycleError(msg)
+            _record_guarded_unittest_harness(test_id, msg)
+            if tracker is not None:
+                tracker.record_exception_phase(err, "setup")
+            raise err
+    else:
+        try:
+            res = orig_fn(test_self)
+        except BaseException as exc:
+            if tracker is not None:
+                tracker.record_exception_phase(exc, "setup")
+            raise
     if tracker is not None:
         tracker.mark_setup_finished(test_self)
     return res
@@ -468,24 +581,62 @@ def _guarded_isolated_call_test_method(
     test_self: unittest.IsolatedAsyncioTestCase, method: Any
 ) -> Any:
     test_id = test_self.id() if hasattr(test_self, "id") else repr(test_self)
+    callable_kind = _is_unsupported_sync_unittest_callable(method, allow_coroutine=True)
+    if callable_kind is not None:
+        msg = (
+            f"{_UNSUPPORTED_ISOLATED_UNITTEST_PREFIX} {test_id} is a {callable_kind} and "
+            f"cannot be driven by unittest.IsolatedAsyncioTestCase._callTestMethod"
+        )
+        _record_guarded_unittest_rejection(test_id, msg)
+        raise _UnsupportedUnittestMethodError(msg)
     tracker = _UNITTEST_GUARD_TRACKER.get()
     if tracker is not None:
         tracker.mark_entered_method(test_self, marked_reached=True)
     mark_active_target_reached(test_id)
-    orig_fn = _ORIG_ISOLATED_CALL_METHOD or _STDLIB_ISOLATED_CALL_METHOD
+    orig_fn = _ORIG_ISOLATED_CALL_METHOD
     try:
-        return orig_fn(test_self, method)
+        if (orig_fn is None or orig_fn is _STDLIB_ISOLATED_CALL_METHOD) and hasattr(
+            test_self, "_callMaybeAsync"
+        ):
+            ret = test_self._callMaybeAsync(method)
+        elif orig_fn is None:
+            ret = _STDLIB_ISOLATED_CALL_METHOD(test_self, method)
+        else:
+            ret = orig_fn(test_self, method)
     except BaseException as exc:
         if tracker is not None:
             tracker.record_exception_phase(exc, "body")
         raise
+    ret_kind = _is_unsupported_sync_unittest_return(ret)
+    if ret_kind is not None:
+        if tracker is not None:
+            tracker.rollback_rejected_return(test_self)
+        msg = (
+            f"{_UNSUPPORTED_ISOLATED_UNITTEST_PREFIX} {test_id} returned an unconsumed "
+            f"{ret_kind} that unittest.IsolatedAsyncioTestCase._callTestMethod discards"
+        )
+        _record_guarded_unittest_rejection(test_id, msg)
+        raise _UnsupportedUnittestMethodError(msg)
+    return ret
 
 
 def _guarded_call_teardown(test_self: unittest.TestCase) -> Any:
     tracker = _UNITTEST_GUARD_TRACKER.get()
     if tracker is not None:
         tracker.mark_teardown(test_self)
-    orig_fn = _ORIG_TESTCASE_CALL_TEARDOWN or _STDLIB_TESTCASE_CALL_TEARDOWN
+    orig_fn = _ORIG_TESTCASE_CALL_TEARDOWN
+    if orig_fn is None or orig_fn is _STDLIB_TESTCASE_CALL_TEARDOWN:
+        teardown_fn = getattr(test_self, "tearDown", None)
+        if teardown_fn is not None:
+            return _call_validated_sync_lifecycle(
+                test_self,
+                teardown_fn,
+                teardown_fn,
+                phase="teardown",
+                method_label="tearDown",
+                tracker=tracker,
+            )
+        return None
     try:
         return orig_fn(test_self)
     except BaseException as exc:
@@ -498,7 +649,38 @@ def _guarded_isolated_call_teardown(test_self: unittest.IsolatedAsyncioTestCase)
     tracker = _UNITTEST_GUARD_TRACKER.get()
     if tracker is not None:
         tracker.mark_teardown(test_self)
-    orig_fn = _ORIG_ISOLATED_CALL_TEARDOWN or _STDLIB_ISOLATED_CALL_TEARDOWN
+    orig_fn = _ORIG_ISOLATED_CALL_TEARDOWN
+    if orig_fn is None or orig_fn is _STDLIB_ISOLATED_CALL_TEARDOWN:
+        try:
+            async_res = test_self._callAsync(test_self.asyncTearDown)
+        except BaseException as exc:
+            if tracker is not None:
+                tracker.record_exception_phase(exc, "teardown")
+            raise
+        ret_kind = _is_unsupported_sync_unittest_return(async_res)
+        if ret_kind is not None:
+            test_id = test_self.id() if hasattr(test_self, "id") else repr(test_self)
+            msg = (
+                f"{_UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX} {test_id}.asyncTearDown returned an "
+                f"unconsumed {ret_kind} that unittest.IsolatedAsyncioTestCase discards"
+            )
+            err = _UnsupportedUnittestLifecycleError(msg)
+            _record_guarded_unittest_harness(test_id, msg)
+            if tracker is not None:
+                tracker.record_exception_phase(err, "teardown")
+            raise err
+        teardown_fn = getattr(test_self, "tearDown", None)
+        ctx = getattr(test_self, "_asyncioTestContext", None)
+        if teardown_fn is not None:
+            return _call_validated_sync_lifecycle(
+                test_self,
+                teardown_fn,
+                (lambda: ctx.run(teardown_fn)) if ctx is not None else teardown_fn,
+                phase="teardown",
+                method_label="tearDown",
+                tracker=tracker,
+            )
+        return None
     try:
         return orig_fn(test_self)
     except BaseException as exc:
@@ -518,7 +700,17 @@ def _guarded_call_cleanup(
             phase = "teardown"
         else:
             phase = "setup"
-    orig_fn = _ORIG_TESTCASE_CALL_CLEANUP or _STDLIB_TESTCASE_CALL_CLEANUP
+    orig_fn = _ORIG_TESTCASE_CALL_CLEANUP
+    if orig_fn is None or orig_fn is _STDLIB_TESTCASE_CALL_CLEANUP:
+        fn_name = getattr(function, "__name__", None) or repr(function)
+        return _call_validated_sync_lifecycle(
+            test_self,
+            function,
+            lambda: function(*args, **kwargs),
+            phase=phase,
+            method_label=f"addCleanup({fn_name})",
+            tracker=tracker,
+        )
     try:
         return orig_fn(test_self, function, *args, **kwargs)
     except BaseException as exc:
@@ -538,7 +730,39 @@ def _guarded_isolated_call_cleanup(
             phase = "teardown"
         else:
             phase = "setup"
-    orig_fn = _ORIG_ISOLATED_CALL_CLEANUP or _STDLIB_ISOLATED_CALL_CLEANUP
+    orig_fn = _ORIG_ISOLATED_CALL_CLEANUP
+    if orig_fn is None or orig_fn is _STDLIB_ISOLATED_CALL_CLEANUP:
+        test_id = test_self.id() if hasattr(test_self, "id") else repr(test_self)
+        fn_name = getattr(function, "__name__", None) or repr(function)
+        callable_kind = _is_unsupported_sync_unittest_callable(function, allow_coroutine=True)
+        if callable_kind is not None:
+            msg = (
+                f"{_UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX} {test_id}.addCleanup({fn_name}) is a "
+                f"{callable_kind} and cannot be driven by unittest.IsolatedAsyncioTestCase"
+            )
+            err = _UnsupportedUnittestLifecycleError(msg)
+            _record_guarded_unittest_harness(test_id, msg)
+            if tracker is not None:
+                tracker.record_exception_phase(err, phase)
+            raise err
+        try:
+            res = test_self._callMaybeAsync(function, *args, **kwargs)
+        except BaseException as exc:
+            if tracker is not None:
+                tracker.record_exception_phase(exc, phase)
+            raise
+        ret_kind = _is_unsupported_sync_unittest_return(res)
+        if ret_kind is not None:
+            msg = (
+                f"{_UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX} {test_id}.addCleanup({fn_name}) returned an "
+                f"unconsumed {ret_kind} that unittest.IsolatedAsyncioTestCase discards"
+            )
+            err = _UnsupportedUnittestLifecycleError(msg)
+            _record_guarded_unittest_harness(test_id, msg)
+            if tracker is not None:
+                tracker.record_exception_phase(err, phase)
+            raise err
+        return res
     try:
         return orig_fn(test_self, function, *args, **kwargs)
     except BaseException as exc:
@@ -551,6 +775,7 @@ def _guarded_isolated_call_cleanup(
 def _guard_sync_unittest_methods(
     sink: list[tuple[str, str]] | None = None,
     tracker: _UnittestExecutionTracker | None = None,
+    harness_sink: list[tuple[str, str]] | None = None,
 ) -> Iterator[_UnittestExecutionTracker]:
     """Guard unittest setup/method/teardown phases and reject unawaited sync TestCase methods."""
     global _UNITTEST_GUARD_DEPTH
@@ -560,6 +785,7 @@ def _guard_sync_unittest_methods(
     global _ORIG_ISOLATED_CALL_TEARDOWN, _ORIG_ISOLATED_CALL_CLEANUP
     eff_tracker = tracker if tracker is not None else _UnittestExecutionTracker()
     sink_token = _UNITTEST_GUARD_SINK.set(sink) if sink is not None else None
+    harness_token = _UNITTEST_HARNESS_SINK.set(harness_sink) if harness_sink is not None else None
     tracker_token = _UNITTEST_GUARD_TRACKER.set(eff_tracker)
     with _UNITTEST_GUARD_LOCK:
         if _UNITTEST_GUARD_DEPTH == 0:
@@ -607,8 +833,12 @@ def _guard_sync_unittest_methods(
             try:
                 _UNITTEST_GUARD_TRACKER.reset(tracker_token)
             finally:
-                if sink_token is not None:
-                    _UNITTEST_GUARD_SINK.reset(sink_token)
+                try:
+                    if harness_token is not None:
+                        _UNITTEST_HARNESS_SINK.reset(harness_token)
+                finally:
+                    if sink_token is not None:
+                        _UNITTEST_GUARD_SINK.reset(sink_token)
 
 
 def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -> None:
@@ -637,6 +867,9 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             self._unsupported_coro_reports: set[int] = set()
             self.unsupported_unittest_errors: list[str] = []
             self._unsupported_unittest_reports: set[int] = set()
+            self.harness_unittest_errors: list[str] = []
+            self._harness_unittest_reports: set[int] = set()
+            self._harness_unittest_nodeids: set[str] = set()
             self.unconsumed_return_errors: list[str] = []
             self._unconsumed_return_reports: set[int] = set()
             self._unconsumed_return_nodeids: set[str] = set()
@@ -644,6 +877,8 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             self._setup_error_nodeids: set[str] = set()
             self._guard_rejected: list[tuple[str, str]] = []
             self._seen_guard_rejected: int = 0
+            self._harness_rejected: list[tuple[str, str]] = []
+            self._seen_harness_rejected: int = 0
             self.selected: int | None = None
             self.deselected = 0
             self.not_found: str | None = None
@@ -673,6 +908,35 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
 
         def pytest_collection_finish(self, session: Any) -> None:
             self.selected = len(session.items)
+
+        def pytest_collectreport(self, report: Any) -> None:
+            if not getattr(report, "failed", False):
+                return
+            if id(report) in self._unconsumed_return_reports:
+                return
+            longrepr_msg = str(
+                getattr(report, "longreprtext", "") or getattr(report, "longrepr", "") or ""
+            )
+            if (
+                "'yield' keyword is allowed in fixtures, but not in tests" in longrepr_msg
+                or "yield tests were removed" in longrepr_msg
+            ):
+                nodeid = getattr(report, "nodeid", None) or self.fallback_name
+                self._unconsumed_return_reports.add(id(report))
+                self._unconsumed_return_nodeids.add(nodeid)
+                lines = [ln.strip() for ln in longrepr_msg.strip().splitlines() if ln.strip()]
+                detail = next(
+                    (
+                        ln
+                        for ln in lines
+                        if "'yield' keyword is allowed in fixtures, but not in tests" in ln
+                        or "yield tests were removed" in ln
+                    ),
+                    lines[-1]
+                    if lines
+                    else "'yield' keyword is allowed in fixtures, but not in tests",
+                )
+                self.unconsumed_return_errors.append(f"{nodeid}: {detail}")
 
         @pytest.hookimpl(tryfirst=True)
         def pytest_runtest_protocol(self, item: Any, nextitem: Any) -> None:
@@ -766,6 +1030,7 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
         def pytest_runtest_logreport(self, report: Any) -> None:
             if (
                 id(report) in self._unsupported_unittest_reports
+                or id(report) in self._harness_unittest_reports
                 or id(report) in self._unconsumed_return_reports
                 or id(report) in self._setup_error_reports
             ):
@@ -776,8 +1041,16 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 getattr(report, "longreprtext", "") or getattr(report, "longrepr", "") or ""
             )
             if report.when == "call" and (
-                _UNSUPPORTED_UNITTEST_PREFIX in wasxfail_msg
-                or _UNSUPPORTED_UNITTEST_PREFIX in longrepr_msg
+                _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX in wasxfail_msg
+                or _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX in longrepr_msg
+            ):
+                self._harness_unittest_reports.add(id(report))
+                detail = wasxfail_msg or longrepr_msg.strip().splitlines()[-1]
+                self.harness_unittest_errors.append(f"{nodeid}: {detail}")
+                return
+            if report.when == "call" and (
+                _has_unsupported_unittest_msg(wasxfail_msg)
+                or _has_unsupported_unittest_msg(longrepr_msg)
             ):
                 self._unsupported_unittest_reports.add(id(report))
                 detail = wasxfail_msg or longrepr_msg.strip().splitlines()[-1]
@@ -871,10 +1144,41 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 self.unconsumed_return_errors.append(f"{nodeid}: {detail}")
                 return
             if getattr(rep, "when", None) == "call" and (
+                len(self._harness_rejected) > self._seen_harness_rejected
+                or isinstance(exc_val, _UnsupportedUnittestLifecycleError)
+                or _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX in wasxfail_msg
+                or _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX in longrepr_msg
+            ):
+                self._harness_unittest_reports.add(id(rep))
+                if len(self._harness_rejected) > self._seen_harness_rejected:
+                    new_msgs = self._harness_rejected[self._seen_harness_rejected :]
+                    self._seen_harness_rejected = len(self._harness_rejected)
+                    detail = new_msgs[-1][1]
+                else:
+                    detail = (
+                        str(exc_val)
+                        if isinstance(exc_val, _UnsupportedUnittestLifecycleError)
+                        else (wasxfail_msg or longrepr_msg.strip().splitlines()[-1])
+                    )
+                testcase = getattr(item, "instance", None)
+                body_ran = (
+                    isinstance(testcase, unittest.TestCase)
+                    and self._tracker.has_body_executed(testcase)
+                )
+                if body_ran:
+                    if nodeid not in self._executed_nodeids:
+                        self.executed += 1
+                        self._executed_nodeids.append(nodeid)
+                    mark_active_target_reached(nodeid)
+                else:
+                    self._harness_unittest_nodeids.add(nodeid)
+                self.harness_unittest_errors.append(f"{nodeid}: {detail}")
+                return
+            if getattr(rep, "when", None) == "call" and (
                 len(self._guard_rejected) > self._seen_guard_rejected
                 or isinstance(exc_val, _UnsupportedUnittestMethodError)
-                or _UNSUPPORTED_UNITTEST_PREFIX in wasxfail_msg
-                or _UNSUPPORTED_UNITTEST_PREFIX in longrepr_msg
+                or _has_unsupported_unittest_msg(wasxfail_msg)
+                or _has_unsupported_unittest_msg(longrepr_msg)
             ):
                 self._unsupported_unittest_reports.add(id(rep))
                 if len(self._guard_rejected) > self._seen_guard_rejected:
@@ -953,7 +1257,11 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
     plugin = _TargetReachedPlugin(fallback_name, tracker)
     saved_streams = _save_std_streams()
     try:
-        with _guard_sync_unittest_methods(sink=plugin._guard_rejected, tracker=tracker):
+        with _guard_sync_unittest_methods(
+            sink=plugin._guard_rejected,
+            tracker=tracker,
+            harness_sink=plugin._harness_rejected,
+        ):
             rc = pytest.main(
                 [*base_args, *pytest_args],
                 plugins=[plugin],
@@ -962,15 +1270,17 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
         _restore_std_streams(saved_streams)
     if plugin.aborted:
         return  # the scheduler's latched abort is the run's one result
+    excluded_nodeids = plugin._unconsumed_return_nodeids | plugin._harness_unittest_nodeids
     effective_executed = sum(
-        1 for nid in plugin._executed_nodeids if nid not in plugin._unconsumed_return_nodeids
+        1 for nid in plugin._executed_nodeids if nid not in excluded_nodeids
     )
-    if plugin.unconsumed_return_errors:
+    if plugin.unconsumed_return_errors or plugin.harness_unittest_errors:
+        all_harness = [*plugin.unconsumed_return_errors, *plugin.harness_unittest_errors]
         if effective_executed == 0:
             mark_active_target_not_reached(
-                f"{fallback_name} (not run: {plugin.unconsumed_return_errors[0]})"
+                f"{fallback_name} (not run: {all_harness[0]})"
             )
-        raise _PytestHarnessFailureError("\n".join(plugin.unconsumed_return_errors))
+        raise _PytestHarnessFailureError("\n".join(all_harness))
     if plugin.unsupported_unittest_errors:
         if effective_executed == 0:
             mark_active_target_not_reached(
@@ -1120,11 +1430,21 @@ class _TargetTrackingTestResult(unittest.TextTestResult):
         super().__init__(*args, **kwargs)
         self.executed: int = 0
         self._executed_test_ids: set[int] = set()
+        self.harness_errors: list[tuple[Any, str]] = []
         self.unsupported_errors: list[tuple[Any, str]] = []
         self.setup_errors: list[tuple[Any, str]] = []
         self.teardown_errors: list[tuple[Any, str]] = []
         self.body_errors: list[tuple[Any, str]] = []
         self.body_failures: list[tuple[Any, str]] = []
+
+    @staticmethod
+    def _is_harness_err(err: Any) -> bool:
+        return bool(
+            isinstance(err, tuple)
+            and len(err) >= 1
+            and isinstance(err[0], type)
+            and issubclass(err[0], _PytestHarnessFailureError)
+        )
 
     @staticmethod
     def _is_unsupported_err(err: Any) -> bool:
@@ -1172,6 +1492,14 @@ class _TargetTrackingTestResult(unittest.TextTestResult):
             self.body_failures.append((test, tb_text))
 
     def addError(self, test: Any, err: Any) -> None:
+        if self._is_harness_err(err):
+            body_ran, phase = self._classify_err_phase(test, err, default_phase="setup")
+            if body_ran and phase != "setup":
+                self._record_executed(test)
+            msg = str(err[1]) if len(err) >= 2 and err[1] is not None else "unsupported unittest lifecycle method"
+            self.harness_errors.append((test, msg))
+            super().addError(test, err)
+            return
         if self._is_unsupported_err(err):
             msg = str(err[1]) if len(err) >= 2 and err[1] is not None else "unsupported unittest method"
             self.unsupported_errors.append((test, msg))
@@ -1190,6 +1518,14 @@ class _TargetTrackingTestResult(unittest.TextTestResult):
             self.body_errors.append((test, tb_text))
 
     def addExpectedFailure(self, test: unittest.TestCase, err: Any) -> None:
+        if self._is_harness_err(err):
+            body_ran, phase = self._classify_err_phase(test, err, default_phase="setup")
+            if body_ran and phase != "setup":
+                self._record_executed(test)
+            msg = str(err[1]) if len(err) >= 2 and err[1] is not None else "unsupported unittest lifecycle method"
+            self.harness_errors.append((test, msg))
+            super().addExpectedFailure(test, err)
+            return
         if self._is_unsupported_err(err):
             msg = str(err[1]) if len(err) >= 2 and err[1] is not None else "unsupported unittest method"
             self.unsupported_errors.append((test, msg))
@@ -1231,6 +1567,14 @@ def _finalize_unittest_result(result: _TargetTrackingTestResult | None, target: 
         sys.stderr.write(f"rewindpy.worker: target not reached for {target}: {why}\n")
         mark_active_target_not_reached(f"{target} (not run: {why})")
         return
+    if result.harness_errors:
+        if result.executed == 0:
+            first_msg = result.harness_errors[0][1]
+            mark_active_target_not_reached(f"{target} (not run: {first_msg})")
+        details = "\n".join(f"{test}: {msg}" for test, msg in result.harness_errors)
+        raise _PytestHarnessFailureError(
+            f"unsupported async/generator unittest lifecycle method(s) for {target}:\n{details}"
+        )
     if result.unsupported_errors:
         if result.executed == 0:
             first_msg = result.unsupported_errors[0][1]

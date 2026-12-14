@@ -1961,16 +1961,58 @@ def _normalize_wire_frame(item: Any) -> Any:
     raise TypeError(f"Unsupported wire frame entry: {type(item).__name__}")
 
 
+def _validate_complete_wire_history(
+    truncated: Any,
+    dropped: Any,
+    source_desc: str,
+) -> None:
+    if dropped is None:
+        dropped_count = 0
+    elif isinstance(dropped, bool) or not isinstance(dropped, int) or dropped < 0:
+        raise ValueError(
+            f"{source_desc} has invalid wireFramesDropped value: {dropped!r}"
+        )
+    else:
+        dropped_count = dropped
+    if bool(truncated) or dropped_count > 0:
+        detail = f" ({dropped_count} wire frames dropped)" if dropped_count > 0 else ""
+        raise ValueError(
+            f"Incomplete wire capture in {source_desc}{detail}: full net_replay requires an untruncated wire history"
+        )
+
+
 def load_net_replay_frames(source: Any) -> list[Any]:
     """Load and normalize WireFrame objects from a CapsuleV2 binary, JSON file, or frame list."""
     if source is None:
         return []
+    from .capsule_v2 import CapsuleV2
+
+    if isinstance(source, CapsuleV2):
+        _validate_complete_wire_history(
+            source.wire_frames_truncated,
+            source.wire_frames_dropped,
+            "CapsuleV2",
+        )
+        return list(source.wire_frames)
     if isinstance(source, (str, Path, os.PathLike)):
         path = Path(source)
         raw = path.read_bytes()
         if path.suffix.lower() == ".json" or raw.lstrip()[:1] in (b"{", b"["):
             parsed = json.loads(raw.decode("utf-8"))
             if isinstance(parsed, dict):
+                trunc_val = (
+                    parsed["wireFramesTruncated"]
+                    if "wireFramesTruncated" in parsed
+                    else parsed.get("wire_frames_truncated", False)
+                )
+                drop_val = (
+                    parsed["wireFramesDropped"]
+                    if "wireFramesDropped" in parsed
+                    else parsed.get("wire_frames_dropped", 0)
+                )
+                _validate_complete_wire_history(
+                    trunc_val, drop_val, f"JSON replay file {path}"
+                )
                 raw_items: Any = None
                 for key in ("wireFrames", "wire_frames", "frames"):
                     if key in parsed:
@@ -1987,12 +2029,27 @@ def load_net_replay_frames(source: Any) -> list[Any]:
                     f"JSON replay file {path} must decode to a list or object"
                 )
             return [_normalize_wire_frame(item) for item in raw_items]
-        from .capsule_v2 import CapsuleV2
-
-        return list(CapsuleV2.decode_binary(raw).wire_frames)
+        cap = CapsuleV2.decode_binary(raw)
+        _validate_complete_wire_history(
+            cap.wire_frames_truncated,
+            cap.wire_frames_dropped,
+            f"capsule file {path}",
+        )
+        return list(cap.wire_frames)
     if isinstance(source, (list, tuple)):
         return [_normalize_wire_frame(item) for item in source]
     if isinstance(source, dict):
+        trunc_val = (
+            source["wireFramesTruncated"]
+            if "wireFramesTruncated" in source
+            else source.get("wire_frames_truncated", False)
+        )
+        drop_val = (
+            source["wireFramesDropped"]
+            if "wireFramesDropped" in source
+            else source.get("wire_frames_dropped", 0)
+        )
+        _validate_complete_wire_history(trunc_val, drop_val, "replay frame dict")
         for key in ("wireFrames", "wire_frames", "frames"):
             if key in source and isinstance(source[key], (list, tuple)):
                 return [_normalize_wire_frame(item) for item in source[key]]
@@ -2067,6 +2124,7 @@ class WireFrameNetController:
         self._seq_by_conn: dict[int, int] = {}
         self._replay_frames: list[Any] = []
         self._replay_consumed: set[int] = set()
+        self._conn_replay_cursors: dict[int, int] = {}
         self._replay_loaded: bool = False
         self._conn_id_by_sock: dict[int, int] = {}
         self._next_conn_ordinal: int = 1
@@ -2158,12 +2216,20 @@ class WireFrameNetController:
         with self._lock:
             return self._replay_loaded
 
-    def load_replay_frames(self, frames: list[Any]) -> None:
+    def load_replay_frames(
+        self,
+        frames: Any,
+        *,
+        truncated: bool = False,
+        dropped_count: int = 0,
+    ) -> None:
         """Load recorded WireFrame sequence for deterministic inbound payload replay."""
-        normalized = load_net_replay_frames(frames) if frames else []
+        _validate_complete_wire_history(truncated, dropped_count, "replay frames")
+        normalized = load_net_replay_frames(frames) if frames is not None else []
         with self._lock:
             self._replay_frames = normalized
             self._replay_consumed.clear()
+            self._conn_replay_cursors.clear()
             self._replay_loaded = True
             self._conn_id_by_sock.clear()
             self._next_conn_ordinal = 1
@@ -2306,11 +2372,31 @@ class WireFrameNetController:
             msg or f"net_replay outbound payload mismatch: expected {expected_str}, got {actual_str}"
         )
 
+    def _advance_conn_cursor_locked(self, conn_id: int) -> int:
+        cursor = self._conn_replay_cursors.get(conn_id, 0)
+        n = len(self._replay_frames)
+        while cursor < n:
+            frame = self._replay_frames[cursor]
+            if int(getattr(frame, "conn_id", -1)) != conn_id:
+                cursor += 1
+                continue
+            if cursor in self._replay_consumed:
+                cursor += 1
+                continue
+            if not _is_inbound_direction(getattr(frame, "direction", None)):
+                if cursor in self._outbound_completed or not getattr(frame, "payload_bytes", b""):
+                    cursor += 1
+                    continue
+            break
+        self._conn_replay_cursors[conn_id] = cursor
+        return cursor
+
     def _consume_send_queue_locked(self, sock_key: int, nbytes: int) -> None:
         q = self._send_frame_queues.get(sock_key)
         if q is None:
             return
         rem = nbytes
+        completed_any = False
         while q and rem > 0:
             head = q[0]
             if rem >= head[1]:
@@ -2318,9 +2404,14 @@ class WireFrameNetController:
                 q.popleft()
                 self._outbound_completed.add(head[0])
                 self._replay_consumed.add(head[0])
+                completed_any = True
             else:
                 head[1] -= rem
                 rem = 0
+        if completed_any:
+            vc = self._virtual_conns.get(sock_key)
+            if vc is not None:
+                self._advance_conn_cursor_locked(vc[0])
 
     def replay_send(
         self,
@@ -2361,7 +2452,9 @@ class WireFrameNetController:
                 return 0
 
             if not send_buf:
-                for idx, frame in enumerate(self._replay_frames):
+                cursor = self._advance_conn_cursor_locked(conn_id)
+                for idx in range(cursor, len(self._replay_frames)):
+                    frame = self._replay_frames[idx]
                     if (
                         idx in self._outbound_loaded
                         or idx in self._outbound_completed
@@ -2387,6 +2480,7 @@ class WireFrameNetController:
                             break
                         self._outbound_completed.add(idx)
                         self._replay_consumed.add(idx)
+                        self._advance_conn_cursor_locked(conn_id)
 
             if send_buf:
                 if len(payload) >= len(send_buf):
@@ -2430,18 +2524,49 @@ class WireFrameNetController:
         peek_only: bool,
     ) -> tuple[int | None, bool]:
         """Locate the next unconsumed inbound frame (peek-only or consuming) for a connection."""
+        cursor = self._advance_conn_cursor_locked(conn_id)
         matched_any = False
+        if peek_only:
+            # Preserve explicit-peek detection for consumed peeks immediately preceding cursor
+            # in the current response segment (stopping at any non-peek inbound or outbound frame).
+            j = cursor - 1
+            while j >= 0:
+                prev_frame = self._replay_frames[j]
+                if int(getattr(prev_frame, "conn_id", -1)) != conn_id:
+                    j -= 1
+                    continue
+                if not _is_inbound_direction(getattr(prev_frame, "direction", None)):
+                    break
+                if not _is_peek_frame(prev_frame):
+                    break
+                if (
+                    _protocol_key(getattr(prev_frame, "protocol", None)) == target_proto_key
+                    or allow_proto_fallback
+                ):
+                    matched_any = True
+                    break
+                j -= 1
+
         fallback_idx: int | None = None
-        for idx, frame in enumerate(self._replay_frames):
-            if _is_peek_frame(frame) != peek_only:
-                continue
-            if not _is_inbound_direction(getattr(frame, "direction", None)):
-                continue
+        for idx in range(cursor, len(self._replay_frames)):
+            frame = self._replay_frames[idx]
             if int(getattr(frame, "conn_id", -1)) != conn_id:
                 continue
             proto_matches = (
                 _protocol_key(getattr(frame, "protocol", None)) == target_proto_key
             )
+            if not _is_inbound_direction(getattr(frame, "direction", None)):
+                if (
+                    (allow_proto_fallback or proto_matches)
+                    and idx not in self._outbound_completed
+                    and idx not in self._replay_consumed
+                    and getattr(frame, "payload_bytes", b"")
+                ):
+                    # Prerequisite outbound request has not completed; do not advance past it.
+                    return fallback_idx, matched_any
+                continue
+            if _is_peek_frame(frame) != peek_only:
+                continue
             if proto_matches or allow_proto_fallback:
                 matched_any = True
             if idx in self._replay_consumed:
@@ -2490,6 +2615,7 @@ class WireFrameNetController:
                 )
                 if matched_peek_idx is not None:
                     self._replay_consumed.add(matched_peek_idx)
+                    self._advance_conn_cursor_locked(conn_id)
                     peek_bytes = bytes(
                         getattr(self._replay_frames[matched_peek_idx], "payload_bytes", b"")
                     )
@@ -2505,7 +2631,22 @@ class WireFrameNetController:
                     peek_only=False,
                 )
                 if matched_idx is not None:
+                    cursor = self._conn_replay_cursors.get(conn_id, 0)
+                    for j in range(cursor, matched_idx):
+                        prior = self._replay_frames[j]
+                        if (
+                            int(getattr(prior, "conn_id", -1)) == conn_id
+                            and _is_inbound_direction(getattr(prior, "direction", None))
+                            and _is_peek_frame(prior)
+                            and (
+                                protocol is None
+                                or _protocol_key(getattr(prior, "protocol", None))
+                                == target_proto_key
+                            )
+                        ):
+                            self._replay_consumed.add(j)
                     self._replay_consumed.add(matched_idx)
+                    self._advance_conn_cursor_locked(conn_id)
                     frame_bytes = bytes(
                         getattr(self._replay_frames[matched_idx], "payload_bytes", b"")
                     )
@@ -2701,6 +2842,7 @@ class WireFrameNetController:
             self._seq_by_conn.clear()
             self._replay_frames.clear()
             self._replay_consumed.clear()
+            self._conn_replay_cursors.clear()
             self._replay_loaded = False
             self._conn_id_by_sock.clear()
             self._next_conn_ordinal = 1

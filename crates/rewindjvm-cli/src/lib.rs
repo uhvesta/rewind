@@ -249,6 +249,76 @@ fn warn_on_differing_classpath_duplicates(cp_entries: &[PathBuf]) {
     }
 }
 
+fn jvm_args_for_inputs_hash(jvm_args: &[String]) -> Vec<String> {
+    jvm_args
+        .iter()
+        .filter(|arg| !arg.starts_with("-Drewind.classpathOrigin="))
+        .cloned()
+        .collect()
+}
+
+fn last_jvm_sysprop<'a>(jvm_args: &'a [String], key: &str) -> Option<&'a str> {
+    let prefix = format!("-D{key}=");
+    jvm_args
+        .iter()
+        .rev()
+        .find_map(|arg| arg.strip_prefix(&prefix))
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+}
+
+fn non_default_locale_pair(lang: Option<&str>, country: Option<&str>) -> Option<String> {
+    let l = lang.unwrap_or("").trim();
+    let c = country.unwrap_or("").trim();
+    if l.is_empty() && c.is_empty() {
+        return None;
+    }
+    if c.is_empty() {
+        Some(l.to_string())
+    } else {
+        Some(format!("{l}_{c}"))
+    }
+}
+
+fn normalized_jvm_timezone_for_hash<'a>(
+    raw_tz: &'a str,
+    perturbations: &rewind_core::schema::PerturbationConfig,
+    seed: u64,
+) -> &'a str {
+    let trimmed = raw_tz.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_TIMEZONE;
+    }
+    if perturbations.tz_chaos
+        && trimmed == rewind_core::prng::perturbation_caps::chaos_timezone_for_seed(seed)
+    {
+        return DEFAULT_TIMEZONE;
+    }
+    if perturbations.clock_epoch == Some(rewind_core::schema::ClockEpoch::Dst)
+        && trimmed == rewind_core::prng::perturbation_caps::DST_TIMEZONE
+    {
+        return DEFAULT_TIMEZONE;
+    }
+    trimmed
+}
+
+fn normalized_jvm_locale_for_hash<'a>(
+    raw_locale: &'a str,
+    perturbations: &rewind_core::schema::PerturbationConfig,
+    seed: u64,
+) -> &'a str {
+    let trimmed = raw_locale.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_LOCALE;
+    }
+    if perturbations.locale_chaos
+        && trimmed == rewind_core::prng::perturbation_caps::chaos_locale_for_seed(seed)
+    {
+        return DEFAULT_LOCALE;
+    }
+    trimmed
+}
+
 /// Reject perturbation flags the JVM runtime does not implement (dropping the ones only
 /// `--all-deterministic` enabled), and chaos flags a user `--jvm-arg` would silently override.
 fn check_jvm_perturbations(
@@ -348,6 +418,15 @@ impl CliBackend for JvmBackend {
         if perturbations.shuffle_classpath {
             warn_on_differing_classpath_duplicates(&env_info.classpath_entries);
         }
+        let effective_tz = last_jvm_sysprop(&env_info.jvm_args, "user.timezone")
+            .unwrap_or(DEFAULT_TIMEZONE)
+            .to_string();
+        let effective_locale = non_default_locale_pair(
+            last_jvm_sysprop(&env_info.jvm_args, "user.language"),
+            last_jvm_sysprop(&env_info.jvm_args, "user.country"),
+        )
+        .unwrap_or_else(|| DEFAULT_LOCALE.to_string());
+        let args_for_hash = jvm_args_for_inputs_hash(&env_info.jvm_args);
         let inputs_hash = fold_clock_epoch_ms_into_inputs_hash(
             hash_jvm_inputs_with_config(
                 &env_info.agent_jar,
@@ -356,10 +435,10 @@ impl CliBackend for JvmBackend {
                 &target,
                 args.max_steps,
                 timeout_virtual_ns,
-                &env_info.jvm_args,
+                &args_for_hash,
                 DEFAULT_VIRTUAL_CPUS,
-                DEFAULT_TIMEZONE,
-                DEFAULT_LOCALE,
+                &effective_tz,
+                &effective_locale,
                 &perturbations,
             )?,
             perturbations.clock_epoch_ms,
@@ -390,8 +469,8 @@ impl CliBackend for JvmBackend {
             preempt_on: "line".to_string(),
             inputs_hash,
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
-            timezone: DEFAULT_TIMEZONE.to_string(),
-            locale: DEFAULT_LOCALE.to_string(),
+            timezone: effective_tz,
+            locale: effective_locale,
             perturbations,
             adapter: Box::new(adapter),
         })
@@ -413,7 +492,37 @@ impl CliBackend for JvmBackend {
         let rec_agent = recorded.agent;
         let rec_cp = recorded.classpath;
         let rec_junit = recorded.junit;
-        let rec_jvm_args = recorded.jvm_args;
+        let mut rec_jvm_args = recorded.jvm_args;
+        // Strip chaos/Dst `-Duser.*` values that `JvmWorker` synthesized automatically before
+        // `-Drewind.classpathOrigin=`, while preserving user-pinned `--jvm-arg -Duser.*`.
+        if !rec_jvm_args.is_empty() && !recorded.explicit_user_tz_after_origin {
+            if record.perturbations.tz_chaos {
+                let chaos_tz =
+                    rewind_core::prng::perturbation_caps::chaos_timezone_for_seed(record.seed);
+                let expected = format!("-Duser.timezone={chaos_tz}");
+                rec_jvm_args.retain(|a| a != &expected);
+            }
+            if record.perturbations.clock_epoch == Some(rewind_core::schema::ClockEpoch::Dst)
+                && record.timezone == rewind_core::prng::perturbation_caps::DST_TIMEZONE
+            {
+                let expected = format!(
+                    "-Duser.timezone={}",
+                    rewind_core::prng::perturbation_caps::DST_TIMEZONE
+                );
+                rec_jvm_args.retain(|a| a != &expected);
+            }
+        }
+        if !rec_jvm_args.is_empty()
+            && !recorded.explicit_user_locale_after_origin
+            && record.perturbations.locale_chaos
+        {
+            let chaos_loc =
+                rewind_core::prng::perturbation_caps::chaos_locale_for_seed(record.seed);
+            let (cl, cc) = rewind_core::sweep_env::posix_locale_language_and_country(chaos_loc);
+            let exp_l = format!("-Duser.language={cl}");
+            let exp_c = format!("-Duser.country={cc}");
+            rec_jvm_args.retain(|a| a != &exp_l && a != &exp_c);
+        }
 
         let jdk_vendor = self.extra.jdk_vendor.map(Into::into);
         let jdk_version = self.extra.jdk_version;
@@ -558,16 +667,19 @@ impl CliBackend for JvmBackend {
         } else {
             record.virtual_cpus
         };
-        let effective_tz = if record.timezone.is_empty() {
-            DEFAULT_TIMEZONE
-        } else {
-            record.timezone.as_str()
-        };
-        let effective_locale = if record.locale.is_empty() {
-            DEFAULT_LOCALE
-        } else {
-            record.locale.as_str()
-        };
+        let cli_pinned_tz = last_jvm_sysprop(&self.extra.jvm_args, "user.timezone");
+        let effective_tz = cli_pinned_tz.unwrap_or_else(|| {
+            normalized_jvm_timezone_for_hash(&record.timezone, &record.perturbations, record.seed)
+        });
+        let cli_pinned_locale = non_default_locale_pair(
+            last_jvm_sysprop(&self.extra.jvm_args, "user.language"),
+            last_jvm_sysprop(&self.extra.jvm_args, "user.country"),
+        );
+        let effective_locale_owned = cli_pinned_locale.unwrap_or_else(|| {
+            normalized_jvm_locale_for_hash(&record.locale, &record.perturbations, record.seed)
+                .to_string()
+        });
+        let args_for_hash = jvm_args_for_inputs_hash(&jvm_args);
         let recomputed_inputs_hash = hash_jvm_inputs_with_config(
             &agent_jar,
             &classpath_entries,
@@ -575,10 +687,10 @@ impl CliBackend for JvmBackend {
             &record.target,
             record.max_steps,
             record.timeout_virtual_ns,
-            &jvm_args,
+            &args_for_hash,
             effective_vcpus,
             effective_tz,
-            effective_locale,
+            &effective_locale_owned,
             &record.perturbations,
         )
         .ok()
@@ -655,6 +767,8 @@ struct RecordedJvmArgs {
     classpath: Option<String>,
     junit: bool,
     jvm_args: Vec<String>,
+    explicit_user_tz_after_origin: bool,
+    explicit_user_locale_after_origin: bool,
 }
 
 fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
@@ -663,6 +777,9 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
     let mut rec_cp: Option<String> = None;
     let mut rec_junit = false;
     let mut rec_jvm_args: Vec<String> = Vec::new();
+    let mut saw_classpath_origin = false;
+    let mut explicit_user_tz_after_origin = false;
+    let mut explicit_user_locale_after_origin = false;
 
     let mut iter = inner.iter().skip(1).peekable();
     while let Some(arg) = iter.next() {
@@ -688,10 +805,24 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
             }
         } else if arg == "-Drewind.junit=true" {
             rec_junit = true;
+        } else if arg.starts_with("-Drewind.classpathOrigin=") {
+            saw_classpath_origin = true;
+            rec_jvm_args.push(arg.clone());
+        } else if arg.starts_with("-Duser.timezone=") {
+            if saw_classpath_origin {
+                explicit_user_tz_after_origin = true;
+                rec_jvm_args.push(arg.clone());
+            } else if arg != "-Duser.timezone=UTC" && arg != "-Duser.timezone=" {
+                rec_jvm_args.push(arg.clone());
+            }
+        } else if arg.starts_with("-Duser.language=") || arg.starts_with("-Duser.country=") {
+            if saw_classpath_origin {
+                explicit_user_locale_after_origin = true;
+                rec_jvm_args.push(arg.clone());
+            } else if arg != "-Duser.language=" && arg != "-Duser.country=" {
+                rec_jvm_args.push(arg.clone());
+            }
         } else if arg.starts_with("-Drewind.granularity=")
-            || arg.starts_with("-Duser.timezone=")
-            || arg.starts_with("-Duser.language=")
-            || arg.starts_with("-Duser.country=")
             || arg == "-XX:TieredStopAtLevel=1"
             || arg == "-XX:+TieredCompilation"
             || arg == "-XX:+UseSerialGC"
@@ -710,6 +841,8 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
         classpath: rec_cp,
         junit: rec_junit,
         jvm_args: rec_jvm_args,
+        explicit_user_tz_after_origin,
+        explicit_user_locale_after_origin,
     }
 }
 
@@ -1904,5 +2037,145 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
         let seen_cp = std::fs::read_to_string(child_dir.join("seen_cp.txt")).unwrap();
         assert_eq!(seen_cp, first_cp);
         assert!(replay_out.run.perturbations.shuffle_classpath);
+    }
+
+    #[test]
+    fn resolve_for_check_and_existing_preserve_pinned_jvm_tz_and_locale_without_false_drift() {
+        use crate::agent::tests::{write_executable_java_stub, write_fake_file, TestTempDir};
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_core::runner::RunMode;
+        use rewind_core::schema::RunStatus;
+
+        let root = TestTempDir::new("pinned-jvm-tz-locale");
+        let java_exe = root.path().join("jdk/bin/java");
+        write_executable_java_stub(&java_exe, "21.0.5");
+        let agent_jar = root.path().join("agent.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+        let cp = root.path().join("classes");
+        write_fake_file(&cp.join("Example.class"), b"\xCA\xFE\xBA\xBE");
+        let cp_str = std::env::join_paths([cp.as_path(), agent_jar.as_path()])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--cp",
+            &cp_str,
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--jvm-arg",
+            "-Duser.timezone=Europe/Berlin",
+            "--jvm-arg",
+            "-Duser.language=tr",
+            "--jvm-arg",
+            "-Duser.country=TR",
+            "--",
+            "Example#test",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let extra = cli.extra;
+        // Inject java_exe into dummy_run_record later; here use PATH or JAVA_HOME-independent check
+        // via dummy record built from first_cmd after pointing sample worker or PATH isn't needed if JAVA_HOME is set?
+        // Instead override PATH/JAVA_HOME? Avoid env races: test `resolve_for_check` only if java is on PATH/JAVA_HOME;
+        // if system java is absent, we still test `dummy_run_request` + `resolve_for_existing_detailed`.
+        if let Ok(resolved) = (JvmBackend { extra: extra.clone() }).resolve_for_check(&check_args, 1_000_000) {
+            assert_eq!(resolved.timezone, "Europe/Berlin");
+            assert_eq!(resolved.locale, "tr_TR");
+
+            let mut req = dummy_run_request("Example#test");
+            req.timezone = resolved.timezone.clone();
+            req.locale = resolved.locale.clone();
+            let first_cmd = resolved
+                .adapter
+                .build_command(&req, root.path(), &root.path().join(".worker_config.json"))
+                .unwrap();
+            assert!(first_cmd.args.contains(&"-Duser.timezone=Europe/Berlin".to_string()));
+            assert!(first_cmd.args.contains(&"-Duser.language=tr".to_string()));
+            assert!(first_cmd.args.contains(&"-Duser.country=TR".to_string()));
+            assert!(first_cmd
+                .env
+                .iter()
+                .any(|(k, v)| k == "TZ" && v == "Europe/Berlin"));
+
+            let mut rec = dummy_run_record(&java_exe, &agent_jar);
+            rec.runtime_version = resolved.runtime_version.clone();
+            rec.target = resolved.target.clone();
+            rec.max_steps = check_args.max_steps;
+            rec.timeout_virtual_ns = 1_000_000;
+            rec.timezone = resolved.timezone.clone();
+            rec.locale = resolved.locale.clone();
+            rec.inputs_hash = resolved.inputs_hash.clone();
+            rec.command = std::iter::once(first_cmd.program.clone())
+                .chain(first_cmd.args.clone())
+                .collect();
+
+            let plain = JvmBackend {
+                extra: JvmCliExtra::default(),
+            };
+            let existing = plain.resolve_for_existing_detailed(&rec).unwrap();
+            assert_eq!(
+                existing.inputs_hash.as_deref(),
+                Some(rec.inputs_hash.as_str()),
+                "replaying pinned JVM tz/locale must not report false inputsDrift"
+            );
+            // Replay command even with default RunRequest timezone/locale keeps pinned flags + TZ!
+            let mut plain_req = dummy_run_request("Example#test");
+            plain_req.mode = RunMode::Replay {
+                parent_run_id: rec.run_id.clone(),
+                parent_dir: root.path().to_path_buf(),
+            };
+            let replay_cmd = existing
+                .adapter
+                .build_command(&plain_req, root.path(), &root.path().join(".worker_config.json"))
+                .unwrap();
+            assert!(replay_cmd.args.contains(&"-Duser.timezone=Europe/Berlin".to_string()));
+            assert!(replay_cmd.args.contains(&"-Duser.language=tr".to_string()));
+            assert!(replay_cmd.args.contains(&"-Duser.country=TR".to_string()));
+            assert!(replay_cmd
+                .env
+                .iter()
+                .any(|(k, v)| k == "TZ" && v == "Europe/Berlin"));
+        }
+
+        // Also explicitly verify explicit `-Duser.timezone=UTC` pinned after `-Drewind.classpathOrigin=cp`
+        // survives DST RunRecord during replay.
+        let _ = extra.jvm_args.len();
+        let mut pinned_utc_rec = dummy_run_record(&java_exe, &agent_jar);
+        pinned_utc_rec.timezone = rewind_core::prng::perturbation_caps::DST_TIMEZONE.to_string();
+        pinned_utc_rec.perturbations.clock_epoch = Some(rewind_core::schema::ClockEpoch::Dst);
+        pinned_utc_rec.status = RunStatus::Fail;
+        pinned_utc_rec.command = vec![
+            java_exe.to_string_lossy().into_owned(),
+            format!("-javaagent:{}", agent_jar.display()),
+            "-Drewind.classpathOrigin=cp".to_string(),
+            "-Duser.timezone=UTC".to_string(),
+            "-Duser.language=en".to_string(),
+            "-Duser.country=US".to_string(),
+            "-cp".to_string(),
+            cp_str,
+            "dev.rewind.agent.RewindRunner".to_string(),
+        ];
+        let existing_utc = (JvmBackend {
+            extra: JvmCliExtra::default(),
+        })
+        .resolve_for_existing_detailed(&pinned_utc_rec)
+        .unwrap();
+        let mut dst_req = dummy_run_request(&pinned_utc_rec.target);
+        dst_req.timezone = rewind_core::prng::perturbation_caps::DST_TIMEZONE.to_string();
+        dst_req.perturbations.clock_epoch = Some(rewind_core::schema::ClockEpoch::Dst);
+        let replay_utc_cmd = existing_utc
+            .adapter
+            .build_command(&dst_req, root.path(), &root.path().join(".worker_config.json"))
+            .unwrap();
+        assert!(replay_utc_cmd.args.contains(&"-Duser.timezone=UTC".to_string()));
+        assert!(replay_utc_cmd.args.contains(&"-Duser.language=en".to_string()));
+        assert!(replay_utc_cmd.args.contains(&"-Duser.country=US".to_string()));
+        assert!(replay_utc_cmd.env.iter().any(|(k, v)| k == "TZ" && v == "UTC"));
     }
 }

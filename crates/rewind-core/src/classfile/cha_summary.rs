@@ -14,7 +14,7 @@ use super::zip_scan::{scan_classpath, ClasspathScanResult};
 /// Magic header for `.rewind/class-summary-v1.bin`.
 pub const SUMMARY_MAGIC: &[u8; 8] = b"RWCSUM01";
 /// Binary format version for `.rewind/class-summary-v1.bin`.
-pub const SUMMARY_VERSION: u32 = 4;
+pub const SUMMARY_VERSION: u32 = 5;
 
 pub const FLAG_READS_SHARED: u16 = 0x0001;
 pub const FLAG_WRITES_SHARED: u16 = 0x0002;
@@ -818,6 +818,7 @@ enum ObjectsCallbackKind {
     Equals,
     DeepEquals,
     ToString,
+    FillInStackTrace,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -961,14 +962,22 @@ fn is_known_final_pure_jdk_value_type(cls: &str) -> bool {
     )
 }
 
-fn superclass_reaches_object_cleanly(hierarchy: &ClassHierarchy, cls: &str) -> bool {
+fn superclass_reaches_root_cleanly(
+    hierarchy: &ClassHierarchy,
+    cls: &str,
+    stop_at: fn(&str) -> bool,
+    reject_object_root: bool,
+) -> bool {
     let mut visited = BTreeSet::new();
     let mut cur = Some(cls.to_owned());
     while let Some(ty) = cur {
-        if ty == "java/lang/Object" {
+        if stop_at(&ty) && (!reject_object_root || !hierarchy.super_of.contains_key(&ty)) {
             return true;
         }
-        if !visited.insert(ty.clone()) || !hierarchy.super_of.contains_key(&ty) {
+        if (reject_object_root && ty == "java/lang/Object")
+            || !visited.insert(ty.clone())
+            || !hierarchy.super_of.contains_key(&ty)
+        {
             return false;
         }
         if let Some(ifaces) = hierarchy.interfaces_of.get(&ty) {
@@ -988,11 +997,51 @@ fn superclass_reaches_object_cleanly(hierarchy: &ClassHierarchy, cls: &str) -> b
     false
 }
 
+fn superclass_reaches_object_cleanly(hierarchy: &ClassHierarchy, cls: &str) -> bool {
+    superclass_reaches_root_cleanly(hierarchy, cls, |ty| ty == "java/lang/Object", false)
+}
+
 fn inherits_only_object_method(hierarchy: &ClassHierarchy, cls: &str) -> bool {
     if hierarchy.interface_classes.contains(cls) || !hierarchy.final_classes.contains(cls) {
         return false;
     }
     superclass_reaches_object_cleanly(hierarchy, cls)
+}
+
+fn is_known_throwable_root(owner: &str) -> bool {
+    matches!(
+        owner,
+        "java/lang/Throwable"
+            | "java/lang/Exception"
+            | "java/lang/RuntimeException"
+            | "java/lang/Error"
+    )
+}
+
+fn is_throwable_ctor_owner(hierarchy: &ClassHierarchy, owner: &str) -> bool {
+    is_known_throwable_root(owner)
+        || hierarchy.is_subclass_of(owner, "java/lang/Throwable")
+        || hierarchy.is_subclass_of(owner, "java/lang/Exception")
+        || hierarchy.is_subclass_of(owner, "java/lang/RuntimeException")
+        || hierarchy.is_subclass_of(owner, "java/lang/Error")
+        || (is_open_world_owner(owner)
+            && (owner.ends_with("Throwable")
+                || owner.ends_with("Exception")
+                || owner.ends_with("Error")))
+}
+
+fn superclass_reaches_throwable_cleanly(hierarchy: &ClassHierarchy, cls: &str) -> bool {
+    superclass_reaches_root_cleanly(hierarchy, cls, is_known_throwable_root, true)
+}
+
+fn inherits_only_throwable_fill_in_stack_trace(
+    hierarchy: &ClassHierarchy,
+    cls: &str,
+) -> bool {
+    if hierarchy.interface_classes.contains(cls) || !hierarchy.final_classes.contains(cls) {
+        return false;
+    }
+    superclass_reaches_throwable_cleanly(hierarchy, cls)
 }
 
 fn external_call_may_return_receiver(
@@ -2777,6 +2826,115 @@ fn resolve_objects_callback_class(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn resolve_fill_in_stack_trace_callback_class(
+    hierarchy: &ClassHierarchy,
+    method_index: &BTreeMap<MethodId, usize>,
+    concrete_methods: &BTreeSet<MethodId>,
+    native_method_indices: &BTreeSet<usize>,
+    cha_cache: &mut ChaTargetCache,
+    cls: &str,
+    exact: bool,
+    target_set: &mut BTreeSet<usize>,
+) -> bool {
+    const FIST_NAME: &str = "fillInStackTrace";
+    const FIST_DESC: &str = "()Ljava/lang/Throwable;";
+
+    if is_known_throwable_root(cls) && !hierarchy.super_of.contains_key(cls) {
+        return !exact;
+    }
+    if is_open_world_owner(cls) || !hierarchy.super_of.contains_key(cls) {
+        return true;
+    }
+    if exact {
+        let resolved =
+            hierarchy.lookup_method_on_type(cls, FIST_NAME, FIST_DESC, concrete_methods);
+        if resolved.is_empty() {
+            return !superclass_reaches_throwable_cleanly(hierarchy, cls);
+        }
+        let mut incomplete = false;
+        for mid in resolved {
+            match method_index.get(&mid) {
+                Some(&t_idx) => {
+                    if native_method_indices.contains(&t_idx) {
+                        incomplete = true;
+                    }
+                    target_set.insert(t_idx);
+                }
+                None => incomplete = true,
+            }
+        }
+        return incomplete;
+    }
+
+    let (targets, exceeded) = resolve_virtual_cached(
+        hierarchy,
+        method_index,
+        concrete_methods,
+        cha_cache,
+        cls,
+        FIST_NAME,
+        FIST_DESC,
+    );
+    let has_native_target = targets.iter().any(|t| native_method_indices.contains(t));
+    let mut is_external = exceeded
+        || has_native_target
+        || (targets.is_empty() && !inherits_only_throwable_fill_in_stack_trace(hierarchy, cls));
+    target_set.extend(targets);
+    if !is_external {
+        for ty in std::iter::once(cls.to_owned()).chain(hierarchy.all_subtypes(cls)) {
+            if hierarchy.interface_classes.contains(&ty) {
+                continue;
+            }
+            if hierarchy
+                .lookup_method_on_type(&ty, FIST_NAME, FIST_DESC, concrete_methods)
+                .is_empty()
+                && !inherits_only_throwable_fill_in_stack_trace(hierarchy, &ty)
+            {
+                is_external = true;
+                break;
+            }
+        }
+    }
+    is_external
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_fill_in_stack_trace_callback_type(
+    hierarchy: &ClassHierarchy,
+    method_index: &BTreeMap<MethodId, usize>,
+    concrete_methods: &BTreeSet<MethodId>,
+    native_method_indices: &BTreeSet<usize>,
+    cha_cache: &mut ChaTargetCache,
+    ty: &AType,
+    target_set: &mut BTreeSet<usize>,
+) -> bool {
+    let mut check_one = |cls: &str, exact: bool| -> bool {
+        resolve_fill_in_stack_trace_callback_class(
+            hierarchy,
+            method_index,
+            concrete_methods,
+            native_method_indices,
+            cha_cache,
+            cls,
+            exact,
+            target_set,
+        )
+    };
+    match ty {
+        AType::Null => false,
+        AType::Unset | AType::Unknown => true,
+        AType::Class { name, exact } => check_one(name, *exact),
+        AType::Union(items) => {
+            let mut incomplete = false;
+            for (name, exact) in items {
+                incomplete |= check_one(name, *exact);
+            }
+            incomplete
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_objects_callback_type(
     hierarchy: &ClassHierarchy,
     method_index: &BTreeMap<MethodId, usize>,
@@ -2968,6 +3126,7 @@ fn simulate_method_body(
     let mut call_sites_by_instr: BTreeMap<usize, usize> = BTreeMap::new();
     let mut builder_cb_sites: BTreeMap<usize, usize> = BTreeMap::new();
     let mut cause_to_string_cb_sites: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut fill_in_stack_trace_cb_sites: BTreeMap<usize, usize> = BTreeMap::new();
     let mut call_site_instr_idx: Vec<usize> = Vec::new();
     let mut indy_kinds: BTreeMap<usize, IndyKind> = BTreeMap::new();
     let mut call_sites: Vec<CallArgFlow> = Vec::new();
@@ -3342,7 +3501,8 @@ fn simulate_method_body(
                             Some(
                                 ObjectsCallbackKind::HashCode
                                 | ObjectsCallbackKind::HashVarargs
-                                | ObjectsCallbackKind::ToString,
+                                | ObjectsCallbackKind::ToString
+                                | ObjectsCallbackKind::FillInStackTrace,
                             ) => 0,
                             None => descriptor_param_count(desc).min(64),
                         }
@@ -3377,13 +3537,7 @@ fn simulate_method_body(
                             && name == "<init>"
                             && desc == "(Ljava/lang/Throwable;)V"
                             && call_sites[site_idx].targets.is_empty()
-                            && matches!(
-                                owner,
-                                "java/lang/Throwable"
-                                    | "java/lang/Exception"
-                                    | "java/lang/RuntimeException"
-                                    | "java/lang/Error"
-                            ))
+                            && is_known_throwable_root(owner))
                     {
                         let cb_site_idx = call_sites.len();
                         call_site_instr_idx.push(idx);
@@ -3410,6 +3564,36 @@ fn simulate_method_body(
                             external_args_safe: true,
                             is_object_method_indy: false,
                             objects_callback: Some(ObjectsCallbackKind::ToString),
+                            builder_kind: None,
+                            is_string_buffer_site: false,
+                        });
+                    }
+                    if instr.opcode == OP_INVOKESPECIAL
+                        && name == "<init>"
+                        && call_sites[site_idx].targets.is_empty()
+                        && is_throwable_ctor_owner(hierarchy, owner)
+                    {
+                        let cb_site_idx = call_sites.len();
+                        call_site_instr_idx.push(idx);
+                        fill_in_stack_trace_cb_sites.insert(idx, cb_site_idx);
+                        call_sites.push(CallArgFlow {
+                            site_idx: cb_site_idx,
+                            owner: owner.to_owned(),
+                            name: name.to_owned(),
+                            desc: desc.to_owned(),
+                            args: Vec::new(),
+                            receiver_param_bits: 0,
+                            receiver_has_this: false,
+                            receiver_alloc_ids: 0,
+                            receiver_call_sites: BTreeSet::new(),
+                            return_alloc_bit: None,
+                            targets: Vec::new(),
+                            has_external_target: false,
+                            is_own_or_super_init: false,
+                            own_or_super_init_safe: false,
+                            external_args_safe: true,
+                            is_object_method_indy: false,
+                            objects_callback: Some(ObjectsCallbackKind::FillInStackTrace),
                             builder_kind: None,
                             is_string_buffer_site: false,
                         });
@@ -4597,6 +4781,7 @@ fn simulate_method_body(
                                                 .or_insert_with(|| arr_val.clone());
                                         }
                                     }
+                                    ObjectsCallbackKind::FillInStackTrace => {}
                                 }
                             } else {
                                 for (p_idx, (arg_val, pty)) in
@@ -4677,6 +4862,29 @@ fn simulate_method_body(
                                         cb_site.receiver_has_this |= arg0.is_this;
                                         cb_site.receiver_alloc_ids |= arg0.alloc_ids;
                                         for &cs in &arg0.return_call_sites {
+                                            if !site_has_alloc_bit
+                                                .get(cs)
+                                                .copied()
+                                                .unwrap_or(false)
+                                            {
+                                                cb_site.receiver_call_sites.insert(cs);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(&cb_site_idx) = fill_in_stack_trace_cb_sites.get(&idx)
+                                {
+                                    call_site_visited[cb_site_idx] = true;
+                                    if let Some(ref recv) = receiver {
+                                        observed_obj_arg0_ty
+                                            .entry(cb_site_idx)
+                                            .or_default()
+                                            .join(&recv.ty);
+                                        let cb_site = &mut call_sites[cb_site_idx];
+                                        cb_site.receiver_param_bits |= recv.param_bits;
+                                        cb_site.receiver_has_this |= recv.is_this;
+                                        cb_site.receiver_alloc_ids |= recv.alloc_ids;
+                                        for &cs in &recv.return_call_sites {
                                             if !site_has_alloc_bit
                                                 .get(cs)
                                                 .copied()
@@ -5154,6 +5362,21 @@ fn simulate_method_body(
                     "toString",
                     "()Ljava/lang/String;",
                     false,
+                    &mut target_set,
+                );
+            }
+            ObjectsCallbackKind::FillInStackTrace => {
+                let ty = observed_obj_arg0_ty
+                    .get(&site_idx)
+                    .cloned()
+                    .unwrap_or(AType::Unknown);
+                is_incomplete = resolve_fill_in_stack_trace_callback_type(
+                    hierarchy,
+                    method_index,
+                    concrete_methods,
+                    native_method_indices,
+                    cha_cache,
+                    &ty,
                     &mut target_set,
                 );
             }
@@ -11484,6 +11707,283 @@ mod tests {
         assert!(
             is_pure_method_flags(wmc_m.flags),
             "Throwable(String, Throwable) does not invoke cause.toString() and remains pure"
+        );
+    }
+
+    #[test]
+    fn l_stat_01_throwable_ctors_model_fill_in_stack_trace_virtual_callback_and_version_5() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        assert!(
+            SUMMARY_VERSION >= 5,
+            "SUMMARY_VERSION must be bumped to >= 5 to invalidate v4 summaries"
+        );
+
+        fn find_sig<'a>(
+            summary: &'a ClasspathSummary,
+            cls: &str,
+            name: &str,
+            desc: &str,
+        ) -> &'a MethodSummaryEntry {
+            summary
+                .methods
+                .iter()
+                .find(|m| m.class_name == cls && m.method_name == name && m.descriptor == desc)
+                .unwrap_or_else(|| panic!("missing method {cls}.{name}{desc}"))
+        }
+
+        // 1. Final Throwable subclass overriding fillInStackTrace() with nanoTime() + static write.
+        let mut bad_fill = ClassBuilder::new("pkg/BadFillThrowable");
+        bad_fill.super_class(Some("java/lang/Throwable"));
+        bad_fill.access_flags(ACC_PUBLIC | ACC_FINAL);
+        bad_fill.add_field(ACC_PUBLIC | ACC_STATIC, "leaked", "Ljava/lang/Object;");
+        let f_leaked = bad_fill.add_fieldref("pkg/BadFillThrowable", "leaked", "Ljava/lang/Object;");
+        let m_nano = bad_fill.add_methodref("java/lang/System", "nanoTime", "()J");
+        let m_t0 = bad_fill.add_methodref("java/lang/Throwable", "<init>", "()V");
+        let m_t1 = bad_fill.add_methodref("java/lang/Throwable", "<init>", "(Ljava/lang/String;)V");
+        let m_t2 = bad_fill.add_methodref(
+            "java/lang/Throwable",
+            "<init>",
+            "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        );
+
+        let mut c0 = vec![OP_ALOAD_0];
+        emit_u16_op(&mut c0, OP_INVOKESPECIAL, m_t0);
+        c0.push(OP_RETURN);
+        bad_fill.add_method(ACC_PUBLIC, "<init>", "()V", Some(c0));
+
+        let mut c1 = vec![OP_ALOAD_0, OP_ALOAD_1];
+        emit_u16_op(&mut c1, OP_INVOKESPECIAL, m_t1);
+        c1.push(OP_RETURN);
+        bad_fill.add_method(ACC_PUBLIC, "<init>", "(Ljava/lang/String;)V", Some(c1));
+
+        let mut c2 = vec![OP_ALOAD_0, OP_ALOAD_1, OP_ALOAD_2];
+        emit_u16_op(&mut c2, OP_INVOKESPECIAL, m_t2);
+        c2.push(OP_RETURN);
+        bad_fill.add_method(
+            ACC_PUBLIC,
+            "<init>",
+            "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+            Some(c2),
+        );
+
+        let mut bf_fist = Vec::new();
+        emit_u16_op(&mut bf_fist, OP_INVOKESTATIC, m_nano);
+        bf_fist.push(OP_POP2);
+        bf_fist.push(OP_ALOAD_0);
+        emit_u16_op(&mut bf_fist, OP_PUTSTATIC, f_leaked);
+        bf_fist.push(OP_ALOAD_0);
+        bf_fist.push(OP_ARETURN);
+        bad_fill.add_method(
+            ACC_PUBLIC,
+            "fillInStackTrace",
+            "()Ljava/lang/Throwable;",
+            Some(bf_fist),
+        );
+        let bad_fill_bytes = bad_fill.build();
+
+        // 2. Non-final Throwable subclass without override: open-world / unresolvable overrides
+        //    must conservatively propagate READS_SHARED | WRITES_SHARED.
+        let mut open_no_ov = ClassBuilder::new("pkg/OpenNoOverrideThrowable");
+        open_no_ov.super_class(Some("java/lang/Throwable"));
+        open_no_ov.access_flags(ACC_PUBLIC);
+        let m_on_t1 = open_no_ov.add_methodref("java/lang/Throwable", "<init>", "(Ljava/lang/String;)V");
+        let mut on_c1 = vec![OP_ALOAD_0, OP_ALOAD_1];
+        emit_u16_op(&mut on_c1, OP_INVOKESPECIAL, m_on_t1);
+        on_c1.push(OP_RETURN);
+        open_no_ov.add_method(ACC_PUBLIC, "<init>", "(Ljava/lang/String;)V", Some(on_c1));
+        let open_no_ov_bytes = open_no_ov.build();
+
+        // 3. Non-final BaseThrowable -> SubBadFillThrowable overrides fillInStackTrace().
+        let mut base_th = ClassBuilder::new("pkg/BaseThrowable");
+        base_th.super_class(Some("java/lang/Throwable"));
+        base_th.access_flags(ACC_PUBLIC);
+        let m_bt0 = base_th.add_methodref("java/lang/Throwable", "<init>", "()V");
+        let mut bt_c0 = vec![OP_ALOAD_0];
+        emit_u16_op(&mut bt_c0, OP_INVOKESPECIAL, m_bt0);
+        bt_c0.push(OP_RETURN);
+        base_th.add_method(ACC_PUBLIC, "<init>", "()V", Some(bt_c0));
+        let base_th_bytes = base_th.build();
+
+        let mut sub_bad = ClassBuilder::new("pkg/SubBadFillThrowable");
+        sub_bad.super_class(Some("pkg/BaseThrowable"));
+        sub_bad.access_flags(ACC_PUBLIC | ACC_FINAL);
+        sub_bad.add_field(ACC_PUBLIC | ACC_STATIC, "leaked", "Ljava/lang/Object;");
+        let f_sub_leaked = sub_bad.add_fieldref("pkg/SubBadFillThrowable", "leaked", "Ljava/lang/Object;");
+        let m_sub_nano = sub_bad.add_methodref("java/lang/System", "nanoTime", "()J");
+        let m_sub_super = sub_bad.add_methodref("pkg/BaseThrowable", "<init>", "()V");
+        let mut sb_c0 = vec![OP_ALOAD_0];
+        emit_u16_op(&mut sb_c0, OP_INVOKESPECIAL, m_sub_super);
+        sb_c0.push(OP_RETURN);
+        sub_bad.add_method(ACC_PUBLIC, "<init>", "()V", Some(sb_c0));
+        let mut sb_fist = Vec::new();
+        emit_u16_op(&mut sb_fist, OP_INVOKESTATIC, m_sub_nano);
+        sb_fist.push(OP_POP2);
+        sb_fist.push(OP_ALOAD_0);
+        emit_u16_op(&mut sb_fist, OP_PUTSTATIC, f_sub_leaked);
+        sb_fist.push(OP_ALOAD_0);
+        sb_fist.push(OP_ARETURN);
+        sub_bad.add_method(
+            ACC_PUBLIC,
+            "fillInStackTrace",
+            "()Ljava/lang/Throwable;",
+            Some(sb_fist),
+        );
+        let sub_bad_bytes = sub_bad.build();
+
+        // 4. Final RuntimeException subclass overriding fillInStackTrace().
+        let mut bad_re = ClassBuilder::new("pkg/BadFillRuntimeEx");
+        bad_re.super_class(Some("java/lang/RuntimeException"));
+        bad_re.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let m_re_nano = bad_re.add_methodref("java/lang/System", "nanoTime", "()J");
+        let m_re_super = bad_re.add_methodref(
+            "java/lang/RuntimeException",
+            "<init>",
+            "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        );
+        let mut re_c2 = vec![OP_ALOAD_0, OP_ALOAD_1, OP_ALOAD_2];
+        emit_u16_op(&mut re_c2, OP_INVOKESPECIAL, m_re_super);
+        re_c2.push(OP_RETURN);
+        bad_re.add_method(
+            ACC_PUBLIC,
+            "<init>",
+            "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+            Some(re_c2),
+        );
+        let mut re_fist = Vec::new();
+        emit_u16_op(&mut re_fist, OP_INVOKESTATIC, m_re_nano);
+        re_fist.push(OP_POP2);
+        re_fist.push(OP_ALOAD_0);
+        re_fist.push(OP_ARETURN);
+        bad_re.add_method(
+            ACC_PUBLIC,
+            "fillInStackTrace",
+            "()Ljava/lang/Throwable;",
+            Some(re_fist),
+        );
+        let bad_re_bytes = bad_re.build();
+
+        // 5. Final Throwable subclass without fillInStackTrace override -> cleanly reaches Throwable.
+        let mut pure_fin = ClassBuilder::new("pkg/PureFinalThrowable");
+        pure_fin.super_class(Some("java/lang/Throwable"));
+        pure_fin.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let m_pf_t0 = pure_fin.add_methodref("java/lang/Throwable", "<init>", "()V");
+        let mut pf_c0 = vec![OP_ALOAD_0];
+        emit_u16_op(&mut pf_c0, OP_INVOKESPECIAL, m_pf_t0);
+        pf_c0.push(OP_RETURN);
+        pure_fin.add_method(ACC_PUBLIC, "<init>", "()V", Some(pf_c0));
+        let pure_fin_bytes = pure_fin.build();
+
+        // 6. Caller constructing BadFillThrowable and plain exact Throwable.
+        let mut caller = ClassBuilder::new("pkg/ThrowableFillCaller");
+        caller.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let c_bf = caller.add_class("pkg/BadFillThrowable");
+        let m_bf0 = caller.add_methodref("pkg/BadFillThrowable", "<init>", "()V");
+        let c_thr = caller.add_class("java/lang/Throwable");
+        let m_thr0 = caller.add_methodref("java/lang/Throwable", "<init>", "()V");
+
+        let mut make_bf = Vec::new();
+        emit_u16_op(&mut make_bf, OP_NEW, c_bf);
+        make_bf.push(OP_DUP);
+        emit_u16_op(&mut make_bf, OP_INVOKESPECIAL, m_bf0);
+        make_bf.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "makeBadFill",
+            "()Ljava/lang/Throwable;",
+            Some(make_bf),
+        );
+
+        let mut make_thr = Vec::new();
+        emit_u16_op(&mut make_thr, OP_NEW, c_thr);
+        make_thr.push(OP_DUP);
+        emit_u16_op(&mut make_thr, OP_INVOKESPECIAL, m_thr0);
+        make_thr.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "makeExactThrowable",
+            "()Ljava/lang/Throwable;",
+            Some(make_thr),
+        );
+        let caller_bytes = caller.build();
+
+        let views = vec![
+            parse_class(&bad_fill_bytes).unwrap(),
+            parse_class(&open_no_ov_bytes).unwrap(),
+            parse_class(&base_th_bytes).unwrap(),
+            parse_class(&sub_bad_bytes).unwrap(),
+            parse_class(&bad_re_bytes).unwrap(),
+            parse_class(&pure_fin_bytes).unwrap(),
+            parse_class(&caller_bytes).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [91u8; 32]).unwrap();
+
+        for desc in [
+            "()V",
+            "(Ljava/lang/String;)V",
+            "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        ] {
+            let ctor = find_sig(&summary, "pkg/BadFillThrowable", "<init>", desc);
+            assert_ne!(
+                ctor.flags & FLAG_HAS_ENV_OR_CLOCK,
+                0,
+                "BadFillThrowable.<init>{desc} must inherit fillInStackTrace() env/clock flags"
+            );
+            assert_ne!(
+                ctor.flags & FLAG_WRITES_SHARED,
+                0,
+                "BadFillThrowable.<init>{desc} must inherit fillInStackTrace() shared write flags"
+            );
+        }
+
+        let open_ctor = find_sig(
+            &summary,
+            "pkg/OpenNoOverrideThrowable",
+            "<init>",
+            "(Ljava/lang/String;)V",
+        );
+        assert_ne!(open_ctor.flags & FLAG_READS_SHARED, 0);
+        assert_ne!(
+            open_ctor.flags & FLAG_WRITES_SHARED,
+            0,
+            "non-final Throwable without resolved override must conservatively mark WRITES_SHARED"
+        );
+
+        let base_ctor = find_sig(&summary, "pkg/BaseThrowable", "<init>", "()V");
+        assert_ne!(
+            base_ctor.flags & FLAG_HAS_ENV_OR_CLOCK,
+            0,
+            "BaseThrowable.<init>() must pick up SubBadFillThrowable.fillInStackTrace() via CHA"
+        );
+        assert_ne!(base_ctor.flags & FLAG_WRITES_SHARED, 0);
+
+        let bad_re_ctor = find_sig(
+            &summary,
+            "pkg/BadFillRuntimeEx",
+            "<init>",
+            "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        );
+        assert_ne!(
+            bad_re_ctor.flags & FLAG_HAS_ENV_OR_CLOCK,
+            0,
+            "RuntimeException subclass ctor must propagate overridden fillInStackTrace() flags"
+        );
+
+        let pure_fin_ctor = find_sig(&summary, "pkg/PureFinalThrowable", "<init>", "()V");
+        assert!(
+            is_pure_method_flags(pure_fin_ctor.flags),
+            "final Throwable subclass without override must remain pure: {:?}",
+            pure_fin_ctor
+        );
+
+        let make_bf_m = find_method(&summary, "pkg/ThrowableFillCaller", "makeBadFill");
+        assert_ne!(make_bf_m.flags & FLAG_HAS_ENV_OR_CLOCK, 0);
+        assert_ne!(make_bf_m.flags & FLAG_WRITES_SHARED, 0);
+
+        let make_thr_m = find_method(&summary, "pkg/ThrowableFillCaller", "makeExactThrowable");
+        assert!(
+            is_pure_method_flags(make_thr_m.flags),
+            "exact `new Throwable()` cannot override fillInStackTrace and stays pure"
         );
     }
 }

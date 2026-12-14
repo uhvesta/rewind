@@ -353,7 +353,6 @@ def load_parent_events(
     json_loads = json.loads
     append_ev = parsed_parent_events.append
     append_raw = parsed_parent_raw.append
-    canonical_jsonl: bool | None = None
     try:
         with _orig.suspend_blockbuster():
             with (
@@ -402,17 +401,7 @@ def load_parent_events(
                         raw_b: bytes | None = None
                         if ev_tuple[0] <= turbo_until and not ev_tuple[4].startswith("fs."):
                             canonical_line = _canonical_event_json(*ev_tuple)
-                            if canonical_jsonl is None:
-                                canonical_jsonl = line == canonical_line
-                            if (
-                                canonical_jsonl
-                                and _SURROGATE_RE.search(line) is None
-                                and line.startswith('{"step":')
-                                and '": "' not in line
-                                and '", "' not in line
-                                and ("\\u" not in line or line == canonical_line)
-                                and ',"detail":' in line
-                            ):
+                            if line == canonical_line and _SURROGATE_RE.search(line) is None:
                                 raw_b = (line + "\n").encode("utf-8")
                         append_raw(raw_b)
     except HarnessConfigError:

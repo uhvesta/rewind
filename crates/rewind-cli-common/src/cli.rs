@@ -215,6 +215,13 @@ impl<E: Args> RewindCli<E> {
                 return Err((err.exit_code(), formatted, is_stdout));
             }
         };
+        if let Some(tok) = find_unknown_flag_before_dashdash(&cmd, &matches, &raw_args) {
+            return Err((
+                2,
+                format!("error: {}\n", format_unknown_flag_error(&tok)),
+                false,
+            ));
+        }
         let mut cli = Self::from_arg_matches(&matches).map_err(|e| {
             let code = e.exit_code();
             let formatted = e.format(&mut cmd).to_string();
@@ -1090,9 +1097,10 @@ impl CheckArgs {
 
 /// Use a zone with a daylight saving transition for the DST clock fixture.
 pub fn effective_timezone_for_clock_epoch(timezone: &str, clock_epoch: Option<ClockEpoch>) -> String {
+    use rewind_core::prng::perturbation_caps::DST_TIMEZONE;
     use rewind_core::schema::DEFAULT_TIMEZONE;
     match (timezone, clock_epoch) {
-        ("" | DEFAULT_TIMEZONE, Some(ClockEpoch::Dst)) => "America/Los_Angeles",
+        ("" | DEFAULT_TIMEZONE, Some(ClockEpoch::Dst)) => DST_TIMEZONE,
         ("", _) => DEFAULT_TIMEZONE,
         (zone, _) => zone,
     }
@@ -2529,7 +2537,7 @@ mod tests {
         for zone in ["", "UTC"] {
             assert_eq!(
                 effective_timezone_for_clock_epoch(zone, Some(ClockEpoch::Dst)),
-                "America/Los_Angeles"
+                rewind_core::prng::perturbation_caps::DST_TIMEZONE
             );
             assert_eq!(effective_timezone_for_clock_epoch(zone, None), "UTC");
         }
@@ -3009,5 +3017,43 @@ mod tests {
             .unwrap()
             .contains("--bogus-flag"));
         assert_eq!(parsed["next"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn standalone_try_parse_from_os_args_rejects_misplaced_flags_before_dashdash() {
+        for (prog, target) in [("rewindpy", "example.py"), ("rewindjvm", "Example#test")] {
+            let err = RewindCli::<EmptyExtra>::try_parse_from_os_args([
+                prog, "check", target, "--seeds", "0",
+            ])
+            .unwrap_err();
+            assert_eq!(err.0, 2, "{prog} should return exit code 2");
+            assert!(
+                err.1.contains("--seeds") && err.1.contains("pass target arguments after '--'"),
+                "{prog}: {}",
+                err.1
+            );
+            assert!(!err.2);
+
+            // The same flags before `--` and target after `--` parse cleanly.
+            let ok = RewindCli::<EmptyExtra>::try_parse_from_os_args([
+                prog, "check", "--seeds", "1", "--", target,
+            ])
+            .unwrap();
+            let CliCommand::Check(c) = ok.command else {
+                panic!("expected check");
+            };
+            assert_eq!(c.seeds, 1);
+            assert_eq!(c.target, vec![target]);
+
+            // Hyphenated target arguments after `--` remain allowed even after positional target.
+            let ok_after = RewindCli::<EmptyExtra>::try_parse_from_os_args([
+                prog, "check", "--", target, "--seeds", "1",
+            ])
+            .unwrap();
+            let CliCommand::Check(c2) = ok_after.command else {
+                panic!("expected check");
+            };
+            assert_eq!(c2.target, vec![target, "--seeds", "1"]);
+        }
     }
 }

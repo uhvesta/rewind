@@ -23,4 +23,19 @@ public final class RewindJava9Support {
     public static Executor cfDefaultExecutor() {
         return CompletableFuture.completedFuture(null).defaultExecutor();
     }
+
+    /**
+     * Returns {@code true} only if {@code cls} belongs to an unnamed module or its package is
+     * unconditionally exported by its named module, without triggering class initialization.
+     */
+    public static boolean isPackageUnconditionallyExported(Class<?> cls) {
+        if (cls == null) {
+            return false;
+        }
+        Module module = cls.getModule();
+        if (module == null || !module.isNamed()) {
+            return true;
+        }
+        return module.isExported(cls.getPackageName());
+    }
 }

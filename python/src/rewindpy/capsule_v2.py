@@ -27,11 +27,13 @@ CAPSULE_V2_SCHEMA_VERSION: str = "rewind-capsule/v2"
 
 SLAB_TAG_SITE_TABLE: int = 6
 SLAB_TAG_WIRE_FLAGS: int = 7
+SLAB_TAG_WIRE_META: int = 8
 SLAB_COUNT: int = 5
-MAX_SLAB_COUNT: int = 7
+MAX_SLAB_COUNT: int = 8
 HEADER_LEN: int = 16
 FOOTER_LEN: int = 32
 _WIRE_FLAG_PEEK: int = 0x01
+_WIRE_META_FLAG_TRUNCATED: int = 0x01
 
 _MASK32: int = 0xFFFF_FFFF
 _MASK64: int = 0xFFFF_FFFF_FFFF_FFFF
@@ -44,6 +46,7 @@ _I64_STRUCT = struct.Struct("<q")
 _SYNC_ENTRY_STRUCT = struct.Struct("<QQBQI")
 _CLOCK_RNG_ENTRY_STRUCT = struct.Struct("<QQBIQq")
 _WIRE_FRAME_HDR_STRUCT = struct.Struct("<QBBQ")
+_WIRE_META_STRUCT = struct.Struct("<BQ")
 
 
 class SyncOpKind(IntEnum):
@@ -538,6 +541,14 @@ def _decode_slab7(sr: _BinaryReader) -> list[int]:
     return flags
 
 
+def _decode_slab8(sr: _BinaryReader) -> tuple[bool, int]:
+    flags_b, dropped = _WIRE_META_STRUCT.unpack(sr.read_view(_WIRE_META_STRUCT.size))
+    if flags_b & ~_WIRE_META_FLAG_TRUNCATED:
+        raise ValueError(f"invalid wire meta flags byte: {flags_b}")
+    truncated = bool(flags_b & _WIRE_META_FLAG_TRUNCATED) or dropped > 0
+    return truncated, int(dropped)
+
+
 @dataclass
 class CapsuleV2:
     sync_ring: list[SyncRingEntry] = field(default_factory=list)
@@ -547,13 +558,35 @@ class CapsuleV2:
     env_file_table: EnvFileTable = field(default_factory=EnvFileTable)
     failure_anchor: FailureAnchor = field(default_factory=FailureAnchor)
     site_table: dict[int, str] = field(default_factory=dict)
+    wire_frames_truncated: bool = False
+    wire_frames_dropped: int = 0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.wire_frames_dropped, bool) or not isinstance(self.wire_frames_dropped, int):
+            raise ValueError(
+                f"wire_frames_dropped must be a non-negative integer, got {type(self.wire_frames_dropped).__name__}"
+            )
+        if self.wire_frames_dropped < 0:
+            raise ValueError(
+                f"wire_frames_dropped must be non-negative, got {self.wire_frames_dropped}"
+            )
+        if self.wire_frames_dropped > 0:
+            self.wire_frames_truncated = True
+        else:
+            self.wire_frames_truncated = bool(self.wire_frames_truncated)
 
     def resolve_site(self, site_id: int) -> str | None:
         return self.site_table.get(site_id)
 
     def encode_binary(self) -> bytes:
         has_wire_flags = any(bool(frame.peek) for frame in self.wire_frames)
-        slab_count = SLAB_COUNT + (1 if self.site_table else 0) + (1 if has_wire_flags else 0)
+        has_wire_truncation = bool(self.wire_frames_truncated or self.wire_frames_dropped > 0)
+        slab_count = (
+            SLAB_COUNT
+            + (1 if self.site_table else 0)
+            + (1 if has_wire_flags else 0)
+            + (1 if has_wire_truncation else 0)
+        )
         out = bytearray()
         out.extend(CAPSULE_V2_MAGIC)
         out.extend(_HEADER_STRUCT.pack(CAPSULE_V2_VERSION, slab_count))
@@ -662,6 +695,13 @@ class CapsuleV2:
                 s7.append(_WIRE_FLAG_PEEK if frame.peek else 0)
             _write_slab(out, SLAB_TAG_WIRE_FLAGS, s7)
 
+        # Slab 8 (optional): WireFrameCaptureMeta (incomplete/evicted capture marker)
+        if has_wire_truncation:
+            s8 = bytearray()
+            meta_flags = _WIRE_META_FLAG_TRUNCATED if (self.wire_frames_truncated or self.wire_frames_dropped > 0) else 0
+            s8.extend(_WIRE_META_STRUCT.pack(meta_flags, int(self.wire_frames_dropped) & _MASK64))
+            _write_slab(out, SLAB_TAG_WIRE_META, s8)
+
         out.extend(hashlib.sha256(out).digest())
         return bytes(out)
 
@@ -701,6 +741,8 @@ class CapsuleV2:
         failure_anchor: FailureAnchor | None = None
         site_table: dict[int, str] | None = None
         wire_frame_flags: list[int] | None = None
+        wire_frames_truncated = False
+        wire_frames_dropped = 0
 
         for _ in range(slab_count):
             tag = reader.read_u8()
@@ -729,6 +771,8 @@ class CapsuleV2:
                 site_table = _decode_slab6(sr)
             elif tag == SLAB_TAG_WIRE_FLAGS:
                 wire_frame_flags = _decode_slab7(sr)
+            elif tag == SLAB_TAG_WIRE_META:
+                wire_frames_truncated, wire_frames_dropped = _decode_slab8(sr)
             sr.finish(f"slab {tag}")
 
         reader.finish("capsule-v2 body")
@@ -759,6 +803,8 @@ class CapsuleV2:
             env_file_table=env_file_table,
             failure_anchor=failure_anchor,
             site_table=site_table if site_table is not None else {},
+            wire_frames_truncated=wire_frames_truncated,
+            wire_frames_dropped=wire_frames_dropped,
         )
 
     def write_binary_file(self, path: str | Path) -> Path:
@@ -906,6 +952,9 @@ class CapsuleV2:
                     self.site_table.items(), key=lambda kv: int(kv[0]) & _MASK32
                 )
             }
+        if self.wire_frames_truncated or self.wire_frames_dropped > 0:
+            payload["wireFramesTruncated"] = True
+            payload["wireFramesDropped"] = int(self.wire_frames_dropped)
         return payload
 
     @classmethod
@@ -1004,6 +1053,20 @@ class CapsuleV2:
             int(k): unescape_surrogate_str(str(v))
             for k, v in dict(data.get("siteTable", {})).items()
         }
+        raw_dropped = (
+            data["wireFramesDropped"]
+            if "wireFramesDropped" in data
+            else data.get("wire_frames_dropped", 0)
+        )
+        if raw_dropped is None:
+            raw_dropped = 0
+        if isinstance(raw_dropped, bool) or not isinstance(raw_dropped, int) or raw_dropped < 0:
+            raise ValueError(f"wireFramesDropped must be a non-negative integer, got {raw_dropped!r}")
+        raw_truncated = (
+            data["wireFramesTruncated"]
+            if "wireFramesTruncated" in data
+            else data.get("wire_frames_truncated", False)
+        )
         return cls(
             sync_ring=sync_ring,
             entropy_header=entropy_header,
@@ -1012,6 +1075,8 @@ class CapsuleV2:
             env_file_table=env_file_table,
             failure_anchor=failure_anchor,
             site_table=site_table,
+            wire_frames_truncated=bool(raw_truncated) or raw_dropped > 0,
+            wire_frames_dropped=int(raw_dropped),
         )
 
     def encode_json(self, *, indent: int | None = None) -> bytes:
@@ -1213,6 +1278,18 @@ def _sample_live_threads() -> list[SampledThread]:
     return sampled
 
 
+def _resolve_active_scheduler_wall_epoch_ns() -> int | None:
+    try:
+        from .scheduler import get_active_scheduler
+    except Exception:
+        return None
+    sched = get_active_scheduler()
+    if sched is None or getattr(sched, "_finished", False):
+        return None
+    epoch_ns = getattr(sched, "base_wall_epoch_ns", None)
+    return int(epoch_ns) if epoch_ns is not None else None
+
+
 class CapsuleV2Recorder:
     """Bounded always-on in-memory recorder that freezes into CapsuleV2 on failure."""
 
@@ -1240,6 +1317,7 @@ class CapsuleV2Recorder:
         self._wire_frames: collections.deque[WireFrame] = collections.deque(
             maxlen=wire_frame_capacity
         )
+        self._wire_frames_dropped: int = 0
         self._env_vars: dict[str, str] = {}
         self._sys_props: dict[str, str] = {}
         self._workspace_files_read: list[str] = []
@@ -1256,6 +1334,16 @@ class CapsuleV2Recorder:
         self._freeze_epoch: int = 0
         self._session_failed_paths: set[str] = set()
         self._rootpath: str | None = None
+
+    @property
+    def wire_frames_dropped(self) -> int:
+        with self._lock:
+            return self._wire_frames_dropped
+
+    @property
+    def wire_frames_truncated(self) -> bool:
+        with self._lock:
+            return self._wire_frames_dropped > 0
 
     @property
     def is_frozen(self) -> bool:
@@ -1281,6 +1369,7 @@ class CapsuleV2Recorder:
         self._sync_ring.clear()
         self._clock_rng_entries.clear()
         self._wire_frames.clear()
+        self._wire_frames_dropped = 0
         self._env_vars.clear()
         self._sys_props.clear()
         self._workspace_files_read.clear()
@@ -1301,6 +1390,12 @@ class CapsuleV2Recorder:
         output_path: str | Path | None = None,
         rootpath: str | Path | None = None,
     ) -> None:
+        sched_epoch_ns = _resolve_active_scheduler_wall_epoch_ns()
+        epoch_ns = (
+            sched_epoch_ns
+            if sched_epoch_ns is not None
+            else int(_orig.orig_time_ns())
+        )
         with self._lock:
             if output_path is not None:
                 self._output_path = Path(output_path)
@@ -1314,7 +1409,7 @@ class CapsuleV2Recorder:
                 master_entropy_seed=self._master_entropy_seed,
                 salt32l=None,
                 python_hash_seed=_capture_python_hash_seed(),
-                virtual_clock_epoch_ns=int(_orig.orig_time_ns()),
+                virtual_clock_epoch_ns=epoch_ns,
                 timezone=tz,
                 locale=_capture_default_locale(),
             )
@@ -1405,6 +1500,9 @@ class CapsuleV2Recorder:
                 frame_seq = self._wire_seq
             else:
                 frame_seq = int(seq) & _MASK64
+            cap = self._wire_frames.maxlen
+            if cap is not None and (cap == 0 or len(self._wire_frames) >= cap):
+                self._wire_frames_dropped += 1
             self._wire_frames.append(
                 WireFrame(
                     conn_id=int(conn_id) & _MASK64,
@@ -1454,6 +1552,7 @@ class CapsuleV2Recorder:
         sync_ring: list[SyncRingEntry],
         clock_rng_entries: list[ClockRngEntry],
         wire_frames: list[WireFrame],
+        wire_frames_dropped: int = 0,
         env_vars: dict[str, str],
         sys_props: dict[str, str],
         workspace_files_read: list[str],
@@ -1496,6 +1595,8 @@ class CapsuleV2Recorder:
             wire_frames=wire_frames,
             env_file_table=env_file_table,
             failure_anchor=failure_anchor,
+            wire_frames_truncated=(wire_frames_dropped > 0),
+            wire_frames_dropped=wire_frames_dropped,
         )
 
     def freeze_on_failure(
@@ -1517,6 +1618,7 @@ class CapsuleV2Recorder:
                         sync_ring=list(self._sync_ring),
                         clock_rng_entries=list(self._clock_rng_entries),
                         wire_frames=list(self._wire_frames),
+                        wire_frames_dropped=self._wire_frames_dropped,
                         env_vars=dict(self._env_vars),
                         sys_props=dict(self._sys_props),
                         workspace_files_read=list(self._workspace_files_read),
@@ -1542,6 +1644,7 @@ class CapsuleV2Recorder:
             sync_ring = list(self._sync_ring)
             clock_rng_entries = list(self._clock_rng_entries)
             wire_frames = list(self._wire_frames)
+            wire_frames_dropped = self._wire_frames_dropped
             env_vars = dict(self._env_vars)
             sys_props = dict(self._sys_props)
             workspace_files_read = list(self._workspace_files_read)
@@ -1557,6 +1660,7 @@ class CapsuleV2Recorder:
                 sync_ring=sync_ring,
                 clock_rng_entries=clock_rng_entries,
                 wire_frames=wire_frames,
+                wire_frames_dropped=wire_frames_dropped,
                 env_vars=env_vars,
                 sys_props=sys_props,
                 workspace_files_read=workspace_files_read,
@@ -1672,6 +1776,7 @@ __all__ = [
     "SLAB_COUNT",
     "SLAB_TAG_SITE_TABLE",
     "SLAB_TAG_WIRE_FLAGS",
+    "SLAB_TAG_WIRE_META",
     "SampledThread",
     "SyncOpKind",
     "SyncRingEntry",

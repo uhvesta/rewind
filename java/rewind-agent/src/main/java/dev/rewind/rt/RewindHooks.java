@@ -11,6 +11,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.PrintWriter;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
@@ -552,13 +554,17 @@ public final class RewindHooks {
     }
 
     public static void onReflectiveFieldWrite(Field field, Object target, String sourceFile, int line) {
+        if (onReflectiveFieldWriteBefore(field, target, sourceFile, line)) {
+            RewindStaticUndoLog.requireRetireForReflectiveField(field);
+        }
+    }
+
+    public static boolean onReflectiveFieldWriteBefore(Field field, Object target, String sourceFile, int line) {
         if (field == null) {
-            return;
+            return false;
         }
         boolean isStatic = Modifier.isStatic(field.getModifiers());
-        if (isStatic) {
-            RewindStaticUndoLog.onBeforeReflectivePutStatic(field);
-        }
+        boolean deferredRetire = isStatic && RewindStaticUndoLog.onBeforeReflectivePutStaticOrDefer(field);
         String owner = field.getDeclaringClass().getName().replace('.', '/');
         String name = field.getName();
         String descriptor = RewindVarHandles.fieldDescriptor(field.getType());
@@ -573,12 +579,45 @@ public final class RewindHooks {
                 Modifier.isVolatile(field.getModifiers()),
                 sourceFile,
                 line);
+        return deferredRetire;
+    }
+
+    public static void onReflectiveFieldWriteAfter(boolean deferredRetire, Field field) {
+        if (deferredRetire) {
+            RewindStaticUndoLog.requireRetireForReflectiveField(field);
+        }
     }
 
     public static void onLookupFindSetter(Class<?> refc, String name) {
         if (refc != null && name != null) {
             invalidateField(refc.getName().replace('.', '/'), name);
         }
+    }
+
+    public static void onLookupFindStaticSetter(Class<?> refc, String name) {
+        onLookupFindSetter(refc, name);
+        RewindStaticUndoLog.onBeforeStaticSetterMethodHandle(refc, name);
+    }
+
+    public static void onUnreflectSetter(Field field) {
+        RewindStaticUndoLog.onBeforeStaticSetterMethodHandle(field);
+    }
+
+    public static MethodHandle lookupFindStaticSetter(
+            MethodHandles.Lookup lookup, Class<?> refc, String name, Class<?> type)
+            throws NoSuchFieldException, IllegalAccessException {
+        onLookupFindSetter(refc, name);
+        MethodHandle mh = lookup.findStaticSetter(refc, name, type);
+        onLookupFindStaticSetter(refc, name);
+        return mh;
+    }
+
+    public static MethodHandle lookupUnreflectSetter(MethodHandles.Lookup lookup, Field field)
+            throws IllegalAccessException {
+        onFieldSetAccessible(field, true);
+        MethodHandle mh = lookup.unreflectSetter(field);
+        onUnreflectSetter(field);
+        return mh;
     }
 
     public static void onUnsafePutField(Object target, long offset) {

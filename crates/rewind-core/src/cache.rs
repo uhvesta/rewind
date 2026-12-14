@@ -83,6 +83,8 @@ pub struct CacheKeyInput<'a> {
     pub port_isolation: bool,
     pub port_range_base: Option<u16>,
     pub port_range_size: Option<u16>,
+    pub port_range_start: Option<u16>,
+    pub port_range_end: Option<u16>,
     pub netns: bool,
     pub snapshot: &'a crate::snapshot::SnapshotRunConfig,
     /// Adapter-supplied digest of the launch (program, args, env overrides, cwd, worker build);
@@ -158,6 +160,8 @@ pub fn compute_cache_key(input: &CacheKeyInput<'_>) -> String {
     hasher.update([u8::from(input.port_isolation)]);
     feed_opt_u64(&mut hasher, input.port_range_base.map(u64::from));
     feed_opt_u64(&mut hasher, input.port_range_size.map(u64::from));
+    feed_opt_u64(&mut hasher, input.port_range_start.map(u64::from));
+    feed_opt_u64(&mut hasher, input.port_range_end.map(u64::from));
     hasher.update([u8::from(input.netns)]);
     feed_str(
         &mut hasher,
@@ -598,6 +602,8 @@ mod tests {
             port_isolation: false,
             port_range_base: None,
             port_range_size: None,
+            port_range_start: None,
+            port_range_end: None,
             netns: false,
             snapshot: &DEFAULT_SNAPSHOT,
             launch_fingerprint: "",
@@ -825,6 +831,8 @@ mod tests {
             ("port_isolation", Box::new(|k: &mut CacheKeyInput<'_>| k.port_isolation = true)),
             ("port_range_base", Box::new(|k: &mut CacheKeyInput<'_>| k.port_range_base = Some(20_000))),
             ("port_range_size", Box::new(|k: &mut CacheKeyInput<'_>| k.port_range_size = Some(64))),
+            ("port_range_start", Box::new(|k: &mut CacheKeyInput<'_>| k.port_range_start = Some(20_064))),
+            ("port_range_end", Box::new(|k: &mut CacheKeyInput<'_>| k.port_range_end = Some(20_127))),
             ("netns", Box::new(|k: &mut CacheKeyInput<'_>| k.netns = true)),
             ("launch_fingerprint", Box::new(|k: &mut CacheKeyInput<'_>| k.launch_fingerprint = "env:FOO=1")),
         ];

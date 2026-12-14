@@ -48,14 +48,14 @@ internal object RewindRequestedTaskClosure {
             }
         }
         for (token in tokens) {
-            val resolved = runCatching { resolveRequestedName(rootProject, defaultProject, token) }
+            val resolved = runCatching { resolveRequestedName(rootProject, defaultProject, token, allowedPaths) }
                 .getOrDefault(emptyList())
             resolved.forEach(::offer)
         }
         while (queue.isNotEmpty()) {
             val task = queue.removeFirst()
             scheduledDependencies(task).forEach(::offer)
-            runCatching { task.finalizedBy.getDependencies(task) }.getOrDefault(emptySet()).forEach(::offer)
+            scheduledFinalizers(task).forEach(::offer)
         }
         return visited.values.sortedBy { it.path }
     }
@@ -75,7 +75,12 @@ internal object RewindRequestedTaskClosure {
      * [defaultProject] and every project below it. Project and task segments may be abbreviated
      * ([matchName]). Only the matched tasks are realized.
      */
-    fun resolveRequestedName(rootProject: Project, defaultProject: Project, rawToken: String): List<Task> {
+    fun resolveRequestedName(
+        rootProject: Project,
+        defaultProject: Project,
+        rawToken: String,
+        allowedPaths: Set<String>? = null
+    ): List<Task> {
         val token = rawToken.trim()
         if (token.isEmpty() || token.startsWith("-")) return emptyList()
         if (token.contains(':')) {
@@ -87,10 +92,13 @@ internal object RewindRequestedTaskClosure {
                 val childName = matchName(segment, project.childProjects.keys) ?: return emptyList()
                 project = project.childProjects.getValue(childName)
             }
+            if (allowedPaths != null && project.path !in allowedPaths) return emptyList()
             val taskName = matchName(taskPart, project.tasks.names) ?: return emptyList()
             return listOfNotNull(runCatching { project.tasks.named(taskName).get() }.getOrNull())
         }
-        val projects = defaultProject.allprojects.sortedBy { it.path }
+        val projects = defaultProject.allprojects
+            .filter { allowedPaths == null || it.path in allowedPaths }
+            .sortedBy { it.path }
         val allNames = projects.flatMapTo(HashSet()) { it.tasks.names }
         val taskName = matchName(token, allNames) ?: return emptyList()
         return projects.mapNotNull { p ->
@@ -159,6 +167,15 @@ internal object RewindRequestedTaskClosure {
         return out
     }
 
+    fun scheduledFinalizers(task: Task): Set<Task> {
+        val finals = runCatching { task.finalizedBy.getDependencies(task) }.getOrNull()
+        if (finals != null) return finals.filterTo(LinkedHashSet()) { it !== task }
+        val out = LinkedHashSet<Task>()
+        collectRaw(task, task.finalizedBy, out, Collections.newSetFromMap(IdentityHashMap()))
+        out.remove(task)
+        return out
+    }
+
     private fun collectRaw(owner: Task, raw: Any?, out: MutableSet<Task>, visited: MutableSet<Any>) {
         if (raw == null || !visited.add(raw)) return
         when (raw) {
@@ -167,7 +184,15 @@ internal object RewindRequestedTaskClosure {
             is CharSequence -> {
                 val token = raw.toString().trim()
                 if (token.isNotEmpty()) {
-                    runCatching { owner.project.tasks.findByPath(token) }.getOrNull()?.let { out.add(it) }
+                    val found = runCatching { owner.project.tasks.findByPath(token) }.getOrNull()
+                        ?: if (token.startsWith(":")) {
+                            runCatching { owner.project.rootProject.tasks.findByPath(token) }.getOrNull()
+                        } else {
+                            null
+                        }
+                    if (found != null) {
+                        out.add(found)
+                    }
                 }
             }
             is org.gradle.api.tasks.TaskDependency ->

@@ -718,13 +718,15 @@ impl JvmWorker {
             &req.perturbations,
         );
         let locale = locale_owned.as_str();
-        let (lang, country) = if locale.eq_ignore_ascii_case("ROOT") || locale == "C" {
-            ("", "")
-        } else if let Some((l, c)) = locale.split_once('_').or_else(|| locale.split_once('-')) {
-            (l, c)
-        } else {
-            (locale, "")
-        };
+        let (lang, country) = rewind_core::sweep_env::posix_locale_language_and_country(locale);
+        let pinned_tz = self
+            .jvm_args
+            .iter()
+            .rev()
+            .find_map(|a| a.strip_prefix("-Duser.timezone="))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let env_tz = pinned_tz.unwrap_or(tz);
         if !self.jvm_args.iter().any(|a| a.starts_with("-Duser.timezone=")) {
             args.push(format!("-Duser.timezone={tz}"));
         }
@@ -748,7 +750,7 @@ impl JvmWorker {
         Ok(WorkerCommand {
             program: self.java_exe.to_string_lossy().into_owned(),
             args,
-            env: std::iter::once(("TZ".to_string(), tz.to_string()))
+            env: std::iter::once(("TZ".to_string(), env_tz.to_string()))
                 .chain(self.environment.iter().cloned())
                 .collect(),
             cwd: Some(self.work_dir.clone()),
@@ -1737,5 +1739,54 @@ mod tests {
 
         env::set_var("REWIND_QUEUE_DELAY_MS", "20");
         assert_ne!(worker.launch_fingerprint(&req), base_fp);
+    }
+
+    #[test]
+    fn jvm_worker_strips_posix_locale_codeset_and_modifier_and_honors_pinned_timezone() {
+        let worker = sample_worker(vec![]);
+        for (locale, expected_lang, expected_country) in [
+            ("tr_TR.UTF-8", "tr", "TR"),
+            ("de_DE.UTF-8@euro", "de", "DE"),
+            ("en_US@POSIX", "en", "US"),
+            ("C.UTF-8", "", ""),
+            ("POSIX", "", ""),
+        ] {
+            let mut req = sample_req();
+            req.locale = locale.to_string();
+            let cmd = worker
+                .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+                .unwrap();
+            assert!(
+                cmd.args.contains(&format!("-Duser.language={expected_lang}")),
+                "locale={locale} args={:?}",
+                cmd.args
+            );
+            assert!(
+                cmd.args.contains(&format!("-Duser.country={expected_country}")),
+                "locale={locale} args={:?}",
+                cmd.args
+            );
+            assert_eq!(cmd.env, vec![("TZ".to_string(), "UTC".to_string())]);
+        }
+
+        let pinned_worker = sample_worker(vec![
+            "-Duser.timezone=Europe/Paris",
+            "-Duser.language=fr",
+            "-Duser.country=FR",
+        ]);
+        let mut dst_req = sample_req();
+        dst_req.timezone = rewind_core::prng::perturbation_caps::DST_TIMEZONE.to_string();
+        dst_req.perturbations.clock_epoch = Some(rewind_core::schema::ClockEpoch::Dst);
+        let pinned_cmd = pinned_worker
+            .build_command(&dst_req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert!(pinned_cmd.args.contains(&"-Duser.timezone=Europe/Paris".to_string()));
+        assert!(!pinned_cmd
+            .args
+            .contains(&format!("-Duser.timezone={}", rewind_core::prng::perturbation_caps::DST_TIMEZONE)));
+        assert_eq!(
+            pinned_cmd.env,
+            vec![("TZ".to_string(), "Europe/Paris".to_string())]
+        );
     }
 }

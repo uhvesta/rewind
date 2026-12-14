@@ -57,6 +57,35 @@ final class RewindVarHandleSupport {
         }
     }
 
+    /** Whether {@code accessMode} is a mutating {@code VarHandle.AccessMode} (anything other than plain/volatile/acquire/opaque GET). */
+    static boolean isMutatingAccessMode(Object accessMode) {
+        if (!(accessMode instanceof VarHandle.AccessMode)) {
+            return false;
+        }
+        VarHandle.AccessMode mode = (VarHandle.AccessMode) accessMode;
+        switch (mode) {
+            case GET:
+            case GET_VOLATILE:
+            case GET_ACQUIRE:
+            case GET_OPAQUE:
+                return false;
+            default:
+                return true;
+        }
+    }
+
+    /** Whether {@code vh} supports {@code accessMode}. */
+    static boolean isAccessModeSupported(Object vh, Object accessMode) {
+        if (!(vh instanceof VarHandle) || !(accessMode instanceof VarHandle.AccessMode)) {
+            return false;
+        }
+        try {
+            return ((VarHandle) vh).isAccessModeSupported((VarHandle.AccessMode) accessMode);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     /**
      * Whether the weak CAS {@code name} with {@code args} (coordinates, expected, new; boxed) at a call site of type
      * {@code descriptor} would complete without throwing: access mode supported, call-site type accepted (exact

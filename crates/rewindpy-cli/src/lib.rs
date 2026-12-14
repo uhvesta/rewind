@@ -174,6 +174,45 @@ pub fn extract_recorded_python(command: &[String], project_root: Option<&Path>) 
     None
 }
 
+fn normalized_python_timezone_for_hash<'a>(
+    raw_tz: &'a str,
+    perturbations: &rewind_core::schema::PerturbationConfig,
+    seed: u64,
+) -> &'a str {
+    let trimmed = raw_tz.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_TIMEZONE;
+    }
+    if perturbations.tz_chaos
+        && trimmed == rewind_core::prng::perturbation_caps::chaos_timezone_for_seed(seed)
+    {
+        return DEFAULT_TIMEZONE;
+    }
+    if perturbations.clock_epoch == Some(rewind_core::schema::ClockEpoch::Dst)
+        && trimmed == rewind_core::prng::perturbation_caps::DST_TIMEZONE
+    {
+        return DEFAULT_TIMEZONE;
+    }
+    trimmed
+}
+
+fn normalized_python_locale_for_hash<'a>(
+    raw_locale: &'a str,
+    perturbations: &rewind_core::schema::PerturbationConfig,
+    seed: u64,
+) -> &'a str {
+    let trimmed = raw_locale.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_LOCALE;
+    }
+    if perturbations.locale_chaos
+        && trimmed == rewind_core::prng::perturbation_caps::chaos_locale_for_seed(seed)
+    {
+        return DEFAULT_LOCALE;
+    }
+    trimmed
+}
+
 pub struct PythonBackend {
     pub extra: PythonCliExtra,
 }
@@ -321,6 +360,36 @@ impl CliBackend for PythonBackend {
         };
 
         let runtime_opts = PythonRuntimeOptions::from_env();
+        let effective_vcpus = if record.virtual_cpus == 0 {
+            DEFAULT_VIRTUAL_CPUS
+        } else {
+            record.virtual_cpus
+        };
+        let effective_tz = normalized_python_timezone_for_hash(
+            &record.timezone,
+            &record.perturbations,
+            record.seed,
+        );
+        let effective_locale = normalized_python_locale_for_hash(
+            &record.locale,
+            &record.perturbations,
+            record.seed,
+        );
+        let recomputed_inputs_hash = hash_python_inputs_with_config(
+            &project_root,
+            &proj.python_version,
+            &record.target,
+            record.max_steps,
+            record.timeout_virtual_ns,
+            &[target_kind.clone(), preempt_on.clone()],
+            effective_vcpus,
+            effective_tz,
+            effective_locale,
+            &record.perturbations,
+        )
+        .ok()
+        .map(|h| fold_clock_epoch_ms_into_inputs_hash(h, record.perturbations.clock_epoch_ms));
+
         let adapter = PythonWorker {
             python_exe: proj.python_exe,
             venv_dir: proj.venv_dir,
@@ -336,7 +405,7 @@ impl CliBackend for PythonBackend {
             adapter: Box::new(adapter),
             target_kind,
             preempt_on,
-            inputs_hash: None,
+            inputs_hash: recomputed_inputs_hash,
             runtime_version: Some(proj.python_version),
         })
     }
@@ -788,6 +857,144 @@ mod tests {
             Some(fake_venv_py.as_path())
         );
 
+        let _ = std::fs::remove_dir_all(&proj_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_for_existing_detailed_recomputes_python_inputs_hash_and_detects_source_edits() {
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_cli_common::commands::detect_inputs_drift;
+        use rewind_core::schema::{
+            PerturbationConfig, RunStatus, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+            DEFAULT_VIRTUAL_CPUS,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let proj_dir = std::env::temp_dir().join(format!(
+            "rewindpy_inputs_hash_drift_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&proj_dir);
+        std::fs::create_dir_all(proj_dir.join("tests")).unwrap();
+        std::fs::write(proj_dir.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        let test_file = proj_dir.join("tests/test_race.py");
+        std::fs::write(&test_file, "def test_race(): assert 1 == 1\n").unwrap();
+
+        let fake_py = proj_dir.join("fake_python.sh");
+        std::fs::write(&fake_py, "#!/bin/sh\necho '3.12.0'\necho '1'\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        let cli = RewindCli::<PythonCliExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--python",
+            fake_py.to_str().unwrap(),
+            "--clock-epoch",
+            "dst",
+            "--",
+            &format!("{}::test_race", test_file.display()),
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let backend = PythonBackend { extra: cli.extra };
+        let resolved = backend.resolve_for_check(&check_args, 30_000_000_000).unwrap();
+
+        let mut rec = RunRecord {
+            format_version: 1,
+            run_id: "pyhash01".to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: resolved.runtime_version.clone(),
+            target: resolved.target.clone(),
+            command: vec![
+                fake_py.to_string_lossy().into_owned(),
+                "-m".to_string(),
+                "rewindpy.fork_server".to_string(),
+                "--project-root".to_string(),
+                proj_dir.to_string_lossy().into_owned(),
+            ],
+            inputs_hash: resolved.inputs_hash.clone(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: check_args.max_steps,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 1,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:11".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: rewind_core::prng::perturbation_caps::DST_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: {
+                let mut p = PerturbationConfig {
+                    clock_epoch: Some(rewind_core::schema::ClockEpoch::Dst),
+                    ..Default::default()
+                };
+                p.target_kind = Some(resolved.target_kind.clone());
+                p.preempt_on = Some(resolved.preempt_on.clone());
+                p
+            },
+        };
+        assert_eq!(DEFAULT_TIMEZONE, "UTC");
+
+        let plain_backend = PythonBackend {
+            extra: PythonCliExtra::default(),
+        };
+        let unchanged = plain_backend.resolve_for_existing_detailed(&rec).unwrap();
+        assert_eq!(
+            unchanged.inputs_hash.as_deref(),
+            Some(rec.inputs_hash.as_str()),
+            "unchanged Python sources must reproduce identical inputs_hash"
+        );
+        assert!(detect_inputs_drift(&rec.inputs_hash, unchanged.inputs_hash.as_deref().unwrap()).is_none());
+
+        // Modifying a Python test file changes recomputed inputs_hash and triggers inputsDrift.
+        std::fs::write(&test_file, "def test_race(): assert 1 == 2\n").unwrap();
+        let mutated = plain_backend.resolve_for_existing_detailed(&rec).unwrap();
+        let new_hash = mutated
+            .inputs_hash
+            .as_deref()
+            .expect("Python resolve_for_existing_detailed must return Some(inputs_hash)");
+        assert_ne!(new_hash, rec.inputs_hash);
+        assert!(detect_inputs_drift(&rec.inputs_hash, new_hash).is_some());
+
+        // Suppress unused mut warning cleanly while also testing record drift baseline.
+        rec.timezone = DEFAULT_TIMEZONE.to_string();
         let _ = std::fs::remove_dir_all(&proj_dir);
     }
 }

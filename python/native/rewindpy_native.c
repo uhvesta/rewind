@@ -76,6 +76,7 @@ static _Atomic uint64_t g_ring_read_seq = 0;
 static _Atomic uint64_t g_ring_gen = 0;
 static _Atomic uint64_t g_ring_session_id = 1;
 static atomic_flag g_tables_registry_lock = ATOMIC_FLAG_INIT;
+static atomic_flag g_watcher_lock = ATOMIC_FLAG_INIT;
 static atomic_flag g_ring_cursor_lock = ATOMIC_FLAG_INIT;
 static atomic_flag g_ring_clear_lock = ATOMIC_FLAG_INIT;
 static atomic_flag g_ring_drain_lock = ATOMIC_FLAG_INIT;
@@ -88,6 +89,16 @@ static inline void registry_lock(void) {
 
 static inline void registry_unlock(void) {
     atomic_flag_clear_explicit(&g_tables_registry_lock, memory_order_release);
+}
+
+static inline void watcher_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_watcher_lock, memory_order_acquire)) {
+        cpu_pause();
+    }
+}
+
+static inline void watcher_unlock(void) {
+    atomic_flag_clear_explicit(&g_watcher_lock, memory_order_release);
 }
 
 static inline void cursor_lock(void) {
@@ -141,6 +152,7 @@ static volatile uint64_t g_ring_read_seq = 0;
 static volatile uint64_t g_ring_gen = 0;
 static volatile uint64_t g_ring_session_id = 1;
 static volatile int g_tables_registry_lock_flag = 0;
+static volatile int g_watcher_lock_flag = 0;
 static volatile int g_ring_cursor_lock_flag = 0;
 static volatile int g_ring_clear_lock_flag = 0;
 static volatile int g_ring_drain_lock_flag = 0;
@@ -154,6 +166,17 @@ static inline void registry_lock(void) {
 
 static inline void registry_unlock(void) {
     g_tables_registry_lock_flag = 0;
+}
+
+static inline void watcher_lock(void) {
+    while (g_watcher_lock_flag) {
+        cpu_pause();
+    }
+    g_watcher_lock_flag = 1;
+}
+
+static inline void watcher_unlock(void) {
+    g_watcher_lock_flag = 0;
 }
 
 static inline void cursor_lock(void) {
@@ -265,13 +288,24 @@ static BitmapTableCore g_default_table = {
 };
 #endif
 static int g_active_module_count = 0;
+static size_t g_active_table_count = 0u;
 
 #if PY_VERSION_HEX >= 0x030C0000
 static int g_code_watcher_id = -1;
+static int rewind_code_watcher(PyCodeEvent event, PyCodeObject *co);
+
+static int ensure_code_watcher_locked(void) {
+    if (g_code_watcher_id < 0) {
+        g_code_watcher_id = PyCode_AddWatcher(rewind_code_watcher);
+        if (g_code_watcher_id < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
 #endif
 
-static void table_registry_add(BitmapTableCore *tbl) {
-    registry_lock();
+static void table_registry_add_locked(BitmapTableCore *tbl) {
     if (!tbl->registered) {
         tbl->reg_prev = NULL;
         tbl->reg_next = g_all_tables_head;
@@ -281,11 +315,9 @@ static void table_registry_add(BitmapTableCore *tbl) {
         g_all_tables_head = tbl;
         tbl->registered = 1;
     }
-    registry_unlock();
 }
 
-static void table_registry_remove(BitmapTableCore *tbl) {
-    registry_lock();
+static void table_registry_remove_locked(BitmapTableCore *tbl) {
     if (tbl->registered) {
         if (tbl->reg_prev != NULL) {
             tbl->reg_prev->reg_next = tbl->reg_next;
@@ -299,7 +331,6 @@ static void table_registry_remove(BitmapTableCore *tbl) {
         tbl->reg_next = NULL;
         tbl->registered = 0;
     }
-    registry_unlock();
 }
 
 static inline size_t hash_ptr(uintptr_t ptr, size_t mask) {
@@ -878,14 +909,46 @@ static PyObject *rewind_bitmap_table_new(
 #ifndef __STDC_NO_ATOMICS__
     atomic_flag_clear_explicit(&core->lock, memory_order_relaxed);
 #endif
-    table_registry_add(core);
+    watcher_lock();
+#if PY_VERSION_HEX >= 0x030C0000
+    if (ensure_code_watcher_locked() < 0) {
+        watcher_unlock();
+        free(core);
+        Py_DECREF(self);
+        return NULL;
+    }
+#endif
+    registry_lock();
+    table_registry_add_locked(core);
+    g_active_table_count++;
+    registry_unlock();
+    watcher_unlock();
     self->core = core;
     return (PyObject *)self;
 }
 
 static void rewind_bitmap_table_dealloc(RewindBitmapTableObject *self) {
     if (self->core != NULL) {
-        table_registry_remove(self->core);
+        watcher_lock();
+        registry_lock();
+        table_registry_remove_locked(self->core);
+        if (g_active_table_count > 0u) {
+            --g_active_table_count;
+        }
+#if PY_VERSION_HEX >= 0x030C0000
+        int wid = -1;
+        if (g_active_module_count == 0 && g_active_table_count == 0u && g_code_watcher_id >= 0) {
+            wid = g_code_watcher_id;
+            g_code_watcher_id = -1;
+        }
+#endif
+        registry_unlock();
+#if PY_VERSION_HEX >= 0x030C0000
+        if (wid >= 0 && Py_IsInitialized()) {
+            PyCode_ClearWatcher(wid);
+        }
+#endif
+        watcher_unlock();
         table_clear_all(self->core, 1);
         free(self->core);
         self->core = NULL;
@@ -1850,42 +1913,50 @@ static int rewindpy_native_exec(PyObject *m) {
         return -1;
     }
 
+    watcher_lock();
 #if PY_VERSION_HEX >= 0x030C0000
-    if (g_code_watcher_id < 0) {
-        g_code_watcher_id = PyCode_AddWatcher(rewind_code_watcher);
-        if (g_code_watcher_id < 0) {
-            return -1;
-        }
+    if (ensure_code_watcher_locked() < 0) {
+        watcher_unlock();
+        return -1;
     }
 #endif
-
-    table_registry_add(&g_default_table);
     registry_lock();
+    table_registry_add_locked(&g_default_table);
     g_active_module_count++;
     registry_unlock();
+    watcher_unlock();
 
     return 0;
 }
 
 static void rewindpy_native_free(void *m) {
     (void)m;
+    watcher_lock();
     registry_lock();
     if (g_active_module_count > 0) {
         --g_active_module_count;
     }
-    int should_cleanup = (g_active_module_count == 0);
-    registry_unlock();
-    if (!should_cleanup) {
-        return;
+    int should_cleanup_default = (g_active_module_count == 0);
+    if (should_cleanup_default) {
+        table_registry_remove_locked(&g_default_table);
     }
-    table_registry_remove(&g_default_table);
 #if PY_VERSION_HEX >= 0x030C0000
-    if (g_code_watcher_id >= 0 && Py_IsInitialized()) {
-        PyCode_ClearWatcher(g_code_watcher_id);
+    int wid = -1;
+    if (should_cleanup_default && g_active_table_count == 0u && g_code_watcher_id >= 0) {
+        wid = g_code_watcher_id;
         g_code_watcher_id = -1;
     }
 #endif
-    table_clear_all(&g_default_table, 1);
+    registry_unlock();
+#if PY_VERSION_HEX >= 0x030C0000
+    if (wid >= 0 && Py_IsInitialized()) {
+        PyCode_ClearWatcher(wid);
+    }
+#endif
+    watcher_unlock();
+    if (should_cleanup_default) {
+        table_clear_all(&g_default_table, 1);
+    }
 }
 
 static PyModuleDef_Slot rewindpy_native_slots[] = {

@@ -51,8 +51,32 @@ pub fn resolve_store_for_run(
     store: Option<&Path>,
     working_dir: Option<&Path>,
 ) -> Result<(RunStore, RunRecord, PathBuf, PathBuf)> {
-    if store.is_some() || env_store_dir().is_some() {
-        let store_dir = resolve_store_with_workdir(store, working_dir);
+    resolve_store_for_run_with_env(run_id, store, working_dir, env_store_dir().as_deref())
+}
+
+fn resolve_store_for_run_with_env(
+    run_id: &str,
+    store: Option<&Path>,
+    working_dir: Option<&Path>,
+    env_store: Option<&str>,
+) -> Result<(RunStore, RunRecord, PathBuf, PathBuf)> {
+    if let Some(p) = store {
+        let store_dir = if p.is_relative() {
+            working_dir.map_or_else(|| p.to_path_buf(), |wd| wd.join(p))
+        } else {
+            p.to_path_buf()
+        };
+        let rs = RunStore::new(store_dir.clone());
+        let (rec, run_dir) = rs.read_run_record(run_id)?;
+        return Ok((rs, rec, run_dir, store_dir));
+    }
+    if let Some(trimmed) = env_store.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = Path::new(trimmed);
+        let store_dir = if p.is_relative() {
+            working_dir.map_or_else(|| p.to_path_buf(), |wd| wd.join(p))
+        } else {
+            p.to_path_buf()
+        };
         let rs = RunStore::new(store_dir.clone());
         let (rec, run_dir) = rs.read_run_record(run_id)?;
         return Ok((rs, rec, run_dir, store_dir));
@@ -66,19 +90,11 @@ pub fn resolve_store_for_run(
             continue;
         }
         let rs = RunStore::new(dir.clone());
-        match rs.read_run_record(run_id) {
-            Ok((rec, run_dir)) => {
-                if rec.run_id == run_id {
-                    return Ok((rs, rec, run_dir, dir.clone()));
-                }
-                matches.push((rs, rec, run_dir, dir.clone()));
+        if let Some((rec, run_dir)) = rs.try_read_run_record(run_id)? {
+            if rec.run_id == run_id {
+                return Ok((rs, rec, run_dir, dir.clone()));
             }
-            Err(e) => {
-                let msg = format!("{e:#}");
-                if msg.contains("ambiguous run ID prefix") {
-                    return Err(e);
-                }
-            }
+            matches.push((rs, rec, run_dir, dir.clone()));
         }
     }
 
@@ -289,55 +305,90 @@ impl RunStore {
         }
     }
 
-    /// Resolve exact run ID first, then unique prefix match (`>= 4` chars).
-    pub fn resolve_run(&self, id_or_prefix: &str) -> Result<(String, PathBuf)> {
+    /// Like [`resolve_run`](Self::resolve_run), returning `Ok(None)` when no matching run
+    /// exists in this store and propagating IO or ambiguity errors.
+    pub fn try_resolve_run(&self, id_or_prefix: &str) -> Result<Option<(String, PathBuf)>> {
         Self::validate_id(id_or_prefix)?;
-        if !self.root.exists() {
-            bail!(
-                "run '{}' not found (store directory {} does not exist)",
-                id_or_prefix,
-                self.root.display()
-            );
+        match fs::symlink_metadata(&self.root) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to access store directory {}", self.root.display())
+                });
+            }
         }
 
         let exact = self.root.join(id_or_prefix);
-        if exact.symlink_metadata().is_ok_and(|m| m.is_dir())
-            && exact.join("run.json").symlink_metadata().is_ok_and(|m| m.is_file())
-        {
-            return Ok((id_or_prefix.to_string(), exact));
+        let exact_is_dir = match exact.symlink_metadata() {
+            Ok(m) => m.is_dir(),
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to inspect run directory {}", exact.display())
+                });
+            }
+        };
+        if exact_is_dir {
+            let exact_run_json = exact.join("run.json");
+            let has_run_json = match exact_run_json.symlink_metadata() {
+                Ok(m) => m.is_file(),
+                Err(e) if e.kind() == ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to inspect {}", exact_run_json.display())
+                    });
+                }
+            };
+            if has_run_json {
+                return Ok(Some((id_or_prefix.to_string(), exact)));
+            }
         }
 
         if id_or_prefix.len() < 4 {
-            bail!(
-                "run '{}' not found (prefix lookup requires at least 4 characters)",
-                id_or_prefix
-            );
+            return Ok(None);
         }
 
+        let entries = match fs::read_dir(&self.root) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to read store directory {}", self.root.display())
+                });
+            }
+        };
+
         let mut matches = Vec::new();
-        for entry in fs::read_dir(&self.root)
-            .with_context(|| format!("failed to read store directory {}", self.root.display()))?
-        {
+        for entry in entries {
             let entry = entry?;
             let path = entry.path();
             if let Some(name) = entry.file_name().to_str() {
-                if name.starts_with(id_or_prefix) && Self::validate_id(name).is_ok()
-                    && entry.file_type()?.is_dir()
-                    && path.join("run.json").symlink_metadata().is_ok_and(|m| m.is_file())
-                {
-                    matches.push((name.to_string(), path));
+                if name.starts_with(id_or_prefix) && Self::validate_id(name).is_ok() {
+                    let is_dir = entry.file_type()?.is_dir();
+                    if is_dir {
+                        let run_json = path.join("run.json");
+                        let has_run_json = match run_json.symlink_metadata() {
+                            Ok(m) => m.is_file(),
+                            Err(e) if e.kind() == ErrorKind::NotFound => false,
+                            Err(e) => {
+                                return Err(e).with_context(|| {
+                                    format!("failed to inspect {}", run_json.display())
+                                });
+                            }
+                        };
+                        if has_run_json {
+                            matches.push((name.to_string(), path));
+                        }
+                    }
                 }
             }
         }
         matches.sort_by(|a, b| a.0.cmp(&b.0));
 
         match matches.len() {
-            0 => bail!(
-                "run '{}' not found in {}",
-                id_or_prefix,
-                self.root.display()
-            ),
-            1 => Ok(matches.into_iter().next().unwrap()),
+            0 => Ok(None),
+            1 => Ok(Some(matches.into_iter().next().unwrap())),
             _ => {
                 let ids: Vec<&str> = matches.iter().map(|(id, _)| id.as_str()).collect();
                 bail!(
@@ -347,6 +398,31 @@ impl RunStore {
                 )
             }
         }
+    }
+
+    /// Resolve exact run ID first, then unique prefix match (`>= 4` chars).
+    pub fn resolve_run(&self, id_or_prefix: &str) -> Result<(String, PathBuf)> {
+        if let Some(found) = self.try_resolve_run(id_or_prefix)? {
+            return Ok(found);
+        }
+        if !self.root.exists() {
+            bail!(
+                "run '{}' not found (store directory {} does not exist)",
+                id_or_prefix,
+                self.root.display()
+            );
+        }
+        if id_or_prefix.len() < 4 {
+            bail!(
+                "run '{}' not found (prefix lookup requires at least 4 characters)",
+                id_or_prefix
+            );
+        }
+        bail!(
+            "run '{}' not found in {}",
+            id_or_prefix,
+            self.root.display()
+        )
     }
 
     pub fn write_run_record(&self, run_dir: &Path, record: &RunRecord) -> Result<()> {
@@ -390,6 +466,23 @@ impl RunStore {
             let _ = fs::remove_file(tmp);
         }
         result
+    }
+
+    /// Try to read a `RunRecord` from this store, returning `Ok(None)` only when the run is
+    /// genuinely absent and propagating read/parse errors when a matching record exists.
+    pub fn try_read_run_record(
+        &self,
+        run_id_or_prefix: &str,
+    ) -> Result<Option<(RunRecord, PathBuf)>> {
+        let Some((_id, dir)) = self.try_resolve_run(run_id_or_prefix)? else {
+            return Ok(None);
+        };
+        let run_json = dir.join("run.json");
+        let text = fs::read_to_string(&run_json)
+            .with_context(|| format!("failed to read {}", run_json.display()))?;
+        let record: RunRecord = serde_json::from_str(&text)
+            .with_context(|| format!("failed to parse {}", run_json.display()))?;
+        Ok(Some((record, dir)))
     }
 
     pub fn read_run_record(&self, run_id_or_prefix: &str) -> Result<(RunRecord, PathBuf)> {
@@ -783,5 +876,39 @@ mod tests {
 
         let (id3, _) = store.allocate_run_dir("probe1234").unwrap();
         assert_eq!(id3, "probe1234-3");
+    }
+
+    #[test]
+    fn resolve_store_for_run_propagates_corrupt_json_and_continues_only_when_absent() {
+        let work = tempdir().unwrap();
+        let primary = work.path().join(".rewind-rt/runs");
+        let secondary = work.path().join(".rewind/runs");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&secondary).unwrap();
+
+        let secondary_store = RunStore::new(secondary.clone());
+        let (_, sec_dir) = secondary_store.allocate_run_dir("abcd9999").unwrap();
+        secondary_store
+            .write_run_record(&sec_dir, &dummy_record("abcd9999", RunStatus::Pass))
+            .unwrap();
+
+        // 1. Genuinely absent in primary store -> continues to secondary store and succeeds.
+        let (found_store, found_rec, _, _) =
+            resolve_store_for_run_with_env("abcd9999", None, Some(work.path()), None).unwrap();
+        assert_eq!(found_store.root(), secondary);
+        assert_eq!(found_rec.run_id, "abcd9999");
+
+        // 2. Corrupt JSON on exact match in primary store -> propagates parse error instead of falling through.
+        let corrupt_dir = primary.join("abcd9999");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join("run.json"), "{ not valid json").unwrap();
+
+        let err = resolve_store_for_run_with_env("abcd9999", None, Some(work.path()), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("failed to parse"),
+            "corrupt run.json in primary store must propagate instead of falling through: {err}"
+        );
     }
 }

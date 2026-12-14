@@ -100,6 +100,7 @@ pub struct PortRangeAllocator {
     size: u16,
     num_blocks: usize,
     state: Mutex<PortRangeAllocatorState>,
+    cv: std::sync::Condvar,
 }
 
 impl PortRangeAllocator {
@@ -113,6 +114,7 @@ impl PortRangeAllocator {
                 in_use: HashSet::new(),
                 cursor: 0,
             }),
+            cv: std::sync::Condvar::new(),
         })
     }
 
@@ -122,24 +124,23 @@ impl PortRangeAllocator {
 
     fn acquire_internal(&self, exclude_block: Option<usize>) -> PortRangeLease<'_> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut chosen = None;
-        for offset in 0..self.num_blocks {
-            let idx = (guard.cursor + offset) % self.num_blocks;
-            if Some(idx) == exclude_block && self.num_blocks > 1 {
-                continue;
+        let block_idx = loop {
+            let mut chosen = None;
+            for offset in 0..self.num_blocks {
+                let idx = (guard.cursor + offset) % self.num_blocks;
+                if Some(idx) == exclude_block && self.num_blocks > 1 {
+                    continue;
+                }
+                if !guard.in_use.contains(&idx) {
+                    chosen = Some(idx);
+                    break;
+                }
             }
-            if !guard.in_use.contains(&idx) {
-                chosen = Some(idx);
-                break;
+            if let Some(idx) = chosen {
+                break idx;
             }
-        }
-        let block_idx = chosen.unwrap_or_else(|| {
-            if Some(guard.cursor) == exclude_block && self.num_blocks > 1 {
-                (guard.cursor + 1) % self.num_blocks
-            } else {
-                guard.cursor
-            }
-        });
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        };
         guard.in_use.insert(block_idx);
         guard.cursor = (block_idx + 1) % self.num_blocks;
         let range = port_range_for_block(self.base, self.size, self.num_blocks, block_idx);
@@ -161,6 +162,7 @@ impl PortRangeAllocator {
     fn release_block(&self, block_idx: usize) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.in_use.remove(&block_idx);
+        self.cv.notify_all();
     }
 }
 
@@ -458,6 +460,53 @@ pub fn load_recorded_launch_policy(
     if let Some(dir) = parent_dir {
         if let Ok(raw_lp) = fs::read_to_string(dir.join(LAUNCH_POLICY_FILENAME)) {
             if let Ok(lp) = serde_json::from_str::<RecordedLaunchPolicy>(&raw_lp) {
+                if policy.target_kind.is_none() {
+                    policy.target_kind = lp
+                        .target_kind
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                if policy.preempt_on.is_none() {
+                    policy.preempt_on = lp
+                        .preempt_on
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                if lp.unmanaged_block_ms.is_some_and(|ms| ms > 0) {
+                    policy.unmanaged_block_ms = lp.unmanaged_block_ms;
+                }
+                if !lp.conflict_sites.is_empty() {
+                    policy.conflict_sites = lp.conflict_sites;
+                }
+                if lp.pct_horizon.is_some() {
+                    policy.pct_horizon = lp.pct_horizon;
+                }
+                if lp.first_concurrent_step.is_some() {
+                    policy.first_concurrent_step = lp.first_concurrent_step;
+                }
+                if lp.last_concurrent_step.is_some() {
+                    policy.last_concurrent_step = lp.last_concurrent_step;
+                }
+                if policy.clock_epoch_ms.is_none() {
+                    policy.clock_epoch_ms = lp.clock_epoch_ms;
+                }
+                if lp.port_isolation {
+                    policy.port_isolation = true;
+                }
+                if lp.port_range_base.is_some() {
+                    policy.port_range_base = lp.port_range_base;
+                }
+                if lp.port_range_size.is_some() {
+                    policy.port_range_size = lp.port_range_size;
+                }
+                if lp.netns {
+                    policy.netns = true;
+                    policy.no_warm_pool = true;
+                }
                 if lp.empty_home {
                     policy.empty_home = true;
                     policy.no_warm_pool = true;
@@ -1139,14 +1188,24 @@ impl WorkerAdapter for LaunchPolicyAdapter {
     }
 
     fn build_server_command(&self, req: &RunRequest) -> Result<Option<WorkerCommand>> {
-        if self.policy.empty_home || self.policy.empty_path || self.policy.no_warm_pool {
+        if self.policy.empty_home
+            || self.policy.empty_path
+            || self.policy.no_warm_pool
+            || self.policy.port_isolation
+            || self.policy.netns
+        {
             return Ok(None);
         }
         self.inner.build_server_command(req)
     }
 
     fn supports_warm_pool(&self, req: &RunRequest) -> bool {
-        if self.policy.empty_home || self.policy.empty_path || self.policy.no_warm_pool {
+        if self.policy.empty_home
+            || self.policy.empty_path
+            || self.policy.no_warm_pool
+            || self.policy.port_isolation
+            || self.policy.netns
+        {
             return false;
         }
         self.inner.supports_warm_pool(req)
@@ -1189,14 +1248,24 @@ impl WorkerAdapter for LaunchPolicyRefAdapter<'_> {
     }
 
     fn build_server_command(&self, req: &RunRequest) -> Result<Option<WorkerCommand>> {
-        if self.policy.empty_home || self.policy.empty_path || self.policy.no_warm_pool {
+        if self.policy.empty_home
+            || self.policy.empty_path
+            || self.policy.no_warm_pool
+            || self.policy.port_isolation
+            || self.policy.netns
+        {
             return Ok(None);
         }
         self.inner.build_server_command(req)
     }
 
     fn supports_warm_pool(&self, req: &RunRequest) -> bool {
-        if self.policy.empty_home || self.policy.empty_path || self.policy.no_warm_pool {
+        if self.policy.empty_home
+            || self.policy.empty_path
+            || self.policy.no_warm_pool
+            || self.policy.port_isolation
+            || self.policy.netns
+        {
             return false;
         }
         self.inner.supports_warm_pool(req)
@@ -1211,12 +1280,26 @@ impl WorkerAdapter for LaunchPolicyRefAdapter<'_> {
     }
 }
 
-/// Wrap `inner` in [`LaunchPolicyAdapter`] when `policy` enables `empty_home` or `empty_path`.
+/// Wrap `inner` in [`LaunchPolicyAdapter`] when `policy` carries any persisted execution or
+/// environment overrides that downstream runners must inherit.
 pub fn maybe_wrap_launch_policy_adapter(
     inner: Box<dyn WorkerAdapter>,
     policy: &RecordedLaunchPolicy,
 ) -> Box<dyn WorkerAdapter> {
-    if policy.empty_home || policy.empty_path {
+    if policy.empty_home
+        || policy.empty_path
+        || policy.port_isolation
+        || policy.port_range_base.is_some()
+        || policy.port_range_size.is_some()
+        || policy.unmanaged_block_ms.is_some()
+        || !policy.conflict_sites.is_empty()
+        || policy.pct_horizon.is_some()
+        || policy.first_concurrent_step.is_some()
+        || policy.last_concurrent_step.is_some()
+        || policy.clock_epoch_ms.is_some()
+        || policy.netns
+        || policy.no_warm_pool
+    {
         Box::new(LaunchPolicyAdapter::new(inner, policy.clone()))
     } else {
         inner
@@ -1958,9 +2041,27 @@ pub(crate) fn check_result_cache_with_policy(
     launch_fingerprint: &str,
     launch_policy: &RecordedLaunchPolicy,
 ) -> Result<(Option<(ResultCache, String)>, Option<SingleRunOutcome>)> {
+    let effective_port_range = resolve_effective_port_range(req, None)?;
+    check_result_cache_with_policy_and_range(
+        store,
+        req,
+        launch_fingerprint,
+        launch_policy,
+        effective_port_range,
+    )
+}
+
+pub(crate) fn check_result_cache_with_policy_and_range(
+    store: &RunStore,
+    req: &RunRequest,
+    launch_fingerprint: &str,
+    launch_policy: &RecordedLaunchPolicy,
+    effective_port_range: Option<PortRange>,
+) -> Result<(Option<(ResultCache, String)>, Option<SingleRunOutcome>)> {
     if req.mode != RunMode::Check
         || req.debug
         || req.no_cache
+        || req.port_isolation
         || is_no_cache_env()
         || req.forced_step.is_some()
         || req.forced_tid.is_some()
@@ -2007,6 +2108,8 @@ pub(crate) fn check_result_cache_with_policy(
         port_isolation: req.port_isolation,
         port_range_base: req.port_range_base,
         port_range_size: req.port_range_size,
+        port_range_start: effective_port_range.map(|r| r.start),
+        port_range_end: effective_port_range.map(|r| r.end),
         netns: req.netns,
         snapshot: &req.snapshot,
         launch_fingerprint,
@@ -2150,6 +2253,20 @@ pub fn validate_fork_from_step(parent_run_id: &str, from_step: u64, total_steps:
     Ok(())
 }
 
+pub(crate) fn resolve_effective_port_range(
+    req: &RunRequest,
+    allocated_range: Option<PortRange>,
+) -> Result<Option<PortRange>> {
+    if req.port_isolation {
+        Ok(Some(match allocated_range {
+            Some(r) => r,
+            None => compute_port_range_for_attempt(req.port_range_base, req.port_range_size, 0)?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
 pub(crate) fn prepare_run_with_port_range(
     store: &RunStore,
     req: &RunRequest,
@@ -2209,14 +2326,7 @@ pub(crate) fn prepare_run_with_port_range_and_policy(
         }
         _ => None,
     };
-    let effective_range = if req.port_isolation {
-        Some(match allocated_range {
-            Some(r) => r,
-            None => compute_port_range_for_attempt(req.port_range_base, req.port_range_size, 0)?,
-        })
-    } else {
-        None
-    };
+    let effective_range = resolve_effective_port_range(req, allocated_range)?;
 
     let base_id = base_run_id_for_req_with_policy(req, launch_policy);
     let (run_id, run_dir) = store.allocate_run_dir(&base_id)?;
@@ -2962,34 +3072,134 @@ fn serialize_worker_config_json(
     Ok(serde_json::to_string_pretty(&val)?)
 }
 
+fn build_effective_launch_policy(
+    req: &RunRequest,
+    effective_port_range: Option<PortRange>,
+    adapter_policy: &RecordedLaunchPolicy,
+    effective_empty_home: bool,
+    effective_empty_path: bool,
+) -> RecordedLaunchPolicy {
+    let (port_range_base, port_range_size) = match effective_port_range {
+        Some(r) if r.end >= r.start => (
+            Some(r.start),
+            Some(r.end.saturating_sub(r.start).saturating_add(1)),
+        ),
+        _ => (
+            req.port_range_base.or(adapter_policy.port_range_base),
+            req.port_range_size.or(adapter_policy.port_range_size),
+        ),
+    };
+    let target_kind = (!req.target_kind.trim().is_empty())
+        .then(|| req.target_kind.trim().to_string())
+        .or_else(|| adapter_policy.target_kind.clone());
+    let preempt_on = (!req.preempt_on.trim().is_empty())
+        .then(|| req.preempt_on.trim().to_string())
+        .or_else(|| adapter_policy.preempt_on.clone());
+    RecordedLaunchPolicy {
+        target_kind,
+        preempt_on,
+        unmanaged_block_ms: (req.unmanaged_block_ms > 0)
+            .then_some(req.unmanaged_block_ms)
+            .or(adapter_policy.unmanaged_block_ms),
+        conflict_sites: if !req.conflict_sites.is_empty() {
+            req.conflict_sites.clone()
+        } else {
+            adapter_policy.conflict_sites.clone()
+        },
+        pct_horizon: req.pct_horizon.or(adapter_policy.pct_horizon),
+        first_concurrent_step: req
+            .first_concurrent_step
+            .or(adapter_policy.first_concurrent_step),
+        last_concurrent_step: req
+            .last_concurrent_step
+            .or(adapter_policy.last_concurrent_step),
+        clock_epoch_ms: req
+            .perturbations
+            .clock_epoch_ms
+            .or(adapter_policy.clock_epoch_ms),
+        port_isolation: req.port_isolation || adapter_policy.port_isolation,
+        port_range_base,
+        port_range_size,
+        netns: req.netns || adapter_policy.netns,
+        no_warm_pool: req.no_warm_pool
+            || adapter_policy.no_warm_pool
+            || effective_empty_home
+            || effective_empty_path
+            || req.netns,
+        empty_home: effective_empty_home,
+        empty_path: effective_empty_path,
+    }
+}
+
+fn apply_adapter_policy_to_request(req: &mut RunRequest, adapter_policy: &RecordedLaunchPolicy) {
+    if adapter_policy.port_isolation && !req.port_isolation {
+        req.port_isolation = true;
+    }
+    if req.port_range_base.is_none() {
+        req.port_range_base = adapter_policy.port_range_base;
+    }
+    if req.port_range_size.is_none() {
+        req.port_range_size = adapter_policy.port_range_size;
+    }
+    if (req.unmanaged_block_ms == 2000 || req.unmanaged_block_ms == 0)
+        && adapter_policy.unmanaged_block_ms.is_some()
+    {
+        req.unmanaged_block_ms = adapter_policy.unmanaged_block_ms.unwrap_or(2000);
+    }
+    if req.conflict_sites.is_empty() && !adapter_policy.conflict_sites.is_empty() {
+        req.conflict_sites = adapter_policy.conflict_sites.clone();
+    }
+    if req.pct_horizon.is_none() {
+        req.pct_horizon = adapter_policy.pct_horizon;
+    }
+    if req.first_concurrent_step.is_none() {
+        req.first_concurrent_step = adapter_policy.first_concurrent_step;
+    }
+    if req.last_concurrent_step.is_none() {
+        req.last_concurrent_step = adapter_policy.last_concurrent_step;
+    }
+    if req.perturbations.clock_epoch_ms.is_none() {
+        req.perturbations.clock_epoch_ms = adapter_policy.clock_epoch_ms;
+    }
+    if adapter_policy.netns {
+        req.netns = true;
+        req.no_warm_pool = true;
+    }
+    if adapter_policy.no_warm_pool {
+        req.no_warm_pool = true;
+    }
+}
+
 fn execute_single_run_once(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
     req: &RunRequest,
     allocated_range: Option<PortRange>,
 ) -> Result<SingleRunOutcome> {
-    let resolved_req = resolve_ambient_execution_overrides(req);
-    let req = &resolved_req;
+    let mut resolved_req = resolve_ambient_execution_overrides(req);
     let adapter_policy = adapter.launch_policy_override();
-    let (cache_info, cached_outcome) = check_result_cache_with_policy(
+    apply_adapter_policy_to_request(&mut resolved_req, &adapter_policy);
+    let req = &resolved_req;
+    let effective_port_range = resolve_effective_port_range(req, allocated_range)?;
+    let (cache_info, cached_outcome) = check_result_cache_with_policy_and_range(
         store,
         req,
         &adapter.launch_fingerprint(req),
         &adapter_policy,
+        effective_port_range,
     )?;
     if let Some(outcome) = cached_outcome {
-        if adapter_policy.empty_home || adapter_policy.empty_path {
-            let run_dir = store.root().join(&outcome.record.run_id);
-            if run_dir.is_dir() {
-                let persisted = RecordedLaunchPolicy {
-                    empty_home: adapter_policy.empty_home,
-                    empty_path: adapter_policy.empty_path,
-                    no_warm_pool: true,
-                    ..RecordedLaunchPolicy::default()
-                };
-                if let Ok(json) = serde_json::to_string_pretty(&persisted) {
-                    let _ = fs::write(run_dir.join(LAUNCH_POLICY_FILENAME), json);
-                }
+        let run_dir = store.root().join(&outcome.record.run_id);
+        if run_dir.is_dir() {
+            let persisted = build_effective_launch_policy(
+                req,
+                effective_port_range,
+                &adapter_policy,
+                adapter_policy.empty_home,
+                adapter_policy.empty_path,
+            );
+            if let Ok(json) = serde_json::to_string_pretty(&persisted) {
+                let _ = fs::write(run_dir.join(LAUNCH_POLICY_FILENAME), json);
             }
         }
         return Ok(outcome);
@@ -2998,7 +3208,7 @@ fn execute_single_run_once(
     let prepared = prepare_run_with_port_range_and_policy(
         store,
         req,
-        allocated_range,
+        effective_port_range,
         &adapter_policy,
     )?;
     let config_path = prepared.abs_run_dir.join(".worker_config.json");
@@ -3028,18 +3238,17 @@ fn execute_single_run_once(
             .rev()
             .find(|(k, _)| k == "PATH")
             .is_some_and(|(_, v)| v.is_empty());
-    if effective_empty_home || effective_empty_path {
-        let persisted_policy = RecordedLaunchPolicy {
-            empty_home: effective_empty_home,
-            empty_path: effective_empty_path,
-            no_warm_pool: true,
-            ..RecordedLaunchPolicy::default()
-        };
-        let policy_path = prepared.abs_run_dir.join(LAUNCH_POLICY_FILENAME);
-        let policy_json = serde_json::to_string_pretty(&persisted_policy)?;
-        fs::write(&policy_path, policy_json)
-            .with_context(|| format!("failed to write {}", policy_path.display()))?;
-    }
+    let persisted_policy = build_effective_launch_policy(
+        req,
+        effective_port_range,
+        &adapter_policy,
+        effective_empty_home,
+        effective_empty_path,
+    );
+    let policy_path = prepared.abs_run_dir.join(LAUNCH_POLICY_FILENAME);
+    let policy_json = serde_json::to_string_pretty(&persisted_policy)?;
+    fs::write(&policy_path, policy_json)
+        .with_context(|| format!("failed to write {}", policy_path.display()))?;
     if matches!(
         req.snapshot.mode,
         crate::snapshot::SnapshotMode::Criu | crate::snapshot::SnapshotMode::Vm
@@ -3314,16 +3523,22 @@ pub(crate) fn execute_single_run_with_options(
     allocated_range: Option<PortRange>,
     allow_port_retry: bool,
 ) -> Result<SingleRunOutcome> {
-    if req.netns {
+    let adapter_policy = adapter.launch_policy_override();
+    if req.netns || adapter_policy.netns {
         validate_netns_support()?;
     }
 
     let outcome = execute_single_run_once(store, adapter, req, allocated_range)?;
-    if allow_port_retry && req.port_isolation && is_bind_collision_outcome(&outcome.record) {
+    let effective_port_isolation = req.port_isolation || adapter_policy.port_isolation;
+    if allow_port_retry && effective_port_isolation && is_bind_collision_outcome(&outcome.record) {
         let _ = store.delete_run(&outcome.record.run_id);
-        let shifted_range =
-            compute_port_range_for_attempt(req.port_range_base, req.port_range_size, 1)?;
+        let shifted_range = compute_port_range_for_attempt(
+            req.port_range_base.or(adapter_policy.port_range_base),
+            req.port_range_size.or(adapter_policy.port_range_size),
+            1,
+        )?;
         let mut retry_req = req.clone();
+        apply_adapter_policy_to_request(&mut retry_req, &adapter_policy);
         retry_req.no_cache = true;
         return execute_single_run_once(store, adapter, &retry_req, Some(shifted_range));
     }
@@ -3336,7 +3551,8 @@ pub fn execute_single_run_detailed(
     adapter: &dyn WorkerAdapter,
     req: &RunRequest,
 ) -> Result<SingleRunOutcome> {
-    execute_single_run_with_options(store, adapter, req, None, req.port_isolation)
+    let port_iso = req.port_isolation || adapter.launch_policy_override().port_isolation;
+    execute_single_run_with_options(store, adapter, req, None, port_iso)
 }
 
 pub fn execute_single_run(
@@ -3719,8 +3935,9 @@ fn run_batch_item(
                 Some(lease1.range()),
             )?;
             if is_bind_collision_outcome(&outcome.record) {
-                let lease2 = allocator.acquire_shifted(lease1.block_idx());
+                let prev_block = lease1.block_idx();
                 drop(lease1);
+                let lease2 = allocator.acquire_shifted(prev_block);
                 let _ = store.delete_run(&outcome.record.run_id);
                 let mut retry_req = req.clone();
                 retry_req.no_cache = true;
@@ -4068,6 +4285,17 @@ pub fn execute_check_batch_report(
     } else {
         None
     };
+    let effective_jobs = match port_allocator.as_ref() {
+        Some(alloc) => {
+            let max_blocks = alloc.num_blocks().max(1);
+            let requested = jobs
+                .filter(|&j| j > 0)
+                .unwrap_or_else(rayon::current_num_threads)
+                .max(1);
+            Some(requested.min(max_blocks))
+        }
+        None => jobs,
+    };
     let finalize = |records: Vec<RunRecord>| {
         finalize_batch_records_with_options(store, records, keep_passing, template_req.debug)
     };
@@ -4164,7 +4392,7 @@ pub fn execute_check_batch_report(
             adapter,
             template_req,
             (plan.len() + n_aux) as u64,
-            jobs,
+            effective_jobs,
         )?
     } else {
         None
@@ -4243,7 +4471,7 @@ pub fn execute_check_batch_report(
         .filter(|(i, _)| slots[*i].is_none())
         .map(|(i, &(seed, strategy, prior))| (i, (seed, strategy, prior.is_some())))
         .collect();
-    let rest_records = run_items_with_jobs(rest, jobs, |(idx, (seed, strategy, is_prior))| {
+    let rest_records = run_items_with_jobs(rest, effective_jobs, |(idx, (seed, strategy, is_prior))| {
         let mut req = template_req.clone();
         req.seed = seed;
         req.strategy = strategy;
@@ -8640,10 +8868,10 @@ fi
     }
 
     #[test]
-    fn dst_clock_uses_pacific_unless_timezone_is_explicit() {
+    fn dst_clock_uses_eastern_unless_timezone_is_explicit() {
         let mut req = test_req(RunMode::Check, 1);
         req.perturbations.clock_epoch = Some(crate::schema::ClockEpoch::Dst);
-        assert_eq!(normalize_run_env_defaults(&req).1, "America/Los_Angeles");
+        assert_eq!(normalize_run_env_defaults(&req).1, "America/New_York");
         req.timezone = "Europe/Paris".into();
         assert_eq!(normalize_run_env_defaults(&req).1, "Europe/Paris");
     }
@@ -9941,5 +10169,215 @@ exit 1
         assert_ne!(base_run_id_for_req(&r2), base_run_id_for_req(&r3));
         r1.perturbations.clock_epoch_ms = Some(1_750_000_000_000);
         assert_eq!(base_run_id_for_req(&r1), base_run_id_for_req(&r2));
+    }
+
+    #[test]
+    fn port_range_allocator_waits_without_issuing_overlapping_live_leases() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        // Range 65408..=65535 with size 64 has exactly 2 blocks: 65408..=65471 and 65472..=65535.
+        let alloc = Arc::new(PortRangeAllocator::new(Some(65_408), Some(64)).unwrap());
+        assert_eq!(alloc.num_blocks(), 2);
+
+        let l0 = alloc.acquire();
+        let l1 = alloc.acquire();
+        assert_ne!(l0.range(), l1.range());
+
+        let acquired_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter_started = Arc::new(Barrier::new(2));
+        let alloc_clone = Arc::clone(&alloc);
+        let flag_clone = Arc::clone(&acquired_flag);
+        let barrier_clone = Arc::clone(&waiter_started);
+        let handle = std::thread::spawn(move || {
+            barrier_clone.wait();
+            let l2 = alloc_clone.acquire();
+            flag_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            l2.range()
+        });
+
+        waiter_started.wait();
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !acquired_flag.load(std::sync::atomic::Ordering::SeqCst),
+            "allocator must wait instead of issuing an overlapping third live lease"
+        );
+
+        let released_range = l0.range();
+        drop(l0);
+        let l2_range = handle.join().unwrap();
+        assert_eq!(l2_range, released_range);
+        assert_ne!(l2_range, l1.range());
+    }
+
+    #[test]
+    fn port_isolated_requests_bypass_pass_cache_and_batch_limits_concurrency_to_blocks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _no_cache_guard = lock_clear_no_cache();
+
+        // Test actual concurrent worker overlap by polling a lockfile in script.
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let active_dir = dir.path().join("active_ports");
+        fs::create_dir_all(&active_dir).unwrap();
+
+        struct OverlapCheckAdapter {
+            calls: AtomicUsize,
+            active_dir: PathBuf,
+        }
+        impl WorkerAdapter for OverlapCheckAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let script = format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+tag="${{REWIND_PORT_RANGE_START}}-${{REWIND_PORT_RANGE_END}}"
+marker="{active}/$tag"
+if ! mkdir "$marker" 2>/dev/null; then
+  echo "OVERLAPPING LIVE PORT RANGE: $tag" >&2
+  exit 9
+fi
+sleep 0.04
+rmdir "$marker"
+echo '{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}' > "$run_dir/events.jsonl"
+echo '{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null,"targetReached":true,"targetEntry":true,"validCompletion":true}}' > "$run_dir/.worker_result.json"
+"#,
+                    active = self.active_dir.display()
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let adapter = OverlapCheckAdapter {
+            calls: AtomicUsize::new(0),
+            active_dir,
+        };
+        let mut req = test_req(RunMode::Check, 0);
+        req.port_isolation = true;
+        // Exactly 2 blocks (65408..=65471, 65472..=65535), while requesting jobs=6.
+        req.port_range_base = Some(65_408);
+        req.port_range_size = Some(64);
+        req.no_cache = false;
+
+        // First: execute_single_run_detailed twice with no_cache=false must NOT reuse pass cache.
+        let r1 = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        let r2 = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!r1.cache_hit);
+        assert!(!r2.cache_hit, "port-isolated request must bypass pass cache");
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
+
+        // Second: batch with 6 seeds and jobs=6 on 2 blocks never overlaps live port blocks.
+        let batch = execute_check_batch(&store, &adapter, &req, 6, Some(6), 6).unwrap();
+        assert_eq!(batch.records.len(), 6);
+        for rec in &batch.records {
+            assert_eq!(rec.status, RunStatus::Pass, "overlap failure: {:?}", rec.failure);
+        }
+
+        // Third: single-block allocator retries bind collision without deadlocking.
+        struct SingleBlockCollideOnce {
+            calls: AtomicUsize,
+        }
+        impl WorkerAdapter for SingleBlockCollideOnce {
+            fn build_command(&self, _: &RunRequest, _: &Path, _: &Path) -> Result<WorkerCommand> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let script = if n == 0 {
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}' > "$run_dir/events.jsonl"
+echo '{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"bind_collision","message":"Address already in use","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+exit 1
+"#
+                } else {
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}' > "$run_dir/events.jsonl"
+echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}' > "$run_dir/.worker_result.json"
+"#
+                };
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+        let dir_single = tempdir().unwrap();
+        let store_single = RunStore::new(dir_single.path().join("runs"));
+        let single_adapter = SingleBlockCollideOnce {
+            calls: AtomicUsize::new(0),
+        };
+        let mut single_req = test_req(RunMode::Check, 0);
+        single_req.port_isolation = true;
+        single_req.port_range_base = Some(65_472); // 1 block: 65472..=65535
+        single_req.port_range_size = Some(64);
+        let single_batch =
+            execute_check_batch(&store_single, &single_adapter, &single_req, 1, Some(4), 1).unwrap();
+        assert_eq!(single_adapter.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(single_batch.records[0].status, RunStatus::Pass);
+    }
+
+    #[test]
+    fn launch_policy_persists_full_effective_fields_after_worker_config_deletion() {
+        let _no_cache_guard = lock_clear_no_cache();
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = CachePolicyAdapter::new(&[]);
+
+        let mut req = test_req(RunMode::Check, 11);
+        req.target_kind = "junit".to_string();
+        req.preempt_on = "sync".to_string();
+        req.unmanaged_block_ms = 4321;
+        req.conflict_sites = vec!["App.java:12".to_string()];
+        req.pct_horizon = Some(99);
+        req.first_concurrent_step = Some(4);
+        req.last_concurrent_step = Some(18);
+        req.perturbations.clock_epoch_ms = Some(1_750_000_000_500);
+        req.port_isolation = true;
+        req.port_range_base = Some(28_000);
+        req.port_range_size = Some(32);
+        req.no_warm_pool = true;
+
+        let out = execute_single_run_with_options(
+            &store,
+            &adapter,
+            &req,
+            Some(PortRange {
+                start: 28_064,
+                end: 28_095,
+            }),
+            false,
+        )
+        .unwrap();
+        let (_, run_dir) = store.resolve_run(&out.record.run_id).unwrap();
+        assert!(!run_dir.join(".worker_config.json").exists());
+        assert!(run_dir.join(LAUNCH_POLICY_FILENAME).is_file());
+
+        let loaded = load_recorded_launch_policy(&out.record, Some(&run_dir));
+        assert_eq!(loaded.target_kind.as_deref(), Some("junit"));
+        assert_eq!(loaded.preempt_on.as_deref(), Some("sync"));
+        assert_eq!(loaded.unmanaged_block_ms, Some(4321));
+        assert_eq!(loaded.conflict_sites, vec!["App.java:12".to_string()]);
+        assert_eq!(loaded.pct_horizon, Some(99));
+        assert_eq!(loaded.first_concurrent_step, Some(4));
+        assert_eq!(loaded.last_concurrent_step, Some(18));
+        assert_eq!(loaded.clock_epoch_ms, Some(1_750_000_000_500));
+        assert!(loaded.port_isolation);
+        assert_eq!(loaded.port_range_base, Some(28_064));
+        assert_eq!(loaded.port_range_size, Some(32));
+        assert!(loaded.no_warm_pool);
     }
 }

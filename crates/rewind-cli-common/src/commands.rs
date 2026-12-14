@@ -103,6 +103,14 @@ fn unmanaged_block_ms_from_env() -> u64 {
         .unwrap_or(2000)
 }
 
+fn resolve_unmanaged_block_ms(recorded: Option<u64>) -> u64 {
+    std::env::var("REWIND_UNMANAGED_BLOCK_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or(recorded)
+        .unwrap_or(2000)
+}
+
 fn command_wants_json(cmd: &CliCommand) -> bool {
     match cmd {
         CliCommand::Check(args) => args.json,
@@ -1596,7 +1604,7 @@ pub fn execute_replay_with_backend(
         debug: args.debug,
         inputs_hash: current_inputs_hash,
         runtime_version: current_runtime_version,
-        unmanaged_block_ms: unmanaged_block_ms_from_env(),
+        unmanaged_block_ms: resolve_unmanaged_block_ms(policy.unmanaged_block_ms),
         target_kind: existing.target_kind,
         preempt_on: existing.preempt_on,
         detect_external_io: parent.detect_external_io,
@@ -1873,7 +1881,7 @@ pub fn execute_fork_with_backend(
         debug: args.debug,
         inputs_hash: current_inputs_hash,
         runtime_version: current_runtime_version,
-        unmanaged_block_ms: unmanaged_block_ms_from_env(),
+        unmanaged_block_ms: resolve_unmanaged_block_ms(policy.unmanaged_block_ms),
         target_kind: existing.target_kind,
         preempt_on: existing.preempt_on,
         detect_external_io: parent.detect_external_io,
@@ -2063,7 +2071,7 @@ pub fn execute_fork_sweep_with_backend(
         depth: args.depth,
         timeout_virtual_ns,
         debug: args.debug,
-        unmanaged_block_ms: unmanaged_block_ms_from_env(),
+        unmanaged_block_ms: resolve_unmanaged_block_ms(policy.unmanaged_block_ms),
         wall_timeout_ms,
         snapshot: args.snapshot.to_run_config(),
         no_warm_pool: args.no_warm_pool || policy.no_warm_pool,
@@ -7542,5 +7550,213 @@ exit 0
             Some(&store.root().join(child_id)),
         );
         assert!(child_policy.empty_home);
+    }
+
+    #[test]
+    fn replay_fork_and_fork_sweep_restore_port_isolation_and_unmanaged_block_ms_after_worker_config_deletion() {
+        use clap::Parser;
+        use rewind_core::runner::{execute_single_run_detailed, WorkerCommand, LAUNCH_POLICY_FILENAME};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Parser)]
+        struct WrapForkSweep {
+            #[command(flatten)]
+            args: ForkSweepArgs,
+        }
+
+        struct CapturingAdapter {
+            seen: Arc<Mutex<Vec<(bool, Option<u16>, Option<u16>, u64)>>>,
+        }
+
+        impl WorkerAdapter for CapturingAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.seen.lock().unwrap().push((
+                    req.port_isolation,
+                    req.port_range_base,
+                    req.port_range_size,
+                    req.unmanaged_block_ms,
+                ));
+                let script = r#"
+run_dir="$1"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+echo '{"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"failure":null}' > "$run_dir/.worker_result.json"
+exit 0
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        "sh".to_string(),
+                        run_dir.display().to_string(),
+                    ],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        struct CapturingBackend {
+            seen: Arc<Mutex<Vec<(bool, Option<u16>, Option<u16>, u64)>>>,
+        }
+
+        impl CliBackend for CapturingBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+            fn resolve_for_check(&self, _: &CheckArgs, _: u64) -> Result<ResolvedRunContext> {
+                unreachable!()
+            }
+            fn resolve_for_existing(
+                &self,
+                _: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                Ok((
+                    Box::new(CapturingAdapter {
+                        seen: Arc::clone(&self.seen),
+                    }),
+                    "junit".to_string(),
+                    "line".to_string(),
+                ))
+            }
+        }
+
+        let dir = TempDir::new();
+        let store = RunStore::new(dir.path().join("runs"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let req = RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: "AppTest#testNet".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 2,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000,
+            debug: false,
+            inputs_hash: "sha256:net".to_string(),
+            runtime_version: "21".to_string(),
+            unmanaged_block_ms: 4321,
+            target_kind: "junit".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: 10_000,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: true,
+            port_range_base: Some(25_200),
+            port_range_size: Some(32),
+            netns: false,
+            snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
+        };
+        let cold = execute_single_run_detailed(
+            &store,
+            &CapturingAdapter {
+                seen: Arc::clone(&seen),
+            },
+            &req,
+        )
+        .unwrap();
+        let parent_dir = store.root().join(&cold.record.run_id);
+        assert!(!parent_dir.join(".worker_config.json").exists());
+        assert!(parent_dir.join(LAUNCH_POLICY_FILENAME).is_file());
+        rewind_core::schedule::Schedule::new(0, Vec::new())
+            .write_to_file(&parent_dir.join("schedule.bin"))
+            .unwrap();
+
+        let backend = CapturingBackend {
+            seen: Arc::clone(&seen),
+        };
+        seen.lock().unwrap().clear();
+
+        let replay_args = ReplayArgs {
+            run_id: cold.record.run_id.clone(),
+            max_steps: None,
+            timeout_virtual: None,
+            wall_timeout: None,
+            granularity: None,
+            debug: false,
+            store: Some(store.root().to_path_buf()),
+            json: false,
+        };
+        execute_replay_with_backend(
+            &replay_args,
+            &backend,
+            &store,
+            &cold.record,
+            parent_dir.clone(),
+        )
+        .unwrap();
+
+        let fork_args = ForkArgs {
+            run_id: cold.record.run_id.clone(),
+            step_pos: Some(0),
+            from_flag: None,
+            seed: Some(1),
+            strategy: None,
+            depth: None,
+            max_steps: None,
+            timeout_virtual: None,
+            wall_timeout: None,
+            granularity: None,
+            debug: false,
+            snapshot: SnapshotCliArgs::default(),
+            store: Some(store.root().to_path_buf()),
+            json: false,
+        };
+        execute_fork_with_backend(
+            &fork_args,
+            &backend,
+            &store,
+            &cold.record,
+            parent_dir.clone(),
+            0,
+        )
+        .unwrap();
+
+        let sweep_args = WrapForkSweep::try_parse_from([
+            "fork-sweep",
+            &cold.record.run_id,
+            "--from",
+            "0",
+            "--to",
+            "0",
+            "--seeds",
+            "1",
+            "--keep-passing",
+        ])
+        .unwrap()
+        .args;
+        execute_fork_sweep_with_backend(&sweep_args, &backend, &store, &cold.record, parent_dir)
+            .unwrap();
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        for &(port_iso, base, size, unblock_ms) in recorded.iter() {
+            assert!(port_iso);
+            assert_eq!(base, Some(25_200));
+            assert_eq!(size, Some(32));
+            assert_eq!(unblock_ms, 4321);
+        }
     }
 }

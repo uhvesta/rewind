@@ -33,4 +33,12 @@ public final class RewindJava9Support {
                 ? ForkJoinPool.commonPool()
                 : (Runnable r) -> new Thread(r).start();
     }
+
+    /**
+     * Returns whether {@code cls}'s package is unconditionally exported (on Java 8 all packages are
+     * open/exported, modulo Java language access modifiers).
+     */
+    public static boolean isPackageUnconditionallyExported(Class<?> cls) {
+        return cls != null;
+    }
 }

@@ -258,6 +258,16 @@ pub struct ProbeOutcome {
     pub cost_ms: f64,
 }
 
+fn is_timeout_failure_kind(kind: Option<&str>) -> bool {
+    kind.is_some_and(|k| {
+        k.eq_ignore_ascii_case("timeout") || k.eq_ignore_ascii_case("wall_timeout")
+    })
+}
+
+fn is_wall_timeout_failure_kind(kind: Option<&str>) -> bool {
+    kind.is_some_and(|k| k.eq_ignore_ascii_case("wall_timeout"))
+}
+
 impl ProbeOutcome {
     /// An execution that could not produce a run (counted as a harness error).
     pub fn harness_error(target: &str, message: &str) -> Self {
@@ -289,7 +299,7 @@ impl ProbeOutcome {
     pub fn is_step_cost_budget_timeout(&self, spec: &ProbeSpec) -> bool {
         spec.perturbations.step_cost_ns.is_some()
             && self.is_failure()
-            && self.failure_kind.as_deref() == Some("timeout")
+            && is_timeout_failure_kind(self.failure_kind.as_deref())
     }
 
     pub fn failed_tests(&self) -> Vec<String> {
@@ -1138,10 +1148,7 @@ impl Hunt<'_> {
             return (why, ReplayDisposition::Invalid(detail));
         }
         let is_timeout = replay.is_step_cost_budget_timeout(fail_spec)
-            || replay
-                .failure_kind
-                .as_deref()
-                .is_some_and(|k| k.eq_ignore_ascii_case("timeout") || k.eq_ignore_ascii_case("wall_timeout"));
+            || is_timeout_failure_kind(replay.failure_kind.as_deref());
         if is_timeout {
             let kind = if replay.is_step_cost_budget_timeout(fail_spec) {
                 "step_cost_budget_timeout"
@@ -1233,8 +1240,9 @@ impl Hunt<'_> {
             }
         }
         let replay = self.verify_one(fail_spec);
-        let timeout_mismatch = replay.failure_kind.as_deref() == Some("timeout")
-            && fail_out.failure_kind.as_deref() != Some("timeout");
+        let timeout_mismatch = is_wall_timeout_failure_kind(replay.failure_kind.as_deref())
+            || (is_timeout_failure_kind(replay.failure_kind.as_deref())
+                && !is_timeout_failure_kind(fail_out.failure_kind.as_deref()));
         if test_id.contains('#')
             && !targets_only_method(fail_spec)
             && replay.is_failure()
@@ -4191,6 +4199,116 @@ mod tests {
         // Verify recorded evidence also keeps `failed_tests` populated and excludes `healthy`.
         for ev_item in r.evidence.values() {
             assert!(!ev_item.failed_tests.contains("p.Suite#healthy"));
+        }
+    }
+
+    #[test]
+    fn l_stat_09_timeout_and_wall_timeout_replay_of_assertion_failure_is_rejected() {
+        let classes = vec![class("p.TimedReplay", &["t"], rng_risk())];
+
+        struct MatchingHashTimeoutReplayExecutor {
+            replay_failure_kind: &'static str,
+            run_seq: usize,
+            evidence_log: Vec<ProbeSpec>,
+        }
+        impl ProbeExecutor for MatchingHashTimeoutReplayExecutor {
+            fn run_batch(&mut self, specs: &[ProbeSpec]) -> Vec<ProbeOutcome> {
+                specs
+                    .iter()
+                    .map(|spec| {
+                        self.run_seq += 1;
+                        self.evidence_log.push(spec.clone());
+                        let is_replay = self
+                            .evidence_log
+                            .iter()
+                            .filter(|s| *s == spec)
+                            .count()
+                            > 1;
+                        if !spec.perturbations.collection_shuffle {
+                            return ProbeOutcome {
+                                run_id: format!("run{:04}", self.run_seq),
+                                outcome: OutcomeClass::TargetPass,
+                                event_hash: "sha256:pass".to_string(),
+                                target: spec.target_string(),
+                                failure_kind: None,
+                                failure_message: None,
+                                failure_location: None,
+                                location_is_framework: true,
+                                test_results: vec![TestResult {
+                                    test_id: "p.TimedReplay#t".to_string(),
+                                    failed: false,
+                                }],
+                                cost_ms: 10.0,
+                            };
+                        }
+                        ProbeOutcome {
+                            run_id: format!("run{:04}", self.run_seq),
+                            outcome: OutcomeClass::TargetFailure,
+                            // Even with matching TargetFailure outcome, identical event_hash, and matching test_results,
+                            // a timeout/wall_timeout replay of an assertion failure must NEVER verify.
+                            event_hash: format!("sha256:fail-{}", spec.seed),
+                            target: spec.target_string(),
+                            failure_kind: Some(
+                                if is_replay {
+                                    self.replay_failure_kind
+                                } else {
+                                    "assertion"
+                                }
+                                .to_string(),
+                            ),
+                            failure_message: Some(
+                                if is_replay {
+                                    "wall timeout reached"
+                                } else {
+                                    "AssertionError"
+                                }
+                                .to_string(),
+                            ),
+                            failure_location: None,
+                            location_is_framework: true,
+                            test_results: vec![TestResult {
+                                test_id: "p.TimedReplay#t".to_string(),
+                                failed: true,
+                            }],
+                            cost_ms: 10.0,
+                        }
+                    })
+                    .collect()
+            }
+            fn elapsed_ms(&self) -> u64 {
+                0
+            }
+        }
+
+        for replay_kind in ["wall_timeout", "WALL_TIMEOUT", "timeout", "TIMEOUT"] {
+            let mut exec = MatchingHashTimeoutReplayExecutor {
+                replay_failure_kind: replay_kind,
+                run_seq: 0,
+                evidence_log: Vec::new(),
+            };
+            let r = run_hunt(
+                &classes,
+                &HuntConfig {
+                    seeds_per_probe: 1,
+                    ..cfg_with(&[ProbeArm::NonDexShuffle])
+                },
+                &mut exec,
+            );
+            assert!(
+                r.candidates.is_empty(),
+                "replay failure_kind={replay_kind} must NEVER be accepted as replay_verified=true: {:?}",
+                r.candidates
+            );
+            assert_eq!(r.unconfirmed.len(), 1);
+            assert!(
+                matches!(
+                    r.unconfirmed[0].replay_disposition,
+                    Some(ReplayDisposition::Invalid(_))
+                ),
+                "expected ReplayDisposition::Invalid for {replay_kind}, got {:?}",
+                r.unconfirmed[0]
+            );
+            assert_eq!(verdict_of(&r), HuntVerdict::Inconclusive);
         }
     }
 }

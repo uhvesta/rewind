@@ -47,6 +47,10 @@ pub fn chaos_locale_for_seed(seed: u64) -> &'static str {
     LOCALE_CHAOS_PRESETS[rng.next_bound(LOCALE_CHAOS_PRESETS.len() as u64) as usize]
 }
 
+/// Canonical IANA timezone used by the `--clock-epoch dst` preset (matches the
+/// fall-back transition at [`crate::bisect_time::clock_epoch_preset_ms`] for [`ClockEpoch::Dst`]).
+pub const DST_TIMEZONE: &str = "America/New_York";
+
 /// Effective worker timezone for a run.
 ///
 /// Precedence: an explicitly requested zone (anything other than empty or
@@ -63,7 +67,7 @@ pub fn effective_timezone(
         return timezone.to_string();
     }
     if perturbations.clock_epoch == Some(ClockEpoch::Dst) {
-        return "America/Los_Angeles".to_string();
+        return DST_TIMEZONE.to_string();
     }
     if perturbations.tz_chaos && runtime_implements(Capability::TzChaos, runtime) {
         return chaos_timezone_for_seed(seed).to_string();
@@ -336,7 +340,7 @@ mod tests {
         assert_eq!(effective_timezone(RuntimeKind::Jvm, 6, recorded, &p), recorded);
         // --clock-epoch dst keeps its DST zone.
         p.clock_epoch = Some(ClockEpoch::Dst);
-        assert_eq!(effective_timezone(RuntimeKind::Jvm, 5, "", &p), "America/Los_Angeles");
+        assert_eq!(effective_timezone(RuntimeKind::Jvm, 5, "", &p), DST_TIMEZONE);
     }
 
     #[test]

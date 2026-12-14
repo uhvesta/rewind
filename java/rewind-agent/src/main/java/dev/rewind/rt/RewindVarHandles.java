@@ -370,6 +370,45 @@ public final class RewindVarHandles {
         RewindStaticUndoLog.requireRetire("varhandle_pre_super_write:" + (opName != null ? opName : "unknown"));
     }
 
+    /**
+     * Conservatively requests loader retirement when converting a static {@code VarHandle} into a
+     * mutating {@code MethodHandle} via {@code VarHandle.toMethodHandle(AccessMode)}.
+     */
+    public static void onToMethodHandle(Object vh, Object accessMode) {
+        if (!RewindStaticUndoLog.ACTIVE || vh == null || accessMode == null) {
+            return;
+        }
+        if (!RewindVarHandleSupport.isMutatingAccessMode(accessMode)
+                || !RewindVarHandleSupport.isAccessModeSupported(vh, accessMode)) {
+            return;
+        }
+        Location loc = lookup(vh);
+        if (loc == null) {
+            if (RewindVarHandleSupport.coordinateCount(vh) == 0) {
+                RewindStaticUndoLog.requireRetire("varhandle_to_methodhandle_unknown_static:" + describe(vh));
+            }
+            return;
+        }
+        if (loc.kind != KIND_STATIC_FIELD) {
+            return;
+        }
+        String owner = loc.owner;
+        if (owner == null || owner.isEmpty() || isStaticUndoSkippedOwner(owner)) {
+            return;
+        }
+        RewindStaticUndoLog.requireRetire("varhandle_to_methodhandle:" + owner + "." + loc.fieldName);
+    }
+
+    /** Bitwise JVM {@code compareAndExchange} witness match for {@code float}. */
+    public static boolean floatBitsEqual(float a, float b) {
+        return Float.floatToRawIntBits(a) == Float.floatToRawIntBits(b);
+    }
+
+    /** Bitwise JVM {@code compareAndExchange} witness match for {@code double}. */
+    public static boolean doubleBitsEqual(double a, double b) {
+        return Double.doubleToRawLongBits(a) == Double.doubleToRawLongBits(b);
+    }
+
     static boolean isStaticUndoSkippedOwner(String ownerInternal) {
         return ownerInternal.startsWith("java/")
                 || ownerInternal.startsWith("javax/")
@@ -515,6 +554,36 @@ public final class RewindVarHandles {
             Object vh, Object c0, Object c1, boolean actualVal, boolean establishHb, String sourceFile, int line) {
         Object res = varHandleMaybeStaleObject(vh, c0, c1, Boolean.valueOf(actualVal), establishHb, sourceFile, line);
         return res instanceof Boolean ? (Boolean) res : actualVal;
+    }
+
+    public static byte varHandleMaybeStaleByte(
+            Object vh, Object c0, Object c1, byte actualVal, boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(vh, c0, c1, Byte.valueOf(actualVal), establishHb, sourceFile, line);
+        return res instanceof Byte ? (Byte) res : actualVal;
+    }
+
+    public static short varHandleMaybeStaleShort(
+            Object vh, Object c0, Object c1, short actualVal, boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(vh, c0, c1, Short.valueOf(actualVal), establishHb, sourceFile, line);
+        return res instanceof Short ? (Short) res : actualVal;
+    }
+
+    public static char varHandleMaybeStaleChar(
+            Object vh, Object c0, Object c1, char actualVal, boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(vh, c0, c1, Character.valueOf(actualVal), establishHb, sourceFile, line);
+        return res instanceof Character ? (Character) res : actualVal;
+    }
+
+    public static float varHandleMaybeStaleFloat(
+            Object vh, Object c0, Object c1, float actualVal, boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(vh, c0, c1, Float.valueOf(actualVal), establishHb, sourceFile, line);
+        return res instanceof Float ? (Float) res : actualVal;
+    }
+
+    public static double varHandleMaybeStaleDouble(
+            Object vh, Object c0, Object c1, double actualVal, boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(vh, c0, c1, Double.valueOf(actualVal), establishHb, sourceFile, line);
+        return res instanceof Double ? (Double) res : actualVal;
     }
 
     // ---------------------------------------------------------------------------------------------------------

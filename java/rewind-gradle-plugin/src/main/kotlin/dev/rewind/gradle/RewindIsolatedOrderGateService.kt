@@ -76,6 +76,15 @@ abstract class RewindIsolatedOrderGateService :
         val plannedPredecessorsJson: Property<String>
     }
 
+    internal data class GateTurnOutcome(
+        val enforced: Boolean,
+        val orderFailure: String? = null,
+        val cleanFailure: String? = null
+    ) {
+        val hasOrderFailure: Boolean get() = orderFailure != null
+        val hasCleanFailure: Boolean get() = cleanFailure != null
+    }
+
     private val lock = ReentrantLock()
     private val condition = lock.newCondition()
     private val specLock = Any()
@@ -270,9 +279,7 @@ abstract class RewindIsolatedOrderGateService :
             val obj = RewindJson.asObject(RewindJson.parse(predsJson))
             for ((taskPath, rawList) in obj) {
                 val preds = RewindJson.asStringList(rawList).toSet()
-                if (preds.isNotEmpty()) {
-                    plannedPredecessors[taskPath] = preds
-                }
+                plannedPredecessors[taskPath] = preds
             }
         }
     }
@@ -337,7 +344,7 @@ abstract class RewindIsolatedOrderGateService :
                 }
                 orderResolutionError = null
                 unresolvedOrderTokens = emptyList()
-                if (plannedTasks.isNotEmpty() && plannedPredecessors.isNotEmpty()) {
+                if (plannedTasks.isNotEmpty()) {
                     val baseOrder = computeSeededOrder(spec.seed, plannedTasks, plannedPredecessors)
                     val reordered = if (spec.orderedTasks.isEmpty() &&
                         spec.swapTaskPair != null &&
@@ -365,13 +372,19 @@ abstract class RewindIsolatedOrderGateService :
                                 "rejected forced-order constraint contradicting hard task dependency: $c"
                             )
                         }
-                        resolvedExplicitOrder = reordered.orderedPaths
-                        return@withLock reordered.orderedPaths
+                        val fullRejectedOrder = reordered.orderedPaths.distinct()
+                        resolvedExplicitOrder = fullRejectedOrder
+                        return@withLock fullRejectedOrder
                     }
+                    rejectedOrderConstraints = emptyList()
+                    val fullOrder = reordered.orderedPaths.distinct()
+                    resolvedExplicitOrder = fullOrder
+                    return@withLock fullOrder
                 }
                 rejectedOrderConstraints = emptyList()
-                resolvedExplicitOrder = resolution.resolvedOrder
-                return@withLock resolution.resolvedOrder
+                val explicitOnly = resolution.resolvedOrder.distinct()
+                resolvedExplicitOrder = explicitOnly
+                return@withLock explicitOnly
             }
 
             if (!seedOnly) {
@@ -482,51 +495,58 @@ abstract class RewindIsolatedOrderGateService :
      * Returns `true` if all required predecessors completed cleanly before proceeding, or `false`
      * if unblocked early due to failure, service closure, interrupt, or timeout.
      */
-    fun awaitTurn(taskPath: String): Boolean {
+    fun awaitTurn(taskPath: String): Boolean = awaitTurnDetailed(taskPath).enforced
+
+    internal fun awaitTurnDetailed(taskPath: String): GateTurnOutcome {
         val spec = activeSpec()
         val ordered = effectiveOrderedTasks(spec)
         val idx = ordered.indexOf(taskPath)
         val cleanUnperformed = cleanUnperformedFailure()
-        if (cleanUnperformed != null) {
-            lock.withLock {
-                recordViolationLocked(taskPath, "cleanStaleOutputs unperformed: $cleanUnperformed")
-            }
-            return false
-        }
         val cleanIncomplete = cleanIncompleteFailure()
-        if (cleanIncomplete != null) {
-            lock.withLock {
-                recordViolationLocked(taskPath, "cleanStaleOutputs incomplete: $cleanIncomplete")
+        val cleanFailure: String? = when {
+            cleanUnperformed != null -> {
+                lock.withLock {
+                    recordViolationLocked("$taskPath:cleanStaleOutputs", "cleanStaleOutputs unperformed: $cleanUnperformed")
+                }
+                "cleanStaleOutputs unperformed: $cleanUnperformed"
             }
-            return false
+            cleanIncomplete != null -> {
+                lock.withLock {
+                    recordViolationLocked("$taskPath:cleanStaleOutputs", "cleanStaleOutputs incomplete: $cleanIncomplete")
+                }
+                "cleanStaleOutputs incomplete: $cleanIncomplete"
+            }
+            else -> null
+        }
+        if (cleanFailure != null && shouldFailOnCleanViolation()) {
+            return GateTurnOutcome(enforced = false, cleanFailure = cleanFailure)
         }
         val currentResolutionError = controlFileError ?: orderResolutionError
         if (currentResolutionError != null) {
+            val detail = if (unresolvedOrderTokens.isNotEmpty()) {
+                "$currentResolutionError: ${unresolvedOrderTokens.joinToString(", ")}"
+            } else {
+                currentResolutionError
+            }
             lock.withLock {
-                val detail = if (unresolvedOrderTokens.isNotEmpty()) {
-                    "$currentResolutionError: ${unresolvedOrderTokens.joinToString(", ")}"
-                } else {
-                    currentResolutionError
-                }
                 recordViolationLocked(taskPath, detail)
             }
-            return false
+            return GateTurnOutcome(enforced = false, orderFailure = detail, cleanFailure = cleanFailure)
         }
         if (rejectedOrderConstraints.isNotEmpty() && shouldFailOnOrderViolation()) {
-            return false
+            val detail = "rejected forced-order constraint(s): ${rejectedOrderConstraints.joinToString("; ")}"
+            return GateTurnOutcome(enforced = false, orderFailure = detail, cleanFailure = cleanFailure)
         }
         if (idx < 0) {
             return lock.withLock {
                 ensurePlannedLoadedLocked()
                 if (isSeedOnlyRequested(spec) && (plannedTasks.isEmpty() || seedOrderNotEnforcedReason != null)) {
                     val reason = seedOrderNotEnforcedReason ?: "no_planned_tasks_registered"
-                    recordViolationLocked(
-                        taskPath,
-                        "seeded task order (seed=${spec.seed}) could not be enforced: $reason"
-                    )
-                    false
+                    val detail = "seeded task order (seed=${spec.seed}) could not be enforced: $reason"
+                    recordViolationLocked(taskPath, detail)
+                    GateTurnOutcome(enforced = false, orderFailure = detail, cleanFailure = cleanFailure)
                 } else {
-                    true
+                    GateTurnOutcome(enforced = cleanFailure == null, cleanFailure = cleanFailure)
                 }
             }
         }
@@ -556,7 +576,7 @@ abstract class RewindIsolatedOrderGateService :
                 while (!anyFailed.get() && !closed.get()) {
                     val pending = pendingPredecessors()
                     if (pending.isEmpty()) {
-                        return true
+                        return GateTurnOutcome(enforced = cleanFailure == null, cleanFailure = cleanFailure)
                     }
                     val remainingNs = deadlineNs - System.nanoTime()
                     if (remainingNs <= 0L) {
@@ -565,7 +585,7 @@ abstract class RewindIsolatedOrderGateService :
                             "[rewind] Isolated order gate timed out after ${timeoutMs}ms waiting for $taskPath predecessors: $pending"
                         )
                         recordViolationLocked(taskPath, msg)
-                        return false
+                        return GateTurnOutcome(enforced = false, orderFailure = msg, cleanFailure = cleanFailure)
                     }
                     waitingByRank[idx] = taskPath
                     val hasPlan = plannedTasks.isNotEmpty()
@@ -593,11 +613,9 @@ abstract class RewindIsolatedOrderGateService :
                                 Logging.getLogger(RewindIsolatedOrderGateService::class.java).warn(
                                     "[rewind] Isolated order gate idle-frontier released $taskPath before predecessors completed: $missingAfterGrace"
                                 )
-                                recordViolationLocked(
-                                    taskPath,
-                                    "idle_frontier_release waiting for predecessors $missingAfterGrace"
-                                )
-                                return false
+                                val msg = "idle_frontier_release waiting for predecessors $missingAfterGrace"
+                                recordViolationLocked(taskPath, msg)
+                                return GateTurnOutcome(enforced = false, orderFailure = msg, cleanFailure = cleanFailure)
                             }
                         } else {
                             idleDeadlineNs = 0L
@@ -605,11 +623,9 @@ abstract class RewindIsolatedOrderGateService :
                         }
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
-                        recordViolationLocked(
-                            taskPath,
-                            "interrupted waiting for predecessors ${pendingPredecessors()}"
-                        )
-                        return false
+                        val msg = "interrupted waiting for predecessors ${pendingPredecessors()}"
+                        recordViolationLocked(taskPath, msg)
+                        return GateTurnOutcome(enforced = false, orderFailure = msg, cleanFailure = cleanFailure)
                     }
                 }
                 val pending = pendingPredecessors()
@@ -621,8 +637,9 @@ abstract class RewindIsolatedOrderGateService :
                         "service_closed waiting for predecessors $pending"
                     }
                     recordViolationLocked(taskPath, reason)
+                    return GateTurnOutcome(enforced = false, orderFailure = reason, cleanFailure = cleanFailure)
                 }
-                return ok
+                return GateTurnOutcome(enforced = cleanFailure == null, cleanFailure = cleanFailure)
             } finally {
                 waitingByRank.remove(idx, taskPath)
                 runningTasks.add(taskPath)
@@ -660,11 +677,14 @@ abstract class RewindIsolatedOrderGateService :
 
     override fun onFinish(event: FinishEvent) {
         if (event !is TaskFinishEvent) return
+        val taskPath = event.descriptor.taskPath
+        if (taskPath.substringAfterLast(':') == RewindStaleOutputCleaner.CLEAN_TASK_NAME) {
+            return
+        }
         val result = event.result
         if (result is TaskSuccessResult && (result.isUpToDate || result.isFromCache)) {
             sawUpToDateOrFromCache = true
         }
-        val taskPath = event.descriptor.taskPath
         val entry = RewindTaskOrderService.formatTaskOrderEntry(
             taskPath,
             result.javaClass.simpleName
@@ -745,8 +765,9 @@ abstract class RewindIsolatedOrderGateService :
             else -> null
         }
 
-        val (recordedEnforced, notEnforcedReason, seededOrder, explicitOrder, resolutionErr, recordedViolations, executedSnapshot, outcomesSnapshot) = lock.withLock {
-            Tuple8(
+        val (plannedSnapshot, recordedEnforced, notEnforcedReason, seededOrder, explicitOrder, resolutionErr, recordedViolations, executedSnapshot, outcomesSnapshot) = lock.withLock {
+            Tuple9(
+                plannedTasks.toSet(),
                 orderEnforced &&
                     seedOrderNotEnforcedReason == null &&
                     orderResolutionError == null &&
@@ -784,6 +805,16 @@ abstract class RewindIsolatedOrderGateService :
         }
         if (rejectedSnapshot.isNotEmpty()) {
             enforced = false
+        }
+        if (plannedSnapshot.isNotEmpty() && expectedOrder.isNotEmpty()) {
+            val expectedSet = expectedOrder.toHashSet()
+            val missingPlanned = plannedSnapshot.filter { it !in expectedSet }.sorted()
+            if (missingPlanned.isNotEmpty()) {
+                enforced = false
+                violations.add(
+                    "plannedOrder: missing scheduled orderable task(s): ${missingPlanned.joinToString(", ")}"
+                )
+            }
         }
         if (executedSnapshot.isEmpty()) {
             enforced = false
@@ -825,7 +856,7 @@ abstract class RewindIsolatedOrderGateService :
         out.writeText(lines.joinToString("\n", postfix = "\n"))
     }
 
-    private data class Tuple8<A, B, C, D, E, F, G, H>(
+    private data class Tuple9<A, B, C, D, E, F, G, H, I>(
         val first: A,
         val second: B,
         val third: C,
@@ -833,7 +864,8 @@ abstract class RewindIsolatedOrderGateService :
         val fifth: E,
         val sixth: F,
         val seventh: G,
-        val eighth: H
+        val eighth: H,
+        val ninth: I
     )
 
     companion object {
@@ -1242,7 +1274,31 @@ abstract class RewindIsolatedOrderGateService :
                     plannedTasks = planSet,
                     fromControlFile = fromControlFile
                 )
-                return if (resolution.unresolvedTokens.isEmpty()) resolution.resolvedOrder else emptyList()
+                if (resolution.unresolvedTokens.isNotEmpty()) {
+                    return emptyList()
+                }
+                if (planSet.isNotEmpty()) {
+                    val baseOrder = computeSeededOrder(spec.seed, planSet, predecessors)
+                    val reordered = if (spec.orderedTasks.isEmpty() &&
+                        spec.swapTaskPair != null &&
+                        resolution.resolvedOrder.size == 2
+                    ) {
+                        RewindTaskOrderService.reorderWithSwapTaskPairDetailed(
+                            baseOrder = baseOrder,
+                            firstTask = resolution.resolvedOrder[0],
+                            secondTask = resolution.resolvedOrder[1],
+                            predecessors = predecessors
+                        )
+                    } else {
+                        RewindTaskOrderService.reorderWithForceTaskOrderDetailed(
+                            baseOrder = baseOrder,
+                            forcedOrder = resolution.resolvedOrder,
+                            predecessors = predecessors
+                        )
+                    }
+                    return reordered.orderedPaths.distinct()
+                }
+                return resolution.resolvedOrder
             }
             return computeSeededOrder(spec.seed, plannedTasks, predecessors)
         }
@@ -1381,34 +1437,29 @@ class RewindIsolatedOrderGateEnterAction(
     override fun execute(task: Task) {
         cleanerServiceProvider?.orNull?.cleanOnce(RewindStaleOutputCleaner.isRerunTasksAtExecutionTime(task))
         val service = serviceProvider.get()
-        val enforced = service.awaitTurn(taskPath)
-        if (!enforced) {
-            service.recordEnforcementViolation(
-                taskPath,
-                "awaitTurn returned false for $taskPath"
-            )
-            val resolutionErr = service.orderResolutionFailure()
-            val rejectedConstraints = service.rejectedOrderFailure()
-            val cleanErr = service.cleanUnperformedFailure()
-            val cleanIncompleteErr = service.cleanIncompleteFailure()
-            if ((cleanErr != null || cleanIncompleteErr != null) && service.shouldFailOnCleanViolation()) {
+        val outcome = service.awaitTurnDetailed(taskPath)
+        if (!outcome.enforced) {
+            if (outcome.hasCleanFailure && service.shouldFailOnCleanViolation()) {
                 service.markTaskAborted(taskPath)
-                val reason = cleanErr ?: cleanIncompleteErr
-                throw GradleException(
-                    "[rewind] Strict cleanStaleOutputs could not be performed before $taskPath: $reason"
-                )
+                val reason = outcome.cleanFailure ?: "cleanStaleOutputs failed"
+                val prefix = if (reason.contains("incomplete", ignoreCase = true)) {
+                    "[rewind] Strict cleanStaleOutputs was incomplete before $taskPath"
+                } else {
+                    "[rewind] Strict cleanStaleOutputs could not be performed before $taskPath"
+                }
+                throw GradleException("$prefix: $reason")
             }
-            if (service.shouldFailOnOrderViolation()) {
+            if (outcome.hasOrderFailure && service.shouldFailOnOrderViolation()) {
                 service.markTaskAborted(taskPath)
+                val resolutionErr = service.orderResolutionFailure()
+                val rejectedConstraints = service.rejectedOrderFailure()
                 val detail = when {
                     resolutionErr != null -> "$resolutionErr (${service.recordedViolations().joinToString("; ")})"
                     rejectedConstraints.isNotEmpty() ->
                         "rejected forced-order constraint(s): ${rejectedConstraints.joinToString("; ")}"
                     service.isSeedOrderNotEnforced() ->
                         "no planned-task execution list is available to enforce seeded task order."
-                    cleanErr != null -> "stale output cleanup failed ($cleanErr)."
-                    cleanIncompleteErr != null -> "stale output cleanup was incomplete ($cleanIncompleteErr)."
-                    else -> "required predecessors did not complete cleanly."
+                    else -> outcome.orderFailure ?: "required predecessors did not complete cleanly."
                 }
                 throw GradleException(
                     "[rewind] Strict task ordering could not be enforced before $taskPath: $detail"

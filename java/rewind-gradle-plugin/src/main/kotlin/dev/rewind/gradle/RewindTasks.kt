@@ -257,7 +257,10 @@ abstract class RewindCheckTask : DefaultTask() {
                 }
             }
             val proc = pb.start()
-            val (exitCode, stdout, stderr) = RewindTaskSupport.runProcessWithOutput(proc)
+            val capture = RewindTaskSupport.runProcessWithOutputDetailed(proc)
+            val exitCode = capture.exitCode
+            val stdout = capture.stdout
+            val stderr = capture.stderr
 
             if (stderr.isNotBlank()) {
                 logger.warn(stderr.trim())
@@ -2581,24 +2584,65 @@ internal object RewindTaskSupport {
         }
     }
 
+    internal const val DEFAULT_READER_JOIN_TIMEOUT_MS = 5_000L
+
+    internal data class ProcessOutputResult(
+        val exitCode: Int,
+        val stdout: String,
+        val stderr: String,
+        val stdoutIncomplete: Boolean = false,
+        val stderrIncomplete: Boolean = false,
+        val captureIncompleteReason: String? = null
+    ) {
+        val isCaptureComplete: Boolean get() = !stdoutIncomplete && !stderrIncomplete && captureIncompleteReason == null
+    }
+
+    private fun drainStreamInto(stream: java.io.InputStream, buffer: java.io.ByteArrayOutputStream, lock: Any) {
+        val chunk = ByteArray(4096)
+        runCatching {
+            stream.use { input ->
+                while (true) {
+                    val read = input.read(chunk)
+                    if (read < 0) break
+                    if (read > 0) {
+                        synchronized(lock) {
+                            buffer.write(chunk, 0, read)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Drains stdout and stderr concurrently while blocking in `proc.waitFor()`, ensuring child and
      * descendant processes are destroyed on Gradle cancellation, interruption, or JVM shutdown.
      */
     fun runProcessWithOutput(proc: Process): Triple<Int, String, String> {
+        val detailed = runProcessWithOutputDetailed(proc)
+        return Triple(detailed.exitCode, detailed.stdout, detailed.stderr)
+    }
+
+    internal fun runProcessWithOutputDetailed(
+        proc: Process,
+        readerJoinTimeoutMs: Long = DEFAULT_READER_JOIN_TIMEOUT_MS
+    ): ProcessOutputResult {
         val shutdownHook = Thread({ destroyProcessTree(proc) }, "rewind-proc-shutdown")
         runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }
 
-        var stdoutText = ""
-        var stderrText = ""
+        val stdoutBuf = java.io.ByteArrayOutputStream()
+        val stdoutLock = Any()
+        val stderrBuf = java.io.ByteArrayOutputStream()
+        val stderrLock = Any()
+
         val stdoutThread = Thread({
-            stdoutText = runCatching { proc.inputStream.bufferedReader().use { it.readText() } }.getOrDefault("")
+            drainStreamInto(proc.inputStream, stdoutBuf, stdoutLock)
         }, "rewind-check-stdout").apply {
             isDaemon = true
             start()
         }
         val stderrThread = Thread({
-            stderrText = runCatching { proc.errorStream.bufferedReader().use { it.readText() } }.getOrDefault("")
+            drainStreamInto(proc.errorStream, stderrBuf, stderrLock)
         }, "rewind-check-stderr").apply {
             isDaemon = true
             start()
@@ -2608,10 +2652,18 @@ internal object RewindTaskSupport {
             proc.waitFor()
         } catch (ie: InterruptedException) {
             destroyProcessTree(proc)
+            runCatching { proc.inputStream.close() }
+            runCatching { proc.errorStream.close() }
+            stdoutThread.interrupt()
+            stderrThread.interrupt()
             Thread.currentThread().interrupt()
             throw ie
         } catch (t: Throwable) {
             destroyProcessTree(proc)
+            runCatching { proc.inputStream.close() }
+            runCatching { proc.errorStream.close() }
+            stdoutThread.interrupt()
+            stderrThread.interrupt()
             throw t
         } finally {
             if (proc.isAlive) {
@@ -2620,9 +2672,86 @@ internal object RewindTaskSupport {
             runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
         }
 
-        runCatching { stdoutThread.join(5_000L) }
-        runCatching { stderrThread.join(5_000L) }
-        return Triple(exitCode, stdoutText, stderrText)
+        val boundedJoinMs = readerJoinTimeoutMs.coerceAtLeast(1L)
+
+        fun joinAndCheckReader(
+            thread: Thread,
+            stream: java.io.InputStream
+        ): Boolean {
+            try {
+                thread.join(boundedJoinMs)
+            } catch (ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+                runCatching { proc.inputStream.close() }
+                runCatching { proc.errorStream.close() }
+                stdoutThread.interrupt()
+                stderrThread.interrupt()
+                if (proc.isAlive) {
+                    destroyProcessTree(proc)
+                }
+                throw ie
+            }
+            if (!thread.isAlive) {
+                return false
+            }
+            runCatching { stream.close() }
+            try {
+                thread.join(250L)
+            } catch (ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+                runCatching { proc.inputStream.close() }
+                runCatching { proc.errorStream.close() }
+                stdoutThread.interrupt()
+                stderrThread.interrupt()
+                if (proc.isAlive) {
+                    destroyProcessTree(proc)
+                }
+                throw ie
+            }
+            if (thread.isAlive) {
+                thread.interrupt()
+            }
+            return true
+        }
+
+        val stdoutIncomplete = joinAndCheckReader(stdoutThread, proc.inputStream)
+        val stderrIncomplete = joinAndCheckReader(stderrThread, proc.errorStream)
+
+        val stdoutText = synchronized(stdoutLock) {
+            stdoutBuf.toString(java.nio.charset.StandardCharsets.UTF_8.name())
+        }
+        val rawStderrText = synchronized(stderrLock) {
+            stderrBuf.toString(java.nio.charset.StandardCharsets.UTF_8.name())
+        }
+
+        val incompleteStreams = buildList {
+            if (stdoutIncomplete) add("stdout")
+            if (stderrIncomplete) add("stderr")
+        }
+        val incompleteReason = if (incompleteStreams.isEmpty()) {
+            null
+        } else {
+            "incomplete process output capture (${incompleteStreams.joinToString(", ")} reader timed out after ${boundedJoinMs}ms)"
+        }
+        val stderrText = if (incompleteReason == null) {
+            rawStderrText
+        } else {
+            val warning = "[rewind] WARNING: $incompleteReason"
+            org.gradle.api.logging.Logging.getLogger(RewindTaskSupport::class.java).warn(warning)
+            when {
+                rawStderrText.isEmpty() -> "$warning\n"
+                rawStderrText.endsWith("\n") -> "$rawStderrText$warning\n"
+                else -> "$rawStderrText\n$warning\n"
+            }
+        }
+        return ProcessOutputResult(
+            exitCode = exitCode,
+            stdout = stdoutText,
+            stderr = stderrText,
+            stdoutIncomplete = stdoutIncomplete,
+            stderrIncomplete = stderrIncomplete,
+            captureIncompleteReason = incompleteReason
+        )
     }
 
     /** Waits for an inherited-IO process while destroying its process tree on interruption or shutdown. */

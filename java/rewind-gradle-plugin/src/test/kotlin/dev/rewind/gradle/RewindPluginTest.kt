@@ -1186,7 +1186,8 @@ class RewindPluginTest {
         assertFalse(RewindPlugin.shouldSkipTaskForOrdering("test"))
         assertFalse(RewindPlugin.shouldSkipTaskForOrdering("check"))
 
-        // ProjectBuilder check with > 20 subprojects and explicit project-qualified taskName
+        // ProjectBuilder check with > 20 subprojects: selectProjectsToOrder includes all eligible projects
+        // (without dropping cross-project dependsOn/finalizedBy targets) while closure discovery remains lazy.
         val rootDir = File(tempDir, "pb-mono").apply { mkdirs() }
         val rootProject = ProjectBuilder.builder().withProjectDir(rootDir).build()
         val subs = (1..22).map { i ->
@@ -1198,7 +1199,7 @@ class RewindPluginTest {
         subs[4].dependencies.add("implementation", subs[1]) // :sub5 depends on :sub2
         rootProject.gradle.startParameter.setTaskNames(listOf(":sub5:testClasses"))
         val selected = RewindPlugin.selectProjectsToOrder(rootProject).map { it.path }.toSet()
-        assertEquals(setOf(":sub5", ":sub2"), selected)
+        assertEquals((listOf(":") + (1..22).map { ":sub$it" }).toSet(), selected)
 
         // End-to-end GradleRunner check: >20 subprojects where unrelated subprojects have throwing lazy tasks
         val monoDir = File(tempDir, "runner-mono").apply { mkdirs() }

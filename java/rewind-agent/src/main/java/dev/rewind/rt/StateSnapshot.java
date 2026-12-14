@@ -21,6 +21,8 @@ public final class StateSnapshot {
     public final Map<String, String> sysProps;
     public final String timeZoneId;
     public final String localeTag;
+    public final String formatLocaleTag;
+    public final String displayLocaleTag;
     public final String cwd;
     public final Map<Long, String> liveUserThreads;
 
@@ -28,12 +30,16 @@ public final class StateSnapshot {
             Map<String, String> sysProps,
             String timeZoneId,
             String localeTag,
+            String formatLocaleTag,
+            String displayLocaleTag,
             String cwd,
             Map<Long, String> liveUserThreads
     ) {
         this.sysProps = sysProps;
         this.timeZoneId = timeZoneId;
         this.localeTag = localeTag;
+        this.formatLocaleTag = formatLocaleTag;
+        this.displayLocaleTag = displayLocaleTag;
         this.cwd = cwd;
         this.liveUserThreads = liveUserThreads;
     }
@@ -47,6 +53,10 @@ public final class StateSnapshot {
         // TimeZone.getDefault() lazily populates the "user.timezone" system property on first call.
         String tzId = TimeZone.getDefault().getID();
         String locTag = Locale.getDefault().toLanguageTag();
+        Locale formatLoc = Locale.getDefault(Locale.Category.FORMAT);
+        Locale displayLoc = Locale.getDefault(Locale.Category.DISPLAY);
+        String formatLocTag = formatLoc != null ? formatLoc.toLanguageTag() : null;
+        String displayLocTag = displayLoc != null ? displayLoc.toLanguageTag() : null;
         String workDir = Paths.get("").toAbsolutePath().normalize().toString();
 
         Map<String, String> props = new TreeMap<>();
@@ -72,6 +82,8 @@ public final class StateSnapshot {
                 Collections.unmodifiableMap(props),
                 tzId,
                 locTag,
+                formatLocTag,
+                displayLocTag,
                 workDir,
                 Collections.unmodifiableMap(threads)
         );
@@ -201,9 +213,6 @@ public final class StateSnapshot {
 
         for (Map.Entry<String, String> e : after.sysProps.entrySet()) {
             String key = e.getKey();
-            if ("user.dir".equals(key)) {
-                continue;
-            }
             if (!this.sysProps.containsKey(key)) {
                 diffs.add("sysprop[" + key + "] added=" + e.getValue());
             } else {
@@ -214,9 +223,6 @@ public final class StateSnapshot {
             }
         }
         for (String key : this.sysProps.keySet()) {
-            if ("user.dir".equals(key)) {
-                continue;
-            }
             if (!after.sysProps.containsKey(key)) {
                 diffs.add("sysprop[" + key + "] removed");
             }
@@ -227,6 +233,12 @@ public final class StateSnapshot {
         }
         if (!Objects.equals(this.localeTag, after.localeTag)) {
             diffs.add("locale=" + this.localeTag + "->" + after.localeTag);
+        }
+        if (!Objects.equals(this.formatLocaleTag, after.formatLocaleTag)) {
+            diffs.add("locale.format=" + this.formatLocaleTag + "->" + after.formatLocaleTag);
+        }
+        if (!Objects.equals(this.displayLocaleTag, after.displayLocaleTag)) {
+            diffs.add("locale.display=" + this.displayLocaleTag + "->" + after.displayLocaleTag);
         }
         if (!Objects.equals(this.cwd, after.cwd)) {
             diffs.add("cwd=" + this.cwd + "->" + after.cwd);

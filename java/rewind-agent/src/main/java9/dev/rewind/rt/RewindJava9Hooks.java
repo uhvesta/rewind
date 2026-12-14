@@ -1,5 +1,7 @@
 package dev.rewind.rt;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.VarHandle;
 import java.lang.ref.Cleaner;
 import java.util.Comparator;
 import java.util.List;
@@ -20,6 +22,12 @@ public final class RewindJava9Hooks {
 
     public static SubmissionPublisher<?> newSubmissionPublisher() {
         return new SubmissionPublisher<>(RewindHooks.forkJoinCommonPool(), Flow.defaultBufferSize());
+    }
+
+    public static MethodHandle varHandleToMethodHandle(VarHandle vh, VarHandle.AccessMode accessMode) {
+        MethodHandle mh = vh.toMethodHandle(accessMode);
+        RewindVarHandles.onToMethodHandle(vh, accessMode);
+        return mh;
     }
 
     public static Cleaner cleanerCreate() {

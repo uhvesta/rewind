@@ -47,6 +47,7 @@ from .scheduler import (
     _INTERNAL_OS_IDENTS,
     RewindAbortError,
     RewindScheduler,
+    is_safe_race_key_primitive,
     normalize_subscript_key,
 )
 
@@ -298,11 +299,7 @@ def _is_ignored_mod(mod_name: str) -> bool:
 
 
 def _is_race_key_primitive(val: Any) -> bool:
-    if isinstance(val, (str, int, bytes, bool)):
-        return True
-    if isinstance(val, tuple) and len(val) <= 8:
-        return all(_is_race_key_primitive(item) for item in val)
-    return False
+    return is_safe_race_key_primitive(val)
 
 
 _PURE_GETTER_ALLOWED_OPS = frozenset(
@@ -1711,7 +1708,7 @@ class RewindMonitor:
                     base_obj=base_obj,
                 )
             obj_key = ("subscr", cid, k)
-            obj_label = f"{cid}[*]" if k == "*" else f"{cid}[{k!r}]"
+            obj_label = f"{cid}[*]" if (type(k) is str and k == "*") else f"{cid}[{k!r}]"
             is_write = op_kind in ("subscr_write", "container_write")
             self.scheduler.record_mem_access(
                 obj_key, obj_label, is_write, loc, container_id=cid, sub_key=k

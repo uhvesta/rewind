@@ -3438,4 +3438,410 @@ exit 1
             "colliding run in poison_runs must be rejected in favor of proof replayConfig: {verified:?}"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn l_rust_01_and_08_handle_prove_verify_preserves_twin_replay_failure_and_restores_launch_policy() {
+        use clap::Parser;
+        use rewind_core::events::serialize_events;
+        use rewind_core::prove::{
+            BranchPoint, BranchPointsFile, BRANCH_POINTS_SCHEMA_VERSION,
+        };
+        use rewind_core::runner::{execute_single_run_detailed, LAUNCH_POLICY_FILENAME};
+        use rewind_core::schedule::{DecisionKind, Schedule, ScheduleStep};
+        use rewind_core::schema::{CanonicalEvent, EventKind, FailureInfo};
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: ProveArgs,
+        }
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let store_dir = proj.join("runs");
+        let store = RunStore::new(store_dir.clone());
+        let seen_log = proj.join("seen_cfg.log");
+        let mock_py = proj.join("mock_python_replay_only.sh");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "--version" ]; then
+  echo "Python 3.12.0"
+  exit 0
+fi
+if [ "${{1:-}}" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+forced_step=$(sed -n 's/.*"forcedStep": *\([0-9]*\).*/\1/p' "$cfg")
+forced_tid=$(sed -n 's/.*"forcedTid": *\([0-9]*\).*/\1/p' "$cfg")
+parent_events=$(sed -n 's/.*"parentEventsPath": *"\([^"]*\)".*/\1/p' "$cfg")
+parent_sched=$(sed -n 's/.*"parentSchedulePath": *"\([^"]*\)".*/\1/p' "$cfg")
+ub=$(sed -n 's/.*"unmanagedBlockMs": *\([0-9]*\).*/\1/p' "$cfg")
+pi=$(sed -n 's/.*"portIsolation": *\([a-z]*\).*/\1/p' "$cfg")
+pstart=$(sed -n 's/.*"portRangeStart": *\([0-9]*\).*/\1/p' "$cfg")
+echo "mode=$mode ub=$ub pi=$pi pstart=$pstart" >> "{seen_log}"
+write_bp() {{
+  echo "{{\"schemaVersion\":\"rewind-branch-points/v1\",\"totalBranchPoints\":1,\"truncated\":false,\"branchPoints\":[{{\"step\":3,\"chosenTid\":$1,\"alternatives\":[$2],\"loc\":\"race.py:8\",\"op\":\"prep\"}}]}}" > "$run_dir/branch_points.json"
+}}
+if [ "$mode" = "replay" ] && [ -n "$parent_events" ] && [ -f "$parent_events" ]; then
+  cp "$parent_events" "$run_dir/events.jsonl"
+  [ -n "$parent_sched" ] && [ -f "$parent_sched" ] && cp "$parent_sched" "$run_dir/schedule.bin"
+  if grep -q '"tid":"T1".*"step":3\|"step":3.*"tid":"T1"' "$run_dir/events.jsonl"; then
+    # passTwin replay hits the bug with matching event_hash (non-equivalent failure, not FIXED!).
+    write_bp 1 0
+    echo '{{"status":"fail","exitCode":1,"steps":4,"virtualTimeNs":4000,"failure":{{"kind":"assertion","message":"race","step":4,"thread":"T1"}}}}' > "$run_dir/.worker_result.json"
+    exit 1
+  fi
+  echo '{{"step":99,"t":5000,"tid":"T1","kind":"STEP","op":"extra","loc":"race.py:25","res":"","detail":""}}' >> "$run_dir/events.jsonl"
+  write_bp 0 1
+  echo '{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}}' > "$run_dir/.worker_result.json"
+  exit 0
+fi
+if [ "$forced_step" = "3" ] && [ "$forced_tid" = "1" ]; then
+  write_bp 1 0
+  cat > "$run_dir/events.jsonl" <<'EOF'
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":1000,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}}
+{{"step":2,"t":2000,"tid":"T0","kind":"STEP","op":"prep","loc":"race.py:8","res":"","detail":""}}
+{{"step":3,"t":3000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:21","res":"shared_x","detail":""}}
+{{"step":4,"t":4000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:12","res":"shared_x","detail":""}}
+EOF
+  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000" > "$run_dir/schedule.bin"
+  echo '{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}}' > "$run_dir/.worker_result.json"
+  exit 0
+fi
+# Fresh non-replay unforced runs pass after an unrelated refactor (so only fail-twin replay reproduced).
+if [ "$mode" != "replay" ] && [ -f "{proj_flag}" ]; then
+  write_bp 1 0
+  cat > "$run_dir/events.jsonl" <<'EOF'
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":1000,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}}
+{{"step":2,"t":2000,"tid":"T0","kind":"STEP","op":"prep","loc":"race.py:8","res":"","detail":""}}
+{{"step":3,"t":3000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:21","res":"shared_x","detail":""}}
+{{"step":4,"t":4000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:12","res":"shared_x","detail":""}}
+EOF
+  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000" > "$run_dir/schedule.bin"
+  echo '{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}}' > "$run_dir/.worker_result.json"
+  exit 0
+fi
+write_bp 0 1
+cat > "$run_dir/events.jsonl" <<'EOF'
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":1000,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}}
+{{"step":2,"t":2000,"tid":"T0","kind":"STEP","op":"prep","loc":"race.py:8","res":"","detail":""}}
+{{"step":3,"t":3000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:12","res":"shared_x","detail":""}}
+{{"step":4,"t":4000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:21","res":"shared_x","detail":""}}
+EOF
+printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000" > "$run_dir/schedule.bin"
+echo '{{"status":"fail","exitCode":1,"steps":4,"virtualTimeNs":4000,"failure":{{"kind":"assertion","message":"race","step":4,"thread":"T1"}}}}' > "$run_dir/.worker_result.json"
+exit 1
+"#,
+            seen_log = seen_log.display(),
+            proj_flag = proj.join("fresh_passes").display()
+        );
+        std::fs::write(&mock_py, script).unwrap();
+        let mut perms = std::fs::metadata(&mock_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_py, perms).unwrap();
+
+        let test_file = proj.join("race.py");
+        std::fs::write(&test_file, "def test_counter(): pass\n").unwrap();
+        let target = format!("{}::test_counter", test_file.display());
+
+        // Seed initial run using execute_single_run_detailed with custom unmanaged_block_ms + port_isolation
+        // so `.worker_config.json` is deleted while `launch_policy.json` remains on disk.
+        let ev = |step: u64, tid: &str, kind: EventKind, op: &str, loc: &str, res: &str| CanonicalEvent {
+            step,
+            t: step * 1000,
+            tid: tid.to_string(),
+            kind,
+            op: op.to_string(),
+            loc: loc.to_string(),
+            res: res.to_string(),
+            detail: String::new(),
+        };
+        let events = vec![
+            ev(0, "T0", EventKind::RunStart, "start", "", ""),
+            ev(1, "T0", EventKind::ThreadCreate, "thread.start", "race.py:5", "T1"),
+            ev(2, "T0", EventKind::Step, "prep", "race.py:8", ""),
+            ev(3, "T0", EventKind::MemRead, "read", "race.py:12", "shared_x"),
+            ev(4, "T1", EventKind::MemWrite, "write", "race.py:21", "shared_x"),
+        ];
+        let sched = Schedule::new(
+            7,
+            vec![
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+            ],
+        );
+
+        struct MockAdapter {
+            mock_py: PathBuf,
+        }
+        impl WorkerAdapter for MockAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                Ok(WorkerCommand {
+                    program: self.mock_py.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: vec![(
+                        "REWIND_CONFIG".to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    )],
+                    cwd: None,
+                })
+            }
+        }
+        let seed_req = RunRequest {
+            runtime: RuntimeKind::Python,
+            target: target.clone(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 7,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:00".to_string(),
+            runtime_version: "3.12.0".to_string(),
+            unmanaged_block_ms: 4242,
+            target_kind: "pytest".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: 10_000,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: true,
+            port_isolation: true,
+            port_range_base: Some(26_400),
+            port_range_size: Some(32),
+            netns: false,
+            snapshot: Default::default(),
+            no_warm_pool: true,
+        };
+        let seed_out = execute_single_run_detailed(
+            &store,
+            &MockAdapter {
+                mock_py: mock_py.clone(),
+            },
+            &seed_req,
+        )
+        .unwrap();
+        let orig_dir = store_dir.join(&seed_out.record.run_id);
+        assert!(!orig_dir.join(".worker_config.json").exists());
+        assert!(orig_dir.join(LAUNCH_POLICY_FILENAME).is_file());
+        // Overwrite command cleanly so PythonBackend discovers mock_py when verifying.
+        let mut orig_rec = seed_out.record.clone();
+        orig_rec.command = vec![mock_py.to_string_lossy().into_owned()];
+        let ev_bytes = serialize_events(&events).unwrap();
+        std::fs::write(orig_dir.join("events.jsonl"), &ev_bytes).unwrap();
+        orig_rec.event_hash = rewind_core::events::compute_event_hash(&ev_bytes);
+        orig_rec.event_count = events.len() as u64;
+        orig_rec.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "race".to_string(),
+            step: Some(4),
+            thread: Some("T1".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        sched.write_to_file(&orig_dir.join("schedule.bin")).unwrap();
+        let bp_file = BranchPointsFile {
+            total_branch_points: Some(1),
+            truncated: Some(false),
+            schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
+            points: vec![BranchPoint {
+                step: 3,
+                chosen_tid: 0,
+                alternatives: vec![1],
+                loc: "race.py:12".into(),
+                op: "read".into(),
+            }],
+        };
+        std::fs::write(
+            orig_dir.join("branch_points.json"),
+            serde_json::to_string_pretty(&bp_file).unwrap(),
+        )
+        .unwrap();
+
+        let proof_path = proj.join("proof.json");
+        let prove_args = Wrap::try_parse_from([
+            "prove",
+            &orig_rec.run_id,
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--python",
+            mock_py.to_str().unwrap(),
+            "--out",
+            proof_path.to_str().unwrap(),
+            "--no-warm-pool",
+        ])
+        .unwrap()
+        .args;
+
+        // Recompute real inputs_hash via PythonBackend so validate_stored_record_against_proof matches.
+        let py_ctx = PythonBackend {
+            extra: PythonCliExtra {
+                python: Some(mock_py.clone()),
+                runner: rewindpy_cli::project::RunnerMode::Pytest,
+                preempt_on: Some(rewindpy_cli::project::PreemptOn::Line),
+                ..Default::default()
+            },
+        }
+        .resolve_for_existing_detailed(&orig_rec)
+        .unwrap();
+        if let Some(h) = py_ctx.inputs_hash {
+            orig_rec.inputs_hash = h;
+        }
+        store.write_run_record(&orig_dir, &orig_rec).unwrap();
+
+        // Also seed a matching pass_twin run directory in the store so validate_stored_record_against_proof accepts both twins.
+        let pass_events = vec![
+            ev(0, "T0", EventKind::RunStart, "start", "", ""),
+            ev(1, "T0", EventKind::ThreadCreate, "thread.start", "race.py:5", "T1"),
+            ev(2, "T0", EventKind::Step, "prep", "race.py:8", ""),
+            ev(3, "T1", EventKind::MemWrite, "write", "race.py:21", "shared_x"),
+            ev(4, "T0", EventKind::MemRead, "read", "race.py:12", "shared_x"),
+        ];
+        let pass_sched = Schedule::new(
+            7,
+            vec![
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+            ],
+        );
+        let pass_ev_bytes = serialize_events(&pass_events).unwrap();
+        let (_pid, pass_dir) = store.allocate_run_dir("pass_l01").unwrap();
+        std::fs::write(pass_dir.join("events.jsonl"), &pass_ev_bytes).unwrap();
+        pass_sched.write_to_file(&pass_dir.join("schedule.bin")).unwrap();
+        let pass_bp_file = BranchPointsFile {
+            total_branch_points: Some(1),
+            truncated: Some(false),
+            schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
+            points: vec![BranchPoint {
+                step: 3,
+                chosen_tid: 1,
+                alternatives: vec![0],
+                loc: "race.py:12".into(),
+                op: "read".into(),
+            }],
+        };
+        std::fs::write(
+            pass_dir.join("branch_points.json"),
+            serde_json::to_string_pretty(&pass_bp_file).unwrap(),
+        )
+        .unwrap();
+        let mut pass_rec = orig_rec.clone();
+        pass_rec.run_id = "pass_l01".to_string();
+        pass_rec.status = RunStatus::Pass;
+        pass_rec.exit_code = 0;
+        pass_rec.failure = None;
+        pass_rec.event_hash = rewind_core::events::compute_event_hash(&pass_ev_bytes);
+        pass_rec.event_count = pass_events.len() as u64;
+        store.write_run_record(&pass_dir, &pass_rec).unwrap();
+
+        // Build ProvenCausal proof pointing to orig_rec + twins in store, with replayConfig
+        // restored from launch_policy.json (L-RUST-08), then enable fresh_passes marker so ONLY
+        // twin replay reproduces the failure cleanly!
+        let tmpl = build_prove_template_req_with_dir(
+            &prove_args,
+            &orig_rec,
+            Some(&orig_dir),
+            "pytest".to_string(),
+            "line".to_string(),
+            Some(orig_rec.inputs_hash.clone()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tmpl.unmanaged_block_ms, 4242);
+        assert!(tmpl.port_isolation);
+        assert_eq!(tmpl.port_range_base, Some(26_400));
+        assert_eq!(tmpl.port_range_size, Some(32));
+
+        let mut proven = sample_schedule_proof();
+        proven.original_run_id = Some(orig_rec.run_id.clone());
+        proven.target = Some(target.clone());
+        proven.replay_target = Some(target);
+        proven.pivot.as_mut().unwrap().step = 3;
+        proven.fail_twin = Some(TwinRunSummary {
+            run_id: orig_rec.run_id.clone(),
+            event_hash: orig_rec.event_hash.clone(),
+            status: RunStatus::Fail,
+            steps: 4,
+            failure: orig_rec.failure.clone(),
+        });
+        proven.pass_twin = Some(TwinRunSummary {
+            run_id: pass_rec.run_id.clone(),
+            event_hash: pass_rec.event_hash.clone(),
+            status: RunStatus::Pass,
+            steps: 4,
+            failure: None,
+        });
+        proven.replay_config = Some(ProofReplayConfig::from_request_and_policy(
+            &tmpl,
+            Some(&orig_rec),
+            Some(&load_recorded_launch_policy(&orig_rec, Some(&orig_dir))),
+        ));
+        proven.write_proof_file(&proof_path).unwrap();
+
+        std::fs::write(proj.join("fresh_passes"), "1").unwrap();
+        let _ = std::fs::remove_file(&seen_log);
+
+        let verified_path = proj.join("verified_l01.json");
+        let verify_args = Wrap::try_parse_from([
+            "prove",
+            "--verify",
+            proof_path.to_str().unwrap(),
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--python",
+            mock_py.to_str().unwrap(),
+            "--out",
+            verified_path.to_str().unwrap(),
+        ])
+        .unwrap()
+        .args;
+        let rc = handle_prove(&verify_args).unwrap();
+        assert_eq!(rc, 1, "reproduced non-equivalent twin failure must NOT return FIXED (exit 0)");
+        let verified = CausalProof::read_proof_file(&verified_path).unwrap();
+        assert_ne!(verified.verdict, ProofVerdict::Fixed, "{verified:?}");
+        assert!(verified.outcome_breakdown.target_failure >= 1, "{verified:?}");
+
+        let seen_txt = std::fs::read_to_string(&seen_log).unwrap();
+        assert!(
+            seen_txt.contains("ub=4242") && seen_txt.contains("pi=true") && seen_txt.contains("pstart=26400"),
+            "verify must forward restored launch_policy.json settings to worker: {seen_txt}"
+        );
+    }
 }

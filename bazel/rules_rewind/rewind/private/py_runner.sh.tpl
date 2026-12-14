@@ -87,6 +87,8 @@ lookup_runfile_in_manifest() {
     BEGIN {
       target = ENVIRON["REWIND_RLOC_KEY"]
       found = 0
+      best_len = 0
+      best_val = ""
     }
     {
       sub(/\r$/, "", $0)
@@ -96,23 +98,53 @@ lookup_runfile_in_manifest() {
         sp = index(rest, " ")
         if (sp == 0) next
         k = unesc(substr(rest, 1, sp - 1))
-        if (k == target) {
-          print unesc(substr(rest, sp + 1))
-          found = 1
-          exit 0
-        }
+        v = unesc(substr(rest, sp + 1))
       } else {
         sp = index($0, " ")
         if (sp == 0) next
         k = substr($0, 1, sp - 1)
-        if (k == target) {
-          print substr($0, sp + 1)
-          found = 1
-          exit 0
+        v = substr($0, sp + 1)
+      }
+      if (k == target) {
+        print v
+        found = 1
+        exit 0
+      }
+      if (v != "") {
+        k_norm = k
+        while (length(k_norm) > 1 && substr(k_norm, length(k_norm), 1) == "/") {
+          k_norm = substr(k_norm, 1, length(k_norm) - 1)
+        }
+        lk = length(k_norm)
+        if (lk > best_len && k_norm != "/" && length(target) > lk + 1 && substr(target, 1, lk) == k_norm && substr(target, lk + 1, 1) == "/") {
+          best_len = lk
+          best_val = v
         }
       }
     }
-    END { if (!found) exit 1 }
+    END {
+      if (!found) {
+        if (best_len > 0) {
+          v_norm = best_val
+          while (length(v_norm) > 1 && substr(v_norm, length(v_norm), 1) == "/") {
+            v_norm = substr(v_norm, 1, length(v_norm) - 1)
+          }
+          suffix = substr(target, best_len + 2)
+          while (substr(suffix, 1, 1) == "/") {
+            suffix = substr(suffix, 2)
+          }
+          if (suffix == "") {
+            print v_norm
+          } else if (v_norm == "/") {
+            print "/" suffix
+          } else {
+            print v_norm "/" suffix
+          }
+        } else {
+          exit 1
+        }
+      }
+    }
   ' "$manifest"
 }
 

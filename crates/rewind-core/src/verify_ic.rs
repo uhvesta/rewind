@@ -17,7 +17,8 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::verify_cache::{
     copy_project_for_build_excluding, copy_project_preserving_incremental_state,
-    run_gradlew_command, GradleInvocation, GradleInvocationOutput, TempDirGuard,
+    parse_gradle_task_outcomes, run_gradlew_command, GradleInvocation, GradleInvocationOutput,
+    TempDirGuard,
 };
 
 const CLASS_FILE_MAGIC: u32 = 0xCAFE_BABE;
@@ -2859,6 +2860,158 @@ pub fn discover_compiled_class_dirs(project_dir: &Path) -> Vec<PathBuf> {
     found.into_iter().collect()
 }
 
+fn lowercase_first_ascii(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => {
+            let mut out = first.to_ascii_lowercase().to_string();
+            out.push_str(chars.as_str());
+            out
+        }
+    }
+}
+
+fn parse_gradle_class_dir_components(rel: &Path) -> Option<(Vec<String>, String, String)> {
+    let comps: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let len = comps.len();
+    if len >= 4
+        && comps[len - 4] == "build"
+        && comps[len - 3] == "classes"
+        && matches!(comps[len - 2].as_str(), "java" | "kotlin" | "scala")
+    {
+        Some((
+            comps[..len - 4].to_vec(),
+            comps[len - 2].clone(),
+            comps[len - 1].clone(),
+        ))
+    } else {
+        None
+    }
+}
+
+fn parse_task_project_and_name(task_spec: &str) -> Option<(Option<Vec<&str>>, &str)> {
+    let trimmed = task_spec.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    if let Some(after_colon) = trimmed.strip_prefix(':') {
+        let mut segs: Vec<&str> = after_colon.split(':').collect();
+        let task_name = segs.pop()?;
+        if task_name.is_empty() || segs.iter().any(|s| s.is_empty()) {
+            return None;
+        }
+        Some((Some(segs), task_name))
+    } else if trimmed.contains(':') {
+        let mut segs: Vec<&str> = trimmed.split(':').collect();
+        let task_name = segs.pop()?;
+        if task_name.is_empty() || segs.iter().any(|s| s.is_empty()) {
+            return None;
+        }
+        Some((Some(segs), task_name))
+    } else {
+        Some((None, trimmed))
+    }
+}
+
+fn task_matches_gradle_class_dir(
+    task_spec: &str,
+    project_parts: &[String],
+    lang: &str,
+    source_set: &str,
+) -> bool {
+    let Some((task_proj, task_name)) = parse_task_project_and_name(task_spec) else {
+        return false;
+    };
+    if let Some(tp) = task_proj {
+        if tp.len() != project_parts.len()
+            || !tp
+                .iter()
+                .zip(project_parts.iter())
+                .all(|(a, b)| *a == b.as_str())
+        {
+            return false;
+        }
+    }
+
+    if let Some(rest) = task_name.strip_prefix("compile") {
+        for (suffix, expected_lang) in [("Java", "java"), ("Kotlin", "kotlin"), ("Scala", "scala")] {
+            if let Some(set_pascal) = rest.strip_suffix(suffix) {
+                if lang != expected_lang {
+                    return false;
+                }
+                let target_set = if set_pascal.is_empty() {
+                    "main".to_string()
+                } else {
+                    lowercase_first_ascii(set_pascal)
+                };
+                return source_set == target_set;
+            }
+        }
+        return false;
+    }
+
+    if task_name == "classes" {
+        return source_set == "main";
+    }
+    if let Some(set_prefix) = task_name.strip_suffix("Classes") {
+        if !set_prefix.is_empty() {
+            return source_set == lowercase_first_ascii(set_prefix);
+        }
+    }
+
+    match task_name {
+        "jar" | "assemble" | "bootJar" | "shadowJar" => source_set == "main",
+        "test" => source_set == "main" || source_set == "test",
+        "check" | "build" => true,
+        _ => false,
+    }
+}
+
+fn class_dir_belongs_to_task_graph(rel_dir: &Path, task_matchers: &[String]) -> bool {
+    let Some((project_parts, lang, source_set)) = parse_gradle_class_dir_components(rel_dir) else {
+        return false;
+    };
+    task_matchers
+        .iter()
+        .any(|t| task_matches_gradle_class_dir(t, &project_parts, &lang, &source_set))
+}
+
+/// Restrict automatic output directory discovery to directories produced by the clean run of
+/// the requested tasks, plus incremental-only directories that belong to the requested task graph
+/// (e.g., when all sources in a targeted source set were deleted so clean ran `NO-SOURCE`).
+fn discover_effective_class_dirs_for_tasks(
+    inc_root: &Path,
+    clean_root: &Path,
+    requested_tasks: &[String],
+    clean_out: &GradleInvocationOutput,
+) -> Vec<PathBuf> {
+    let mut selected: BTreeSet<PathBuf> = discover_compiled_class_dirs(clean_root)
+        .into_iter()
+        .collect();
+    let clean_task_paths: Vec<String> =
+        parse_gradle_task_outcomes(&clean_out.stdout, &clean_out.stderr)
+            .into_keys()
+            .collect();
+    let task_matchers: &[String] = if clean_task_paths.is_empty() {
+        requested_tasks
+    } else {
+        &clean_task_paths
+    };
+    for inc_dir in discover_compiled_class_dirs(inc_root) {
+        if !selected.contains(&inc_dir) && class_dir_belongs_to_task_graph(&inc_dir, task_matchers) {
+            selected.insert(inc_dir);
+        }
+    }
+    selected.into_iter().collect()
+}
+
 fn language_hint_for_class_dir(rel_dir: &Path) -> &'static str {
     let comps: Vec<String> = rel_dir
         .components()
@@ -3200,6 +3353,23 @@ pub fn compare_compiled_trees(
     class_dirs: &[PathBuf],
     max_findings: usize,
 ) -> Result<IcComparisonSummary> {
+    let explicit_dirs = !class_dirs.is_empty();
+    compare_compiled_trees_impl(
+        incremental_root,
+        clean_root,
+        class_dirs,
+        explicit_dirs,
+        max_findings,
+    )
+}
+
+fn compare_compiled_trees_impl(
+    incremental_root: &Path,
+    clean_root: &Path,
+    class_dirs: &[PathBuf],
+    strict_missing_dirs: bool,
+    max_findings: usize,
+) -> Result<IcComparisonSummary> {
     if !incremental_root.is_dir() {
         bail!(
             "incremental_root '{}' is not a directory",
@@ -3217,7 +3387,6 @@ pub fn compare_compiled_trees(
             );
         }
     }
-    let explicit_dirs = !class_dirs.is_empty();
     let class_dirs: Vec<PathBuf> = class_dirs
         .iter()
         .map(|d| normalize_relative_class_dir(d))
@@ -3257,7 +3426,7 @@ pub fn compare_compiled_trees(
         }
         let inc_present = collect_class_files(incremental_root, rel_dir, &mut inc_files, &mut scan_errors);
         let clean_present = collect_class_files(clean_root, rel_dir, &mut clean_files, &mut scan_errors);
-        if explicit_dirs {
+        if strict_missing_dirs {
             if !inc_present {
                 scan_errors.push(format!(
                     "class dir '{}' does not exist in the incremental build output",
@@ -3528,15 +3697,14 @@ where
     })
     .context("clean Gradle build invocation failed")?;
 
-    let effective_dirs: Vec<PathBuf> = if explicit_class_dirs.is_empty() {
-        let mut union = BTreeSet::new();
-        for d in discover_compiled_class_dirs(inc_guard.path()) {
-            union.insert(d);
-        }
-        for d in discover_compiled_class_dirs(clean_guard.path()) {
-            union.insert(d);
-        }
-        union.into_iter().collect()
+    let explicit_mode = !explicit_class_dirs.is_empty();
+    let effective_dirs: Vec<PathBuf> = if !explicit_mode {
+        discover_effective_class_dirs_for_tasks(
+            inc_guard.path(),
+            clean_guard.path(),
+            &cfg.tasks,
+            &clean_out,
+        )
     } else {
         let mut unique = BTreeSet::new();
         for d in &explicit_class_dirs {
@@ -3590,12 +3758,17 @@ where
         });
     }
 
-    let cmp = compare_compiled_trees(
-        inc_guard.path(),
-        clean_guard.path(),
-        &effective_dirs,
-        cfg.max_findings,
-    )?;
+    let cmp = if effective_dirs.is_empty() {
+        IcComparisonSummary::default()
+    } else {
+        compare_compiled_trees_impl(
+            inc_guard.path(),
+            clean_guard.path(),
+            &effective_dirs,
+            explicit_mode,
+            cfg.max_findings,
+        )?
+    };
 
     let compared_pairs = cmp.exact_raw_matches + cmp.cp_reordered_identical_count;
     let real_divergences = cmp.total_findings - cmp.class_parse_errors;
@@ -4805,6 +4978,7 @@ mod tests {
         )
         .unwrap();
         fs::write(project.path().join(".gradle/8.0/daemon.lock"), "locked").unwrap();
+        fs::write(project.path().join("versions.lock"), "com.acme:lib=1.0.0\n").unwrap();
         fs::create_dir_all(project.path().join(".git")).unwrap();
         fs::write(project.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::create_dir_all(project.path().join(".rewind/runs")).unwrap();
@@ -4819,8 +4993,8 @@ mod tests {
         let report = verify_incremental_compilation_with(&cfg, |inv| {
             call_count += 1;
             if call_count == 1 {
-                // Incremental run must start with preserved build/ & .gradle/ state,
-                // excluding .git, .rewind, and *.lock.
+                // Incremental run must start with preserved build/ & .gradle/ state, .git, and
+                // non-transient lockfiles, while excluding .rewind and .gradle/*.lock.
                 assert!(inv
                     .work_dir
                     .join("build/classes/java/main/com/acme/StaleOrphan.class")
@@ -4833,14 +5007,17 @@ mod tests {
                     .work_dir
                     .join(".gradle/8.0/executionHistory/executionHistory.bin")
                     .is_file());
+                assert!(inv.work_dir.join(".git/HEAD").is_file());
+                assert!(inv.work_dir.join("versions.lock").is_file());
                 assert!(!inv.work_dir.join(".gradle/8.0/daemon.lock").exists());
-                assert!(!inv.work_dir.join(".git").exists());
                 assert!(!inv.work_dir.join(".rewind").exists());
                 // Incremental build skips recompiling stale files (no-op).
             } else {
-                // Clean run starts with build/ and .gradle/ stripped.
+                // Clean run starts with build/ and .gradle/ stripped, while preserving .git & versions.lock.
                 assert!(!inv.work_dir.join("build").exists());
                 assert!(!inv.work_dir.join(".gradle").exists());
+                assert!(inv.work_dir.join(".git/HEAD").is_file());
+                assert!(inv.work_dir.join("versions.lock").is_file());
                 let clean_dir = inv.work_dir.join("build/classes/java/main/com/acme");
                 fs::create_dir_all(&clean_dir)?;
                 fs::write(clean_dir.join("App.class"), &fresh_bytes)?;
@@ -6463,5 +6640,305 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected InlineOrBytecodeDrift for {label}"));
             assert_eq!(diff.kind, IcDiscrepancyKind::InlineOrBytecodeDrift);
         }
+    }
+
+    #[test]
+    fn l_stat_02_generated_sources_depending_on_git_and_versions_lock_match() {
+        let project = tempdir().unwrap();
+        fs::write(project.path().join("build.gradle.kts"), "// root").unwrap();
+        fs::create_dir_all(project.path().join(".git")).unwrap();
+        fs::write(project.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(project.path().join("versions.lock"), "com.acme:core=2.4.1\n").unwrap();
+        fs::create_dir_all(project.path().join(".gradle/8.0")).unwrap();
+        fs::write(project.path().join(".gradle/8.0/daemon.lock"), "transient").unwrap();
+
+        let cfg = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            tasks: vec!["compileJava".to_string()],
+            ..Default::default()
+        };
+
+        let report = verify_incremental_compilation_with(&cfg, |inv| {
+            let has_git = inv.work_dir.join(".git/HEAD").is_file();
+            let has_lock = inv.work_dir.join("versions.lock").is_file();
+            assert!(has_git, ".git must be present in {}", inv.work_dir.display());
+            assert!(
+                has_lock,
+                "versions.lock must be present in {}",
+                inv.work_dir.display()
+            );
+            assert!(!inv.work_dir.join(".gradle/8.0/daemon.lock").exists());
+
+            let gen_tag = format!(
+                "{}:{}",
+                fs::read_to_string(inv.work_dir.join(".git/HEAD"))?,
+                fs::read_to_string(inv.work_dir.join("versions.lock"))?
+            );
+            let bytes = build_sample_class(false, 10, 42, &gen_tag, "()V", &[], None);
+            let out_dir = inv.work_dir.join("build/classes/java/main/com/acme");
+            fs::create_dir_all(&out_dir)?;
+            fs::write(out_dir.join("GeneratedBuildInfo.class"), bytes)?;
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert_eq!(report.verdict, IcVerdict::Match, "{report:?}");
+        assert!(report.clean_matches_incremental);
+        assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn l_stat_03_auto_discovery_restricts_to_requested_task_graph_and_keeps_explicit_strict() {
+        let project = tempdir().unwrap();
+        fs::write(project.path().join("build.gradle.kts"), "// root").unwrap();
+        fs::create_dir_all(project.path().join("src/main/java")).unwrap();
+        fs::write(project.path().join("src/main/java/App.java"), "class App {}").unwrap();
+        fs::create_dir_all(project.path().join("sub/src/main/java")).unwrap();
+        fs::write(project.path().join("sub/build.gradle.kts"), "// sub").unwrap();
+
+        let main_bytes = build_sample_class(false, 10, 42, "main", "()V", &[], None);
+        let stale_bytes = build_sample_class(false, 10, 99, "stale", "()V", &[], None);
+
+        // Pre-existing outputs from earlier `testClasses` across root and subproject.
+        let main_dir = project.path().join("build/classes/java/main/com/acme");
+        let test_dir = project.path().join("build/classes/java/test/com/acme");
+        let sub_main_dir = project.path().join("sub/build/classes/java/main/com/acme");
+        fs::create_dir_all(&main_dir).unwrap();
+        fs::create_dir_all(&test_dir).unwrap();
+        fs::create_dir_all(&sub_main_dir).unwrap();
+        fs::write(main_dir.join("App.class"), &main_bytes).unwrap();
+        fs::write(test_dir.join("OldTest.class"), &stale_bytes).unwrap();
+        fs::write(sub_main_dir.join("SubMain.class"), &stale_bytes).unwrap();
+
+        // 1. Requesting `:compileJava` must ignore leftover `build/classes/java/test` and
+        //    `sub/build/classes/java/main`, matching on `build/classes/java/main`.
+        let cfg_compile_java = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            tasks: vec![":compileJava".to_string()],
+            ..Default::default()
+        };
+        let match_report = verify_incremental_compilation_with(&cfg_compile_java, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let clean_main = inv.work_dir.join("build/classes/java/main/com/acme");
+                fs::create_dir_all(&clean_main)?;
+                fs::write(clean_main.join("App.class"), &main_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(match_report.verdict, IcVerdict::Match, "{match_report:?}");
+        assert_eq!(
+            match_report.class_dirs_inspected,
+            vec!["build/classes/java/main".to_string()]
+        );
+
+        // 2. Stale orphan inside the compared directory (`build/classes/java/main`) is still caught,
+        //    even when leftover `build/classes/java/test` is excluded.
+        fs::write(main_dir.join("StaleMainOrphan.class"), &stale_bytes).unwrap();
+        let diverged_report = verify_incremental_compilation_with(&cfg_compile_java, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let clean_main = inv.work_dir.join("build/classes/java/main/com/acme");
+                fs::create_dir_all(&clean_main)?;
+                fs::write(clean_main.join("App.class"), &main_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(diverged_report.verdict, IcVerdict::Diverged);
+        assert_eq!(diverged_report.total_findings, 1);
+        assert_eq!(
+            diverged_report.findings[0].kind,
+            IcDiscrepancyKind::StaleExtraInIncremental
+        );
+        assert!(diverged_report.findings[0]
+            .relative_class_path
+            .ends_with("StaleMainOrphan.class"));
+
+        // 3. When `:compileJava` is `NO-SOURCE` in clean (no `build/classes/java/main` emitted),
+        //    incremental-only stale classes in `build/classes/java/main` are still caught while
+        //    unrelated `build/classes/java/test` stays excluded.
+        let no_source_report = verify_incremental_compilation_with(&cfg_compile_java, |_| {
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava NO-SOURCE\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(no_source_report.verdict, IcVerdict::Diverged);
+        assert!(no_source_report.scan_errors.is_empty());
+        assert_eq!(
+            no_source_report.class_dirs_inspected,
+            vec!["build/classes/java/main".to_string()]
+        );
+        assert!(no_source_report
+            .findings
+            .iter()
+            .all(|f| f.relative_class_path.starts_with("build/classes/java/main/")));
+
+        // 4. When `:help` runs and clean produces nothing (while `build/classes/java/test` exists
+        //    in inc_guard), never fall back to unconstrained `inc_guard` discovery.
+        let help_cfg = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            tasks: vec![":help".to_string()],
+            ..Default::default()
+        };
+        let help_report = verify_incremental_compilation_with(&help_cfg, |_| {
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :help\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(help_report.verdict, IcVerdict::Inconclusive);
+        assert!(help_report.class_dirs_inspected.is_empty());
+
+        // 5. Explicit `--class-dir` remains strict even when clean omits that directory.
+        let explicit_cfg = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            tasks: vec![":compileJava".to_string()],
+            class_dirs: vec![PathBuf::from("build/classes/java/test")],
+            ..Default::default()
+        };
+        let explicit_report = verify_incremental_compilation_with(&explicit_cfg, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let clean_main = inv.work_dir.join("build/classes/java/main/com/acme");
+                fs::create_dir_all(&clean_main)?;
+                fs::write(clean_main.join("App.class"), &main_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(explicit_report.verdict, IcVerdict::Diverged);
+        assert_eq!(explicit_report.scan_errors.len(), 1);
+        assert!(explicit_report.scan_errors[0].contains("build/classes/java/test"));
+    }
+
+    #[test]
+    fn l_stat_03_unqualified_and_empty_stdout_tasks_scope_to_matching_source_sets() {
+        let project = tempdir().unwrap();
+        fs::write(project.path().join("build.gradle.kts"), "// root").unwrap();
+        fs::create_dir_all(project.path().join("sub")).unwrap();
+        fs::write(project.path().join("sub/build.gradle.kts"), "// sub").unwrap();
+
+        let main_bytes = build_sample_class(false, 10, 42, "main", "()V", &[], None);
+        let kt_bytes = build_sample_class(false, 10, 43, "kt", "()V", &[], None);
+        let stale_bytes = build_sample_class(false, 10, 99, "stale", "()V", &[], None);
+
+        for (rel_file, bytes) in [
+            ("build/classes/java/main/com/acme/App.class", &main_bytes),
+            ("build/classes/kotlin/main/com/acme/Kt.class", &kt_bytes),
+            ("build/classes/java/test/com/acme/AppTest.class", &stale_bytes),
+            ("build/classes/kotlin/test/com/acme/KtTest.class", &stale_bytes),
+            ("sub/build/classes/java/main/com/acme/SubApp.class", &main_bytes),
+            ("sub/build/classes/java/test/com/acme/SubTest.class", &stale_bytes),
+        ] {
+            let p = project.path().join(rel_file);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, bytes).unwrap();
+        }
+
+        // 1. Unqualified `compileJava` with empty stdout still scopes to `*/build/classes/java/main`,
+        //    excluding `test` and `kotlin` dirs.
+        let cfg_unqual = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            tasks: vec!["compileJava".to_string()],
+            ..Default::default()
+        };
+        let rep_unqual = verify_incremental_compilation_with(&cfg_unqual, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                for rel in [
+                    "build/classes/java/main/com/acme/App.class",
+                    "sub/build/classes/java/main/com/acme/SubApp.class",
+                ] {
+                    let p = inv.work_dir.join(rel);
+                    fs::create_dir_all(p.parent().unwrap())?;
+                    fs::write(p, &main_bytes)?;
+                }
+            }
+            Ok(ok_output(0))
+        })
+        .unwrap();
+        assert_eq!(rep_unqual.verdict, IcVerdict::Match, "{rep_unqual:?}");
+        assert_eq!(
+            rep_unqual.class_dirs_inspected,
+            vec![
+                "build/classes/java/main".to_string(),
+                "sub/build/classes/java/main".to_string(),
+            ]
+        );
+
+        // 2. `compileKotlin` only compares `kotlin/main`, ignoring leftover `java/main`, `java/test`, `kotlin/test`.
+        let cfg_kt = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            tasks: vec!["compileKotlin".to_string()],
+            ..Default::default()
+        };
+        let rep_kt = verify_incremental_compilation_with(&cfg_kt, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let p = inv.work_dir.join("build/classes/kotlin/main/com/acme/Kt.class");
+                fs::create_dir_all(p.parent().unwrap())?;
+                fs::write(p, &kt_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileKotlin\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_kt.verdict, IcVerdict::Match, "{rep_kt:?}");
+        assert_eq!(
+            rep_kt.class_dirs_inspected,
+            vec!["build/classes/kotlin/main".to_string()]
+        );
+
+        // 3. `:classes` compares both `java/main` and `kotlin/main` at root while ignoring `test` and `sub/*`.
+        let cfg_classes = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            tasks: vec![":classes".to_string()],
+            ..Default::default()
+        };
+        let rep_classes = verify_incremental_compilation_with(&cfg_classes, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let jp = inv.work_dir.join("build/classes/java/main/com/acme/App.class");
+                fs::create_dir_all(jp.parent().unwrap())?;
+                fs::write(jp, &main_bytes)?;
+                let kp = inv.work_dir.join("build/classes/kotlin/main/com/acme/Kt.class");
+                fs::create_dir_all(kp.parent().unwrap())?;
+                fs::write(kp, &kt_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileKotlin\n> Task :compileJava\n> Task :classes\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_classes.verdict, IcVerdict::Match, "{rep_classes:?}");
+        assert_eq!(
+            rep_classes.class_dirs_inspected,
+            vec![
+                "build/classes/java/main".to_string(),
+                "build/classes/kotlin/main".to_string(),
+            ]
+        );
     }
 }

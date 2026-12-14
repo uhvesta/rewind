@@ -23,4 +23,14 @@ final class RewindVarHandleSupport {
     static boolean weakCasLegal(Object vh, Object[] args, String name, String descriptor) {
         return false;
     }
+
+    /** Whether {@code accessMode} is a mutating {@code VarHandle.AccessMode}. */
+    static boolean isMutatingAccessMode(Object accessMode) {
+        return false;
+    }
+
+    /** Whether {@code vh} supports {@code accessMode}. */
+    static boolean isAccessModeSupported(Object vh, Object accessMode) {
+        return false;
+    }
 }

@@ -1436,10 +1436,14 @@ impl RunEvidenceSource for RunStore {
     }
 }
 
+fn test_entry_class(entry: &str) -> &str {
+    entry.split('#').next().unwrap_or(entry).trim()
+}
+
 /// Returns `true` when a run `target` (whitespace-separated `Class` / `Class#method` parts)
 /// executed the class that owns `test_id`.
 fn target_covers_test(target: &str, test_id: &str) -> bool {
-    let class = test_id.split('#').next().unwrap_or(test_id).trim();
+    let class = test_entry_class(test_id);
     if class.is_empty() {
         return false;
     }
@@ -1448,7 +1452,7 @@ fn target_covers_test(target: &str, test_id: &str) -> bool {
         if test_has_method {
             part == test_id || part == class
         } else {
-            part == class || part.split('#').next() == Some(class)
+            part == class || test_entry_class(part) == class
         }
     })
 }
@@ -1457,6 +1461,12 @@ fn target_covers_test(target: &str, test_id: &str) -> bool {
 fn target_exclusively_method(target: &str, test_id: &str) -> bool {
     let mut parts = target.split_whitespace().peekable();
     parts.peek().is_some() && parts.all(|part| part == test_id)
+}
+
+/// Returns `true` when every whitespace-separated target token in `target` belongs to `class_name`.
+fn target_is_single_class(target: &str, class_name: &str) -> bool {
+    let mut parts = target.split_whitespace().peekable();
+    parts.peek().is_some() && parts.all(|part| test_entry_class(part) == class_name)
 }
 
 /// Checks every run id a candidate cites against `evidence`. Returns `Err(detail)` when any
@@ -1513,9 +1523,24 @@ fn verify_run_evidence(
         }
         Ok(ev)
     };
-    let verify_failure_method =
+    let verify_failure_attribution =
         |role: &str, id: &str, ev: &RunEvidence| -> std::result::Result<(), String> {
             if !candidate.test_id.contains('#') {
+                let class_name = candidate.test_id.trim();
+                let class_has_failure = ev
+                    .failed_tests
+                    .iter()
+                    .any(|t| test_entry_class(t) == class_name);
+                if !class_has_failure {
+                    let missing_results =
+                        ev.failed_tests.is_empty() && ev.passed_tests.is_empty();
+                    if !(missing_results && target_is_single_class(&ev.target, class_name)) {
+                        return Err(format!(
+                            "no_run_evidence: {role} run {id} target '{}' lacks failing execution evidence for class {class_name}",
+                            ev.target
+                        ));
+                    }
+                }
                 return Ok(());
             }
             if ev.passed_tests.contains(&candidate.test_id) {
@@ -1546,7 +1571,7 @@ fn verify_run_evidence(
         OutcomeClass::TargetFailure,
         non_empty_trimmed(&candidate.fail_twin_hash),
     )?;
-    verify_failure_method("fail twin", fail_id, &fail_ev)?;
+    verify_failure_attribution("fail twin", fail_id, &fail_ev)?;
 
     let pass_ev = check(
         pass_id,
@@ -1574,6 +1599,31 @@ fn verify_run_evidence(
                 candidate.test_id
             ));
         }
+    } else {
+        let class_name = candidate.test_id.trim();
+        let class_has_failure = pass_ev
+            .failed_tests
+            .iter()
+            .any(|t| test_entry_class(t) == class_name);
+        if class_has_failure {
+            return Err(format!(
+                "no_run_evidence: pass twin run {pass_id} recorded failure in class {class_name}"
+            ));
+        }
+        let class_has_pass = pass_ev
+            .passed_tests
+            .iter()
+            .any(|t| test_entry_class(t) == class_name);
+        if !class_has_pass {
+            let missing_results =
+                pass_ev.failed_tests.is_empty() && pass_ev.passed_tests.is_empty();
+            if !(missing_results && target_is_single_class(&pass_ev.target, class_name)) {
+                return Err(format!(
+                    "no_run_evidence: pass twin run {pass_id} target '{}' lacks passing execution evidence for class {class_name}",
+                    pass_ev.target
+                ));
+            }
+        }
     }
     let replay_ev = check(
         replay_id,
@@ -1581,7 +1631,7 @@ fn verify_run_evidence(
         OutcomeClass::TargetFailure,
         non_empty_trimmed(&candidate.reproducible_event_hash),
     )?;
-    verify_failure_method("replay", replay_id, &replay_ev)?;
+    verify_failure_attribution("replay", replay_id, &replay_ev)?;
     let mods: BTreeSet<&str> = [&fail_ev, &pass_ev, &replay_ev]
         .into_iter()
         .filter_map(|e| non_empty_trimmed(&e.module))
@@ -2910,5 +2960,105 @@ py_test(
         assert!(tasks.contains(&":core:test"), "tasks={tasks:?}");
         assert!(tasks.contains(&":app-café:test"), "tasks={tasks:?}");
         assert!(tasks.contains(&"//pkg:café_race_test"), "tasks={tasks:?}");
+    }
+
+    #[test]
+    fn l_stat_04_quarantine_gate_aggregates_class_level_evidence_and_rejects_cross_class_attribution() {
+        let cand_a = make_passing_candidate("p.A", 8.5);
+
+        // 1. Multi-class fail twin (`p.A p.B`) where only `p.B#test` failed (even if `p.A#test` passed)
+        //    must NEVER quarantine class-level candidate `p.A`.
+        let mut ev_b_failed = evidence_for(&[&cand_a]);
+        {
+            let fail_ev = ev_b_failed.get_mut("p.A-fail").unwrap();
+            fail_ev.target = "p.A p.B".to_string();
+            fail_ev.failed_tests.insert("p.B#test".to_string());
+            fail_ev.passed_tests.insert("p.A#test".to_string());
+        }
+        {
+            let replay_ev = ev_b_failed.get_mut("p.A-replay").unwrap();
+            replay_ev.target = "p.A p.B".to_string();
+            replay_ev.failed_tests.insert("p.B#test".to_string());
+        }
+        {
+            let pass_ev = ev_b_failed.get_mut("p.A-pass").unwrap();
+            pass_ev.target = "p.A p.B".to_string();
+            pass_ev.passed_tests.insert("p.A#test".to_string());
+            pass_ev.passed_tests.insert("p.B#test".to_string());
+        }
+        let d_b_failed = evaluate_quarantine_gate(&cand_a, &ev_b_failed);
+        assert!(!d_b_failed.admitted);
+        assert_eq!(failed_gates(&d_b_failed), vec!["run_evidence"]);
+        assert_eq!(d_b_failed.reject_reason.as_deref(), Some("no_run_evidence"));
+
+        // 2. Multi-class replay (`p.A p.B`) where only `p.B#test` failed must reject `p.A`.
+        let mut ev_b_replay = ev_b_failed.clone();
+        {
+            let fail_ev = ev_b_replay.get_mut("p.A-fail").unwrap();
+            fail_ev.failed_tests.clear();
+            fail_ev.failed_tests.insert("p.A#test".to_string());
+        }
+        let d_b_replay = evaluate_quarantine_gate(&cand_a, &ev_b_replay);
+        assert!(!d_b_replay.admitted);
+        assert_eq!(failed_gates(&d_b_replay), vec!["run_evidence"]);
+
+        // 3. Multi-class pass twin (`p.A p.B`) that only recorded `p.B#test` passing (no `p.A`) must reject.
+        let mut ev_missing_a_pass = ev_b_replay.clone();
+        {
+            let replay_ev = ev_missing_a_pass.get_mut("p.A-replay").unwrap();
+            replay_ev.failed_tests.clear();
+            replay_ev.failed_tests.insert("p.A#test".to_string());
+        }
+        {
+            let pass_ev = ev_missing_a_pass.get_mut("p.A-pass").unwrap();
+            pass_ev.passed_tests.clear();
+            pass_ev.passed_tests.insert("p.B#test".to_string());
+        }
+        let d_missing_a_pass = evaluate_quarantine_gate(&cand_a, &ev_missing_a_pass);
+        assert!(!d_missing_a_pass.admitted);
+        assert_eq!(failed_gates(&d_missing_a_pass), vec!["run_evidence"]);
+
+        // 4. Multi-class target (`p.A p.B`) with missing per-test results must reject `p.A`.
+        let mut ev_multi_empty = evidence_for(&[&cand_a]);
+        ev_multi_empty.get_mut("p.A-fail").unwrap().target = "p.A p.B".to_string();
+        let d_multi_empty = evaluate_quarantine_gate(&cand_a, &ev_multi_empty);
+        assert!(!d_multi_empty.admitted);
+        assert_eq!(failed_gates(&d_multi_empty), vec!["run_evidence"]);
+
+        let mut ev_multi_pass_empty = evidence_for(&[&cand_a]);
+        ev_multi_pass_empty.get_mut("p.A-pass").unwrap().target = "p.A p.B".to_string();
+        let d_multi_pass_empty = evaluate_quarantine_gate(&cand_a, &ev_multi_pass_empty);
+        assert!(!d_multi_pass_empty.admitted);
+        assert_eq!(failed_gates(&d_multi_pass_empty), vec!["run_evidence"]);
+
+        // 5. Single-class target (`p.A`) with recorded passing tests only (no failure in `p.A`) must reject.
+        let mut ev_single_pass_only = evidence_for(&[&cand_a]);
+        ev_single_pass_only
+            .get_mut("p.A-fail")
+            .unwrap()
+            .passed_tests
+            .insert("p.A#ok".to_string());
+        let d_single_pass_only = evaluate_quarantine_gate(&cand_a, &ev_single_pass_only);
+        assert!(!d_single_pass_only.admitted);
+        assert_eq!(failed_gates(&d_single_pass_only), vec!["run_evidence"]);
+
+        // 6. Multi-class run (`p.A p.B`) where `p.A#flaky` failed (with `p.A#ok` passing) in fail/replay,
+        //    and `p.A#flaky` passed (no `p.A` failures) in counterfactual pass twin -> ADMITTED.
+        let mut ev_ok_multi = ev_missing_a_pass;
+        {
+            let fail_ev = ev_ok_multi.get_mut("p.A-fail").unwrap();
+            fail_ev.passed_tests.insert("p.A#ok".to_string());
+        }
+        {
+            let pass_ev = ev_ok_multi.get_mut("p.A-pass").unwrap();
+            pass_ev.passed_tests.insert("p.A#test".to_string());
+        }
+        let d_ok_multi = evaluate_quarantine_gate(&cand_a, &ev_ok_multi);
+        assert!(d_ok_multi.admitted, "{:?}", d_ok_multi.gates);
+
+        // 7. Unambiguous single-class target (`p.A`) with missing per-test results -> ADMITTED.
+        let ev_ok_single = evidence_for(&[&cand_a]);
+        let d_ok_single = evaluate_quarantine_gate(&cand_a, &ev_ok_single);
+        assert!(d_ok_single.admitted, "{:?}", d_ok_single.gates);
     }
 }

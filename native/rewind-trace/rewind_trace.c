@@ -751,10 +751,35 @@ static void rewind_handle_trace_fd_invalidation_locked(int invalidated_fd,
     errno = saved_errno;
 }
 
+static bool rewind_join_dir_path_internal(const char *dir_buf,
+                                          const char *path,
+                                          char *buf,
+                                          size_t buf_cap,
+                                          bool allow_truncation);
+
 static bool rewind_init_file(void) {
     const char *file_env = getenv(REWIND_TRACE_ENV_FILE);
     if (file_env == NULL || file_env[0] == '\0') {
         return false;
+    }
+
+    char abs_env_buf[4096];
+    const char *resolved_file_env = file_env;
+    if (file_env[0] != '/') {
+        char cwd_buf[4096];
+        int saved_errno = errno;
+        if (getcwd(cwd_buf, sizeof(cwd_buf)) == NULL || cwd_buf[0] != '/') {
+            errno = saved_errno;
+            atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
+            return false;
+        }
+        errno = saved_errno;
+        if (!rewind_join_dir_path_internal(cwd_buf, file_env, abs_env_buf,
+                                           sizeof(abs_env_buf), false)) {
+            atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
+            return false;
+        }
+        resolved_file_env = abs_env_buf;
     }
 
     uint32_t pid = rewind_get_pid();
@@ -762,19 +787,19 @@ static bool rewind_init_file(void) {
     struct stat st;
     int n;
 
-    if (rewind_raw_stat(file_env, &st) == 0 && S_ISDIR(st.st_mode)) {
-        size_t dir_len = strlen(file_env);
-        while (dir_len > 1u && file_env[dir_len - 1u] == '/') {
+    if (rewind_raw_stat(resolved_file_env, &st) == 0 && S_ISDIR(st.st_mode)) {
+        size_t dir_len = strlen(resolved_file_env);
+        while (dir_len > 1u && resolved_file_env[dir_len - 1u] == '/') {
             dir_len--;
         }
-        if (dir_len == 1u && file_env[0] == '/') {
+        if (dir_len == 1u && resolved_file_env[0] == '/') {
             n = snprintf(path_buf, sizeof(path_buf), "/rewind-trace.%u.bin", pid);
         } else {
             n = snprintf(path_buf, sizeof(path_buf), "%.*s/rewind-trace.%u.bin",
-                         (int)dir_len, file_env, pid);
+                         (int)dir_len, resolved_file_env, pid);
         }
     } else {
-        n = snprintf(path_buf, sizeof(path_buf), "%s.%u", file_env, pid);
+        n = snprintf(path_buf, sizeof(path_buf), "%s.%u", resolved_file_env, pid);
     }
 
     if (n <= 0 || (size_t)n >= sizeof(path_buf)) {
@@ -1070,14 +1095,18 @@ static void rewind_trace_emit_resolved(uint8_t opcode, const char *path) {
     }
 }
 
-static const char *rewind_join_dir_path(const char *dir_buf,
-                                        const char *path,
-                                        char *buf,
-                                        size_t buf_cap) {
+static bool rewind_join_dir_path_internal(const char *dir_buf,
+                                          const char *path,
+                                          char *buf,
+                                          size_t buf_cap,
+                                          bool allow_truncation) {
+    if (buf == NULL || buf_cap == 0u) {
+        return false;
+    }
     char dir_copy[4096];
     size_t dlen = strnlen(dir_buf, sizeof(dir_copy));
     if (dlen == 0u || dlen >= sizeof(dir_copy) || dir_buf[0] != '/') {
-        return NULL;
+        return false;
     }
     memcpy(dir_copy, dir_buf, dlen);
     dir_copy[dlen] = '\0';
@@ -1102,10 +1131,20 @@ static const char *rewind_join_dir_path(const char *dir_buf,
     } else {
         n = snprintf(buf, buf_cap, "%s/%s", dir_copy, rel);
     }
-    if (n > 0) {
-        return buf;
+    if (n <= 0) {
+        return false;
     }
-    return NULL;
+    if (!allow_truncation && (size_t)n >= buf_cap) {
+        return false;
+    }
+    return true;
+}
+
+static const char *rewind_join_dir_path(const char *dir_buf,
+                                        const char *path,
+                                        char *buf,
+                                        size_t buf_cap) {
+    return rewind_join_dir_path_internal(dir_buf, path, buf, buf_cap, true) ? buf : NULL;
 }
 
 static const char *rewind_resolve_cwd_path(const char *path,

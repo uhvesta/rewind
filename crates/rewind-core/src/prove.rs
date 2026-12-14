@@ -942,13 +942,54 @@ impl CausalProof {
             }
         }
         let json = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, format!("{json}\n"))
-            .with_context(|| format!("failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, path).with_context(|| {
-            format!("failed to rename {} -> {}", tmp.display(), path.display())
-        })?;
-        Ok(())
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PROOF_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("proof.json");
+        let (tmp, mut file) = loop {
+            let seq = PROOF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o644);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to create temporary proof file {}",
+                            candidate.display()
+                        )
+                    });
+                }
+            }
+        };
+        let res = (|| -> Result<()> {
+            writeln!(file, "{json}")?;
+            file.flush()?;
+            drop(file);
+            fs::rename(&tmp, path).with_context(|| {
+                format!("failed to rename {} -> {}", tmp.display(), path.display())
+            })?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
     }
 
     /// Read and deserialize a `CausalProof` JSON file from `path`.
@@ -1745,8 +1786,9 @@ fn build_request_from_record_with_dir(
         runtime_version: rec.runtime_version.clone(),
         unmanaged_block_ms: tmpl
             .map(|t| t.unmanaged_block_ms)
+            .filter(|&ms| ms > 0 && (policy.unmanaged_block_ms.is_none() || ms != 2000))
             .or(policy.unmanaged_block_ms)
-            .unwrap_or(2000),
+            .unwrap_or_else(|| tmpl.map_or(2000, |t| t.unmanaged_block_ms)),
         target_kind,
         preempt_on,
         detect_external_io: rec.detect_external_io,
@@ -1824,6 +1866,88 @@ fn replay_mismatch(original: &RunRecord, replay: &RunRecord) -> Option<String> {
     crate::evidence::replay_equivalence_mismatch(original, replay)
 }
 
+/// Structured result of replaying a recorded run during verification/proof construction.
+struct ReplayVerification {
+    #[allow(dead_code)]
+    executed: bool,
+    equivalent: bool,
+    #[allow(dead_code)]
+    mismatch: Option<String>,
+    #[allow(dead_code)]
+    outcome: Option<OutcomeClass>,
+    record: Option<RunRecord>,
+}
+
+fn replay_run_and_verify_detailed(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    target_rec: &RunRecord,
+    base_req: &RunRequest,
+    probes_executed: &mut usize,
+    guard: Option<&ProveProbeGuard<'_>>,
+    outcome_breakdown: &mut OutcomeBreakdown,
+    delete_record: bool,
+) -> Result<ReplayVerification> {
+    if guard.is_some_and(|g| *probes_executed >= g.max_probes) {
+        return Ok(ReplayVerification {
+            executed: false,
+            equivalent: false,
+            mismatch: Some("probe budget exhausted".to_string()),
+            outcome: None,
+            record: None,
+        });
+    }
+    let target_dir = store.root().join(&target_rec.run_id);
+    if !target_dir.join("schedule.bin").is_file() {
+        return Ok(ReplayVerification {
+            executed: false,
+            equivalent: false,
+            mismatch: Some("parent schedule.bin is missing".to_string()),
+            outcome: None,
+            record: None,
+        });
+    }
+    let mut replay_req = base_req.clone();
+    replay_req.mode = RunMode::Replay {
+        parent_run_id: target_rec.run_id.clone(),
+        parent_dir: target_dir,
+    };
+    replay_req.no_cache = true;
+    replay_req.pass_fast = false;
+    replay_req.forced_step = None;
+    replay_req.forced_tid = None;
+    replay_req.record_branch_points = false;
+
+    *probes_executed += 1;
+    let replay_rec = execute_single_run(store, adapter, &replay_req)?;
+    let outcome = classify_outcome(&replay_rec);
+    outcome_breakdown.add_outcome(outcome);
+    let mismatch = replay_mismatch(target_rec, &replay_rec);
+    let equivalent = mismatch.is_none();
+    if delete_record {
+        if let Some(g) = guard {
+            g.track_and_discard(replay_rec.run_id);
+        } else {
+            let _ = store.delete_run(&replay_rec.run_id);
+        }
+        return Ok(ReplayVerification {
+            executed: true,
+            equivalent,
+            mismatch,
+            outcome: Some(outcome),
+            record: None,
+        });
+    }
+    Ok(ReplayVerification {
+        executed: true,
+        equivalent,
+        mismatch,
+        outcome: Some(outcome),
+        record: Some(replay_rec),
+    })
+}
+
+#[allow(dead_code)]
 fn replay_run_and_verify(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
@@ -1854,34 +1978,17 @@ fn replay_run_and_verify_counted(
     guard: Option<&ProveProbeGuard<'_>>,
     outcome_breakdown: &mut OutcomeBreakdown,
 ) -> Result<bool> {
-    if guard.is_some_and(|g| *probes_executed >= g.max_probes) {
-        return Ok(false);
-    }
-    let target_dir = store.root().join(&target_rec.run_id);
-    if !target_dir.join("schedule.bin").is_file() {
-        return Ok(false);
-    }
-    let mut replay_req = base_req.clone();
-    replay_req.mode = RunMode::Replay {
-        parent_run_id: target_rec.run_id.clone(),
-        parent_dir: target_dir,
-    };
-    replay_req.no_cache = true;
-    replay_req.pass_fast = false;
-    replay_req.forced_step = None;
-    replay_req.forced_tid = None;
-    replay_req.record_branch_points = false;
-
-    *probes_executed += 1;
-    let replay_rec = execute_single_run(store, adapter, &replay_req)?;
-    outcome_breakdown.add_outcome(classify_outcome(&replay_rec));
-    let identical = replay_mismatch(target_rec, &replay_rec).is_none();
-    if let Some(g) = guard {
-        g.track_and_discard(replay_rec.run_id);
-    } else {
-        let _ = store.delete_run(&replay_rec.run_id);
-    }
-    Ok(identical)
+    Ok(replay_run_and_verify_detailed(
+        store,
+        adapter,
+        target_rec,
+        base_req,
+        probes_executed,
+        guard,
+        outcome_breakdown,
+        true,
+    )?
+    .equivalent)
 }
 
 #[cfg(test)]
@@ -3723,7 +3830,7 @@ fn normalize_perturbation_chaos_zone_locale(req: &mut RunRequest) {
         req.locale = DEFAULT_LOCALE.to_string();
     }
     if req.perturbations.clock_epoch == Some(ClockEpoch::Dst)
-        && req.timezone == "America/Los_Angeles"
+        && req.timezone == crate::prng::perturbation_caps::DST_TIMEZONE
     {
         req.timezone = DEFAULT_TIMEZONE.to_string();
     }
@@ -6384,7 +6491,9 @@ fn normalized_timezone_for_compare<'a>(
     if p.tz_chaos && trimmed == crate::prng::perturbation_caps::chaos_timezone_for_seed(seed) {
         return DEFAULT_TIMEZONE;
     }
-    if p.clock_epoch == Some(ClockEpoch::Dst) && trimmed == "America/Los_Angeles" {
+    if p.clock_epoch == Some(ClockEpoch::Dst)
+        && trimmed == crate::prng::perturbation_caps::DST_TIMEZONE
+    {
         return DEFAULT_TIMEZONE;
     }
     trimmed
@@ -7679,6 +7788,111 @@ fn pivot_anchor_events<'a>(
     }
 }
 
+fn merge_outcome_breakdown(dst: &mut OutcomeBreakdown, src: &OutcomeBreakdown) {
+    dst.target_pass += src.target_pass;
+    dst.target_failure += src.target_failure;
+    dst.instrumentation_abort += src.instrumentation_abort;
+    dst.environment_failure += src.environment_failure;
+    dst.harness_error += src.harness_error;
+    dst.target_not_reached += src.target_not_reached;
+    dst.step_budget_exhausted += src.step_budget_exhausted;
+}
+
+fn validate_exact_replay_pivot_evidence(
+    pivot: &ProofPivot,
+    p_dir: &Path,
+    f_dir: &Path,
+) -> std::result::Result<(), String> {
+    if pivot.step == 0 {
+        return Err("pivot step must be >= 1".to_string());
+    }
+    let pass_tid = parse_tid_str(&pivot.pass_tid)
+        .ok_or_else(|| format!("unparseable pivot passTid '{}'", pivot.pass_tid))?;
+    let fail_tid = parse_tid_str(&pivot.fail_tid)
+        .ok_or_else(|| format!("unparseable pivot failTid '{}'", pivot.fail_tid))?;
+    if pass_tid == fail_tid {
+        return Err(format!(
+            "pivot passTid and failTid cannot both resolve to T{pass_tid}"
+        ));
+    }
+    let idx = usize::try_from(pivot.step - 1)
+        .map_err(|_| format!("pivot step {} exceeds addressable range", pivot.step))?;
+
+    let p_sched = Schedule::read_from_file(&p_dir.join("schedule.bin"))
+        .map_err(|e| format!("stored passTwin schedule.bin unreadable: {e:#}"))?;
+    let f_sched = Schedule::read_from_file(&f_dir.join("schedule.bin"))
+        .map_err(|e| format!("stored failTwin schedule.bin unreadable: {e:#}"))?;
+
+    if p_sched.steps.len() <= idx {
+        return Err(format!(
+            "stored passTwin schedule has {} step(s), shorter than pivot step {}",
+            p_sched.steps.len(),
+            pivot.step
+        ));
+    }
+    if f_sched.steps.len() <= idx {
+        return Err(format!(
+            "stored failTwin schedule has {} step(s), shorter than pivot step {}",
+            f_sched.steps.len(),
+            pivot.step
+        ));
+    }
+    if p_sched.steps[idx].thread_id != pass_tid {
+        return Err(format!(
+            "stored passTwin schedule chose T{} at step {}, contradicting pivot passTid T{}",
+            p_sched.steps[idx].thread_id, pivot.step, pass_tid
+        ));
+    }
+    if f_sched.steps[idx].thread_id != fail_tid {
+        return Err(format!(
+            "stored failTwin schedule chose T{} at step {}, contradicting pivot failTid T{}",
+            f_sched.steps[idx].thread_id, pivot.step, fail_tid
+        ));
+    }
+    if p_sched.steps[..idx] != f_sched.steps[..idx] {
+        return Err(format!(
+            "stored twin schedules have mismatching pre-pivot prefixes before step {}",
+            pivot.step
+        ));
+    }
+
+    let p_receipt = crate::evidence::read_decision_receipt(p_dir, pivot.step)
+        .map_err(|e| format!("stored passTwin decision receipt unreadable: {e:#}"))?
+        .ok_or_else(|| {
+            format!(
+                "stored passTwin has no decision receipt at pivot step {}",
+                pivot.step
+            )
+        })?;
+    let f_receipt = crate::evidence::read_decision_receipt(f_dir, pivot.step)
+        .map_err(|e| format!("stored failTwin decision receipt unreadable: {e:#}"))?
+        .ok_or_else(|| {
+            format!(
+                "stored failTwin has no decision receipt at pivot step {}",
+                pivot.step
+            )
+        })?;
+    if p_receipt.observed_tid != pass_tid {
+        return Err(format!(
+            "passTwin decision receipt observed T{} at step {}, expected T{}",
+            p_receipt.observed_tid, pivot.step, pass_tid
+        ));
+    }
+    if f_receipt.observed_tid != fail_tid {
+        return Err(format!(
+            "failTwin decision receipt observed T{} at step {}, expected T{}",
+            f_receipt.observed_tid, pivot.step, fail_tid
+        ));
+    }
+    if p_receipt.prefix_digest != f_receipt.prefix_digest {
+        return Err(format!(
+            "stored twin decision receipts disagree on pre-pivot prefix before step {}",
+            pivot.step
+        ));
+    }
+    Ok(())
+}
+
 /// A fresh run of the current code failed with the proof's fingerprint. Try to establish a fresh
 /// single-switch witness on it; never hand back the input proof's twins as re-verified.
 fn still_failing_result(
@@ -7704,12 +7918,15 @@ fn still_failing_result(
     if fresh.verdict == ProofVerdict::ProvenCausal {
         let mut out = fresh;
         out.probes_executed += probes;
+        merge_outcome_breakdown(&mut out.outcome_breakdown, &bd);
         out.explanation = format!(
             "Not fixed: the failure still reproduces on the current code (fresh run '{}', {fingerprint}) and a fresh single-switch witness was established. {}",
             fail_rec.run_id, out.explanation
         );
         return Ok(out);
     }
+    let mut combined_bd = bd;
+    merge_outcome_breakdown(&mut combined_bd, &fresh.outcome_breakdown);
     let mut out = inconclusive_verification(
         proof,
         "still_failing",
@@ -7718,7 +7935,7 @@ fn still_failing_result(
             fail_rec.run_id, fresh.cause_kind, fresh.explanation
         ),
         probes + fresh.probes_executed,
-        bd,
+        combined_bd,
     );
     out.fail_twin = Some(TwinRunSummary::from_record(fail_rec));
     out.pass_twin = None;
@@ -7739,6 +7956,10 @@ fn verify_schedule_proof(
         .as_ref()
         .context("schedule proof missing pivot")?;
     let mut probes = 0usize;
+    let mut bd = OutcomeBreakdown::default();
+    let mut transient: Vec<String> = Vec::new();
+    let reference = proof_failure_fingerprint(proof);
+    let reference_text = describe_reference_fingerprint(reference.as_ref());
 
     let proof_launch_policy = {
         let mut p = proof
@@ -7778,8 +7999,9 @@ fn verify_schedule_proof(
         };
 
     // A. Exact path: the stored twins are the proof's twins (eligible, matching status, non-empty
-    // event hash, failure fingerprint, AND matching replayConfig metadata) and both still replay
-    // identically under reconstructed policy.
+    // event hash, failure fingerprint, AND matching replayConfig metadata), their stored schedules and
+    // decision receipts agree with the claimed pivot, and both still replay identically under
+    // reconstructed policy.
     if let (Some(pt), Some(ft)) = (&proof.pass_twin, &proof.fail_twin) {
         if let (Ok((p_rec, p_dir)), Ok((f_rec, f_dir))) = (
             store.read_run_record(&pt.run_id),
@@ -7794,6 +8016,15 @@ fn verify_schedule_proof(
                 && p_dir.join("schedule.bin").is_file()
                 && f_dir.join("schedule.bin").is_file()
             {
+                if let Err(reason) = validate_exact_replay_pivot_evidence(pivot, &p_dir, &f_dir) {
+                    return Ok(inconclusive_verification(
+                        proof,
+                        "inconsistent_pivot_evidence",
+                        format!("Schedule verification is inconclusive: {reason}."),
+                        probes,
+                        bd,
+                    ));
+                }
                 let mut prove_cfg = ProveConfig::default();
                 prove_cfg.template_req = template_req.cloned();
                 let mut p_req =
@@ -7823,13 +8054,81 @@ fn verify_schedule_proof(
                         "verification_policy_unreconstructible",
                         format!("Schedule verification is inconclusive: {err}."),
                         probes,
-                        OutcomeBreakdown::default(),
+                        bd,
                     ));
                 }
-                let p_ok = replay_run_and_verify(store, adapter, &p_rec, &p_req, &mut probes, None)?;
-                let f_ok = p_ok
-                    && replay_run_and_verify(store, adapter, &f_rec, &f_req, &mut probes, None)?;
-                if p_ok && f_ok {
+                let p_res = replay_run_and_verify_detailed(
+                    store,
+                    adapter,
+                    &p_rec,
+                    &p_req,
+                    &mut probes,
+                    None,
+                    &mut bd,
+                    false,
+                )?;
+                if let Some(ref p_replay_rec) = p_res.record {
+                    match classify_fresh_run(p_replay_rec, reference.as_ref()) {
+                        FreshRunClass::MatchingFailure => {
+                            return still_failing_result(
+                                store,
+                                adapter,
+                                proof,
+                                p_replay_rec,
+                                None,
+                                probes,
+                                bd,
+                                Some(&f_req),
+                            );
+                        }
+                        FreshRunClass::OtherFailure => {
+                            return Ok(inconclusive_verification(
+                                proof,
+                                "verification_unexpected_failure",
+                                format!(
+                                    "Pass-twin replay during verification failed unexpectedly ({reference_text}): {}. Nothing about the fix can be concluded; inspect that run.",
+                                    describe_fresh_run(p_replay_rec)
+                                ),
+                                probes,
+                                bd,
+                            ));
+                        }
+                        FreshRunClass::Unexpected
+                            if p_replay_rec.status != RunStatus::Divergence =>
+                        {
+                            return Ok(inconclusive_verification(
+                                proof,
+                                "verification_unexpected_failure",
+                                format!(
+                                    "Pass-twin replay during verification produced an unexpected outcome ({reference_text}): {}. Nothing about the fix can be concluded; inspect that run.",
+                                    describe_fresh_run(p_replay_rec)
+                                ),
+                                probes,
+                                bd,
+                            ));
+                        }
+                        FreshRunClass::Pass | FreshRunClass::Unexpected => {}
+                    }
+                }
+
+                let f_res = replay_run_and_verify_detailed(
+                    store,
+                    adapter,
+                    &f_rec,
+                    &f_req,
+                    &mut probes,
+                    None,
+                    &mut bd,
+                    false,
+                )?;
+                if p_res.equivalent && f_res.equivalent {
+                    if let Some(ref rec) = p_res.record {
+                        transient.push(rec.run_id.clone());
+                    }
+                    if let Some(ref rec) = f_res.record {
+                        transient.push(rec.run_id.clone());
+                    }
+                    delete_transient_runs(store, &transient);
                     let mut out = proof.clone();
                     out.verdict = ProofVerdict::ProvenCausal;
                     out.cause_kind = "single_schedule_switch".to_string();
@@ -7838,29 +8137,81 @@ fn verify_schedule_proof(
                     out.verification.pass_replayed_identical = true;
                     out.verification.fail_replayed_identical = true;
                     out.probes_executed = probes;
-                    out.outcome_breakdown = OutcomeBreakdown::default();
+                    out.outcome_breakdown = bd;
                     out.explanation = format!(
                         "Not fixed: both twins recorded in the proof ('{}' and '{}') replayed bit-identically on the current code (same status and event hash), so the code under test is unchanged and the bug is still present. Pivot: at step {} scheduling {} instead of {} turns {} into PASS.",
                         pt.run_id, ft.run_id, pivot.step, pivot.pass_tid, pivot.fail_tid, ft.status
                     );
                     return Ok(out);
                 }
+
+                if let Some(ref p_replay_rec) = p_res.record {
+                    transient.push(p_replay_rec.run_id.clone());
+                }
+                if let Some(ref f_replay_rec) = f_res.record {
+                    match classify_fresh_run(f_replay_rec, reference.as_ref()) {
+                        FreshRunClass::MatchingFailure => {
+                            delete_transient_runs(store, &transient);
+                            return still_failing_result(
+                                store,
+                                adapter,
+                                proof,
+                                f_replay_rec,
+                                None,
+                                probes,
+                                bd,
+                                Some(&f_req),
+                            );
+                        }
+                        FreshRunClass::OtherFailure => {
+                            delete_transient_runs(store, &transient);
+                            return Ok(inconclusive_verification(
+                                proof,
+                                "verification_unexpected_failure",
+                                format!(
+                                    "Fail-twin replay during verification failed with a different failure ({reference_text}): {}. Nothing about the fix can be concluded; inspect that run.",
+                                    describe_fresh_run(f_replay_rec)
+                                ),
+                                probes,
+                                bd,
+                            ));
+                        }
+                        FreshRunClass::Unexpected
+                            if f_replay_rec.status != RunStatus::Divergence =>
+                        {
+                            delete_transient_runs(store, &transient);
+                            return Ok(inconclusive_verification(
+                                proof,
+                                "verification_unexpected_failure",
+                                format!(
+                                    "Fail-twin replay during verification produced an unexpected outcome ({reference_text}): {}. Nothing about the fix can be concluded; inspect that run.",
+                                    describe_fresh_run(f_replay_rec)
+                                ),
+                                probes,
+                                bd,
+                            ));
+                        }
+                        FreshRunClass::Pass | FreshRunClass::Unexpected => {
+                            transient.push(f_replay_rec.run_id.clone());
+                        }
+                    }
+                }
             }
         }
     }
 
     // B. Fresh campaign on the current code.
-    let reference = proof_failure_fingerprint(proof);
     let mut base_req = match fallback_request_for_proof_with_template(Some(store), proof, template_req)
     {
         Ok(req) => req,
         Err(err) => {
+            delete_transient_runs(store, &transient);
             return Ok(inconclusive_verification(
                 proof,
                 "verification_policy_unreconstructible",
                 format!("Schedule verification is inconclusive: {err}."),
                 probes,
-                OutcomeBreakdown::default(),
+                bd,
             ));
         }
     };
@@ -7872,8 +8223,6 @@ fn verify_schedule_proof(
     base_req.forced_tid = None;
     base_req.record_branch_points = true;
 
-    let mut bd = OutcomeBreakdown::default();
-    let mut transient: Vec<String> = Vec::new();
     let mut fresh_runs = 0usize;
     let mut runs_reaching = 0usize;
     let mut anchors_exercised = 0usize;
@@ -8249,8 +8598,15 @@ fn verify_deterministic_proof(
             }
             FreshRunClass::MatchingFailure if offset == 0 => {
                 delete_transient_runs(store, &transient);
-                let replayed =
-                    replay_run_and_verify(store, adapter, &rec, &run_req, &mut probes, None)?;
+                let replayed = replay_run_and_verify_counted(
+                    store,
+                    adapter,
+                    &rec,
+                    &run_req,
+                    &mut probes,
+                    None,
+                    &mut bd,
+                )?;
                 let certificate = if replayed { certify(&rec.run_id) } else { Err(String::new()) };
                 let proven = replayed && certificate.is_ok();
                 let mut out = proof.clone();
@@ -9211,7 +9567,6 @@ impl<'a, 'f> BuildVerifyRunner<'a, 'f> {
                 ..
             } => {
                 validate_real_gradle_project_dir(project_dir)?;
-                crate::bisect_tasks::clean_all_gradle_build_dirs(project_dir)?;
                 let (ev, eff_cc) = execute_gradle_with_task_control_options_with_cc(
                     project_dir,
                     gradlew,
@@ -9567,6 +9922,11 @@ fn verify_build_deterministic_proof(
                 "Both witness task orders ([{}] and [{}]) now PASS with expected outputs present; the deterministic build failure is fixed.",
                 evidence.fail_order.join(", "),
                 evidence.second_fail_order.join(", ")
+            );
+        } else {
+            out.explanation = format!(
+                "Witness task order [{}] now PASSES with expected outputs present; the deterministic build failure is fixed.",
+                evidence.fail_order.join(", ")
             );
         }
         return Ok(out);
@@ -11075,7 +11435,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
                 &self,
                 _req: &RunRequest,
                 _run_dir: &Path,
-                _config_path: &Path,
+                config_path: &Path,
             ) -> Result<WorkerCommand> {
                 panic!("WorkerAdapter should not be invoked for HarnessError");
             }
@@ -11101,7 +11461,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
                 &self,
                 _req: &RunRequest,
                 _run_dir: &Path,
-                _config_path: &Path,
+                config_path: &Path,
             ) -> Result<WorkerCommand> {
                 panic!("WorkerAdapter should not be invoked for non-provable outcome");
             }
@@ -11197,7 +11557,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
                 &self,
                 _req: &RunRequest,
                 _run_dir: &Path,
-                _config_path: &Path,
+                config_path: &Path,
             ) -> Result<WorkerCommand> {
                 let script = r#"
 cfg="$REWIND_CONFIG"
@@ -11305,7 +11665,7 @@ fi
                 &self,
                 _req: &RunRequest,
                 _run_dir: &Path,
-                _config_path: &Path,
+                config_path: &Path,
             ) -> Result<WorkerCommand> {
                 let script = r#"
 cfg="$REWIND_CONFIG"
@@ -11414,7 +11774,7 @@ fi
                 &self,
                 _req: &RunRequest,
                 _run_dir: &Path,
-                _config_path: &Path,
+                config_path: &Path,
             ) -> Result<WorkerCommand> {
                 let script = r#"
 cfg="$REWIND_CONFIG"
@@ -12320,7 +12680,7 @@ exit 0
                 &self,
                 _req: &RunRequest,
                 _run_dir: &Path,
-                _config_path: &Path,
+                config_path: &Path,
             ) -> Result<WorkerCommand> {
                 panic!("adapter should not be invoked for blocker/incomplete runs");
             }
@@ -15002,7 +15362,7 @@ exit 0
                 &self,
                 _req: &RunRequest,
                 _run_dir: &Path,
-                _config_path: &Path,
+                config_path: &Path,
             ) -> Result<WorkerCommand> {
                 panic!("adapter must not run when execution policy cannot be reconstructed");
             }
@@ -15275,7 +15635,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
                 &self,
                 _req: &RunRequest,
                 _run_dir: &Path,
-                _config_path: &Path,
+                config_path: &Path,
             ) -> Result<WorkerCommand> {
                 panic!("adapter must not run on invalid/no-op factor contrast");
             }
@@ -15995,5 +16355,370 @@ exit 0
         assert!(proj.join("build/build.gradle.kts").is_file());
         assert!(proj.join("build/settings.gradle.kts").is_file());
         assert!(proj.join("build/src/main/kotlin/Keep.kt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_proof_file_does_not_clobber_predictable_tmp_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("victim.txt");
+        fs::write(&target, "DO NOT OVERWRITE").unwrap();
+
+        let proof_path = dir.path().join("out.json");
+        let predictable_tmp = proof_path.with_extension("json.tmp");
+        symlink(&target, &predictable_tmp).unwrap();
+
+        let proof = CausalProof {
+            schema_version: PROOF_SCHEMA_VERSION.to_string(),
+            verdict: ProofVerdict::Fixed,
+            cause_kind: "atomic_write".to_string(),
+            common_prefix_steps: 0,
+            minimal_diff_size: 0,
+            pivot: None,
+            flipped_order: None,
+            minimal_events_diff: Vec::new(),
+            pass_twin: None,
+            fail_twin: None,
+            necessity_proven: false,
+            sufficiency_proven: false,
+            verification: ProofVerification::default(),
+            explanation: "atomic write test".to_string(),
+            original_run_id: None,
+            target: Some("test_target".to_string()),
+            seed: None,
+            factor: None,
+            build_evidence: None,
+            probes_executed: 0,
+            outcome_breakdown: OutcomeBreakdown::default(),
+            snapshot_stats: None,
+            replay_target: None,
+            replay_config: None,
+            signature_matched: None,
+        };
+        proof.write_proof_file(&proof_path).unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "DO NOT OVERWRITE");
+        let loaded = CausalProof::read_proof_file(&proof_path).unwrap();
+        assert_eq!(loaded.explanation, "atomic write test");
+    }
+
+    #[test]
+    fn verify_schedule_proof_preserves_reproduced_twin_replay_failure_and_counts_replay_probes() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(1, "T0", EventKind::ThreadCreate, "thread.start", "race.py:5", "T1"),
+            make_event(2, "T0", EventKind::Step, "prep", "race.py:8", ""),
+            make_event(3, "T0", EventKind::MemRead, "read", "race.py:12", "shared_x"),
+            make_event(4, "T1", EventKind::MemWrite, "write", "race.py:21", "shared_x"),
+        ];
+        let sched = Schedule::new(
+            7,
+            vec![
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+            ],
+        );
+        let fail_dir =
+            write_mock_run(&store, "orig_twin", RunStatus::Fail, 4, &events, Some(&sched), Some(true));
+        let bp_file = BranchPointsFile {
+            total_branch_points: Some(1),
+            truncated: Some(false),
+            schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
+            points: vec![BranchPoint {
+                step: 3,
+                chosen_tid: 0,
+                alternatives: vec![1],
+                loc: "race.py:12".into(),
+                op: "read".into(),
+            }],
+        };
+        fs::write(
+            fail_dir.join("branch_points.json"),
+            serde_json::to_string_pretty(&bp_file).unwrap(),
+        )
+        .unwrap();
+
+        let bug_fixed = Arc::new(AtomicBool::new(false));
+        let initial_adapter = ScheduleMockAdapter {
+            bug_fixed: bug_fixed.clone(),
+            pivot_step: 3,
+        };
+        let proof = prove_schedule_causation(
+            &store,
+            &initial_adapter,
+            "orig_twin",
+            &ProveConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenCausal);
+
+        // 1. Exact replay PROVEN_CAUSAL shortcut records both replay attempts in outcome_breakdown.
+        let unchanged = verify_proof(Some(&store), Some(&initial_adapter), &proof, None).unwrap();
+        assert_eq!(unchanged.verdict, ProofVerdict::ProvenCausal);
+        assert_eq!(unchanged.probes_executed, 2);
+        assert_eq!(unchanged.outcome_breakdown.target_pass, 1);
+        assert_eq!(unchanged.outcome_breakdown.target_failure, 1);
+
+        // 2. When passTwin replay reproduces the matching failure while fresh Check runs would pass
+        //    (e.g. bug only manifests on the twin's replay schedule), verify_schedule_proof MUST NOT
+        //    discard the reproduced failure or return FIXED, and must preserve the failing replay run!
+        struct TwinReplayFailsFreshPassesAdapter;
+        impl WorkerAdapter for TwinReplayFailsFreshPassesAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+mode = cfg["mode"]
+if mode == "replay":
+    with open(cfg["parentEventsPath"], "r") as pf:
+        lines = [json.loads(line) for line in pf if line.strip()]
+    is_fail_twin = any(ev.get("detail") == "wrong" for ev in lines)
+    with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+        for ev in lines:
+            out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+    if is_fail_twin:
+        # Reproduce matching failure cleanly without divergence while fresh unforced runs would pass!
+        tids = [0, 0, 0, 1]
+        res = {"status": "fail", "exitCode": 1, "steps": 4, "virtualTimeNs": 4000,
+               "failure": {"kind": "assertion", "message": "race lost", "step": 4}}
+    else:
+        # passTwin fails on replay (or diverges), so exact-replay shortcut cannot apply.
+        tids = [0, 0, 1, 0]
+        res = {"status": "fail", "exitCode": 1, "steps": 4, "virtualTimeNs": 4000,
+               "failure": {"kind": "assertion", "message": "race lost", "step": 4}}
+else:
+    events = [
+        {"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": "seed=7"},
+        {"step": 1, "t": 1000, "tid": "T0", "kind": "THREAD_CREATE", "op": "thread.start", "loc": "race.py:5", "res": "T1", "detail": ""},
+        {"step": 2, "t": 2000, "tid": "T0", "kind": "STEP", "op": "prep", "loc": "race.py:8", "res": "", "detail": ""},
+        {"step": 3, "t": 3000, "tid": "T0", "kind": "MEM_READ", "op": "read", "loc": "race.py:12", "res": "shared_x", "detail": "ok"},
+        {"step": 4, "t": 4000, "tid": "T1", "kind": "MEM_WRITE", "op": "write", "loc": "race.py:21", "res": "shared_x", "detail": "ok"},
+    ]
+    with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+        for ev in events:
+            out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+    tids = [0, 0, 0, 1]
+    res = {"status": "pass", "exitCode": 0, "steps": 4, "virtualTimeNs": 4000}
+data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little")
+for tid in tids:
+    data += bytes([tid, 0])
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(data)
+if cfg.get("recordBranchPoints") or res["status"] != "pass":
+    with open(os.path.join(run_dir, "branch_points.json"), "w") as out:
+        json.dump({"schemaVersion": "rewind-branch-points/v1", "totalBranchPoints": 1, "truncated": False,
+                   "branchPoints": [{"step": 3, "chosenTid": tids[2], "alternatives": [1 - tids[2]], "loc": "race.py:8", "op": "prep"}]}, out)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec!["-c".to_string(), script.to_string(), config_path.to_string_lossy().into_owned()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let runs_before = store.list_runs(None, None, 0).unwrap().len();
+        let reproduced_out =
+            verify_proof(Some(&store), Some(&TwinReplayFailsFreshPassesAdapter), &proof, None)
+                .unwrap();
+        assert_ne!(
+            reproduced_out.verdict,
+            ProofVerdict::Fixed,
+            "reproduced twin replay failure must NEVER become FIXED: {reproduced_out:?}"
+        );
+        let preserved_fail = reproduced_out.fail_twin.as_ref().unwrap();
+        assert!(
+            store.read_run_record(&preserved_fail.run_id).is_ok(),
+            "reproduced failing replay record {} must be preserved in store",
+            preserved_fail.run_id
+        );
+        assert!(
+            store.list_runs(None, None, 0).unwrap().len() > runs_before,
+            "expected preserved failing replay run in store"
+        );
+        assert!(reproduced_out.outcome_breakdown.target_failure >= 1);
+
+        // 3. After genuine fix, verification returns FIXED and outcome_breakdown includes the Section A
+        //    replay attempts as well as Section B runs.
+        bug_fixed.store(true, Ordering::Relaxed);
+        let fixed_out = verify_proof(Some(&store), Some(&initial_adapter), &proof, None).unwrap();
+        assert_eq!(fixed_out.verdict, ProofVerdict::Fixed);
+        assert_eq!(fixed_out.outcome_breakdown.total_runs(), fixed_out.probes_executed);
+        assert!(
+            fixed_out.outcome_breakdown.instrumentation_abort >= 1,
+            "Section A diverging fail-twin replay must be recorded in outcome_breakdown: {:?}",
+            fixed_out.outcome_breakdown
+        );
+    }
+
+    #[test]
+    fn verify_schedule_proof_rejects_inconsistent_exact_replay_pivot_evidence() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(1, "T0", EventKind::ThreadCreate, "thread.start", "race.py:5", "T1"),
+            make_event(2, "T0", EventKind::Step, "prep", "race.py:8", ""),
+            make_event(3, "T0", EventKind::MemRead, "read", "race.py:12", "shared_x"),
+            make_event(4, "T1", EventKind::MemWrite, "write", "race.py:21", "shared_x"),
+        ];
+        let sched = Schedule::new(
+            7,
+            vec![
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+            ],
+        );
+        let fail_dir = write_mock_run(
+            &store,
+            "orig_piv",
+            RunStatus::Fail,
+            4,
+            &events,
+            Some(&sched),
+            Some(true),
+        );
+        let bp_file = BranchPointsFile {
+            total_branch_points: Some(1),
+            truncated: Some(false),
+            schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
+            points: vec![BranchPoint {
+                step: 3,
+                chosen_tid: 0,
+                alternatives: vec![1],
+                loc: "race.py:12".into(),
+                op: "read".into(),
+            }],
+        };
+        fs::write(
+            fail_dir.join("branch_points.json"),
+            serde_json::to_string_pretty(&bp_file).unwrap(),
+        )
+        .unwrap();
+
+        let adapter = ScheduleMockAdapter {
+            bug_fixed: Arc::new(AtomicBool::new(false)),
+            pivot_step: 3,
+        };
+        let proof =
+            prove_schedule_causation(&store, &adapter, "orig_piv", &ProveConfig::default())
+                .unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenCausal);
+
+        // Case A: claimed pivot TIDs swapped / don't match stored schedule & receipts.
+        let mut wrong_tid = proof.clone();
+        wrong_tid.pivot.as_mut().unwrap().pass_tid = "T0".to_string();
+        let out_wrong_tid = verify_proof(Some(&store), Some(&adapter), &wrong_tid, None).unwrap();
+        assert_eq!(out_wrong_tid.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(out_wrong_tid.cause_kind, "inconsistent_pivot_evidence");
+
+        // Case B: pivot.step == 0 (invalid) or out of stored schedule bounds.
+        let mut step_zero = proof.clone();
+        step_zero.pivot.as_mut().unwrap().step = 0;
+        let out_step_zero = verify_proof(Some(&store), Some(&adapter), &step_zero, None).unwrap();
+        assert_eq!(out_step_zero.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(out_step_zero.cause_kind, "inconsistent_pivot_evidence");
+
+        // Case C: stored passTwin pre-pivot schedule prefix differs from failTwin before pivot step.
+        let pass_dir = store.root().join(&proof.pass_twin.as_ref().unwrap().run_id);
+        let altered_pass_sched = Schedule::new(
+            7,
+            vec![
+                ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+            ],
+        );
+        altered_pass_sched
+            .write_to_file(&pass_dir.join("schedule.bin"))
+            .unwrap();
+        let out_prefix = verify_proof(Some(&store), Some(&adapter), &proof, None).unwrap();
+        assert_eq!(out_prefix.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(out_prefix.cause_kind, "inconsistent_pivot_evidence");
+    }
+
+    #[test]
+    fn verify_build_deterministic_proof_single_witness_updates_fixed_explanation() {
+        let proof = CausalProof {
+            schema_version: PROOF_SCHEMA_VERSION.to_string(),
+            verdict: ProofVerdict::ProvenDeterministic,
+            cause_kind: "deterministic_build_failure".to_string(),
+            common_prefix_steps: 0,
+            minimal_diff_size: 0,
+            pivot: None,
+            flipped_order: None,
+            minimal_events_diff: Vec::new(),
+            pass_twin: None,
+            fail_twin: None,
+            necessity_proven: true,
+            sufficiency_proven: true,
+            verification: ProofVerification::default(),
+            explanation: "Old stale failure explanation: Task :compileJava FAILED".to_string(),
+            original_run_id: None,
+            target: Some(":test".to_string()),
+            seed: None,
+            factor: None,
+            build_evidence: Some(BuildCausalEvidence {
+                project_dir: ".".to_string(),
+                tasks: vec![":a".to_string(), ":b".to_string()],
+                swapped_pair: (String::new(), String::new()),
+                pass_order: Vec::new(),
+                fail_order: vec![":a".to_string(), ":b".to_string()],
+                second_fail_order: Vec::new(),
+                pass_output_hashes: BTreeMap::new(),
+                fail_output_hashes: BTreeMap::new(),
+                divergent_output_paths: Vec::new(),
+                kotlin_fix: String::new(),
+                groovy_fix: String::new(),
+                inputs_fix: String::new(),
+                failure_excerpt: Some("Task :a FAILED".to_string()),
+                configuration_cache_enabled: None,
+                ..Default::default()
+            }),
+            probes_executed: 1,
+            outcome_breakdown: OutcomeBreakdown::default(),
+            snapshot_stats: None,
+            replay_target: None,
+            replay_config: None,
+            signature_matched: None,
+        };
+        let mut passing_eval = |_order: &[String]| {
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: BTreeMap::new(),
+                excerpt: String::new(),
+            })
+        };
+        let verified = verify_proof(None, None, &proof, Some(&mut passing_eval)).unwrap();
+        assert_eq!(verified.verdict, ProofVerdict::Fixed);
+        assert!(
+            !verified.explanation.contains("Old stale failure explanation"),
+            "stale explanation must be updated on FIXED single-witness proof: {}",
+            verified.explanation
+        );
+        assert!(
+            verified.explanation.contains("now PASSES"),
+            "{}",
+            verified.explanation
+        );
     }
 }

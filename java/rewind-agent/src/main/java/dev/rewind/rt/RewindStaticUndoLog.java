@@ -9,7 +9,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -82,6 +84,7 @@ public final class RewindStaticUndoLog {
 
     private static final ThreadLocal<ArrayList<Class<?>>> ACTIVE_CLINITS =
             new ThreadLocal<>();
+    private static final Map<Class<?>, Boolean> INITIALIZED_CLASSES = new WeakHashMap<>();
 
     private static volatile SlotEntry[] slots = new SlotEntry[256];
     private static int slotCount = 0;
@@ -377,6 +380,9 @@ public final class RewindStaticUndoLog {
         if (owner == null) {
             return;
         }
+        synchronized (LOG_LOCK) {
+            INITIALIZED_CLASSES.put(owner, Boolean.TRUE);
+        }
         ArrayList<Class<?>> stack = ACTIVE_CLINITS.get();
         if (stack == null) {
             return;
@@ -414,7 +420,20 @@ public final class RewindStaticUndoLog {
         return stack.get(stack.size() - 1);
     }
 
-    public static void onBeforeReflectivePutStatic(Field field) {
+    public static void onBeforeStaticSetterMethodHandle(Class<?> refc, String fieldName) {
+        if (!ACTIVE || refc == null || fieldName == null) {
+            return;
+        }
+        Field declared = RewindScheduler.findDeclaringField(refc, fieldName, null);
+        Class<?> ownerCls = declared != null ? declared.getDeclaringClass() : refc;
+        String ownerInternal = ownerCls.getName().replace('.', '/');
+        if (RewindVarHandles.isStaticUndoSkippedOwner(ownerInternal)) {
+            return;
+        }
+        requireRetire("methodhandle_static_setter:" + ownerInternal + "." + fieldName);
+    }
+
+    public static void onBeforeStaticSetterMethodHandle(Field field) {
         if (!ACTIVE || field == null || !Modifier.isStatic(field.getModifiers())) {
             return;
         }
@@ -426,11 +445,86 @@ public final class RewindStaticUndoLog {
         if (RewindVarHandles.isStaticUndoSkippedOwner(ownerInternal)) {
             return;
         }
+        requireRetire("methodhandle_unreflect_static_setter:" + ownerInternal + "." + field.getName());
+    }
+
+    public static void onBeforeReflectivePutStatic(Field field) {
+        if (onBeforeReflectivePutStaticOrDefer(field)) {
+            requireRetireForReflectiveField(field);
+        }
+    }
+
+    /**
+     * Prepares static-undo bookkeeping before a reflective {@code Field.set*} write without
+     * forcing {@code <clinit>} before the caller-sensitive access check runs.
+     *
+     * @return {@code true} if the declaring class is not yet known to be initialized and
+     * accessibility could not be safely established without changing {@code IllegalAccessException}
+     * semantics (in which case the caller should retire the loader if the write succeeds).
+     */
+    public static boolean onBeforeReflectivePutStaticOrDefer(Field field) {
+        if (!ACTIVE || field == null || !Modifier.isStatic(field.getModifiers())) {
+            return false;
+        }
+        Class<?> declaring = field.getDeclaringClass();
+        if (declaring == null) {
+            return false;
+        }
+        String ownerInternal = declaring.getName().replace('.', '/');
+        if (RewindVarHandles.isStaticUndoSkippedOwner(ownerInternal)) {
+            return false;
+        }
+        if (currentActiveClinit() == declaring) {
+            return false;
+        }
+        if (!isClassKnownInitialized(declaring) && !isSafelyAccessibleWithoutCallerCheck(field, declaring)) {
+            return true;
+        }
         String fieldName = field.getName();
         String descriptor = RewindVarHandles.fieldDescriptor(field.getType());
         int access = field.getModifiers() | (field.isSynthetic() ? ACCESS_SYNTHETIC : 0);
         int slotId = registerStaticField(ownerInternal, fieldName, descriptor, access, declaring.isEnum());
         onBeforePutStatic(declaring, slotId);
+        return false;
+    }
+
+    public static void requireRetireForReflectiveField(Field field) {
+        if (!ACTIVE || field == null || !Modifier.isStatic(field.getModifiers())) {
+            return;
+        }
+        Class<?> declaring = field.getDeclaringClass();
+        if (declaring == null) {
+            return;
+        }
+        String ownerInternal = declaring.getName().replace('.', '/');
+        if (RewindVarHandles.isStaticUndoSkippedOwner(ownerInternal)) {
+            return;
+        }
+        requireRetire("reflective_putstatic_uninitialized:" + ownerInternal + "." + field.getName());
+    }
+
+    private static boolean isClassKnownInitialized(Class<?> cls) {
+        synchronized (LOG_LOCK) {
+            return INITIALIZED_CLASSES.containsKey(cls);
+        }
+    }
+
+    private static boolean isSafelyAccessibleWithoutCallerCheck(Field field, Class<?> declaring) {
+        if (Modifier.isFinal(field.getModifiers())) {
+            return false;
+        }
+        if (field.isAccessible()) {
+            return true;
+        }
+        if (!Modifier.isPublic(field.getModifiers())) {
+            return false;
+        }
+        for (Class<?> enc = declaring; enc != null; enc = enc.getDeclaringClass()) {
+            if (!Modifier.isPublic(enc.getModifiers())) {
+                return false;
+            }
+        }
+        return RewindJava9Support.isPackageUnconditionallyExported(declaring);
     }
 
     public static void onBeforePutStatic(Class<?> ownerClass, int slotId) {
@@ -513,6 +607,9 @@ public final class RewindStaticUndoLog {
     private static void ensureOwnerClassInitialized(Class<?> ownerClass) {
         try {
             Class.forName(ownerClass.getName(), true, ownerClass.getClassLoader());
+            synchronized (LOG_LOCK) {
+                INITIALIZED_CLASSES.put(ownerClass, Boolean.TRUE);
+            }
         } catch (ExceptionInInitializerError err) {
             requireRetire("clinit_failed:" + ownerClass.getName());
             throw err;
@@ -584,6 +681,7 @@ public final class RewindStaticUndoLog {
                 }
                 entry.recordedEpoch = ep;
                 entry.recordedOwnerClass = actualOwner;
+                INITIALIZED_CLASSES.put(actualOwner, Boolean.TRUE);
                 if (dirtyCount >= dirtySlots.length) {
                     dirtySlots = Arrays.copyOf(dirtySlots, dirtySlots.length * 2);
                 }
@@ -912,10 +1010,17 @@ public final class RewindStaticUndoLog {
         }
     }
 
-    /** The caller retires the loader: drop every cached reflective handle so the slot table does not pin it. */
-    private static void retireGenerationLocked(String reason) {
-        retireReason = reason;
-        retiredGenerations++;
+    /**
+     * Clears cached reflective {@link Field} and {@link Class} references across all static-undo slots
+     * (and initialization state) while preserving numeric slot IDs so a retired/discarded loader is never pinned.
+     */
+    public static void clearReflectiveCache() {
+        synchronized (LOG_LOCK) {
+            clearReflectiveCacheLocked();
+        }
+    }
+
+    private static void clearReflectiveCacheLocked() {
         SlotEntry[] arr = slots;
         int count = slotCount;
         for (int i = 0; i < count; i++) {
@@ -927,6 +1032,14 @@ public final class RewindStaticUndoLog {
                 entry.recordedOwnerClass = null;
             }
         }
+        INITIALIZED_CLASSES.clear();
+    }
+
+    /** The caller retires the loader: drop every cached reflective handle so the slot table does not pin it. */
+    private static void retireGenerationLocked(String reason) {
+        retireReason = reason;
+        retiredGenerations++;
+        clearReflectiveCacheLocked();
         if (!retireNoticePrinted) {
             retireNoticePrinted = true;
             try {
@@ -991,6 +1104,7 @@ public final class RewindStaticUndoLog {
             dirtySlots = new UndoRecord[128];
             SLOT_BY_KEY.clear();
             UNSAFE_CLASSES.clear();
+            INITIALIZED_CLASSES.clear();
             ACTIVE_CLINITS.remove();
         }
     }

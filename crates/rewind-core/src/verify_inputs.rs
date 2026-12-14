@@ -2138,6 +2138,16 @@ impl PendingTraceEvent {
     }
 }
 
+fn is_rewind_trace_pid_bin_name(name: &str) -> bool {
+    name.strip_prefix("rewind-trace.")
+        .and_then(|rest| rest.strip_suffix(".bin"))
+        .is_some_and(|pid_str| {
+            !pid_str.is_empty()
+                && pid_str.bytes().all(|b| b.is_ascii_digit())
+                && pid_str.parse::<u32>().is_ok()
+        })
+}
+
 /// Reader for `RWTR0001` binary trace files and POSIX SHM ring buffers.
 pub struct TraceRingReader;
 
@@ -2336,13 +2346,17 @@ impl TraceRingReader {
             {
                 let entry = entry?;
                 let path = entry.path();
-                if path.is_file() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if path.is_file() || (is_rewind_trace_pid_bin_name(&name) && !path.is_dir()) {
                     entries.push((name, path));
                 }
             }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
-            for (_, path) in entries {
+            for (name, path) in entries {
+                if is_rewind_trace_pid_bin_name(&name) {
+                    all_events.extend(Self::read_file(&path)?);
+                    continue;
+                }
                 let Ok(mut f) = fs::File::open(&path) else {
                     continue;
                 };
@@ -2380,8 +2394,10 @@ impl TraceRingReader {
                     }
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if let Some(suffix) = name.strip_prefix(&prefix) {
-                        if let Ok(pid) = suffix.parse::<u32>() {
-                            siblings.push((pid, name, path));
+                        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                            if let Ok(pid) = suffix.parse::<u32>() {
+                                siblings.push((pid, name, path));
+                            }
                         }
                     }
                 }
@@ -2668,11 +2684,19 @@ fn resolve_existing_or_lexical_path(path: &Path) -> PathBuf {
 pub struct TracedReadAnalysis {
     pub undeclared_reads: Vec<String>,
     pub truncated_reads: Vec<String>,
+    pub unresolved_reads: Vec<String>,
     pub incomplete: bool,
 }
 
+fn is_unresolved_trace_marker(path: &str) -> bool {
+    path.starts_with("<unresolved-dirfd:")
+        || path.starts_with("<unresolved-cwd>/")
+        || path == "<unresolved-cwd>"
+}
+
 /// Analyze traced read events against `canonical_project` and `allowlisted_real_paths`,
-/// normalizing traversal/symlink paths and flagging truncated (`ev.truncated`) read events.
+/// normalizing traversal/symlink paths and flagging truncated (`ev.truncated`) or unresolved
+/// (`<unresolved-dirfd:...>`, `<unresolved-cwd>/...`) read events.
 pub fn analyze_traced_reads(
     events: &[TraceEvent],
     canonical_project: &Path,
@@ -2696,15 +2720,21 @@ pub fn analyze_traced_reads(
 
     let mut undeclared = BTreeSet::new();
     let mut truncated_reads = BTreeSet::new();
+    let mut unresolved_reads = BTreeSet::new();
     for ev in events {
         if !ev.opcode.is_read_access() || ev.path.is_empty() {
             continue;
         }
+        let is_unresolved = is_unresolved_trace_marker(&ev.path);
         if ev.truncated {
             truncated_reads.insert(ev.path.clone());
+            if is_unresolved {
+                unresolved_reads.insert(ev.path.clone());
+            }
             continue;
         }
-        if ev.path.starts_with("<unresolved-dirfd:") || ev.path.starts_with("<unresolved-cwd>/") {
+        if is_unresolved {
+            unresolved_reads.insert(ev.path.clone());
             continue;
         }
 
@@ -2753,17 +2783,20 @@ pub fn analyze_traced_reads(
     }
 
     let truncated_reads: Vec<String> = truncated_reads.into_iter().collect();
-    let incomplete = !truncated_reads.is_empty();
+    let unresolved_reads: Vec<String> = unresolved_reads.into_iter().collect();
+    let incomplete = !truncated_reads.is_empty() || !unresolved_reads.is_empty();
     TracedReadAnalysis {
         undeclared_reads: undeclared.into_iter().collect(),
         truncated_reads,
+        unresolved_reads,
         incomplete,
     }
 }
 
 /// Find sorted, deduplicated project-relative read accesses outside `allowlisted_real_paths`.
-/// Errors if any read access event was truncated (`ev.truncated == true`) as verification evidence
-/// is incomplete.
+/// Errors if any read access event was truncated (`ev.truncated == true`) or carried an
+/// unresolved relative path marker (`<unresolved-dirfd:...>`, `<unresolved-cwd>/...`) as
+/// verification evidence is incomplete.
 pub fn find_undeclared_traced_reads(
     events: &[TraceEvent],
     canonical_project: &Path,
@@ -2771,14 +2804,32 @@ pub fn find_undeclared_traced_reads(
 ) -> Result<Vec<String>> {
     let analysis = analyze_traced_reads(events, canonical_project, allowlisted_real_paths);
     if analysis.incomplete {
+        let mut reasons = Vec::new();
+        if !analysis.truncated_reads.is_empty() {
+            reasons.push(format!(
+                "{} truncated read event(s) (first: '{}')",
+                analysis.truncated_reads.len(),
+                analysis
+                    .truncated_reads
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("")
+            ));
+        }
+        if !analysis.unresolved_reads.is_empty() {
+            reasons.push(format!(
+                "{} unresolved read event(s) (first: '{}')",
+                analysis.unresolved_reads.len(),
+                analysis
+                    .unresolved_reads
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("")
+            ));
+        }
         bail!(
-            "incomplete traced-read verification evidence: {} truncated read event(s) (first: '{}'); undeclared reads observed: {:?}",
-            analysis.truncated_reads.len(),
-            analysis
-                .truncated_reads
-                .first()
-                .map(String::as_str)
-                .unwrap_or(""),
+            "incomplete traced-read verification evidence: {}; undeclared reads observed: {:?}",
+            reasons.join(", "),
             analysis.undeclared_reads
         );
     }
@@ -3970,8 +4021,20 @@ mod tests {
         assert!(events[1].opcode.is_write_access());
 
         let project = Path::new("/proj");
-        let undeclared = find_undeclared_traced_reads(&events, project, &BTreeSet::new()).unwrap();
-        assert_eq!(undeclared, vec!["src/rw.dat".to_string()]);
+        let analysis = analyze_traced_reads(&events, project, &BTreeSet::new());
+        assert!(analysis.incomplete);
+        assert_eq!(analysis.undeclared_reads, vec!["src/rw.dat".to_string()]);
+        assert_eq!(
+            analysis.unresolved_reads,
+            vec!["<unresolved-dirfd:9>/secret.txt".to_string()]
+        );
+        let unresolved_err =
+            find_undeclared_traced_reads(&events, project, &BTreeSet::new()).unwrap_err();
+        assert!(
+            unresolved_err.to_string().contains("incomplete")
+                && unresolved_err.to_string().contains("unresolved read event"),
+            "{unresolved_err}"
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let bad_trace = dir.path().join("err.rwtr");
@@ -4796,7 +4859,8 @@ mod tests {
         let err_b = TraceRingReader::read_file(&file_b).unwrap_err();
         assert!(err_b.to_string().contains("incomplete"), "{err_b}");
 
-        // Case C: <unresolved-cwd>/... tag is preserved by TraceRingReader and ignored by undeclared check.
+        // Case C: <unresolved-cwd>/... tag is preserved by TraceRingReader, collected in
+        // TracedReadAnalysis::unresolved_reads, and rejected with an incomplete-evidence error.
         let mut cwd_tag = Vec::new();
         cwd_tag.extend_from_slice(&build_trace_header(0, 0, 2, 0, 2));
         cwd_tag.extend_from_slice(&build_trace_slot(
@@ -4816,9 +4880,41 @@ mod tests {
         let (hdr_c, events_c) = TraceRingReader::decode_bytes(&cwd_tag).unwrap();
         assert!(!hdr_c.is_incomplete());
         assert_eq!(events_c[0].path, "<unresolved-cwd>/secret.txt");
-        let undeclared =
-            find_undeclared_traced_reads(&events_c, Path::new("/proj"), &BTreeSet::new()).unwrap();
-        assert_eq!(undeclared, vec!["src/real_read.txt".to_string()]);
+        let analysis_c = analyze_traced_reads(&events_c, Path::new("/proj"), &BTreeSet::new());
+        assert!(analysis_c.incomplete);
+        assert_eq!(
+            analysis_c.unresolved_reads,
+            vec!["<unresolved-cwd>/secret.txt".to_string()]
+        );
+        assert_eq!(
+            analysis_c.undeclared_reads,
+            vec!["src/real_read.txt".to_string()]
+        );
+        let err_c =
+            find_undeclared_traced_reads(&events_c, Path::new("/proj"), &BTreeSet::new())
+                .unwrap_err();
+        assert!(
+            err_c.to_string().contains("incomplete")
+                && err_c.to_string().contains("unresolved read event")
+                && err_c.to_string().contains("<unresolved-cwd>/secret.txt"),
+            "{err_c}"
+        );
+
+        // Unresolved write-only event must not trigger incomplete read verification evidence.
+        let unresolved_write_only = vec![TraceEvent {
+            opcode: TraceOpcode::OpenWrite,
+            pid: 99,
+            event_id: 3,
+            path: "<unresolved-cwd>/out.txt".to_string(),
+            truncated: false,
+        }];
+        let ok_write = find_undeclared_traced_reads(
+            &unresolved_write_only,
+            Path::new("/proj"),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(ok_write.is_empty());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -5162,5 +5258,67 @@ mod tests {
             err_trunc.to_string().contains("truncated read event"),
             "{err_trunc}"
         );
+    }
+
+    #[test]
+    fn trace_ring_reader_rejects_damaged_or_empty_rewind_trace_pid_bin_in_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut good_file = Vec::new();
+        good_file.extend_from_slice(&build_trace_header(0, 0, 1, 0, 1));
+        good_file.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            101,
+            1,
+            b"/proj/good.txt",
+        ));
+        fs::write(dir.path().join("rewind-trace.101.bin"), &good_file).unwrap();
+        // Unrelated files (even with .bin suffix that does not match rewind-trace.<pid>.bin) are ignored.
+        fs::write(dir.path().join("notes.txt"), b"unrelated").unwrap();
+        fs::write(dir.path().join("rewind-trace.notapid.bin"), b"").unwrap();
+
+        let ok_events = TraceRingReader::read_file_and_pid_siblings(dir.path()).unwrap();
+        assert_eq!(ok_events.len(), 1);
+        assert_eq!(ok_events[0].path, "/proj/good.txt");
+
+        // 0-byte rewind-trace.<pid>.bin must propagate an error instead of being silently ignored.
+        let empty_pid_bin = dir.path().join("rewind-trace.202.bin");
+        fs::write(&empty_pid_bin, b"").unwrap();
+        let err_empty = TraceRingReader::read_file_and_pid_siblings(dir.path()).unwrap_err();
+        assert!(err_empty.to_string().contains("truncated"), "{err_empty}");
+        fs::remove_file(&empty_pid_bin).unwrap();
+
+        // Truncated non-empty rewind-trace.<pid>.bin must propagate an error.
+        let truncated_pid_bin = dir.path().join("rewind-trace.250.bin");
+        fs::write(&truncated_pid_bin, b"RWTR0001_SHORT").unwrap();
+        let err_short = TraceRingReader::read_file_and_pid_siblings(dir.path()).unwrap_err();
+        assert!(err_short.to_string().contains("truncated"), "{err_short}");
+        fs::remove_file(&truncated_pid_bin).unwrap();
+
+        // Damaged-magic (64-byte) rewind-trace.<pid>.bin must also propagate an error.
+        let bad_magic_pid_bin = dir.path().join("rewind-trace.303.bin");
+        let mut bad_magic = vec![0u8; TRACE_RING_HEADER_SIZE];
+        bad_magic[..8].copy_from_slice(b"BADMAGIC");
+        fs::write(&bad_magic_pid_bin, &bad_magic).unwrap();
+        let err_magic = TraceRingReader::read_file_and_pid_siblings(dir.path()).unwrap_err();
+        assert!(
+            err_magic.to_string().contains("invalid trace ring magic"),
+            "{err_magic}"
+        );
+        fs::remove_file(&bad_magic_pid_bin).unwrap();
+
+        // Incomplete-flag rewind-trace.<pid>.bin must propagate an error as well.
+        let mut inc_file = Vec::new();
+        inc_file.extend_from_slice(&build_trace_header(0, TRACE_HDR_FLAG_INCOMPLETE, 1, 0, 1));
+        inc_file.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            404,
+            1,
+            b"/proj/partial.txt",
+        ));
+        fs::write(dir.path().join("rewind-trace.404.bin"), &inc_file).unwrap();
+        let err_inc = TraceRingReader::read_file_and_pid_siblings(dir.path()).unwrap_err();
+        assert!(err_inc.to_string().contains("incomplete"), "{err_inc}");
     }
 }

@@ -190,7 +190,11 @@ fn classify_entry_path(raw_name: &str) -> Option<(u16, String)> {
 
     let (version, rel_path) = if let Some(after) = trimmed.strip_prefix("META-INF/versions/") {
         let (ver_str, rest) = after.split_once('/')?;
-        if ver_str.is_empty() || !ver_str.bytes().all(|b| b.is_ascii_digit()) {
+        // JEP 238 version directories must use canonical decimal integers >= 9 without leading zeros.
+        if ver_str.is_empty()
+            || ver_str.starts_with('0')
+            || !ver_str.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
         let ver = ver_str.parse::<u16>().ok()?;
@@ -1666,13 +1670,31 @@ mod tests {
                 },
                 ZipEntrySpec {
                     name: "META-INF/versions/8/com/example/OnlyV8.class".to_string(),
-                    data: v8,
+                    data: v8.clone(),
                     deflate: false,
                     use_zip64: false,
                 },
                 ZipEntrySpec {
                     name: "META-INF/versions/+9/com/example/Plus9.class".to_string(),
                     data: plus9,
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/09/com/example/LeadingZero9.class".to_string(),
+                    data: v8.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/017/com/example/Bar.class".to_string(),
+                    data: bad_v8_bar.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/09/com/example/Bar.class".to_string(),
+                    data: bad_v8_bar.clone(),
                     deflate: false,
                     use_zip64: false,
                 },

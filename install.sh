@@ -24,6 +24,7 @@ PY_HAD_TOML=false
 PY_HAD_MARKER=false
 ENV_TMP=""
 BIN_TMP=""
+CARGO_JSON_TMP=""
 WARNINGS=0
 
 for arg in "$@"; do
@@ -55,6 +56,7 @@ Environment:
   REWIND_REPO_URL         repository to clone when no checkout is found
   REWIND_GRADLE_MAX_WORKERS  Gradle --max-workers (default: 2)
   CARGO_TARGET_DIR        Cargo target directory (relative paths resolve from PWD)
+  CARGO_BUILD_TARGET      Cargo target triple (defaults to host target)
 
 Options:
   --with-plugins   Also install agent plugins for detected CLIs (claude, copilot, agy)
@@ -148,6 +150,9 @@ cleanup() {
   fi
   if [[ -n "$BIN_TMP" && -f "$BIN_TMP" ]]; then
     rm -f "$BIN_TMP"
+  fi
+  if [[ -n "$CARGO_JSON_TMP" && -f "$CARGO_JSON_TMP" ]]; then
+    rm -f "$CARGO_JSON_TMP"
   fi
   if [[ -n "$ENV_TMP" && -f "$ENV_TMP" ]]; then
     rm -f "$ENV_TMP"
@@ -456,12 +461,107 @@ fi
 TARGET_DIR="$(canonical_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$TARGET_DIR"
 
+resolve_cargo_bin_executable() {
+  local json_file="$1"
+  local bin_name="$2"
+  local py_cmd=""
+  if command -v python3 >/dev/null 2>&1; then
+    py_cmd="python3"
+  elif command -v python >/dev/null 2>&1; then
+    py_cmd="python"
+  fi
+
+  if [[ -n "$py_cmd" ]]; then
+    local rc=0
+    "$py_cmd" - "$json_file" "$bin_name" <<'PYEOF' || rc=$?
+import json
+import sys
+
+json_path, bin_name = sys.argv[1], sys.argv[2]
+saw_artifact = False
+found_exe = None
+open_kwargs = {"encoding": "utf-8", "errors": "surrogateescape"} if sys.version_info[0] >= 3 else {}
+with open(json_path, "r", **open_kwargs) as fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("reason") == "compiler-artifact":
+            saw_artifact = True
+            target = msg.get("target") or {}
+            profile = msg.get("profile") or {}
+            kinds = target.get("kind") or []
+            exe = msg.get("executable")
+            if (
+                "bin" in kinds
+                and target.get("name") == bin_name
+                and not profile.get("test", False)
+                and not isinstance(exe, bool)
+                and isinstance(exe, str if sys.version_info[0] >= 3 else basestring)
+                and exe
+            ):
+                found_exe = exe
+
+if found_exe:
+    sys.stdout.write(found_exe + "\n")
+    sys.exit(0)
+if saw_artifact:
+    sys.exit(2)
+sys.exit(3)
+PYEOF
+    if [[ "$rc" -eq 0 ]]; then
+      return 0
+    elif [[ "$rc" -eq 2 ]]; then
+      return 1
+    fi
+  elif command -v jq >/dev/null 2>&1; then
+    local exe=""
+    exe="$(jq -r --arg name "$bin_name" '
+      select(
+        .reason == "compiler-artifact"
+        and ((.target.kind // []) | index("bin")) != null
+        and .target.name == $name
+        and ((.profile.test // false) | not)
+        and (.executable != null)
+        and (.executable != "")
+      ) | .executable
+    ' "$json_file" 2>/dev/null | tail -n 1)" || true
+    if [[ -n "$exe" ]]; then
+      printf '%s\n' "$exe"
+      return 0
+    fi
+    if jq -e 'select(.reason == "compiler-artifact")' "$json_file" >/dev/null 2>&1; then
+      return 1
+    fi
+  fi
+
+  if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
+    printf '%s\n' "$TARGET_DIR/$CARGO_BUILD_TARGET/$PROFILE_DIR/$bin_name"
+  else
+    printf '%s\n' "$TARGET_DIR/$PROFILE_DIR/$bin_name"
+  fi
+}
+
+CARGO_TMP_BASE="${TMPDIR:-/tmp}"
+CARGO_TMP_BASE="${CARGO_TMP_BASE%/}"
+[[ -z "$CARGO_TMP_BASE" ]] && CARGO_TMP_BASE="/tmp"
+CARGO_JSON_TMP="$(mktemp "$CARGO_TMP_BASE/rewind-cargo-build.XXXXXX")"
+
 # shellcheck disable=SC2086 # word splitting of the flag lists is intended
-cargo build --locked ${CARGO_PROFILE_FLAG:+$CARGO_PROFILE_FLAG} --manifest-path "$SRC_DIR/Cargo.toml" $CARGO_BIN_ARGS
+cargo build --locked ${CARGO_PROFILE_FLAG:+$CARGO_PROFILE_FLAG} \
+  --message-format=json-render-diagnostics \
+  --manifest-path "$SRC_DIR/Cargo.toml" $CARGO_BIN_ARGS > "$CARGO_JSON_TMP"
 
 for bin in $BINS; do
-  if [[ ! -x "$TARGET_DIR/$PROFILE_DIR/$bin" ]]; then
-    echo "Error: cargo did not produce $TARGET_DIR/$PROFILE_DIR/$bin" >&2
+  BUILT_BIN=""
+  if ! BUILT_BIN="$(resolve_cargo_bin_executable "$CARGO_JSON_TMP" "$bin")" || [[ -z "$BUILT_BIN" || ! -x "$BUILT_BIN" ]]; then
+    echo "Error: cargo did not produce executable for $bin${BUILT_BIN:+ ($BUILT_BIN)}" >&2
     exit 1
   fi
   if [[ -d "$BIN_DIR/$bin" ]]; then
@@ -473,7 +573,7 @@ for bin in $BINS; do
     exit 1
   fi
   BIN_TMP="$(mktemp "$BIN_DIR/.$bin.tmp.XXXXXX")"
-  cp "$TARGET_DIR/$PROFILE_DIR/$bin" "$BIN_TMP"
+  cp "$BUILT_BIN" "$BIN_TMP"
   chmod +x "$BIN_TMP"
   mv -f "$BIN_TMP" "$BIN_DIR/$bin"
   BIN_TMP=""

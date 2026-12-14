@@ -384,18 +384,116 @@ fn is_lock_subtype(
     is_lock
 }
 
-fn is_fence_or_atomic_call(owner: &str, name: &str) -> bool {
-    if owner.starts_with("java/util/concurrent/atomic/")
-        || owner == "java/lang/invoke/VarHandle"
-        || owner == "sun/misc/Unsafe"
-        || owner == "jdk/internal/misc/Unsafe"
-    {
-        return true;
-    }
-    // Wait/park/sleep synchronization barriers are not pure volatile spin loops.
-    (owner == "java/lang/Object" && matches!(name, "wait" | "notify" | "notifyAll"))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SpinSyncKind {
+    Barrier,
+    PlainOrNonBarrier,
+    Other,
+}
+
+fn classify_spin_sync_call(owner: &str, name: &str) -> SpinSyncKind {
+    if (owner == "java/lang/Object" && matches!(name, "wait" | "notify" | "notifyAll"))
         || (owner == "java/util/concurrent/locks/LockSupport"
             && matches!(name, "park" | "parkNanos" | "parkUntil" | "unpark"))
+    {
+        return SpinSyncKind::Barrier;
+    }
+    if owner.starts_with("java/util/concurrent/atomic/") {
+        if matches!(
+            name,
+            "get"
+                | "set"
+                | "getVolatile"
+                | "setVolatile"
+                | "getAcquire"
+                | "setRelease"
+                | "compareAndSet"
+                | "compareAndExchange"
+                | "compareAndExchangeAcquire"
+                | "compareAndExchangeRelease"
+                | "getAndSet"
+                | "getAndIncrement"
+                | "incrementAndGet"
+                | "getAndDecrement"
+                | "decrementAndGet"
+                | "getAndAdd"
+                | "addAndGet"
+                | "getAndBitwiseOr"
+                | "getAndBitwiseAnd"
+                | "getAndBitwiseXor"
+                | "getAndBitwiseOrAcquire"
+                | "getAndBitwiseAndAcquire"
+                | "getAndBitwiseXorAcquire"
+                | "getAndBitwiseOrRelease"
+                | "getAndBitwiseAndRelease"
+                | "getAndBitwiseXorRelease"
+                | "getAndUpdate"
+                | "updateAndGet"
+                | "getAndAccumulate"
+                | "accumulateAndGet"
+                | "attemptStamp"
+                | "getStamp"
+                | "getReference"
+                | "isMarked"
+                | "attemptMark"
+                | "add"
+                | "increment"
+                | "decrement"
+                | "sum"
+                | "reset"
+                | "sumThenReset"
+                | "accumulate"
+                | "getThenReset"
+                | "intValue"
+                | "longValue"
+                | "floatValue"
+                | "doubleValue"
+                | "byteValue"
+                | "shortValue"
+        ) {
+            return SpinSyncKind::Barrier;
+        }
+        return SpinSyncKind::PlainOrNonBarrier;
+    }
+    if owner == "java/lang/invoke/VarHandle" {
+        if matches!(
+            name,
+            "getVolatile"
+                | "setVolatile"
+                | "getAcquire"
+                | "setRelease"
+                | "compareAndSet"
+                | "compareAndExchange"
+                | "compareAndExchangeAcquire"
+                | "compareAndExchangeRelease"
+        ) || name.starts_with("getAnd")
+            || name.ends_with("Fence")
+        {
+            return SpinSyncKind::Barrier;
+        }
+        return SpinSyncKind::PlainOrNonBarrier;
+    }
+    if owner == "sun/misc/Unsafe" || owner == "jdk/internal/misc/Unsafe" {
+        if name.ends_with("Volatile")
+            || name.ends_with("Release")
+            || name.ends_with("Acquire")
+            || name.ends_with("Fence")
+            || matches!(
+                name,
+                "park" | "unpark" | "monitorEnter" | "monitorExit" | "tryMonitorEnter"
+            )
+            || (name.starts_with("compareAnd")
+                && !name.ends_with("Plain")
+                && !name.ends_with("Opaque"))
+            || (name.starts_with("getAnd")
+                && !name.ends_with("Plain")
+                && !name.ends_with("Opaque"))
+        {
+            return SpinSyncKind::Barrier;
+        }
+        return SpinSyncKind::PlainOrNonBarrier;
+    }
+    SpinSyncKind::Other
 }
 
 fn is_collection_cta_read(owner: &str, name: &str) -> bool {
@@ -2909,26 +3007,34 @@ fn detect_missing_volatile_spin_loops(
                 if let Some((owner, cname, cdesc)) = invoke_target(am.cv, l_insn) {
                     if prog.is_lock_acquire(&owner, &cname)
                         || prog.is_lock_release(&owner, &cname)
-                        || is_fence_or_atomic_call(&owner, &cname)
                     {
                         has_barrier = true;
                         break;
                     }
-                    let is_spin_hint = (owner == "java/lang/Thread"
-                        && matches!(cname.as_str(), "yield" | "onSpinWait" | "sleep"))
-                        || (owner == "java/util/concurrent/locks/LockSupport"
-                            && matches!(cname.as_str(), "parkNanos" | "parkUntil"));
-                    let is_pure_summary_helper = summary_lookup
-                        .and_then(|sl| sl.method_flags.get(&(owner, cname, cdesc)))
-                        .is_some_and(|&flags| {
-                            (flags
-                                & (super::cha_summary::FLAG_HAS_SYNC
-                                    | super::cha_summary::FLAG_WRITES_SHARED
-                                    | super::cha_summary::FLAG_HAS_ENV_OR_CLOCK))
-                                == 0
-                        });
-                    if !is_spin_hint && !is_pure_summary_helper {
-                        has_loop_progression = true;
+                    match classify_spin_sync_call(&owner, &cname) {
+                        SpinSyncKind::Barrier => {
+                            has_barrier = true;
+                            break;
+                        }
+                        SpinSyncKind::PlainOrNonBarrier => {}
+                        SpinSyncKind::Other => {
+                            let is_spin_hint = (owner == "java/lang/Thread"
+                                && matches!(cname.as_str(), "yield" | "onSpinWait" | "sleep"))
+                                || (owner == "java/util/concurrent/locks/LockSupport"
+                                    && matches!(cname.as_str(), "parkNanos" | "parkUntil"));
+                            let is_pure_summary_helper = summary_lookup
+                                .and_then(|sl| sl.method_flags.get(&(owner, cname, cdesc)))
+                                .is_some_and(|&flags| {
+                                    (flags
+                                        & (super::cha_summary::FLAG_HAS_SYNC
+                                            | super::cha_summary::FLAG_WRITES_SHARED
+                                            | super::cha_summary::FLAG_HAS_ENV_OR_CLOCK))
+                                        == 0
+                                });
+                            if !is_spin_hint && !is_pure_summary_helper {
+                                has_loop_progression = true;
+                            }
+                        }
                     }
                 }
             }
@@ -8116,5 +8222,203 @@ mod tests {
             }),
             "volatile counter:I must NOT be shadowed by non-volatile counter:J: {findings:#?}"
         );
+    }
+
+    #[test]
+    fn l_stat_08_spin_detector_does_not_treat_plain_atomic_varhandle_unsafe_as_barriers() {
+        let mut b = MiniClassBuilder::new("com/example/PlainSpinCases", "java/lang/Object");
+        b.add_field(0x0002, "ready", "Z");
+        b.add_field(0x0002, "ai", "Ljava/util/concurrent/atomic/AtomicInteger;");
+        b.add_field(0x0002, "vh", "Ljava/lang/invoke/VarHandle;");
+        b.add_field(0x0002, "unsafe", "Lsun/misc/Unsafe;");
+
+        let f_ready = b.fieldref("com/example/PlainSpinCases", "ready", "Z");
+        let f_ai = b.fieldref(
+            "com/example/PlainSpinCases",
+            "ai",
+            "Ljava/util/concurrent/atomic/AtomicInteger;",
+        );
+        let f_vh = b.fieldref(
+            "com/example/PlainSpinCases",
+            "vh",
+            "Ljava/lang/invoke/VarHandle;",
+        );
+        let f_unsafe = b.fieldref("com/example/PlainSpinCases", "unsafe", "Lsun/misc/Unsafe;");
+
+        let m_ai_get_plain = b.methodref(
+            "java/util/concurrent/atomic/AtomicInteger",
+            "getPlain",
+            "()I",
+        );
+        let m_ai_set_plain = b.methodref(
+            "java/util/concurrent/atomic/AtomicInteger",
+            "setPlain",
+            "(I)V",
+        );
+        let m_ai_get_opaque = b.methodref(
+            "java/util/concurrent/atomic/AtomicInteger",
+            "getOpaque",
+            "()I",
+        );
+        let m_ai_get = b.methodref("java/util/concurrent/atomic/AtomicInteger", "get", "()I");
+        let m_vh_get = b.methodref(
+            "java/lang/invoke/VarHandle",
+            "get",
+            "(Ljava/lang/Object;)I",
+        );
+        let m_vh_get_volatile = b.methodref(
+            "java/lang/invoke/VarHandle",
+            "getVolatile",
+            "(Ljava/lang/Object;)I",
+        );
+        let m_vh_fence = b.methodref("java/lang/invoke/VarHandle", "acquireFence", "()V");
+        let m_unsafe_get_int = b.methodref("sun/misc/Unsafe", "getInt", "(Ljava/lang/Object;J)I");
+        let m_unsafe_get_int_vol =
+            b.methodref("sun/misc/Unsafe", "getIntVolatile", "(Ljava/lang/Object;J)I");
+
+        // Write `ready` outside <init> so spin detector treats it as non-effectively-final.
+        let mut setter = vec![OP_ALOAD_0, 0x04, OP_PUTFIELD];
+        setter.extend_from_slice(&u16_be(f_ready));
+        setter.push(OP_RETURN);
+        b.add_method(0x0001, "setReady", "()V".into(), 2, 1, setter, vec![]);
+
+        // Helper to emit: while (!this.ready) { <body_insns>; }
+        let emit_spin_with_call = |code: &mut Vec<u8>, body: Vec<u8>| {
+            let body_len = body.len() as i16;
+            code.extend(body);
+            code.push(OP_ALOAD_0);
+            code.push(OP_GETFIELD);
+            code.extend_from_slice(&u16_be(f_ready));
+            code.push(OP_IFEQ);
+            // Branch offset back to 0: -(body_len + 4)
+            code.extend_from_slice(&(-(body_len + 4)).to_be_bytes());
+            code.push(OP_RETURN);
+        };
+
+        // Positive 1: AtomicInteger.getPlain() -> NOT a barrier and NOT progression -> MUST report.
+        let mut c1 = Vec::new();
+        let mut body1 = vec![OP_ALOAD_0, OP_GETFIELD];
+        body1.extend_from_slice(&u16_be(f_ai));
+        body1.push(OP_INVOKEVIRTUAL);
+        body1.extend_from_slice(&u16_be(m_ai_get_plain));
+        body1.push(OP_POP);
+        emit_spin_with_call(&mut c1, body1);
+        b.add_method(0x0001, "spinAiGetPlain", "()V".into(), 4, 1, c1, vec![]);
+
+        // Positive 2: AtomicInteger.setPlain(1) -> MUST report.
+        let mut c2 = Vec::new();
+        let mut body2 = vec![OP_ALOAD_0, OP_GETFIELD];
+        body2.extend_from_slice(&u16_be(f_ai));
+        body2.push(0x04); // iconst_1
+        body2.push(OP_INVOKEVIRTUAL);
+        body2.extend_from_slice(&u16_be(m_ai_set_plain));
+        emit_spin_with_call(&mut c2, body2);
+        b.add_method(0x0001, "spinAiSetPlain", "()V".into(), 4, 1, c2, vec![]);
+
+        // Positive 3: AtomicInteger.getOpaque() -> weak opaque, NOT a cross-field barrier -> MUST report.
+        let mut c3 = Vec::new();
+        let mut body3 = vec![OP_ALOAD_0, OP_GETFIELD];
+        body3.extend_from_slice(&u16_be(f_ai));
+        body3.push(OP_INVOKEVIRTUAL);
+        body3.extend_from_slice(&u16_be(m_ai_get_opaque));
+        body3.push(OP_POP);
+        emit_spin_with_call(&mut c3, body3);
+        b.add_method(0x0001, "spinAiGetOpaque", "()V".into(), 4, 1, c3, vec![]);
+
+        // Positive 4: VarHandle.get(this) (plain access mode) -> MUST report.
+        let mut c4 = Vec::new();
+        let mut body4 = vec![OP_ALOAD_0, OP_GETFIELD];
+        body4.extend_from_slice(&u16_be(f_vh));
+        body4.push(OP_ALOAD_0);
+        body4.push(OP_INVOKEVIRTUAL);
+        body4.extend_from_slice(&u16_be(m_vh_get));
+        body4.push(OP_POP);
+        emit_spin_with_call(&mut c4, body4);
+        b.add_method(0x0001, "spinVhGetPlain", "()V".into(), 4, 1, c4, vec![]);
+
+        // Positive 5: Unsafe.getInt(this, 0L) (plain read) -> MUST report.
+        let mut c5 = Vec::new();
+        let mut body5 = vec![OP_ALOAD_0, OP_GETFIELD];
+        body5.extend_from_slice(&u16_be(f_unsafe));
+        body5.push(OP_ALOAD_0);
+        body5.push(0x09); // lconst_0
+        body5.push(OP_INVOKEVIRTUAL);
+        body5.extend_from_slice(&u16_be(m_unsafe_get_int));
+        body5.push(OP_POP);
+        emit_spin_with_call(&mut c5, body5);
+        b.add_method(0x0001, "spinUnsafeGetIntPlain", "()V".into(), 5, 1, c5, vec![]);
+
+        // Negative 1: AtomicInteger.get() (volatile read) -> IS a barrier -> 0 findings.
+        let mut n1 = Vec::new();
+        let mut nbody1 = vec![OP_ALOAD_0, OP_GETFIELD];
+        nbody1.extend_from_slice(&u16_be(f_ai));
+        nbody1.push(OP_INVOKEVIRTUAL);
+        nbody1.extend_from_slice(&u16_be(m_ai_get));
+        nbody1.push(OP_POP);
+        emit_spin_with_call(&mut n1, nbody1);
+        b.add_method(0x0001, "spinAiGetVolatile", "()V".into(), 4, 1, n1, vec![]);
+
+        // Negative 2: VarHandle.getVolatile(this) -> IS a barrier -> 0 findings.
+        let mut n2 = Vec::new();
+        let mut nbody2 = vec![OP_ALOAD_0, OP_GETFIELD];
+        nbody2.extend_from_slice(&u16_be(f_vh));
+        nbody2.push(OP_ALOAD_0);
+        nbody2.push(OP_INVOKEVIRTUAL);
+        nbody2.extend_from_slice(&u16_be(m_vh_get_volatile));
+        nbody2.push(OP_POP);
+        emit_spin_with_call(&mut n2, nbody2);
+        b.add_method(0x0001, "spinVhGetVolatile", "()V".into(), 4, 1, n2, vec![]);
+
+        // Negative 3: VarHandle.acquireFence() -> IS a barrier -> 0 findings.
+        let mut n3 = Vec::new();
+        let mut nbody3 = vec![OP_INVOKESTATIC];
+        nbody3.extend_from_slice(&u16_be(m_vh_fence));
+        emit_spin_with_call(&mut n3, nbody3);
+        b.add_method(0x0001, "spinVhFence", "()V".into(), 4, 1, n3, vec![]);
+
+        // Negative 4: Unsafe.getIntVolatile(this, 0L) -> IS a barrier -> 0 findings.
+        let mut n4 = Vec::new();
+        let mut nbody4 = vec![OP_ALOAD_0, OP_GETFIELD];
+        nbody4.extend_from_slice(&u16_be(f_unsafe));
+        nbody4.push(OP_ALOAD_0);
+        nbody4.push(0x09); // lconst_0
+        nbody4.push(OP_INVOKEVIRTUAL);
+        nbody4.extend_from_slice(&u16_be(m_unsafe_get_int_vol));
+        nbody4.push(OP_POP);
+        emit_spin_with_call(&mut n4, nbody4);
+        b.add_method(0x0001, "spinUnsafeGetIntVol", "()V".into(), 5, 1, n4, vec![]);
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let findings = run_concurrency_detectors(&[cv]).unwrap();
+        let spin_methods: BTreeSet<&str> = findings
+            .iter()
+            .filter(|f| f.kind == ConcurrencyBugKind::MissingVolatileSpinLoop)
+            .map(|f| f.method_name.as_str())
+            .collect();
+
+        for expected in [
+            "spinAiGetPlain",
+            "spinAiSetPlain",
+            "spinAiGetOpaque",
+            "spinVhGetPlain",
+            "spinUnsafeGetIntPlain",
+        ] {
+            assert!(
+                spin_methods.contains(expected),
+                "plain/non-barrier method {expected} must trigger MissingVolatileSpinLoop; got {spin_methods:?}"
+            );
+        }
+        for suppressed in [
+            "spinAiGetVolatile",
+            "spinVhGetVolatile",
+            "spinVhFence",
+            "spinUnsafeGetIntVol",
+        ] {
+            assert!(
+                !spin_methods.contains(suppressed),
+                "barrier method {suppressed} must NOT trigger MissingVolatileSpinLoop; got {spin_methods:?}"
+            );
+        }
     }
 }

@@ -990,11 +990,8 @@ public final class RewindRunner {
                     // transformation; a request with another transform configuration or classpath needs a new loader.
                     String undoLoaderKey = sharedUndoLoaderKey();
                     if (sharedUndoLoader != null && !undoLoaderKey.equals(sharedUndoLoaderKey)) {
-                        try {
-                            sharedUndoLoader.close();
-                        } catch (IOException ignored) {
-                        }
-                        sharedUndoLoader = null;
+                        closeSharedUndoLoader();
+                        RewindStaticMutationTracker.clearRegistry();
                     }
                     if (sharedUndoLoader == null) {
                         sharedUndoLoader = new ParentLastUserClassLoader(
@@ -1140,18 +1137,10 @@ public final class RewindRunner {
             if (undoEpochStarted) {
                 boolean clean = dev.rewind.rt.RewindStaticUndoLog.rollbackEpoch();
                 if ((!clean || sessionThreadRetireReason != null) && sharedUndoLoader != null) {
-                    try {
-                        sharedUndoLoader.close();
-                    } catch (IOException ignored) {
-                    }
-                    sharedUndoLoader = null;
+                    closeSharedUndoLoader();
                 }
             } else if (sessionThreadRetireReason != null && sharedUndoLoader != null) {
-                try {
-                    sharedUndoLoader.close();
-                } catch (IOException ignored) {
-                }
-                sharedUndoLoader = null;
+                closeSharedUndoLoader();
             }
             if (shouldClearStaticMutationRegistry(useStaticUndoLog, sharedUndoLoader != null)) {
                 RewindStaticMutationTracker.clearRegistry();
@@ -1486,6 +1475,18 @@ public final class RewindRunner {
         sb.append("}\n");
         rpcOut.print(sb.toString());
         rpcOut.flush();
+    }
+
+    static void closeSharedUndoLoader() {
+        if (sharedUndoLoader != null) {
+            try {
+                sharedUndoLoader.close();
+            } catch (IOException ignored) {
+            }
+            sharedUndoLoader = null;
+        }
+        sharedUndoLoaderKey = null;
+        dev.rewind.rt.RewindStaticUndoLog.clearReflectiveCache();
     }
 
     /**

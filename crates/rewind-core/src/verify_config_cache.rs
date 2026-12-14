@@ -294,23 +294,21 @@ fn parse_config_cache_stdout_with_options(
             continue;
         }
 
-        if line.contains("Configuration cache entry stored") {
-            summary.cache_stored = true;
-        }
-        if line.contains("Reusing configuration cache.")
-            || line.contains("Configuration cache entry reused")
-        {
-            summary.cache_reused = true;
-        }
-        if line.contains("Configuration cache entry discarded") {
-            summary.cache_discarded = true;
+        if let Some((kind, problem_count)) = parse_cc_status_line(line) {
+            match kind {
+                CcStatusKind::Stored => summary.cache_stored = true,
+                CcStatusKind::Reused => summary.cache_reused = true,
+                CcStatusKind::Discarded => summary.cache_discarded = true,
+            }
+            if let Some(count) = problem_count {
+                summary.reported_problem_count = summary.reported_problem_count.max(count);
+            }
+            continue;
         }
 
-        if let Some(count) = parse_problem_count_line(line) {
+        if let Some(count) = parse_found_problem_count_line(line) {
             summary.reported_problem_count = summary.reported_problem_count.max(count);
-            if line.contains("problem") && line.contains("found") {
-                in_problems_section = true;
-            }
+            in_problems_section = true;
             continue;
         }
 
@@ -773,11 +771,13 @@ where
     };
     let has_executed_tasks = cold_run.executed_tasks.is_some_and(|n| n > 0);
 
+    let warm_contradictory_status = warm_run.cache_reused && warm_run.cache_stored;
     let store_and_reuse_ok = cold_run.exit_code == 0
         && (cold_run.cache_stored || cold_run.cache_reused)
         && !cold_run.cache_discarded
         && warm_run.exit_code == 0
         && warm_run.cache_reused
+        && !warm_run.cache_stored
         && !warm_run.cache_discarded
         && cold_run.reported_problem_count == 0
         && warm_run.reported_problem_count == 0
@@ -793,11 +793,28 @@ where
         remediation_set.insert(msg.to_string());
     }
 
+    let only_warm_contradictory = warm_contradictory_status
+        && cold_run.exit_code == 0
+        && (cold_run.cache_stored || cold_run.cache_reused)
+        && !cold_run.cache_discarded
+        && warm_run.exit_code == 0
+        && !warm_run.cache_discarded
+        && cold_run.reported_problem_count == 0
+        && warm_run.reported_problem_count == 0
+        && findings.is_empty();
+    if warm_contradictory_status {
+        remediation_set.insert(
+            "Warm run reported contradictory configuration cache status (both cache reuse and cache store were observed); verify that no nested build stored a new entry and inspect the warm-run console output.".to_string(),
+        );
+    }
+
     let incompatible_tasks: Vec<String> = incompatible_task_set.into_iter().collect();
     let undeclared_inputs: Vec<String> = undeclared_input_set.into_iter().collect();
     let remediations: Vec<String> = remediation_set.into_iter().collect();
 
-    let proof_mode = if cold_run.cache_stored {
+    let proof_mode = if warm_contradictory_status {
+        ConfigCacheProofMode::NotEstablished
+    } else if cold_run.cache_stored {
         ConfigCacheProofMode::StoreThenReuse
     } else if cold_run.cache_reused {
         ConfigCacheProofMode::ReuseOnly
@@ -805,7 +822,9 @@ where
         ConfigCacheProofMode::NotEstablished
     };
 
-    let mut summary = if store_and_reuse_ok && !has_executed_tasks {
+    let mut summary = if only_warm_contradictory {
+        "Configuration cache proof INCONCLUSIVE: warm run reported contradictory configuration cache evidence (both cache_reused and cache_stored were observed); pure cache reuse could not be verified.".to_string()
+    } else if store_and_reuse_ok && !has_executed_tasks {
         if execution_coverage == ExecutionCoverage::None {
             let skipped = cold_run.skipped_tasks.unwrap_or(0);
             let named = if cold_run.skipped_task_paths.is_empty() {
@@ -1016,6 +1035,11 @@ fn build_summary(
         } else {
             reasons.push("warm run did not reuse configuration cache".to_string());
         }
+    } else if warm_run.cache_stored {
+        reasons.push(
+            "warm run reported contradictory configuration cache status (both reused and stored)"
+                .to_string(),
+        );
     }
     if warm_run.cache_discarded {
         reasons.push("warm run discarded configuration cache".to_string());
@@ -1033,28 +1057,70 @@ fn build_summary(
     format!("Configuration cache proof FAILED: {}.", reasons.join("; "))
 }
 
-fn parse_problem_count_line(line: &str) -> Option<usize> {
-    let lower = line.to_ascii_lowercase();
-    if !(lower.contains("problem")
-        && (lower.contains("storing the configuration cache")
-            || lower.contains("reusing the configuration cache")
-            || lower.contains("configuration cache entry discarded")
-            || lower.contains("configuration cache entry stored")
-            || lower.contains("configuration cache entry reused")))
-    {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CcStatusKind {
+    Stored,
+    Reused,
+    Discarded,
+}
+
+fn parse_cc_status_line(line: &str) -> Option<(CcStatusKind, Option<usize>)> {
+    if line == "Reusing configuration cache." || line == "Reusing configuration cache" {
+        return Some((CcStatusKind::Reused, None));
+    }
+    let after = line.strip_prefix("Configuration cache entry ")?;
+    let (kind, rest) = if let Some(r) = after.strip_prefix("stored") {
+        (CcStatusKind::Stored, r)
+    } else if let Some(r) = after.strip_prefix("reused") {
+        (CcStatusKind::Reused, r)
+    } else if let Some(r) = after.strip_prefix("discarded") {
+        (CcStatusKind::Discarded, r)
+    } else {
+        return None;
+    };
+    let rest = rest.strip_suffix('.').unwrap_or(rest);
+    if rest.is_empty() {
+        return Some((kind, None));
+    }
+    let with_body = rest.strip_prefix(" with ")?;
+    let (count_tok, unit) = with_body.split_once(' ')?;
+    if count_tok.is_empty() || !count_tok.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    for window in tokens.windows(2) {
-        let word = window[1].trim_end_matches(['.', ',', ':']);
-        if word.eq_ignore_ascii_case("problem") || word.eq_ignore_ascii_case("problems") {
-            if let Ok(n) = window[0].parse::<usize>() {
-                return Some(n);
-            }
-        }
+    if unit != "problem" && unit != "problems" {
+        return None;
     }
-    None
+    let count = count_tok.parse::<usize>().ok()?;
+    Some((kind, Some(count)))
+}
+
+fn parse_found_problem_count_line(line: &str) -> Option<usize> {
+    let (count_tok, after_count) = line.split_once(char::is_whitespace)?;
+    if count_tok.is_empty() || !count_tok.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let count = count_tok.parse::<usize>().ok()?;
+    let rest = after_count.trim_start().to_ascii_lowercase();
+    let after_unit = rest
+        .strip_prefix("problems ")
+        .or_else(|| rest.strip_prefix("problem "))?;
+    let after_verb = after_unit
+        .strip_prefix("was found ")
+        .or_else(|| after_unit.strip_prefix("were found "))?;
+    if after_verb.starts_with("storing the configuration cache")
+        || after_verb.starts_with("reusing the configuration cache")
+        || after_verb.starts_with("updating the configuration cache")
+    {
+        Some(count)
+    } else {
+        None
+    }
+}
+
+fn parse_problem_count_line(line: &str) -> Option<usize> {
+    parse_cc_status_line(line)
+        .and_then(|(_, count)| count)
+        .or_else(|| parse_found_problem_count_line(line))
 }
 
 fn extract_cache_miss_reason(line: &str) -> Option<String> {
@@ -2791,6 +2857,87 @@ mod tests {
         assert_eq!(
             warm_miss_report.undeclared_inputs,
             vec!["BUILD_STAMP".to_string()]
+        );
+    }
+
+    #[test]
+    fn l_stat_05_anchors_cc_status_lines_and_rejects_contradictory_warm_evidence() {
+        // 1. Substring mentions in task/diagnostic output must NOT satisfy cache_reused/stored/discarded.
+        let spoofed_stdout = "\
+            Expected message: Configuration cache entry reused.\n\
+            Note: Reusing configuration cache. (mock)\n\
+            Task output: Configuration cache entry discarded by test.\n\
+            Log: 1 problem was found storing the configuration cache.\n\
+            Configuration cache entry stored.\n";
+        let (parsed, parsed_findings) = parse_config_cache_stdout(spoofed_stdout, "");
+        assert!(parsed.cache_stored);
+        assert!(!parsed.cache_reused);
+        assert!(!parsed.cache_discarded);
+        assert_eq!(parsed.reported_problem_count, 0);
+        assert!(parsed_findings.is_empty());
+
+        // 2. ANSI-wrapped real status lines are recognized after ANSI stripping + trimming.
+        let ansi_stdout = "\
+            \x1b[32m  Reusing configuration cache.  \x1b[0m\n\
+            \x1b[1mConfiguration cache entry reused with \x1b[31m2\x1b[0m problems.\x1b[0m\n";
+        let (ansi_summary, _) = parse_config_cache_stdout(ansi_stdout, "");
+        assert!(ansi_summary.cache_reused);
+        assert!(!ansi_summary.cache_stored);
+        assert_eq!(ansi_summary.reported_problem_count, 2);
+
+        // 3. End-to-end: a warm run storing a new entry while a task prints
+        //    "Expected message: Configuration cache entry reused." must fail.
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let spoof_report = two_run_report(
+            &cfg,
+            "> Task :test\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+            "> Task :test\nExpected message: Configuration cache entry reused.\nConfiguration cache entry stored.",
+        );
+        assert!(!spoof_report.passed);
+        assert!(!spoof_report.warm_run.cache_reused);
+        assert!(spoof_report.warm_run.cache_stored);
+        assert!(spoof_report.summary.contains("FAILED"));
+
+        // 4. End-to-end: contradictory `cache_reused && cache_stored` on warm run must never pass.
+        let contradictory_report = two_run_report(
+            &cfg,
+            "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+            "Reusing configuration cache.\n> Task :sub:task\nConfiguration cache entry stored.",
+        );
+        assert!(!contradictory_report.passed);
+        assert!(contradictory_report.warm_run.cache_reused);
+        assert!(contradictory_report.warm_run.cache_stored);
+        assert_eq!(
+            contradictory_report.proof_mode,
+            ConfigCacheProofMode::NotEstablished
+        );
+        assert!(
+            contradictory_report.summary.contains("INCONCLUSIVE"),
+            "{}",
+            contradictory_report.summary
+        );
+        assert!(!contradictory_report.remediations.is_empty());
+
+        // 5. Contradictory warm status alongside an actual problem keeps FAILED summary with reason.
+        let contradictory_with_problem = two_run_report(
+            &cfg,
+            "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+            "Reusing configuration cache.\nConfiguration cache entry stored with 1 problem.",
+        );
+        assert!(!contradictory_with_problem.passed);
+        assert!(
+            contradictory_with_problem.summary.contains("FAILED"),
+            "{}",
+            contradictory_with_problem.summary
+        );
+        assert!(
+            contradictory_with_problem.summary.contains("contradictory"),
+            "{}",
+            contradictory_with_problem.summary
         );
     }
 }

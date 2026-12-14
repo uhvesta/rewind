@@ -12,6 +12,7 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -858,15 +859,31 @@ class CoreRtTest {
                     "com.google.common.base.internal.Finalizer"
             };
             for (String threadName : internalNames) {
+                AtomicBoolean workerDone = new AtomicBoolean(false);
                 Thread t = new Thread(() -> {
-                    RewindHooks.onStep("Internal", "CoreRtTest.java", 845, "line");
-                    Object mon = new Object();
-                    RewindHooks.monitorEnter(mon, "CoreRtTest.java", 847);
-                    RewindHooks.monitorExit(mon, "CoreRtTest.java", 848);
+                    try {
+                        RewindHooks.onStep("Internal", "CoreRtTest.java", 845, "line");
+                        Object mon = new Object();
+                        RewindHooks.monitorEnter(mon, "CoreRtTest.java", 847);
+                        RewindHooks.monitorExit(mon, "CoreRtTest.java", 848);
+                    } finally {
+                        RewindHooks.onThreadBodyExit();
+                        workerDone.set(true);
+                    }
                 }, threadName);
                 t.setUncaughtExceptionHandler((th, ex) -> threadErrors.add(ex));
                 t.start();
-                t.join(2000);
+                long waitDeadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (!workerDone.get() && System.nanoTime() < waitDeadlineNs) {
+                    RewindHooks.onStep("CoreRtTest", "CoreRtTest.java", 865, "line");
+                    RewindHooks.threadSleep(5L, "CoreRtTest.java", 866);
+                    if (!workerDone.get()) {
+                        Thread.sleep(1L);
+                    }
+                }
+                assertTrue(workerDone.get(), () -> "Timed out waiting for thread: " + threadName);
+                t.join(10_000);
+                assertFalse(t.isAlive(), () -> "Internal thread still alive after join: " + threadName);
             }
             assertTrue(threadErrors.isEmpty(), () -> "Unexpected errors on internal threads: " + threadErrors);
             assertFalse(sched.isAborted());
@@ -883,8 +900,11 @@ class CoreRtTest {
         badCfg.runDir = dir.resolve("unmanaged-thread");
         badCfg.seed = 202L;
         badCfg.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.FAIL;
+        badCfg.unmanagedBlockMs = 0L;
+        badCfg.abortUnwindMs = 0L;
         RewindScheduler badSched = RewindScheduler.startSession(badCfg);
         AtomicBoolean sawAbort = new AtomicBoolean(false);
+        CountDownLatch rawWorkerDone = new CountDownLatch(1);
         Thread rawUserThread = new Thread(() -> {
             Object mon = new Object();
             try {
@@ -894,11 +914,20 @@ class CoreRtTest {
                 if ("unmanaged_thread".equals(abort.getFailureKind())) {
                     sawAbort.set(true);
                 }
+            } finally {
+                rawWorkerDone.countDown();
             }
         }, "raw-user-worker");
-        rawUserThread.start();
-        rawUserThread.join(2000);
-        RewindScheduler.SessionResult badRes = badSched.endSession(null);
+        RewindScheduler.SessionResult badRes;
+        try {
+            rawUserThread.start();
+            assertTrue(rawWorkerDone.await(15, TimeUnit.SECONDS),
+                    "Timed out waiting for raw-user-worker to finish");
+            rawUserThread.join(15_000);
+            assertFalse(rawUserThread.isAlive(), "raw-user-worker still alive after join");
+        } finally {
+            badRes = badSched.endSession(null);
+        }
         assertTrue(sawAbort.get());
         assertEquals("unmanaged_error", badRes.status);
 
@@ -925,11 +954,16 @@ class CoreRtTest {
         RewindScheduler.SessionResult adoptRes;
         try {
             adoptWorker.start();
-            for (int i = 0; i < 200 && !rawMonitorChecked.get(); i++) {
+            long adoptDeadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!rawMonitorChecked.get() && System.nanoTime() < adoptDeadlineNs) {
                 RewindHooks.onStep("CoreRtTest", "CoreRtTest.java", 920, "line");
                 RewindHooks.threadSleep(5L, "CoreRtTest.java", 926);
+                if (!rawMonitorChecked.get()) {
+                    Thread.sleep(1L);
+                }
             }
-            adoptWorker.join(2000);
+            adoptWorker.join(10_000);
+            assertFalse(adoptWorker.isAlive(), "adopt-raw-worker still alive after join");
         } catch (Throwable t) {
             adoptErr = t;
         } finally {
@@ -955,7 +989,8 @@ class CoreRtTest {
         RewindScheduler.SessionResult ignoreRes;
         try {
             ignoredWorker.start();
-            ignoredWorker.join(2000);
+            ignoredWorker.join(10_000);
+            assertFalse(ignoredWorker.isAlive(), "ignore-raw-worker still alive after join");
         } catch (Throwable t) {
             ignoreErr = t;
         } finally {

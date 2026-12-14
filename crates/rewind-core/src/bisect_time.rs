@@ -21,6 +21,7 @@ pub fn clock_epoch_preset_ms(preset: ClockEpoch) -> i64 {
         ClockEpoch::Midnight => 1_781_567_999_500,
         ClockEpoch::LeapDay => 1_709_251_199_500,
         ClockEpoch::Y2038 => 2_147_483_646_500,
+        // 500 ms before 2025-11-02T06:00:00Z (US Eastern fall-back in America/New_York: EDT -04:00 -> EST -05:00).
         ClockEpoch::Dst => 1_762_063_199_500,
     }
 }
@@ -2215,5 +2216,51 @@ exit 0
         let retained = store.list_runs(None, None, 0).unwrap();
         assert_eq!(retained.len(), 1);
         assert_eq!(Some(&retained[0].run_id), report.first_fail_run_id.as_ref());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dst_epoch_preset_and_dst_timezone_cross_real_utc_offset_transition() {
+        use crate::prng::perturbation_caps::{effective_timezone, DST_TIMEZONE};
+        use crate::schema::PerturbationConfig;
+
+        let epoch_ms = clock_epoch_preset_ms(ClockEpoch::Dst);
+        let p = PerturbationConfig {
+            clock_epoch: Some(ClockEpoch::Dst),
+            ..Default::default()
+        };
+        let tz = effective_timezone(RuntimeKind::Jvm, 0, "", &p);
+        assert_eq!(tz, "America/New_York");
+        assert_eq!(tz, DST_TIMEZONE);
+
+        let py = std::env::var_os("REWIND_TEST_PYTHON")
+            .unwrap_or_else(|| std::ffi::OsString::from("python3"));
+        let out = std::process::Command::new(py)
+            .env("TZ", &tz)
+            .args([
+                "-c",
+                "import sys, time; \
+                 t0 = int(sys.argv[1]) // 1000; \
+                 t1 = (int(sys.argv[1]) + 1000) // 1000; \
+                 a = time.localtime(t0); \
+                 b = time.localtime(t1); \
+                 print(f'{a.tm_gmtoff},{a.tm_isdst},{b.tm_gmtoff},{b.tm_isdst}')",
+                &epoch_ms.to_string(),
+            ])
+            .output()
+            .expect("python3 must run to check DST transition");
+        assert!(
+            out.status.success(),
+            "python DST check failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let nums: Vec<i64> = stdout
+            .trim()
+            .split(',')
+            .map(|s| s.parse::<i64>().unwrap())
+            .collect();
+        // Before 2025-11-02T06:00:00Z: EDT (-14400s, isdst=1); after: EST (-18000s, isdst=0).
+        assert_eq!(nums, vec![-14400, 1, -18000, 0], "TZ={tz} epoch_ms={epoch_ms}");
     }
 }

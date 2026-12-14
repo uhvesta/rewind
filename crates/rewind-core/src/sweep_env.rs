@@ -47,6 +47,34 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Extract `(language, country)` from a POSIX (`lang[_COUNTRY][.codeset][@modifier]`) or
+/// BCP-47 (`lang[-Script][-REGION]`) locale string, stripping `.codeset` and `@modifier` suffixes.
+pub fn posix_locale_language_and_country(locale: &str) -> (&str, &str) {
+    let trimmed = locale.trim();
+    let without_modifier = trimmed.split_once('@').map_or(trimmed, |(prefix, _)| prefix);
+    let base = without_modifier
+        .split_once('.')
+        .map_or(without_modifier, |(prefix, _)| prefix);
+    if base.is_empty()
+        || base.eq_ignore_ascii_case("ROOT")
+        || base == "C"
+        || base == "POSIX"
+    {
+        return ("", "");
+    }
+    if let Some((lang, rest)) = base.split_once('_').or_else(|| base.split_once('-')) {
+        if let Some((mid, last)) = rest.split_once('_').or_else(|| rest.split_once('-')) {
+            if mid.len() == 4 && mid.chars().all(|c| c.is_ascii_alphabetic()) {
+                return (lang, last);
+            }
+            return (lang, mid);
+        }
+        (lang, rest)
+    } else {
+        (base, "")
+    }
+}
+
 /// Result of perturbing a single environment factor.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -912,5 +940,26 @@ exit 0
         assert!(!loaded_path.empty_home);
         assert!(loaded_path.empty_path);
         assert!(loaded_path.no_warm_pool);
+    }
+
+    #[test]
+    fn posix_locale_language_and_country_strips_codeset_and_modifier_suffixes() {
+        assert_eq!(posix_locale_language_and_country("tr_TR.UTF-8"), ("tr", "TR"));
+        assert_eq!(
+            posix_locale_language_and_country("de_DE.UTF-8@euro"),
+            ("de", "DE")
+        );
+        assert_eq!(
+            posix_locale_language_and_country("fr_FR.ISO8859-15@euro"),
+            ("fr", "FR")
+        );
+        assert_eq!(posix_locale_language_and_country("sr_RS@latin"), ("sr", "RS"));
+        assert_eq!(posix_locale_language_and_country("zh-Hans-CN"), ("zh", "CN"));
+        assert_eq!(posix_locale_language_and_country("C.UTF-8"), ("", ""));
+        assert_eq!(posix_locale_language_and_country("POSIX"), ("", ""));
+        assert_eq!(posix_locale_language_and_country("ROOT"), ("", ""));
+        assert_eq!(posix_locale_language_and_country("en_US"), ("en", "US"));
+        assert_eq!(posix_locale_language_and_country("_TR"), ("", "TR"));
+        assert_eq!(posix_locale_language_and_country("ja"), ("ja", ""));
     }
 }

@@ -3180,9 +3180,21 @@ pub fn execute_repro_with_local_env(
     let proof = executor.run_prove(&plan, &failing_run_id)?;
     let mut verdict = map_proof_to_verdict(&proof);
     let mut stage4_detail = proof.explanation.clone();
-    if guided_saw_pass && verdict == ReproVerdict::DeterministicFailure {
+    if (guided_saw_pass || passes > 0) && verdict == ReproVerdict::DeterministicFailure {
+        let mut observed = Vec::new();
+        if passes > 0 {
+            observed.push(format!(
+                "Stage 2 already observed {passes}/{reruns} passing uninstrumented victim rerun(s)"
+            ));
+        }
+        if guided_saw_pass {
+            observed.push(format!(
+                "Stage 3 already observed {guided_passed_runs} passing victim run(s) under schedule/perturbation variation"
+            ));
+        }
         let reason = format!(
-            "Stage 4 returned ProvenDeterministic on {failing_run_id}, but Stage 3 already observed {guided_passed_runs} passing run(s) under schedule/perturbation variation; downgrading from deterministic_failure to flake_suspected ({})",
+            "Stage 4 returned ProvenDeterministic on {failing_run_id}, but {}; downgrading from deterministic_failure to flake_suspected ({})",
+            observed.join(" and "),
             proof.explanation
         );
         stage4_detail = reason.clone();
@@ -5568,6 +5580,75 @@ mod tests {
                 run.order,
                 vec!["com.example.ExampleTest#alwaysFail".to_string()]
             );
+        }
+    }
+
+    #[test]
+    fn stage4_proven_deterministic_downgrades_when_stage2_victim_passed() {
+        let dir = tempdir().unwrap();
+        let (mut cap, cap_path) = sample_capsule(dir.path());
+        cap.test_runs = vec![CapsuleTestRun {
+            task_path: ":test".to_string(),
+            class_name: Some("com.example.ExampleTest".to_string()),
+            method_name: "sometimesFail".to_string(),
+            outcome: "PASSED".to_string(),
+            duration_ms: 1,
+            fork: Some("Gradle Test Executor 0".to_string()),
+            order: 1,
+            ..Default::default()
+        }];
+        cap.failures = vec![CapsuleFailure {
+            task_path: ":test".to_string(),
+            kind: "test_failure".to_string(),
+            summary: Some("java.lang.AssertionError: intermittent failure".to_string()),
+            class_name: Some("com.example.ExampleTest".to_string()),
+            method_name: Some("sometimesFail".to_string()),
+            fork: Some("Gradle Test Executor 0".to_string()),
+            exception_chain: vec![CapsuleExceptionEntry {
+                r#type: Some("java.lang.AssertionError".to_string()),
+                message: Some("intermittent failure".to_string()),
+            }],
+        }];
+        let cfg = repro_cfg(dir.path(), cap_path);
+        let mut det_proof = sample_proof(ProofVerdict::ProvenDeterministic, None);
+        det_proof.pivot = None;
+        det_proof.flipped_order = None;
+        det_proof.signature_matched = Some(true);
+
+        // Stage 2 victim passes uninstrumented, while Stage 3 sees 0 guided passes and 1 failure,
+        // and Stage 4 returns ProvenDeterministic -> must downgrade to FlakeSuspected.
+        let mut exec = ScriptedExecutor::new(|order| {
+            let mut r = victim_pass_run(order);
+            r.passed_tests = order.to_vec();
+            r
+        });
+        exec.guided = GuidedCheckOutcome {
+            total_schedules: 2,
+            passed: 0,
+            failed: 2,
+            failing_run_ids: vec!["guided-fail-1".to_string()],
+            outcome_breakdown: OutcomeBreakdown {
+                target_failure: 2,
+                ..Default::default()
+            },
+            incidental_failing_run_ids: Vec::new(),
+        };
+        exec.records.insert(
+            "guided-fail-1".to_string(),
+            guided_fail_record("guided-fail-1", "java.lang.AssertionError: intermittent failure"),
+        );
+        exec.proof = Some(det_proof);
+
+        let report =
+            execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec).unwrap();
+        match &report.verdict {
+            ReproVerdict::FlakeSuspected { reason } => {
+                assert!(
+                    reason.contains("uninstrumented victim rerun(s)"),
+                    "unexpected downgrade reason: {reason}"
+                );
+            }
+            other => panic!("expected FlakeSuspected downgrade, got {other:?}"),
         }
     }
 }

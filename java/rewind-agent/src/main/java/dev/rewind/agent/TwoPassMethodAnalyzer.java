@@ -401,6 +401,21 @@ public final class TwoPassMethodAnalyzer {
             "attemptMark"
     );
 
+    private static final Set<String> YIELDING_VARHANDLE_METHODS = unmodifiableSet(
+            "get", "getVolatile", "getAcquire", "getOpaque", "getPlain",
+            "set", "setVolatile", "setRelease", "setOpaque", "setPlain",
+            "compareAndSet", "weakCompareAndSet",
+            "weakCompareAndSetPlain", "weakCompareAndSetAcquire", "weakCompareAndSetRelease",
+            "weakCompareAndSetVolatile",
+            "compareAndExchange", "compareAndExchangeAcquire", "compareAndExchangeRelease",
+            "getAndSet", "getAndSetAcquire", "getAndSetRelease",
+            "getAndAdd", "getAndAddAcquire", "getAndAddRelease",
+            "getAndBitwiseOr", "getAndBitwiseOrAcquire", "getAndBitwiseOrRelease",
+            "getAndBitwiseAnd", "getAndBitwiseAndAcquire", "getAndBitwiseAndRelease",
+            "getAndBitwiseXor", "getAndBitwiseXorAcquire", "getAndBitwiseXorRelease",
+            "acquireFence", "releaseFence", "fullFence", "loadLoadFence", "storeStoreFence"
+    );
+
     private TwoPassMethodAnalyzer() {
     }
 
@@ -1951,6 +1966,9 @@ public final class TwoPassMethodAnalyzer {
         if (owner == null || name == null) {
             return false;
         }
+        if ("java/lang/invoke/VarHandle".equals(owner)) {
+            return YIELDING_VARHANDLE_METHODS.contains(name);
+        }
         if (owner.startsWith("java/util/concurrent/atomic/")) {
             return true;
         }
@@ -2042,7 +2060,6 @@ public final class TwoPassMethodAnalyzer {
         if (insn instanceof MethodInsnNode) {
             MethodInsnNode min = (MethodInsnNode) insn;
             if (isLoopYieldingCall(min.owner, min.name, min.desc)
-                    || "java/lang/invoke/VarHandle".equals(min.owner)
                     || (min.owner != null && min.owner.startsWith("dev/rewind/rt/"))) {
                 return true;
             }
@@ -2096,6 +2113,9 @@ public final class TwoPassMethodAnalyzer {
         }
         if ("java/util/concurrent/locks/LockSupport".equals(owner)) {
             return name.startsWith("park") || "unpark".equals(name);
+        }
+        if ("java/lang/invoke/VarHandle".equals(owner)) {
+            return YIELDING_VARHANDLE_METHODS.contains(name);
         }
         if (owner.startsWith("java/util/concurrent/atomic/")) {
             return YIELDING_ATOMIC_OWNERS.contains(owner)

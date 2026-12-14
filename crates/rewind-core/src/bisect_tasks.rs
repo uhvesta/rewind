@@ -20,6 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 /// Result of evaluating a single candidate Gradle task ordering.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -897,6 +898,131 @@ pub struct ActiveTaskOrderFileGuard {
     path: PathBuf,
 }
 
+static IN_PROCESS_TASK_ORDER_LOCKS: OnceLock<(Mutex<BTreeSet<PathBuf>>, Condvar)> =
+    OnceLock::new();
+
+struct InProcessProjectLock {
+    canon_project: PathBuf,
+}
+
+impl InProcessProjectLock {
+    fn acquire(canon_project: PathBuf) -> Self {
+        let (mu, cv) = IN_PROCESS_TASK_ORDER_LOCKS
+            .get_or_init(|| (Mutex::new(BTreeSet::new()), Condvar::new()));
+        let mut held = mu.lock().unwrap_or_else(|e| e.into_inner());
+        while held.contains(&canon_project) {
+            held = cv.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        held.insert(canon_project.clone());
+        Self { canon_project }
+    }
+}
+
+impl Drop for InProcessProjectLock {
+    fn drop(&mut self) {
+        if let Some((mu, cv)) = IN_PROCESS_TASK_ORDER_LOCKS.get() {
+            let mut held = mu.lock().unwrap_or_else(|e| e.into_inner());
+            held.remove(&self.canon_project);
+            cv.notify_all();
+        }
+    }
+}
+
+/// Project-scoped interprocess lock serializing task-order control file publication,
+/// output cleaning, Gradle execution, report verification, and guard cleanup.
+struct ProjectTaskOrderLockGuard {
+    #[cfg(unix)]
+    _lock_file: fs::File,
+    #[cfg(not(unix))]
+    lock_path: PathBuf,
+    _in_process: InProcessProjectLock,
+}
+
+impl ProjectTaskOrderLockGuard {
+    fn acquire(project_dir: &Path) -> Result<Self> {
+        let canon_project =
+            fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+        let in_process = InProcessProjectLock::acquire(canon_project.clone());
+        let rewind_dir = canon_project.join(".rewind");
+        fs::create_dir_all(&rewind_dir).with_context(|| {
+            format!(
+                "failed to create lock directory '{}'",
+                rewind_dir.display()
+            )
+        })?;
+        let lock_path = rewind_dir.join("active-task-order.lock");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+
+            unsafe extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            const LOCK_EX: i32 = 2;
+
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .with_context(|| {
+                    format!("failed to open task-order lock file '{}'", lock_path.display())
+                })?;
+            loop {
+                let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).with_context(|| {
+                    format!("failed to flock '{}'", lock_path.display())
+                });
+            }
+            Ok(Self {
+                _lock_file: file,
+                _in_process: in_process,
+            })
+        }
+
+        #[cfg(not(unix))]
+        {
+            loop {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock_path)
+                {
+                    Ok(_) => {
+                        return Ok(Self {
+                            lock_path,
+                            _in_process: in_process,
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("failed to create task-order lock '{}'", lock_path.display())
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for ProjectTaskOrderLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
 impl ActiveTaskOrderFileGuard {
     /// Atomically write `.rewind/active-task-order.bin` under `project_dir`.
     pub fn write(project_dir: &Path, seed: u64, order: &[String]) -> Result<Self> {
@@ -1094,20 +1220,147 @@ fn clone_dir_linux_ficlone_inner(
     Ok(())
 }
 
-/// Clone directory `src` to `dst` using native Copy-on-Write (`clonefile(2)` on macOS,
-/// `ioctl(FICLONE)` on Linux) with safe recursive-copy fallback.
-pub fn clone_dir_cow(src: &Path, dst: &Path) -> Result<CowCloneMethod> {
-    if !src.is_dir() {
-        bail!("source directory '{}' does not exist", src.display());
-    }
-    let src_clean: PathBuf = src.components().collect();
-    let dst_clean: PathBuf = dst.components().collect();
-    if src_clean == dst_clean {
+fn check_cow_path_overlap(src_canon: &Path, candidate: &Path, src: &Path, dst: &Path) -> Result<()> {
+    if candidate == src_canon {
         bail!(
-            "source and destination directories must differ ('{}')",
+            "source and destination directories must differ ('{}' vs '{}')",
+            src.display(),
+            dst.display()
+        );
+    }
+    if candidate.starts_with(src_canon) {
+        bail!(
+            "destination directory '{}' cannot be inside source directory '{}'",
+            dst.display(),
             src.display()
         );
     }
+    if src_canon.starts_with(candidate) {
+        bail!(
+            "destination directory '{}' cannot be an ancestor of source directory '{}'",
+            dst.display(),
+            src.display()
+        );
+    }
+    Ok(())
+}
+
+fn resolve_abs_via_nearest_ancestor(abs: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+    use std::path::Component;
+
+    let mut cur = abs.to_path_buf();
+    for _ in 0..=64 {
+        let mut symlink_target = None;
+        let comps: Vec<Component<'_>> = cur.components().collect();
+        if comps.is_empty() {
+            bail!("empty destination path cannot be resolved");
+        }
+        let direct_is_symlink = fs::symlink_metadata(&cur)
+            .is_ok_and(|meta| meta.file_type().is_symlink());
+        if direct_is_symlink {
+            if let Ok(canon_target) = fs::canonicalize(&cur) {
+                symlink_target = Some(canon_target);
+            }
+        }
+
+        let max_k = if direct_is_symlink && matches!(comps.last(), Some(Component::Normal(_))) {
+            comps.len() - 1
+        } else {
+            comps.len()
+        };
+
+        let mut matched: Option<(usize, PathBuf)> = None;
+        for k in (1..=max_k).rev() {
+            let prefix: PathBuf = comps[..k].iter().collect();
+            if let Ok(canon) = fs::canonicalize(&prefix) {
+                matched = Some((k, canon));
+                break;
+            }
+        }
+        let Some((k, base_canon)) = matched else {
+            bail!(
+                "no existing ancestor directory found for '{}'",
+                abs.display()
+            );
+        };
+
+        let tail = &comps[k..];
+        let tail_has_parent = tail.iter().any(|c| matches!(c, Component::ParentDir));
+        let mut resolved = base_canon;
+        let mut root_depth = 0usize;
+        for comp in resolved.components() {
+            if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+                root_depth += 1;
+            }
+        }
+        for comp in tail {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if resolved.components().count() > root_depth {
+                        resolved.pop();
+                    }
+                }
+                Component::Normal(part) => resolved.push(part),
+                Component::Prefix(p) => resolved.push(p.as_os_str()),
+                Component::RootDir => resolved.push(comp.as_os_str()),
+            }
+        }
+
+        if resolved == cur || !tail_has_parent {
+            if symlink_target.is_none() {
+                if let Ok(final_canon) = fs::canonicalize(&resolved) {
+                    resolved = final_canon;
+                }
+            }
+            return Ok((resolved, symlink_target));
+        }
+        cur = resolved;
+    }
+    bail!(
+        "too many symlink/parent traversals resolving '{}'",
+        abs.display()
+    )
+}
+
+/// Canonicalize `src` and resolve `dst` via its nearest existing ancestor, rejecting equal paths
+/// and ancestor/descendant overlaps in either direction before any destination removal occurs.
+pub(crate) fn validate_and_resolve_cow_clone_paths(
+    src: &Path,
+    dst: &Path,
+) -> Result<(PathBuf, PathBuf)> {
+    let src_canon = fs::canonicalize(src)
+        .with_context(|| format!("source directory '{}' does not exist", src.display()))?;
+    if !src_canon.is_dir() {
+        bail!("source directory '{}' does not exist", src.display());
+    }
+    if dst.as_os_str().is_empty() {
+        bail!("destination directory path cannot be empty");
+    }
+    let abs_dst = if dst.is_absolute() {
+        dst.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .with_context(|| {
+                format!(
+                    "failed to resolve current directory for '{}'",
+                    dst.display()
+                )
+            })?
+            .join(dst)
+    };
+    let (dst_resolved, symlink_target) = resolve_abs_via_nearest_ancestor(&abs_dst)?;
+    check_cow_path_overlap(&src_canon, &dst_resolved, src, dst)?;
+    if let Some(ref target_canon) = symlink_target {
+        check_cow_path_overlap(&src_canon, target_canon, src, dst)?;
+    }
+    Ok((src_canon, dst_resolved))
+}
+
+/// Clone directory `src` to `dst` using native Copy-on-Write (`clonefile(2)` on macOS,
+/// `ioctl(FICLONE)` on Linux) with safe recursive-copy fallback.
+pub fn clone_dir_cow(src: &Path, dst: &Path) -> Result<CowCloneMethod> {
+    let (src_clean, dst_clean) = validate_and_resolve_cow_clone_paths(src, dst)?;
 
     remove_path_if_exists(&dst_clean)?;
     if let Some(parent) = dst_clean.parent() {
@@ -1440,6 +1693,7 @@ fn execute_gradle_with_task_control_roots(
     opts: TaskControlOptions,
     roots: &InitScriptLookupRoots,
 ) -> Result<(TaskOrderEval, Option<bool>)> {
+    let _project_lock = ProjectTaskOrderLockGuard::acquire(project_dir)?;
     // Same plugin provisioning as check-build: a real Gradle project that does not apply
     // dev.rewind.jvm gets the rewind init script, or -Prewind.taskOrder would be ignored.
     let injected_init = auto_rewind_init_script_with(project_dir, gradle_args, roots);
@@ -1783,6 +2037,7 @@ pub fn execute_gradle_task_order_with_snapshot_control(
     tasks_to_run: &[String],
     reset_clean_before_run: bool,
 ) -> Result<TaskOrderEval> {
+    let _project_lock = ProjectTaskOrderLockGuard::acquire(project_dir)?;
     let _order_guard = if !tasks_to_run.is_empty() {
         Some(ActiveTaskOrderFileGuard::write(project_dir, 0, tasks_to_run)?)
     } else {
@@ -4103,6 +4358,190 @@ exit 0
                 .to_string()
                 .contains("failed to remove stale task-order report"),
             "unexpected error for non-NotFound remove_file failure: {err_perm:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_dir_cow_rejects_equal_and_overlapping_paths_before_removal() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("parent/src");
+        let sub = src.join("nested");
+        let sibling_keep = root.join("parent/keep.txt");
+        let src_keep = src.join("data.txt");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(&sibling_keep, "keep-sibling").unwrap();
+        fs::write(&src_keep, "keep-src").unwrap();
+        fs::write(sub.join("inner.txt"), "keep-inner").unwrap();
+
+        let src_link = root.join("src_link");
+        symlink(&src, &src_link).unwrap();
+        let parent_link = root.join("parent_link");
+        symlink(root.join("parent"), &parent_link).unwrap();
+
+        // 1. Equal via symlink, relative `missing/..`, and trailing `missing/..`.
+        for candidate in [
+            src.join("missing/.."),
+            src_link.clone(),
+            parent_link.join("src"),
+        ] {
+            let err = clone_dir_cow(&src, &candidate).unwrap_err().to_string();
+            assert!(err.contains("must differ"), "unexpected err: {err}");
+        }
+
+        // 2. Destination inside source (direct, non-existent ancestor, via symlink).
+        for candidate in [
+            sub.clone(),
+            src.join("missing/deep/out"),
+            src_link.join("child"),
+        ] {
+            let err = clone_dir_cow(&src, &candidate).unwrap_err().to_string();
+            assert!(err.contains("inside source"), "unexpected err: {err}");
+        }
+
+        // 3. Destination is ancestor of source (parent, parent via symlink, grandparent via ..).
+        for candidate in [
+            root.join("parent"),
+            parent_link.clone(),
+            src.join("../.."),
+        ] {
+            let err = clone_dir_cow(&src, &candidate).unwrap_err().to_string();
+            assert!(err.contains("ancestor of source"), "unexpected err: {err}");
+        }
+
+        // None of the existing files or directories were deleted before rejection.
+        assert_eq!(fs::read_to_string(&sibling_keep).unwrap(), "keep-sibling");
+        assert_eq!(fs::read_to_string(&src_keep).unwrap(), "keep-src");
+        assert_eq!(
+            fs::read_to_string(sub.join("inner.txt")).unwrap(),
+            "keep-inner"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_task_order_evaluations_do_not_clobber_active_task_order_bin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path();
+        fs::write(proj.join("settings.gradle"), "rootProject.name = 'demo'\n").unwrap();
+        fs::write(proj.join("build.gradle"), "").unwrap();
+
+        let gradlew = proj.join("gradlew");
+        fs::write(
+            &gradlew,
+            r#"#!/usr/bin/env python3
+import os, struct, sys, time
+
+def read_bin():
+    with open(".rewind/active-task-order.bin", "rb") as f:
+        data = f.read()
+    count = struct.unpack_from("<I", data, 24)[0]
+    pos = 28
+    out = []
+    for _ in range(count):
+        ln = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+        out.append(data[pos:pos+ln].decode("utf-8"))
+        pos += ln
+    return out
+
+arg_order = []
+for a in sys.argv[1:]:
+    if a.startswith("-Prewind.taskOrder="):
+        arg_order = a.split("=", 1)[1].split(",")
+
+before = read_bin()
+time.sleep(0.08)
+after = read_bin()
+if before != after or (arg_order and before != arg_order):
+    sys.stderr.write(f"clobbered active-task-order.bin: before={before} after={after} arg={arg_order}\n")
+    sys.exit(1)
+
+os.makedirs("build/reports/rewind", exist_ok=True)
+with open("build/reports/rewind/task-order.txt", "w") as out:
+    for t in before:
+        out.write(t + "\n")
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let orders = [
+            vec![":a".to_string(), ":b".to_string()],
+            vec![":b".to_string(), ":a".to_string()],
+        ];
+        let handles: Vec<_> = orders
+            .into_iter()
+            .map(|order| {
+                let proj_path = proj.to_path_buf();
+                let gradlew_path = gradlew.clone();
+                std::thread::spawn(move || {
+                    execute_gradle_with_task_control(
+                        &proj_path,
+                        &gradlew_path,
+                        &order,
+                        &["--no-configuration-cache".to_string()],
+                        &[],
+                        Some(&order),
+                        None,
+                        None,
+                    )
+                })
+            })
+            .collect();
+        for h in handles {
+            let eval = h.join().unwrap().unwrap();
+            assert!(eval.passed, "concurrent run failed: {}", eval.excerpt);
+        }
+        assert!(
+            !proj.join(ACTIVE_TASK_ORDER_BIN_REL).exists(),
+            "control file must be removed after all guards drop"
+        );
+
+        // Interprocess check: hold OS flock from a child python process and confirm acquire waits.
+        let lock_file = proj.join(".rewind/active-task-order.lock");
+        let child = Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl, sys, time\nf = open(sys.argv[1], 'r+')\nfcntl.flock(f, fcntl.LOCK_EX)\nsys.stdout.write('locked\\n')\nsys.stdout.flush()\ntime.sleep(0.15)\n",
+                lock_file.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::BufRead;
+        let mut child = child;
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "locked");
+
+        let start = std::time::Instant::now();
+        let eval = execute_gradle_with_task_control(
+            proj,
+            &gradlew,
+            &[":a".to_string(), ":b".to_string()],
+            &["--no-configuration-cache".to_string()],
+            &[],
+            Some(&[":a".to_string(), ":b".to_string()]),
+            None,
+            None,
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        let _ = child.wait();
+        assert!(eval.passed);
+        assert!(
+            elapsed >= std::time::Duration::from_millis(100),
+            "ProjectTaskOrderLockGuard must wait for interprocess flock (elapsed={elapsed:?})"
         );
     }
 }

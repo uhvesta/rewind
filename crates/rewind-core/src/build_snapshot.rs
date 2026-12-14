@@ -133,17 +133,7 @@ fn copy_dir_recursive_fallback(src: &Path, dst: &Path) -> Result<()> {
 /// `cp --reflink=auto -R` on Linux) with an automatic `cp -R` / recursive copy
 /// fallback so non-CoW filesystems never fail.
 pub fn clone_dir_cow(src: &Path, dst: &Path) -> Result<CowCloneOutcome> {
-    if !src.is_dir() {
-        bail!("source directory '{}' does not exist", src.display());
-    }
-    let src_clean: PathBuf = src.components().collect();
-    let dst_clean: PathBuf = dst.components().collect();
-    if src_clean == dst_clean {
-        bail!(
-            "source and destination directories must differ ('{}')",
-            src.display()
-        );
-    }
+    let (src_clean, dst_clean) = crate::bisect_tasks::validate_and_resolve_cow_clone_paths(src, dst)?;
 
     let started = Instant::now();
     remove_existing_path(&dst_clean)?;
@@ -3185,5 +3175,41 @@ mod tests {
         assert_eq!(json_events[2].op, BuildSyscallOp::OpenRead);
         assert_eq!(json_events[3].op, BuildSyscallOp::OpenRead);
         assert_eq!(json_events[4].op, BuildSyscallOp::OpenRead);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_snapshot_clone_dir_cow_rejects_equal_and_overlapping_paths_before_removal() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDirGuard::new("cow-overlap").unwrap();
+        let root = dir.path();
+        let src = root.join("parent/build");
+        let sub = src.join("sub");
+        let sibling_keep = root.join("parent/keep.txt");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(&sibling_keep, "keep-sibling").unwrap();
+        fs::write(src.join("out.txt"), "keep-src").unwrap();
+
+        let src_link = root.join("build_link");
+        symlink(&src, &src_link).unwrap();
+
+        let candidates: [PathBuf; 5] = [
+            src.join("missing/.."),
+            src_link.clone(),
+            sub.clone(),
+            src_link.join("nested"),
+            root.join("parent"),
+        ];
+        for candidate in &candidates {
+            assert!(
+                clone_dir_cow(&src, candidate).is_err(),
+                "expected overlap/equality error for {}",
+                candidate.display()
+            );
+        }
+
+        assert_eq!(fs::read_to_string(&sibling_keep).unwrap(), "keep-sibling");
+        assert_eq!(fs::read_to_string(src.join("out.txt")).unwrap(), "keep-src");
     }
 }

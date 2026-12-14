@@ -198,15 +198,33 @@ enum ProjectCopyMode {
     PreserveIncrementalState,
 }
 
-pub(crate) fn should_skip_copy_entry(root: &Path, path: &Path, is_dir: bool) -> bool {
+/// Shared source-tree exclusions applied consistently to both clean and incremental copies.
+/// Preserves `.git` and source/dependency lockfiles (e.g. `versions.lock`) across modes.
+fn should_skip_shared_source_entry(root: &Path, path: &Path, is_dir: bool) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    (is_dir
-        && matches!(name.as_ref(), "build" | "target")
-        && path.parent().is_some_and(|dir| is_project_dir(root, dir)))
-        || (is_dir && matches!(name.as_ref(), "node_modules" | ".venv"))
+    (is_dir && matches!(name.as_ref(), "node_modules" | ".venv"))
         || (name.starts_with("bazel-") && path.parent() == Some(root))
-        || name.as_ref() == ".gradle"
         || name.starts_with(".rewind")
+}
+
+/// Known transient build-state lock files (such as `.gradle/*.lock` and `.gradle/<ver>/*.lock`).
+/// Source and dependency lockfiles outside `.gradle` (such as `versions.lock`) are preserved.
+fn is_transient_build_state_lock(root: &Path, path: &Path, is_dir: bool) -> bool {
+    if is_dir {
+        return false;
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if !name.ends_with(".lock") {
+        return false;
+    }
+    path.strip_prefix(root)
+        .ok()
+        .and_then(Path::parent)
+        .is_some_and(|parent| parent.components().any(|c| c.as_os_str() == ".gradle"))
+}
+
+pub(crate) fn should_skip_copy_entry(root: &Path, path: &Path, is_dir: bool) -> bool {
+    should_skip_copy_entry_for_mode(root, path, is_dir, ProjectCopyMode::CleanBuild)
 }
 
 fn should_skip_copy_entry_for_mode(
@@ -215,16 +233,18 @@ fn should_skip_copy_entry_for_mode(
     is_dir: bool,
     mode: ProjectCopyMode,
 ) -> bool {
+    if should_skip_shared_source_entry(root, path, is_dir) {
+        return true;
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
     match mode {
-        ProjectCopyMode::CleanBuild => should_skip_copy_entry(root, path, is_dir),
-        ProjectCopyMode::PreserveIncrementalState => {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            name.as_ref() == ".git"
-                || name.starts_with(".rewind")
-                || (!is_dir && name.ends_with(".lock"))
-                || (is_dir && matches!(name.as_ref(), "node_modules" | ".venv"))
-                || (name.starts_with("bazel-") && path.parent() == Some(root))
+        ProjectCopyMode::CleanBuild => {
+            (is_dir
+                && matches!(name.as_ref(), "build" | "target")
+                && path.parent().is_some_and(|dir| is_project_dir(root, dir)))
+                || name.as_ref() == ".gradle"
         }
+        ProjectCopyMode::PreserveIncrementalState => is_transient_build_state_lock(root, path, is_dir),
     }
 }
 
@@ -249,10 +269,11 @@ pub(crate) fn copy_project_for_build_excluding(
 }
 
 /// Recursively copy a project directory while preserving `build/`, subproject `build/`,
-/// `target/`, and `.gradle/` incremental compilation state.
+/// `target/`, `.gradle/` incremental compilation state, `.git`, and source/dependency lockfiles.
 ///
-/// Excludes `.git`, `.rewind`, `.rewind-rt`, `node_modules`, `.venv`, root `bazel-*`
-/// entries, symlinks escaping the project root, and transient daemon lock files (`*.lock`).
+/// Shares source-copy exclusions (`.rewind*`, `node_modules`, `.venv`, root `bazel-*`) with
+/// [`copy_project_for_build`], skips symlinks escaping the project root, and excludes only known
+/// transient build-state lock files (`.gradle/**/*.lock`).
 pub fn copy_project_preserving_incremental_state(src: &Path, dst: &Path) -> Result<()> {
     copy_project_with_mode(src, dst, ProjectCopyMode::PreserveIncrementalState, &[])
 }
@@ -2605,13 +2626,21 @@ mod tests {
         let dst = tempfile::tempdir().unwrap();
         create_sample_project(src.path());
 
-        // Add subproject build/, .rewind-rt/, gradle.lockfile, and daemon *.lock files.
+        // Add subproject build/, .rewind-rt/, source/dependency lockfiles, and transient .gradle/*.lock files.
         fs::create_dir_all(src.path().join("sub/build/classes/java/main")).unwrap();
         fs::write(src.path().join("sub/build.gradle.kts"), "// sub\n").unwrap();
         fs::write(src.path().join("sub/build/classes/java/main/Sub.class"), b"sub").unwrap();
         fs::create_dir_all(src.path().join(".rewind-rt/runs")).unwrap();
         fs::write(src.path().join(".rewind-rt/runs/run.json"), "{}").unwrap();
         fs::write(src.path().join("gradle.lockfile"), "dep=1\n").unwrap();
+        fs::write(src.path().join("versions.lock"), "com.acme:lib=1.2.3\n").unwrap();
+        fs::create_dir_all(src.path().join("gradle/dependency-locks")).unwrap();
+        fs::write(
+            src.path().join("gradle/dependency-locks/compileClasspath.lock"),
+            "com.acme:dep=2.0.0\n",
+        )
+        .unwrap();
+        fs::write(src.path().join(".gradle/daemon.lock"), "locked").unwrap();
         fs::write(src.path().join(".gradle/8.0/fileHashes.lock"), "locked").unwrap();
         fs::write(src.path().join(".gradle/8.0/executionHistory.bin"), b"history").unwrap();
 
@@ -2633,7 +2662,7 @@ mod tests {
 
         copy_project_preserving_incremental_state(src.path(), dst.path()).unwrap();
 
-        // Incremental state preserved.
+        // Incremental state, .git, and source/dependency lockfiles preserved.
         assert!(dst.path().join("build/stale/old.jar").is_file());
         assert!(dst
             .path()
@@ -2642,13 +2671,19 @@ mod tests {
         assert!(dst.path().join("target/debug/bin").is_file());
         assert!(dst.path().join(".gradle/8.0/executionHistory.bin").is_file());
         assert!(dst.path().join("gradle.lockfile").is_file());
+        assert!(dst.path().join("versions.lock").is_file());
+        assert!(dst
+            .path()
+            .join("gradle/dependency-locks/compileClasspath.lock")
+            .is_file());
+        assert!(dst.path().join(".git/HEAD").is_file());
+        assert!(dst.path().join(".gradle/8.0/lock").is_file());
 
-        // Excluded entries.
-        assert!(!dst.path().join(".git").exists());
+        // Excluded entries (transient .gradle/*.lock, .rewind*, escaping symlinks).
         assert!(!dst.path().join(".rewind").exists());
         assert!(!dst.path().join(".rewind-rt").exists());
+        assert!(!dst.path().join(".gradle/daemon.lock").exists());
         assert!(!dst.path().join(".gradle/8.0/fileHashes.lock").exists());
-        assert!(dst.path().join(".gradle/8.0/lock").is_file());
 
         #[cfg(unix)]
         {
@@ -2662,6 +2697,36 @@ mod tests {
                 .mode();
             assert_ne!(mode & 0o100, 0, "gradlew must remain executable");
         }
+    }
+
+    #[test]
+    fn l_stat_02_clean_and_incremental_copies_preserve_git_and_non_gradle_lockfiles() {
+        let src = tempfile::tempdir().unwrap();
+        let clean_dst = tempfile::tempdir().unwrap();
+        let inc_dst = tempfile::tempdir().unwrap();
+        create_sample_project(src.path());
+
+        fs::write(src.path().join("versions.lock"), "v=1\n").unwrap();
+        fs::create_dir_all(src.path().join("sub/.gradle/8.0")).unwrap();
+        fs::write(src.path().join("sub/build.gradle.kts"), "// sub\n").unwrap();
+        fs::write(src.path().join("sub/versions.lock"), "sub=1\n").unwrap();
+        fs::write(src.path().join("sub/.gradle/8.0/fileHashes.lock"), "locked").unwrap();
+        fs::create_dir_all(src.path().join("node_modules/pkg")).unwrap();
+        fs::write(src.path().join("node_modules/pkg/a.js"), "x").unwrap();
+
+        copy_project_for_build(src.path(), clean_dst.path()).unwrap();
+        copy_project_preserving_incremental_state(src.path(), inc_dst.path()).unwrap();
+
+        for dst in [clean_dst.path(), inc_dst.path()] {
+            assert!(dst.join(".git/HEAD").is_file());
+            assert!(dst.join("versions.lock").is_file());
+            assert!(dst.join("sub/versions.lock").is_file());
+            assert!(!dst.join("node_modules").exists());
+            assert!(!dst.join(".rewind").exists());
+            assert!(!dst.join("sub/.gradle/8.0/fileHashes.lock").exists());
+        }
+        assert!(!clean_dst.path().join("sub/.gradle").exists());
+        assert!(inc_dst.path().join("sub/.gradle/8.0").is_dir());
     }
 
     #[test]

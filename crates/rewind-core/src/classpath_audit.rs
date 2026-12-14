@@ -457,6 +457,12 @@ fn classify_jar_class_entry(norm_path: &str) -> Option<(u16, String)> {
     }
     let (version, rel_path) = if let Some(after) = trimmed.strip_prefix("META-INF/versions/") {
         let (ver_str, rest) = after.split_once('/')?;
+        if ver_str.is_empty()
+            || ver_str.starts_with('0')
+            || !ver_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
         let ver = ver_str.parse::<u16>().ok()?;
         if ver < 9 || rest.is_empty() || rest.starts_with("META-INF/") {
             return None;
@@ -4031,6 +4037,127 @@ mod tests {
         let cr_sec_rep =
             audit_classpath(&[cr_sec_jar], &["com.acme.Foo#v17Method()V".to_string()]).unwrap();
         assert_eq!(cr_sec_rep.resolutions[0].winner_has_member, Some(false));
+    }
+
+    #[test]
+    fn l_stat_06_requires_canonical_decimal_version_for_multi_release_entries() {
+        assert_eq!(
+            classify_jar_class_entry("META-INF/versions/9/com/acme/Foo.class"),
+            Some((9, "com/acme/Foo.class".to_string()))
+        );
+        assert_eq!(
+            classify_jar_class_entry("META-INF/versions/21/com/acme/Foo.class"),
+            Some((21, "com/acme/Foo.class".to_string()))
+        );
+        for bad in [
+            "META-INF/versions/09/com/acme/Foo.class",
+            "META-INF/versions/+9/com/acme/Foo.class",
+            "META-INF/versions/-9/com/acme/Foo.class",
+            "META-INF/versions/009/com/acme/Foo.class",
+            "META-INF/versions/0/com/acme/Foo.class",
+            "META-INF/versions/8/com/acme/Foo.class",
+            "META-INF/versions/08/com/acme/Foo.class",
+            "META-INF/versions/+17/com/acme/Foo.class",
+            "META-INF/versions/ 9/com/acme/Foo.class",
+            "META-INF/versions/9 /com/acme/Foo.class",
+            "META-INF/versions//com/acme/Foo.class",
+        ] {
+            assert_eq!(
+                classify_jar_class_entry(bad),
+                None,
+                "non-canonical version entry '{bad}' must be rejected"
+            );
+        }
+
+        let dir = tempdir().unwrap();
+        let foo_v8 = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "baseOnly",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let foo_bad = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "badVersionMethod",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let only_bad = build_minimal_class(
+            "com/acme/OnlyBad",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "ping",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let foo_v9 = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "baseOnly",
+                    descriptor: "()V",
+                },
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "v9Method",
+                    descriptor: "()V",
+                },
+            ],
+            false,
+        );
+
+        let mr_jar = dir.path().join("mr-noncanon.jar");
+        fs::write(
+            &mr_jar,
+            build_stored_jar(&[
+                (
+                    "META-INF/MANIFEST.MF",
+                    b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n",
+                ),
+                ("com/acme/Foo.class", &foo_v8),
+                ("META-INF/versions/09/com/acme/Foo.class", &foo_bad),
+                ("META-INF/versions/+9/com/acme/Foo.class", &foo_bad),
+                ("META-INF/versions/09/com/acme/OnlyBad.class", &only_bad),
+                ("META-INF/versions/+9/com/acme/OnlyBad.class", &only_bad),
+                ("META-INF/versions/9/com/acme/Foo.class", &foo_v9),
+            ]),
+        )
+        .unwrap();
+
+        let rep = audit_classpath_with_release(
+            &[mr_jar],
+            &[
+                "com.acme.Foo#v9Method()V".to_string(),
+                "com.acme.Foo#badVersionMethod()V".to_string(),
+                "com.acme.OnlyBad#ping()V".to_string(),
+            ],
+            false,
+            Some(17),
+        )
+        .unwrap();
+        assert_eq!(rep.resolutions[0].winner_has_member, Some(true));
+        assert_eq!(rep.resolutions[1].winner_has_member, Some(false));
+        assert!(!rep.resolutions[2].class_found);
     }
 
     #[test]
