@@ -493,10 +493,15 @@ pub fn analyze_failure(
             wave_results.sort_by_key(|(i, _)| *i);
 
             for (_i, rec) in wave_results {
+                probe_cleanup.push(rec.run_id.clone());
+                // Stop incorporating later wave samples once the first eligible passing sample
+                // is found (or abort threshold is hit), while still tracking temp artifacts for cleanup.
+                if !passing_runs.is_empty() || divergence_aborted.get() {
+                    continue;
+                }
                 samples_executed += 1;
                 total += 1;
                 all_run_ids.push(rec.run_id.clone());
-                probe_cleanup.push(rec.run_id.clone());
 
                 let outcome = classify_outcome(&rec);
                 if rec.status == RunStatus::Divergence || !outcome.is_valid_run() {
@@ -506,7 +511,6 @@ pub fn analyze_failure(
                     consecutive_divergences += 1;
                     if invalid_probes >= 3 || consecutive_divergences >= 3 {
                         divergence_aborted.set(true);
-                        break;
                     }
                 } else if outcome == OutcomeClass::TargetPass {
                     consecutive_divergences = 0;
@@ -799,9 +803,10 @@ elif [ "$mode" = "fork" ]; then
   if [ "$fork_step" -ge 5 ]; then
     will_fail=1
   else
-    # deterministic pass when seed is even, fail when odd (50% fail rate -> fails(k) is false!)
-    rem=$((seed % 2))
-    if [ "$rem" -eq 1 ]; then will_fail=1; fi
+    # deterministic pass when seed is even, fail when odd (avoid POSIX $((seed % 2)) signed i64 overflow)
+    case "$seed" in
+      *[13579]) will_fail=1 ;;
+    esac
   fi
 fi
 
@@ -1833,8 +1838,9 @@ elif [ "$mode" = "fork" ]; then
   if [ "$fork_step" -ge 5 ]; then
     will_fail=1
   else
-    rem=$((seed % 2))
-    if [ "$rem" -eq 1 ]; then will_fail=1; fi
+    case "$seed" in
+      *[13579]) will_fail=1 ;;
+    esac
   fi
 fi
 cat > "$run_dir/events.jsonl" <<EOF
@@ -1881,7 +1887,7 @@ fi
 while IFS= read -r line; do
   case "$line" in
     *'"op":"ping"'*)
-      printf '{{"ok":true}}\n'
+      printf '{{"op":"pong","ok":true}}\n'
       ;;
     *'"op":"shutdown"'*)
       exit 0
@@ -1896,8 +1902,9 @@ while IFS= read -r line; do
       if [ "$fork_step" -ge 5 ]; then
         will_fail=1
       else
-        rem=$((seed % 2))
-        if [ "$rem" -eq 1 ]; then will_fail=1; fi
+        case "$seed" in
+          *[13579]) will_fail=1 ;;
+        esac
       fi
       cat > "$run_dir/events.jsonl" <<EOF
 {{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"seed=$seed"}}
@@ -2706,5 +2713,221 @@ done
             "matching TargetFailure probes across 24 samples must produce deciding_step == Some(0)"
         );
         assert_eq!(matching.samples_executed, CONFIRM_LO_SAMPLES);
+    }
+
+    #[test]
+    fn f09_mock_worker_handles_u64_above_i64_max_and_parallel_wave_stops_after_first_pass() {
+        let _env_lock = crate::runner::KEEP_PROBES_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = MockRaceAdapter;
+
+        // Exercise MockRaceAdapter directly with u64 > i64::MAX seeds (both even and odd).
+        let mut req = make_blocker_template_req("app.py::test_race");
+        req.runtime = RuntimeKind::Python;
+        req.mode = RunMode::Fork {
+            parent_run_id: "parent".to_string(),
+            parent_dir: dir.path().to_path_buf(),
+            from_step: 2,
+        };
+        req.seed = u64::MAX - 1; // even -> pass
+        let even_rec = execute_single_run(&store, &adapter, &req).unwrap();
+        assert_eq!(even_rec.status, RunStatus::Pass);
+
+        req.seed = u64::MAX; // odd -> fail
+        let odd_rec = execute_single_run(&store, &adapter, &req).unwrap();
+        assert_eq!(odd_rec.status, RunStatus::Fail);
+
+        // Parallel wave where sample 0 is an eligible pass and samples 1..=3 are invalid
+        // (Divergence): later wave samples must NOT count as invalid probes or abort analysis,
+        // and their probe run dirs must still be cleaned up.
+        struct PassFirstThenDivergenceAdapter;
+        impl WorkerAdapter for PassFirstThenDivergenceAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                use crate::schema::WorkerResult;
+                let is_fork = matches!(req.mode, RunMode::Fork { .. });
+                let fork_step = match req.mode {
+                    RunMode::Fork { from_step, .. } => from_step,
+                    _ => 0,
+                };
+                let first_fork_seed = derive_seed(42, fork_step, 0);
+                let events = vec![
+                    CanonicalEvent {
+                        step: 0,
+                        t: 0,
+                        tid: "T0".into(),
+                        kind: EventKind::RunStart,
+                        op: "start".into(),
+                        loc: "".into(),
+                        res: "".into(),
+                        detail: "".into(),
+                    },
+                    CanonicalEvent {
+                        step: 1,
+                        t: 10,
+                        tid: "T0".into(),
+                        kind: EventKind::Step,
+                        op: "line".into(),
+                        loc: "app.py:10".into(),
+                        res: "".into(),
+                        detail: "".into(),
+                    },
+                    CanonicalEvent {
+                        step: 2,
+                        t: 20,
+                        tid: "T1".into(),
+                        kind: EventKind::MemWrite,
+                        op: "write".into(),
+                        loc: "app.py:20".into(),
+                        res: "count".into(),
+                        detail: "".into(),
+                    },
+                ];
+                let jsonl = serialize_events(&events)?;
+                std::fs::write(run_dir.join("events.jsonl"), jsonl)?;
+
+                let result = if !is_fork || fork_step >= 2 {
+                    WorkerResult {
+                        status: RunStatus::Fail,
+                        exit_code: 1,
+                        steps: 2,
+                        virtual_time_ns: 20,
+                        event_count: Some(events.len() as u64),
+                        event_hash: None,
+                        failure: Some(FailureInfo {
+                            kind: "assertion".to_string(),
+                            message: "count mismatch".to_string(),
+                            step: Some(2),
+                            thread: Some("T1".to_string()),
+                            location: None,
+                            deadlock: None,
+                            divergence: None,
+                        }),
+                        first_concurrent_step: None,
+                        last_concurrent_step: None,
+                        had_unmanaged: false,
+                        had_external_io: false,
+                        replayable: Some(true),
+                        unmanaged_threads_observed: None,
+                        unmanaged_thread_names: None,
+                        target_reached: Some(true),
+                        target_name: None,
+                        target_entry: Some(true),
+                        assertion_entry: None,
+                        causal_boundary_reached: None,
+                        valid_completion: None,
+                        first_blocker: None,
+                        fault_telemetry: None,
+                        instrumentation_gaps: None,
+                    }
+                } else if req.seed == first_fork_seed {
+                    WorkerResult {
+                        status: RunStatus::Pass,
+                        exit_code: 0,
+                        steps: 2,
+                        virtual_time_ns: 20,
+                        event_count: Some(events.len() as u64),
+                        event_hash: None,
+                        failure: None,
+                        first_concurrent_step: None,
+                        last_concurrent_step: None,
+                        had_unmanaged: false,
+                        had_external_io: false,
+                        replayable: Some(true),
+                        unmanaged_threads_observed: None,
+                        unmanaged_thread_names: None,
+                        target_reached: Some(true),
+                        target_name: None,
+                        target_entry: Some(true),
+                        assertion_entry: None,
+                        causal_boundary_reached: None,
+                        valid_completion: None,
+                        first_blocker: None,
+                        fault_telemetry: None,
+                        instrumentation_gaps: None,
+                    }
+                } else {
+                    WorkerResult {
+                        status: RunStatus::Divergence,
+                        exit_code: 1,
+                        steps: 2,
+                        virtual_time_ns: 20,
+                        event_count: Some(events.len() as u64),
+                        event_hash: None,
+                        failure: Some(FailureInfo {
+                            kind: "divergence".to_string(),
+                            message: "replay diverged".to_string(),
+                            step: Some(2),
+                            thread: Some("T1".to_string()),
+                            location: None,
+                            deadlock: None,
+                            divergence: None,
+                        }),
+                        first_concurrent_step: None,
+                        last_concurrent_step: None,
+                        had_unmanaged: false,
+                        had_external_io: false,
+                        replayable: Some(true),
+                        unmanaged_threads_observed: None,
+                        unmanaged_thread_names: None,
+                        target_reached: Some(true),
+                        target_name: None,
+                        target_entry: Some(true),
+                        assertion_entry: None,
+                        causal_boundary_reached: None,
+                        valid_completion: None,
+                        first_blocker: None,
+                        fault_telemetry: None,
+                        instrumentation_gaps: None,
+                    }
+                };
+                std::fs::write(
+                    run_dir.join(".worker_result.json"),
+                    serde_json::to_string(&result)?,
+                )?;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), "true".to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir2 = tempdir().unwrap();
+        let store2 = RunStore::new(dir2.path().join("runs"));
+        let mut base = make_blocker_template_req("app.py::test_race");
+        base.seed = 42;
+        let fail_rec = execute_single_run(&store2, &PassFirstThenDivergenceAdapter, &base).unwrap();
+        let (_, fail_dir) = store2.resolve_run(&fail_rec.run_id).unwrap();
+
+        let par_res = analyze_failure(
+            &store2,
+            &PassFirstThenDivergenceAdapter,
+            &base,
+            &fail_rec,
+            &fail_dir,
+            &[],
+            Some(4),
+        )
+        .unwrap();
+        assert_eq!(par_res.deciding_step, Some(2));
+        assert_eq!(par_res.passing_fork_step, Some(1));
+        assert!(par_res.passing_fork_run_id.is_some());
+        // Only the original fail run and the retained passing_fork_run_id may remain on disk.
+        let kept_dirs: Vec<String> = std::fs::read_dir(store2.root())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept_dirs.len(), 2, "expected only fail + kept pass fork, got {kept_dirs:?}");
     }
 }

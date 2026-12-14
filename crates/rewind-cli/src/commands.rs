@@ -374,7 +374,7 @@ pub fn infer_check_runtime(
     if python.python.is_some()
         || python.venv.is_some()
         || !matches!(python.runner, rewindpy_cli::project::RunnerMode::Auto)
-        || !matches!(python.preempt_on, rewindpy_cli::project::PreemptOn::SharedOp)
+        || python.preempt_on.is_some()
     {
         return RuntimeKind::Python;
     }
@@ -3352,7 +3352,7 @@ mod tests {
         );
         // Explicit `--preempt-on line` still infers Python
         let py_line = PythonCliExtra {
-            preempt_on: rewindpy_cli::project::PreemptOn::Line,
+            preempt_on: Some(rewindpy_cli::project::PreemptOn::Line),
             ..PythonCliExtra::default()
         };
         assert_eq!(

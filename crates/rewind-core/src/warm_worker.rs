@@ -26,7 +26,10 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WarmWorkerRequest {
-    Ping,
+    Ping {
+        #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
     Run {
         #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
@@ -64,6 +67,10 @@ pub struct WarmWorkerPoolConfig {
     pub verify_sample_interval: Option<usize>,
     pub wall_timeout_ms: u64,
     pub verify_non_pass: bool,
+    /// Accept legacy handshake replies (`"ready"`, `{"op":"ready"}`, `{"ok":true}`) when explicitly enabled.
+    pub allow_legacy_handshake: bool,
+    /// Require the `pong` response to echo the `ping` `requestId` nonce.
+    pub require_ping_request_id: bool,
 }
 
 impl Default for WarmWorkerPoolConfig {
@@ -73,6 +80,8 @@ impl Default for WarmWorkerPoolConfig {
             verify_sample_interval: Some(20),
             wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
             verify_non_pass: true,
+            allow_legacy_handshake: false,
+            require_ping_request_id: false,
         }
     }
 }
@@ -200,16 +209,64 @@ fn write_lifecycle_sidecar(run_dir: &std::path::Path, reason: &str, surviving_th
 const MAX_SKIPPED_NOISE_LINES: usize = 5;
 
 fn is_valid_ping_json(val: &serde_json::Value) -> bool {
+    is_valid_ping_json_with_legacy(val, false)
+}
+
+fn is_valid_ping_json_with_legacy(val: &serde_json::Value, allow_legacy: bool) -> bool {
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        return false;
+    }
+    let op_is_pong = val
+        .get("op")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("pong"));
+    let type_is_pong = val
+        .get("type")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("pong"));
+    if op_is_pong || type_is_pong {
+        return true;
+    }
+    if !allow_legacy {
+        return false;
+    }
     val.get("ok").and_then(|v| v.as_bool()) == Some(true)
         || val
             .get("op")
             .and_then(|v| v.as_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("pong") || s.eq_ignore_ascii_case("ready"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("ready"))
         || val.get("status").and_then(|v| v.as_str()).is_some_and(|s| {
             s.eq_ignore_ascii_case("pong")
                 || s.eq_ignore_ascii_case("ready")
                 || s.eq_ignore_ascii_case("ok")
         })
+}
+
+fn is_jvm_warm_server_command(cmd_spec: &WorkerCommand) -> bool {
+    cmd_spec
+        .args
+        .iter()
+        .any(|a| a == "dev.rewind.agent.RewindRunner")
+        && (cmd_spec.args.iter().any(|a| a == "--server")
+            || cmd_spec.env.iter().any(|(k, v)| {
+                (k == "REWIND_WARM_WORKER" || k == "REWIND_JVM_WARM_WORKER")
+                    && (v == "1" || v.eq_ignore_ascii_case("true"))
+            }))
+}
+
+fn join_thread_bounded(handle: JoinHandle<()>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
+}
+
+struct StdinWriteMsg {
+    bytes: Vec<u8>,
+    ack: mpsc::SyncSender<std::io::Result<()>>,
 }
 
 fn is_protocol_error_json(val: &serde_json::Value) -> bool {
@@ -236,10 +293,14 @@ fn format_skipped_noise(skipped_lines: &[String]) -> String {
 /// Client managing a single persistent warm worker process over stdin/stdout JSON lines.
 pub struct WarmWorkerClient {
     guard: ChildKillGuard,
+    stdin_tx: Option<mpsc::SyncSender<StdinWriteMsg>>,
+    writer_thread: Option<JoinHandle<()>>,
     stdout_rx: mpsc::Receiver<std::io::Result<Option<String>>>,
     reader_thread: Option<JoinHandle<()>>,
     wall_timeout_ms: u64,
     supports_request_id: bool,
+    allow_legacy_handshake: bool,
+    require_ping_request_id: bool,
 }
 
 impl WarmWorkerClient {
@@ -250,6 +311,22 @@ impl WarmWorkerClient {
 
     /// Spawn a persistent warm worker from `cmd_spec` with an explicit wall-clock timeout.
     pub fn spawn_with_timeout(cmd_spec: &WorkerCommand, wall_timeout_ms: u64) -> Result<Self> {
+        Self::spawn_with_handshake(
+            cmd_spec,
+            wall_timeout_ms,
+            false,
+            is_jvm_warm_server_command(cmd_spec),
+        )
+    }
+
+    /// Spawn a persistent warm worker with explicit handshake options (`allow_legacy_handshake`,
+    /// `require_ping_request_id`).
+    pub fn spawn_with_handshake(
+        cmd_spec: &WorkerCommand,
+        wall_timeout_ms: u64,
+        allow_legacy_handshake: bool,
+        require_ping_request_id: bool,
+    ) -> Result<Self> {
         let effective_timeout_ms = effective_wall_timeout_ms(wall_timeout_ms);
         let mut cmd = Command::new(&cmd_spec.program);
         cmd.args(&cmd_spec.args)
@@ -283,9 +360,25 @@ impl WarmWorkerClient {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn warm worker '{}'", cmd_spec.program))?;
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let guard = ChildKillGuard::from_group_leader(child);
+        let stdin = stdin.context("warm worker stdin was not piped")?;
         let stdout = stdout.context("warm worker stdout was not piped")?;
+
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<StdinWriteMsg>(1);
+        let writer_thread = std::thread::spawn(move || {
+            let mut stdin = stdin;
+            while let Ok(msg) = stdin_rx.recv() {
+                let res = stdin.write_all(&msg.bytes).and_then(|_| stdin.flush());
+                let failed = res.is_err();
+                let _ = msg.ack.send(res);
+                if failed {
+                    break;
+                }
+            }
+            drop(stdin);
+        });
 
         let (tx, rx) = mpsc::channel();
         let reader_thread = std::thread::spawn(move || {
@@ -316,10 +409,14 @@ impl WarmWorkerClient {
 
         let mut client = Self {
             guard,
+            stdin_tx: Some(stdin_tx),
+            writer_thread: Some(writer_thread),
             stdout_rx: rx,
             reader_thread: Some(reader_thread),
             wall_timeout_ms: effective_timeout_ms,
             supports_request_id: false,
+            allow_legacy_handshake,
+            require_ping_request_id,
         };
         client.ping()?;
         Ok(client)
@@ -331,16 +428,70 @@ impl WarmWorkerClient {
         self.supports_request_id
     }
 
-    fn send_request(&mut self, req: &WarmWorkerRequest) -> Result<()> {
-        let stdin = self
-            .guard
-            .stdin_mut()
-            .context("warm worker stdin is closed")?;
-        let mut line = serde_json::to_string(req)?;
+    fn send_request_with_deadline(
+        &mut self,
+        req: &WarmWorkerRequest,
+        deadline: Instant,
+        total_timeout: Duration,
+    ) -> std::result::Result<(), WarmRunError> {
+        let total_timeout_ms = total_timeout.as_millis().min(u64::MAX as u128) as u64;
+        let remaining = match deadline.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => rem,
+            _ => {
+                self.stdin_tx.take();
+                self.guard.kill_and_reap();
+                return Err(WarmRunError::Timeout(total_timeout_ms));
+            }
+        };
+        let mut line = serde_json::to_string(req)
+            .map_err(|e| WarmRunError::Transport(anyhow::Error::new(e)))?;
         line.push('\n');
-        stdin.write_all(line.as_bytes())?;
-        stdin.flush()?;
-        Ok(())
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let send_res = {
+            let tx = self.stdin_tx.as_ref().ok_or_else(|| {
+                WarmRunError::Transport(anyhow::anyhow!("warm worker stdin is closed"))
+            })?;
+            tx.try_send(StdinWriteMsg {
+                bytes: line.into_bytes(),
+                ack: ack_tx,
+            })
+        };
+        match send_res {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.stdin_tx.take();
+                self.guard.kill_and_reap();
+                return Err(WarmRunError::Transport(anyhow::anyhow!(
+                    "warm worker stdin writer is busy"
+                )));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.stdin_tx.take();
+                return Err(WarmRunError::Transport(anyhow::anyhow!(
+                    "warm worker stdin is closed"
+                )));
+            }
+        }
+        match ack_rx.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.stdin_tx.take();
+                Err(WarmRunError::Transport(
+                    anyhow::Error::new(e).context("failed writing warm worker request"),
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.stdin_tx.take();
+                self.guard.kill_and_reap();
+                Err(WarmRunError::Timeout(total_timeout_ms))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.stdin_tx.take();
+                Err(WarmRunError::Transport(anyhow::anyhow!(
+                    "warm worker stdin writer disconnected"
+                )))
+            }
+        }
     }
 
     fn read_non_empty_line_timeout(
@@ -359,6 +510,7 @@ impl WarmWorkerClient {
                 anyhow::anyhow!("warm worker stdout reader disconnected"),
             )),
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.stdin_tx.take();
                 self.guard.kill_and_reap();
                 let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
                 Err(WarmRunError::Timeout(timeout_ms))
@@ -366,21 +518,34 @@ impl WarmWorkerClient {
         }
     }
 
-    /// Send `{"op":"ping"}` and validate a `pong` / `ready` / `{"ok":true}` handshake reply.
+    /// Send `{"op":"ping","requestId":...}` and validate the matching `pong` handshake reply.
     pub fn ping(&mut self) -> Result<()> {
         self.supports_request_id = false;
-        self.send_request(&WarmWorkerRequest::Ping)?;
-        let timeout = Duration::from_millis(self.wall_timeout_ms);
+        let ping_req_id = generate_request_id();
+        let ping_timeout_ms = self
+            .wall_timeout_ms
+            .saturating_add(watchdog_kill_grace_ms(self.wall_timeout_ms));
+        let timeout = Duration::from_millis(ping_timeout_ms);
         let deadline = Instant::now() + timeout;
         let mut skipped_lines: Vec<String> = Vec::new();
+        if let Err(e) = self.send_request_with_deadline(
+            &WarmWorkerRequest::Ping {
+                request_id: Some(ping_req_id.clone()),
+            },
+            deadline,
+            timeout,
+        ) {
+            return Err(anyhow::anyhow!("{e}"));
+        }
         loop {
             let remaining = match deadline.checked_duration_since(Instant::now()) {
                 Some(rem) if !rem.is_zero() => rem,
                 _ => {
+                    self.stdin_tx.take();
                     self.guard.kill_and_reap();
                     bail!(
                         "warm worker ping timed out after {}ms{}",
-                        self.wall_timeout_ms,
+                        ping_timeout_ms,
                         format_skipped_noise(&skipped_lines)
                     );
                 }
@@ -394,13 +559,28 @@ impl WarmWorkerClient {
                     ));
                 }
             };
-            if line.eq_ignore_ascii_case("pong") || line.eq_ignore_ascii_case("ready") {
+            if self.allow_legacy_handshake
+                && (line.eq_ignore_ascii_case("pong") || line.eq_ignore_ascii_case("ready"))
+            {
                 return Ok(());
             }
             if line.starts_with('{') {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
                     if val.is_object() {
-                        if is_valid_ping_json(&val) {
+                        let has_req_id = val.get("requestId").is_some();
+                        let echoed_id = val.get("requestId").and_then(|v| v.as_str());
+                        if is_valid_ping_json_with_legacy(&val, self.allow_legacy_handshake) {
+                            if has_req_id && echoed_id != Some(ping_req_id.as_str()) {
+                                push_skipped_noise(&mut skipped_lines, &line);
+                                continue;
+                            }
+                            if self.require_ping_request_id
+                                && !self.allow_legacy_handshake
+                                && echoed_id != Some(ping_req_id.as_str())
+                            {
+                                push_skipped_noise(&mut skipped_lines, &line);
+                                continue;
+                            }
                             let proto_ver = val
                                 .get("agentProtocolVersion")
                                 .and_then(|v| v.as_u64())
@@ -413,6 +593,12 @@ impl WarmWorkerClient {
                             return Ok(());
                         }
                         if is_protocol_error_json(&val) {
+                            if has_req_id && echoed_id != Some(ping_req_id.as_str()) {
+                                push_skipped_noise(&mut skipped_lines, &line);
+                                continue;
+                            }
+                            self.stdin_tx.take();
+                            self.guard.kill_and_reap();
                             bail!("unexpected warm worker ping response: {line}");
                         }
                     }
@@ -440,18 +626,22 @@ impl WarmWorkerClient {
         env: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> std::result::Result<WarmRunReply, WarmRunError> {
-        let req_id = generate_request_id();
-        self.send_request(&WarmWorkerRequest::Run {
-            request_id: Some(req_id.clone()),
-            config: config.clone(),
-            env: env.clone(),
-        })
-        .map_err(WarmRunError::Transport)?;
         let deadline = Instant::now() + timeout;
+        let req_id = generate_request_id();
+        self.send_request_with_deadline(
+            &WarmWorkerRequest::Run {
+                request_id: Some(req_id.clone()),
+                config: config.clone(),
+                env: env.clone(),
+            },
+            deadline,
+            timeout,
+        )?;
         let mut skipped_lines: Vec<String> = Vec::new();
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.stdin_tx.take();
                 self.guard.kill_and_reap();
                 return Err(WarmRunError::Timeout(
                     timeout.as_millis().min(u64::MAX as u128) as u64,
@@ -479,10 +669,15 @@ impl WarmWorkerClient {
                 push_skipped_noise(&mut skipped_lines, &line);
                 continue;
             }
-            if val.get("op").and_then(|v| v.as_str()) == Some("result") {
-                if self.supports_request_id
-                    && val.get("requestId").and_then(|v| v.as_str()) != Some(req_id.as_str())
-                {
+            let has_req_id = val.get("requestId").is_some();
+            let req_id_matches =
+                val.get("requestId").and_then(|v| v.as_str()) == Some(req_id.as_str());
+            if val
+                .get("op")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("result"))
+            {
+                if (self.supports_request_id || has_req_id) && !req_id_matches {
                     push_skipped_noise(&mut skipped_lines, &line);
                     continue;
                 }
@@ -502,9 +697,7 @@ impl WarmWorkerClient {
                     .map_err(WarmRunError::Transport)?;
                 return Ok(WarmRunReply { result, lifecycle });
             } else if is_protocol_error_json(&val) {
-                if self.supports_request_id
-                    && val.get("requestId").and_then(|v| v.as_str()) != Some(req_id.as_str())
-                {
+                if (self.supports_request_id || has_req_id) && !req_id_matches {
                     push_skipped_noise(&mut skipped_lines, &line);
                     continue;
                 }
@@ -515,6 +708,10 @@ impl WarmWorkerClient {
                 && val.get("status").and_then(|v| v.as_str()).is_some()
                 && val.get("exitCode").is_some()
             {
+                if has_req_id && !req_id_matches {
+                    push_skipped_noise(&mut skipped_lines, &line);
+                    continue;
+                }
                 if let Ok(result) = serde_json::from_value::<WorkerResult>(val.clone()) {
                     if self.supports_request_id {
                         return Err(WarmRunError::Transport(anyhow::anyhow!(
@@ -543,12 +740,21 @@ impl WarmWorkerClient {
 
     fn shutdown_inner(&mut self) {
         if self.guard.has_child() {
-            if let Some(stdin) = self.guard.stdin_mut() {
+            if let Some(tx) = self.stdin_tx.take() {
                 if let Ok(mut line) = serde_json::to_string(&WarmWorkerRequest::Shutdown) {
                     line.push('\n');
-                    let _ = stdin.write_all(line.as_bytes());
-                    let _ = stdin.flush();
+                    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+                    if tx
+                        .try_send(StdinWriteMsg {
+                            bytes: line.into_bytes(),
+                            ack: ack_tx,
+                        })
+                        .is_ok()
+                    {
+                        let _ = ack_rx.recv_timeout(Duration::from_millis(200));
+                    }
                 }
+                drop(tx);
             }
             self.guard.close_stdin();
 
@@ -567,10 +773,14 @@ impl WarmWorkerClient {
                 self.guard.kill_and_reap();
             }
         } else {
+            self.stdin_tx.take();
             self.guard.close_stdin();
         }
+        if let Some(handle) = self.writer_thread.take() {
+            join_thread_bounded(handle, Duration::from_millis(500));
+        }
         if let Some(handle) = self.reader_thread.take() {
-            let _ = handle.join();
+            join_thread_bounded(handle, Duration::from_millis(500));
         }
     }
 
@@ -753,8 +963,15 @@ impl WarmWorkerPool {
         };
 
         if should_spawn {
-            match WarmWorkerClient::spawn_with_timeout(&self.server_cmd, self.config.wall_timeout_ms)
-            {
+            let require_req_id = self.config.require_ping_request_id
+                || (!self.config.allow_legacy_handshake
+                    && is_jvm_warm_server_command(&self.server_cmd));
+            match WarmWorkerClient::spawn_with_handshake(
+                &self.server_cmd,
+                self.config.wall_timeout_ms,
+                self.config.allow_legacy_handshake,
+                require_req_id,
+            ) {
                 Ok(client) => CheckoutOutcome::Client(client),
                 Err(err) => {
                     self.record_fallback_warning(&format!("{err:#}"));
@@ -1189,7 +1406,7 @@ os.replace(tmp, sys.argv[1])
 for line in sys.stdin:
     msg = json.loads(line.strip())
     if msg["op"] == "ping":
-        print(json.dumps({"op": "ready"}), flush=True)
+        print(json.dumps({"op": "pong"}), flush=True)
     elif msg["op"] == "shutdown":
         break
 "#;
@@ -1291,8 +1508,16 @@ h = "sha256:" + hashlib.sha256(ev.encode("utf-8")).hexdigest()
 
     #[test]
     fn warm_worker_request_serializes_with_op_tag() {
-        let req = WarmWorkerRequest::Ping;
+        let req = WarmWorkerRequest::Ping { request_id: None };
         assert_eq!(serde_json::to_string(&req).unwrap(), r#"{"op":"ping"}"#);
+
+        let req_with_id = WarmWorkerRequest::Ping {
+            request_id: Some("ping-nonce-1".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_string(&req_with_id).unwrap(),
+            r#"{"op":"ping","requestId":"ping-nonce-1"}"#
+        );
 
         let shutdown = WarmWorkerRequest::Shutdown;
         assert_eq!(
@@ -1511,7 +1736,7 @@ import sys, json, pathlib, hashlib
 for line in sys.stdin:
     msg = json.loads(line.strip())
     if msg["op"] == "ping":
-        print(json.dumps({"ok": True}), flush=True)
+        print(json.dumps({"op": "pong", "ok": True}), flush=True)
     elif msg["op"] == "run":
         if msg["config"]["seed"] == 1:
             sys.exit(2)
@@ -1583,7 +1808,7 @@ import sys, json, hashlib
 for line in sys.stdin:
     msg = json.loads(line.strip())
     if msg["op"] == "ping":
-        print(json.dumps({"op": "ready"}), flush=True)
+        print(json.dumps({"op": "pong"}), flush=True)
     elif msg["op"] == "run":
         ev = json.dumps({"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}, separators=(",", ":")) + "\n"
         h = "sha256:" + hashlib.sha256(ev.encode("utf-8")).hexdigest()
@@ -1757,10 +1982,12 @@ for line in sys.stdin:
     msg = json.loads(line.strip())
     op = msg.get("op")
     if op == "ping":
-        env_log.write_text(
+        tmp_log = env_log.with_suffix(".tmp")
+        tmp_log.write_text(
             f"PARENT_PID={{os.environ.get('REWIND_PARENT_PID', '')}}\n"
             f"WALL_TIMEOUT_MS={{os.environ.get('REWIND_WALL_TIMEOUT_MS', '')}}\n"
         )
+        os.replace(tmp_log, env_log)
         print(json.dumps({{"op": "pong"}}), flush=True)
     elif op == "run":
         cfg = msg["config"]
@@ -1788,13 +2015,14 @@ for line in sys.stdin:
             WarmWorkerPoolConfig {
                 max_workers: 1,
                 verify_sample_interval: None,
-                wall_timeout_ms: 150,
+                wall_timeout_ms: 1_000,
                 verify_non_pass: true,
+                ..WarmWorkerPoolConfig::default()
             },
         );
 
         let mut req0 = sample_req(0);
-        req0.wall_timeout_ms = 150;
+        req0.wall_timeout_ms = 1_000;
         req0.no_cache = true;
         let out0 = pool.execute_run(&store, &adapter, &req0, 0).unwrap();
         assert_eq!(out0.record.status, RunStatus::Pass);
@@ -1805,13 +2033,13 @@ for line in sys.stdin:
             "env:\n{captured_env}"
         );
         assert!(
-            captured_env.contains("WALL_TIMEOUT_MS=150"),
+            captured_env.contains("WALL_TIMEOUT_MS=1000"),
             "env:\n{captured_env}"
         );
 
         // Seed 1 hangs for 30s; must be killed quickly and return Timeout(wall_timeout) without fallback.
         let mut req1 = sample_req(1);
-        req1.wall_timeout_ms = 150;
+        req1.wall_timeout_ms = 1_000;
         req1.no_cache = true;
         let start = Instant::now();
         let out1 = pool.execute_run(&store, &adapter, &req1, 1).unwrap();
@@ -1826,6 +2054,7 @@ for line in sys.stdin:
             out1.record.failure.as_ref().map(|f| f.kind.as_str()),
             Some("wall_timeout")
         );
+        assert_eq!(pool.stats().warm_runs, 2);
         assert_eq!(pool.stats().fallback_runs, 0);
     }
 
@@ -1893,6 +2122,7 @@ for line in sys.stdin:
                 verify_sample_interval: None,
                 wall_timeout_ms,
                 verify_non_pass: true,
+                ..WarmWorkerPoolConfig::default()
             },
         );
         (pool, adapter)
@@ -2191,11 +2421,18 @@ for line in sys.stdin:
 
     #[test]
     fn warm_worker_protocol_frame_helpers_and_error_frames() {
-        assert!(is_valid_ping_json(&serde_json::json!({"ok": true})));
+        assert!(!is_valid_ping_json(&serde_json::json!({"ok": true})));
+        assert!(!is_valid_ping_json(&serde_json::json!({"op": "READY"})));
+        assert!(!is_valid_ping_json(&serde_json::json!({"status": "ok"})));
         assert!(is_valid_ping_json(&serde_json::json!({"op": "pong"})));
-        assert!(is_valid_ping_json(&serde_json::json!({"op": "READY"})));
-        assert!(is_valid_ping_json(&serde_json::json!({"status": "ok"})));
+        assert!(is_valid_ping_json(&serde_json::json!({"type": "pong", "ok": true})));
+        assert!(!is_valid_ping_json(&serde_json::json!({"op": "pong", "ok": false})));
         assert!(!is_valid_ping_json(&serde_json::json!({"unrelated": "json"})));
+
+        assert!(is_valid_ping_json_with_legacy(&serde_json::json!({"ok": true}), true));
+        assert!(is_valid_ping_json_with_legacy(&serde_json::json!({"op": "READY"}), true));
+        assert!(is_valid_ping_json_with_legacy(&serde_json::json!({"status": "ok"}), true));
+        assert!(!is_valid_ping_json_with_legacy(&serde_json::json!({"ok": false}), true));
 
         assert!(is_protocol_error_json(&serde_json::json!({"op": "error", "message": "bad"})));
         assert!(is_protocol_error_json(&serde_json::json!({"ok": false})));
@@ -2536,6 +2773,390 @@ for line in sys.stdin:
                 .result
                 .steps,
             12
+        );
+    }
+
+    #[test]
+    fn warm_worker_ping_correlates_nonce_and_rejects_unsolicited_ok_true_and_ready() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+
+        let make_cfg = |run_id: &str| WorkerConfig {
+            run_id: run_id.to_string(),
+            run_dir: dir.path().join(run_id).to_string_lossy().into_owned(),
+            mode: "run".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 1,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1000,
+            fork_from_step: None,
+            parent_schedule_path: None,
+            parent_events_path: None,
+            target: "t".to_string(),
+            target_kind: "main".to_string(),
+            preempt_on: "line".to_string(),
+            debug: false,
+            unmanaged_block_ms: 2000,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: 4,
+            timezone: "UTC".to_string(),
+            locale: "ROOT".to_string(),
+            clock_chaos: false,
+            clock_epoch: None,
+            clock_epoch_preset: None,
+            listdir_shuffle: false,
+            hermetic_fs: false,
+            fail_on_unhermetic_fs: false,
+            scrub_env: false,
+            gc_chaos: false,
+            test_order_seed: None,
+            check_state_leak: false,
+            detect_subprocess: false,
+            detect_lock_cycles: false,
+            detect_races: false,
+            check_resource_leaks: false,
+            cancel_chaos: false,
+            seed_entropy: false,
+            spurious_wakeups: false,
+            stale_reads: false,
+            timeout_chaos: false,
+            interrupt_chaos: false,
+            collection_shuffle: false,
+            check_static_mutation: false,
+            detect_port_leaks: false,
+            detect_check_then_act: false,
+            detect_fragile_asserts: false,
+            shuffle_classpath: false,
+            step_cost_ns: None,
+            sleep_jitter_pct: None,
+            fail_on_unmanaged: false,
+            unmanaged_policy: None,
+            executor_descriptors: None,
+            queue_delay_max_ms: None,
+            fault_specs: Vec::new(),
+            sql_row_shuffle: false,
+            detect_fs_case_mismatch: false,
+            check_obstruction_freedom: false,
+            tz_chaos: false,
+            locale_chaos: false,
+            fs_chaos: false,
+            dns_chaos: false,
+            net_record: false,
+            net_replay: false,
+            propagate_children: false,
+            port_isolation: false,
+            port_range_start: None,
+            port_range_end: None,
+            pass_fast: false,
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            turbo_prefix_until_step: None,
+            protocol_version: Some(crate::schema::CLI_PROTOCOL_VERSION),
+        };
+
+        // 1. Default strict mode skips stray {"ok":true}, {"status":"ok"}, {"op":"ready"}, bare "ready"/"pong",
+        //    mismatched requestId pong, and mismatched requestId error frames before accepting the real pong.
+        let noisy_v2_server = r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    op = msg.get("op")
+    if op == "ping":
+        pid = msg.get("requestId")
+        assert isinstance(pid, str) and len(pid) >= 32, f"missing ping requestId: {pid!r}"
+        print(json.dumps({"ok": True}), flush=True)
+        print(json.dumps({"status": "ok"}), flush=True)
+        print(json.dumps({"op": "ready"}), flush=True)
+        print("ready", flush=True)
+        print("pong", flush=True)
+        print(json.dumps({"op": "pong", "ok": True, "requestId": "wrong-ping-nonce"}), flush=True)
+        print(json.dumps({"op": "error", "requestId": "wrong-ping-nonce", "error": "spoofed"}), flush=True)
+        print(json.dumps({
+            "op": "pong",
+            "ok": True,
+            "agentProtocolVersion": 2,
+            "supportsRequestId": True,
+            "requestId": pid,
+        }), flush=True)
+    elif op == "run":
+        rid = msg.get("requestId")
+        print(json.dumps({"op": "result", "ok": True, "result": {"status":"pass","exitCode":0,"steps":99,"virtualTimeNs":0,"failure":None}}), flush=True)
+        print(json.dumps({"op": "result", "ok": True, "requestId": rid, "result": {"status":"fail","exitCode":1,"steps":7,"virtualTimeNs":0,"failure":None}}), flush=True)
+    elif op == "shutdown":
+        break
+"#;
+        let cmd = WorkerCommand {
+            program: py.clone(),
+            args: vec!["-u".to_string(), "-c".to_string(), noisy_v2_server.to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let mut client = WarmWorkerClient::spawn_with_timeout(&cmd, 5_000).unwrap();
+        assert!(
+            client.supports_request_id(),
+            "stray startup stdout must not downgrade supports_request_id"
+        );
+        let reply = client
+            .run_reply(&make_cfg("r_nonce"), &BTreeMap::new(), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(reply.result.status, RunStatus::Fail);
+        assert_eq!(reply.result.steps, 7);
+
+        // 2. When require_ping_request_id=true, even stray {"op":"pong","ok":true} without requestId is ignored.
+        let stray_pong_no_id = r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg.get("op") == "ping":
+        pid = msg.get("requestId")
+        print(json.dumps({"op": "pong", "ok": True}), flush=True)
+        print(json.dumps({
+            "op": "pong",
+            "ok": True,
+            "agentProtocolVersion": 2,
+            "supportsRequestId": True,
+            "requestId": pid,
+        }), flush=True)
+    elif msg.get("op") == "shutdown":
+        break
+"#;
+        let cmd_strict_nonce = WorkerCommand {
+            program: py.clone(),
+            args: vec!["-u".to_string(), "-c".to_string(), stray_pong_no_id.to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let strict_client =
+            WarmWorkerClient::spawn_with_handshake(&cmd_strict_nonce, 5_000, false, true).unwrap();
+        assert!(strict_client.supports_request_id());
+
+        // 3. Explicit legacy handshake mode accepts "ready" and {"ok":true}.
+        let legacy_server = r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg.get("op") == "ping":
+        print("ready", flush=True)
+    elif msg.get("op") == "shutdown":
+        break
+"#;
+        let cmd_legacy = WorkerCommand {
+            program: py.clone(),
+            args: vec!["-u".to_string(), "-c".to_string(), legacy_server.to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        assert!(
+            WarmWorkerClient::spawn_with_timeout(&cmd_legacy, 400).is_err(),
+            "bare 'ready' must be rejected when legacy mode is not configured"
+        );
+        let legacy_client =
+            WarmWorkerClient::spawn_with_handshake(&cmd_legacy, 5_000, true, false).unwrap();
+        assert!(!legacy_client.supports_request_id());
+
+        // 4. Bare {"ok":true} alone fails handshake in strict mode.
+        let ok_only_server = r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg.get("op") == "ping":
+        print(json.dumps({"ok": True}), flush=True)
+        break
+"#;
+        let cmd_ok_only = WorkerCommand {
+            program: py.clone(),
+            args: vec!["-u".to_string(), "-c".to_string(), ok_only_server.to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        assert!(WarmWorkerClient::spawn_with_timeout(&cmd_ok_only, 2_000).is_err());
+
+        // 5. Python fork_server.py style {"ok":true,"type":"pong"} is accepted in strict mode,
+        //    and is_jvm_warm_server_command recognizes RewindRunner --server.
+        let py_type_pong_server = r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg.get("op") == "ping":
+        print(json.dumps({"ok": True, "type": "pong"}), flush=True)
+    elif msg.get("op") == "shutdown":
+        break
+"#;
+        let cmd_py_pong = WorkerCommand {
+            program: py,
+            args: vec!["-u".to_string(), "-c".to_string(), py_type_pong_server.to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let client_py = WarmWorkerClient::spawn_with_timeout(&cmd_py_pong, 2_000).unwrap();
+        assert!(!client_py.supports_request_id());
+
+        let jvm_cmd = WorkerCommand {
+            program: "java".to_string(),
+            args: vec![
+                "-cp".to_string(),
+                "app.jar".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+                "--server".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: None,
+        };
+        assert!(is_jvm_warm_server_command(&jvm_cmd));
+        let py_cmd = WorkerCommand {
+            program: "python3".to_string(),
+            args: vec!["fork_server.py".to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        assert!(!is_jvm_warm_server_command(&py_cmd));
+    }
+
+    #[test]
+    fn warm_worker_run_and_shutdown_do_not_block_on_full_unconsumed_stdin_pipe() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+
+        // After ping, worker stops draining stdin and sleeps so a large (> pipe buffer) Run write
+        // would block indefinitely in stdin.write_all() without a non-blocking/writer-thread deadline.
+        let deaf_server = r#"
+import sys, json, time
+line = sys.stdin.readline()
+msg = json.loads(line.strip())
+if msg.get("op") == "ping":
+    print(json.dumps({
+        "op": "pong",
+        "ok": True,
+        "agentProtocolVersion": 2,
+        "supportsRequestId": True,
+        "requestId": msg.get("requestId"),
+    }), flush=True)
+time.sleep(30)
+"#;
+        let cmd = WorkerCommand {
+            program: py,
+            args: vec!["-u".to_string(), "-c".to_string(), deaf_server.to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let mut client = WarmWorkerClient::spawn_with_timeout(&cmd, 5_000).unwrap();
+
+        let cfg = WorkerConfig {
+            run_id: "r_pipe_full".to_string(),
+            run_dir: dir.path().join("r_pipe_full").to_string_lossy().into_owned(),
+            mode: "run".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 1,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1000,
+            fork_from_step: None,
+            parent_schedule_path: None,
+            parent_events_path: None,
+            target: "t".to_string(),
+            target_kind: "main".to_string(),
+            preempt_on: "line".to_string(),
+            debug: false,
+            unmanaged_block_ms: 2000,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: 4,
+            timezone: "UTC".to_string(),
+            locale: "ROOT".to_string(),
+            clock_chaos: false,
+            clock_epoch: None,
+            clock_epoch_preset: None,
+            listdir_shuffle: false,
+            hermetic_fs: false,
+            fail_on_unhermetic_fs: false,
+            scrub_env: false,
+            gc_chaos: false,
+            test_order_seed: None,
+            check_state_leak: false,
+            detect_subprocess: false,
+            detect_lock_cycles: false,
+            detect_races: false,
+            check_resource_leaks: false,
+            cancel_chaos: false,
+            seed_entropy: false,
+            spurious_wakeups: false,
+            stale_reads: false,
+            timeout_chaos: false,
+            interrupt_chaos: false,
+            collection_shuffle: false,
+            check_static_mutation: false,
+            detect_port_leaks: false,
+            detect_check_then_act: false,
+            detect_fragile_asserts: false,
+            shuffle_classpath: false,
+            step_cost_ns: None,
+            sleep_jitter_pct: None,
+            fail_on_unmanaged: false,
+            unmanaged_policy: None,
+            executor_descriptors: None,
+            queue_delay_max_ms: None,
+            fault_specs: Vec::new(),
+            sql_row_shuffle: false,
+            detect_fs_case_mismatch: false,
+            check_obstruction_freedom: false,
+            tz_chaos: false,
+            locale_chaos: false,
+            fs_chaos: false,
+            dns_chaos: false,
+            net_record: false,
+            net_replay: false,
+            propagate_children: false,
+            port_isolation: false,
+            port_range_start: None,
+            port_range_end: None,
+            pass_fast: false,
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            turbo_prefix_until_step: None,
+            protocol_version: Some(crate::schema::CLI_PROTOCOL_VERSION),
+        };
+        let mut big_env = BTreeMap::new();
+        big_env.insert("BIG_PAYLOAD".to_string(), "x".repeat(512 * 1024));
+
+        let start = Instant::now();
+        let err = client
+            .run_reply(&cfg, &big_env, Duration::from_millis(250))
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(err, WarmRunError::Timeout(_)),
+            "expected Timeout when request write stalls on full stdin pipe, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "bounded request write deadline took too long: {elapsed:?}"
+        );
+
+        let shutdown_start = Instant::now();
+        client.shutdown();
+        assert!(
+            shutdown_start.elapsed() < Duration::from_secs(4),
+            "shutdown must not block indefinitely"
         );
     }
 }

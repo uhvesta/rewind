@@ -109,28 +109,48 @@ canonical_path() {
   printf '%s\n' "$target"
 }
 
-check_install_paths_safe() {
-  local canon_src canon_home canon_src_py_src canon_dest_py_src
-  canon_src="$(canonical_path "$SRC_DIR")"
-  canon_home="$(canonical_path "$REWIND_HOME")"
-  canon_src_py_src="$(canonical_path "$canon_src/python/src")"
-  canon_dest_py_src="$(canonical_path "$canon_home/python/src")"
+paths_overlap() {
+  local a="$1"
+  local b="$2"
+  if [[ "$a" == "$b" ]]; then
+    return 0
+  fi
+  if [[ "$a" == "/" ]]; then
+    [[ "$b" == "/"* ]] && return 0
+  elif [[ "$b" == "$a/"* ]]; then
+    return 0
+  fi
+  if [[ "$b" == "/" ]]; then
+    [[ "$a" == "/"* ]] && return 0
+  elif [[ "$a" == "$b/"* ]]; then
+    return 0
+  fi
+  return 1
+}
 
-  if [[ "$canon_home" == "$canon_src" ]]; then
-    echo "Error: REWIND_HOME ($canon_home) must not equal SRC_DIR ($canon_src)" >&2
-    exit 1
-  fi
-  if [[ "$canon_home" == "$canon_src_py_src" || "$canon_home" == "$canon_src_py_src/"* ]]; then
-    echo "Error: REWIND_HOME ($canon_home) overlaps source directory $canon_src_py_src" >&2
-    exit 1
-  fi
-  if [[ "$canon_dest_py_src" == "$canon_src_py_src" || \
-        "$canon_dest_py_src" == "$canon_src_py_src/"* || \
-        "$canon_src_py_src" == "$canon_dest_py_src/"* || \
-        "$canon_dest_py_src" == "$canon_src" ]]; then
-    echo "Error: $REWIND_HOME/python/src ($canon_dest_py_src) overlaps source directory $canon_src_py_src" >&2
-    exit 1
-  fi
+check_install_paths_safe() {
+  local canon_src canon_src_py_src dest canon_dest
+  canon_src="$(canonical_path "$SRC_DIR")"
+  canon_src_py_src="$(canonical_path "$canon_src/python/src")"
+
+  for dest in \
+    "$REWIND_HOME" \
+    "$REWIND_HOME/lib" \
+    "$REWIND_HOME/gradle" \
+    "$REWIND_HOME/python" \
+    "$REWIND_HOME/python/src" \
+    "$REWIND_HOME/python/pyproject.toml" \
+    "$REWIND_HOME/env.sh"; do
+    canon_dest="$(canonical_path "$dest")"
+    if paths_overlap "$canon_dest" "$canon_src"; then
+      echo "Error: destination $dest ($canon_dest) must not equal, lie inside, or contain SRC_DIR ($canon_src)" >&2
+      exit 1
+    fi
+    if paths_overlap "$canon_dest" "$canon_src_py_src"; then
+      echo "Error: destination $dest ($canon_dest) overlaps source directory $canon_src_py_src" >&2
+      exit 1
+    fi
+  done
 }
 
 SCRIPT_DIR=""

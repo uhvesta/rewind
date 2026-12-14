@@ -465,35 +465,144 @@ fn scan_classpath(entries: &[PathBuf], include_metadata: bool) -> ClasspathScan 
     }
 }
 
-fn member_sets(parsed: &ParsedClassFile) -> (BTreeSet<String>, BTreeSet<String>) {
+fn linkage_relevant_method_flags(access_flags: u16, name: &str) -> u16 {
+    const ACC_PUBLIC: u16 = 0x0001;
+    const ACC_PRIVATE: u16 = 0x0002;
+    const ACC_PROTECTED: u16 = 0x0004;
+    const ACC_STATIC: u16 = 0x0008;
+    const ACC_FINAL: u16 = 0x0010;
+    const ACC_ABSTRACT: u16 = 0x0400;
+
+    let mut mask = ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED | ACC_STATIC | ACC_ABSTRACT;
+    if (access_flags & (ACC_PRIVATE | ACC_STATIC)) == 0
+        && name != "<init>"
+        && name != "<clinit>"
+    {
+        mask |= ACC_FINAL;
+    }
+    access_flags & mask
+}
+
+fn linkage_relevant_field_flags(access_flags: u16) -> u16 {
+    const ACC_PUBLIC: u16 = 0x0001;
+    const ACC_PRIVATE: u16 = 0x0002;
+    const ACC_PROTECTED: u16 = 0x0004;
+    const ACC_STATIC: u16 = 0x0008;
+    const ACC_FINAL: u16 = 0x0010;
+
+    let mut mask = ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED | ACC_STATIC;
+    if (access_flags & ACC_PRIVATE) == 0 {
+        mask |= ACC_FINAL;
+    }
+    access_flags & mask
+}
+
+fn format_linkage_flags(flags: u16) -> String {
+    const ACC_PUBLIC: u16 = 0x0001;
+    const ACC_PRIVATE: u16 = 0x0002;
+    const ACC_PROTECTED: u16 = 0x0004;
+    const ACC_STATIC: u16 = 0x0008;
+    const ACC_FINAL: u16 = 0x0010;
+    const ACC_ABSTRACT: u16 = 0x0400;
+
+    let mut parts = Vec::new();
+    if (flags & ACC_PUBLIC) != 0 {
+        parts.push("public");
+    } else if (flags & ACC_PROTECTED) != 0 {
+        parts.push("protected");
+    } else if (flags & ACC_PRIVATE) != 0 {
+        parts.push("private");
+    } else {
+        parts.push("package-private");
+    }
+    if (flags & ACC_STATIC) != 0 {
+        parts.push("static");
+    } else {
+        parts.push("instance");
+    }
+    if (flags & ACC_FINAL) != 0 {
+        parts.push("final");
+    }
+    if (flags & ACC_ABSTRACT) != 0 {
+        parts.push("abstract");
+    }
+    parts.join(" ")
+}
+
+type MemberFlagMap = BTreeMap<(String, String), u16>;
+
+fn member_maps(parsed: &ParsedClassFile) -> (MemberFlagMap, MemberFlagMap) {
     let methods = parsed
         .methods
         .iter()
-        .map(|m| format!("{}{}", m.name, m.descriptor))
+        .map(|m| {
+            (
+                (m.name.clone(), m.descriptor.clone()),
+                linkage_relevant_method_flags(m.access_flags, &m.name),
+            )
+        })
         .collect();
     let fields = parsed
         .fields
         .iter()
-        .map(|f| format!("{}:{}", f.name, f.descriptor))
+        .map(|f| {
+            (
+                (f.name.clone(), f.descriptor.clone()),
+                linkage_relevant_field_flags(f.access_flags),
+            )
+        })
         .collect();
     (methods, fields)
+}
+
+fn diff_member_maps(
+    winner: &MemberFlagMap,
+    other: &MemberFlagMap,
+    is_method: bool,
+) -> (Vec<String>, Vec<String>) {
+    let fmt_base = |name: &str, desc: &str| {
+        if is_method {
+            format!("{name}{desc}")
+        } else {
+            format!("{name}:{desc}")
+        }
+    };
+    let mut missing = Vec::new();
+    let mut extra = Vec::new();
+
+    for (key @ (name, desc), &other_flags) in other {
+        let base = fmt_base(name, desc);
+        match winner.get(key) {
+            None => missing.push(base),
+            Some(&win_flags) if win_flags != other_flags => {
+                missing.push(format!("{base} [{}]", format_linkage_flags(other_flags)));
+                extra.push(format!("{base} [{}]", format_linkage_flags(win_flags)));
+            }
+            Some(_) => {}
+        }
+    }
+    for (key @ (name, desc), _) in winner {
+        if !other.contains_key(key) {
+            extra.push(fmt_base(name, desc));
+        }
+    }
+
+    (missing, extra)
 }
 
 fn compute_abi_diff(copies: &[ScannedCopy]) -> Option<AbiDiff> {
     let winner = copies.first()?;
     let winner_parsed = parse_class_file(&winner.bytes).ok()?;
-    let (win_methods, win_fields) = member_sets(&winner_parsed);
+    let (win_methods, win_fields) = member_maps(&winner_parsed);
 
     let mut diffs = Vec::new();
     for copy in copies.iter().skip(1) {
         let Ok(other_parsed) = parse_class_file(&copy.bytes) else {
             continue;
         };
-        let (other_methods, other_fields) = member_sets(&other_parsed);
-        let missing_methods: Vec<String> = other_methods.difference(&win_methods).cloned().collect();
-        let extra_methods: Vec<String> = win_methods.difference(&other_methods).cloned().collect();
-        let missing_fields: Vec<String> = other_fields.difference(&win_fields).cloned().collect();
-        let extra_fields: Vec<String> = win_fields.difference(&other_fields).cloned().collect();
+        let (other_methods, other_fields) = member_maps(&other_parsed);
+        let (missing_methods, extra_methods) = diff_member_maps(&win_methods, &other_methods, true);
+        let (missing_fields, extra_fields) = diff_member_maps(&win_fields, &other_fields, false);
 
         if !missing_methods.is_empty()
             || !extra_methods.is_empty()
@@ -2386,5 +2495,107 @@ mod tests {
         let (_, stale) = resolve_project_classpath(&root);
         assert_eq!(stale.kind, ClasspathSourceKind::HeuristicDiscovery);
         assert!(stale.notes.iter().any(|n| n.contains("ignored cached Gradle probe")));
+    }
+
+    #[test]
+    fn cp01_detects_linkage_breaking_access_flag_conflicts_and_ignores_benign_flags() {
+        let dir = tempdir().unwrap();
+
+        let run_pair = |tag: &str,
+                        f1: MemberSpec<'_>,
+                        m1: MemberSpec<'_>,
+                        f2: MemberSpec<'_>,
+                        m2: MemberSpec<'_>| {
+            let c1 = build_minimal_class("com/acme/Flags", "java/lang/Object", &[], &[f1], &[m1], false);
+            let c2 = build_minimal_class("com/acme/Flags", "java/lang/Object", &[], &[f2], &[m2], false);
+            let j1 = dir.path().join(format!("{tag}-a.jar"));
+            let j2 = dir.path().join(format!("{tag}-b.jar"));
+            fs::write(&j1, build_stored_jar(&[("com/acme/Flags.class", &c1)])).unwrap();
+            fs::write(&j2, build_stored_jar(&[("com/acme/Flags.class", &c2)])).unwrap();
+            audit_classpath(&[j1, j2], &[]).unwrap()
+        };
+
+        // 1. Static vs instance method conflict -> Conflict (not Clean).
+        let static_vs_inst_method = run_pair(
+            "static-m",
+            MemberSpec { access_flags: 0x0001, name: "f", descriptor: "I" },
+            MemberSpec { access_flags: 0x0001, name: "call", descriptor: "()V" },
+            MemberSpec { access_flags: 0x0001, name: "f", descriptor: "I" },
+            MemberSpec { access_flags: 0x0009, name: "call", descriptor: "()V" }, // ACC_STATIC
+        );
+        assert_eq!(static_vs_inst_method.conflicting_duplicates, 1);
+        assert_eq!(
+            static_vs_inst_method.compute_verdict(false),
+            ClasspathAuditVerdict::Conflict
+        );
+        let m_diff = &static_vs_inst_method.duplicates[0]
+            .abi_diff
+            .as_ref()
+            .unwrap()
+            .diffs[0];
+        assert!(m_diff.missing_methods[0].contains("call()V"));
+        assert!(m_diff.missing_methods[0].contains("static"));
+        assert!(m_diff.extra_methods[0].contains("instance"));
+
+        // 2. Static vs instance field conflict -> Conflict.
+        let static_vs_inst_field = run_pair(
+            "static-f",
+            MemberSpec { access_flags: 0x0001, name: "f", descriptor: "I" },
+            MemberSpec { access_flags: 0x0001, name: "call", descriptor: "()V" },
+            MemberSpec { access_flags: 0x0009, name: "f", descriptor: "I" },
+            MemberSpec { access_flags: 0x0001, name: "call", descriptor: "()V" },
+        );
+        assert_eq!(static_vs_inst_field.conflicting_duplicates, 1);
+        assert_eq!(
+            static_vs_inst_field.compute_verdict(false),
+            ClasspathAuditVerdict::Conflict
+        );
+
+        // 3. Visibility downgrade (public vs private / protected vs package-private) -> Conflict.
+        let vis_conflict = run_pair(
+            "vis",
+            MemberSpec { access_flags: 0x0001, name: "f", descriptor: "I" },
+            MemberSpec { access_flags: 0x0001, name: "call", descriptor: "()V" },
+            MemberSpec { access_flags: 0x0001, name: "f", descriptor: "I" },
+            MemberSpec { access_flags: 0x0002, name: "call", descriptor: "()V" }, // ACC_PRIVATE
+        );
+        assert_eq!(vis_conflict.conflicting_duplicates, 1);
+        assert_eq!(vis_conflict.compute_verdict(false), ClasspathAuditVerdict::Conflict);
+
+        // 4. ACC_ABSTRACT vs concrete method and non-private ACC_FINAL field -> Conflict.
+        let abstract_conflict = run_pair(
+            "abs",
+            MemberSpec { access_flags: 0x0001, name: "f", descriptor: "I" },
+            MemberSpec { access_flags: 0x0001, name: "call", descriptor: "()V" },
+            MemberSpec { access_flags: 0x0001, name: "f", descriptor: "I" },
+            MemberSpec { access_flags: 0x0401, name: "call", descriptor: "()V" }, // ACC_ABSTRACT
+        );
+        assert_eq!(abstract_conflict.conflicting_duplicates, 1);
+        assert_eq!(
+            abstract_conflict.compute_verdict(false),
+            ClasspathAuditVerdict::Conflict
+        );
+
+        let final_conflict = run_pair(
+            "final",
+            MemberSpec { access_flags: 0x0001, name: "f", descriptor: "I" },
+            MemberSpec { access_flags: 0x0001, name: "call", descriptor: "()V" },
+            MemberSpec { access_flags: 0x0011, name: "f", descriptor: "I" }, // ACC_PUBLIC | ACC_FINAL
+            MemberSpec { access_flags: 0x0011, name: "call", descriptor: "()V" },
+        );
+        assert_eq!(final_conflict.conflicting_duplicates, 1);
+        assert_eq!(final_conflict.compute_verdict(false), ClasspathAuditVerdict::Conflict);
+
+        // 5. Benign non-linkage flags (synchronized/native on method, volatile/transient on field,
+        //    and final on private/static members) -> Clean.
+        let benign = run_pair(
+            "benign",
+            MemberSpec { access_flags: 0x0002, name: "f", descriptor: "I" }, // private
+            MemberSpec { access_flags: 0x0009, name: "call", descriptor: "()V" }, // public static
+            MemberSpec { access_flags: 0x00D2, name: "f", descriptor: "I" }, // private | final | volatile | transient
+            MemberSpec { access_flags: 0x0139, name: "call", descriptor: "()V" }, // public static final synchronized native
+        );
+        assert_eq!(benign.conflicting_duplicates, 0);
+        assert_eq!(benign.compute_verdict(false), ClasspathAuditVerdict::Clean);
     }
 }

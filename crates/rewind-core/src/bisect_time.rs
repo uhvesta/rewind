@@ -1437,4 +1437,62 @@ fi
         assert!(ok_report.transition_found);
         assert_eq!(ok_report.first_fail_delay_ms, Some(5));
     }
+
+    #[test]
+    fn bisect_time_reverse_transition_inconclusive_retains_fail_run_and_reason() {
+        // Reverse transition: from_epoch_ms fails, to_epoch_ms passes (`to_status == Pass`),
+        // and midpoint ends with a different failure signature -> Inconclusive with reason.
+        struct ReverseDiffSigAdapter;
+        impl WorkerAdapter for ReverseDiffSigAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+epoch_ms="${REWIND_CLOCK_EPOCH_MS:-0}"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+if [ "$epoch_ms" -eq 0 ]; then
+  echo '{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"expired cert before fix","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+  exit 1
+elif [ "$epoch_ms" -eq 1000 ]; then
+  echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}' > "$run_dir/.worker_result.json"
+  exit 0
+else
+  echo '{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"null_pointer","message":"unexpected NPE","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+  exit 1
+fi
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let cfg = BisectTimeConfig {
+            from_epoch_ms: 0,
+            to_epoch_ms: 1000,
+            tolerance_ms: 1,
+            probe_presets: false,
+            presets: Vec::new(),
+        };
+        let report = execute_bisect_time(&store, &ReverseDiffSigAdapter, &base_req(), &cfg).unwrap();
+        assert_eq!(report.verdict, BisectVerdict::Inconclusive);
+        assert_eq!(report.from_status, RunStatus::Fail);
+        assert_eq!(report.to_status, RunStatus::Pass);
+        assert!(!report.transition_found);
+        assert!(report
+            .inconclusive_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("different failure signature")));
+        assert!(report.first_fail_run_id.is_some());
+    }
 }

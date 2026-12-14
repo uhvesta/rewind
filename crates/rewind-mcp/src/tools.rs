@@ -1174,6 +1174,9 @@ pub fn tool_definitions() -> Value {
     finish_definitions(defs)
 }
 
+/// Maximum allowed `timeout_s` for an MCP tool call (24 hours).
+pub const MAX_TOOL_TIMEOUT_S: u64 = 86_400;
+
 /// Fill shared property descriptions/enums from `common_prop`.
 fn finish_definitions(mut defs: Value) -> Value {
     for tool in defs.as_array_mut().into_iter().flatten() {
@@ -1181,8 +1184,8 @@ fn finish_definitions(mut defs: Value) -> Value {
         if let Some(props) = tool["inputSchema"]["properties"].as_object_mut() {
             props.insert(
                 "timeout_s".into(),
-                json!({"type":"integer","minimum":1,"description":format!(
-                    "Deadline in seconds (default {default}; env REWIND_MCP_TOOL_TIMEOUT_S). On expiry the call's processes are killed and a `timeout` error is returned.")}),
+                json!({"type":"integer","minimum":1,"maximum":MAX_TOOL_TIMEOUT_S,"description":format!(
+                    "Deadline in seconds (1..={MAX_TOOL_TIMEOUT_S}, default {default}; env REWIND_MCP_TOOL_TIMEOUT_S). On expiry the call's processes are killed and a `timeout` error is returned.")}),
             );
         }
         let props = tool["inputSchema"]["properties"].as_object_mut();
@@ -1504,7 +1507,7 @@ pub fn default_timeout_s(name: &str) -> u64 {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)
     {
-        return v;
+        return v.min(MAX_TOOL_TIMEOUT_S);
     }
     match name {
         "rewind_check" | "rewind_repro" | "rewind_prove" | "rewind_gradle_check_build"
@@ -1530,6 +1533,11 @@ pub fn prepare_call(
         .and_then(|o| o.remove("timeout_s"))
         .and_then(|v| v.as_u64())
         .unwrap_or_else(|| default_timeout_s(name));
+    if timeout == 0 || timeout > MAX_TOOL_TIMEOUT_S {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "'timeout_s' must be between 1 and {MAX_TOOL_TIMEOUT_S}, got {timeout}"
+        )));
+    }
     Ok((absolutize_dirs(args)?, timeout))
 }
 
@@ -6748,6 +6756,34 @@ BUILD FAILED in 2s
                 }
                 other => panic!("{tool}: expected ExecutionError on timeout, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn f08_timeout_s_is_capped_in_schema_and_prepare_call() {
+        let defs = tool_definitions();
+        for tool in defs.as_array().unwrap() {
+            let schema = &tool["inputSchema"]["properties"]["timeout_s"];
+            assert_eq!(schema["minimum"], 1, "{tool}");
+            assert_eq!(schema["maximum"], MAX_TOOL_TIMEOUT_S, "{tool}");
+        }
+
+        let dir = tempdir().unwrap();
+        let wd = dir.path().to_string_lossy().into_owned();
+        let (_, t_ok) = prepare_call(
+            "rewind_ls",
+            json!({"working_dir": wd, "timeout_s": MAX_TOOL_TIMEOUT_S}),
+        )
+        .unwrap();
+        assert_eq!(t_ok, MAX_TOOL_TIMEOUT_S);
+
+        for bad in [MAX_TOOL_TIMEOUT_S + 1, u64::MAX, 0] {
+            let err = prepare_call("rewind_ls", json!({"working_dir": wd, "timeout_s": bad}))
+                .unwrap_err();
+            assert!(
+                matches!(err, ToolDispatchError::InvalidParams(_)),
+                "expected InvalidParams for timeout_s={bad}, got {err:?}"
+            );
         }
     }
 }

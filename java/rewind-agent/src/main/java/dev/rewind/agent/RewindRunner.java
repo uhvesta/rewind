@@ -63,7 +63,11 @@ public final class RewindRunner {
     /** Warm teardown deadline (endSession, rollback, loader close, RPC write); the worker halts itself past it. */
     static final String WARM_TEARDOWN_TIMEOUT_PROPERTY = "rewind.warmTeardownTimeoutMs";
     static final long DEFAULT_WARM_TEARDOWN_TIMEOUT_MS = 10_000L;
+    static final String WARM_SESSION_JOIN_TIMEOUT_PROPERTY = "rewind.warmSessionJoinTimeoutMs";
+    static final long DEFAULT_WARM_SESSION_JOIN_TIMEOUT_MS = 2_000L;
     static final int TEARDOWN_HALT_EXIT_CODE = 137;
+    private static volatile Thread activeWarmSessionThread = null;
+    static volatile Runnable warmSessionPostBodyTestHook = null;
     private static ParentLastUserClassLoader sharedUndoLoader = null;
     /** {@link #sharedUndoLoaderKey()} at the time {@link #sharedUndoLoader} was created. */
     private static String sharedUndoLoaderKey = null;
@@ -588,6 +592,11 @@ public final class RewindRunner {
         PrintStream rpcOut = System.out;
         PrintStream rpcErr = System.err;
         InputStream rpcIn = System.in;
+        Thread rpcThread = Thread.currentThread();
+        String origThreadName = rpcThread.getName();
+        if ("main".equals(origThreadName)) {
+            rpcThread.setName("rewind-warm-rpc");
+        }
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(rpcIn, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
@@ -604,7 +613,16 @@ public final class RewindRunner {
                 }
                 String op = strVal(req.get("op"));
                 if ("ping".equalsIgnoreCase(op)) {
-                    rpcOut.print("{\"op\":\"pong\",\"ok\":true,\"agentProtocolVersion\":2,\"supportsRequestId\":true}\n");
+                    String pingRequestId = strVal(req.get("requestId"));
+                    if (pingRequestId != null) {
+                        StringBuilder pong = new StringBuilder(128);
+                        pong.append("{\"op\":\"pong\",\"ok\":true,\"agentProtocolVersion\":2,\"supportsRequestId\":true,\"requestId\":");
+                        EventLog.appendJsonString(pong, pingRequestId);
+                        pong.append("}\n");
+                        rpcOut.print(pong.toString());
+                    } else {
+                        rpcOut.print("{\"op\":\"pong\",\"ok\":true,\"agentProtocolVersion\":2,\"supportsRequestId\":true}\n");
+                    }
                     rpcOut.flush();
                 } else if ("shutdown".equalsIgnoreCase(op)) {
                     rpcOut.print("{\"op\":\"shutdown\",\"ok\":true}\n");
@@ -620,6 +638,10 @@ public final class RewindRunner {
         } catch (Throwable t) {
             t.printStackTrace(rpcErr);
             return 1;
+        } finally {
+            if (!origThreadName.equals(rpcThread.getName())) {
+                rpcThread.setName(origThreadName);
+            }
         }
     }
 
@@ -654,6 +676,8 @@ public final class RewindRunner {
         String rawConfigJson = null;
         String cfgPath = strVal(req.get("configPath"));
         boolean startSessionAttempted = false;
+        Thread sessionThread = null;
+        String sessionThreadRetireReason = null;
 
         try {
             // JVM-08: keep RPC stdin isolated from user code and setup errors; restored in finally.
@@ -992,21 +1016,79 @@ public final class RewindRunner {
                 PrintStream sink = new PrintStream(nullOut, false, StandardCharsets.UTF_8.name());
                 System.setOut(sink);
                 System.setErr(sink);
-                Thread.currentThread().setContextClassLoader(runLoader);
+
+                final SessionConfig sessionConfig = config;
+                final String sessionTarget = target;
+                final String sessionTargetKind = targetKind;
+                final boolean sessionUseStaticUndoLog = useStaticUndoLog;
+                final ClassLoader sessionBaseTccl = savedTccl;
+                final ClassLoader sessionRunLoader = runLoader;
+                final java.util.concurrent.CountDownLatch bodyFinished =
+                        new java.util.concurrent.CountDownLatch(1);
+                final java.util.concurrent.atomic.AtomicReference<RewindScheduler> schedRef =
+                        new java.util.concurrent.atomic.AtomicReference<>();
+                final java.util.concurrent.atomic.AtomicReference<Throwable> failureRef =
+                        new java.util.concurrent.atomic.AtomicReference<>();
+                final java.util.concurrent.atomic.AtomicReference<Throwable> setupErrRef =
+                        new java.util.concurrent.atomic.AtomicReference<>();
+                final java.util.concurrent.atomic.AtomicBoolean undoStartedRef =
+                        new java.util.concurrent.atomic.AtomicBoolean(false);
+
+                // JVM-05: execute each warm session on a disposable runner thread so runner-thread name,
+                // per-thread UncaughtExceptionHandler, and application ThreadLocals never leak across warm runs.
+                // Start the session with the persistent parent TCCL so long-lived runtime hooks/daemons never
+                // inherit or pin the per-run child ClassLoader, then switch to runLoader for user execution.
+                sessionThread = new Thread(null, new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            RewindScheduler s = RewindScheduler.startSession(sessionConfig);
+                            schedRef.set(s);
+                            Thread.currentThread().setContextClassLoader(sessionRunLoader);
+                            try {
+                                if (sessionUseStaticUndoLog) {
+                                    dev.rewind.rt.RewindStaticUndoLog.beginEpoch();
+                                    undoStartedRef.set(true);
+                                }
+                                try {
+                                    runTarget(sessionTarget, sessionTargetKind);
+                                } catch (Throwable t) {
+                                    failureRef.set(unwrap(t));
+                                }
+                            } finally {
+                                Thread.currentThread().setContextClassLoader(sessionBaseTccl);
+                            }
+                        } catch (Throwable t) {
+                            setupErrRef.set(t);
+                        } finally {
+                            bodyFinished.countDown();
+                            Runnable postBodyHook = warmSessionPostBodyTestHook;
+                            if (postBodyHook != null) {
+                                try {
+                                    postBodyHook.run();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                    }
+                }, "main");
+                sessionThread.setContextClassLoader(savedTccl);
+                sessionThread.setDaemon(false);
 
                 activeWarmRunWallTimeoutMs = perRunWallTimeoutMs;
                 long warmStartNs = System.nanoTime();
                 activeWarmRunStartNs = warmStartNs == 0L ? 1L : warmStartNs;
+                activeWarmSessionThread = sessionThread;
                 startSessionAttempted = true;
-                sched = RewindScheduler.startSession(config);
-                if (useStaticUndoLog) {
-                    dev.rewind.rt.RewindStaticUndoLog.beginEpoch();
-                    undoEpochStarted = true;
-                }
-                try {
-                    runTarget(target, targetKind);
-                } catch (Throwable t) {
-                    failure = unwrap(t);
+                sessionThread.start();
+                awaitWarmSessionBody(sessionThread, bodyFinished);
+
+                sched = schedRef.get();
+                failure = failureRef.get();
+                undoEpochStarted = undoStartedRef.get();
+                Throwable setupErr = setupErrRef.get();
+                if (setupErr != null) {
+                    throw setupErr;
                 }
             }
         } catch (Throwable t) {
@@ -1033,6 +1115,11 @@ public final class RewindRunner {
             // deadline starts now (see startParentGuard). Both are disarmed only after the line is flushed.
             long teardownStartNs = System.nanoTime();
             activeWarmTeardownStartNs = teardownStartNs == 0L ? 1L : teardownStartNs;
+            if (sessionThread != null) {
+                sessionThreadRetireReason = joinDisposableSessionThread(
+                        sessionThread, resolveWarmSessionJoinTimeoutMs());
+            }
+            activeWarmSessionThread = null;
             if (sched != null) {
                 try {
                     result = sched.endSession(failure);
@@ -1049,13 +1136,19 @@ public final class RewindRunner {
             }
             if (undoEpochStarted) {
                 boolean clean = dev.rewind.rt.RewindStaticUndoLog.rollbackEpoch();
-                if (!clean && sharedUndoLoader != null) {
+                if ((!clean || sessionThreadRetireReason != null) && sharedUndoLoader != null) {
                     try {
                         sharedUndoLoader.close();
                     } catch (IOException ignored) {
                     }
                     sharedUndoLoader = null;
                 }
+            } else if (sessionThreadRetireReason != null && sharedUndoLoader != null) {
+                try {
+                    sharedUndoLoader.close();
+                } catch (IOException ignored) {
+                }
+                sharedUndoLoader = null;
             }
             if (shouldClearStaticMutationRegistry(useStaticUndoLog, sharedUndoLoader != null)) {
                 RewindStaticMutationTracker.clearRegistry();
@@ -1086,7 +1179,8 @@ public final class RewindRunner {
 
         try {
             if (result != null) {
-                String retire = warmRetireReason(result, finalizationError, globalsRetireReason);
+                String retire = warmRetireReason(
+                        result, finalizationError, globalsRetireReason, sessionThreadRetireReason);
                 StringBuilder tail = new StringBuilder(64);
                 tail.append(",\"reusable\":").append(retire == null);
                 if (retire != null) {
@@ -1116,11 +1210,77 @@ public final class RewindRunner {
         }
     }
 
+    private static void awaitWarmSessionBody(
+            Thread sessionThread,
+            java.util.concurrent.CountDownLatch bodyFinished) {
+        while (true) {
+            try {
+                if (bodyFinished.await(100L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    return;
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (!sessionThread.isAlive()) {
+                return;
+            }
+        }
+    }
+
+    static String joinDisposableSessionThread(Thread sessionThread, long timeoutMs) {
+        if (sessionThread == null || !sessionThread.isAlive()) {
+            return null;
+        }
+        long waitMs = Math.max(0L, timeoutMs);
+        boolean callerInterrupted = Thread.interrupted();
+        try {
+            if (waitMs > 0L) {
+                try {
+                    sessionThread.join(waitMs);
+                } catch (InterruptedException e) {
+                    callerInterrupted = true;
+                }
+            }
+            if (!sessionThread.isAlive()) {
+                return null;
+            }
+            try {
+                sessionThread.interrupt();
+            } catch (Throwable ignored) {
+            }
+            if (waitMs > 0L) {
+                try {
+                    sessionThread.join(Math.min(100L, waitMs));
+                } catch (InterruptedException e) {
+                    callerInterrupted = true;
+                }
+            }
+            if (!sessionThread.isAlive()) {
+                return null;
+            }
+            String tName = sessionThread.getName();
+            return "session_thread_survived: " + (tName != null && !tName.isEmpty() ? tName : "unknown");
+        } finally {
+            if (callerInterrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     /**
      * Why the warm worker must not run another seed after this run, or null when it is as clean as a fresh JVM.
      * A plain test failure (no abort, no survivors) is clean: failing seeds must not cost a JVM start each.
      */
     static String warmRetireReason(SessionResult result, String finalizationError, String globalsReason) {
+        return warmRetireReason(result, finalizationError, globalsReason, null);
+    }
+
+    static String warmRetireReason(
+            SessionResult result,
+            String finalizationError,
+            String globalsReason,
+            String sessionThreadReason) {
         if (finalizationError != null) {
             return "end_session_error: " + finalizationError;
         }
@@ -1138,6 +1298,9 @@ public final class RewindRunner {
                 return sb.toString();
             }
             return result.retireReason;
+        }
+        if (sessionThreadReason != null) {
+            return sessionThreadReason;
         }
         return globalsReason;
     }
@@ -3243,6 +3406,22 @@ public final class RewindRunner {
         return DEFAULT_WARM_TEARDOWN_TIMEOUT_MS;
     }
 
+    /** {@code rewind.warmSessionJoinTimeoutMs} / {@code REWIND_WARM_SESSION_JOIN_TIMEOUT_MS}; bounded join for disposable session thread. */
+    static long resolveWarmSessionJoinTimeoutMs() {
+        String raw = envOrProp("REWIND_WARM_SESSION_JOIN_TIMEOUT_MS", WARM_SESSION_JOIN_TIMEOUT_PROPERTY);
+        if (raw != null) {
+            try {
+                return Math.max(0L, Long.parseLong(raw.trim()));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        long teardownLimitMs = resolveWarmTeardownTimeoutMs();
+        if (teardownLimitMs > 0L) {
+            return Math.min(DEFAULT_WARM_SESSION_JOIN_TIMEOUT_MS, Math.max(1L, teardownLimitMs / 2L));
+        }
+        return DEFAULT_WARM_SESSION_JOIN_TIMEOUT_MS;
+    }
+
     /** True once a warm teardown that started at {@code teardownStartNs} has outlived its deadline. */
     static boolean warmTeardownExpired(long teardownStartNs, long nowNs) {
         long limitMs = resolveWarmTeardownTimeoutMs();
@@ -3364,7 +3543,10 @@ public final class RewindRunner {
         hardHalt.start();
         String line = null;
         try {
-            line = recordWallTimeoutVerdict(wallTimeoutMs, runnerThread, budgetMs / 2L);
+            Thread targetThread = warmWorkerMode && activeWarmSessionThread != null
+                    ? activeWarmSessionThread
+                    : runnerThread;
+            line = recordWallTimeoutVerdict(wallTimeoutMs, targetThread, budgetMs / 2L);
         } catch (Throwable ignored) {
         }
         if (line == null && warmWorkerMode && activeWarmRunStartNs != startNs) {

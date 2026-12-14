@@ -232,6 +232,7 @@ struct ParsedTaskFingerprint {
     input_properties: BTreeMap<String, String>,
     input_files: BTreeMap<String, ParsedInputFile>,
     output_files: BTreeMap<String, ParsedInputFile>,
+    depends_on: Vec<String>,
     dependency_hashes: BTreeMap<String, String>,
     absolute_path_leaks: Vec<AbsolutePathLeakInfo>,
 }
@@ -395,6 +396,34 @@ fn parse_leaks(val: Option<&Value>) -> Vec<AbsolutePathLeakInfo> {
         .collect()
 }
 
+fn parse_task_dependencies_value(obj: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut deps = BTreeSet::new();
+    for key in [
+        "dependsOn",
+        "depends_on",
+        "taskDependencies",
+        "task_dependencies",
+        "dependencies",
+        "predecessors",
+    ] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .or_else(|| item.get("taskPath").and_then(|v| v.as_str()))
+                    .or_else(|| item.get("path").and_then(|v| v.as_str()));
+                if let Some(raw) = s {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        deps.insert(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    deps.into_iter().collect()
+}
+
 fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, ParsedTaskFingerprint>> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
@@ -452,6 +481,7 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
             input_properties: parse_string_map(obj.get("inputProperties")),
             input_files,
             output_files,
+            depends_on: parse_task_dependencies_value(obj),
             dependency_hashes: {
                 let mut hashes = shared_hashes.clone();
                 hashes.extend(parse_string_map(obj.get("dependencyHashes")));
@@ -534,36 +564,59 @@ fn load_declared_inputs_for_task(
         .map(|p| normalize_manifest_path_for_overlap(project_dir, &canonical_project, p))
         .collect();
 
-    let mut upstream_tasks = Vec::new();
+    // Collect transitive declared dependencies of the target task so upstream tasks
+    // without declared outputs (e.g. ad-hoc writers) are also excluded with `-x`.
+    let mut upstream_task_set = BTreeSet::new();
+    let mut visited_deps = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(matched_task_name.clone());
+    visited_deps.insert(matched_task_name.clone());
+    while let Some(curr) = queue.pop_front() {
+        let Some(curr_fp) = tasks.get(&curr) else {
+            continue;
+        };
+        for dep in &curr_fp.depends_on {
+            if task_matches(dep, matched_task_name) {
+                continue;
+            }
+            if let Some((canonical_dep, _)) = tasks.iter().find(|(k, _)| task_matches(k, dep)) {
+                upstream_task_set.insert(canonical_dep.clone());
+                if visited_deps.insert(canonical_dep.clone()) {
+                    queue.push_back(canonical_dep.clone());
+                }
+            } else {
+                upstream_task_set.insert(dep.clone());
+            }
+        }
+    }
+
     let mut upstream_output_set = BTreeSet::new();
     for (other_task_name, other_fp) in &tasks {
         if task_matches(other_task_name, matched_task_name) || other_fp.output_files.is_empty() {
             continue;
         }
-        let mut task_overlaps = false;
+        // Exclude every producer task in the manifest so it cannot run inside the sandbox and
+        // recreate undeclared inputs, while continuing to stage ONLY declared/overlapping inputs.
+        upstream_task_set.insert(other_task_name.clone());
         for out_raw in other_fp.output_files.keys() {
             let out_norm =
                 normalize_manifest_path_for_overlap(project_dir, &canonical_project, out_raw);
             for (in_raw, in_norm) in declared_inputs.iter().zip(&target_inputs_norm) {
                 match classify_path_overlap(&out_norm, in_norm) {
                     Some(PathOverlapKind::Exact) | Some(PathOverlapKind::ChildInsideParent) => {
-                        task_overlaps = true;
                         upstream_output_set.insert(out_raw.clone());
                     }
                     Some(PathOverlapKind::ParentCoversChild) => {
                         // Upstream task declares an output directory and consumer declares a child
                         // file inside it: stage ONLY the consumer's declared child file.
-                        task_overlaps = true;
                         upstream_output_set.insert(in_raw.clone());
                     }
                     None => {}
                 }
             }
         }
-        if task_overlaps {
-            upstream_tasks.push(other_task_name.clone());
-        }
     }
+    let upstream_tasks: Vec<String> = upstream_task_set.into_iter().collect();
 
     Ok(TaskManifestContext {
         manifest_path,
@@ -5442,5 +5495,111 @@ mod tests {
         })
         .unwrap();
         assert!(report_dir.passed);
+    }
+
+    #[test]
+    fn verify_inputs_excludes_non_overlapping_producers_and_declared_dependencies() {
+        let proj = tempfile::tempdir().unwrap();
+        let root = proj.path();
+        fs::create_dir_all(root.join("src/main/resources")).unwrap();
+        fs::create_dir_all(root.join("build/generated")).unwrap();
+        fs::create_dir_all(root.join("build/shared")).unwrap();
+        fs::create_dir_all(root.join("build/reports/rewind")).unwrap();
+        fs::write(root.join("settings.gradle"), "rootProject.name = 'app'\n").unwrap();
+        fs::write(root.join("build.gradle"), "// demo\n").unwrap();
+        fs::write(root.join("src/main/resources/declared.txt"), "ok\n").unwrap();
+        fs::write(root.join("build/generated/secret.txt"), "undeclared\n").unwrap();
+        fs::write(root.join("build/shared/used.txt"), "used\n").unwrap();
+        fs::write(root.join("build/shared/unused.txt"), "unused\n").unwrap();
+
+        let manifest = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":generateSecret",
+                    "inputFiles": [],
+                    "outputFiles": ["build/generated/secret.txt"]
+                },
+                {
+                    "taskPath": ":generateShared",
+                    "inputFiles": [],
+                    "outputFiles": ["build/shared"]
+                },
+                {
+                    "taskPath": ":prepStep",
+                    "inputFiles": [],
+                    "outputFiles": []
+                },
+                {
+                    "taskPath": ":consume",
+                    "dependsOn": [":prepStep"],
+                    "inputFiles": [
+                        "src/main/resources/declared.txt",
+                        "build/shared/used.txt"
+                    ]
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":consume".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            // Non-overlapping producer AND declared dependency MUST both be excluded with -x.
+            assert!(
+                inv.args.windows(2).any(|w| w == ["-x", ":generateSecret"]),
+                "expected -x :generateSecret in {:?}",
+                inv.args
+            );
+            assert!(
+                inv.args.windows(2).any(|w| w == ["-x", ":generateShared"]),
+                "expected -x :generateShared in {:?}",
+                inv.args
+            );
+            assert!(
+                inv.args.windows(2).any(|w| w == ["-x", ":prepStep"]),
+                "expected -x :prepStep in {:?}",
+                inv.args
+            );
+            assert!(
+                !inv.args.windows(2).any(|w| w == ["-x", ":consume"]),
+                "target task must not exclude itself: {:?}",
+                inv.args
+            );
+
+            // Declared/overlapping inputs MUST be staged; non-overlapping producer outputs MUST NOT.
+            assert!(inv.work_dir.join("src/main/resources/declared.txt").is_file());
+            assert!(inv.work_dir.join("build/shared/used.txt").is_file());
+            assert!(!inv.work_dir.join("build/generated/secret.txt").exists());
+            assert!(!inv.work_dir.join("build/shared/unused.txt").exists());
+
+            let missing_abs = inv.work_dir.join("build/generated/secret.txt");
+            Ok(GradleInvocationOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!(
+                    "Execution failed for task ':consume'.\n> java.nio.file.NoSuchFileException: {}",
+                    missing_abs.display()
+                ),
+            })
+        })
+        .unwrap();
+
+        assert!(!report.passed);
+        assert!(!report.inconclusive);
+        assert_eq!(report.missing_inputs.len(), 1);
+        assert_eq!(
+            report.missing_inputs[0].missing_path,
+            "build/generated/secret.txt"
+        );
     }
 }

@@ -1909,6 +1909,10 @@ def _is_socket_closed(sock: Any) -> bool:
     return False
 
 
+class NetReplayDivergenceError(ValueError):
+    """Raised when net_replay outbound traffic diverges from recorded WireFrames."""
+
+
 class WireFrameNetController:
     """Thread-safe recorder and replayer for capsule_v2 WireFrame payloads."""
 
@@ -1924,6 +1928,7 @@ class WireFrameNetController:
         self._virtual_conns: dict[int, tuple[int, Any, Any]] = {}
         self._pinned_conn_ids: set[int] = set()
         self._recv_buffers: dict[int, bytearray] = {}
+        self._send_buffers: dict[int, bytearray] = {}
         self._replay_sent: list[tuple[int, Any, bytes]] = []
         self._closed_socks: set[int] = set()
 
@@ -1999,6 +2004,7 @@ class WireFrameNetController:
             self._virtual_conns.clear()
             self._pinned_conn_ids.clear()
             self._recv_buffers.clear()
+            self._send_buffers.clear()
             self._replay_sent.clear()
             self._closed_socks.clear()
 
@@ -2012,6 +2018,12 @@ class WireFrameNetController:
                 self._next_conn_ordinal += 1
                 self._conn_id_by_sock[sock_key] = cid
             return cid
+
+    def release_recorded_socket(self, sock: Any) -> None:
+        """Drop socket->conn_id mapping on close so recycled id(sock) values get fresh ordinals."""
+        sock_key = id(sock)
+        with self._lock:
+            self._conn_id_by_sock.pop(sock_key, None)
 
     def _check_socket_open_locked(self, sock: Any) -> None:
         if id(sock) in self._closed_socks or _is_socket_closed(sock):
@@ -2108,6 +2120,7 @@ class WireFrameNetController:
         """Handle outbound send on a virtual replay socket without OS I/O."""
         del flags
         payload = bytes(data)
+        mismatch: tuple[str, str] | None = None
         with self._lock:
             conn_id, _, conn_proto = self._pin_virtual_socket_locked(
                 sock, None, protocol
@@ -2118,24 +2131,75 @@ class WireFrameNetController:
             else:
                 norm_proto = conn_proto
             target_proto_key = _protocol_key(norm_proto)
+            sock_key = id(sock)
+            send_buf = self._send_buffers.setdefault(sock_key, bytearray())
 
-            for idx, frame in enumerate(self._replay_frames):
-                if idx in self._replay_consumed:
-                    continue
-                if _is_inbound_direction(getattr(frame, "direction", None)):
-                    continue
-                if int(getattr(frame, "conn_id", -1)) != conn_id:
-                    continue
-                if (
+            has_recorded_outbound = any(
+                not _is_inbound_direction(getattr(frame, "direction", None))
+                and int(getattr(frame, "conn_id", -1)) == conn_id
+                and (
                     protocol is None
                     or _protocol_key(getattr(frame, "protocol", None))
                     == target_proto_key
-                ):
-                    self._replay_consumed.add(idx)
-                    break
+                )
+                for frame in self._replay_frames
+            )
 
-            self._replay_sent.append((conn_id, norm_proto, payload))
-            return len(payload)
+            if not payload:
+                return 0
+
+            if not send_buf:
+                for idx, frame in enumerate(self._replay_frames):
+                    if idx in self._replay_consumed:
+                        continue
+                    if _is_inbound_direction(getattr(frame, "direction", None)):
+                        continue
+                    if int(getattr(frame, "conn_id", -1)) != conn_id:
+                        continue
+                    if (
+                        protocol is None
+                        or _protocol_key(getattr(frame, "protocol", None))
+                        == target_proto_key
+                    ):
+                        self._replay_consumed.add(idx)
+                        frame_bytes = bytes(getattr(frame, "payload_bytes", b""))
+                        if frame_bytes:
+                            send_buf.extend(frame_bytes)
+                            break
+
+            if send_buf:
+                if len(payload) >= len(send_buf):
+                    expected = bytes(send_buf)
+                    actual_prefix = payload[: len(expected)]
+                    if actual_prefix != expected:
+                        mismatch = (repr(expected), repr(actual_prefix))
+                    else:
+                        send_buf.clear()
+                        self._replay_sent.append((conn_id, norm_proto, expected))
+                        return len(expected)
+                else:
+                    expected_prefix = bytes(send_buf[: len(payload)])
+                    if payload != expected_prefix:
+                        mismatch = (repr(expected_prefix), repr(payload))
+                    else:
+                        del send_buf[: len(payload)]
+                        self._replay_sent.append((conn_id, norm_proto, payload))
+                        return len(payload)
+            elif has_recorded_outbound:
+                mismatch = ("<end of recorded outbound frames>", repr(payload))
+            else:
+                self._replay_sent.append((conn_id, norm_proto, payload))
+                return len(payload)
+
+        expected_str, actual_str = mismatch
+        from .scheduler import get_active_scheduler
+
+        sched = get_active_scheduler()
+        if sched is not None and not getattr(sched, "_finished", False):
+            sched.report_divergence(expected=expected_str, actual=actual_str)
+        raise NetReplayDivergenceError(
+            f"net_replay outbound payload mismatch: expected {expected_str}, got {actual_str}"
+        )
 
     def replay_recv(
         self,
@@ -2204,6 +2268,7 @@ class WireFrameNetController:
         with self._lock:
             self._virtual_conns.pop(sock_key, None)
             self._recv_buffers.pop(sock_key, None)
+            self._send_buffers.pop(sock_key, None)
             self._conn_id_by_sock.pop(sock_key, None)
             if sock_key not in self._closed_socks:
                 self._closed_socks.add(sock_key)
@@ -2259,6 +2324,7 @@ class WireFrameNetController:
             self._virtual_conns.clear()
             self._pinned_conn_ids.clear()
             self._recv_buffers.clear()
+            self._send_buffers.clear()
             self._replay_sent.clear()
             self._closed_socks.clear()
 

@@ -738,7 +738,11 @@ internal object RewindHermeticityAuditor {
         val seed: Long,
         val passed: Boolean,
         val exitCode: Int,
-        val errorSummary: String?
+        val errorSummary: String?,
+        val orderEnforced: Boolean = true,
+        val buildPassed: Boolean = passed,
+        val orderViolations: List<String> = emptyList(),
+        val seedOrderNotEnforcedReason: String? = null
     )
 
     internal data class OrderDependentSummary(
@@ -746,7 +750,8 @@ internal object RewindHermeticityAuditor {
         val failedSeeds: List<Long>,
         val flaky: Boolean,
         val conflictingTaskPairs: List<RewindCheckBuildTask.ConflictingTaskPair>,
-        val runs: List<OrderRunRecord>
+        val runs: List<OrderRunRecord>,
+        val unenforcedSeeds: List<Long> = emptyList()
     )
 
     internal data class TaskIoManifestEntry(
@@ -1883,10 +1888,17 @@ internal object RewindHermeticityAuditor {
             configLeaks.size +
             configIoFindings.size
 
+        val effectiveSkippedAuditors = if (orderDependentFailures.unenforcedSeeds.isNotEmpty() &&
+            "taskOrderEnforcement" !in skippedAuditors
+        ) {
+            skippedAuditors + "taskOrderEnforcement"
+        } else {
+            skippedAuditors
+        }
         val status = when {
             harnessError != null -> "harness_error"
             totalFindings > 0 -> "violations_found"
-            skippedAuditors.isNotEmpty() -> "inconclusive"
+            effectiveSkippedAuditors.isNotEmpty() -> "inconclusive"
             else -> "clean"
         }
 
@@ -1936,6 +1948,7 @@ internal object RewindHermeticityAuditor {
             "nonReproducibleArtifacts" to serializeArtifactReports(nonReproducibleArtifacts),
             "orderDependentFailures" to linkedMapOf(
                 "passedSeeds" to orderDependentFailures.passedSeeds,
+                "unenforcedSeeds" to orderDependentFailures.unenforcedSeeds,
                 "failedSeeds" to orderDependentFailures.failedSeeds,
                 "flaky" to orderDependentFailures.flaky,
                 "conflictingTaskPairs" to orderDependentFailures.conflictingTaskPairs.map { p ->
@@ -1947,18 +1960,27 @@ internal object RewindHermeticityAuditor {
                     )
                 },
                 "runs" to orderDependentFailures.runs.map { r ->
-                    linkedMapOf(
+                    linkedMapOf<String, Any?>(
                         "seed" to r.seed,
-                        "passed" to r.passed,
+                        "passed" to (r.passed && r.orderEnforced),
+                        "buildPassed" to r.buildPassed,
                         "exitCode" to r.exitCode,
+                        "orderEnforced" to r.orderEnforced,
                         "errorSummary" to r.errorSummary
-                    )
+                    ).apply {
+                        if (r.seedOrderNotEnforcedReason != null) {
+                            put("seedOrderNotEnforced", r.seedOrderNotEnforcedReason)
+                        }
+                        if (r.orderViolations.isNotEmpty()) {
+                            put("orderViolations", r.orderViolations)
+                        }
+                    }
                 }
             )
         )
         if (ioTraceSkippedReason != null) rootObj["ioTraceSkippedReason"] = ioTraceSkippedReason
         if (harnessError != null) rootObj["harnessError"] = harnessError
-        if (skippedAuditors.isNotEmpty()) rootObj["skippedAuditors"] = skippedAuditors
+        if (effectiveSkippedAuditors.isNotEmpty()) rootObj["skippedAuditors"] = effectiveSkippedAuditors
         return RewindJson.write(rootObj)
     }
 

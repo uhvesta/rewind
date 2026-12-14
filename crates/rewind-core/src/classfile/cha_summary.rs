@@ -1234,6 +1234,71 @@ fn decode_branch_targets(instr: &Instruction, bci_to_idx: &BTreeMap<u32, usize>)
     targets
 }
 
+fn resolve_object_method_component(
+    hierarchy: &ClassHierarchy,
+    method_index: &BTreeMap<MethodId, usize>,
+    concrete_methods: &BTreeSet<MethodId>,
+    native_method_indices: &BTreeSet<usize>,
+    cha_cache: &mut ChaTargetCache,
+    comp_cls: &str,
+    m_name: &str,
+    m_desc: &str,
+    target_set: &mut BTreeSet<usize>,
+) -> bool {
+    let (targets, exceeded) = resolve_virtual_cached(
+        hierarchy,
+        method_index,
+        concrete_methods,
+        cha_cache,
+        comp_cls,
+        m_name,
+        m_desc,
+    );
+    let has_native_target = targets.iter().any(|t| native_method_indices.contains(t));
+    let mut is_external = exceeded
+        || has_native_target
+        || (targets.is_empty() && !inherits_only_object_method(hierarchy, comp_cls));
+    target_set.extend(targets);
+
+    if m_name == "toString" {
+        let inherits_object_to_string = std::iter::once(comp_cls.to_owned())
+            .chain(hierarchy.all_subtypes(comp_cls))
+            .any(|ty| {
+                if hierarchy.interface_classes.contains(&ty) {
+                    return false;
+                }
+                let resolved = hierarchy.lookup_method_on_type(
+                    &ty,
+                    "toString",
+                    "()Ljava/lang/String;",
+                    concrete_methods,
+                );
+                resolved.is_empty()
+                    || resolved.iter().any(|m| m.class_name == "java/lang/Object")
+            });
+        if inherits_object_to_string {
+            let (hc_targets, hc_exceeded) = resolve_virtual_cached(
+                hierarchy,
+                method_index,
+                concrete_methods,
+                cha_cache,
+                comp_cls,
+                "hashCode",
+                "()I",
+            );
+            let hc_native = hc_targets.iter().any(|t| native_method_indices.contains(t));
+            if hc_exceeded
+                || hc_native
+                || (hc_targets.is_empty() && !inherits_only_object_method(hierarchy, comp_cls))
+            {
+                is_external = true;
+            }
+            target_set.extend(hc_targets);
+        }
+    }
+    is_external
+}
+
 fn simulate_method_body(
     cv: &ClassView<'_>,
     method: &MethodView<'_>,
@@ -1244,6 +1309,7 @@ fn simulate_method_body(
     ef_fields: &BTreeMap<FieldId, u8>,
     method_index: &BTreeMap<MethodId, usize>,
     concrete_methods: &BTreeSet<MethodId>,
+    native_method_indices: &BTreeSet<usize>,
     cha_cache: &mut ChaTargetCache,
     ineligible_non_final_classes: &mut BTreeSet<String>,
     ineligible_all_fields_classes: &mut BTreeSet<String>,
@@ -1258,6 +1324,7 @@ fn simulate_method_body(
     };
 
     let is_abstract = (method.access_flags & ACC_ABSTRACT) != 0;
+    let is_static_method = (method.access_flags & ACC_STATIC) != 0;
     let is_overridable = (method.access_flags & (ACC_STATIC | ACC_PRIVATE | ACC_FINAL)) == 0
         && method_name != "<init>"
         && method_name != "<clinit>"
@@ -1277,22 +1344,52 @@ fn simulate_method_body(
 
     let returns_ref = is_ref_return_type(&descriptor);
 
-    if instrs.is_empty() {
-        let is_native_init = is_native && method_name == "<init>";
+    if is_native || instrs.is_empty() {
+        let mut local_arg_escape_bits = 0u64;
+        let mut local_arg_escape_mask = 0u16;
+        let mut local_this_escapes = false;
+        let mut has_areturn = false;
+        let mut returns_non_fresh = false;
+        let mut local_returned_param_bits = 0u64;
+        let mut local_returns_this = false;
+
+        if is_native {
+            let param_types = parse_descriptor_param_types(&descriptor);
+            for (idx, pty) in param_types.iter().enumerate() {
+                if idx < 64 && is_ref_type_desc(pty) {
+                    local_arg_escape_bits |= 1u64 << idx;
+                }
+            }
+            let param_count = param_types.len().min(8);
+            let mask_limit = if param_count == 8 {
+                0xFFu8
+            } else {
+                (1u8 << param_count) - 1
+            };
+            local_arg_escape_mask = u16::from((local_arg_escape_bits as u8) & mask_limit) << 6;
+            local_this_escapes = !is_static_method;
+            if returns_ref {
+                has_areturn = true;
+                returns_non_fresh = true;
+                local_returned_param_bits = local_arg_escape_bits;
+                local_returns_this = !is_static_method;
+            }
+        }
+
         return Ok(MethodAnalysisIR {
             id,
             local_flags,
-            local_this_escapes: is_native_init,
-            local_arg_escape_mask: 0,
-            local_arg_escape_bits: 0,
+            local_this_escapes,
+            local_arg_escape_mask,
+            local_arg_escape_bits,
             local_escaped_alloc_ids: 0,
             local_escaped_call_sites: BTreeSet::new(),
             returns_ref,
-            has_areturn: false,
-            returns_non_fresh: false,
+            has_areturn,
+            returns_non_fresh,
             returned_alloc_ids: 0,
-            local_returned_param_bits: 0,
-            local_returns_this: false,
+            local_returned_param_bits,
+            local_returns_this,
             return_call_sites: BTreeSet::new(),
             call_sites: Vec::new(),
             all_callees: Vec::new(),
@@ -1510,9 +1607,13 @@ fn simulate_method_body(
                         resolved_targets.push(target_idx);
                     }
 
+                    let has_native_target = resolved_targets
+                        .iter()
+                        .any(|t| native_method_indices.contains(t));
                     let has_external_target = resolved_targets.is_empty()
                         || is_open_world_owner(owner)
-                        || fanout_exceeded;
+                        || fanout_exceeded
+                        || has_native_target;
                     let mut external_args_safe = false;
                     if fanout_exceeded {
                         local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
@@ -1532,7 +1633,7 @@ fn simulate_method_body(
                         if (ext_flags & FLAG_HAS_SYNC) != 0 {
                             instr_has_local_sync[idx] = true;
                         }
-                        external_args_safe = args_safe && !fanout_exceeded;
+                        external_args_safe = args_safe && !fanout_exceeded && !has_native_target;
                     }
 
                     if is_ref_return_type(desc) {
@@ -1638,25 +1739,22 @@ fn simulate_method_body(
                                             has_non_field_writes_shared = true;
                                             continue;
                                         }
-                                        let (targets, exceeded) = resolve_virtual_cached(
+                                        if resolve_object_method_component(
                                             hierarchy,
                                             method_index,
                                             concrete_methods,
+                                            native_method_indices,
                                             cha_cache,
                                             comp_cls,
                                             m_name,
                                             m_desc,
-                                        );
-                                        if exceeded
-                                            || (targets.is_empty()
-                                                && !inherits_only_object_method(hierarchy, comp_cls))
-                                        {
+                                            &mut target_set,
+                                        ) {
                                             has_external_target = true;
                                             local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
                                             has_non_field_reads_shared = true;
                                             has_non_field_writes_shared = true;
                                         }
-                                        target_set.extend(targets);
                                     }
                                 }
                                 resolved_targets = target_set.into_iter().collect();
@@ -1694,9 +1792,13 @@ fn simulate_method_body(
                                 ) {
                                     resolved_targets.push(target_idx);
                                 }
+                                let has_native_target = resolved_targets
+                                    .iter()
+                                    .any(|t| native_method_indices.contains(t));
                                 has_external_target = resolved_targets.is_empty()
                                     || is_open_world_owner(&target.impl_owner)
-                                    || fanout_exceeded;
+                                    || fanout_exceeded
+                                    || has_native_target;
                                 if fanout_exceeded {
                                     local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
                                     has_non_field_reads_shared = true;
@@ -1719,7 +1821,8 @@ fn simulate_method_body(
                                     if (ext_flags & FLAG_HAS_SYNC) != 0 {
                                         instr_has_local_sync[idx] = true;
                                     }
-                                    external_args_safe = args_safe && !fanout_exceeded;
+                                    external_args_safe =
+                                        args_safe && !fanout_exceeded && !has_native_target;
                                 }
                                 IndyKind::Lambda { is_instance_impl }
                             } else {
@@ -1844,7 +1947,6 @@ fn simulate_method_body(
         .iter()
         .map(|s| s.return_alloc_bit.is_some())
         .collect();
-    let is_static_method = (method.access_flags & ACC_STATIC) != 0;
 
     // Forward abstract stack/locals simulation with exception_table edges and fallback seeding.
     let init_state = initial_frame_state(method, max_locals);
@@ -2845,8 +2947,12 @@ pub fn compute_classpath_summary(
     // Sort methods deterministically by (class_name, method_name, descriptor).
     method_entries.sort_by(|a, b| a.2.cmp(&b.2));
     let mut method_index = BTreeMap::new();
-    for (idx, (_, _, mid)) in method_entries.iter().enumerate() {
+    let mut native_method_indices = BTreeSet::new();
+    for (idx, (_, m, mid)) in method_entries.iter().enumerate() {
         method_index.insert(mid.clone(), idx);
+        if (m.access_flags & ACC_NATIVE) != 0 {
+            native_method_indices.insert(idx);
+        }
     }
 
     // Decode instructions once per method.
@@ -2876,6 +2982,7 @@ pub fn compute_classpath_summary(
             &empty_ef,
             &method_index,
             &concrete_methods,
+            &native_method_indices,
             &mut cha_cache,
             &mut ineligible_non_final_classes,
             &mut ineligible_all_fields_classes,
@@ -3071,7 +3178,7 @@ pub fn compute_classpath_summary(
 
                     let mut arg_bits = ir.local_arg_escape_bits;
                     let mut new_this = ir.local_this_escapes;
-                    let mut new_allocs = ir.local_escaped_alloc_ids;
+                    let mut new_allocs = escaped_alloc_ids[u];
                     let mut new_sites = escaped_call_sites[u].clone();
 
                     for site in &ir.call_sites {
@@ -6087,5 +6194,492 @@ mod tests {
                 assert_ne!(entry.flags & FLAG_WRITES_SHARED, 0, "{rec}.{m}");
             }
         }
+    }
+
+    #[test]
+    fn cha01_nested_identity_calls_propagate_alloc_and_param_escapes_backward() {
+        const OP_ASTORE_1: u8 = 0x4C;
+
+        let mut cp = MiniCp::new();
+        let cls_idx = cp.class("pkg/NestedId");
+        let obj_init = cp.methodref("java/lang/Object", "<init>", "()V");
+        let leaked_f = cp.fieldref("pkg/NestedId", "leaked", "Ljava/lang/Object;");
+        let id_m = cp.methodref("pkg/NestedId", "id", "(Ljava/lang/Object;)Ljava/lang/Object;");
+        let field_f = cp.fieldref("pkg/NestedId", "f", "I");
+
+        // id(Object x) -> return x
+        let code_id = vec![OP_ALOAD_0, OP_ARETURN];
+
+        // publishNested(): x = new; leaked = id(id(x)); return x
+        let mut code_pub_nested = Vec::new();
+        emit_u16_op(&mut code_pub_nested, OP_NEW, cls_idx);
+        code_pub_nested.push(OP_DUP);
+        emit_u16_op(&mut code_pub_nested, OP_INVOKESPECIAL, obj_init);
+        code_pub_nested.push(OP_ASTORE_1);
+        code_pub_nested.push(OP_ALOAD_1);
+        emit_u16_op(&mut code_pub_nested, OP_INVOKESTATIC, id_m);
+        emit_u16_op(&mut code_pub_nested, OP_INVOKESTATIC, id_m);
+        emit_u16_op(&mut code_pub_nested, OP_PUTSTATIC, leaked_f);
+        code_pub_nested.push(OP_ALOAD_1);
+        code_pub_nested.push(OP_ARETURN);
+
+        // leakParamNested(Object p): leaked = id(id(p))
+        let mut code_leak_param = vec![OP_ALOAD_0];
+        emit_u16_op(&mut code_leak_param, OP_INVOKESTATIC, id_m);
+        emit_u16_op(&mut code_leak_param, OP_INVOKESTATIC, id_m);
+        emit_u16_op(&mut code_leak_param, OP_PUTSTATIC, leaked_f);
+        code_leak_param.push(OP_RETURN);
+
+        // <init>(): super(); this.f = -1; leaked = id(id(this))
+        let mut code_init = vec![OP_ALOAD_0];
+        emit_u16_op(&mut code_init, OP_INVOKESPECIAL, obj_init);
+        code_init.push(OP_ALOAD_0);
+        code_init.push(OP_ICONST_M1);
+        emit_u16_op(&mut code_init, OP_PUTFIELD, field_f);
+        code_init.push(OP_ALOAD_0);
+        emit_u16_op(&mut code_init, OP_INVOKESTATIC, id_m);
+        emit_u16_op(&mut code_init, OP_INVOKESTATIC, id_m);
+        emit_u16_op(&mut code_init, OP_PUTSTATIC, leaked_f);
+        code_init.push(OP_RETURN);
+
+        let bytes = build_test_class(
+            ACC_PUBLIC | ACC_FINAL,
+            "pkg/NestedId",
+            Some("java/lang/Object"),
+            &[],
+            &[
+                MiniField {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "leaked",
+                    descriptor: "Ljava/lang/Object;",
+                },
+                MiniField {
+                    access_flags: ACC_PUBLIC,
+                    name: "f",
+                    descriptor: "I",
+                },
+            ],
+            &[
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "id",
+                    descriptor: "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    code: Some(code_id),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "publishNested",
+                    descriptor: "()Ljava/lang/Object;",
+                    code: Some(code_pub_nested),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "leakParamNested",
+                    descriptor: "(Ljava/lang/Object;)V",
+                    code: Some(code_leak_param),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC,
+                    name: "<init>",
+                    descriptor: "()V",
+                    code: Some(code_init),
+                },
+            ],
+            cp,
+        );
+
+        let views = vec![parse_class(&bytes).unwrap()];
+        let summary = compute_classpath_summary(&views, [21u8; 32]).unwrap();
+
+        assert_eq!(
+            find_method(&summary, "pkg/NestedId", "publishNested").flags & FLAG_RETURNS_FRESH,
+            0,
+            "nested id(id(x)) published to static must prevent FLAG_RETURNS_FRESH"
+        );
+        assert_ne!(
+            find_method(&summary, "pkg/NestedId", "leakParamNested").flags & 0x0040,
+            0,
+            "nested id(id(p)) published to static must escape arg 0"
+        );
+        assert!(
+            !summary
+                .effectively_final_fields
+                .iter()
+                .any(|f| f.owner == "pkg/NestedId" && f.name == "f"),
+            "nested id(id(this)) published to static must escape this in <init>"
+        );
+    }
+
+    #[test]
+    fn cha02_native_methods_escape_ref_params_receiver_and_alias_returns() {
+        const OP_ASTORE_1: u8 = 0x4C;
+        const OP_ILOAD_0: u8 = 0x1A;
+
+        let mut cp_host = MiniCp::new();
+        let host_cls = cp_host.class("pkg/NativeHost");
+        let obj_init = cp_host.methodref("java/lang/Object", "<init>", "()V");
+        let host_f = cp_host.fieldref("pkg/NativeHost", "f", "I");
+        let native_pass = cp_host.methodref(
+            "pkg/NativeHost",
+            "nativePass",
+            "(ILjava/lang/Object;[Ljava/lang/String;)Ljava/lang/Object;",
+        );
+        let native_inst = cp_host.methodref(
+            "pkg/NativeHost",
+            "nativeInst",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+
+        // <init>(): super(); this.f = -1; this.nativeInst(null);
+        let mut init_code = vec![OP_ALOAD_0];
+        emit_u16_op(&mut init_code, OP_INVOKESPECIAL, obj_init);
+        init_code.push(OP_ALOAD_0);
+        init_code.push(OP_ICONST_M1);
+        emit_u16_op(&mut init_code, OP_PUTFIELD, host_f);
+        init_code.push(OP_ALOAD_0);
+        init_code.push(OP_ACONST_NULL);
+        emit_u16_op(&mut init_code, OP_INVOKEVIRTUAL, native_inst);
+        init_code.push(OP_POP);
+        init_code.push(OP_RETURN);
+
+        // callerEscapesNew(): x = new; nativePass(1, x, null); return x
+        let mut code_esc_new = Vec::new();
+        emit_u16_op(&mut code_esc_new, OP_NEW, host_cls);
+        code_esc_new.push(OP_DUP);
+        emit_u16_op(&mut code_esc_new, OP_INVOKESPECIAL, obj_init);
+        code_esc_new.push(OP_ASTORE_1);
+        code_esc_new.push(OP_ICONST_M1);
+        code_esc_new.push(OP_ALOAD_1);
+        code_esc_new.push(OP_ACONST_NULL);
+        emit_u16_op(&mut code_esc_new, OP_INVOKESTATIC, native_pass);
+        code_esc_new.push(OP_POP);
+        code_esc_new.push(OP_ALOAD_1);
+        code_esc_new.push(OP_ARETURN);
+
+        // callerReturnsNative(): x = new; return nativePass(1, x, null)
+        let mut code_ret_nat = Vec::new();
+        emit_u16_op(&mut code_ret_nat, OP_NEW, host_cls);
+        code_ret_nat.push(OP_DUP);
+        emit_u16_op(&mut code_ret_nat, OP_INVOKESPECIAL, obj_init);
+        code_ret_nat.push(OP_ASTORE_1);
+        code_ret_nat.push(OP_ICONST_M1);
+        code_ret_nat.push(OP_ALOAD_1);
+        code_ret_nat.push(OP_ACONST_NULL);
+        emit_u16_op(&mut code_ret_nat, OP_INVOKESTATIC, native_pass);
+        code_ret_nat.push(OP_ARETURN);
+
+        // callerParamEscape(Object p): nativePass(1, p, null)
+        let mut code_param_esc = vec![OP_ICONST_M1, OP_ALOAD_0, OP_ACONST_NULL];
+        emit_u16_op(&mut code_param_esc, OP_INVOKESTATIC, native_pass);
+        code_param_esc.push(OP_POP);
+        code_param_esc.push(OP_RETURN);
+
+        // callerPrimOnly(int k): nativePass(k, null, null) -> prim param 0 must NOT escape
+        let mut code_prim = vec![OP_ILOAD_0, OP_ACONST_NULL, OP_ACONST_NULL];
+        emit_u16_op(&mut code_prim, OP_INVOKESTATIC, native_pass);
+        code_prim.push(OP_POP);
+        code_prim.push(OP_RETURN);
+
+        let host_bytes = build_test_class(
+            ACC_PUBLIC | ACC_FINAL,
+            "pkg/NativeHost",
+            Some("java/lang/Object"),
+            &[],
+            &[MiniField {
+                access_flags: ACC_PUBLIC,
+                name: "f",
+                descriptor: "I",
+            }],
+            &[
+                MiniMethod {
+                    access_flags: ACC_PUBLIC,
+                    name: "<init>",
+                    descriptor: "()V",
+                    code: Some(init_code),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC | ACC_NATIVE,
+                    name: "nativePass",
+                    descriptor: "(ILjava/lang/Object;[Ljava/lang/String;)Ljava/lang/Object;",
+                    code: None,
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_NATIVE,
+                    name: "nativeInst",
+                    descriptor: "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    code: None,
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "callerEscapesNew",
+                    descriptor: "()Ljava/lang/Object;",
+                    code: Some(code_esc_new),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "callerReturnsNative",
+                    descriptor: "()Ljava/lang/Object;",
+                    code: Some(code_ret_nat),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "callerParamEscape",
+                    descriptor: "(Ljava/lang/Object;)V",
+                    code: Some(code_param_esc),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "callerPrimOnly",
+                    descriptor: "(I)V",
+                    code: Some(code_prim),
+                },
+            ],
+            cp_host,
+        );
+
+        // Virtual override: Base.work(Object) is pure Java; Sub extends Base overrides with native.
+        let base_bytes = build_test_class(
+            ACC_PUBLIC,
+            "pkg/NatBase",
+            Some("java/lang/Object"),
+            &[],
+            &[],
+            &[MiniMethod {
+                access_flags: ACC_PUBLIC,
+                name: "work",
+                descriptor: "(Ljava/lang/Object;)V",
+                code: Some(vec![OP_RETURN]),
+            }],
+            MiniCp::new(),
+        );
+        let sub_bytes = build_test_class(
+            ACC_PUBLIC | ACC_FINAL,
+            "pkg/NatSub",
+            Some("pkg/NatBase"),
+            &[],
+            &[],
+            &[MiniMethod {
+                access_flags: ACC_PUBLIC | ACC_NATIVE,
+                name: "work",
+                descriptor: "(Ljava/lang/Object;)V",
+                code: None,
+            }],
+            MiniCp::new(),
+        );
+        let mut cp_vcall = MiniCp::new();
+        let base_cls = cp_vcall.class("pkg/NatBase");
+        let base_init = cp_vcall.methodref("java/lang/Object", "<init>", "()V");
+        let base_work = cp_vcall.methodref("pkg/NatBase", "work", "(Ljava/lang/Object;)V");
+        let mut vcall_code = Vec::new();
+        emit_u16_op(&mut vcall_code, OP_NEW, base_cls);
+        vcall_code.push(OP_DUP);
+        emit_u16_op(&mut vcall_code, OP_INVOKESPECIAL, base_init);
+        vcall_code.push(OP_ASTORE_1);
+        vcall_code.push(OP_ALOAD_0);
+        vcall_code.push(OP_ALOAD_1);
+        emit_u16_op(&mut vcall_code, OP_INVOKEVIRTUAL, base_work);
+        vcall_code.push(OP_ALOAD_1);
+        vcall_code.push(OP_ARETURN);
+        let vcall_bytes = build_test_class(
+            ACC_PUBLIC | ACC_FINAL,
+            "pkg/NatVCaller",
+            Some("java/lang/Object"),
+            &[],
+            &[],
+            &[MiniMethod {
+                access_flags: ACC_PUBLIC | ACC_STATIC,
+                name: "callWork",
+                descriptor: "(Lpkg/NatBase;)Ljava/lang/Object;",
+                code: Some(vcall_code),
+            }],
+            cp_vcall,
+        );
+
+        let views = vec![
+            parse_class(&host_bytes).unwrap(),
+            parse_class(&base_bytes).unwrap(),
+            parse_class(&sub_bytes).unwrap(),
+            parse_class(&vcall_bytes).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [22u8; 32]).unwrap();
+
+        let nat_pass_m = find_method(&summary, "pkg/NativeHost", "nativePass");
+        assert_ne!(nat_pass_m.flags & FLAG_READS_SHARED, 0);
+        assert_ne!(nat_pass_m.flags & FLAG_WRITES_SHARED, 0);
+        assert_eq!(nat_pass_m.flags & FLAG_RETURNS_FRESH, 0);
+        assert_eq!(nat_pass_m.flags & FLAG_ARG_ESCAPE_MASK, (0b110u16) << 6);
+
+        let nat_inst_m = find_method(&summary, "pkg/NativeHost", "nativeInst");
+        assert_eq!(nat_inst_m.flags & FLAG_ARG_ESCAPE_MASK, 0b1u16 << 6);
+        assert_eq!(nat_inst_m.flags & FLAG_RETURNS_FRESH, 0);
+
+        assert!(!summary
+            .effectively_final_fields
+            .iter()
+            .any(|f| f.owner == "pkg/NativeHost" && f.name == "f"));
+        assert_eq!(
+            find_method(&summary, "pkg/NativeHost", "callerEscapesNew").flags & FLAG_RETURNS_FRESH,
+            0
+        );
+        assert_eq!(
+            find_method(&summary, "pkg/NativeHost", "callerReturnsNative").flags
+                & FLAG_RETURNS_FRESH,
+            0
+        );
+        assert_ne!(
+            find_method(&summary, "pkg/NativeHost", "callerParamEscape").flags & 0x0040,
+            0
+        );
+        assert_eq!(
+            find_method(&summary, "pkg/NativeHost", "callerPrimOnly").flags & FLAG_ARG_ESCAPE_MASK,
+            0
+        );
+
+        let base_work_m = find_method(&summary, "pkg/NatBase", "work");
+        assert_ne!(base_work_m.flags & FLAG_READS_SHARED, 0);
+        assert_ne!(base_work_m.flags & FLAG_WRITES_SHARED, 0);
+        assert_ne!(base_work_m.flags & 0x0040, 0);
+        assert_eq!(
+            find_method(&summary, "pkg/NatVCaller", "callWork").flags & FLAG_RETURNS_FRESH,
+            0
+        );
+    }
+
+    #[test]
+    fn cha03_object_methods_to_string_propagates_inherited_object_hash_code() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        fn add_record_to_string_and_hash_code(b: &mut ClassBuilder, rec_internal: &str) {
+            let bsm_ref = b.add_methodref(
+                "java/lang/runtime/ObjectMethods",
+                "bootstrap",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;",
+            );
+            let bsm_mh = b.add_method_handle(6, bsm_ref);
+            let bsm_idx = b.add_bootstrap_method(bsm_mh, Vec::new());
+
+            let ts_indy = b.add_invoke_dynamic(
+                bsm_idx,
+                "toString",
+                &format!("(L{rec_internal};)Ljava/lang/String;"),
+            );
+            let mut ts_code = vec![OP_ALOAD_0, OP_INVOKEDYNAMIC];
+            ts_code.extend_from_slice(&ts_indy.to_be_bytes());
+            ts_code.extend_from_slice(&[0, 0, OP_ARETURN]);
+            b.add_method(ACC_PUBLIC | ACC_FINAL, "toString", "()Ljava/lang/String;", Some(ts_code));
+
+            let hc_indy = b.add_invoke_dynamic(
+                bsm_idx,
+                "hashCode",
+                &format!("(L{rec_internal};)I"),
+            );
+            let mut hc_code = vec![OP_ALOAD_0, OP_INVOKEDYNAMIC];
+            hc_code.extend_from_slice(&hc_indy.to_be_bytes());
+            hc_code.extend_from_slice(&[0, 0, 0xAC]);
+            b.add_method(ACC_PUBLIC | ACC_FINAL, "hashCode", "()I", Some(hc_code));
+        }
+
+        // Leaf inherits Object.toString() (no toString override) and defines impure hashCode().
+        let mut cp_leaf = MiniCp::new();
+        let leaf_shared = cp_leaf.fieldref("pkg/HashImpureLeaf", "shared", "I");
+        let mut hc_code = vec![OP_ICONST_M1];
+        emit_u16_op(&mut hc_code, OP_PUTSTATIC, leaf_shared);
+        hc_code.push(OP_ICONST_M1);
+        hc_code.push(0xAC);
+        let leaf_bytes = build_test_class(
+            ACC_PUBLIC | ACC_FINAL,
+            "pkg/HashImpureLeaf",
+            Some("java/lang/Object"),
+            &[],
+            &[MiniField {
+                access_flags: ACC_PUBLIC | ACC_STATIC,
+                name: "shared",
+                descriptor: "I",
+            }],
+            &[MiniMethod {
+                access_flags: ACC_PUBLIC,
+                name: "hashCode",
+                descriptor: "()I",
+                code: Some(hc_code),
+            }],
+            cp_leaf,
+        );
+
+        let mut rec = ClassBuilder::new("pkg/HashImpureRecord");
+        rec.access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("java/lang/Record"))
+            .add_record_component("leaf", "Lpkg/HashImpureLeaf;", Vec::new());
+        add_record_to_string_and_hash_code(&mut rec, "pkg/HashImpureRecord");
+        let rec_bytes = rec.build();
+
+        // Leaf overrides toString() purely AND overrides hashCode() impurely:
+        // record toString() must stay pure since Object.toString() is NOT inherited.
+        let mut cp_pure_ts = MiniCp::new();
+        let pts_shared = cp_pure_ts.fieldref("pkg/PureToStringLeaf", "shared", "I");
+        let mut pts_hc = vec![OP_ICONST_M1];
+        emit_u16_op(&mut pts_hc, OP_PUTSTATIC, pts_shared);
+        pts_hc.push(OP_ICONST_M1);
+        pts_hc.push(0xAC);
+        let pts_leaf_bytes = build_test_class(
+            ACC_PUBLIC | ACC_FINAL,
+            "pkg/PureToStringLeaf",
+            Some("java/lang/Object"),
+            &[],
+            &[MiniField {
+                access_flags: ACC_PUBLIC | ACC_STATIC,
+                name: "shared",
+                descriptor: "I",
+            }],
+            &[
+                MiniMethod {
+                    access_flags: ACC_PUBLIC,
+                    name: "toString",
+                    descriptor: "()Ljava/lang/String;",
+                    code: Some(vec![OP_ACONST_NULL, OP_ARETURN]),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC,
+                    name: "hashCode",
+                    descriptor: "()I",
+                    code: Some(pts_hc),
+                },
+            ],
+            cp_pure_ts,
+        );
+
+        let mut pts_rec = ClassBuilder::new("pkg/PureToStringRecord");
+        pts_rec
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("java/lang/Record"))
+            .add_record_component("leaf", "Lpkg/PureToStringLeaf;", Vec::new());
+        add_record_to_string_and_hash_code(&mut pts_rec, "pkg/PureToStringRecord");
+        let pts_rec_bytes = pts_rec.build();
+
+        let views = vec![
+            parse_class(&leaf_bytes).unwrap(),
+            parse_class(&rec_bytes).unwrap(),
+            parse_class(&pts_leaf_bytes).unwrap(),
+            parse_class(&pts_rec_bytes).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [23u8; 32]).unwrap();
+
+        let rec_ts = find_method(&summary, "pkg/HashImpureRecord", "toString");
+        assert_ne!(
+            rec_ts.flags & FLAG_WRITES_SHARED,
+            0,
+            "record toString() must propagate component hashCode() effects when component inherits Object.toString()"
+        );
+        assert_ne!(
+            find_method(&summary, "pkg/HashImpureRecord", "hashCode").flags & FLAG_WRITES_SHARED,
+            0
+        );
+
+        assert!(is_pure_method_flags(
+            find_method(&summary, "pkg/PureToStringRecord", "toString").flags
+        ));
+        assert_ne!(
+            find_method(&summary, "pkg/PureToStringRecord", "hashCode").flags & FLAG_WRITES_SHARED,
+            0
+        );
     }
 }

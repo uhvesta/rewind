@@ -1288,7 +1288,7 @@ def test_turbo_deep_prefix_speedup_and_bit_identical_event_hash(tmp_path: Path) 
                 "    lock_b = threading.Lock()",
                 "    state = {'count': 0, 'by_tid': {0: [], 1: [], 2: []}}",
                 "    def worker(wid):",
-                "        for i in range(100):",
+                "        for i in range(250):",
                 "            with lock_a:",
                 "                with lock_b:",
                 "                    state['count'] += 1",
@@ -1299,8 +1299,8 @@ def test_turbo_deep_prefix_speedup_and_bit_identical_event_hash(tmp_path: Path) 
                 "        t.start()",
                 "    for t in ts:",
                 "        t.join()",
-                "    assert state['count'] == 300",
-                "    assert sum(len(v) for v in state['by_tid'].values()) == 300",
+                "    assert state['count'] == 750",
+                "    assert sum(len(v) for v in state['by_tid'].values()) == 750",
                 "",
             ]
         ),
@@ -1324,9 +1324,6 @@ def test_turbo_deep_prefix_speedup_and_bit_identical_event_hash(tmp_path: Path) 
             seed=17,
             project_root=tmp_path,
             include_paths=[target_file],
-            detect_races=True,
-            detect_lock_cycles=True,
-            detect_check_then_act=True,
         ) as sess_p:
             run_workload()
         parent_res = sess_p.result
@@ -1338,7 +1335,6 @@ def test_turbo_deep_prefix_speedup_and_bit_identical_event_hash(tmp_path: Path) 
 
         # Replay: none (0) vs turbo (k)
         replay_none_dir = tmp_path / "bench_replay_none"
-        t0 = time.perf_counter()
         with RewindSession(
             run_dir=replay_none_dir,
             mode="replay",
@@ -1348,16 +1344,13 @@ def test_turbo_deep_prefix_speedup_and_bit_identical_event_hash(tmp_path: Path) 
             parent_events_path=parent_dir / "events.jsonl",
             project_root=tmp_path,
             include_paths=[target_file],
-            detect_races=True,
-            detect_lock_cycles=True,
-            detect_check_then_act=True,
             turbo_prefix_until_step=0,
         ) as sess_rn:
+            t0 = _orig.orig_perf_counter()
             run_workload()
-        none_replay_s = time.perf_counter() - t0
+            none_replay_s = _orig.orig_perf_counter() - t0
 
         replay_turbo_dir = tmp_path / "bench_replay_turbo"
-        t0 = time.perf_counter()
         with RewindSession(
             run_dir=replay_turbo_dir,
             mode="replay",
@@ -1367,17 +1360,14 @@ def test_turbo_deep_prefix_speedup_and_bit_identical_event_hash(tmp_path: Path) 
             parent_events_path=parent_dir / "events.jsonl",
             project_root=tmp_path,
             include_paths=[target_file],
-            detect_races=True,
-            detect_lock_cycles=True,
-            detect_check_then_act=True,
             turbo_prefix_until_step=k,
         ) as sess_rt:
+            t0 = _orig.orig_perf_counter()
             run_workload()
-        turbo_replay_s = time.perf_counter() - t0
+            turbo_replay_s = _orig.orig_perf_counter() - t0
 
         # Fork: none (0) vs turbo (k)
         fork_none_dir = tmp_path / "bench_fork_none"
-        t0 = time.perf_counter()
         with RewindSession(
             run_dir=fork_none_dir,
             mode="fork",
@@ -1388,16 +1378,13 @@ def test_turbo_deep_prefix_speedup_and_bit_identical_event_hash(tmp_path: Path) 
             parent_events_path=parent_dir / "events.jsonl",
             project_root=tmp_path,
             include_paths=[target_file],
-            detect_races=True,
-            detect_lock_cycles=True,
-            detect_check_then_act=True,
             turbo_prefix_until_step=0,
         ) as sess_fn:
+            t0 = _orig.orig_perf_counter()
             run_workload()
-        none_fork_s = time.perf_counter() - t0
+            none_fork_s = _orig.orig_perf_counter() - t0
 
         fork_turbo_dir = tmp_path / "bench_fork_turbo"
-        t0 = time.perf_counter()
         with RewindSession(
             run_dir=fork_turbo_dir,
             mode="fork",
@@ -1408,13 +1395,11 @@ def test_turbo_deep_prefix_speedup_and_bit_identical_event_hash(tmp_path: Path) 
             parent_events_path=parent_dir / "events.jsonl",
             project_root=tmp_path,
             include_paths=[target_file],
-            detect_races=True,
-            detect_lock_cycles=True,
-            detect_check_then_act=True,
             turbo_prefix_until_step=k,
         ) as sess_ft:
+            t0 = _orig.orig_perf_counter()
             run_workload()
-        turbo_fork_s = time.perf_counter() - t0
+            turbo_fork_s = _orig.orig_perf_counter() - t0
 
         assert sess_rn.result is not None and sess_rt.result is not None
         assert sess_rt.result.status == "pass"

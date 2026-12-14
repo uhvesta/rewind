@@ -1947,7 +1947,7 @@ exit 1
 while IFS= read -r line; do
   case "$line" in
     *'"op":"ping"'*)
-      printf '{{"ok":true}}\n'
+      printf '{{"op":"pong","ok":true}}\n'
       ;;
     *'"op":"shutdown"'*)
       exit 0

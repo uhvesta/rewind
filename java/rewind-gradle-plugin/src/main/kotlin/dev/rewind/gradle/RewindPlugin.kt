@@ -872,6 +872,28 @@ abstract class RewindPlugin @Inject constructor(
             RewindIsolatedOrderGateService.configureProjectIsolated(project, gateProvider) { task ->
                 !shouldSkipTaskForOrdering(task.name) && !isRewindOwnTaskName(task.name)
             }
+            if (isolatedProjects && project.path == ":" && requestedTaskOrder) {
+                project.tasks.named("rewindTaskOrder").configure {
+                    val rewindTaskOrderPath = path
+                    usesService(gateProvider)
+                    doLast {
+                        val service = gateProvider.get()
+                        val ordered = service.effectiveOrderedTasks()
+                        if (ordered.isEmpty() && service.isSeedOrderNotEnforced()) {
+                            service.recordEnforcementViolation(
+                                rewindTaskOrderPath,
+                                "seeded task order (seed=${service.activeSpec().seed}) could not be enforced: no_planned_tasks_registered"
+                            )
+                            if (service.shouldFailOnOrderViolation()) {
+                                throw org.gradle.api.GradleException(
+                                    "[rewind] Strict task ordering could not be enforced for $rewindTaskOrderPath: " +
+                                        "no planned-task execution list is available to enforce seeded task order."
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

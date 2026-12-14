@@ -69,10 +69,38 @@ struct Running {
     seq: u64,
     id: Value,
     token: CancelToken,
-    deadline: Instant,
+    deadline: Option<Instant>,
     timeout_s: u64,
     /// Set once stopped: why, and when to give up waiting for the worker.
     stopping: Option<(Stop, Instant)>,
+}
+
+fn deadline_after(base: Instant, timeout_s: u64) -> Option<Instant> {
+    base.checked_add(Duration::from_secs(timeout_s))
+}
+
+fn next_dispatcher_wake(
+    running: Option<&Running>,
+    draining: &[DrainingEntry],
+    queue: &VecDeque<Pending>,
+) -> Option<Instant> {
+    if let Some(r) = running {
+        r.stopping.map(|(_, until)| until).or(r.deadline)
+    } else if !draining.is_empty() {
+        let min_drain = draining.iter().map(|d| d.until).min();
+        let min_queue = queue
+            .iter()
+            .filter_map(|p| deadline_after(p.enqueued_at, p.timeout_s))
+            .min();
+        match (min_drain, min_queue) {
+            (Some(d), Some(q)) => Some(d.min(q)),
+            (Some(d), None) => Some(d),
+            (None, Some(q)) => Some(q),
+            (None, None) => None,
+        }
+    } else {
+        None
+    }
 }
 
 fn env_num(key: &str, default: u64) -> u64 {
@@ -170,7 +198,7 @@ where
         seq,
         id,
         token,
-        deadline: Instant::now() + Duration::from_secs(p.timeout_s),
+        deadline: deadline_after(Instant::now(), p.timeout_s),
         timeout_s: p.timeout_s,
         stopping: None,
     }
@@ -179,7 +207,10 @@ where
 fn stop(r: &mut Running, why: Stop, grace: Duration) {
     if r.stopping.is_none() {
         r.token.stop(why);
-        r.stopping = Some((why, Instant::now() + grace));
+        let until = Instant::now()
+            .checked_add(grace)
+            .unwrap_or_else(Instant::now);
+        r.stopping = Some((why, until));
     }
 }
 
@@ -269,23 +300,7 @@ fn serve_with_graces<F>(
                 break;
             }
         }
-        let next_wake = if let Some(r) = &running {
-            Some(r.stopping.map_or(r.deadline, |(_, until)| until))
-        } else if !draining.is_empty() {
-            let min_drain = draining.iter().map(|d| d.until).min();
-            let min_queue = queue
-                .iter()
-                .map(|p| p.enqueued_at + Duration::from_secs(p.timeout_s))
-                .min();
-            match (min_drain, min_queue) {
-                (Some(d), Some(q)) => Some(d.min(q)),
-                (Some(d), None) => Some(d),
-                (None, Some(q)) => Some(q),
-                (None, None) => None,
-            }
-        } else {
-            None
-        };
+        let next_wake = next_dispatcher_wake(running.as_ref(), &draining, &queue);
         let event = if let Some(wake) = next_wake {
             match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
                 Ok(ev) => Some(ev),
@@ -312,10 +327,9 @@ fn serve_with_graces<F>(
                         Some((why, _)) => {
                             let r = running.take().unwrap();
                             if !drain_window.is_zero() {
-                                draining.push(DrainingEntry {
-                                    seq: r.seq,
-                                    until: now + drain_window,
-                                });
+                                if let Some(until) = now.checked_add(drain_window) {
+                                    draining.push(DrainingEntry { seq: r.seq, until });
+                                }
                             }
                             write(protocol::stopped_response(r.id, why.kind(), r.timeout_s))
                         }
@@ -323,10 +337,9 @@ fn serve_with_graces<F>(
                 } else {
                     draining.retain(|d| d.until > now);
                     let mut ok = true;
-                    while let Some(pos) = queue
-                        .iter()
-                        .position(|p| p.enqueued_at + Duration::from_secs(p.timeout_s) <= now)
-                    {
+                    while let Some(pos) = queue.iter().position(|p| {
+                        deadline_after(p.enqueued_at, p.timeout_s).is_some_and(|d| d <= now)
+                    }) {
                         let p = queue.remove(pos).unwrap();
                         if !write(protocol::stopped_response(p.id, "timeout", p.timeout_s)) {
                             ok = false;
@@ -840,5 +853,54 @@ mod tests {
 
         drop(in_tx);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn f08_checked_deadline_math_never_panics_on_huge_u64_timeout() {
+        let now = Instant::now();
+        assert_eq!(deadline_after(now, u64::MAX), None);
+
+        let (tx, _rx) = mpsc::channel::<Event>();
+        let exec = Arc::new(|_id: Value, _name: String, _args: Value, _tok: CancelToken| {
+            String::new()
+        });
+        let pending_huge = Pending {
+            id: serde_json::json!(1),
+            name: "rewind_ls".to_string(),
+            args: serde_json::json!({}),
+            timeout_s: u64::MAX,
+            enqueued_at: now,
+        };
+        let running = start_with(1, pending_huge, &tx, &exec);
+        assert_eq!(running.deadline, None);
+        let mut queue = VecDeque::new();
+        queue.push_back(Pending {
+            id: serde_json::json!(2),
+            name: "rewind_ls".to_string(),
+            args: serde_json::json!({}),
+            timeout_s: u64::MAX,
+            enqueued_at: now,
+        });
+        let draining = vec![DrainingEntry {
+            seq: 99,
+            until: now + Duration::from_secs(1),
+        }];
+        assert_eq!(next_dispatcher_wake(Some(&running), &[], &queue), None);
+        assert_eq!(
+            next_dispatcher_wake(None, &draining, &queue),
+            Some(draining[0].until)
+        );
+
+        // End-to-end JSON-RPC call with huge timeout_s returns InvalidParams instead of panicking.
+        let huge_req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{{\"name\":\"rewind_ls\",\"arguments\":{{\"timeout_s\":{}}}}}}}\n",
+            u64::MAX
+        );
+        let mut out = Vec::new();
+        serve(Cursor::new(huge_req.into_bytes()), &mut out);
+        let resp: Value =
+            serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
+        assert_eq!(resp["id"], 10);
+        assert_eq!(resp["error"]["code"], -32602);
     }
 }

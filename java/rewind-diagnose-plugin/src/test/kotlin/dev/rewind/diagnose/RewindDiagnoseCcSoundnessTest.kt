@@ -2,6 +2,7 @@ package dev.rewind.diagnose
 
 import org.gradle.testfixtures.ProjectBuilder
 import org.gradle.testkit.runner.GradleRunner
+import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -377,7 +378,7 @@ class RewindDiagnoseCcSoundnessTest {
         val cold = GradleRunner.create()
             .withProjectDir(projectDir)
             .withPluginClasspath()
-            .withArguments("simTask", "--configuration-cache", "-Prewind.traceTaskIo=true")
+            .withArguments("simTask", "--configuration-cache", "--no-watch-fs", "-Prewind.traceTaskIo=true")
             .build()
         assertTrue(cold.output.contains("Configuration cache entry stored."), cold.output)
         assertTrue(hermeticityFile.isFile, cold.output)
@@ -396,9 +397,10 @@ class RewindDiagnoseCcSoundnessTest {
         val warm = GradleRunner.create()
             .withProjectDir(projectDir)
             .withPluginClasspath()
-            .withArguments("simTask", "--configuration-cache", "-Prewind.traceTaskIo=true")
+            .withArguments("simTask", "--configuration-cache", "--no-watch-fs", "-Prewind.traceTaskIo=true")
             .build()
         assertTrue(warm.output.contains("Reusing configuration cache."), warm.output)
+        assertEquals(TaskOutcome.SUCCESS, warm.task(":simTask")?.outcome, warm.output)
         assertTrue(hermeticityFile.isFile, warm.output)
         val warmJson = RewindCacheExplainAnalyzer.parseJsonObject(hermeticityFile.readText())
         assertEquals("clean", warmJson["status"], "Expected clean on CC replay: $warmJson")
@@ -411,6 +413,7 @@ class RewindDiagnoseCcSoundnessTest {
             .withArguments(
                 "simTask",
                 "--configuration-cache",
+                "--no-watch-fs",
                 "-Prewind.auditCache=true",
                 "-Prewind.explainCache=true"
             )
@@ -468,7 +471,7 @@ class RewindDiagnoseCcSoundnessTest {
         val cold = GradleRunner.create()
             .withProjectDir(projectDir)
             .withPluginClasspath()
-            .withArguments("simTask", "--configuration-cache", "-Prewind.traceTaskIo=true", "-Prewind.auditConfigIo=true")
+            .withArguments("simTask", "--configuration-cache", "--no-watch-fs", "-Prewind.traceTaskIo=true", "-Prewind.auditConfigIo=true")
             .build()
         assertTrue(cold.output.contains("Configuration cache entry stored."), cold.output)
         val afterStoreMs = System.currentTimeMillis()
@@ -509,9 +512,10 @@ class RewindDiagnoseCcSoundnessTest {
         val warm = GradleRunner.create()
             .withProjectDir(projectDir)
             .withPluginClasspath()
-            .withArguments("simTask", "--configuration-cache", "-Prewind.traceTaskIo=true", "-Prewind.auditConfigIo=true")
+            .withArguments("simTask", "--configuration-cache", "--no-watch-fs", "-Prewind.traceTaskIo=true", "-Prewind.auditConfigIo=true")
             .build()
         assertTrue(warm.output.contains("Reusing configuration cache."), warm.output)
+        assertEquals(TaskOutcome.SUCCESS, warm.task(":simTask")?.outcome, warm.output)
         assertTrue(hermeticityFile.isFile, warm.output)
 
         val warmJson = RewindCacheExplainAnalyzer.parseJsonObject(hermeticityFile.readText())

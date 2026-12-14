@@ -331,6 +331,7 @@ public final class RewindCapsuleV2Recorder {
         long writeCount;
         volatile long published;
         final AtomicLong inFlightSeq = new AtomicLong(0L);
+        volatile long inFlightSlotSeq = -1L;
         long threadEpoch;
 
         ThreadSyncRing(Thread owner, int generation) {
@@ -416,6 +417,9 @@ public final class RewindCapsuleV2Recorder {
     private static volatile String currentTargetId = "";
     private static volatile EntropyHeader entropyHeader = defaultEntropyHeader();
     private static volatile FailureAnchor failureAnchor = FailureAnchor.empty();
+    private static volatile long syncRingsDropped = 0L;
+    private static volatile long syncIncompleteRings = 0L;
+    private static volatile long syncEntriesDropped = 0L;
 
     private RewindCapsuleV2Recorder() {
     }
@@ -553,6 +557,7 @@ public final class RewindCapsuleV2Recorder {
         ThreadSyncRing ring = THREAD_RING.get();
         int gen = GENERATION.get();
         if (ring.generation != gen) {
+            ring.inFlightSlotSeq = -1L;
             ring.inFlightSeq.incrementAndGet();
             try {
                 ring.published = 0L;
@@ -594,19 +599,22 @@ public final class RewindCapsuleV2Recorder {
                 return 0L;
         }
 
+        long slotSeq = ring.writeCount;
+        ring.inFlightSlotSeq = slotSeq;
         ring.inFlightSeq.incrementAndGet();
         try {
-            int idx = (int) (ring.writeCount & SYNC_SLOT_MASK);
+            int idx = (int) (slotSeq & SYNC_SLOT_MASK);
             ring.lamportClocks[idx] = next;
             ring.resourceIds[idx] = resourceId;
             ring.siteIds[idx] = siteId;
             ring.opKinds[idx] = opKind.code();
 
-            long nextCount = ring.writeCount + 1L;
+            long nextCount = slotSeq + 1L;
             ring.writeCount = nextCount;
             ring.published = nextCount;
         } finally {
             ring.inFlightSeq.incrementAndGet();
+            ring.inFlightSlotSeq = -1L;
         }
         return next;
     }
@@ -748,6 +756,9 @@ public final class RewindCapsuleV2Recorder {
         pruneDeadRings();
         FROZEN.set(false);
         failureAnchor = FailureAnchor.empty();
+        syncRingsDropped = 0L;
+        syncIncompleteRings = 0L;
+        syncEntriesDropped = 0L;
         synchronized (CLOCK_RNG_LOCK) {
             clockRngHead = 0;
             clockRngCount = 0;
@@ -775,6 +786,9 @@ public final class RewindCapsuleV2Recorder {
         pruneDeadRings();
         FROZEN.set(false);
         failureAnchor = FailureAnchor.empty();
+        syncRingsDropped = 0L;
+        syncIncompleteRings = 0L;
+        syncEntriesDropped = 0L;
         synchronized (CLOCK_RNG_LOCK) {
             Arrays.fill(CLOCK_RNG_RING, null);
             clockRngHead = 0;
@@ -1035,11 +1049,45 @@ public final class RewindCapsuleV2Recorder {
 
     private static final int SYNC_SNAPSHOT_MAX_RETRIES = 64;
 
+    private static List<SyncRingEntry> copySyncRingEntries(
+            ThreadSyncRing ring, long published, int skipIdx, long[] skippedOut) {
+        long start = Math.max(0L, published - SYNC_SLOTS_PER_THREAD);
+        List<SyncRingEntry> ringEntries = new ArrayList<SyncRingEntry>((int) (published - start));
+        long skipped = 0L;
+        for (long seq = start; seq < published; seq++) {
+            int idx = (int) (seq & SYNC_SLOT_MASK);
+            if (idx == skipIdx) {
+                skipped++;
+                continue;
+            }
+            SyncOpKind kind = SyncOpKind.fromCode(ring.opKinds[idx]);
+            if (kind == null) {
+                continue;
+            }
+            ringEntries.add(new SyncRingEntry(
+                    ring.threadId,
+                    ring.lamportClocks[idx],
+                    kind,
+                    ring.resourceIds[idx],
+                    ring.siteIds[idx]
+            ));
+        }
+        if (skippedOut != null && skippedOut.length > 0) {
+            skippedOut[0] = skipped;
+        }
+        return ringEntries;
+    }
+
     public static List<SyncRingEntry> snapshotSyncEntries() {
         int curGen = GENERATION.get();
         List<SyncRingEntry> out = new ArrayList<SyncRingEntry>();
+        long ringsDroppedInPass = 0L;
+        long incompleteRingsInPass = 0L;
+        long entriesDroppedInPass = 0L;
+        long[] skippedHolder = new long[1];
         for (ThreadSyncRing ring : ALL_RINGS) {
             List<SyncRingEntry> committedRingEntries = null;
+            boolean ringResolved = false;
             for (int attempt = 0; attempt < SYNC_SNAPSHOT_MAX_RETRIES; attempt++) {
                 long seqBefore = ring.inFlightSeq.get();
                 if ((seqBefore & 1L) != 0L) {
@@ -1050,29 +1098,16 @@ public final class RewindCapsuleV2Recorder {
                 }
                 if (ring.generation != curGen) {
                     committedRingEntries = Collections.emptyList();
+                    ringResolved = true;
                     break;
                 }
                 long published = ring.published;
                 if (published <= 0L) {
                     committedRingEntries = Collections.emptyList();
+                    ringResolved = true;
                     break;
                 }
-                long start = Math.max(0L, published - SYNC_SLOTS_PER_THREAD);
-                List<SyncRingEntry> ringEntries = new ArrayList<SyncRingEntry>((int) (published - start));
-                for (long seq = start; seq < published; seq++) {
-                    int idx = (int) (seq & SYNC_SLOT_MASK);
-                    SyncOpKind kind = SyncOpKind.fromCode(ring.opKinds[idx]);
-                    if (kind == null) {
-                        continue;
-                    }
-                    ringEntries.add(new SyncRingEntry(
-                            ring.threadId,
-                            ring.lamportClocks[idx],
-                            kind,
-                            ring.resourceIds[idx],
-                            ring.siteIds[idx]
-                    ));
-                }
+                List<SyncRingEntry> ringEntries = copySyncRingEntries(ring, published, -1, null);
                 long publishedAfter = ring.published;
                 long seqAfter = ring.inFlightSeq.get();
                 if ((seqAfter & 1L) == 0L
@@ -1080,16 +1115,72 @@ public final class RewindCapsuleV2Recorder {
                         && ring.generation == curGen
                         && publishedAfter == published) {
                     committedRingEntries = ringEntries;
+                    ringResolved = true;
                     break;
                 }
                 if (attempt >= 8) {
                     Thread.yield();
                 }
             }
+            if (!ringResolved) {
+                // Retries exhausted: if a single paused in-flight slot is identifiable and the writer
+                // stays stationary across the read, copy the committed prefix skipping only that slot.
+                long seqBefore = ring.inFlightSeq.get();
+                long activeSlotSeq = ring.inFlightSlotSeq;
+                int ringGen = ring.generation;
+                long published = ring.published;
+                if (ringGen != curGen) {
+                    committedRingEntries = Collections.emptyList();
+                    ringResolved = true;
+                } else if ((seqBefore & 1L) == 0L) {
+                    if (published <= 0L) {
+                        committedRingEntries = Collections.emptyList();
+                        ringResolved = true;
+                    } else {
+                        List<SyncRingEntry> ringEntries = copySyncRingEntries(ring, published, -1, null);
+                        long publishedAfter = ring.published;
+                        long seqAfter = ring.inFlightSeq.get();
+                        if ((seqAfter & 1L) == 0L
+                                && seqAfter == seqBefore
+                                && ring.generation == curGen
+                                && publishedAfter == published) {
+                            committedRingEntries = ringEntries;
+                            ringResolved = true;
+                        }
+                    }
+                } else if (activeSlotSeq >= 0L) {
+                    int skipIdx = (int) (activeSlotSeq & SYNC_SLOT_MASK);
+                    List<SyncRingEntry> ringEntries = published > 0L
+                            ? copySyncRingEntries(ring, published, skipIdx, skippedHolder)
+                            : Collections.<SyncRingEntry>emptyList();
+                    long publishedAfter = ring.published;
+                    long seqAfter = ring.inFlightSeq.get();
+                    if (seqAfter == seqBefore
+                            && ring.generation == curGen
+                            && publishedAfter == published) {
+                        committedRingEntries = ringEntries;
+                        ringResolved = true;
+                        incompleteRingsInPass++;
+                        if (published > 0L) {
+                            entriesDroppedInPass += skippedHolder[0];
+                        }
+                    }
+                }
+                if (!ringResolved) {
+                    ringsDroppedInPass++;
+                    incompleteRingsInPass++;
+                    if (published > 0L) {
+                        entriesDroppedInPass += Math.min(published, (long) SYNC_SLOTS_PER_THREAD);
+                    }
+                }
+            }
             if (committedRingEntries != null && !committedRingEntries.isEmpty()) {
                 out.addAll(committedRingEntries);
             }
         }
+        syncRingsDropped = ringsDroppedInPass;
+        syncIncompleteRings = incompleteRingsInPass;
+        syncEntriesDropped = entriesDroppedInPass;
         Collections.sort(out, new Comparator<SyncRingEntry>() {
             @Override
             public int compare(SyncRingEntry a, SyncRingEntry b) {
@@ -1155,6 +1246,35 @@ public final class RewindCapsuleV2Recorder {
         synchronized (WIRE_LOCK) {
             return wireFramesTruncated;
         }
+    }
+
+    /**
+     * Thread sync rings dropped completely in the most recent {@link #snapshotSyncEntries()} call because
+     * seqlock retries were exhausted without a stationary single-slot prefix.
+     */
+    public static long getSyncRingsDropped() {
+        return syncRingsDropped;
+    }
+
+    /**
+     * Thread sync rings in the most recent {@link #snapshotSyncEntries()} call that exhausted seqlock
+     * retries (either salvaged as a committed prefix with the in-flight slot skipped, or dropped).
+     */
+    public static long getSyncIncompleteRings() {
+        return syncIncompleteRings;
+    }
+
+    /**
+     * Committed sync-ring entries omitted in the most recent {@link #snapshotSyncEntries()} call due to
+     * seqlock retry exhaustion (the skipped overlapped slot or the dropped ring window).
+     */
+    public static long getSyncEntriesDropped() {
+        return syncEntriesDropped;
+    }
+
+    /** Returns {@code true} if the most recent sync snapshot omitted any in-flight or dropped ring data. */
+    public static boolean isSyncCaptureIncomplete() {
+        return syncIncompleteRings > 0L || syncRingsDropped > 0L || syncEntriesDropped > 0L;
     }
 
     private static void writeU8(ByteArrayOutputStream buf, int v) {

@@ -33,10 +33,14 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     // onCompleteInternal (registrant -> dependent action), and per-input clocks in fan-in stages.
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition doneCond = lock.newCondition();
+    private final Object callbackLock = new Object();
     private final AtomicBoolean signalAttached = new AtomicBoolean(false);
     private boolean attaching = false;
-    private List<Runnable> pendingCallbacks;
+    private CallbackEntry pendingCallbacksHead;
+    private CallbackEntry pendingCallbacksTail;
+    private int pendingCallbacksCount;
     private volatile boolean hasPendingCallbacks;
+    private volatile Runnable internalCleanup;
     private List<ScheduledFuture<?>> timeoutFutures;
     private volatile boolean hasTimeoutFutures;
     private volatile Throwable recordedEx;
@@ -213,37 +217,61 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             String cId = getOrAssignChainId(sched);
             sched.emitCfEvent("CF_COMPLETE", cId, "", "complete_tid=" + cTid, false);
         }
-        if (!active && !hasPendingCallbacks && !hasTimeoutFutures) {
+        if (!active && !hasPendingCallbacks && !hasTimeoutFutures && internalCleanup == null) {
             return;
         }
         List<Runnable> toRun = null;
         List<ScheduledFuture<?>> toCancel = null;
-        lock.lock();
-        try {
-            if (active) {
-                doneCond.signalAll();
-            }
-            if (pendingCallbacks != null && !pendingCallbacks.isEmpty()) {
-                toRun = pendingCallbacks;
-                pendingCallbacks = null;
+        Runnable cleanup = null;
+        synchronized (callbackLock) {
+            if (pendingCallbacksHead != null) {
+                toRun = new ArrayList<>(pendingCallbacksCount);
+                CallbackEntry cur = pendingCallbacksHead;
+                while (cur != null) {
+                    CallbackEntry next = cur.next;
+                    cur.prev = null;
+                    cur.next = null;
+                    if (!cur.cancelled) {
+                        toRun.add(cur);
+                    }
+                    cur = next;
+                }
+                pendingCallbacksHead = null;
+                pendingCallbacksTail = null;
+                pendingCallbacksCount = 0;
                 hasPendingCallbacks = false;
             }
-            if (timeoutFutures != null && !timeoutFutures.isEmpty()) {
-                toCancel = timeoutFutures;
-                timeoutFutures = null;
-                hasTimeoutFutures = false;
+            if (internalCleanup != null) {
+                cleanup = internalCleanup;
+                internalCleanup = null;
             }
-        } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
+        }
+        if (active || hasTimeoutFutures) {
+            lock.lock();
+            try {
+                if (active) {
+                    doneCond.signalAll();
+                }
+                if (timeoutFutures != null && !timeoutFutures.isEmpty()) {
+                    toCancel = timeoutFutures;
+                    timeoutFutures = null;
+                    hasTimeoutFutures = false;
+                }
+            } finally {
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
             }
+        }
+        if (cleanup != null) {
+            cleanup.run();
         }
         if (toCancel != null) {
             for (int i = 0; i < toCancel.size(); i++) {
                 toCancel.get(i).cancel(false);
             }
         }
-        if (toRun != null) {
+        if (toRun != null && !toRun.isEmpty()) {
             if (toRun.size() > 1 && active) {
                 sched.shuffleCompletionCallbacks(toRun);
             }
@@ -326,32 +354,136 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         return !attaching && RewindScheduler.isActive();
     }
 
-    private void onCompleteInternal(Runnable action) {
+    private static final class CallbackEntry implements Runnable {
+        private RewindCompletableFuture<?> owner;
+        private Runnable action;
+        private long[] regHb;
+        private CallbackEntry prev;
+        private CallbackEntry next;
+        private volatile boolean cancelled;
+
+        CallbackEntry(RewindCompletableFuture<?> owner, Runnable action, long[] regHb) {
+            this.owner = owner;
+            this.action = action;
+            this.regHb = regHb;
+        }
+
+        @Override
+        public void run() {
+            if (cancelled) {
+                return;
+            }
+            Runnable act = this.action;
+            long[] hb = this.regHb;
+            this.action = null;
+            this.regHb = null;
+            this.owner = null;
+            if (act == null || cancelled) {
+                return;
+            }
+            if (hb != null) {
+                RewindScheduler.mergeHbClock(hb);
+            }
+            act.run();
+        }
+
+        void detach() {
+            if (cancelled) {
+                return;
+            }
+            cancelled = true;
+            RewindCompletableFuture<?> target = this.owner;
+            this.action = null;
+            this.regHb = null;
+            this.owner = null;
+            if (target != null) {
+                target.removePendingCallback(this);
+            }
+        }
+    }
+
+    private void addPendingCallbackLocked(CallbackEntry entry) {
+        entry.prev = pendingCallbacksTail;
+        entry.next = null;
+        if (pendingCallbacksTail != null) {
+            pendingCallbacksTail.next = entry;
+        } else {
+            pendingCallbacksHead = entry;
+        }
+        pendingCallbacksTail = entry;
+        pendingCallbacksCount++;
+        hasPendingCallbacks = true;
+    }
+
+    private void unlinkPendingCallbackLocked(CallbackEntry entry) {
+        CallbackEntry p = entry.prev;
+        CallbackEntry n = entry.next;
+        if (p == null && n == null && pendingCallbacksHead != entry) {
+            return;
+        }
+        if (p != null) {
+            p.next = n;
+        } else {
+            pendingCallbacksHead = n;
+        }
+        if (n != null) {
+            n.prev = p;
+        } else {
+            pendingCallbacksTail = p;
+        }
+        entry.prev = null;
+        entry.next = null;
+        if (pendingCallbacksCount > 0) {
+            pendingCallbacksCount--;
+        }
+        hasPendingCallbacks = (pendingCallbacksHead != null);
+    }
+
+    private void removePendingCallback(CallbackEntry entry) {
+        synchronized (callbackLock) {
+            unlinkPendingCallbackLocked(entry);
+        }
+    }
+
+    private void setInternalCleanup(Runnable cleanup) {
+        if (cleanup == null) {
+            return;
+        }
         boolean runNow = false;
-        lock.lock();
-        try {
+        synchronized (callbackLock) {
             if (isDone()) {
                 runNow = true;
             } else {
-                if (pendingCallbacks == null) {
-                    pendingCallbacks = new ArrayList<>();
-                }
+                this.internalCleanup = cleanup;
+            }
+        }
+        if (runNow) {
+            cleanup.run();
+        }
+    }
+
+    private void onCompleteInternal(Runnable action) {
+        onCompleteInternalRemovable(action);
+    }
+
+    private CallbackEntry onCompleteInternalRemovable(Runnable action) {
+        boolean runNow = false;
+        CallbackEntry entry = null;
+        synchronized (callbackLock) {
+            if (isDone()) {
+                runNow = true;
+            } else {
                 // Registering a dependent happens-before its action, which runs on the completer.
                 long[] regHb = RewindScheduler.snapshotAndBumpHbClock();
-                pendingCallbacks.add(regHb == null ? action : () -> {
-                    RewindScheduler.mergeHbClock(regHb);
-                    action.run();
-                });
-                hasPendingCallbacks = true;
-            }
-        } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
+                entry = new CallbackEntry(this, action, regHb);
+                addPendingCallbackLocked(entry);
             }
         }
         if (runNow) {
             action.run();
+            return null;
         }
+        return entry;
     }
 
     private <U> CompletableFuture<U> enqueueOrRunStage(
@@ -1419,26 +1551,140 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             return result;
         }
 
+        final AnyOfCoordinator coordinator = new AnyOfCoordinator(result, cfs.length);
+        result.setInternalCleanup(coordinator::detachAll);
+
         List<Runnable> registrations = new ArrayList<>(cfs.length);
         for (int i = 0; i < cfs.length; i++) {
             final CompletableFuture<?> cf = cfs[i];
-            registrations.add(() -> cf.whenComplete((v, ex) -> {
-                if (ex != null) {
-                    if (!result.isDone()) {
-                        result.completeExceptionally(wrapCompletionException(ex));
-                    }
-                } else {
-                    result.complete(v);
+            registrations.add(() -> {
+                if (coordinator.isSettled()) {
+                    return;
                 }
-            }));
+                if (cf instanceof RewindCompletableFuture<?>) {
+                    final RewindCompletableFuture<?> rcf = (RewindCompletableFuture<?>) cf;
+                    CallbackEntry entry = rcf.onCompleteInternalRemovable(() -> {
+                        RewindCompletableFuture<Object> agg = coordinator.tryClaimResult();
+                        if (agg == null) {
+                            return;
+                        }
+                        if (rcf.isCompletedExceptionally()) {
+                            RewindScheduler.mergeHbClock(rcf.getCompletionHb());
+                            Throwable ex = rcf.readExceptionOutcome();
+                            coordinator.detachAll();
+                            agg.completeExceptionally(wrapCompletionException(
+                                    ex != null ? ex : new CompletionException(new IllegalStateException())));
+                        } else {
+                            Object val = rcf.getNow(null);
+                            coordinator.detachAll();
+                            agg.complete(val);
+                        }
+                    });
+                    if (entry != null) {
+                        coordinator.addDetachAction(entry::detach);
+                    }
+                    return;
+                }
+                attachPlainAnyOf(cf, coordinator);
+            });
         }
         if (registrations.size() > 1 && active) {
             sched.shuffleCompletionCallbacks(registrations);
         }
         for (int i = 0; i < registrations.size(); i++) {
+            if (coordinator.isSettled()) {
+                break;
+            }
             registrations.get(i).run();
         }
         return result;
+    }
+
+    private static <X> void attachPlainAnyOf(CompletableFuture<X> cf, AnyOfCoordinator coordinator) {
+        final CompletableFuture<X> dep = cf.whenComplete((v, ex) -> {
+            RewindCompletableFuture<Object> agg = coordinator.tryClaimResult();
+            if (agg == null) {
+                return;
+            }
+            if (ex != null) {
+                RewindHooks.mergeFutureCompletionHb(cf);
+                coordinator.detachAll();
+                agg.completeExceptionally(wrapCompletionException(ex));
+            } else {
+                RewindHooks.mergeFutureCompletionHb(cf);
+                coordinator.detachAll();
+                agg.complete(v);
+            }
+        });
+        if (dep != null && !dep.isDone()) {
+            coordinator.addDetachAction(() -> {
+                if (!dep.isDone()) {
+                    try {
+                        dep.complete(null);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        }
+    }
+
+    private static final class AnyOfCoordinator {
+        private final AtomicReference<RewindCompletableFuture<Object>> resultRef;
+        private List<Runnable> detachActions;
+        private boolean settled;
+        private boolean detached;
+
+        AnyOfCoordinator(RewindCompletableFuture<Object> result, int capacity) {
+            this.resultRef = new AtomicReference<>(result);
+            this.detachActions = new ArrayList<>(capacity);
+        }
+
+        boolean isSettled() {
+            return resultRef.get() == null || settled;
+        }
+
+        RewindCompletableFuture<Object> tryClaimResult() {
+            return resultRef.getAndSet(null);
+        }
+
+        void addDetachAction(Runnable detachAction) {
+            if (detachAction == null) {
+                return;
+            }
+            boolean runNow = false;
+            synchronized (this) {
+                if (detached || settled) {
+                    runNow = true;
+                } else {
+                    if (detachActions == null) {
+                        detachActions = new ArrayList<>();
+                    }
+                    detachActions.add(detachAction);
+                }
+            }
+            if (runNow) {
+                detachAction.run();
+            }
+        }
+
+        void detachAll() {
+            resultRef.set(null);
+            List<Runnable> actions;
+            synchronized (this) {
+                settled = true;
+                if (detached) {
+                    return;
+                }
+                detached = true;
+                actions = detachActions;
+                detachActions = null;
+            }
+            if (actions != null) {
+                for (int i = 0; i < actions.size(); i++) {
+                    actions.get(i).run();
+                }
+            }
+        }
     }
 
     private static void completeFromFuture(
@@ -1447,9 +1693,11 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             try {
                 src.join();
             } catch (Throwable t) {
+                RewindHooks.mergeFutureCompletionHb(src);
                 result.completeExceptionally(wrapCompletionException(t));
             }
         } else {
+            RewindHooks.mergeFutureCompletionHb(src);
             result.complete(src.getNow(null));
         }
     }

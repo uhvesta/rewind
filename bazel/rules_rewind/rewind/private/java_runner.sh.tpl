@@ -25,10 +25,10 @@ resolve_runfile() {
   return 1
 }
 
-REWINDJVM_BIN="$(resolve_runfile "%%REWINDJVM_RLOCATION%%")"
-AGENT_JAR="$(resolve_runfile "%%AGENT_JAR_RLOCATION%%")"
+REWINDJVM_BIN="$(resolve_runfile %%REWINDJVM_RLOCATION%%)"
+AGENT_JAR="$(resolve_runfile %%AGENT_JAR_RLOCATION%%)"
 
-JAVA_BIN_RLOC="%%JAVA_BIN_RLOCATION%%"
+JAVA_BIN_RLOC=%%JAVA_BIN_RLOCATION%%
 if [[ -n "$JAVA_BIN_RLOC" ]]; then
   JAVA_BIN="$(resolve_runfile "$JAVA_BIN_RLOC")"
   export JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd)"
@@ -52,12 +52,13 @@ fi
 
 base_seed="${REWIND_SEED:-%%SEED%%}"
 total_seeds="%%SEEDS%%"
-strategy="${REWIND_STRATEGY:-%%STRATEGY%%}"
+default_strategy=%%STRATEGY%%
+strategy="${REWIND_STRATEGY:-$default_strategy}"
 depth="${REWIND_DEPTH:-%%DEPTH%%}"
 max_steps="%%MAX_STEPS%%"
-timeout_virtual="%%TIMEOUT_VIRTUAL%%"
+timeout_virtual=%%TIMEOUT_VIRTUAL%%
 keep_passing="%%KEEP_PASSING%%"
-target="%%TARGET%%"
+target=%%TARGET%%
 test_filter="${TESTBRIDGE_TEST_ONLY:-${TEST_BRIDGE_TEST_ONLY:-}}"
 if [[ -n "$test_filter" && "%%JUNIT%%" == "true" ]]; then
   if [[ "$test_filter" == *"#"* || "$test_filter" == *"."* ]]; then

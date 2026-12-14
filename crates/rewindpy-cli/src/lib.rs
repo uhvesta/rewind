@@ -29,8 +29,8 @@ pub struct PythonCliExtra {
     #[arg(long, global = true, value_enum, default_value_t = RunnerMode::Auto)]
     pub runner: RunnerMode,
 
-    #[arg(long, global = true, value_enum, default_value_t = PreemptOn::SharedOp)]
-    pub preempt_on: PreemptOn,
+    #[arg(long, global = true, value_enum)]
+    pub preempt_on: Option<PreemptOn>,
 }
 
 impl Default for PythonCliExtra {
@@ -39,7 +39,7 @@ impl Default for PythonCliExtra {
             python: None,
             venv: None,
             runner: RunnerMode::Auto,
-            preempt_on: PreemptOn::SharedOp,
+            preempt_on: None,
         }
     }
 }
@@ -117,13 +117,12 @@ fn join_target_args(args: &[String]) -> String {
         .join(" ")
 }
 
-fn resolve_preempt_on(cli: PreemptOn, pyproject_preempt_on: Option<&str>) -> String {
+fn resolve_preempt_on(cli: Option<PreemptOn>, pyproject_preempt_on: Option<&str>) -> String {
     match cli {
-        PreemptOn::SharedOp => pyproject_preempt_on
+        Some(mode) => mode.as_str().to_string(),
+        None => pyproject_preempt_on
             .map(str::to_string)
-            .unwrap_or_else(|| "shared-op".to_string()),
-        PreemptOn::Line => "line".to_string(),
-        PreemptOn::Instruction => "instruction".to_string(),
+            .unwrap_or_else(|| PreemptOn::SharedOp.as_str().to_string()),
     }
 }
 
@@ -298,18 +297,11 @@ impl CliBackend for PythonBackend {
                 &record.target,
             )
         };
-        let preempt_on = if self.extra.preempt_on == PreemptOn::SharedOp {
-            record.preempt_on().map(|s| s.to_string()).unwrap_or_else(|| {
-                resolve_preempt_on(
-                    self.extra.preempt_on,
-                    proj.tool_config.preempt_on.as_deref(),
-                )
-            })
-        } else {
-            resolve_preempt_on(
-                self.extra.preempt_on,
-                proj.tool_config.preempt_on.as_deref(),
-            )
+        let preempt_on = match self.extra.preempt_on {
+            Some(mode) => mode.as_str().to_string(),
+            None => record.preempt_on().map(|s| s.to_string()).unwrap_or_else(|| {
+                resolve_preempt_on(None, proj.tool_config.preempt_on.as_deref())
+            }),
         };
 
         let runtime_opts = PythonRuntimeOptions::from_env();
@@ -358,11 +350,10 @@ mod tests {
     #[test]
     fn preempt_on_defaults_to_shared_op_and_explicit_overrides_pyproject() {
         let def = PythonCliExtra::default();
-        assert_eq!(def.preempt_on, PreemptOn::SharedOp);
-        assert_eq!(def.preempt_on.as_str(), "shared-op");
+        assert_eq!(def.preempt_on, None);
 
         let parsed_default = Wrap::try_parse_from(["rewindpy"]).unwrap();
-        assert_eq!(parsed_default.extra.preempt_on, PreemptOn::SharedOp);
+        assert_eq!(parsed_default.extra.preempt_on, None);
         assert_eq!(
             resolve_preempt_on(parsed_default.extra.preempt_on, None),
             "shared-op"
@@ -371,9 +362,13 @@ mod tests {
             resolve_preempt_on(parsed_default.extra.preempt_on, Some("line")),
             "line"
         );
+        assert_eq!(
+            resolve_preempt_on(parsed_default.extra.preempt_on, Some("instruction")),
+            "instruction"
+        );
 
         let parsed_line = Wrap::try_parse_from(["rewindpy", "--preempt-on", "line"]).unwrap();
-        assert_eq!(parsed_line.extra.preempt_on, PreemptOn::Line);
+        assert_eq!(parsed_line.extra.preempt_on, Some(PreemptOn::Line));
         assert_eq!(
             resolve_preempt_on(parsed_line.extra.preempt_on, Some("instruction")),
             "line"
@@ -381,7 +376,7 @@ mod tests {
 
         let parsed_instr =
             Wrap::try_parse_from(["rewindpy", "--preempt-on", "instruction"]).unwrap();
-        assert_eq!(parsed_instr.extra.preempt_on, PreemptOn::Instruction);
+        assert_eq!(parsed_instr.extra.preempt_on, Some(PreemptOn::Instruction));
         assert_eq!(
             resolve_preempt_on(parsed_instr.extra.preempt_on, Some("line")),
             "instruction"
@@ -389,9 +384,17 @@ mod tests {
 
         let parsed_shared =
             Wrap::try_parse_from(["rewindpy", "--preempt-on", "shared-op"]).unwrap();
-        assert_eq!(parsed_shared.extra.preempt_on, PreemptOn::SharedOp);
+        assert_eq!(parsed_shared.extra.preempt_on, Some(PreemptOn::SharedOp));
+        assert_eq!(
+            resolve_preempt_on(parsed_shared.extra.preempt_on, Some("instruction")),
+            "shared-op"
+        );
         let parsed_alias = Wrap::try_parse_from(["rewindpy", "--preempt-on", "shared_op"]).unwrap();
-        assert_eq!(parsed_alias.extra.preempt_on, PreemptOn::SharedOp);
+        assert_eq!(parsed_alias.extra.preempt_on, Some(PreemptOn::SharedOp));
+        assert_eq!(
+            resolve_preempt_on(parsed_alias.extra.preempt_on, Some("instruction")),
+            "shared-op"
+        );
     }
 
     #[cfg(unix)]
@@ -488,14 +491,31 @@ mod tests {
 
         let backend_override = PythonBackend {
             extra: PythonCliExtra {
-                python: Some(fake_py),
-                preempt_on: PreemptOn::Instruction,
+                python: Some(fake_py.clone()),
+                preempt_on: Some(PreemptOn::Instruction),
                 ..PythonCliExtra::default()
             },
         };
         let (_adapter, _target_kind, preempt_override) =
             backend_override.resolve_for_existing(&record).unwrap();
         assert_eq!(preempt_override, "instruction");
+
+        let mut recorded_instruction = record.clone();
+        recorded_instruction.set_preempt_on(Some("instruction".to_string()));
+        let (_adapter, _target_kind, kept_recorded) =
+            backend_default.resolve_for_existing(&recorded_instruction).unwrap();
+        assert_eq!(kept_recorded, "instruction");
+
+        let backend_shared_override = PythonBackend {
+            extra: PythonCliExtra {
+                python: Some(fake_py),
+                preempt_on: Some(PreemptOn::SharedOp),
+                ..PythonCliExtra::default()
+            },
+        };
+        let (_adapter, _target_kind, shared_override) =
+            backend_shared_override.resolve_for_existing(&recorded_instruction).unwrap();
+        assert_eq!(shared_override, "shared-op");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

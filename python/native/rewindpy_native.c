@@ -62,9 +62,13 @@ static inline void cpu_pause(void) {
 
 #ifndef __STDC_NO_ATOMICS__
 static _Atomic uint64_t g_ring_slot_seq[REWIND_RING_CAPACITY];
+static _Atomic uint8_t g_ring_slot_lock[REWIND_RING_CAPACITY];
 static _Atomic uint64_t g_ring_write_seq = 0;
 static _Atomic uint64_t g_ring_read_seq = 0;
+static _Atomic uint64_t g_ring_gen = 0;
 static atomic_flag g_table_lock = ATOMIC_FLAG_INIT;
+static atomic_flag g_ring_cursor_lock = ATOMIC_FLAG_INIT;
+static atomic_flag g_ring_clear_lock = ATOMIC_FLAG_INIT;
 
 static inline void table_lock(void) {
     while (atomic_flag_test_and_set_explicit(&g_table_lock, memory_order_acquire)) {
@@ -75,11 +79,49 @@ static inline void table_lock(void) {
 static inline void table_unlock(void) {
     atomic_flag_clear_explicit(&g_table_lock, memory_order_release);
 }
+
+static inline void cursor_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_ring_cursor_lock, memory_order_acquire)) {
+        cpu_pause();
+    }
+}
+
+static inline void cursor_unlock(void) {
+    atomic_flag_clear_explicit(&g_ring_cursor_lock, memory_order_release);
+}
+
+static inline void clear_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_ring_clear_lock, memory_order_acquire)) {
+        cpu_pause();
+    }
+}
+
+static inline void clear_unlock(void) {
+    atomic_flag_clear_explicit(&g_ring_clear_lock, memory_order_release);
+}
+
+static inline void slot_lock(size_t idx) {
+    for (;;) {
+        if (atomic_load_explicit(&g_ring_slot_lock[idx], memory_order_relaxed) == 0u &&
+            atomic_exchange_explicit(&g_ring_slot_lock[idx], 1u, memory_order_acquire) == 0u) {
+            return;
+        }
+        cpu_pause();
+    }
+}
+
+static inline void slot_unlock(size_t idx) {
+    atomic_store_explicit(&g_ring_slot_lock[idx], 0u, memory_order_release);
+}
 #else
 static volatile uint64_t g_ring_slot_seq[REWIND_RING_CAPACITY];
+static volatile uint8_t g_ring_slot_lock[REWIND_RING_CAPACITY];
 static volatile uint64_t g_ring_write_seq = 0;
 static volatile uint64_t g_ring_read_seq = 0;
+static volatile uint64_t g_ring_gen = 0;
 static volatile int g_table_lock_flag = 0;
+static volatile int g_ring_cursor_lock_flag = 0;
+static volatile int g_ring_clear_lock_flag = 0;
 
 static inline void table_lock(void) {
     while (g_table_lock_flag) {
@@ -90,6 +132,39 @@ static inline void table_lock(void) {
 
 static inline void table_unlock(void) {
     g_table_lock_flag = 0;
+}
+
+static inline void cursor_lock(void) {
+    while (g_ring_cursor_lock_flag) {
+        cpu_pause();
+    }
+    g_ring_cursor_lock_flag = 1;
+}
+
+static inline void cursor_unlock(void) {
+    g_ring_cursor_lock_flag = 0;
+}
+
+static inline void clear_lock(void) {
+    while (g_ring_clear_lock_flag) {
+        cpu_pause();
+    }
+    g_ring_clear_lock_flag = 1;
+}
+
+static inline void clear_unlock(void) {
+    g_ring_clear_lock_flag = 0;
+}
+
+static inline void slot_lock(size_t idx) {
+    while (g_ring_slot_lock[idx]) {
+        cpu_pause();
+    }
+    g_ring_slot_lock[idx] = 1u;
+}
+
+static inline void slot_unlock(size_t idx) {
+    g_ring_slot_lock[idx] = 0u;
 }
 
 #define memory_order_relaxed 0
@@ -105,35 +180,6 @@ static inline uint64_t atomic_load_explicit(const volatile uint64_t *p, int orde
 static inline void atomic_store_explicit(volatile uint64_t *p, uint64_t v, int order) {
     (void)order;
     *p = v;
-}
-
-static inline uint64_t atomic_fetch_add_explicit(volatile uint64_t *p, uint64_t v, int order) {
-    (void)order;
-    uint64_t old = *p;
-    *p = old + v;
-    return old;
-}
-
-static inline void atomic_thread_fence(int order) {
-    (void)order;
-}
-
-static inline int atomic_compare_exchange_weak_explicit(
-    volatile uint64_t *p,
-    uint64_t *expected,
-    uint64_t desired,
-    int succ,
-    int fail
-) {
-    (void)succ;
-    (void)fail;
-    uint64_t cur = *p;
-    if (cur == *expected) {
-        *p = desired;
-        return 1;
-    }
-    *expected = cur;
-    return 0;
 }
 #endif
 
@@ -643,40 +689,40 @@ static PyObject *py_record_mem_event(
         return NULL;
     }
 
-    uint64_t seq = atomic_fetch_add_explicit(&g_ring_write_seq, 1u, memory_order_acq_rel);
+    uint64_t gen = 0;
+    uint64_t seq = 0;
+    for (;;) {
+        cursor_lock();
+        gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
+        if ((gen & 1u) == 0u) {
+            seq = atomic_load_explicit(&g_ring_write_seq, memory_order_relaxed);
+            atomic_store_explicit(&g_ring_write_seq, seq + 1u, memory_order_relaxed);
+            cursor_unlock();
+            break;
+        }
+        cursor_unlock();
+        cpu_pause();
+    }
+
     size_t idx = (size_t)(seq & REWIND_RING_MASK);
-    uint64_t writing_stamp = (seq + 1u) * 2u - 1u;
     uint64_t committed_stamp = (seq + 1u) * 2u;
 
-    int claimed = 0;
-    for (;;) {
-        uint64_t prev = atomic_load_explicit(&g_ring_slot_seq[idx], memory_order_acquire);
-        if (prev >= writing_stamp) {
-            /* A newer lap already claimed/wrote this slot; do not overwrite it. */
-            break;
-        }
-        if ((prev & 1u) != 0u) {
-            cpu_pause();
-            continue;
-        }
-        if (atomic_compare_exchange_weak_explicit(
-                &g_ring_slot_seq[idx], &prev, writing_stamp,
-                memory_order_acq_rel, memory_order_acquire)) {
-            claimed = 1;
-            break;
+    slot_lock(idx);
+    if (atomic_load_explicit(&g_ring_gen, memory_order_acquire) == gen) {
+        uint64_t prev = atomic_load_explicit(&g_ring_slot_seq[idx], memory_order_relaxed);
+        if (prev < committed_stamp) {
+            g_ring[idx].obj_id = obj_id;
+            g_ring[idx].key_hash = key_hash;
+            g_ring[idx].tid = tid;
+            g_ring[idx].step = step;
+            g_ring[idx].code_id_low = (uint32_t)(code_id & 0xFFFFFFFFu);
+            g_ring[idx].offset = (uint16_t)(offset & 0xFFFFu);
+            g_ring[idx].kind = (uint8_t)(kind & 0xFFu);
+            g_ring[idx].flags = (uint8_t)(flags & 0xFFu);
+            atomic_store_explicit(&g_ring_slot_seq[idx], committed_stamp, memory_order_relaxed);
         }
     }
-    if (claimed) {
-        g_ring[idx].obj_id = obj_id;
-        g_ring[idx].key_hash = key_hash;
-        g_ring[idx].tid = tid;
-        g_ring[idx].step = step;
-        g_ring[idx].code_id_low = (uint32_t)(code_id & 0xFFFFFFFFu);
-        g_ring[idx].offset = (uint16_t)(offset & 0xFFFFu);
-        g_ring[idx].kind = (uint8_t)(kind & 0xFFu);
-        g_ring[idx].flags = (uint8_t)(flags & 0xFFu);
-        atomic_store_explicit(&g_ring_slot_seq[idx], committed_stamp, memory_order_release);
-    }
+    slot_unlock(idx);
     return PyLong_FromUnsignedLongLong((unsigned long long)seq);
 }
 
@@ -706,8 +752,16 @@ static PyObject *py_drain_events(
         return NULL;
     }
 
-    uint64_t w = atomic_load_explicit(&g_ring_write_seq, memory_order_acquire);
-    uint64_t r = atomic_load_explicit(&g_ring_read_seq, memory_order_acquire);
+    cursor_lock();
+    uint64_t gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
+    if ((gen & 1u) != 0u) {
+        cursor_unlock();
+        return list;
+    }
+    uint64_t w = atomic_load_explicit(&g_ring_write_seq, memory_order_relaxed);
+    uint64_t r = atomic_load_explicit(&g_ring_read_seq, memory_order_relaxed);
+    cursor_unlock();
+
     if (w <= r) {
         return list;
     }
@@ -720,23 +774,31 @@ static PyObject *py_drain_events(
     }
 
     uint64_t consumed = 0;
+    int gen_aborted = 0;
     for (uint64_t k = 0; k < count; ++k) {
         uint64_t s = r + k;
         size_t idx = (size_t)(s & REWIND_RING_MASK);
         uint64_t expected = (s + 1u) * 2u;
-        uint64_t slot_seq = atomic_load_explicit(&g_ring_slot_seq[idx], memory_order_acquire);
+
+        slot_lock(idx);
+        if (atomic_load_explicit(&g_ring_gen, memory_order_acquire) != gen) {
+            slot_unlock(idx);
+            gen_aborted = 1;
+            break;
+        }
+        uint64_t slot_seq = atomic_load_explicit(&g_ring_slot_seq[idx], memory_order_relaxed);
         if (slot_seq < expected) {
+            slot_unlock(idx);
             break;
         }
         consumed = k + 1u;
         if (slot_seq != expected) {
+            slot_unlock(idx);
             continue;
         }
         RewindMemEvent ev = g_ring[idx];
-        atomic_thread_fence(memory_order_acquire);
-        if (atomic_load_explicit(&g_ring_slot_seq[idx], memory_order_acquire) != expected) {
-            continue;
-        }
+        slot_unlock(idx);
+
         PyObject *tup = make_event_tuple(&ev);
         if (tup == NULL) {
             Py_DECREF(list);
@@ -750,16 +812,16 @@ static PyObject *py_drain_events(
         }
     }
 
-    if (consumed > 0u) {
+    if (consumed > 0u && !gen_aborted) {
         uint64_t target_r = r + consumed;
-        uint64_t cur_r = atomic_load_explicit(&g_ring_read_seq, memory_order_acquire);
-        while (cur_r < target_r) {
-            if (atomic_compare_exchange_weak_explicit(
-                    &g_ring_read_seq, &cur_r, target_r,
-                    memory_order_acq_rel, memory_order_acquire)) {
-                break;
+        cursor_lock();
+        if (atomic_load_explicit(&g_ring_gen, memory_order_relaxed) == gen) {
+            uint64_t cur_r = atomic_load_explicit(&g_ring_read_seq, memory_order_relaxed);
+            if (cur_r < target_r) {
+                atomic_store_explicit(&g_ring_read_seq, target_r, memory_order_relaxed);
             }
         }
+        cursor_unlock();
     }
     return list;
 }
@@ -793,8 +855,16 @@ static PyObject *py_peek_events(
         return list;
     }
 
-    uint64_t w = atomic_load_explicit(&g_ring_write_seq, memory_order_acquire);
-    uint64_t r = atomic_load_explicit(&g_ring_read_seq, memory_order_acquire);
+    cursor_lock();
+    uint64_t gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
+    if ((gen & 1u) != 0u) {
+        cursor_unlock();
+        return list;
+    }
+    uint64_t w = atomic_load_explicit(&g_ring_write_seq, memory_order_relaxed);
+    uint64_t r = atomic_load_explicit(&g_ring_read_seq, memory_order_relaxed);
+    cursor_unlock();
+
     if (w <= r) {
         return list;
     }
@@ -809,15 +879,20 @@ static PyObject *py_peek_events(
     for (uint64_t s = start; s < w; ++s) {
         size_t idx = (size_t)(s & REWIND_RING_MASK);
         uint64_t expected = (s + 1u) * 2u;
-        uint64_t slot_seq = atomic_load_explicit(&g_ring_slot_seq[idx], memory_order_acquire);
+
+        slot_lock(idx);
+        if (atomic_load_explicit(&g_ring_gen, memory_order_acquire) != gen) {
+            slot_unlock(idx);
+            break;
+        }
+        uint64_t slot_seq = atomic_load_explicit(&g_ring_slot_seq[idx], memory_order_relaxed);
         if (slot_seq != expected) {
+            slot_unlock(idx);
             continue;
         }
         RewindMemEvent ev = g_ring[idx];
-        atomic_thread_fence(memory_order_acquire);
-        if (atomic_load_explicit(&g_ring_slot_seq[idx], memory_order_acquire) != expected) {
-            continue;
-        }
+        slot_unlock(idx);
+
         PyObject *tup = make_event_tuple(&ev);
         if (tup == NULL) {
             Py_DECREF(list);
@@ -837,24 +912,39 @@ static PyObject *py_peek_events(
 static PyObject *py_clear_ring(PyObject *self, PyObject *ignored) {
     (void)self;
     (void)ignored;
-    table_lock();
-    atomic_store_explicit(&g_ring_write_seq, 0u, memory_order_release);
-    atomic_store_explicit(&g_ring_read_seq, 0u, memory_order_release);
+    clear_lock();
+    cursor_lock();
+    uint64_t base_gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
+    atomic_store_explicit(&g_ring_gen, base_gen + 1u, memory_order_release);
+    atomic_store_explicit(&g_ring_write_seq, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_ring_read_seq, 0u, memory_order_relaxed);
+    cursor_unlock();
+
     for (size_t i = 0; i < REWIND_RING_CAPACITY; ++i) {
-        while ((atomic_load_explicit(&g_ring_slot_seq[i], memory_order_acquire) & 1u) != 0u) {
-            cpu_pause();
-        }
-        atomic_store_explicit(&g_ring_slot_seq[i], 0u, memory_order_release);
+        slot_lock(i);
+        atomic_store_explicit(&g_ring_slot_seq[i], 0u, memory_order_relaxed);
+        slot_unlock(i);
     }
-    table_unlock();
+
+    cursor_lock();
+    atomic_store_explicit(&g_ring_gen, base_gen + 2u, memory_order_release);
+    cursor_unlock();
+    clear_unlock();
     Py_RETURN_NONE;
 }
 
 static PyObject *py_ring_stats(PyObject *self, PyObject *ignored) {
     (void)self;
     (void)ignored;
-    uint64_t w = atomic_load_explicit(&g_ring_write_seq, memory_order_acquire);
-    uint64_t r = atomic_load_explicit(&g_ring_read_seq, memory_order_acquire);
+    cursor_lock();
+    uint64_t gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
+    uint64_t w = 0u;
+    uint64_t r = 0u;
+    if ((gen & 1u) == 0u) {
+        w = atomic_load_explicit(&g_ring_write_seq, memory_order_relaxed);
+        r = atomic_load_explicit(&g_ring_read_seq, memory_order_relaxed);
+    }
+    cursor_unlock();
     PyObject *v0 = PyLong_FromUnsignedLongLong((unsigned long long)w);
     PyObject *v1 = PyLong_FromUnsignedLongLong((unsigned long long)r);
     PyObject *v2 = PyLong_FromUnsignedLong((unsigned long)REWIND_RING_CAPACITY);

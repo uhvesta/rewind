@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption
 
 class RewindStateMatrixAndCleanupOrchestratorTest {
 
@@ -578,5 +579,192 @@ class RewindStateMatrixAndCleanupOrchestratorTest {
             incFindings.any { RewindJson.asString(it["artifactPath"]) == "custom-out/copied/a.txt" },
             "Expected stale finding inside custom-out/copied/a.txt: ${incReportFile.readText()}"
         )
+    }
+
+    @Test
+    fun `temp workspace cleanup does not follow directory symlinks`(@TempDir tempDir: File) {
+        val externalTarget = File(tempDir, "external-ws-target").apply { mkdirs() }
+        val survivor = File(externalTarget, "keep.txt").apply { writeText("keep-me\n") }
+
+        val tempWorkDir = Files.createTempDirectory("rewind-ws-test-").toFile()
+        val workspace = File(tempWorkDir, "workspace").apply { mkdirs() }
+        File(workspace, "build/out.txt").apply { parentFile.mkdirs(); writeText("out") }
+        val linkPath = File(workspace, "build/ext-link").toPath()
+        Files.createSymbolicLink(linkPath, externalTarget.toPath())
+
+        // Deleting tempWorkDir via deleteWithoutFollowingLinks must unlink the symlink without touching externalTarget
+        assertTrue(RewindStaleOutputCleaner.deleteWithoutFollowingLinks(tempWorkDir.toPath()))
+        assertFalse(tempWorkDir.exists())
+        assertTrue(externalTarget.isDirectory)
+        assertTrue(survivor.isFile && survivor.readText() == "keep-me\n")
+
+        // RewindMatrixAndCleanupSupport.copyWorkspace & snapshotBuildOutputs pre-clean dest dirs without following symlinks
+        val src = File(tempDir, "src-ws").apply { mkdirs() }
+        File(src, "build/a.txt").apply { parentFile.mkdirs(); writeText("a\n") }
+        val dest = File(tempDir, "dest-ws").apply { mkdirs() }
+        Files.createSymbolicLink(File(dest, "linked").toPath(), externalTarget.toPath())
+        RewindMatrixAndCleanupSupport.copyWorkspace(src, dest, excludeBuildAndGradle = true)
+        assertFalse(Files.exists(File(dest, "linked").toPath(), LinkOption.NOFOLLOW_LINKS))
+        assertTrue(survivor.isFile && survivor.readText() == "keep-me\n")
+
+        val snap = File(tempDir, "snap-ws").apply { mkdirs() }
+        Files.createSymbolicLink(File(snap, "linked").toPath(), externalTarget.toPath())
+        RewindMatrixAndCleanupSupport.snapshotBuildOutputs(src, snap)
+        assertFalse(Files.exists(File(snap, "linked").toPath(), LinkOption.NOFOLLOW_LINKS))
+        assertTrue(survivor.isFile && survivor.readText() == "keep-me\n")
+    }
+
+    @Test
+    fun `rewindCheckIncrementalCleanup classifies empty candidates and paired failures as inconclusive`(@TempDir tempDir: File) {
+        // 1. Unit tests on classifyOutcome
+        val emptyClass = RewindCheckIncrementalCleanupTask.classifyOutcome(emptyList(), emptyList())
+        assertEquals("inconclusive", emptyClass.status)
+        assertEquals(0, emptyClass.successfulComparisons)
+        assertNotNull(emptyClass.inconclusiveReason)
+
+        val pairedFailClass = RewindCheckIncrementalCleanupTask.classifyOutcome(
+            testedInputs = listOf(
+                RewindCheckIncrementalCleanupTask.TestedInputRecord(
+                    inputPath = "src/main/java/Dep.java",
+                    incPassed = false,
+                    incExitCode = 1,
+                    cleanPassed = false,
+                    cleanExitCode = 1,
+                    findingCount = 0,
+                    incErrorSummary = "compile error",
+                    cleanErrorSummary = "compile error",
+                    compared = false
+                )
+            ),
+            findings = emptyList()
+        )
+        assertEquals("inconclusive", pairedFailClass.status)
+        assertEquals(0, pairedFailClass.successfulComparisons)
+        assertNotNull(pairedFailClass.inconclusiveReason)
+
+        val mismatchClass = RewindCheckIncrementalCleanupTask.classifyOutcome(
+            testedInputs = listOf(
+                RewindCheckIncrementalCleanupTask.TestedInputRecord(
+                    inputPath = "src/main/java/Dep.java",
+                    incPassed = false,
+                    incExitCode = 1,
+                    cleanPassed = true,
+                    cleanExitCode = 0,
+                    findingCount = 0,
+                    incErrorSummary = "inc failed",
+                    cleanErrorSummary = null,
+                    compared = false
+                )
+            ),
+            findings = emptyList()
+        )
+        assertEquals("failed", mismatchClass.status)
+
+        val cleanClass = RewindCheckIncrementalCleanupTask.classifyOutcome(
+            testedInputs = listOf(
+                RewindCheckIncrementalCleanupTask.TestedInputRecord(
+                    inputPath = "src/data/a.txt",
+                    incPassed = true,
+                    incExitCode = 0,
+                    cleanPassed = true,
+                    cleanExitCode = 0,
+                    findingCount = 0,
+                    incErrorSummary = null,
+                    cleanErrorSummary = null,
+                    compared = true
+                )
+            ),
+            findings = emptyList()
+        )
+        assertEquals("clean", cleanClass.status)
+        assertEquals(1, cleanClass.successfulComparisons)
+
+        val (initScriptFile, pluginJar) = RewindBuildOrchestratorsTestSupport.prepareInitAndPluginJar(tempDir)
+
+        // 2. End-to-end: empty candidate coverage (no declared input files) -> inconclusive
+        val emptyCandidatesDir = File(tempDir, "inc-empty-candidates").apply { mkdirs() }
+        File(emptyCandidatesDir, "settings.gradle.kts").writeText("rootProject.name = \"inc-empty\"\n")
+        File(emptyCandidatesDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                base
+            }
+
+            val gen by tasks.registering {
+                inputs.property("msg", "hello")
+                val outFile = layout.buildDirectory.file("gen/out.txt")
+                outputs.file(outFile)
+                doLast {
+                    val f = outFile.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText("hello\n")
+                }
+            }
+            """.trimIndent()
+        )
+
+        val emptyRes = GradleRunner.create()
+            .withProjectDir(emptyCandidatesDir)
+            .withArguments(
+                "rewindCheckIncrementalCleanup",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.buildTasks=gen",
+                "--max-workers=2",
+                "-Dorg.gradle.daemon=false"
+            )
+            .build()
+
+        val emptyReportFile = File(emptyCandidatesDir, "build/reports/rewind/incremental-cleanup.json")
+        assertTrue(emptyReportFile.isFile, emptyRes.output)
+        val emptyReport = RewindJson.asObject(RewindJson.parse(emptyReportFile.readText()))
+        assertEquals("inconclusive", RewindJson.asString(emptyReport["status"]), emptyReportFile.readText())
+        assertEquals(0, RewindJson.asInt(emptyReport["successfulComparisons"]), emptyReportFile.readText())
+        assertNotNull(RewindJson.asString(emptyReport["inconclusiveReason"]), emptyReportFile.readText())
+
+        // 3. End-to-end: paired build failures (deleting Helper.java breaks both incremental and clean compileJava) -> inconclusive
+        val pairedFailDir = File(tempDir, "inc-paired-fail").apply { mkdirs() }
+        File(pairedFailDir, "settings.gradle.kts").writeText("rootProject.name = \"inc-paired-fail\"\n")
+        File(pairedFailDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+            }
+            """.trimIndent()
+        )
+        File(pairedFailDir, "src/main/java/demo/Helper.java").apply {
+            parentFile.mkdirs()
+            writeText("package demo; public class Helper { public static int v() { return 1; } }\n")
+        }
+        File(pairedFailDir, "src/main/java/demo/App.java").apply {
+            parentFile.mkdirs()
+            writeText("package demo; public class App { public static int run() { return Helper.v(); } }\n")
+        }
+
+        val pairedRes = GradleRunner.create()
+            .withProjectDir(pairedFailDir)
+            .withArguments(
+                "rewindCheckIncrementalCleanup",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.buildTasks=compileJava",
+                "-Prewind.inputFile=src/main/java/demo/Helper.java",
+                "-Prewind.mutation=delete",
+                "--max-workers=2",
+                "-Dorg.gradle.daemon=false"
+            )
+            .build()
+
+        val pairedReportFile = File(pairedFailDir, "build/reports/rewind/incremental-cleanup.json")
+        assertTrue(pairedReportFile.isFile, pairedRes.output)
+        val pairedReport = RewindJson.asObject(RewindJson.parse(pairedReportFile.readText()))
+        assertEquals("inconclusive", RewindJson.asString(pairedReport["status"]), pairedReportFile.readText())
+        assertEquals(0, RewindJson.asInt(pairedReport["successfulComparisons"]), pairedReportFile.readText())
+        assertNotNull(RewindJson.asString(pairedReport["inconclusiveReason"]), pairedReportFile.readText())
+        val testedInputs = RewindJson.asArray(pairedReport["testedInputs"]).map { RewindJson.asObject(it) }
+        assertEquals(1, testedInputs.size, pairedReportFile.readText())
+        assertFalse(RewindJson.asBoolean(testedInputs[0]["incPassed"]), pairedReportFile.readText())
+        assertFalse(RewindJson.asBoolean(testedInputs[0]["cleanPassed"]), pairedReportFile.readText())
+        assertFalse(RewindJson.asBoolean(testedInputs[0]["compared"]), pairedReportFile.readText())
     }
 }

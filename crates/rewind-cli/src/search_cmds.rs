@@ -13,7 +13,8 @@ use rewind_cli_common::commands::{
 };
 use rewind_core::bisect_time::{
     execute_bisect_time, execute_queue_delay_bisect, format_epoch_utc, parse_epoch_millis,
-    BisectTimeConfig, BisectTimeReport, QueueDelayBisectConfig, QueueDelayBisectReport,
+    BisectTimeConfig, BisectTimeReport, BisectVerdict, QueueDelayBisectConfig,
+    QueueDelayBisectReport,
 };
 use rewind_core::blindspots::{
     audit_blindspots_command, audit_blindspots_from_files, BlindSpotCategory, BlindSpotReport,
@@ -945,6 +946,23 @@ fn build_bisect_time_next_pointers(
     }
 }
 
+fn bisect_time_verdict_label(verdict: BisectVerdict) -> &'static str {
+    match verdict {
+        BisectVerdict::Inconclusive => "inconclusive",
+        BisectVerdict::TransitionFound => "transition_found",
+        BisectVerdict::AllPassed => "all_passed",
+        BisectVerdict::AllFailed => "all_failed",
+    }
+}
+
+fn bisect_time_exit_code(verdict: BisectVerdict) -> i32 {
+    match verdict {
+        BisectVerdict::AllPassed => 0,
+        BisectVerdict::TransitionFound | BisectVerdict::AllFailed => 1,
+        BisectVerdict::Inconclusive => 2,
+    }
+}
+
 fn write_bisect_time_output(
     report: &BisectTimeReport,
     store_dir: &Path,
@@ -966,15 +984,25 @@ fn write_bisect_time_output(
     let mut keep = write_line_ignoring_broken_pipe(
         out,
         format_args!(
-            "bisect-time: range=[{} .. {}] from_status={} to_status={} transition_found={} probes={}",
+            "bisect-time: range=[{} .. {}] verdict={} from_status={} to_status={} transition_found={} probes={}",
             format_epoch_utc(report.from_epoch_ms),
             format_epoch_utc(report.to_epoch_ms),
+            bisect_time_verdict_label(report.verdict),
             report.from_status,
             report.to_status,
             report.transition_found,
             report.probes_executed
         ),
     )?;
+
+    if keep {
+        if let Some(reason) = report.inconclusive_reason.as_deref() {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("  inconclusive_reason: {reason}"),
+            )?;
+        }
+    }
 
     if keep {
         if let (Some(ms), Some(utc)) = (report.last_pass_epoch_ms, &report.last_pass_utc) {
@@ -1223,11 +1251,7 @@ pub fn handle_bisect_time(args: &BisectTimeArgs) -> Result<i32> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write_bisect_time_output(&report, &setup.store_dir, &next, args.json, &mut out)?;
-    Ok(if report.transition_found || !report.to_status.is_pass() {
-        1
-    } else {
-        0
-    })
+    Ok(bisect_time_exit_code(report.verdict))
 }
 
 // ============================================================================
@@ -3002,6 +3026,48 @@ public class TimerTest {
         );
         assert!(
             txt.contains("probe [starve] @ App.java:20 (full run, seed=2): run=probe_starve status=fail flipped=true [timing_margin margin_ns=1000000]"),
+            "txt={txt}"
+        );
+    }
+
+    #[test]
+    fn f06_bisect_time_exit_code_and_text_output_reflect_verdict_and_inconclusive_reason() {
+        assert_eq!(bisect_time_exit_code(BisectVerdict::AllPassed), 0);
+        assert_eq!(bisect_time_exit_code(BisectVerdict::TransitionFound), 1);
+        assert_eq!(bisect_time_exit_code(BisectVerdict::AllFailed), 1);
+        assert_eq!(bisect_time_exit_code(BisectVerdict::Inconclusive), 2);
+
+        // Even when from_status=fail and to_status=pass (so to_status.is_pass() is true and
+        // transition_found is false), Inconclusive never exits 0 and prints inconclusive_reason.
+        let report = BisectTimeReport {
+            from_epoch_ms: 0,
+            to_epoch_ms: 1000,
+            from_status: RunStatus::Fail,
+            to_status: RunStatus::Pass,
+            transition_found: false,
+            last_pass_epoch_ms: Some(1000),
+            last_pass_utc: Some(format_epoch_utc(1000)),
+            first_fail_epoch_ms: Some(0),
+            first_fail_utc: Some(format_epoch_utc(0)),
+            first_fail_run_id: Some("bt000001".to_string()),
+            probes_executed: 3,
+            preset_results: Vec::new(),
+            verdict: BisectVerdict::Inconclusive,
+            inconclusive_reason: Some(
+                "probe at 1970-01-01T00:00:00.500Z (500ms) failed with a different failure signature"
+                    .to_string(),
+            ),
+            outcome_breakdown: Default::default(),
+        };
+        assert_ne!(bisect_time_exit_code(report.verdict), 0);
+        let next = build_bisect_time_next_pointers(&report, None);
+        let mut buf = Vec::new();
+        write_bisect_time_output(&report, Path::new("/tmp/store"), &next, false, &mut buf)
+            .unwrap();
+        let txt = String::from_utf8(buf).unwrap();
+        assert!(txt.contains("verdict=inconclusive"), "txt={txt}");
+        assert!(
+            txt.contains("inconclusive_reason: probe at 1970-01-01T00:00:00.500Z (500ms) failed with a different failure signature"),
             "txt={txt}"
         );
     }

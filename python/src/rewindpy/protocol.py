@@ -262,6 +262,32 @@ class EventWriter:
         if not self.defer_write:
             self._fp = open_raw_fd_file(self.path, append=False)
 
+    def _write_line_bytes(self, line_bytes: bytes) -> None:
+        self._hasher.update(line_bytes)
+        self.count += 1
+        if self._closed:
+            return
+        if self._fp is not None and not self._fp.closed:
+            self._fp.write(line_bytes)
+        elif self._spool_mem is not None:
+            if self._spool_mem.tell() + len(line_bytes) > _SPOOL_MEM_LIMIT:
+                spool_path = self.path.with_name(f".{self.path.name}.spool")
+                sp = open_raw_fd_file(spool_path, append=False)
+                sp.write(self._spool_mem.getvalue())
+                sp.write(line_bytes)
+                self._spool_mem.close()
+                self._spool_mem = None
+                self._spool_fp = sp
+                self._spool_path = spool_path
+            else:
+                self._spool_mem.write(line_bytes)
+        elif self._spool_fp is not None:
+            self._spool_fp.write(line_bytes)
+
+    def emit_preformatted_line(self, line_bytes: bytes) -> None:
+        """Emit an already-serialized canonical JSONL line (including trailing newline)."""
+        self._write_line_bytes(line_bytes)
+
     def emit(
         self,
         step: int,
@@ -290,27 +316,7 @@ class EventWriter:
             "detail": detail,
         }
         line = json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n"
-        line_bytes = line.encode("utf-8")
-        self._hasher.update(line_bytes)
-        self.count += 1
-        if self._closed:
-            return
-        if self._fp is not None and not self._fp.closed:
-            self._fp.write(line_bytes)
-        elif self._spool_mem is not None:
-            if self._spool_mem.tell() + len(line_bytes) > _SPOOL_MEM_LIMIT:
-                spool_path = self.path.with_name(f".{self.path.name}.spool")
-                sp = open_raw_fd_file(spool_path, append=False)
-                sp.write(self._spool_mem.getvalue())
-                sp.write(line_bytes)
-                self._spool_mem.close()
-                self._spool_mem = None
-                self._spool_fp = sp
-                self._spool_path = spool_path
-            else:
-                self._spool_mem.write(line_bytes)
-        elif self._spool_fp is not None:
-            self._spool_fp.write(line_bytes)
+        self._write_line_bytes(line.encode("utf-8"))
 
     def materialize(self) -> None:
         """Materialize spooled events to events.jsonl on disk."""

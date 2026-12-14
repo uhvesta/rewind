@@ -10,6 +10,7 @@ use rewind_cli_common::commands::{
     write_line_ignoring_broken_pipe, CliBackend, ExistingRunContext,
 };
 use rewind_core::analysis::recommended_verify_seeds;
+use rewind_core::bisect_tasks::PreservedFileGuard;
 use rewind_core::fault_spec::parse_fault_spec_args;
 use rewind_core::prove::{
     prove_auto, prove_build_causation, prove_env_causation, prove_perturbation_causation,
@@ -67,7 +68,7 @@ impl ProvePythonArgs {
             python: self.python.clone(),
             venv: self.venv.clone(),
             runner: self.runner,
-            preempt_on: self.preempt_on.unwrap_or_default(),
+            preempt_on: self.preempt_on,
         }
     }
 }
@@ -713,6 +714,12 @@ pub fn render_proof_human(proof: &CausalProof, proof_path: Option<&Path>) -> Str
             "buildEvidence.failOrder: [{}]",
             ev.fail_order.join(", ")
         ));
+        if !ev.second_fail_order.is_empty() {
+            lines.push(format!(
+                "buildEvidence.secondFailOrder: [{}]",
+                ev.second_fail_order.join(", ")
+            ));
+        }
         if !ev.kotlin_fix.trim().is_empty() {
             lines.push(format!("kotlinFix:\n{}", ev.kotlin_fix));
         }
@@ -842,6 +849,8 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
 
     if let Some(verify_path) = args.verify.as_deref() {
         let input_proof = CausalProof::read_proof_file(verify_path)?;
+        let verify_canon = std::fs::canonicalize(verify_path).ok();
+        let mut preserve_guard = PreservedFileGuard::capture(verify_path);
         let mut resolved_store: Option<RunStore> = None;
         // Build proofs and proofs with nothing to re-execute need no store/adapter; every runtime
         // proof (including FIXED / verification INCONCLUSIVE inputs) is re-executed.
@@ -876,6 +885,15 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
 
         if let Some(out_path) = args.out.as_deref() {
             verified.write_proof_file(out_path)?;
+            let same_file = match (&verify_canon, std::fs::canonicalize(out_path).ok()) {
+                (Some(a), Some(b)) => a == &b,
+                _ => out_path == verify_path,
+            };
+            if same_file {
+                if let Some(ref mut guard) = preserve_guard {
+                    guard.disarm();
+                }
+            }
         }
 
         let rec_verify_seeds = if verified.verdict == ProofVerdict::Fixed
@@ -1155,6 +1173,7 @@ mod tests {
                 configuration_cache_enabled: None,
                 pass_order: vec![":a".into(), ":b".into()],
                 fail_order: vec![":b".into(), ":a".into()],
+                second_fail_order: Vec::new(),
                 swapped_pair: (":a".into(), ":b".into()),
                 kotlin_fix: "tasks.named(\":b\") { mustRunAfter(\":a\") }".into(),
                 groovy_fix: "tasks.named(':b') { mustRunAfter(':a') }".into(),
@@ -1781,8 +1800,8 @@ elif [ "$first" = "1" ]; then
 {{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
 {{"step":1,"t":1000,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}}
 {{"step":2,"t":2000,"tid":"T0","kind":"STEP","op":"prep","loc":"race.py:8","res":"","detail":""}}
-{{"step":3,"t":3000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:12","res":"shared_x","detail":""}}
-{{"step":4,"t":4000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:21","res":"shared_x","detail":""}}
+{{"step":3,"t":3000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:21","res":"shared_x","detail":""}}
+{{"step":4,"t":4000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:12","res":"shared_x","detail":""}}
 EOF
   printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000" > "$run_dir/schedule.bin"
   echo '{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}}' > "$run_dir/.worker_result.json"
@@ -2551,5 +2570,109 @@ fi
             tmpl_req.conflict_sites,
             vec!["race.py:12".to_string(), "race.py:21".to_string()]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f05_handle_prove_verify_preserves_custom_proof_inside_cleaned_build_dir() {
+        use clap::Parser;
+        use rewind_core::prove::{BuildCausalEvidence, ProofVerification, PROOF_SCHEMA_VERSION};
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        #[derive(Parser)]
+        struct WrapProve {
+            #[command(flatten)]
+            args: ProveArgs,
+        }
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        std::fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"f05-cli\"\n")
+            .unwrap();
+        std::fs::write(proj.join("build.gradle.kts"), "// root\n").unwrap();
+        let gradlew = proj.join("gradlew");
+        std::fs::write(
+            &gradlew,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+order=$(python3 -c '
+import struct
+with open(".rewind/active-task-order.bin", "rb") as f:
+    d = f.read()
+n = struct.unpack("<I", d[24:28])[0]
+p = 28
+out = []
+for _ in range(n):
+    l = struct.unpack("<I", d[p:p+4])[0]; p += 4
+    out.append(d[p:p+l].decode()); p += l
+print("\n".join(out))
+')
+mkdir -p build/reports/rewind
+printf '# rewind\n%s\n' "$order" > build/reports/rewind/task-order.txt
+printf 'deterministic-ok\n' > build/out.txt
+exit 0
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&gradlew, perms).unwrap();
+
+        let custom_proof_path = proj.join("build/custom-dir/my-proof.json");
+        let proof = CausalProof {
+            schema_version: PROOF_SCHEMA_VERSION.to_string(),
+            verdict: ProofVerdict::ProvenBuildCausal,
+            cause_kind: "single_adjacent_task_swap".to_string(),
+            common_prefix_steps: 0,
+            minimal_diff_size: 1,
+            pivot: None,
+            flipped_order: None,
+            minimal_events_diff: Vec::new(),
+            pass_twin: None,
+            fail_twin: None,
+            necessity_proven: true,
+            sufficiency_proven: true,
+            verification: ProofVerification::default(),
+            explanation: "test".to_string(),
+            original_run_id: None,
+            target: Some(":a :b".to_string()),
+            seed: None,
+            factor: None,
+            build_evidence: Some(BuildCausalEvidence {
+                project_dir: proj.to_string_lossy().into_owned(),
+                tasks: vec![":a".into(), ":b".into()],
+                pass_order: vec![":a".into(), ":b".into()],
+                fail_order: vec![":b".into(), ":a".into()],
+                pass_output_hashes: BTreeMap::from([(
+                    "build/out.txt".to_string(),
+                    "sha256:aaa".to_string(),
+                )]),
+                ..Default::default()
+            }),
+            probes_executed: 2,
+            outcome_breakdown: Default::default(),
+            snapshot_stats: None,
+            replay_target: None,
+            replay_config: None,
+            signature_matched: None,
+        };
+        proof.write_proof_file(&custom_proof_path).unwrap();
+
+        let parsed = WrapProve::try_parse_from([
+            "prove",
+            "--verify",
+            custom_proof_path.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        let rc = handle_prove(&parsed.args).unwrap();
+        assert_eq!(rc, 0);
+        assert!(
+            custom_proof_path.is_file(),
+            "handle_prove --verify must preserve custom input proof inside build/"
+        );
+        assert_eq!(CausalProof::read_proof_file(&custom_proof_path).unwrap(), proof);
     }
 }

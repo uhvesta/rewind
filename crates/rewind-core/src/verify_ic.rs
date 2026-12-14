@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 use walkdir::{DirEntry, WalkDir};
 
 use crate::verify_cache::{
-    copy_project_for_build, copy_project_preserving_incremental_state, run_gradlew_command,
-    GradleInvocation, GradleInvocationOutput, TempDirGuard,
+    copy_project_for_build_excluding, copy_project_preserving_incremental_state,
+    run_gradlew_command, GradleInvocation, GradleInvocationOutput, TempDirGuard,
 };
 
 const CLASS_FILE_MAGIC: u32 = 0xCAFE_BABE;
@@ -2616,6 +2616,81 @@ pub fn compare_compiled_trees(
 // 2-Run Incremental vs. Clean Compilation Driver
 // ---------------------------------------------------------------------------
 
+fn clear_explicit_class_dirs_in_clean_guard(
+    clean_root: &Path,
+    explicit_class_dirs: &[PathBuf],
+) -> Result<()> {
+    if explicit_class_dirs.is_empty() {
+        return Ok(());
+    }
+    let canon_root = fs::canonicalize(clean_root).with_context(|| {
+        format!(
+            "failed to canonicalize clean build directory '{}'",
+            clean_root.display()
+        )
+    })?;
+    for rel_dir in explicit_class_dirs {
+        let rel = normalize_relative_class_dir(rel_dir)?;
+        if rel.as_os_str().is_empty() {
+            // Never remove `clean_root` itself when `--class-dir .` is given; only prune `.class`
+            // files outside VCS/Gradle metadata so stale root-level classes cannot taint clean run.
+            let walker = WalkDir::new(&canon_root).follow_links(false).into_iter().filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy();
+                !(e.file_type().is_dir() && (matches!(name.as_ref(), ".git" | ".gradle") || name.starts_with(".rewind")))
+            });
+            for entry in walker.flatten() {
+                if entry.file_type().is_file()
+                    && entry.path().extension().is_some_and(|ext| ext == "class")
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+            continue;
+        }
+        let cand = clean_root.join(&rel);
+        let Ok(meta) = fs::symlink_metadata(&cand) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if let Some(parent) = cand.parent() {
+                if let Ok(canon_parent) = fs::canonicalize(parent) {
+                    if canon_parent.starts_with(&canon_root) {
+                        fs::remove_file(&cand).with_context(|| {
+                            format!("failed to remove symlinked class dir '{}'", cand.display())
+                        })?;
+                    }
+                }
+            }
+        } else if meta.is_dir() {
+            let canon_cand = fs::canonicalize(&cand).with_context(|| {
+                format!("failed to canonicalize clean class dir '{}'", cand.display())
+            })?;
+            if canon_cand.starts_with(&canon_root) && canon_cand != canon_root {
+                fs::remove_dir_all(&canon_cand).with_context(|| {
+                    format!(
+                        "failed to clear clean class dir '{}'",
+                        canon_cand.display()
+                    )
+                })?;
+            }
+        } else if meta.is_file() {
+            if let Some(parent) = cand.parent() {
+                if let Ok(canon_parent) = fs::canonicalize(parent) {
+                    if canon_parent.starts_with(&canon_root) {
+                        fs::remove_file(&cand).with_context(|| {
+                            format!("failed to remove clean class file '{}'", cand.display())
+                        })?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verify incremental compilation outputs against a clean `--rerun-tasks --no-build-cache` build
 /// using the real `gradlew` binary in `cfg.project_dir`.
 pub fn verify_incremental_compilation(cfg: &VerifyIcConfig) -> Result<VerifyIcReport> {
@@ -2722,7 +2797,8 @@ where
 
     // Run 2 (Clean): copy project into an isolated TempDirGuard and run with --rerun-tasks --no-build-cache.
     let clean_guard = TempDirGuard::new("verify-ic-clean")?;
-    copy_project_for_build(&cfg.project_dir, clean_guard.path())?;
+    copy_project_for_build_excluding(&cfg.project_dir, clean_guard.path(), &explicit_class_dirs)?;
+    clear_explicit_class_dirs_in_clean_guard(clean_guard.path(), &explicit_class_dirs)?;
     let clean_args = build_ic_gradle_args(
         &cfg.tasks,
         &cfg.gradle_args,
@@ -4235,5 +4311,91 @@ mod tests {
                 diff.details
             );
         }
+    }
+
+    #[test]
+    fn ic01_excludes_and_clears_explicit_class_dir_in_clean_guard_while_preserving_inc_guard() {
+        let project = tempdir().unwrap();
+        fs::write(project.path().join("build.gradle.kts"), "// custom output dir").unwrap();
+        fs::create_dir_all(project.path().join("src/main/java")).unwrap();
+        fs::write(project.path().join("src/main/java/App.java"), "class App {}").unwrap();
+
+        let custom_classes = project.path().join("out/classes/com/acme");
+        fs::create_dir_all(&custom_classes).unwrap();
+        let stale_bytes = build_sample_class(false, 10, 42, "stale", "()V", &[], None);
+        let fresh_bytes = build_sample_class(false, 10, 42, "fresh", "()V", &[], None);
+        fs::write(custom_classes.join("StaleOrphan.class"), &stale_bytes).unwrap();
+        fs::write(custom_classes.join("App.class"), &stale_bytes).unwrap();
+
+        let cfg = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            class_dirs: vec![PathBuf::from("out/classes")],
+            ..Default::default()
+        };
+
+        let mut call_count = 0usize;
+        let report = verify_incremental_compilation_with(&cfg, |inv| {
+            call_count += 1;
+            if call_count == 1 {
+                // Incremental run must preserve existing custom out/classes state.
+                assert!(inv
+                    .work_dir
+                    .join("out/classes/com/acme/StaleOrphan.class")
+                    .is_file());
+                assert!(inv.work_dir.join("out/classes/com/acme/App.class").is_file());
+            } else {
+                // Clean run must NOT receive stale classes from out/classes.
+                assert!(
+                    !inv.work_dir.join("out/classes").exists(),
+                    "clean_guard must not contain stale explicit --class-dir"
+                );
+                let clean_dir = inv.work_dir.join("out/classes/com/acme");
+                fs::create_dir_all(&clean_dir)?;
+                fs::write(clean_dir.join("App.class"), &fresh_bytes)?;
+            }
+            Ok(ok_output(0))
+        })
+        .unwrap();
+
+        assert_eq!(call_count, 2);
+        assert_eq!(report.verdict, IcVerdict::Diverged);
+        assert!(!report.clean_matches_incremental);
+        assert_eq!(report.total_findings, 2);
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.kind == IcDiscrepancyKind::StaleExtraInIncremental
+                && f.relative_class_path.ends_with("StaleOrphan.class")));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.kind == IcDiscrepancyKind::InlineOrBytecodeDrift
+                && f.relative_class_path.ends_with("App.class")));
+
+        // Safety check: `--class-dir .` must never remove the clean workspace or its sources.
+        let dot_proj = tempdir().unwrap();
+        fs::create_dir_all(dot_proj.path().join("src/main/java")).unwrap();
+        fs::write(dot_proj.path().join("src/main/java/App.java"), "class App {}").unwrap();
+        fs::write(dot_proj.path().join("StaleRoot.class"), &stale_bytes).unwrap();
+        let dot_cfg = VerifyIcConfig {
+            project_dir: dot_proj.path().to_path_buf(),
+            class_dirs: vec![PathBuf::from(".")],
+            ..Default::default()
+        };
+        let mut dot_call = 0usize;
+        let dot_report = verify_incremental_compilation_with(&dot_cfg, |inv| {
+            dot_call += 1;
+            assert!(inv.work_dir.join("src/main/java/App.java").is_file());
+            if dot_call == 1 {
+                assert!(inv.work_dir.join("StaleRoot.class").is_file());
+            } else {
+                assert!(!inv.work_dir.join("StaleRoot.class").exists());
+                fs::write(inv.work_dir.join("App.class"), &fresh_bytes)?;
+            }
+            Ok(ok_output(0))
+        })
+        .unwrap();
+        assert_eq!(dot_report.verdict, IcVerdict::Diverged);
+        assert!(!dot_report.clean_matches_incremental);
     }
 }

@@ -273,6 +273,8 @@ _AGENT_TEST_CLASSES = [
     ("wave_e_jvm_soundness_and_oss_fixes_test", "dev.rewind.agent.WaveEJvmSoundnessAndOssFixesTest"),
     ("wave_f_jvm_runtime_fixes_test", "dev.rewind.WaveFJvmRuntimeFixesTest"),
     ("wave_f_jvm_agent_undo_test", "dev.rewind.WaveFJvmAgentUndoTest"),
+    ("wave_g_jvm_runtime_test", "dev.rewind.WaveGJvmRuntimeTest"),
+    ("wave_g_jvm_agent_warm_test", "dev.rewind.WaveGJvmAgentWarmTest"),
 ]
 
 [

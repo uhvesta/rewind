@@ -49,12 +49,12 @@ runfiles_root() {
 }
 
 RUNFILES_ROOT="$(runfiles_root)"
-REWINDPY_BIN="$(resolve_runfile "%%REWINDPY_RLOCATION%%")"
-REWINDPY_INIT="$(resolve_runfile "%%REWINDPY_INIT_RLOCATION%%")"
+REWINDPY_BIN="$(resolve_runfile %%REWINDPY_RLOCATION%%)"
+REWINDPY_INIT="$(resolve_runfile %%REWINDPY_INIT_RLOCATION%%)"
 REWINDPY_SRC_DIR="$(cd "$(dirname "$(dirname "$REWINDPY_INIT")")" && pwd)"
 
-PY_BIN_RLOC="%%PYTHON_BIN_RLOCATION%%"
-PY_BIN_ABS="%%PYTHON_BIN_ABS%%"
+PY_BIN_RLOC=%%PYTHON_BIN_RLOCATION%%
+PY_BIN_ABS=%%PYTHON_BIN_ABS%%
 if [[ -n "$PY_BIN_RLOC" ]]; then
   PYTHON_BIN="$(resolve_runfile "$PY_BIN_RLOC")"
 elif [[ -n "$PY_BIN_ABS" ]]; then
@@ -63,7 +63,8 @@ else
   PYTHON_BIN="$(command -v python3)"
 fi
 
-MAIN_ROOT="$RUNFILES_ROOT/%%WORKSPACE_NAME%%"
+WORKSPACE_NAME=%%WORKSPACE_NAME%%
+MAIN_ROOT="$RUNFILES_ROOT/$WORKSPACE_NAME"
 if [[ -d "$MAIN_ROOT" ]]; then
   cd "$MAIN_ROOT"
 fi
@@ -90,8 +91,8 @@ else
   export PYTHONPATH="$extra_pp"
 fi
 
-target="%%TARGET%%"
-pkg_prefix="%%PACKAGE_NAME%%"
+target=%%TARGET%%
+pkg_prefix=%%PACKAGE_NAME%%
 test_filter="${TESTBRIDGE_TEST_ONLY:-${TEST_BRIDGE_TEST_ONLY:-}}"
 if [[ -n "$test_filter" && "$test_filter" == *"::"* ]]; then
   target="$test_filter"
@@ -107,13 +108,14 @@ fi
 
 base_seed="${REWIND_SEED:-%%SEED%%}"
 total_seeds="%%SEEDS%%"
-strategy="${REWIND_STRATEGY:-%%STRATEGY%%}"
+default_strategy=%%STRATEGY%%
+strategy="${REWIND_STRATEGY:-$default_strategy}"
 depth="${REWIND_DEPTH:-%%DEPTH%%}"
 max_steps="%%MAX_STEPS%%"
-timeout_virtual="%%TIMEOUT_VIRTUAL%%"
+timeout_virtual=%%TIMEOUT_VIRTUAL%%
 keep_passing="%%KEEP_PASSING%%"
-runner_mode="%%RUNNER_MODE%%"
-preempt_on="%%PREEMPT_ON%%"
+runner_mode=%%RUNNER_MODE%%
+preempt_on=%%PREEMPT_ON%%
 
 run_number="${TEST_RUN_NUMBER:-1}"
 if [[ -z "$run_number" || "$run_number" -lt 1 ]]; then

@@ -1352,6 +1352,8 @@ pub struct RunEvidence {
     pub outcome: OutcomeClass,
     pub event_hash: String,
     pub target: String,
+    pub module: Option<String>,
+    pub inputs_hash: Option<String>,
 }
 
 /// Source of [`RunEvidence`] (normally the run store).
@@ -1380,6 +1382,8 @@ impl RunEvidenceSource for RunStore {
             outcome: classify_outcome(&record),
             event_hash: record.event_hash.clone(),
             target: record.target.clone(),
+            module: None,
+            inputs_hash: (!record.inputs_hash.trim().is_empty()).then(|| record.inputs_hash.clone()),
         })
     }
 }
@@ -1391,8 +1395,13 @@ fn target_covers_test(target: &str, test_id: &str) -> bool {
     if class.is_empty() {
         return false;
     }
+    let test_has_method = test_id.contains('#');
     target.split_whitespace().any(|part| {
-        part == test_id || part == class || part.split('#').next() == Some(class)
+        if test_has_method {
+            part == test_id || part == class
+        } else {
+            part == class || part.split('#').next() == Some(class)
+        }
     })
 }
 
@@ -1411,11 +1420,12 @@ fn verify_run_evidence(
     if fail_id == pass_id || fail_id == replay_id || pass_id == replay_id {
         return Err("no_run_evidence: pass/fail/replay run ids must be distinct runs".to_string());
     }
+    let cand_module = non_empty_trimmed(&candidate.module);
     let check = |id: &str,
                  role: &str,
                  want: OutcomeClass,
                  claimed_hash: Option<&str>|
-     -> std::result::Result<(), String> {
+     -> std::result::Result<RunEvidence, String> {
         let ev = evidence
             .lookup_run(id)
             .ok_or_else(|| format!("no_run_evidence: {role} run {id} not found in the run store"))?;
@@ -1440,26 +1450,53 @@ fn verify_run_evidence(
                 ev.target, candidate.test_id
             ));
         }
-        Ok(())
+        if let (Some(cm), Some(em)) = (cand_module, non_empty_trimmed(&ev.module)) {
+            if cm != em {
+                return Err(format!(
+                    "no_run_evidence: {role} run {id} belongs to module '{em}' (candidate is in '{cm}')"
+                ));
+            }
+        }
+        Ok(ev)
     };
-    check(
+    let fail_ev = check(
         fail_id,
         "fail twin",
         OutcomeClass::TargetFailure,
         non_empty_trimmed(&candidate.fail_twin_hash),
     )?;
-    check(
+    let pass_ev = check(
         pass_id,
         "pass twin",
         OutcomeClass::TargetPass,
         non_empty_trimmed(&candidate.pass_twin_hash),
     )?;
-    check(
+    let replay_ev = check(
         replay_id,
         "replay",
         OutcomeClass::TargetFailure,
         non_empty_trimmed(&candidate.reproducible_event_hash),
     )?;
+    let mods: BTreeSet<&str> = [&fail_ev, &pass_ev, &replay_ev]
+        .into_iter()
+        .filter_map(|e| non_empty_trimmed(&e.module))
+        .collect();
+    if mods.len() > 1 {
+        return Err(format!(
+            "no_run_evidence: pass/fail/replay runs span distinct modules ({})",
+            mods.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let hashes: BTreeSet<&str> = [&fail_ev, &pass_ev, &replay_ev]
+        .into_iter()
+        .filter_map(|e| non_empty_trimmed(&e.inputs_hash))
+        .collect();
+    if hashes.len() > 1 {
+        return Err(
+            "no_run_evidence: pass/fail/replay runs have mismatched inputsHash (cross-module or recompiled runs)"
+                .to_string(),
+        );
+    }
     Ok(())
 }
 
@@ -1745,6 +1782,8 @@ mod tests {
                         outcome: OutcomeClass::TargetFailure,
                         event_hash: c.fail_twin_hash.clone().unwrap_or_default(),
                         target: target.clone(),
+                        module: c.module.clone(),
+                        inputs_hash: None,
                     },
                 );
             }
@@ -1755,6 +1794,8 @@ mod tests {
                         outcome: OutcomeClass::TargetPass,
                         event_hash: c.pass_twin_hash.clone().unwrap_or_default(),
                         target: target.clone(),
+                        module: c.module.clone(),
+                        inputs_hash: None,
                     },
                 );
             }
@@ -1765,6 +1806,8 @@ mod tests {
                         outcome: OutcomeClass::TargetFailure,
                         event_hash: c.reproducible_event_hash.clone().unwrap_or_default(),
                         target,
+                        module: c.module.clone(),
+                        inputs_hash: None,
                     },
                 );
             }
@@ -2275,5 +2318,41 @@ py_test(
             legacy.rejected_candidates[0].reject_reason.as_deref(),
             Some("no_run_evidence")
         );
+    }
+
+    #[test]
+    fn uh01_quarantine_gate_rejects_cross_module_pass_fail_evidence() {
+        let mut cand = make_passing_candidate("com.acme.SharedTest#flaky", 9.0);
+        cand.module = Some("mod-b".to_string());
+        let mut ev = evidence_for(&[&cand]);
+        // Pass twin belongs to mod-a while fail/replay belong to mod-b.
+        ev.get_mut("com.acme.SharedTest#flaky-pass")
+            .unwrap()
+            .module = Some("mod-a".to_string());
+        let d_mod = evaluate_quarantine_gate(&cand, &ev);
+        assert!(!d_mod.admitted);
+        assert_eq!(failed_gates(&d_mod), vec!["run_evidence"]);
+        assert_eq!(d_mod.reject_reason.as_deref(), Some("no_run_evidence"));
+
+        // Store-backed evidence with distinct inputsHash across modules must also be rejected.
+        let mut ev_hash = evidence_for(&[&cand]);
+        for e in ev_hash.values_mut() {
+            e.module = None;
+        }
+        ev_hash
+            .get_mut("com.acme.SharedTest#flaky-fail")
+            .unwrap()
+            .inputs_hash = Some("sha256:mod-b".to_string());
+        ev_hash
+            .get_mut("com.acme.SharedTest#flaky-replay")
+            .unwrap()
+            .inputs_hash = Some("sha256:mod-b".to_string());
+        ev_hash
+            .get_mut("com.acme.SharedTest#flaky-pass")
+            .unwrap()
+            .inputs_hash = Some("sha256:mod-a".to_string());
+        let d_hash = evaluate_quarantine_gate(&cand, &ev_hash);
+        assert!(!d_hash.admitted);
+        assert_eq!(failed_gates(&d_hash), vec!["run_evidence"]);
     }
 }

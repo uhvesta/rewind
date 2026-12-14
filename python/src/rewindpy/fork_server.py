@@ -51,7 +51,13 @@ try:
 except ImportError:
     def terminate_tracked_child_processes() -> int:
         return 0
-from .worker import _build_target_callable, _load_module_from_path, _split_nodeid, execute_worker_config
+from .worker import (
+    _build_target_callable,
+    _load_module_from_path,
+    _split_nodeid,
+    build_session_from_config,
+    execute_worker_config,
+)
 
 
 def _has_background_threads() -> bool:
@@ -1020,6 +1026,20 @@ def _run_probe_fallback(
             "useStacklets": p_cfg.use_stacklets,
             "probeOutcomePath": str(p_cfg.probe_outcome_path) if p_cfg.probe_outcome_path else None,
             "probeOutcomeSlot": p_cfg.probe_outcome_slot,
+            "sqlRowShuffle": p_cfg.sql_row_shuffle,
+            "detectFsCaseMismatch": p_cfg.detect_fs_case_mismatch,
+            "checkObstructionFreedom": p_cfg.check_obstruction_freedom,
+            "tzChaos": p_cfg.tz_chaos,
+            "localeChaos": p_cfg.locale_chaos,
+            "fsChaos": p_cfg.fs_chaos,
+            "dnsChaos": p_cfg.dns_chaos,
+            "netRecord": p_cfg.net_record,
+            "netReplay": p_cfg.net_replay,
+            "netReplayPath": str(p_cfg.net_replay_path) if p_cfg.net_replay_path else None,
+            "netReplayFrames": p_cfg.net_replay_frames,
+            "replayReseedAfterStep": p_cfg.replay_reseed_after_step,
+            "replayReseedSeed": p_cfg.replay_reseed_seed,
+            "propagateChildren": p_cfg.propagate_children,
         }
     )
     _write_worker_config_atomic(cfg_file, payload)
@@ -1254,82 +1274,31 @@ def _execute_checkpoint_mid_exec(
                 mid_exec_succeeded = True
                 raise RewindAbortError()
 
-            session = RewindSession(
-                run_dir=eff_cfg.run_dir,
-                mode=run_mode,
-                strategy=eff_cfg.strategy,
-                seed=eff_cfg.seed,
-                depth=eff_cfg.depth,
-                max_steps=eff_cfg.max_steps,
-                timeout_virtual_ns=eff_cfg.timeout_virtual_ns,
-                preempt_on=eff_cfg.preempt_on,
+            session = build_session_from_config(
+                eff_cfg,
                 include_paths=include_paths,
                 project_root=project_root,
+                mode=run_mode,
                 fork_from_step=eff_cfg.fork_from_step if run_mode == "fork" else None,
-                parent_schedule_path=eff_cfg.parent_schedule_path if run_mode in ("fork", "replay") else None,
+                parent_schedule_path=(
+                    eff_cfg.parent_schedule_path if run_mode in ("fork", "replay") else None
+                ),
                 unmanaged_block_ms=0,
-                exit_on_hang=True,
-                suppress_exceptions=True,
-                detect_external_io=eff_cfg.detect_external_io,
-                fail_on_external_io=eff_cfg.fail_on_external_io,
-                fault_inject=eff_cfg.fault_inject,
-                virtual_cpus=eff_cfg.virtual_cpus,
-                timezone=eff_cfg.timezone,
-                locale=eff_cfg.locale,
-                tz_chaos=eff_cfg.tz_chaos,
-                locale_chaos=eff_cfg.locale_chaos,
-                granularity=eff_cfg.granularity,
-                clock_chaos=eff_cfg.clock_chaos,
-                clock_epoch_preset=eff_cfg.clock_epoch_preset,
-                listdir_shuffle=eff_cfg.listdir_shuffle,
-                hermetic_fs=eff_cfg.hermetic_fs,
-                fail_on_unhermetic_fs=eff_cfg.fail_on_unhermetic_fs,
-                gc_chaos=eff_cfg.gc_chaos,
-                test_order_seed=eff_cfg.test_order_seed,
-                check_state_leak=eff_cfg.check_state_leak,
-                detect_subprocess=eff_cfg.detect_subprocess,
-                detect_lock_cycles=eff_cfg.detect_lock_cycles,
-                detect_races=eff_cfg.detect_races,
-                check_resource_leaks=eff_cfg.check_resource_leaks,
-                cancel_chaos=eff_cfg.cancel_chaos,
-                seed_entropy=eff_cfg.seed_entropy,
-                pct_horizon=eff_cfg.pct_horizon,
-                conflict_sites=eff_cfg.conflict_sites,
-                spurious_wakeups=eff_cfg.spurious_wakeups,
-                stale_reads=eff_cfg.stale_reads,
-                timeout_chaos=eff_cfg.timeout_chaos,
-                interrupt_chaos=eff_cfg.interrupt_chaos,
-                collection_shuffle=eff_cfg.collection_shuffle,
-                check_static_mutation=eff_cfg.check_static_mutation,
-                detect_port_leaks=eff_cfg.detect_port_leaks,
-                detect_check_then_act=eff_cfg.detect_check_then_act,
-                detect_fragile_asserts=eff_cfg.detect_fragile_asserts,
-                detect_temp_collisions=eff_cfg.detect_temp_collisions,
-                first_concurrent_step=eff_cfg.first_concurrent_step,
-                last_concurrent_step=eff_cfg.last_concurrent_step,
-                record_manifest=eff_cfg.record_manifest,
-                step_cost_ns=eff_cfg.step_cost_ns,
-                sleep_jitter_pct=eff_cfg.sleep_jitter_pct,
-                fail_on_unmanaged=eff_cfg.fail_on_unmanaged,
-                unmanaged_policy=eff_cfg.unmanaged_policy,
-                forced_step=eff_cfg.forced_step,
-                forced_tid=eff_cfg.forced_tid,
-                record_branch_points=eff_cfg.record_branch_points,
-                parent_events_path=eff_cfg.parent_events_path,
-                pass_fast=eff_cfg.pass_fast,
-                debug=eff_cfg.debug,
-                turbo_prefix_until_step=eff_cfg.turbo_prefix_until_step,
-                snapshot_keypoint_step=eff_cfg.snapshot_keypoint_step,
-                snapshot_control_pipe=eff_cfg.snapshot_control_pipe,
-                test_id=eff_cfg.target,
-                target_name=eff_cfg.target,
-                track_target_reached=True,
-                target_bci_set=eff_cfg.target_bci_set,
-                use_stacklets=eff_cfg.use_stacklets,
                 checkpoint_step=checkpoint_step,
                 checkpoint_callback=_on_checkpoint,
             )
-            res = session.run(target_fn, write_result=False)
+            had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ
+            prev_order_env = os.environ.get("REWIND_TEST_ORDER_SEED")
+            if eff_cfg.test_order_seed is not None:
+                os.environ["REWIND_TEST_ORDER_SEED"] = str(eff_cfg.test_order_seed)
+            try:
+                res = session.run(target_fn, write_result=False)
+            finally:
+                if eff_cfg.test_order_seed is not None:
+                    if had_order_env and prev_order_env is not None:
+                        os.environ["REWIND_TEST_ORDER_SEED"] = prev_order_env
+                    else:
+                        os.environ.pop("REWIND_TEST_ORDER_SEED", None)
             if is_probe_child and active_probe_cfg is not None:
                 exit_code = _flush_probe_result(
                     active_probe_cfg, res, "Probe finished without result"

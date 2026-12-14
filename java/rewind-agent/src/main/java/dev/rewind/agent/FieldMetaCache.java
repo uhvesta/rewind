@@ -13,8 +13,10 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -28,6 +30,8 @@ public final class FieldMetaCache {
         final Set<String> declaredFields;
         final Set<String> skipFields;
         final Set<String> volatileFields;
+        final Map<String, Integer> fieldAccessByName;
+        final boolean isEnum;
         final boolean hasMutableStaticFields;
         final boolean hasClinit;
         final String flagsSummary;
@@ -40,6 +44,19 @@ public final class FieldMetaCache {
                 boolean hasMutableStaticFields,
                 boolean hasClinit
         ) {
+            this(superName, declaredFields, skipFields, volatileFields, null, false, hasMutableStaticFields, hasClinit);
+        }
+
+        ClassFieldInfo(
+                String superName,
+                Set<String> declaredFields,
+                Set<String> skipFields,
+                Set<String> volatileFields,
+                Map<String, Integer> fieldAccessByName,
+                boolean isEnum,
+                boolean hasMutableStaticFields,
+                boolean hasClinit
+        ) {
             this.superName = superName;
             this.skipFields = skipFields == null || skipFields.isEmpty()
                     ? Collections.emptySet()
@@ -47,13 +64,17 @@ public final class FieldMetaCache {
             this.volatileFields = volatileFields == null || volatileFields.isEmpty()
                     ? Collections.emptySet()
                     : Collections.unmodifiableSet(new HashSet<>(volatileFields));
+            this.fieldAccessByName = fieldAccessByName == null || fieldAccessByName.isEmpty()
+                    ? Collections.<String, Integer>emptyMap()
+                    : Collections.unmodifiableMap(new HashMap<>(fieldAccessByName));
+            this.isEnum = isEnum;
             Set<String> names = new HashSet<>(this.skipFields);
             names.addAll(this.volatileFields);
             if (declaredFields != null) names.addAll(declaredFields);
             this.declaredFields = Collections.unmodifiableSet(names);
             this.hasMutableStaticFields = hasMutableStaticFields;
             this.hasClinit = hasClinit;
-            this.flagsSummary = buildFlagsSummary(superName, this.skipFields, this.volatileFields, hasMutableStaticFields)
+            this.flagsSummary = buildFlagsSummary(superName, this.skipFields, this.volatileFields, isEnum, hasMutableStaticFields)
                     + "|d=" + new java.util.TreeSet<>(names);
         }
 
@@ -69,15 +90,31 @@ public final class FieldMetaCache {
             return superName;
         }
 
+        public boolean isEnum() {
+            return isEnum;
+        }
+
+        public int fieldAccess(String fieldName) {
+            if (fieldName == null) {
+                return 0;
+            }
+            Integer access = fieldAccessByName.get(fieldName);
+            return access != null ? access.intValue() : 0;
+        }
+
         private static String buildFlagsSummary(
                 String superName,
                 Set<String> skipFields,
                 Set<String> volatileFields,
+                boolean isEnum,
                 boolean hasMutableStaticFields
         ) {
             StringBuilder sb = new StringBuilder();
             sb.append(superName != null ? superName : "");
             sb.append("|ms=").append(hasMutableStaticFields ? '1' : '0');
+            if (isEnum) {
+                sb.append("|e=1");
+            }
             if (!skipFields.isEmpty()) {
                 List<String> sortedSkip = new ArrayList<>(skipFields);
                 Collections.sort(sortedSkip);
@@ -104,18 +141,30 @@ public final class FieldMetaCache {
     private final WeakLoaderIdentityMap<ConcurrentHashMap<String, ClassFieldInfo>> loaderCaches =
             new WeakLoaderIdentityMap<>();
 
-    static boolean isKnownCompilerSyntheticField(String fieldName) {
+    static boolean isVerifiedSyntheticField(
+            String ownerInternalName,
+            boolean ownerIsEnum,
+            int access,
+            String fieldName,
+            String descriptor) {
+        if ((access & Opcodes.ACC_SYNTHETIC) != 0) {
+            return true;
+        }
         if (fieldName == null) {
             return false;
         }
-        return "$assertionsDisabled".equals(fieldName)
-                || "$VALUES".equals(fieldName)
-                || "ENUM$VALUES".equals(fieldName)
-                || fieldName.startsWith("$SwitchMap$")
-                || fieldName.startsWith("$SWITCH_TABLE$")
-                || fieldName.startsWith("this$")
-                || fieldName.startsWith("val$")
-                || "$jacocoData".equals(fieldName);
+        if (ownerIsEnum
+                && (access & Opcodes.ACC_STATIC) != 0
+                && (access & Opcodes.ACC_FINAL) != 0
+                && ("$VALUES".equals(fieldName) || "ENUM$VALUES".equals(fieldName))
+                && ownerInternalName != null
+                && ("[L" + ownerInternalName + ";").equals(descriptor)) {
+            return true;
+        }
+        return (access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_TRANSIENT))
+                == (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_TRANSIENT)
+                && "$jacocoData".equals(fieldName)
+                && "[Z".equals(descriptor);
     }
 
     public boolean shouldSkipField(ClassLoader loader, String ownerInternalName, String fieldName) {
@@ -135,7 +184,28 @@ public final class FieldMetaCache {
             cur = meta.superName;
             depth++;
         }
-        return isKnownCompilerSyntheticField(fieldName);
+        return false;
+    }
+
+    /** Resolves declaring-class metadata for {@code fieldName} in {@code ownerInternalName}'s hierarchy, or null. */
+    public ClassFieldInfo findDeclaringClassInfo(ClassLoader loader, String ownerInternalName, String fieldName) {
+        if (fieldName == null || ownerInternalName == null) {
+            return null;
+        }
+        String cur = ownerInternalName;
+        int depth = 0;
+        while (cur != null && !"java/lang/Object".equals(cur) && depth < 32) {
+            ClassFieldInfo meta = getMeta(loader, cur);
+            if (meta == null) {
+                break;
+            }
+            if (meta.declaredFields.contains(fieldName)) {
+                return meta;
+            }
+            cur = meta.superName;
+            depth++;
+        }
+        return null;
     }
 
     public boolean isVolatileField(ClassLoader loader, String ownerInternalName, String fieldName) {
@@ -313,7 +383,7 @@ public final class FieldMetaCache {
                 || internalName.startsWith("com/sun/"))) return null;
         try {
             Class<?> type = Class.forName(internalName.replace('/', '.'), false, null);
-            Fields fields = new Fields();
+            Fields fields = new Fields(internalName, type.isEnum());
             for (java.lang.reflect.Field field : type.getDeclaredFields()) {
                 int access = field.getModifiers() | (field.isSynthetic() ? Opcodes.ACC_SYNTHETIC : 0);
                 fields.add(access, field.getName(), org.objectweb.asm.Type.getDescriptor(field.getType()));
@@ -326,15 +396,26 @@ public final class FieldMetaCache {
     }
 
     private static final class Fields {
+        String ownerInternalName;
+        boolean ownerIsEnum;
         final Set<String> declared = new HashSet<>();
         final Set<String> skip = new HashSet<>();
         final Set<String> volatiles = new HashSet<>();
+        final Map<String, Integer> accessByName = new HashMap<>();
         boolean mutable;
+
+        Fields() {
+        }
+
+        Fields(String ownerInternalName, boolean ownerIsEnum) {
+            this.ownerInternalName = ownerInternalName;
+            this.ownerIsEnum = ownerIsEnum;
+        }
 
         void add(int access, String name, String descriptor) {
             declared.add(name);
-            boolean synthetic = (access & Opcodes.ACC_SYNTHETIC) != 0
-                    || isKnownCompilerSyntheticField(name);
+            accessByName.put(name, Integer.valueOf(access));
+            boolean synthetic = isVerifiedSyntheticField(ownerInternalName, ownerIsEnum, access, name, descriptor);
             boolean immutableBinding = (access & Opcodes.ACC_FINAL) != 0;
             if (synthetic || immutableBinding) skip.add(name);
             else if ((access & Opcodes.ACC_VOLATILE) != 0) volatiles.add(name);
@@ -343,7 +424,7 @@ public final class FieldMetaCache {
         }
 
         ClassFieldInfo info(String parent, boolean clinit) {
-            return new ClassFieldInfo(parent, declared, skip, volatiles, mutable, clinit);
+            return new ClassFieldInfo(parent, declared, skip, volatiles, accessByName, ownerIsEnum, mutable, clinit);
         }
     }
 
@@ -358,6 +439,8 @@ public final class FieldMetaCache {
         cr.accept(new ClassVisitor(Opcodes.ASM9) {
             @Override
             public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
+                fields.ownerInternalName = name;
+                fields.ownerIsEnum = (access & Opcodes.ACC_ENUM) != 0;
                 superHolder[0] = superName;
             }
 

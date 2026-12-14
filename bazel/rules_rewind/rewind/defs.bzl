@@ -6,6 +6,19 @@ load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//rewind/private:rules.bzl", "rewind_java_runner", "rewind_py_runner")
 
+def _with_cache_tags(raw_tags, no_cache):
+    """Return test tags, disabling Bazel caching unless no_cache = False is explicit."""
+    tags = list(raw_tags)
+    # Build flags (e.g. --@rules_rewind//rewind/config:seeds=100) can raise
+    # effective seeds above the static `seeds` attribute during analysis, so
+    # caching must stay disabled whenever `no_cache` is omitted (`None`).
+    effective_no_cache = True if no_cache == None else no_cache
+    if effective_no_cache:
+        for tag in ("external", "no-cache"):
+            if tag not in tags:
+                tags.append(tag)
+    return tags
+
 def rewind_java_test(
         name,
         srcs,
@@ -57,12 +70,7 @@ def rewind_java_test(
         visibility = ["//visibility:private"],
     )
 
-    effective_no_cache = (seeds > 1) if no_cache == None else no_cache
-    tags = list(kwargs.pop("tags", []))
-    if effective_no_cache:
-        for tag in ("external", "no-cache"):
-            if tag not in tags:
-                tags.append(tag)
+    tags = _with_cache_tags(kwargs.pop("tags", []), no_cache)
 
     sh_test(
         name = name,
@@ -179,12 +187,7 @@ def rewind_py_test(
         visibility = ["//visibility:private"],
     )
 
-    effective_no_cache = (seeds > 1) if no_cache == None else no_cache
-    tags = list(kwargs.pop("tags", []))
-    if effective_no_cache:
-        for tag in ("external", "no-cache"):
-            if tag not in tags:
-                tags.append(tag)
+    tags = _with_cache_tags(kwargs.pop("tags", []), no_cache)
 
     sh_test(
         name = name,

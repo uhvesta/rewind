@@ -2234,16 +2234,21 @@ mod tests {
 
     #[test]
     fn check_parses_unmanaged_executor_queue_fault_spec_and_network_flags() {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let uniq = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "rewind_cli_flags_test_{}_{}",
+        let root = std::env::temp_dir();
+        std::fs::create_dir_all(&root).unwrap();
+        let tmp_dir = root.join(format!(
+            "rewind_cli_flags_test_{}_{}_{}",
             std::process::id(),
-            uniq
+            uniq,
+            seq
         ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir(&tmp_dir).unwrap();
         let exec_file = tmp_dir.join("executors.json");
         std::fs::write(&exec_file, "[]").unwrap();
 

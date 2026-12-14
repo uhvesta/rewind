@@ -30,6 +30,12 @@ public final class RewindStaticUndoLog {
     public static volatile boolean ACTIVE = false;
     private static volatile int currentEpoch = 0;
 
+    private static final int ACCESS_PRIVATE = 0x0002;
+    private static final int ACCESS_STATIC = 0x0008;
+    private static final int ACCESS_FINAL = 0x0010;
+    private static final int ACCESS_TRANSIENT = 0x0080;
+    private static final int ACCESS_SYNTHETIC = 0x1000;
+
     private static final Object LOG_LOCK = new Object();
     private static final ConcurrentHashMap<String, Integer> SLOT_BY_KEY = new ConcurrentHashMap<>();
     private static final Set<String> UNSAFE_CLASSES =
@@ -175,6 +181,23 @@ public final class RewindStaticUndoLog {
         String safeName = fieldName != null ? fieldName : "";
         String safeDesc = (descriptor != null && !descriptor.isEmpty()) ? descriptor : "Ljava/lang/Object;";
         classifyStaticField(normOwner, safeName, safeDesc);
+        return registerStaticFieldSlot(normOwner, safeName, safeDesc);
+    }
+
+    public static int registerStaticField(
+            String ownerInternalName,
+            String fieldName,
+            String descriptor,
+            int fieldAccess,
+            boolean ownerIsEnum) {
+        String normOwner = normalizeOwner(ownerInternalName);
+        String safeName = fieldName != null ? fieldName : "";
+        String safeDesc = (descriptor != null && !descriptor.isEmpty()) ? descriptor : "Ljava/lang/Object;";
+        classifyStaticField(normOwner, safeName, safeDesc, fieldAccess, ownerIsEnum);
+        return registerStaticFieldSlot(normOwner, safeName, safeDesc);
+    }
+
+    private static int registerStaticFieldSlot(String normOwner, String safeName, String safeDesc) {
         String key = normOwner + "#" + safeName;
         Integer existing = SLOT_BY_KEY.get(key);
         if (existing != null) {
@@ -206,18 +229,104 @@ public final class RewindStaticUndoLog {
      * fields only assigned in {@code <clinit>}; allocates no slot.
      */
     public static void classifyStaticField(String ownerInternalName, String fieldName, String descriptor) {
+        String normOwner = normalizeOwner(ownerInternalName);
+        String safeName = fieldName != null ? fieldName : "";
         String desc = (descriptor != null && !descriptor.isEmpty()) ? descriptor : "Ljava/lang/Object;";
-        if (isSyntheticEnumValuesArray(fieldName, desc)
-                || isSyntheticSwitchMapArray(fieldName, desc)
-                || isJacocoDataArray(fieldName, desc)) {
-            return;
-        }
         if (isKnownImmutableDescriptor(desc)) {
             return;
         }
-        String owner = normalizeOwner(ownerInternalName);
-        markUnsafe(owner, owner.replace('/', '.') + "." + (fieldName != null ? fieldName : "") + " " + desc
+        if (isSyntheticEnumValuesArray(safeName, desc)) {
+            Class<?> loaded = loadClassWithoutInit(normOwner);
+            if (loaded != null) {
+                classifyLoadedEnumValuesField(normOwner, safeName, desc, loaded);
+                return;
+            }
+            if (("[L" + normOwner + ";").equals(desc)) {
+                return;
+            }
+        }
+        markUnsafe(normOwner, normOwner.replace('/', '.') + "." + safeName + " " + desc
                 + " is not known to be immutable");
+    }
+
+    /**
+     * Classifies a static field using its actual classfile access flags and enum provenance so user-declared
+     * fields named {@code $VALUES}, {@code $SwitchMap$*}, or {@code $jacocoData} are not mistakenly exempted.
+     */
+    public static void classifyStaticField(
+            String ownerInternalName,
+            String fieldName,
+            String descriptor,
+            int fieldAccess,
+            boolean ownerIsEnum) {
+        String normOwner = normalizeOwner(ownerInternalName);
+        String safeName = fieldName != null ? fieldName : "";
+        String desc = (descriptor != null && !descriptor.isEmpty()) ? descriptor : "Ljava/lang/Object;";
+        if (isKnownImmutableDescriptor(desc)) {
+            return;
+        }
+        if (isVerifiedSyntheticStaticField(normOwner, safeName, desc, fieldAccess, ownerIsEnum)) {
+            return;
+        }
+        markUnsafe(normOwner, normOwner.replace('/', '.') + "." + safeName + " " + desc
+                + " is not known to be immutable");
+    }
+
+    private static boolean isVerifiedSyntheticStaticField(
+            String normOwner,
+            String fieldName,
+            String descriptor,
+            int fieldAccess,
+            boolean ownerIsEnum) {
+        boolean isSynthetic = (fieldAccess & ACCESS_SYNTHETIC) != 0;
+        boolean isFinal = (fieldAccess & ACCESS_FINAL) != 0;
+        boolean isStaticFinal =
+                (fieldAccess & (ACCESS_STATIC | ACCESS_FINAL)) == (ACCESS_STATIC | ACCESS_FINAL);
+        boolean isPrivateStaticTransient =
+                (fieldAccess & (ACCESS_PRIVATE | ACCESS_STATIC | ACCESS_TRANSIENT))
+                        == (ACCESS_PRIVATE | ACCESS_STATIC | ACCESS_TRANSIENT);
+        if (isSyntheticEnumValuesArray(fieldName, descriptor)) {
+            boolean ownEnumArray = !normOwner.isEmpty() && ("[L" + normOwner + ";").equals(descriptor);
+            return ownEnumArray && (isSynthetic || (ownerIsEnum && isFinal));
+        }
+        if (isSyntheticSwitchMapArray(fieldName, descriptor)) {
+            return isSynthetic || isStaticFinal;
+        }
+        if (isJacocoDataArray(fieldName, descriptor)) {
+            return isSynthetic || isPrivateStaticTransient;
+        }
+        return false;
+    }
+
+    private static Class<?> loadClassWithoutInit(String normOwner) {
+        if (normOwner == null || normOwner.isEmpty()) {
+            return null;
+        }
+        String dotted = normOwner.replace('/', '.');
+        ClassLoader tccl = Thread.currentThread().getContextClassLoader();
+        if (tccl != null) {
+            try {
+                return Class.forName(dotted, false, tccl);
+            } catch (ClassNotFoundException | LinkageError ignored) {
+            }
+        }
+        try {
+            return Class.forName(dotted, false, RewindStaticUndoLog.class.getClassLoader());
+        } catch (ClassNotFoundException | LinkageError ignored) {
+            return null;
+        }
+    }
+
+    private static void classifyLoadedEnumValuesField(
+            String normOwner,
+            String fieldName,
+            String descriptor,
+            Class<?> loaded) {
+        Field f = findStaticFieldInHierarchy(loaded, fieldName);
+        int access = f != null
+                ? (f.getModifiers() | (f.isSynthetic() ? ACCESS_SYNTHETIC : 0))
+                : 0;
+        classifyStaticField(normOwner, fieldName, descriptor, access, loaded.isEnum());
     }
 
     private static boolean isSyntheticEnumValuesArray(String fieldName, String descriptor) {
@@ -261,7 +370,7 @@ public final class RewindStaticUndoLog {
         map.put(owner, prev == null ? Integer.valueOf(1) : Integer.valueOf(prev.intValue() + 1));
     }
 
-    /** Balances {@link #enterClinit(Class)} on normal or exceptional {@code <clinit>} completion. */
+    /** Balances {@link #enterClinit(Class)} on normal {@code <clinit>} completion. */
     public static void exitClinit(Class<?> owner) {
         if (owner == null) {
             return;
@@ -281,6 +390,20 @@ public final class RewindStaticUndoLog {
         }
         if (map.isEmpty()) {
             ACTIVE_CLINITS.remove();
+        }
+    }
+
+    /**
+     * Marks the shared loader for retirement when {@code <clinit>} exits exceptionally so a poisoned class in
+     * {@code owner}'s classloader never causes {@link NoClassDefFoundError} on subsequent warm runs, then
+     * balances {@link #enterClinit(Class)}.
+     */
+    public static void exitClinitExceptionally(Class<?> owner) {
+        try {
+            String ownerName = owner != null ? owner.getName() : "<unknown>";
+            requireRetire("clinit_failed:" + ownerName);
+        } finally {
+            exitClinit(owner);
         }
     }
 
@@ -312,7 +435,20 @@ public final class RewindStaticUndoLog {
         if (entry.recordedEpoch == ep && entry.recordedOwnerClass == ownerClass) {
             return;
         }
+        if (ownerClass != null && entry.cachedOwnerClass != ownerClass) {
+            ensureOwnerClassInitialized(ownerClass);
+        }
         recordFirstWriteLocked(entry, ownerClass, ep);
+    }
+
+    private static void ensureOwnerClassInitialized(Class<?> ownerClass) {
+        try {
+            Class.forName(ownerClass.getName(), true, ownerClass.getClassLoader());
+        } catch (ExceptionInInitializerError err) {
+            requireRetire("clinit_failed:" + ownerClass.getName());
+            throw err;
+        } catch (ClassNotFoundException | LinkageError ignored) {
+        }
     }
 
     private static void recordFirstWriteLocked(SlotEntry entry, Class<?> ownerClass, int ep) {
@@ -373,6 +509,12 @@ public final class RewindStaticUndoLog {
                     dirtySlots = Arrays.copyOf(dirtySlots, dirtySlots.length * 2);
                 }
                 dirtySlots[dirtyCount++] = rec;
+            } catch (ExceptionInInitializerError err) {
+                if (ownerClass != null) {
+                    requireRetire("clinit_failed:" + ownerClass.getName());
+                }
+                failEpochLocked(entry.ownerInternalName + "." + entry.fieldName + " could not be recorded: " + err);
+                throw err;
             } catch (Throwable t) {
                 failEpochLocked(entry.ownerInternalName + "." + entry.fieldName + " could not be recorded: " + t);
             }
@@ -555,10 +697,10 @@ public final class RewindStaticUndoLog {
             lastRollbackNanos = System.nanoTime() - startNs;
             lastRollbackClean = clean;
             String reason = null;
-            if (hasUnsafeClassFlag) {
-                reason = unsafeReason != null ? unsafeReason : "a class is marked unsafe for static undo";
-            } else if (pendingRetireReason != null) {
+            if (pendingRetireReason != null) {
                 reason = pendingRetireReason;
+            } else if (hasUnsafeClassFlag) {
+                reason = unsafeReason != null ? unsafeReason : "a class is marked unsafe for static undo";
             } else if (!clean) {
                 reason = epochFailureReason != null ? epochFailureReason : "static rollback was incomplete";
             }

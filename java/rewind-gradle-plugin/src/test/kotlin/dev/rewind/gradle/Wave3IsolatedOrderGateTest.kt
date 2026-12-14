@@ -728,4 +728,128 @@ class Wave3IsolatedOrderGateTest {
         )
         assertTrue(orderReport.readLines().contains("# rewind taskOrderEnforced=false"), orderReport.readText())
     }
+
+    @Test
+    fun `awaitTurn records violation and fails strict seeded run when no planned tasks exist`(@TempDir tempDir: File) {
+        // 1. Strict seeded service without planned tasks must return false from awaitTurn, record violation, and fail
+        val strictProject = ProjectBuilder.builder().withProjectDir(File(tempDir, "strict-seed")).build()
+        val strictOut = File(tempDir, "strict-seed/build/reports/rewind/task-order.txt")
+        val strictProvider = RewindIsolatedOrderGateService.registerService(
+            project = strictProject,
+            seed = 42L,
+            outputFile = strictOut,
+            seedConfigured = true,
+            strictOrdering = true
+        )
+        val strictService = strictProvider.get()
+        assertFalse(
+            strictService.awaitTurn(":subA:work"),
+            "awaitTurn must not silently return true for seeded run when no planned tasks are available"
+        )
+        assertFalse(strictService.isOrderEnforced())
+        assertTrue(strictService.isSeedOrderNotEnforced())
+        assertTrue(
+            strictService.recordedViolations().any {
+                it.contains(":subA:work") && it.contains("no_planned_tasks_registered")
+            },
+            "Expected violation for :subA:work, got: ${strictService.recordedViolations()}"
+        )
+        val dummyTask = strictProject.tasks.register("work").get()
+        val ex = assertThrows(GradleException::class.java) {
+            RewindIsolatedOrderGateEnterAction(strictProvider, ":subA:work").execute(dummyTask)
+        }
+        assertTrue(ex.message?.contains("Strict task ordering could not be enforced") == true, ex.message)
+        strictService.close()
+        val strictLines = strictOut.readLines()
+        assertTrue(strictLines.contains("# rewind taskOrderEnforced=false"), "Lines: $strictLines")
+        assertTrue(strictLines.contains("# rewind seedOrderNotEnforced=no_planned_tasks_registered"), "Lines: $strictLines")
+        assertTrue(strictLines.any { it.startsWith("# rewind orderViolation=") }, "Lines: $strictLines")
+
+        // 2. Non-strict seeded service without planned tasks also returns false from awaitTurn and records violation, without throwing
+        val relaxedProject = ProjectBuilder.builder().withProjectDir(File(tempDir, "relaxed-seed")).build()
+        val relaxedOut = File(tempDir, "relaxed-seed/build/reports/rewind/task-order.txt")
+        val relaxedProvider = RewindIsolatedOrderGateService.registerService(
+            project = relaxedProject,
+            seed = 42L,
+            outputFile = relaxedOut,
+            seedConfigured = true,
+            strictOrdering = false
+        )
+        val relaxedTask = relaxedProject.tasks.register("work").get()
+        RewindIsolatedOrderGateEnterAction(relaxedProvider, ":subA:work").execute(relaxedTask)
+        val relaxedService = relaxedProvider.get()
+        assertFalse(relaxedService.isOrderEnforced())
+        assertTrue(relaxedService.recordedViolations().isNotEmpty())
+        relaxedService.close()
+        val relaxedLines = relaxedOut.readLines()
+        assertTrue(relaxedLines.contains("# rewind taskOrderEnforced=false"), "Lines: $relaxedLines")
+        assertTrue(relaxedLines.any { it.startsWith("# rewind orderViolation=") }, "Lines: $relaxedLines")
+    }
+
+    @Test
+    fun `Gradle TestKit isolated-projects strict seeded run fails when no plan is available`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText(
+            """
+            rootProject.name = "ip-strict-seed-test"
+            include(":subA", ":subB")
+            """.trimIndent()
+        )
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.jvm") apply false
+            }
+            """.trimIndent()
+        )
+        for (sub in listOf("subA", "subB")) {
+            val subDir = File(projectDir, sub).apply { mkdirs() }
+            File(subDir, "build.gradle.kts").writeText(
+                """
+                plugins {
+                    id("dev.rewind.jvm")
+                }
+                tasks.register("work") {
+                    doLast { println("EXECUTED :$sub:work") }
+                }
+                """.trimIndent()
+            )
+        }
+
+        val orderReport = File(projectDir, "build/reports/rewind/task-order.txt")
+
+        // Strict seeded run under isolated-projects=true must fail and record violation
+        val strictFail = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                ":subA:work", ":subB:work",
+                "-Dorg.gradle.unsafe.isolated-projects=true",
+                "-Prewind.taskOrderSeed=11",
+                "-Prewind.strictTaskOrder=true"
+            )
+            .buildAndFail()
+        assertTrue(
+            strictFail.output.contains("Strict task ordering could not be enforced"),
+            "Expected strict ordering failure under isolated-projects:\n${strictFail.output}"
+        )
+        val strictReportLines = orderReport.readLines()
+        assertTrue(strictReportLines.contains("# rewind taskOrderEnforced=false"), orderReport.readText())
+        assertTrue(strictReportLines.contains("# rewind seedOrderNotEnforced=no_planned_tasks_registered"), orderReport.readText())
+        assertTrue(strictReportLines.any { it.startsWith("# rewind orderViolation=") }, orderReport.readText())
+
+        // Non-strict seeded run under isolated-projects=true succeeds but writes taskOrderEnforced=false + violation header
+        GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                ":subA:work", ":subB:work",
+                "-Dorg.gradle.unsafe.isolated-projects=true",
+                "-Prewind.taskOrderSeed=11"
+            )
+            .build()
+        val nonStrictLines = orderReport.readLines()
+        assertTrue(nonStrictLines.contains("# rewind taskOrderEnforced=false"), orderReport.readText())
+        assertTrue(nonStrictLines.contains("# rewind seedOrderNotEnforced=no_planned_tasks_registered"), orderReport.readText())
+        assertTrue(nonStrictLines.any { it.startsWith("# rewind orderViolation=") }, orderReport.readText())
+    }
 }

@@ -40,7 +40,8 @@ public final class GradleTestKitLauncher {
             String defaultProps = ""
                     + "org.gradle.daemon=false\n"
                     + "org.gradle.daemon.idletimeout=10000\n"
-                    + "org.gradle.workers.max=2\n";
+                    + "org.gradle.workers.max=2\n"
+                    + "org.gradle.vfs.watch=false\n";
             Files.write(gradleProps, defaultProps.getBytes(StandardCharsets.UTF_8));
         }
 

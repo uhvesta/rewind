@@ -700,58 +700,33 @@ def _peek_run_dir(config_path: str | Path) -> Path:
     return path.parent
 
 
-def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> WorkerResult:
-    """Execute a WorkerConfig under RewindSession and return its WorkerResult."""
-    try:
-        _validate_protocol_version(cfg)
-        ensure_supported_python()
-    except (HarnessConfigError, RewindUnsupportedPythonError) as exc:
-        sys.stderr.write(f"rewindpy.worker: {exc}\n")
-        return _write_harness_error(
-            cfg.run_dir,
-            str(exc),
-            write_result=write_result,
-            target_reached=False,
-            target_name=cfg.target,
-        )
+_UNSET: Any = object()
 
-    # Install patches BEFORE importing any test/target code
-    try:
-        install_patches(
-            virtual_cpus=cfg.virtual_cpus,
-            timezone=cfg.timezone,
-            locale=cfg.locale,
-            granularity=cfg.granularity,
-        )
-    except Exception as exc:
-        sys.stderr.write(f"rewindpy.worker: failed to install runtime patches: {exc}\n")
-        return _write_harness_error(
-            cfg.run_dir,
-            f"Runtime patch error: {exc}",
-            write_result=write_result,
-            target_reached=False,
-            target_name=cfg.target,
-        )
 
-    project_root = (cfg.project_root or Path.cwd()).resolve()
-    if str(project_root) not in sys.path:
-        sys.path.insert(0, str(project_root))
-
-    try:
-        target_fn, include_paths = _build_target_callable(cfg, project_root)
-    except Exception as exc:
-        sys.stderr.write(f"rewindpy.worker: failed to load target {cfg.target!r}: {exc}\n")
-        return _write_harness_error(
-            cfg.run_dir,
-            f"Target load error: {exc}",
-            write_result=write_result,
-            target_reached=False,
-            target_name=cfg.target,
-        )
-
-    session = RewindSession(
+def build_session_from_config(
+    cfg: WorkerConfig,
+    *,
+    include_paths: list[Path] | list[str | Path],
+    project_root: Path,
+    mode: Any = _UNSET,
+    fork_from_step: Any = _UNSET,
+    parent_schedule_path: Any = _UNSET,
+    unmanaged_block_ms: Any = _UNSET,
+    checkpoint_step: int | None = None,
+    checkpoint_callback: Callable[[int, Any], None] | None = None,
+) -> RewindSession:
+    """Construct a RewindSession from a WorkerConfig with optional execution-mode overrides."""
+    eff_mode = cfg.mode if mode is _UNSET else mode
+    eff_fork_from_step = cfg.fork_from_step if fork_from_step is _UNSET else fork_from_step
+    eff_parent_schedule_path = (
+        cfg.parent_schedule_path if parent_schedule_path is _UNSET else parent_schedule_path
+    )
+    eff_unmanaged_block_ms = (
+        cfg.unmanaged_block_ms if unmanaged_block_ms is _UNSET else unmanaged_block_ms
+    )
+    return RewindSession(
         run_dir=cfg.run_dir,
-        mode=cfg.mode,
+        mode=eff_mode,
         strategy=cfg.strategy,
         seed=cfg.seed,
         depth=cfg.depth,
@@ -760,9 +735,9 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
         preempt_on=cfg.preempt_on,
         include_paths=include_paths,
         project_root=project_root,
-        fork_from_step=cfg.fork_from_step,
-        parent_schedule_path=cfg.parent_schedule_path,
-        unmanaged_block_ms=cfg.unmanaged_block_ms,
+        fork_from_step=eff_fork_from_step,
+        parent_schedule_path=eff_parent_schedule_path,
+        unmanaged_block_ms=eff_unmanaged_block_ms,
         exit_on_hang=True,
         suppress_exceptions=True,
         detect_external_io=cfg.detect_external_io,
@@ -821,6 +796,8 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
         use_stacklets=cfg.use_stacklets,
         probe_outcome_path=cfg.probe_outcome_path,
         probe_outcome_slot=cfg.probe_outcome_slot,
+        checkpoint_step=checkpoint_step,
+        checkpoint_callback=checkpoint_callback,
         sql_row_shuffle=cfg.sql_row_shuffle,
         detect_fs_case_mismatch=cfg.detect_fs_case_mismatch,
         check_obstruction_freedom=cfg.check_obstruction_freedom,
@@ -835,6 +812,62 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
         replay_reseed_after_step=cfg.replay_reseed_after_step,
         replay_reseed_seed=cfg.replay_reseed_seed,
         propagate_children=cfg.propagate_children,
+    )
+
+
+def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> WorkerResult:
+    """Execute a WorkerConfig under RewindSession and return its WorkerResult."""
+    try:
+        _validate_protocol_version(cfg)
+        ensure_supported_python()
+    except (HarnessConfigError, RewindUnsupportedPythonError) as exc:
+        sys.stderr.write(f"rewindpy.worker: {exc}\n")
+        return _write_harness_error(
+            cfg.run_dir,
+            str(exc),
+            write_result=write_result,
+            target_reached=False,
+            target_name=cfg.target,
+        )
+
+    # Install patches BEFORE importing any test/target code
+    try:
+        install_patches(
+            virtual_cpus=cfg.virtual_cpus,
+            timezone=cfg.timezone,
+            locale=cfg.locale,
+            granularity=cfg.granularity,
+        )
+    except Exception as exc:
+        sys.stderr.write(f"rewindpy.worker: failed to install runtime patches: {exc}\n")
+        return _write_harness_error(
+            cfg.run_dir,
+            f"Runtime patch error: {exc}",
+            write_result=write_result,
+            target_reached=False,
+            target_name=cfg.target,
+        )
+
+    project_root = (cfg.project_root or Path.cwd()).resolve()
+    if str(project_root) not in sys.path:
+        sys.path.insert(0, str(project_root))
+
+    try:
+        target_fn, include_paths = _build_target_callable(cfg, project_root)
+    except Exception as exc:
+        sys.stderr.write(f"rewindpy.worker: failed to load target {cfg.target!r}: {exc}\n")
+        return _write_harness_error(
+            cfg.run_dir,
+            f"Target load error: {exc}",
+            write_result=write_result,
+            target_reached=False,
+            target_name=cfg.target,
+        )
+
+    session = build_session_from_config(
+        cfg,
+        include_paths=include_paths,
+        project_root=project_root,
     )
     had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ
     prev_order_env = os.environ.get("REWIND_TEST_ORDER_SEED")

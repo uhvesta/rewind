@@ -200,18 +200,38 @@ fn normalize_order_pair(
     (norm_pass, norm_fail)
 }
 
-/// Build an adjacent-swap interpolation sequence transforming `start` into `target`.
+/// Compact adjacent-swap interpolation transforming `start` into `target` in `len()` steps.
 ///
-/// Returns `(states, swaps)` where `states.len() == swaps.len() + 1`, `states[0] == start`,
-/// `states[m] == target`, and `swaps[k] = (a, b)` means `states[k]` has `a` immediately before
-/// `b` and `states[k + 1]` swaps them so `b` precedes `a`.
-fn build_inversion_interpolation(
-    start: &[String],
-    target: &[String],
-) -> (Vec<Vec<String>>, Vec<(String, String)>) {
+/// Stores only `start` and the compact sequence of adjacent swap indices (`swap_positions[k]`),
+/// reconstructing requested state indices on demand rather than eagerly cloning `O(N^2)` task
+/// vectors before binary search.
+struct InversionInterpolation {
+    start: Vec<String>,
+    swap_positions: Vec<usize>,
+}
+
+impl InversionInterpolation {
+    fn len(&self) -> usize {
+        self.swap_positions.len()
+    }
+
+    /// Reconstruct the task order after applying the first `step` (`0..=len()`) adjacent swaps.
+    fn state_at(&self, step: usize) -> Vec<String> {
+        let mut state = self.start.clone();
+        for &pos in &self.swap_positions[..step] {
+            state.swap(pos, pos + 1);
+        }
+        state
+    }
+}
+
+/// Build an adjacent-swap interpolation transforming `start` into `target`.
+///
+/// `swap_positions[k] = pos` means `state(k)` has `a = state[pos]` immediately before
+/// `b = state[pos + 1]` and `state(k + 1)` swaps them so `b` precedes `a`.
+fn build_inversion_interpolation(start: &[String], target: &[String]) -> InversionInterpolation {
     let mut current = start.to_vec();
-    let mut states = vec![current.clone()];
-    let mut swaps = Vec::new();
+    let mut swap_positions = Vec::new();
 
     for (i, wanted) in target.iter().enumerate() {
         let mut j = i;
@@ -222,16 +242,17 @@ fn build_inversion_interpolation(
             continue;
         }
         while j > i {
-            let left = current[j - 1].clone();
-            let right = current[j].clone();
-            current.swap(j - 1, j);
-            swaps.push((left, right));
-            states.push(current.clone());
+            let pos = j - 1;
+            current.swap(pos, pos + 1);
+            swap_positions.push(pos);
             j -= 1;
         }
     }
 
-    (states, swaps)
+    InversionInterpolation {
+        start: start.to_vec(),
+        swap_positions,
+    }
 }
 
 fn filter_order(order: &[String], keep: &BTreeSet<&str>) -> Vec<String> {
@@ -339,12 +360,12 @@ where
     }
 
     let (mut norm_pass, mut norm_fail) = normalize_order_pair(passing_order, failing_order);
-    let (mut states, mut swaps) = build_inversion_interpolation(&norm_pass, &norm_fail);
-    let mut m = swaps.len();
+    let mut interp = build_inversion_interpolation(&norm_pass, &norm_fail);
+    let mut m = interp.len();
 
     let mut runner = CachedEvaluator::new(eval, max_runs);
 
-    let Some(mut base_eval) = runner.run(&states[0])? else {
+    let Some(mut base_eval) = runner.run(&norm_pass)? else {
         return Ok(BisectTasksReport {
             status: "budget_exhausted".to_string(),
             passing_order: norm_pass,
@@ -394,7 +415,8 @@ where
         });
     }
 
-    let Some(mut end_eval) = runner.run(&states[m])? else {
+    let end_order = interp.state_at(m);
+    let Some(mut end_eval) = runner.run(&end_order)? else {
         return Ok(BisectTasksReport {
             status: "budget_exhausted".to_string(),
             passing_order: norm_pass,
@@ -422,10 +444,8 @@ where
         // and bisect the genuine pass-to-fail transition rather than misclassifying as deterministic.
         std::mem::swap(&mut norm_pass, &mut norm_fail);
         std::mem::swap(&mut base_eval, &mut end_eval);
-        let rebuilt = build_inversion_interpolation(&norm_pass, &norm_fail);
-        states = rebuilt.0;
-        swaps = rebuilt.1;
-        m = swaps.len();
+        interp = build_inversion_interpolation(&norm_pass, &norm_fail);
+        m = interp.len();
     } else if !base_eval.passed && !end_eval.passed {
         let same_failure = build_failure_identity_matches(&base_eval, &end_eval);
         let status = if same_failure {
@@ -481,14 +501,15 @@ where
 
     let mut last_failure_excerpt = non_empty_string(&end_eval.excerpt);
 
-    // Binary search over [0..m] to find exact transition (states[lo] passes, states[lo+1] fails).
+    // Binary search over [0..m] to find exact transition (state_at(lo) passes, state_at(lo+1) fails).
     let mut lo = 0usize;
     let mut hi = m;
     let mut truncated_by_budget = false;
 
     while lo + 1 < hi {
         let mid = lo + (hi - lo) / 2;
-        match runner.run(&states[mid])? {
+        let mid_order = interp.state_at(mid);
+        match runner.run(&mid_order)? {
             None => {
                 truncated_by_budget = true;
                 break;
@@ -513,7 +534,7 @@ where
             failing_order: norm_fail,
             interpolation_steps: m,
             transition_index: None,
-            minimal_subset: states[hi].clone(),
+            minimal_subset: interp.state_at(hi),
             critical_pass_order: Vec::new(),
             critical_fail_order: Vec::new(),
             critical_pair: None,
@@ -529,9 +550,12 @@ where
         });
     }
 
-    let (producer, consumer) = swaps[lo].clone();
-    let pass_k = &states[lo];
-    let fail_k1 = &states[lo + 1];
+    let pass_k = interp.state_at(lo);
+    let swap_pos = interp.swap_positions[lo];
+    let producer = pass_k[swap_pos].clone();
+    let consumer = pass_k[swap_pos + 1].clone();
+    let mut fail_k1 = pass_k.clone();
+    fail_k1.swap(swap_pos, swap_pos + 1);
 
     // Reduce unrelated tasks with ddmin while always retaining {producer, consumer}.
     let unrelated: Vec<String> = pass_k
@@ -547,8 +571,8 @@ where
         for t in subset {
             keep.insert(t.as_str());
         }
-        let sub_pass = filter_order(pass_k, &keep);
-        let sub_fail = filter_order(fail_k1, &keep);
+        let sub_pass = filter_order(&pass_k, &keep);
+        let sub_fail = filter_order(&fail_k1, &keep);
 
         let Some(p_eval) = runner.run(&sub_pass)? else {
             return Ok(SubsetCheck::BudgetExhausted);
@@ -645,7 +669,7 @@ where
     for t in &minimal_unrelated {
         keep_final.insert(t.as_str());
     }
-    let minimal_subset = filter_order(pass_k, &keep_final);
+    let minimal_subset = filter_order(&pass_k, &keep_final);
 
     let critical_pair = build_critical_pair(producer.clone(), consumer.clone());
     let diagnosis = format!(
@@ -1139,6 +1163,45 @@ pub(crate) fn clean_all_gradle_build_dirs(project_dir: &Path) -> Result<usize> {
     Ok(removed)
 }
 
+/// Captures an existing file's bytes before `clean_all_gradle_build_dirs` or Gradle execution
+/// cleans `build/`, and restores it on drop if the file was removed.
+pub struct PreservedFileGuard {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    armed: bool,
+}
+
+impl PreservedFileGuard {
+    /// Capture `path` if it currently exists as a regular file.
+    pub fn capture(path: &Path) -> Option<Self> {
+        let bytes = fs::read(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            bytes,
+            armed: true,
+        })
+    }
+
+    /// Disarm restoration when a caller intentionally overwrote `path`.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PreservedFileGuard {
+    fn drop(&mut self) {
+        if !self.armed || self.path.exists() {
+            return;
+        }
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let _ = fs::write(&self.path, &self.bytes);
+    }
+}
+
 fn is_real_gradle_project_dir(project_dir: &Path) -> bool {
     project_dir.join("settings.gradle.kts").is_file()
         || project_dir.join("settings.gradle").is_file()
@@ -1329,19 +1392,28 @@ fn execute_gradle_with_task_control_roots(
     };
 
     let force_no_cc_initial = opts.configuration_cache == Some(false);
+    let mut effective_no_daemon = use_no_daemon;
     let mut effective_cc_mode = use_cc_mode;
-    let mut output = run_once(use_cc_mode, use_no_daemon, force_no_cc_initial)?;
+    let mut output = run_once(use_cc_mode, effective_no_daemon, force_no_cc_initial)?;
     if !output.status.success()
-        && !use_no_daemon
+        && !effective_no_daemon
         && looks_like_daemon_crash(&output.stdout, &output.stderr)
     {
+        effective_no_daemon = true;
         output = run_once(use_cc_mode, true, force_no_cc_initial)?;
-    } else if !output.status.success()
-        && use_cc_mode
+    }
+    if !output.status.success()
+        && effective_cc_mode
         && looks_like_config_cache_incompatibility(&output.stdout, &output.stderr)
     {
         effective_cc_mode = false;
-        output = run_once(false, use_no_daemon, true)?;
+        output = run_once(false, effective_no_daemon, true)?;
+        if !output.status.success()
+            && !effective_no_daemon
+            && looks_like_daemon_crash(&output.stdout, &output.stderr)
+        {
+            output = run_once(false, true, true)?;
+        }
     }
 
     let passed = output.status.success();
@@ -1499,12 +1571,14 @@ pub fn execute_gradle_task_order(
     )
 }
 
-/// [`execute_gradle_task_order`] also returning the effective Configuration Cache mode.
-pub(crate) fn execute_gradle_task_order_with_cc(
+/// [`execute_gradle_task_order`] also returning the effective Configuration Cache mode,
+/// honoring an explicit Configuration Cache pinning override (`Some(false)` forces CC off).
+pub(crate) fn execute_gradle_task_order_with_cc_mode(
     project_dir: &Path,
     gradlew: &Path,
     cfg: &BisectTasksConfig,
     order: &[String],
+    configuration_cache: Option<bool>,
 ) -> Result<(TaskOrderEval, Option<bool>)> {
     execute_gradle_with_task_control_options_with_cc(
         project_dir,
@@ -1515,7 +1589,10 @@ pub(crate) fn execute_gradle_task_order_with_cc(
         Some(order),
         None,
         None,
-        TaskControlOptions::default(),
+        TaskControlOptions {
+            configuration_cache,
+            ..Default::default()
+        },
     )
 }
 
@@ -2059,7 +2136,7 @@ where
                 || (!p_eval.output_hashes.is_empty()
                     && f_eval.output_hashes != p_eval.output_hashes);
             if diverges {
-                let (_, swaps) = build_inversion_interpolation(&norm_pass, &norm_fail);
+                let interp = build_inversion_interpolation(&norm_pass, &norm_fail);
                 let critical_pair = build_critical_pair(producer.clone(), consumer.clone());
                 let diagnosis = format!(
                     "Critical task-order pair found via I/O-overlap pre-filtering in {pre_runs} run(s): `{producer}` must run before `{consumer}` (reduced from {} tasks to 2 minimal tasks). Fix: {}",
@@ -2070,7 +2147,7 @@ where
                     status: "found_critical_pair".to_string(),
                     passing_order: norm_pass,
                     failing_order: norm_fail,
-                    interpolation_steps: swaps.len(),
+                    interpolation_steps: interp.len(),
                     transition_index: None,
                     minimal_subset: pass_pair.clone(),
                     critical_pass_order: pass_pair,
@@ -3387,5 +3464,83 @@ exit 0
         })
         .unwrap();
         assert_eq!(same_failure.status, "both_orders_failed");
+    }
+
+    #[test]
+    fn inversion_interpolation_reconstructs_on_demand_for_large_orders() {
+        let n = 400usize;
+        let start: Vec<String> = (0..n).map(|i| format!(":t{i:03}")).collect();
+        let mut target = start.clone();
+        target.reverse();
+
+        let interp = build_inversion_interpolation(&start, &target);
+        assert_eq!(interp.len(), n * (n - 1) / 2);
+        assert_eq!(interp.state_at(0), start);
+        assert_eq!(interp.state_at(interp.len()), target);
+        // Adjacent states differ by exactly the single swap at `swap_positions[k]`.
+        let mid = interp.len() / 2;
+        let s_mid = interp.state_at(mid);
+        let s_next = interp.state_at(mid + 1);
+        let pos = interp.swap_positions[mid];
+        assert_eq!(s_mid[pos], s_next[pos + 1]);
+        assert_eq!(s_mid[pos + 1], s_next[pos]);
+
+        // Bisection over the large reversed list isolates the critical adjacent swap cleanly.
+        let report = bisect_task_order_with_eval(&start, &target, 128, |order| {
+            let p_a = order.iter().position(|t| t == ":t010");
+            let p_b = order.iter().position(|t| t == ":t250");
+            let passed = matches!((p_a, p_b), (Some(ia), Some(ib)) if ia < ib)
+                || p_a.is_none()
+                || p_b.is_none();
+            Ok(TaskOrderEval {
+                passed,
+                output_hashes: BTreeMap::new(),
+                excerpt: if passed {
+                    String::new()
+                } else {
+                    "missing :t010 before :t250".to_string()
+                },
+            })
+        })
+        .unwrap();
+        assert_eq!(report.status, "found_critical_pair");
+        let pair = report.critical_pair.unwrap();
+        assert_eq!(pair.producer_before_in_pass, ":t010");
+        assert_eq!(pair.consumer_after_in_pass, ":t250");
+        assert_eq!(report.critical_pass_order, s(&[":t010", ":t250"]));
+        assert_eq!(report.critical_fail_order, s(&[":t250", ":t010"]));
+    }
+
+    #[test]
+    fn preserved_file_guard_restores_deleted_file_inside_cleaned_build_dir() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let proof_path = proj.join("build/reports/rewind/proof.json");
+        fs::create_dir_all(proof_path.parent().unwrap()).unwrap();
+        fs::write(&proof_path, b"{\"verdict\":\"PROVEN_BUILD_CAUSAL\"}\n").unwrap();
+
+        {
+            let _guard = PreservedFileGuard::capture(&proof_path).expect("captured");
+            let removed = clean_all_gradle_build_dirs(proj).unwrap();
+            assert_eq!(removed, 1);
+            assert!(!proof_path.exists());
+        }
+        assert_eq!(
+            fs::read_to_string(&proof_path).unwrap(),
+            "{\"verdict\":\"PROVEN_BUILD_CAUSAL\"}\n"
+        );
+
+        let custom_path = proj.join("build/custom.json");
+        fs::write(&custom_path, b"original").unwrap();
+        {
+            let mut guard = PreservedFileGuard::capture(&custom_path).expect("captured");
+            clean_all_gradle_build_dirs(proj).unwrap();
+            fs::create_dir_all(custom_path.parent().unwrap()).unwrap();
+            fs::write(&custom_path, b"updated").unwrap();
+            guard.disarm();
+        }
+        assert_eq!(fs::read_to_string(&custom_path).unwrap(), "updated");
     }
 }

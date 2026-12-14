@@ -20,9 +20,10 @@ use rewind_core::unleash::bytecode::{
     enumerate_test_classes, ClassFactsTable, ClassIndex, TestClassInfo,
 };
 use rewind_core::unleash::hunt::{
-    arm_name, first_line, hunt_verdict, parse_arm, plan_units, run_hunt, FlakeCategory,
-    HuntConfig, HuntExecution, HuntResult, HuntVerdict, PlannedUnit, ProbeExecutor, ProbeOutcome,
-    ProbeSpec, TestResult, UnconfirmedLead, UnprobedEntry, UNLEASH_ARMS,
+    arm_name, count_unresolved_failures, first_line, hunt_verdict_with_unresolved, parse_arm,
+    plan_units, run_hunt, FlakeCategory, HuntConfig, HuntExecution, HuntResult, HuntVerdict,
+    PlannedUnit, ProbeExecutor, ProbeOutcome, ProbeSpec, TestResult, UnconfirmedLead,
+    UnprobedEntry, UNLEASH_ARMS,
 };
 use rewind_core::unleash::{
     build_verified_proof_report, discover_project, BuildSystemKind, DiscoveryManifest,
@@ -1130,9 +1131,12 @@ pub(crate) fn run_unleash(args: &UnleashArgs) -> Result<i32> {
         result.prune_report.clone(),
         &store,
     );
-    let (verdict, reason) = hunt_verdict(
+    let unresolved_failures =
+        count_unresolved_failures(&result.unconfirmed) + proof.rejected_candidates.len();
+    let (verdict, reason) = hunt_verdict_with_unresolved(
         result.execution.valid_probe_executions,
         proof.admitted_flakes.len(),
+        unresolved_failures,
     );
     report.verdict = Some(verdict);
     report.inconclusive_reason = reason.map(|r| {
@@ -1432,5 +1436,41 @@ mod tests {
                 Some("time budget exceeded")
             );
         }
+    }
+
+    #[test]
+    fn uh02_unresolved_deadline_leads_yield_inconclusive_verdict() {
+        let deadline_lead = UnconfirmedLead {
+            test_id: "p.Timed#t".to_string(),
+            arm: "nondex_shuffle".to_string(),
+            variant: "collection_shuffle seed=7".to_string(),
+            reason: "time budget exhausted before verification".to_string(),
+            fail_run_id: "run0002".to_string(),
+            other_run_id: None,
+            failure: Some("AssertionError".to_string()),
+        };
+        let non_repro_lead = UnconfirmedLead {
+            test_id: "p.NonRepro#t".to_string(),
+            arm: "nondex_shuffle".to_string(),
+            variant: "collection_shuffle seed=8".to_string(),
+            reason: "not reproducible: the identical request target_pass on replay".to_string(),
+            fail_run_id: "run0003".to_string(),
+            other_run_id: Some("run0004".to_string()),
+            failure: Some("AssertionError".to_string()),
+        };
+
+        assert_eq!(count_unresolved_failures(&[non_repro_lead.clone()]), 0);
+        let (clean_verdict, clean_reason) =
+            hunt_verdict_with_unresolved(5, 0, count_unresolved_failures(&[non_repro_lead]));
+        assert_eq!(clean_verdict, HuntVerdict::NoFlakesFoundWithinBudget);
+        assert_eq!(clean_verdict.exit_code(), 0);
+        assert!(clean_reason.is_none());
+
+        let unresolved = count_unresolved_failures(&[deadline_lead]);
+        assert_eq!(unresolved, 1);
+        let (verdict, reason) = hunt_verdict_with_unresolved(5, 0, unresolved);
+        assert_eq!(verdict, HuntVerdict::Inconclusive);
+        assert_eq!(verdict.exit_code(), 2);
+        assert!(reason.as_deref().is_some_and(|r| r.contains("unresolved")));
     }
 }

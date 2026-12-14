@@ -3188,6 +3188,18 @@ def _run_socket_connect_with_audit(
     return res
 
 
+_NET_CONNECT_INPROGRESS_ERRNOS = frozenset(
+    err
+    for err in (
+        getattr(errno, "EINPROGRESS", None),
+        getattr(errno, "EALREADY", None),
+        getattr(errno, "EWOULDBLOCK", None),
+        getattr(errno, "EAGAIN", None),
+    )
+    if isinstance(err, int)
+)
+
+
 def _patched_socket_connect(self: Any, address: Any) -> Any:
     sota_cfg = get_sota_config() if is_sota_enabled() else None
     if sota_cfg is not None and sota_cfg.net_replay:
@@ -3197,7 +3209,19 @@ def _patched_socket_connect(self: Any, address: Any) -> Any:
         return None
     sched = get_active_scheduler()
     if sched is None:
-        return _orig.orig_socket_connect(self, address)
+        try:
+            res = _orig.orig_socket_connect(self, address)
+        except OSError as exc:
+            if (
+                sota_cfg is not None
+                and sota_cfg.net_record
+                and exc.errno in _NET_CONNECT_INPROGRESS_ERRNOS
+            ):
+                get_active_wire_controller().get_or_assign_conn_id(self)
+            raise
+        if sota_cfg is not None and sota_cfg.net_record:
+            get_active_wire_controller().get_or_assign_conn_id(self)
+        return res
     ident = _orig.orig_get_ident()
     in_create_conn = ident in _IN_CREATE_CONNECTION
     host, port = _extract_host_port(address)
@@ -3209,14 +3233,26 @@ def _patched_socket_connect(self: Any, address: Any) -> Any:
         if (in_create_conn or sched._should_bypass_sync())
         else getattr(sched, "on_socket_connect", None)
     )
-    return _run_socket_connect_with_audit(
-        sched,
-        lambda: _orig.orig_socket_connect(self, address),
-        host=host,
-        port=port,
-        loc=loc,
-        on_connect=on_connect,
-    )
+    try:
+        res = _run_socket_connect_with_audit(
+            sched,
+            lambda: _orig.orig_socket_connect(self, address),
+            host=host,
+            port=port,
+            loc=loc,
+            on_connect=on_connect,
+        )
+    except OSError as exc:
+        if (
+            sota_cfg is not None
+            and sota_cfg.net_record
+            and exc.errno in _NET_CONNECT_INPROGRESS_ERRNOS
+        ):
+            get_active_wire_controller().get_or_assign_conn_id(self)
+        raise
+    if sota_cfg is not None and sota_cfg.net_record:
+        get_active_wire_controller().get_or_assign_conn_id(self)
+    return res
 
 
 def _patched_socket_connect_ex(self: Any, address: Any) -> int:
@@ -3231,7 +3267,14 @@ def _patched_socket_connect_ex(self: Any, address: Any) -> int:
         return 0
     sched = get_active_scheduler()
     if sched is None:
-        return _orig.orig_socket_connect_ex(self, address)
+        res = _orig.orig_socket_connect_ex(self, address)
+        if (
+            sota_cfg is not None
+            and sota_cfg.net_record
+            and (res == 0 or res in _NET_CONNECT_INPROGRESS_ERRNOS)
+        ):
+            get_active_wire_controller().get_or_assign_conn_id(self)
+        return res
     ident = _orig.orig_get_ident()
     in_create_conn = ident in _IN_CREATE_CONNECTION
     host, port = _extract_host_port(address)
@@ -3244,6 +3287,12 @@ def _patched_socket_connect_ex(self: Any, address: Any) -> int:
         else getattr(sched, "on_socket_connect", None)
     )
     res = _orig.orig_socket_connect_ex(self, address)
+    if (
+        sota_cfg is not None
+        and sota_cfg.net_record
+        and (res == 0 or res in _NET_CONNECT_INPROGRESS_ERRNOS)
+    ):
+        get_active_wire_controller().get_or_assign_conn_id(self)
     if on_connect is not None:
         port_val = port if isinstance(port, int) and not isinstance(port, bool) else None
         if res == 0 or res == getattr(errno, "EINPROGRESS", 115):
@@ -3261,6 +3310,8 @@ def _patched_socket_close(self: Any) -> Any:
     sota_cfg = get_sota_config() if is_sota_enabled() else None
     if sota_cfg is not None and sota_cfg.net_replay:
         get_active_wire_controller().close_virtual_socket(self)
+    elif sota_cfg is not None and sota_cfg.net_record:
+        get_active_wire_controller().release_recorded_socket(self)
     return _orig.orig_socket_close(self)
 
 
@@ -3353,6 +3404,7 @@ def _patched_socket_recv(self: Any, bufsize: int, flags: int = 0) -> bytes:
             self, bufsize, flags=flags, protocol=WireProtocol.TCP
         )
     eff_bufsize = bufsize
+    is_peek = bool(flags & getattr(socket, "MSG_PEEK", 0))
     sched = get_active_scheduler()
     if (
         sched is not None
@@ -3364,7 +3416,7 @@ def _patched_socket_recv(self: Any, bufsize: int, flags: int = 0) -> bytes:
     ):
         eff_bufsize = sched.next_tcp_partial_read_cap(bufsize, loc=_external_caller_loc(sched))
     data = _cooperative_socket_recv(self, lambda: _orig.orig_socket_recv(self, eff_bufsize, flags))
-    if sota_cfg is not None and sota_cfg.net_record and data:
+    if sota_cfg is not None and sota_cfg.net_record and data and not is_peek:
         wire = get_active_wire_controller()
         wire.record(
             wire.get_or_assign_conn_id(self),
@@ -3386,6 +3438,7 @@ def _patched_socket_recv_into(self: Any, buffer: Any, nbytes: int = 0, flags: in
             view[: len(data)] = data
             return len(data)
     eff_nbytes = nbytes
+    is_peek = bool(flags & getattr(socket, "MSG_PEEK", 0))
     sched = get_active_scheduler()
     if (
         sched is not None
@@ -3400,7 +3453,7 @@ def _patched_socket_recv_into(self: Any, buffer: Any, nbytes: int = 0, flags: in
     count = _cooperative_socket_recv(
         self, lambda: _orig.orig_socket_recv_into(self, buffer, eff_nbytes, flags)
     )
-    if sota_cfg is not None and sota_cfg.net_record and count > 0:
+    if sota_cfg is not None and sota_cfg.net_record and count > 0 and not is_peek:
         wire = get_active_wire_controller()
         with memoryview(buffer).cast("B") as view:
             payload = bytes(view[:count])
@@ -3440,9 +3493,18 @@ def _patched_socket_sendall(self: Any, data: Any, flags: int = 0) -> None:
     if sota_cfg is not None and sota_cfg.net_replay:
         with memoryview(data).cast("B") as view:
             payload = bytes(view)
-        get_active_wire_controller().replay_send(
-            self, payload, flags=flags, protocol=WireProtocol.TCP
-        )
+        wire = get_active_wire_controller()
+        if not payload:
+            wire.replay_send(self, b"", flags=flags, protocol=WireProtocol.TCP)
+            return None
+        offset = 0
+        while offset < len(payload):
+            sent = wire.replay_send(
+                self, payload[offset:], flags=flags, protocol=WireProtocol.TCP
+            )
+            if sent <= 0:
+                raise OSError(errno.ECONNRESET, "net_replay outbound send stalled")
+            offset += sent
         return None
     _ORIG_SOCKET_SENDALL(self, data, flags)
     if sota_cfg is not None and sota_cfg.net_record:
@@ -3567,7 +3629,12 @@ def _real_wait_step(
     sched.touch_external_wait()
     if sched._abort_requested:
         raise RewindAbortError()
-    if sched.has_other_runnable_threads():
+    if sched._in_prefix:
+        if sched.has_other_runnable_threads() and sched.is_next_prefix_selector_yield():
+            sched.selector_yield(loc=loc, step_ns=0)
+        else:
+            wait_fn(slice_s)
+    elif sched.has_other_runnable_threads():
         sched.selector_yield(loc=loc, step_ns=0)
     else:
         wait_fn(slice_s)
@@ -3588,7 +3655,7 @@ def _real_wait_scope(
             caller = sched.get_managed_thread()
             tid_name = caller.name if caller is not None else "T0"
             eff_loc = loc or (caller.loc if caller is not None else "")
-            sched.event_writer.emit(
+            sched._emit_event_locked(
                 step=sched.current_step,
                 t=sched.virtual_time_ns,
                 tid=tid_name,
@@ -3739,6 +3806,22 @@ class _RewindPopen(_orig.orig_Popen):  # type: ignore[type-arg]
         self, sched: Any, timeout: float | None, real_endtime: float | None, loc: str
     ) -> int:
         delay = 0.001
+        if timeout is None or timeout > 0:
+            if sched._in_prefix:
+                while (
+                    sched._in_prefix
+                    and sched.has_other_runnable_threads()
+                    and sched.is_next_prefix_selector_yield()
+                ):
+                    sched.touch_external_wait()
+                    if sched._abort_requested:
+                        raise RewindAbortError()
+                    sched.selector_yield(loc=loc, step_ns=0)
+            elif sched.has_other_runnable_threads():
+                sched.touch_external_wait()
+                if sched._abort_requested:
+                    raise RewindAbortError()
+                sched.selector_yield(loc=loc, step_ns=0)
         while self.returncode is None:
             if self._try_poll_once():
                 break
@@ -4959,12 +5042,24 @@ def _real_time_select_poll(
     is_ready: Callable[[Any], bool],
     empty_result: Any,
 ) -> Any:
-    ready = poll_fn(0)
-    if is_ready(ready):
-        return ready
     if timeout is not None and timeout <= 0:
-        return empty_result
+        ready = poll_fn(0)
+        return ready if is_ready(ready) else empty_result
     slice_s = min(timeout, 0.02) if (timeout is not None and math.isfinite(timeout)) else 0.02
+    if sched._in_prefix:
+        while (
+            sched._in_prefix
+            and sched.has_other_runnable_threads()
+            and sched.is_next_prefix_selector_yield()
+        ):
+            sched.touch_external_wait()
+            if sched._abort_requested:
+                raise RewindAbortError()
+            sched.selector_yield(loc="", step_ns=0)
+        if sched._in_prefix:
+            res = poll_fn(slice_s)
+            sched.touch_external_wait()
+            return res
     if sched.has_other_runnable_threads():
         slice_deadline = _orig.orig_monotonic() + slice_s
         while True:
@@ -4982,6 +5077,9 @@ def _real_time_select_poll(
                 res = poll_fn(rem)
                 sched.touch_external_wait()
                 return res
+    ready = poll_fn(0)
+    if is_ready(ready):
+        return ready
     res = poll_fn(slice_s)
     sched.touch_external_wait()
     return res
@@ -5545,11 +5643,9 @@ def _patched_mp_conn_wait(object_list: Any, timeout: float | None = None) -> lis
     with WaitSel() as selector:
         for obj in object_list:
             selector.register(obj, selectors.EVENT_READ)
-        ready = _raw_mp_wait_poll(selector, 0)
-        if ready:
-            return [key.fileobj for (key, _events) in ready]
         if timeout is not None and timeout <= 0:
-            return []
+            ready = _raw_mp_wait_poll(selector, 0)
+            return [key.fileobj for (key, _events) in ready]
         real_endtime = (
             _orig.orig_monotonic() + timeout
             if timeout is not None and math.isfinite(timeout)
@@ -5557,6 +5653,21 @@ def _patched_mp_conn_wait(object_list: Any, timeout: float | None = None) -> lis
         )
         sched.enter_external_wait()
         try:
+            if sched._in_prefix:
+                while (
+                    sched._in_prefix
+                    and sched.has_other_runnable_threads()
+                    and sched.is_next_prefix_selector_yield()
+                ):
+                    sched.touch_external_wait()
+                    if sched._abort_requested:
+                        raise RewindAbortError()
+                    sched.selector_yield(loc="", step_ns=0)
+            elif sched.has_other_runnable_threads():
+                sched.touch_external_wait()
+                if sched._abort_requested:
+                    raise RewindAbortError()
+                sched.selector_yield(loc="", step_ns=0)
             while True:
                 ready = _raw_mp_wait_poll(selector, 0)
                 if ready:
@@ -5571,7 +5682,11 @@ def _patched_mp_conn_wait(object_list: Any, timeout: float | None = None) -> lis
                 sched.touch_external_wait()
                 if sched._abort_requested:
                     raise RewindAbortError()
-                if sched.has_other_runnable_threads():
+                if (not sched._in_prefix and sched.has_other_runnable_threads()) or (
+                    sched._in_prefix
+                    and sched.has_other_runnable_threads()
+                    and sched.is_next_prefix_selector_yield()
+                ):
                     sched.selector_yield(loc="", step_ns=0)
                 else:
                     ready = _raw_mp_wait_poll(selector, slice_s)

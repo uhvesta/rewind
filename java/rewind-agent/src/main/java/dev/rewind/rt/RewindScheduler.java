@@ -793,15 +793,28 @@ public final class RewindScheduler {
             "junit-jupiter-timeout-watcher"
     )));
 
+    private static final Set<String> REWIND_RUNTIME_INTERNAL_THREAD_NAMES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "rewind-watchdog",
+            "rewind-parent-guard",
+            "rewind-stdin-sentinel",
+            "rewind-wall-timeout-halt",
+            "rewind-shutdown-flush",
+            "rewind-exit-guard",
+            "rewind-abort-supervisor",
+            "rewind-abort-finalizer",
+            "rewind-fault-telemetry-shutdown",
+            "rewind-profile-sampler",
+            "rewind-profile-shutdown",
+            "rewind-tier1",
+            "rewind-session-report",
+            "rewind-sync-sketch-shutdown",
+            "rewind-httpserver-stop",
+            "rewind-io-helper",
+            "rewind-timer-noop"
+    )));
+
     static boolean isRewindRuntimeInternalThread(String name) {
-        if (name == null) {
-            return false;
-        }
-        return name.startsWith("rewind-")
-                && !name.startsWith("rewind-pool-")
-                && !name.startsWith("rewind-tpe-")
-                && !"rewind-http-bridge".equals(name)
-                && !"rewind-httpclient-bridge".equals(name);
+        return name != null && REWIND_RUNTIME_INTERNAL_THREAD_NAMES.contains(name);
     }
 
     static boolean isJvmInternalThread(String name) {
@@ -13060,9 +13073,6 @@ public final class RewindScheduler {
             }
             String name = t.getName();
             if (isJvmInternalThreadObj(t)) {
-                continue;
-            }
-            if (name != null && name.startsWith("rewind-")) {
                 continue;
             }
             if (httpBridgeUsed && isBridgedHttpThread(name)) {

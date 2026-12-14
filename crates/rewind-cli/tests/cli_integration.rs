@@ -3055,6 +3055,10 @@ exit 0
     );
     let v_json: Value = serde_json::from_slice(&verify_out.stdout).unwrap();
     assert_eq!(v_json["verdict"], "FIXED");
+    assert!(
+        proof_path.is_file(),
+        "rewind prove --verify must preserve and restore build/reports/rewind/proof.json"
+    );
 }
 
 #[cfg(unix)]
@@ -4154,7 +4158,21 @@ fn snapshot_doctor_json_outputs_capabilities_and_next_pointers() {
         );
     }
     let next = parsed["next"].as_array().expect("next array");
-    assert!(!next.is_empty(), "expected non-empty next pointers: {parsed}");
+    let next_commands = parsed["nextCommands"]
+        .as_array()
+        .expect("nextCommands array");
+    assert_eq!(next, next_commands, "next must match nextCommands: {parsed}");
+    if cfg!(target_os = "macos") {
+        assert!(
+            !next.is_empty(),
+            "expected non-empty next pointers on macOS when VM prerequisites are missing: {parsed}"
+        );
+    } else if !(cfg!(target_os = "linux")
+        && parsed["recommendedSnapshotMode"] == "turbo"
+        && next_commands.is_empty())
+    {
+        assert!(!next.is_empty(), "expected non-empty next pointers: {parsed}");
+    }
 }
 
 #[test]

@@ -302,11 +302,13 @@ impl ProbeOutcome {
         out
     }
 
-    fn evidence(&self) -> RunEvidence {
+    fn evidence(&self, module: Option<String>) -> RunEvidence {
         RunEvidence {
             outcome: self.outcome,
             event_hash: self.event_hash.clone(),
             target: self.target.clone(),
+            module,
+            inputs_hash: None,
         }
     }
 }
@@ -405,6 +407,23 @@ pub struct UnconfirmedLead {
     pub failure: Option<String>,
 }
 
+impl UnconfirmedLead {
+    /// Returns `true` when this probe failure was never cleanly resolved (e.g. time budget
+    /// expired before verification, attribution failed, or gate check rejected it), vs. a
+    /// completed replay showing the failure was not reproducible.
+    pub fn is_unresolved_failure(&self) -> bool {
+        !self.reason.starts_with("not reproducible")
+    }
+}
+
+/// Counts failing probe leads in `unconfirmed` that remain unresolved.
+pub fn count_unresolved_failures(unconfirmed: &[UnconfirmedLead]) -> usize {
+    unconfirmed
+        .iter()
+        .filter(|u| u.is_unresolved_failure())
+        .count()
+}
+
 /// Classes re-baselined in a non-default environment or schedule.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -465,12 +484,30 @@ impl HuntVerdict {
 
 /// Never a clean verdict without executed probes.
 pub fn hunt_verdict(valid_probe_executions: usize, admitted: usize) -> (HuntVerdict, Option<String>) {
+    hunt_verdict_with_unresolved(valid_probe_executions, admitted, 0)
+}
+
+/// Computes the hunt verdict, returning `Inconclusive` instead of a clean verdict when no
+/// flakes were admitted and probe failures remain unresolved (such as time-budget expiry
+/// before queued failing leads could be verified).
+pub fn hunt_verdict_with_unresolved(
+    valid_probe_executions: usize,
+    admitted: usize,
+    unresolved_failures: usize,
+) -> (HuntVerdict, Option<String>) {
     if admitted > 0 {
         (HuntVerdict::FlakyTestsFound, None)
     } else if valid_probe_executions == 0 {
         (
             HuntVerdict::Inconclusive,
             Some("no valid perturbation probe was executed".to_string()),
+        )
+    } else if unresolved_failures > 0 {
+        (
+            HuntVerdict::Inconclusive,
+            Some(format!(
+                "{unresolved_failures} failing probe lead(s) remained unresolved before verification completed"
+            )),
         )
     } else {
         (HuntVerdict::NoFlakesFoundWithinBudget, None)
@@ -955,10 +992,11 @@ impl Hunt<'_> {
             && self.exec.elapsed_ms().saturating_sub(self.start_ms) >= self.cfg.time_budget_ms
     }
 
-    fn record(&mut self, outs: &[ProbeOutcome]) {
-        for o in outs {
+    fn record(&mut self, specs: &[ProbeSpec], outs: &[ProbeOutcome]) {
+        for (idx, o) in outs.iter().enumerate() {
             if !o.run_id.is_empty() {
-                self.evidence.insert(o.run_id.clone(), o.evidence());
+                let module = specs.get(idx).map(|s| s.module.clone());
+                self.evidence.insert(o.run_id.clone(), o.evidence(module));
             }
         }
     }
@@ -967,7 +1005,7 @@ impl Hunt<'_> {
     fn verify(&mut self, specs: &[ProbeSpec]) -> Vec<ProbeOutcome> {
         let outs = self.exec.run_batch(specs);
         self.verification_runs += outs.len();
-        self.record(&outs);
+        self.record(specs, &outs);
         outs
     }
 
@@ -978,12 +1016,14 @@ impl Hunt<'_> {
             .unwrap_or_else(|| ProbeOutcome::harness_error(&spec.target_string(), "executor returned no outcome"))
     }
 
-    fn class_index(&self, class_name: &str) -> Option<usize> {
-        self.classes.iter().position(|c| c.class_name == class_name)
+    fn class_index(&self, module: &str, class_name: &str) -> Option<usize> {
+        self.classes
+            .iter()
+            .position(|c| c.module == module && c.class_name == class_name)
     }
 
-    fn env_of(&self, class_name: &str) -> ClassEnv {
-        self.class_index(class_name)
+    fn env_of(&self, module: &str, class_name: &str) -> ClassEnv {
+        self.class_index(module, class_name)
             .and_then(|i| self.green[i].clone())
             .unwrap_or(ClassEnv {
                 seed: self.cfg.seed,
@@ -992,7 +1032,7 @@ impl Hunt<'_> {
             })
     }
 
-    fn culprit(&self, test_id: &str, out: &ProbeOutcome) -> String {
+    fn culprit(&self, module: &str, test_id: &str, out: &ProbeOutcome) -> String {
         if let Some(loc) = out.failure_location.as_ref() {
             if !out.location_is_framework {
                 return loc.clone();
@@ -1000,7 +1040,7 @@ impl Hunt<'_> {
         }
         let class = class_of(test_id);
         let method = test_id.split_once('#').map(|(_, m)| m).unwrap_or("");
-        match self.class_index(class) {
+        match self.class_index(module, class) {
             Some(i) if !method.is_empty() => self.classes[i].method_location(method),
             Some(i) => format!(
                 "{} ({})",
@@ -1131,7 +1171,7 @@ impl Hunt<'_> {
             );
             return false;
         }
-        let culprit = self.culprit(test_id, fail_out);
+        let culprit = self.culprit(&fail_spec.module, test_id, fail_out);
         let candidate = FlakeCandidate {
             test_id: test_id.to_string(),
             arm,
@@ -1199,13 +1239,67 @@ impl Hunt<'_> {
         }
     }
 
+    fn order_category_for(spec: &ProbeSpec, key: &str) -> FlakeCategory {
+        if spec.targets.len() == 2 && spec.targets[0] == spec.targets[1] {
+            FlakeCategory::NonIdempotent
+        } else if spec.targets.len() == 1 && key.contains('#') && spec.targets[0] == key {
+            FlakeCategory::OrderDependentBrittle
+        } else {
+            FlakeCategory::OrderDependentVictim
+        }
+    }
+
+    fn drain_deadline_lead(&mut self, arm: ProbeArm, spec: &ProbeSpec, out: &ProbeOutcome) {
+        let reason = "time budget exhausted before verification";
+        let failing = out.failed_tests();
+        if failing.is_empty() {
+            let key = if arm == ProbeArm::TuscanOrder && spec.targets.len() > 1 {
+                spec.target_string()
+            } else {
+                spec.targets.first().cloned().unwrap_or_default()
+            };
+            let cat = if arm == ProbeArm::TuscanOrder {
+                Self::order_category_for(spec, &key)
+            } else {
+                Self::category_for(arm, spec)
+            };
+            if !self.is_confirmed(&spec.module, &key, cat)
+                && !self.is_attempted(spec, &key, cat)
+            {
+                self.mark_unconfirmed(&key, arm, spec, out, None, reason.to_string(), cat);
+            }
+            return;
+        }
+        for t in failing.into_iter().take(self.cfg.max_tests_per_lead.max(1)) {
+            let cat = if arm == ProbeArm::TuscanOrder {
+                Self::order_category_for(spec, &t)
+            } else {
+                Self::category_for(arm, spec)
+            };
+            let already_done = if arm == ProbeArm::TuscanOrder {
+                [
+                    FlakeCategory::OrderDependentVictim,
+                    FlakeCategory::OrderDependentBrittle,
+                    FlakeCategory::NonIdempotent,
+                ]
+                .iter()
+                .any(|c| self.is_confirmed(&spec.module, &t, *c) || self.is_attempted(spec, &t, *c))
+            } else {
+                self.is_confirmed(&spec.module, &t, cat) || self.is_attempted(spec, &t, cat)
+            };
+            if !already_done {
+                self.mark_unconfirmed(&t, arm, spec, out, None, reason.to_string(), cat);
+            }
+        }
+    }
+
     /// The unperturbed request for `targets` in the victim class's baseline environment.
     fn unperturbed(&self, module: &str, targets: Vec<String>) -> ProbeSpec {
         let class = targets
             .last()
             .map(|t| class_of(t).to_string())
             .unwrap_or_default();
-        base_spec(module, targets, &self.env_of(&class))
+        base_spec(module, targets, &self.env_of(module, &class))
     }
 
     /// Investigates a failing probe of a non-order arm. Returns `true` if anything was admitted.
@@ -1218,7 +1312,7 @@ impl Hunt<'_> {
     ) -> bool {
         let category = Self::category_for(arm, spec);
         let class = spec.targets.first().cloned().unwrap_or_default();
-        let ci = self.class_index(&class);
+        let ci = self.class_index(&spec.module, class_of(&class));
         let mut failing = out.failed_tests();
         let mut method_outs: BTreeMap<String, (ProbeSpec, ProbeOutcome)> = BTreeMap::new();
         if failing.is_empty() {
@@ -1245,10 +1339,22 @@ impl Hunt<'_> {
                 if !self.is_confirmed(&spec.module, &key, category)
                     && !self.is_attempted(spec, &key, category)
                 {
+                    if self.out_of_time() {
+                        self.mark_unconfirmed(
+                            &key,
+                            arm,
+                            spec,
+                            out,
+                            None,
+                            "time budget exhausted before verification".to_string(),
+                            category,
+                        );
+                        return false;
+                    }
                     let pass_spec = self.unperturbed(&spec.module, spec.targets.clone());
-                    let pass = self
-                        .class_index(&class)
+                    let pass = ci
                         .and_then(|i| self.baseline_out[i].clone())
+                        .filter(|b| b.is_pass())
                         .unwrap_or_else(|| self.verify_one(&pass_spec));
                     let witness = format!("{} seed={} (failing test not identified)", spec.variant, spec.seed);
                     return self.confirm(&key, arm, category, spec, out, &pass_spec, &pass, witness, None);
@@ -1260,8 +1366,22 @@ impl Hunt<'_> {
         for t in failing.into_iter().take(self.cfg.max_tests_per_lead) {
             if self.is_confirmed(&spec.module, &t, category)
                 || self.is_attempted(spec, &t, category)
-                || self.out_of_time()
             {
+                continue;
+            }
+            if self.out_of_time() {
+                let (dead_spec, dead_out) = method_outs
+                    .remove(&t)
+                    .unwrap_or_else(|| (spec.clone(), out.clone()));
+                self.mark_unconfirmed(
+                    &t,
+                    arm,
+                    &dead_spec,
+                    &dead_out,
+                    None,
+                    "time budget exhausted before verification".to_string(),
+                    category,
+                );
                 continue;
             }
             // Method-level attribution under the same perturbation (same seed first).
@@ -1270,6 +1390,9 @@ impl Hunt<'_> {
                 let mut seeds = vec![spec.seed];
                 seeds.extend(unit_seeds.iter().copied().filter(|s| *s != spec.seed));
                 for s in seeds {
+                    if self.out_of_time() {
+                        break;
+                    }
                     let mut ms = spec.with_targets(vec![t.clone()]);
                     ms.seed = s;
                     if self.is_attempted(&ms, &t, category) {
@@ -1282,16 +1405,43 @@ impl Hunt<'_> {
                     }
                 }
             }
+            if fail_pair.is_none() && self.out_of_time() {
+                self.mark_unconfirmed(
+                    &t,
+                    arm,
+                    spec,
+                    out,
+                    None,
+                    "time budget exhausted before verification".to_string(),
+                    category,
+                );
+                continue;
+            }
             let (fail_spec, fail_out, pass_spec, pass_out) = match fail_pair {
                 Some((ms, mo)) => {
+                    if self.out_of_time() {
+                        self.mark_unconfirmed(
+                            &t,
+                            arm,
+                            &ms,
+                            &mo,
+                            None,
+                            "time budget exhausted before verification".to_string(),
+                            category,
+                        );
+                        continue;
+                    }
                     // Pass twin: the same single test without the perturbation, same seed.
                     let mut ps = self.unperturbed(&ms.module, ms.targets.clone());
                     ps.seed = ms.seed;
                     let mut po = self.verify_one(&ps);
                     if !po.is_pass() && category == FlakeCategory::Concurrency {
                         // The schedule is the perturbation: any passing schedule seed is a twin.
-                        let env = self.env_of(class_of(&t));
+                        let env = self.env_of(&ms.module, class_of(&t));
                         for s in [env.seed, env.seed.wrapping_add(1), env.seed.wrapping_add(2)] {
+                            if self.out_of_time() {
+                                break;
+                            }
                             if s == ms.seed {
                                 continue;
                             }
@@ -1339,18 +1489,24 @@ impl Hunt<'_> {
         let failing = out.failed_tests();
         if failing.is_empty() {
             let key = spec.targets.first().cloned().unwrap_or_default();
-            let cat = if spec.targets.len() == 2 && spec.targets[0] == spec.targets[1] {
-                FlakeCategory::NonIdempotent
-            } else if spec.targets.len() == 1 && key.contains('#') {
-                FlakeCategory::OrderDependentBrittle
-            } else {
-                FlakeCategory::OrderDependentVictim
-            };
+            let cat = Self::order_category_for(spec, &key);
             if self.is_confirmed(&spec.module, &key, cat) || self.is_attempted(spec, &key, cat) {
                 return false;
             }
+            if self.out_of_time() {
+                self.mark_unconfirmed(
+                    &key,
+                    arm,
+                    spec,
+                    out,
+                    None,
+                    "time budget exhausted before verification".to_string(),
+                    cat,
+                );
+                return false;
+            }
             if spec.targets.iter().map(|t| class_of(t)).collect::<BTreeSet<_>>().len() == 1 {
-                let ci = self.class_index(class_of(&key));
+                let ci = self.class_index(&spec.module, class_of(&key));
                 if let Some(base) = ci.and_then(|i| self.baseline_out[i].clone()) {
                     let ps = self.unperturbed(&spec.module, vec![class_of(&key).to_string()]);
                     let witness = format!("{} (failing test not identified)", spec.variant);
@@ -1370,9 +1526,6 @@ impl Hunt<'_> {
         }
         let mut admitted = false;
         for v in failing.into_iter().take(self.cfg.max_tests_per_lead) {
-            if self.out_of_time() {
-                break;
-            }
             if [
                 FlakeCategory::OrderDependentVictim,
                 FlakeCategory::OrderDependentBrittle,
@@ -1381,6 +1534,18 @@ impl Hunt<'_> {
             .iter()
             .any(|c| self.is_confirmed(&spec.module, &v, *c) || self.is_attempted(spec, &v, *c))
             {
+                continue;
+            }
+            if self.out_of_time() {
+                self.mark_unconfirmed(
+                    &v,
+                    arm,
+                    spec,
+                    out,
+                    None,
+                    "time budget exhausted before verification".to_string(),
+                    Self::order_category_for(spec, &v),
+                );
                 continue;
             }
             let order: Vec<String> = executed.iter().map(|r| r.test_id.clone()).collect();
@@ -1402,7 +1567,7 @@ impl Hunt<'_> {
                 // Brittle: fails on its own; passes only after some state-setter ran.
                 let cls = class_of(&v).to_string();
                 let before: Vec<String> = self
-                    .class_index(&cls)
+                    .class_index(&spec.module, &cls)
                     .and_then(|i| self.baseline_out[i].as_ref())
                     .map(|b| {
                         let pos = b.test_results.iter().position(|r| r.test_id == v);
@@ -1415,6 +1580,9 @@ impl Hunt<'_> {
                     .unwrap_or_default();
                 let mut pass_pair: Option<(ProbeSpec, ProbeOutcome, String)> = None;
                 for s in before.iter().rev().take(self.cfg.max_pair_probes) {
+                    if self.out_of_time() {
+                        break;
+                    }
                     let ps = self.unperturbed(&spec.module, vec![s.clone(), v.clone()]);
                     let po = self.verify_one(&ps);
                     if po.is_pass() {
@@ -1422,12 +1590,24 @@ impl Hunt<'_> {
                         break;
                     }
                 }
+                if pass_pair.is_none() && self.out_of_time() {
+                    self.mark_unconfirmed(
+                        &v,
+                        arm,
+                        &alone_spec,
+                        &alone,
+                        None,
+                        "time budget exhausted before verification".to_string(),
+                        FlakeCategory::OrderDependentBrittle,
+                    );
+                    continue;
+                }
                 let (ps, po, setter) = match pass_pair {
                     Some((ps, po, s)) => (ps, po, Some(s)),
                     None => {
                         let ps = self.unperturbed(&spec.module, vec![cls.clone()]);
                         let po = self
-                            .class_index(&cls)
+                            .class_index(&spec.module, &cls)
                             .and_then(|i| self.baseline_out[i].clone())
                             .unwrap_or_else(|| self.verify_one(&ps));
                         (ps, po, None)
@@ -1509,10 +1689,24 @@ impl Hunt<'_> {
                     };
                     let po = if ps.targets == alone_spec.targets {
                         alone.clone()
+                    } else if let Some(base) = self
+                        .class_index(&spec.module, class_of(&v))
+                        .and_then(|i| self.baseline_out[i].clone())
+                    {
+                        base
+                    } else if self.out_of_time() {
+                        self.mark_unconfirmed(
+                            &v,
+                            arm,
+                            spec,
+                            out,
+                            None,
+                            "time budget exhausted before verification".to_string(),
+                            cat,
+                        );
+                        continue;
                     } else {
-                        self.class_index(class_of(&v))
-                            .and_then(|i| self.baseline_out[i].clone())
-                            .unwrap_or_else(|| self.verify_one(&ps))
+                        self.verify_one(&ps)
                     };
                     let witness = format!("{}: {v} fails (no single polluter found)", spec.variant);
                     admitted |= self.confirm(&v, arm, cat, spec, out, &ps, &po, witness, None);
@@ -1563,7 +1757,7 @@ pub fn run_hunt(
         .collect();
     let outs = hunt.exec.run_batch(&specs);
     execution.baseline_runs += outs.len();
-    hunt.record(&outs);
+    hunt.record(&specs, &outs);
     let mut failing: Vec<(usize, ProbeOutcome, Vec<String>)> = Vec::new();
     for (i, o) in outs.into_iter().enumerate() {
         if o.is_pass() {
@@ -1592,7 +1786,7 @@ pub fn run_hunt(
                 .collect();
             let outs = hunt.exec.run_batch(&specs);
             execution.baseline_runs += outs.len();
-            hunt.record(&outs);
+            hunt.record(&specs, &outs);
             for (i, o) in idxs.into_iter().zip(outs) {
                 if o.is_pass() {
                     hunt.green[i] = Some(env.clone());
@@ -1628,7 +1822,7 @@ pub fn run_hunt(
             .collect();
         let outs = hunt.exec.run_batch(&specs);
         execution.baseline_runs += outs.len();
-        hunt.record(&outs);
+        hunt.record(&specs, &outs);
         if let Some((s, po)) = specs.iter().zip(outs).find(|(_, po)| po.is_pass()) {
             hunt.green[*i] = Some(ClassEnv {
                 seed: s.seed,
@@ -1737,12 +1931,12 @@ pub fn run_hunt(
     let parallel = hunt.exec.parallelism().max(1);
     let mut stopped_by = "exhausted".to_string();
     loop {
-        if cfg.budget > 0 && execution.probe_executions >= cfg.budget {
-            stopped_by = "budget".to_string();
-            break;
-        }
         if hunt.out_of_time() {
             stopped_by = "time".to_string();
+            break;
+        }
+        if cfg.budget > 0 && execution.probe_executions >= cfg.budget {
+            stopped_by = "budget".to_string();
             break;
         }
         let eligible: Vec<ProbeArm> = queues
@@ -1771,7 +1965,7 @@ pub fn run_hunt(
         let mut sequences: Vec<Vec<String>> = Vec::new();
         for chunk in specs.chunks(parallel) {
             let outs = hunt.exec.run_batch(chunk);
-            hunt.record(&outs);
+            hunt.record(chunk, &outs);
             let stats = execution.probes.entry(arm_name(arm).to_string()).or_default();
             for (s, o) in chunk.iter().zip(outs) {
                 ran += 1;
@@ -1819,7 +2013,8 @@ pub fn run_hunt(
         let mut found = false;
         while let Some((s, o)) = leads.pop_front() {
             if hunt.out_of_time() {
-                break;
+                hunt.drain_deadline_lead(arm, &s, &o);
+                continue;
             }
             let hit = if arm == ProbeArm::TuscanOrder {
                 hunt.investigate_order(arm, &s, &o)
@@ -1886,7 +2081,7 @@ mod tests {
         cost: u64,
         parallelism: usize,
         n: usize,
-        methods: BTreeMap<String, Vec<String>>,
+        methods: BTreeMap<(String, String), Vec<String>>,
         rule: Rule,
         seen: BTreeMap<String, usize>,
         log: Vec<ProbeSpec>,
@@ -1901,7 +2096,7 @@ mod tests {
                 n: 0,
                 methods: classes
                     .iter()
-                    .map(|c| (c.class_name.clone(), c.test_methods.clone()))
+                    .map(|c| ((c.module.clone(), c.class_name.clone()), c.test_methods.clone()))
                     .collect(),
                 rule,
                 seen: BTreeMap::new(),
@@ -1923,7 +2118,7 @@ mod tests {
                 }
                 let mut ms: Vec<String> = self
                     .methods
-                    .get(part)
+                    .get(&(spec.module.clone(), part.clone()))
                     .cloned()
                     .unwrap_or_default()
                     .into_iter()
@@ -2036,7 +2231,13 @@ mod tests {
             r.prune_report.clone(),
             &r.evidence,
         );
-        hunt_verdict(r.execution.valid_probe_executions, report.admitted_flakes.len()).0
+        let unresolved = count_unresolved_failures(&r.unconfirmed) + report.rejected_candidates.len();
+        hunt_verdict_with_unresolved(
+            r.execution.valid_probe_executions,
+            report.admitted_flakes.len(),
+            unresolved,
+        )
+        .0
     }
 
     #[test]
@@ -2713,5 +2914,185 @@ mod tests {
         assert_eq!(r_mod.unconfirmed.len(), 1);
         assert_eq!(r_mod.candidates.len(), 1, "{:?}", r_mod.unconfirmed);
         assert_eq!(r_mod.candidates[0].module.as_deref(), Some("m2"));
+    }
+
+    #[test]
+    fn uh01_identical_class_names_across_modules_never_pair_cross_module_counterfactuals() {
+        // Scenario A: m1::p.Shared uses default UTC env, m2::p.Shared needs host_env and reports
+        // per-class failure first (empty per-test failed list), forcing method & env lookup by
+        // (module, class_name) instead of leaking m1's methods/default env/baseline to m2.
+        let mut m1 = class(
+            "p.Shared",
+            &["m1_only"],
+            RiskVector {
+                timers_clocks: 1,
+                ..RiskVector::default()
+            },
+        );
+        m1.module = "m1".to_string();
+        let mut m2 = class(
+            "p.Shared",
+            &["t"],
+            RiskVector {
+                timers_clocks: 1,
+                ..RiskVector::default()
+            },
+        );
+        m2.module = "m2".to_string();
+        let classes_env = vec![m1, m2];
+        let mut fake_env = Fake::new(
+            &classes_env,
+            Box::new(|s: &ProbeSpec, order: &[String], _: usize| {
+                if s.module == "m1" {
+                    return FakeResult::Pass;
+                }
+                if s.timezone.as_deref() == Some("America/Los_Angeles") {
+                    FakeResult::Pass
+                } else if order.iter().any(|t| t == "p.Shared#t") && s.targets[0].contains('#') {
+                    FakeResult::Fail(vec!["p.Shared#t".to_string()])
+                } else {
+                    // Class-level request reports failure without naming a test method.
+                    FakeResult::Fail(Vec::new())
+                }
+            }),
+        );
+        let cfg_env = HuntConfig {
+            host_env: Some(("America/Los_Angeles".to_string(), "en_US".to_string())),
+            ..cfg_with(&[ProbeArm::ClockDeadlineMargin])
+        };
+        let r_env = run_hunt(&classes_env, &cfg_env, &mut fake_env);
+        assert_eq!(r_env.candidates.len(), 1, "{:?}", r_env.unconfirmed);
+        let c_env = &r_env.candidates[0];
+        assert_eq!(c_env.module.as_deref(), Some("m2"));
+        assert_eq!(c_env.test_id, "p.Shared#t");
+        for run_id in [
+            c_env.fail_twin_run_id.as_ref().unwrap(),
+            c_env.pass_twin_run_id.as_ref().unwrap(),
+            c_env.replay_run_id.as_ref().unwrap(),
+        ] {
+            assert_eq!(
+                r_env.evidence.get(run_id).and_then(|e| e.module.as_deref()),
+                Some("m2"),
+                "expected run {run_id} to belong to m2"
+            );
+        }
+        let report_env = build_verified_proof_report(
+            r_env.candidates.clone(),
+            r_env.prune_report.clone(),
+            &r_env.evidence,
+        );
+        assert_eq!(report_env.admitted_flakes.len(), 1);
+
+        // Scenario B: Both m1::p.Shared and m2::p.Shared pass baseline in default env; m2 fails
+        // NonDex only in class context (so investigate_perturbation reuses baseline_out). The
+        // pass twin MUST be m2's baseline (run0002), never m1's baseline (run0001).
+        let mut c1 = class("p.Shared", &["t"], rng_risk());
+        c1.module = "m1".to_string();
+        let mut c2 = class("p.Shared", &["t"], rng_risk());
+        c2.module = "m2".to_string();
+        let classes_base = vec![c1, c2];
+        let mut fake_base = Fake::new(
+            &classes_base,
+            Box::new(|s: &ProbeSpec, _: &[String], _: usize| {
+                if s.module == "m2"
+                    && s.perturbations.collection_shuffle
+                    && s.targets == vec!["p.Shared".to_string()]
+                {
+                    FakeResult::Fail(vec!["p.Shared#t".to_string()])
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        );
+        let r_base = run_hunt(
+            &classes_base,
+            &HuntConfig {
+                seeds_per_probe: 1,
+                ..cfg_with(&[ProbeArm::NonDexShuffle])
+            },
+            &mut fake_base,
+        );
+        assert_eq!(r_base.candidates.len(), 1, "{:?}", r_base.unconfirmed);
+        let c_base = &r_base.candidates[0];
+        assert_eq!(c_base.module.as_deref(), Some("m2"));
+        assert_eq!(c_base.pass_twin_run_id.as_deref(), Some("run0002"));
+        assert_eq!(
+            r_base
+                .evidence
+                .get("run0002")
+                .and_then(|e| e.module.as_deref()),
+            Some("m2")
+        );
+    }
+
+    #[test]
+    fn uh02_time_budget_expiry_drains_queued_leads_into_unconfirmed_and_returns_inconclusive() {
+        // 1) Time budget expires right as a parallel chunk returns 3 failing probes. All 3
+        // queued leads must be drained into `unconfirmed` with run IDs and deadline reason, and
+        // the verdict must be Inconclusive (exit code 2), NOT NoFlakesFoundWithinBudget (exit 0).
+        let classes = vec![class("p.Timed", &["a"], rng_risk())];
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|s: &ProbeSpec, order: &[String], _: usize| {
+                if s.perturbations.collection_shuffle && order.iter().any(|t| t == "p.Timed#a") {
+                    FakeResult::Fail(vec!["p.Timed#a".to_string()])
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        )
+        .with_parallelism(3);
+        let cfg = HuntConfig {
+            time_budget_ms: 400, // 1 baseline (100ms) + 3 parallel probes (300ms) = 400ms
+            seeds_per_probe: 3,
+            ..cfg_with(&[ProbeArm::NonDexShuffle])
+        };
+        let r = run_hunt(&classes, &cfg, &mut fake);
+        assert_eq!(r.execution.stopped_by, "time");
+        assert_eq!(r.execution.valid_probe_executions, 3);
+        assert!(r.candidates.is_empty());
+        assert_eq!(r.unconfirmed.len(), 3, "{:?}", r.unconfirmed);
+        let run_ids: BTreeSet<&str> = r.unconfirmed.iter().map(|u| u.fail_run_id.as_str()).collect();
+        assert_eq!(run_ids, BTreeSet::from(["run0002", "run0003", "run0004"]));
+        for u in &r.unconfirmed {
+            assert_eq!(u.test_id, "p.Timed#a");
+            assert_eq!(u.reason, "time budget exhausted before verification");
+        }
+        let v = verdict_of(&r);
+        assert_eq!(v, HuntVerdict::Inconclusive);
+        assert_eq!(v.exit_code(), 2);
+
+        // 2) If time budget expires mid-investigation after verifying the first queued lead as
+        // non-reproducible, the remaining queued leads must still be drained with deadline reason
+        // and the unresolved lead forces Inconclusive.
+        let mut fake_mid = Fake::new(
+            &classes,
+            Box::new(|s: &ProbeSpec, order: &[String], nth: usize| {
+                if s.perturbations.collection_shuffle
+                    && nth == 0
+                    && order.iter().any(|t| t == "p.Timed#a")
+                {
+                    FakeResult::Fail(vec!["p.Timed#a".to_string()])
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        )
+        .with_parallelism(2);
+        let cfg_mid = HuntConfig {
+            // baseline (100) + 2 probes (200) + 1 attribution run (100) = 400ms >= 400
+            time_budget_ms: 400,
+            seeds_per_probe: 2,
+            ..cfg_with(&[ProbeArm::NonDexShuffle])
+        };
+        let r_mid = run_hunt(&classes, &cfg_mid, &mut fake_mid);
+        assert_eq!(r_mid.execution.stopped_by, "time");
+        assert!(r_mid.candidates.is_empty());
+        assert_eq!(r_mid.unconfirmed.len(), 2, "{:?}", r_mid.unconfirmed);
+        assert!(r_mid
+            .unconfirmed
+            .iter()
+            .all(|u| u.reason == "time budget exhausted before verification" && !u.fail_run_id.is_empty()));
+        assert_eq!(verdict_of(&r_mid), HuntVerdict::Inconclusive);
     }
 }

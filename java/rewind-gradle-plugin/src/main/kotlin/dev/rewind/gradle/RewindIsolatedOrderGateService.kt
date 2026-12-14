@@ -287,7 +287,19 @@ abstract class RewindIsolatedOrderGateService :
         val ordered = effectiveOrderedTasks(spec)
         val idx = ordered.indexOf(taskPath)
         if (idx < 0) {
-            return true
+            return lock.withLock {
+                ensurePlannedLoadedLocked()
+                if (isSeedOnlyRequested(spec) && (plannedTasks.isEmpty() || seedOrderNotEnforcedReason != null)) {
+                    val reason = seedOrderNotEnforcedReason ?: "no_planned_tasks_registered"
+                    recordViolationLocked(
+                        taskPath,
+                        "seeded task order (seed=${spec.seed}) could not be enforced: $reason"
+                    )
+                    false
+                } else {
+                    true
+                }
+            }
         }
 
         val timeoutMs = parameters.gateTimeoutMs.getOrElse(DEFAULT_TIMEOUT_MS).coerceAtLeast(0L)
@@ -860,9 +872,13 @@ class RewindIsolatedOrderGateEnterAction(
                 "awaitTurn returned false for $taskPath"
             )
             if (service.shouldFailOnOrderViolation()) {
+                val detail = if (service.isSeedOrderNotEnforced()) {
+                    "no planned-task execution list is available to enforce seeded task order."
+                } else {
+                    "required predecessors did not complete cleanly."
+                }
                 throw GradleException(
-                    "[rewind] Strict task ordering could not be enforced before $taskPath: " +
-                        "required predecessors did not complete cleanly."
+                    "[rewind] Strict task ordering could not be enforced before $taskPath: $detail"
                 )
             }
         }

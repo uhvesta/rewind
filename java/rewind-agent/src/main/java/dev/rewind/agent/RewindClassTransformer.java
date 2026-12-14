@@ -2066,6 +2066,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private boolean isThreadSubclass = false;
         private boolean isLockSubclass = false;
         private boolean isInterface = false;
+        private boolean classIsEnum = false;
         private int bridgeIndex;
         /** The input class, scanned on the first bridge for the method names it already declares (A1:BC-15). */
         ClassReader sourceReader;
@@ -2127,6 +2128,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             this.classVersion = version;
             this.className = name;
             this.isInterface = (access & Opcodes.ACC_INTERFACE) != 0;
+            this.classIsEnum = (access & Opcodes.ACC_ENUM) != 0;
             if (name != null) {
                 RewindTypeFilter.cacheTypeInfo(loader, name, superName, interfaces, this.isInterface);
             }
@@ -2153,7 +2155,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             // (static final Map, array, singleton) keeps its contents across runs, so classify every static here.
             if (staticUndoLogEnabled && (access & Opcodes.ACC_STATIC) != 0 && className != null
                     && !className.isEmpty()) {
-                dev.rewind.rt.RewindStaticUndoLog.classifyStaticField(className, name, descriptor);
+                dev.rewind.rt.RewindStaticUndoLog.classifyStaticField(
+                        className, name, descriptor, access, classIsEnum);
             }
             return super.visitField(access, name, descriptor, signature, value);
         }
@@ -2377,7 +2380,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             public void visitFieldInsn(int opcode, String owner, String fieldName, String desc) {
                                 if (fieldName != null
                                         && fieldName.startsWith("$")
-                                        && !FieldMetaCache.isKnownCompilerSyntheticField(fieldName)) {
+                                        && owner != null
+                                        && !owner.startsWith("java/")
+                                        && !owner.startsWith("javax/")
+                                        && !owner.startsWith("org/jacoco/")
+                                        && !isRewindInternal(owner)
+                                        && !fieldMetaCache.shouldSkipField(loader, owner, fieldName)) {
                                     found.add(key);
                                 }
                             }
@@ -2829,7 +2837,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onThreadBodyExit", "()V", false);
                 }
                 if (isClinit) {
-                    emitStaticUndoClinitHook("exitClinit");
+                    emitStaticUndoClinitHook("exitClinitExceptionally");
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onClinitExit", "()V", false);
                 }
                 mv.visitInsn(Opcodes.ATHROW);
@@ -3154,7 +3162,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
 
         private void maybeEmitStaticUndoBarrier(String owner, String name, String descriptor) {
-            if (!staticUndoLogEnabled || isClinit) {
+            if (!staticUndoLogEnabled || (isClinit && owner != null && owner.equals(className))) {
                 return;
             }
             if (owner == null
@@ -3166,7 +3174,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     || fieldMetaCache.shouldSkipField(loader, owner, name)) {
                 return;
             }
-            int slotId = dev.rewind.rt.RewindStaticUndoLog.registerStaticField(owner, name, descriptor);
+            FieldMetaCache.ClassFieldInfo declaringMeta =
+                    fieldMetaCache.findDeclaringClassInfo(loader, owner, name);
+            int fieldAccess = declaringMeta != null ? declaringMeta.fieldAccess(name) : 0;
+            boolean ownerIsEnum = declaringMeta != null && declaringMeta.isEnum();
+            int slotId = dev.rewind.rt.RewindStaticUndoLog.registerStaticField(
+                    owner, name, descriptor, fieldAccess, ownerIsEnum);
             if ((classVersion & 0xFFFF) >= Opcodes.V1_5) {
                 super.visitLdcInsn(Type.getObjectType(owner));
             } else {

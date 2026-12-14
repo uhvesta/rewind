@@ -320,8 +320,10 @@ class WaveFJvmAgentUndoTest {
         MethodNode okClinit = findMethod(okNode, "<clinit>");
         assertNotNull(okClinit);
         assertTrue(countMethodCalls(okClinit, "dev/rewind/rt/RewindStaticUndoLog", "enterClinit") == 1);
-        assertTrue(countMethodCalls(okClinit, "dev/rewind/rt/RewindStaticUndoLog", "exitClinit") >= 2,
-                "Expected exitClinit on both normal and exceptional exit paths");
+        assertTrue(countMethodCalls(okClinit, "dev/rewind/rt/RewindStaticUndoLog", "exitClinit") >= 1,
+                "Expected exitClinit on normal exit path");
+        assertTrue(countMethodCalls(okClinit, "dev/rewind/rt/RewindStaticUndoLog", "exitClinitExceptionally") >= 1,
+                "Expected exitClinitExceptionally on exceptional exit path");
         assertFalse(okClinit.tryCatchBlocks.isEmpty(), "Expected try/finally catch-all on <clinit>");
 
         // Also test exceptional <clinit> cleans up ACTIVE_CLINITS via finally
@@ -333,13 +335,18 @@ class WaveFJvmAgentUndoTest {
         Class<?> okCls = loader.define(okName.replace('/', '.'), okTransformed);
         Class<?> badCls = loader.define(badName.replace('/', '.'), badTransformed);
 
-        // Trigger throwing <clinit> inside epoch 1; exitClinit must still run in finally
+        // Trigger throwing <clinit> inside epoch 1; exitClinitExceptionally must retire the epoch and balance ACTIVE_CLINITS
         RewindStaticUndoLog.beginEpoch();
         Throwable initErr = assertThrows(ExceptionInInitializerError.class, () -> Class.forName(badCls.getName(), true, loader));
         assertNotNull(initErr.getCause());
+        assertFalse(RewindStaticUndoLog.rollbackEpoch(), "Throwing <clinit> must retire the shared loader");
+        assertNotNull(RewindStaticUndoLog.getRetireReason());
+        assertTrue(RewindStaticUndoLog.getRetireReason().startsWith("clinit_failed:"),
+                "Expected clinit_failed retire reason, got: " + RewindStaticUndoLog.getRetireReason());
 
-        // Trigger okCls <clinit> inside epoch 1: <clinit> calls initDefaults() (regular static helper!).
+        // Trigger okCls <clinit> inside the next epoch: <clinit> calls initDefaults() (regular static helper!).
         // Without JVM-04, initDefaults() would record orig=0 and rollbackEpoch() would wipe count back to 0.
+        RewindStaticUndoLog.beginEpoch();
         Method getCount = okCls.getMethod("getCount");
         Method getLabel = okCls.getMethod("getLabel");
         Method mutate = okCls.getMethod("mutate", int.class, String.class);

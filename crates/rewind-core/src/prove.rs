@@ -3,9 +3,10 @@
 //! proof re-verification (`verify_proof`).
 
 use crate::bisect_tasks::{
-    bisect_task_order_with_eval, build_failure_identity_matches, execute_gradle_task_order_with_cc,
-    execute_gradle_task_order_with_snapshot_control, execute_gradle_with_task_control_options,
-    find_single_adjacent_swap, BisectTasksConfig, TaskOrderEval,
+    bisect_task_order_with_eval, build_failure_identity_matches,
+    execute_gradle_task_order_with_cc_mode, execute_gradle_task_order_with_snapshot_control,
+    execute_gradle_with_task_control_options, find_single_adjacent_swap, BisectTasksConfig,
+    PreservedFileGuard, TaskOrderEval,
 };
 use crate::build_snapshot::{
     evaluate_task_order_with_snapshot_cache, AcceleratedEvalRequest, BuildPrefixSnapshotCache,
@@ -588,6 +589,8 @@ pub struct BuildCausalEvidence {
     pub tasks: Vec<String>,
     pub pass_order: Vec<String>,
     pub fail_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub second_fail_order: Vec<String>,
     pub swapped_pair: (String, String),
     pub kotlin_fix: String,
     pub groovy_fix: String,
@@ -4951,9 +4954,18 @@ where
                 persist_if_requested(&proof, cfg.out_path.as_deref())?;
                 return Ok(proof);
             }
-            let recheck_a = verify(&report.passing_order)?;
-            let recheck_b = verify(&report.failing_order)?;
-            let probes = report.runs_executed + 2;
+            let mut recheck_a = verify(&report.passing_order)?;
+            let cc_a = get_cc();
+            let mut recheck_b = verify(&report.failing_order)?;
+            let cc_b = get_cc();
+            let mut probes = report.runs_executed + 2;
+            // If either witness triggered CC fallback, re-evaluate both under the fallback mode
+            // so the proof never mixes CC-on and CC-off across the two distinct orders.
+            if cc_a != cc_b {
+                recheck_a = verify(&report.passing_order)?;
+                recheck_b = verify(&report.failing_order)?;
+                probes += 2;
+            }
             if !recheck_a.passed
                 && !recheck_b.passed
                 && build_failure_identity_matches(&recheck_a, &recheck_b)
@@ -4993,6 +5005,7 @@ where
                         tasks: cfg.tasks.clone(),
                         pass_order: Vec::new(),
                         fail_order: report.failing_order,
+                        second_fail_order: report.passing_order,
                         swapped_pair: (String::new(), String::new()),
                         kotlin_fix: String::new(),
                         groovy_fix: String::new(),
@@ -5050,11 +5063,24 @@ where
                 })?;
 
             // Re-verify pass and fail twins twice for deterministic reproducibility.
-            let p1 = verify(&order_pass)?;
-            let p2 = verify(&order_pass)?;
-            let f1 = verify(&order_fail)?;
-            let f2 = verify(&order_fail)?;
-            let probes = report.runs_executed + 4;
+            let mut p1 = verify(&order_pass)?;
+            let cc_p1 = get_cc();
+            let mut p2 = verify(&order_pass)?;
+            let cc_p2 = get_cc();
+            let mut f1 = verify(&order_fail)?;
+            let cc_f1 = get_cc();
+            let mut f2 = verify(&order_fail)?;
+            let cc_f2 = get_cc();
+            let mut probes = report.runs_executed + 4;
+            // If either twin triggered CC fallback during confirmation, re-evaluate all four
+            // confirmation runs under the fallback mode so both twins share one CC mode.
+            if cc_p1 != cc_f2 || cc_p2 != cc_f2 || cc_f1 != cc_f2 {
+                p1 = verify(&order_pass)?;
+                p2 = verify(&order_pass)?;
+                f1 = verify(&order_fail)?;
+                f2 = verify(&order_fail)?;
+                probes += 4;
+            }
 
             let pass_missing: Vec<String> = missing_expected_outputs(&p1, &cfg.output_files)
                 .into_iter()
@@ -5100,14 +5126,33 @@ where
             let fail_replayed_identical = build_eval_diverges(&f1, &p1)
                 && build_eval_diverges(&f2, &p1)
                 && f1.passed == f2.passed
-                && f1.output_hashes == f2.output_hashes;
+                && f1.output_hashes == f2.output_hashes
+                && (f1.passed || build_failure_identity_matches(&f1, &f2));
 
             if !pass_replayed_identical || !fail_replayed_identical {
+                let (cause_kind, explanation) = if pass_replayed_identical
+                    && !f1.passed
+                    && !f2.passed
+                    && f1.output_hashes == f2.output_hashes
+                    && !build_failure_identity_matches(&f1, &f2)
+                {
+                    (
+                        "different_failures",
+                        format!(
+                            "Critical task swap ({task_a}, {task_b}) failed twice on the failing order, but with different or empty failure identities; cannot confirm deterministic failure replay."
+                        ),
+                    )
+                } else {
+                    (
+                        "non_deterministic_build",
+                        format!(
+                            "Critical task swap ({task_a}, {task_b}) did not reproduce deterministically across repeated verification builds."
+                        ),
+                    )
+                };
                 let proof = build_inconclusive_proof(
-                    "non_deterministic_build",
-                    format!(
-                        "Critical task swap ({task_a}, {task_b}) did not reproduce deterministically across repeated verification builds."
-                    ),
+                    cause_kind,
+                    explanation,
                     None,
                     (!cfg.tasks.is_empty()).then(|| cfg.tasks.join(" ")),
                     cfg.task_order_seed,
@@ -5187,6 +5232,7 @@ where
                     },
                     pass_order: order_pass,
                     fail_order: order_fail,
+                    second_fail_order: Vec::new(),
                     swapped_pair: (task_a, task_b),
                     kotlin_fix: cp.kotlin_fix,
                     groovy_fix: cp.groovy_fix,
@@ -5352,12 +5398,20 @@ fn run_prove_build_orders(
     failing_order: &[String],
 ) -> Result<CausalProof> {
     if eval_cfg.snapshot.mode == crate::snapshot::SnapshotMode::None {
-        let observed_cc = std::cell::Cell::new(infer_cc_from_gradle_args(&eval_cfg.gradle_args));
+        let pinned_cc = std::cell::Cell::new(infer_cc_from_gradle_args(&eval_cfg.gradle_args));
         let eval = std::cell::RefCell::new(|order: &[String]| -> Result<TaskOrderEval> {
-            let (ev, cc) =
-                execute_gradle_task_order_with_cc(project_dir, gradlew, bisect_cfg, order)?;
-            if cc.is_some() {
-                observed_cc.set(cc);
+            let (ev, cc) = execute_gradle_task_order_with_cc_mode(
+                project_dir,
+                gradlew,
+                bisect_cfg,
+                order,
+                pinned_cc.get(),
+            )?;
+            if let Some(mode) = cc {
+                // Once CC fallback disables configuration cache, keep it pinned off across twins.
+                if pinned_cc.get() != Some(false) {
+                    pinned_cc.set(Some(mode));
+                }
             }
             Ok(ev)
         });
@@ -5367,7 +5421,7 @@ fn run_prove_build_orders(
             eval_cfg,
             |order| (*eval.borrow_mut())(order),
             |order| (*eval.borrow_mut())(order),
-            &|| observed_cc.get(),
+            &|| pinned_cc.get(),
         )
     } else if let Some(cache_ref) = cache {
         let (mut proof, stats) = prove_build_causation_with_eval_and_cache(
@@ -5429,6 +5483,22 @@ fn run_prove_build_orders(
         }
         Ok(proof)
     }
+}
+
+fn distinct_task_order(order: &[String]) -> Vec<String> {
+    let mut alt = order.to_vec();
+    alt.reverse();
+    if alt != order {
+        return alt;
+    }
+    for shift in 1..order.len() {
+        let mut rotated = order.to_vec();
+        rotated.rotate_left(shift);
+        if rotated != order {
+            return rotated;
+        }
+    }
+    order.to_vec()
 }
 
 /// Discover passing and failing Gradle task orders (if omitted) and prove the minimal
@@ -5495,7 +5565,14 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
             let order_wr = vec![writer.clone(), reader.clone()];
             let order_rw = vec![reader, writer];
             let eval_wr = if cfg.snapshot.mode == crate::snapshot::SnapshotMode::None {
-                execute_gradle_task_order_with_cc(&project_dir, &gradlew, &bisect_cfg, &order_wr)?.0
+                execute_gradle_task_order_with_cc_mode(
+                    &project_dir,
+                    &gradlew,
+                    &bisect_cfg,
+                    &order_wr,
+                    infer_cc_from_gradle_args(&eval_cfg.gradle_args),
+                )?
+                .0
             } else {
                 execute_gradle_task_order_with_snapshot_control(
                     &project_dir,
@@ -5506,7 +5583,14 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
                 )?
             };
             let eval_rw = if cfg.snapshot.mode == crate::snapshot::SnapshotMode::None {
-                execute_gradle_task_order_with_cc(&project_dir, &gradlew, &bisect_cfg, &order_rw)?.0
+                execute_gradle_task_order_with_cc_mode(
+                    &project_dir,
+                    &gradlew,
+                    &bisect_cfg,
+                    &order_rw,
+                    infer_cc_from_gradle_args(&eval_cfg.gradle_args),
+                )?
+                .0
             } else {
                 execute_gradle_task_order_with_snapshot_control(
                     &project_dir,
@@ -5542,6 +5626,7 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
         }
     }
 
+    let mut discovery_probes = 0usize;
     let (passing_order, failing_order) = match (&cfg.passing_order, &cfg.failing_order) {
         (Some(p), Some(f)) if !p.is_empty() && !f.is_empty() => (p.clone(), f.clone()),
         _ => {
@@ -5590,79 +5675,17 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
                 }
             }
 
+            discovery_probes = check_report.total_seeds;
             match (p_opt, f_opt) {
                 (Some(p), Some(f)) if !p.is_empty() && !f.is_empty() => (p, f),
-                (None, Some(f)) => {
-                    let (recheck, recheck_cc) = execute_gradle_task_order_with_cc(
-                        &project_dir,
-                        &gradlew,
-                        &bisect_cfg,
-                        &f,
-                    )?;
-                    if !recheck.passed {
-                        let proof = CausalProof {
-                            schema_version: PROOF_SCHEMA_VERSION.to_string(),
-                            verdict: ProofVerdict::ProvenDeterministic,
-                            cause_kind: "deterministic_build_failure".to_string(),
-                            common_prefix_steps: 0,
-                            minimal_diff_size: 0,
-                            pivot: None,
-                            flipped_order: None,
-                            minimal_events_diff: Vec::new(),
-                            pass_twin: None,
-                            fail_twin: None,
-                            necessity_proven: true,
-                            sufficiency_proven: true,
-                            verification: ProofVerification {
-                                pass_replayed_identical: false,
-                                fail_replayed_identical: true,
-                                prefix_identical: true,
-                            },
-                            explanation: format!(
-                                "All {} task-order seeds failed; re-running '{}' failed deterministically.",
-                                check_report.total_seeds,
-                                f.join(", ")
-                            ),
-                            original_run_id: None,
-                            target: Some(cfg.tasks.join(" ")),
-                            seed: cfg.task_order_seed,
-                            factor: None,
-                            build_evidence: Some(BuildCausalEvidence {
-                                gradle_args: cfg.gradle_args.clone(),
-                                configuration_cache_enabled: recheck_cc,
-                                project_dir: project_dir.to_string_lossy().into_owned(),
-                                tasks: cfg.tasks.clone(),
-                                pass_order: Vec::new(),
-                                fail_order: f,
-                                swapped_pair: (String::new(), String::new()),
-                                kotlin_fix: String::new(),
-                                groovy_fix: String::new(),
-                                inputs_fix: String::new(),
-                                pass_output_hashes: BTreeMap::new(),
-                                fail_output_hashes: recheck.output_hashes,
-                                failure_excerpt: (!recheck.excerpt.trim().is_empty())
-                                    .then(|| recheck.excerpt.trim().to_string()),
-                            }),
-                            probes_executed: check_report.total_seeds + 1,
-                            outcome_breakdown: OutcomeBreakdown::default(),
-                            snapshot_stats: None,
-                            replay_target: None,
-                            replay_config: None,
-                            signature_matched: None,
-                        };
-                        persist_if_requested(&proof, effective_out.as_deref())?;
-                        return Ok(proof);
-                    }
-                    let proof = build_inconclusive_proof(
-                        "no_conflict",
-                        check_report.diagnosis,
-                        None,
-                        Some(cfg.tasks.join(" ")),
-                        cfg.task_order_seed,
-                        check_report.total_seeds + 1,
-                    );
-                    persist_if_requested(&proof, effective_out.as_deref())?;
-                    return Ok(proof);
+                (None, Some(f))
+                    if !f.is_empty()
+                        && check_report.status != crate::gradle::CheckBuildStatus::HarnessError =>
+                {
+                    // Route all-failed discovery through the distinct-order identity check so two
+                    // distinct task orders must both fail with matching failure identity (and both
+                    // orders are persisted in `BuildCausalEvidence`).
+                    (distinct_task_order(&f), f)
                 }
                 _ => {
                     let proof = build_inconclusive_proof(
@@ -5680,7 +5703,7 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
         }
     };
 
-    let proof = run_prove_build_orders(
+    let mut proof = run_prove_build_orders(
         &project_dir,
         &gradlew,
         &bisect_cfg,
@@ -5689,6 +5712,7 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
         &passing_order,
         &failing_order,
     )?;
+    proof.probes_executed += discovery_probes;
     persist_if_requested(&proof, effective_out.as_deref())?;
     Ok(proof)
 }
@@ -6189,15 +6213,20 @@ fn split_loc_line(loc: &str) -> Option<(&str, u64)> {
     (!file.is_empty()).then_some((file, line))
 }
 
-/// Events of a fresh trace at the proof's pivot sites, at most 2, nearest to `pivot.step`. Tiers
-/// (first non-empty wins): (i) same `(loc, op)` as a pivot side with a non-empty loc; (ii) the
-/// flipped order's shared resource with a pivot op; (iii) same file and op as a pivot side, line
-/// within +-8 (lines shift when the file is edited).
+struct PivotAnchorCoverage<'a> {
+    anchors: Vec<&'a CanonicalEvent>,
+    uncovered_sites: Vec<(String, String)>,
+}
+
+/// Events of a fresh trace at the proof's pivot sites, tracked separately per original pivot side
+/// (`fail` and `pass`) so two matches at only one site can never satisfy coverage for both. Tiers
+/// (first non-empty per site): (i) exact `(loc, op)` for that pivot side; (ii) the flipped order's
+/// shared resource with that side's op; (iii) same file and op as that side, line within +-8.
 fn pivot_anchor_events<'a>(
     events: &'a [CanonicalEvent],
     pivot: &ProofPivot,
     flipped: Option<&FlippedOrder>,
-) -> Vec<&'a CanonicalEvent> {
+) -> PivotAnchorCoverage<'a> {
     let candidates = || {
         events
             .iter()
@@ -6215,37 +6244,145 @@ fn pivot_anchor_events<'a>(
         .filter(|op| !op.is_empty())
         .collect();
 
-    let mut tier: Vec<&CanonicalEvent> = candidates()
-        .filter(|e| sites.iter().any(|(loc, op)| e.loc == *loc && e.op == *op))
-        .collect();
-    if tier.is_empty() {
-        if let Some(res) = flipped
+    if sites.is_empty() {
+        let mut tier: Vec<&CanonicalEvent> = if let Some(res) = flipped
             .map(|f| f.shared_resource.as_str())
             .filter(|r| !r.is_empty())
         {
-            tier = candidates()
+            candidates()
                 .filter(|e| e.res == res && ops.contains(&e.op.as_str()))
-                .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
+        tier.sort_by_key(|e| (e.step.abs_diff(pivot.step), e.step));
+        tier.truncate(2);
+        return PivotAnchorCoverage {
+            anchors: tier,
+            uncovered_sites: Vec::new(),
+        };
+    }
+
+    let distinct_sites = sites.len() == 2 && sites[0] != sites[1];
+    let mut matched: Vec<Option<&'a CanonicalEvent>> = vec![None; sites.len()];
+    let mut used_steps: BTreeSet<u64> = BTreeSet::new();
+    let mut claimed_locs: Vec<(&str, &str)> = Vec::new();
+
+    // Pass 1 — Tier (i): exact `(loc, op)` per site.
+    for (idx, &(loc, op)) in sites.iter().enumerate() {
+        let mut exact: Vec<&CanonicalEvent> = candidates()
+            .filter(|e| !used_steps.contains(&e.step) && e.loc == loc && e.op == op)
+            .collect();
+        exact.sort_by_key(|e| (e.step.abs_diff(pivot.step), e.step));
+        if let Some(ev) = exact.into_iter().next() {
+            used_steps.insert(ev.step);
+            if distinct_sites && !ev.loc.is_empty() {
+                claimed_locs.push((ev.loc.as_str(), ev.op.as_str()));
+            }
+            matched[idx] = Some(ev);
         }
     }
-    if tier.is_empty() {
-        let shifted: Vec<(&str, u64, &str)> = sites
-            .iter()
-            .filter_map(|(loc, op)| split_loc_line(loc).map(|(file, line)| (file, line, *op)))
-            .collect();
-        tier = candidates()
-            .filter(|e| {
-                split_loc_line(&e.loc).is_some_and(|(file, line)| {
-                    shifted.iter().any(|(sf, sl, sop)| {
-                        file == *sf && e.op == *sop && line.abs_diff(*sl) <= 8
-                    })
+
+    let shared_res = flipped
+        .map(|f| f.shared_resource.as_str())
+        .filter(|r| !r.is_empty());
+
+    // Pass 2 — Tier (ii) shared resource + site op, then Tier (iii) shifted +-8 lines.
+    for (idx, &(loc, op)) in sites.iter().enumerate() {
+        if matched[idx].is_some() {
+            continue;
+        }
+        let is_excluded = |e: &CanonicalEvent| -> bool {
+            if used_steps.contains(&e.step) {
+                return true;
+            }
+            if !distinct_sites {
+                return false;
+            }
+            let other = sites[1 - idx];
+            if e.loc == other.0 && e.op == other.1 {
+                return true;
+            }
+            claimed_locs
+                .iter()
+                .any(|&(cloc, cop)| e.loc == cloc && e.op == cop)
+        };
+        let matches_shifted = |target_loc: &str, target_op: &str, e: &CanonicalEvent| -> bool {
+            e.op == target_op
+                && split_loc_line(target_loc).is_some_and(|(sf, sl)| {
+                    split_loc_line(&e.loc)
+                        .is_some_and(|(file, line)| file == sf && line.abs_diff(sl) <= 8)
                 })
-            })
-            .collect();
+        };
+        let other_unmatched_prefers = |e: &CanonicalEvent| -> bool {
+            if !distinct_sites || matched[1 - idx].is_some() {
+                return false;
+            }
+            let other = sites[1 - idx];
+            !matches_shifted(loc, op, e) && matches_shifted(other.0, other.1, e)
+        };
+
+        if let Some(res) = shared_res {
+            if !op.is_empty() {
+                let mut shared: Vec<&CanonicalEvent> = candidates()
+                    .filter(|e| {
+                        e.res == res
+                            && e.op == op
+                            && !is_excluded(e)
+                            && !other_unmatched_prefers(e)
+                    })
+                    .collect();
+                shared.sort_by_key(|e| (e.step.abs_diff(pivot.step), e.step));
+                if let Some(ev) = shared.into_iter().next() {
+                    used_steps.insert(ev.step);
+                    if distinct_sites && !ev.loc.is_empty() {
+                        claimed_locs.push((ev.loc.as_str(), ev.op.as_str()));
+                    }
+                    matched[idx] = Some(ev);
+                    continue;
+                }
+            }
+        }
+
+        if let Some((sf, sl)) = split_loc_line(loc) {
+            let mut shifted: Vec<&CanonicalEvent> = candidates()
+                .filter(|e| {
+                    !is_excluded(e)
+                        && !other_unmatched_prefers(e)
+                        && e.op == op
+                        && split_loc_line(&e.loc)
+                            .is_some_and(|(file, line)| file == sf && line.abs_diff(sl) <= 8)
+                })
+                .collect();
+            shifted.sort_by_key(|e| {
+                let line_diff = split_loc_line(&e.loc)
+                    .map(|(_, line)| line.abs_diff(sl))
+                    .unwrap_or(u64::MAX);
+                (line_diff, e.step.abs_diff(pivot.step), e.step)
+            });
+            if let Some(ev) = shifted.into_iter().next() {
+                used_steps.insert(ev.step);
+                if distinct_sites && !ev.loc.is_empty() {
+                    claimed_locs.push((ev.loc.as_str(), ev.op.as_str()));
+                }
+                matched[idx] = Some(ev);
+            }
+        }
     }
-    tier.sort_by_key(|e| (e.step.abs_diff(pivot.step), e.step));
-    tier.truncate(2);
-    tier
+
+    let mut anchors = Vec::new();
+    let mut uncovered_sites = Vec::new();
+    for (site, ev_opt) in sites.into_iter().zip(matched) {
+        match ev_opt {
+            Some(ev) => anchors.push(ev),
+            None => uncovered_sites.push((site.0.to_string(), site.1.to_string())),
+        }
+    }
+    anchors.sort_by_key(|e| (e.step.abs_diff(pivot.step), e.step));
+    PivotAnchorCoverage {
+        anchors,
+        uncovered_sites,
+    }
 }
 
 /// A fresh run of the current code failed with the proof's fingerprint. Try to establish a fresh
@@ -6395,15 +6532,25 @@ fn verify_schedule_proof(
         let t_dir = store.root().join(&rec.run_id);
         transient.push(rec.run_id.clone());
         let events = read_events_or_empty(&t_dir)?;
-        let anchors = pivot_anchor_events(&events, pivot, proof.flipped_order.as_ref());
-        if anchors.is_empty() {
+        let coverage = pivot_anchor_events(&events, pivot, proof.flipped_order.as_ref());
+        if coverage.anchors.is_empty() {
             gaps.push(format!(
                 "fresh run '{}' (seed {}) never reached the pivot sites",
                 rec.run_id, rec.seed
             ));
             continue;
         }
-        runs_reaching += 1;
+        if coverage.uncovered_sites.is_empty() {
+            runs_reaching += 1;
+        } else {
+            for (loc, op) in &coverage.uncovered_sites {
+                gaps.push(format!(
+                    "fresh run '{}' (seed {}) never reached pivot site '{}' ({})",
+                    rec.run_id, rec.seed, loc, op
+                ));
+            }
+        }
+        let anchors = coverage.anchors;
         let bp_path = t_dir.join("branch_points.json");
         let manifest = bp_path
             .is_file()
@@ -6533,7 +6680,11 @@ fn verify_schedule_proof(
             bd,
         ));
     }
-    if fresh_runs == 3 && runs_reaching == fresh_runs && gaps.is_empty() {
+    if fresh_runs == 3
+        && runs_reaching == fresh_runs
+        && gaps.is_empty()
+        && (anchors_exercised > 0 || anchors_excluded > 0)
+    {
         let mut out = proof.clone();
         out.verdict = ProofVerdict::Fixed;
         out.cause_kind = "fixed".to_string();
@@ -7410,6 +7561,13 @@ pub fn verify_proof(
                 .into_iter()
                 .collect();
 
+            let _preserve_proof = if build_eval_opt.is_none() {
+                PreservedFileGuard::capture(
+                    &Path::new(&evidence.project_dir).join("build/reports/rewind/proof.json"),
+                )
+            } else {
+                None
+            };
             let mut default_eval = |order: &[String]| -> Result<TaskOrderEval> {
                 let project_dir = Path::new(&evidence.project_dir);
                 crate::bisect_tasks::clean_all_gradle_build_dirs(project_dir)?;
@@ -7491,6 +7649,13 @@ pub fn verify_proof(
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
+                let _preserve_proof = if build_eval_opt.is_none() {
+                    PreservedFileGuard::capture(
+                        &Path::new(&evidence.project_dir).join("build/reports/rewind/proof.json"),
+                    )
+                } else {
+                    None
+                };
                 let mut default_eval = |order: &[String]| -> Result<TaskOrderEval> {
                     let project_dir = Path::new(&evidence.project_dir);
                     crate::bisect_tasks::clean_all_gradle_build_dirs(project_dir)?;
@@ -7515,24 +7680,82 @@ pub fn verify_proof(
                     Some(e) => e,
                     None => &mut default_eval,
                 };
-                let ev = eval(&evidence.fail_order)?;
-                let missing = missing_expected_outputs(&ev, &output_files);
+                let ev1 = eval(&evidence.fail_order)?;
+                let has_second = !evidence.second_fail_order.is_empty()
+                    && evidence.second_fail_order != evidence.fail_order;
+                let ev2_opt = if has_second {
+                    Some(eval(&evidence.second_fail_order)?)
+                } else {
+                    None
+                };
                 let mut out = proof.clone();
-                out.probes_executed = 1;
-                if ev.passed && !missing.is_empty() {
-                    out.verdict = ProofVerdict::Inconclusive;
-                    out.cause_kind = "verification_missing_outputs".to_string();
-                    out.explanation = format!(
-                        "Cannot certify deterministic build fix: expected output file(s) missing during verification ({}).",
-                        missing.join(", ")
-                    );
-                } else if ev.passed {
-                    out.verdict = ProofVerdict::Fixed;
-                    out.cause_kind = "fixed".to_string();
+                out.probes_executed = if has_second { 2 } else { 1 };
+                let all_passed = ev1.passed && ev2_opt.as_ref().is_none_or(|e| e.passed);
+                if all_passed {
+                    let mut missing = missing_expected_outputs(&ev1, &output_files);
+                    if let Some(ref ev2) = ev2_opt {
+                        for m in missing_expected_outputs(ev2, &output_files) {
+                            if !missing.contains(&m) {
+                                missing.push(m);
+                            }
+                        }
+                        missing.sort();
+                    }
+                    if !missing.is_empty() {
+                        out.verdict = ProofVerdict::Inconclusive;
+                        out.cause_kind = "verification_missing_outputs".to_string();
+                        out.explanation = format!(
+                            "Cannot certify deterministic build fix: expected output file(s) missing during verification ({}).",
+                            missing.join(", ")
+                        );
+                    } else {
+                        out.verdict = ProofVerdict::Fixed;
+                        out.cause_kind = "fixed".to_string();
+                        if has_second {
+                            out.explanation = format!(
+                                "Both witness task orders ([{}] and [{}]) now PASS with expected outputs present; the deterministic build failure is fixed.",
+                                evidence.fail_order.join(", "),
+                                evidence.second_fail_order.join(", ")
+                            );
+                        }
+                    }
+                } else if let Some(ref ev2) = ev2_opt {
+                    if !ev1.passed && !ev2.passed && build_failure_identity_matches(&ev1, ev2) {
+                        if !proof.verdict.is_proven() {
+                            out.verdict = ProofVerdict::ProvenDeterministic;
+                            out.cause_kind = "deterministic_build_failure".to_string();
+                            out.necessity_proven = true;
+                            out.sufficiency_proven = true;
+                            out.verification.fail_replayed_identical = true;
+                        }
+                    } else {
+                        out.verdict = ProofVerdict::Inconclusive;
+                        out.cause_kind = "verification_unexpected_failure".to_string();
+                        out.necessity_proven = false;
+                        out.sufficiency_proven = false;
+                        out.explanation = if ev1.passed != ev2.passed {
+                            format!(
+                                "Deterministic build verification is inconclusive: one witness order passed while the other failed ([{}] passed={}, [{}] passed={}).",
+                                evidence.fail_order.join(", "),
+                                ev1.passed,
+                                evidence.second_fail_order.join(", "),
+                                ev2.passed
+                            )
+                        } else {
+                            format!(
+                                "Deterministic build verification is inconclusive: both witness orders ([{}] and [{}]) failed, but with different or empty failure identities.",
+                                evidence.fail_order.join(", "),
+                                evidence.second_fail_order.join(", ")
+                            )
+                        };
+                    }
                 } else if !proof.verdict.is_proven() {
-                    // Re-verifying a FIXED / INCONCLUSIVE build proof that fails again.
+                    // Re-verifying a legacy single-order FIXED / INCONCLUSIVE build proof that fails again.
                     out.verdict = ProofVerdict::ProvenDeterministic;
                     out.cause_kind = "deterministic_build_failure".to_string();
+                    out.necessity_proven = true;
+                    out.sufficiency_proven = true;
+                    out.verification.fail_replayed_identical = true;
                 }
                 Ok(out)
             }
@@ -11761,5 +11984,507 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         assert_eq!(broken_suff.verdict, ProofVerdict::Inconclusive);
         assert_eq!(broken_suff.cause_kind, "verification_sufficiency_not_proven");
         assert!(!broken_suff.sufficiency_proven);
+    }
+
+    #[test]
+    fn f01_verify_schedule_proof_requires_both_pivot_sites_covered() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+
+        // Two matches at ONLY the first pivot site (`race.py:12` read) must not cover the second
+        // pivot site (`race.py:21` write).
+        let pivot = ProofPivot {
+            step: 3,
+            pass_tid: "T1".to_string(),
+            pass_loc: "race.py:21".to_string(),
+            pass_op: "write".to_string(),
+            fail_tid: "T0".to_string(),
+            fail_loc: "race.py:12".to_string(),
+            fail_op: "read".to_string(),
+        };
+        let flipped = FlippedOrder {
+            first_event: "T0 read shared_x".to_string(),
+            second_event: "T1 write shared_x".to_string(),
+            shared_resource: "shared_x".to_string(),
+        };
+        let only_first_site_events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(2, "T0", EventKind::MemRead, "read", "race.py:12", "shared_x"),
+            make_event(3, "T1", EventKind::MemRead, "read", "race.py:12", "shared_x"),
+        ];
+        let cov_partial = pivot_anchor_events(&only_first_site_events, &pivot, Some(&flipped));
+        assert_eq!(cov_partial.anchors.len(), 1);
+        assert_eq!(
+            cov_partial.uncovered_sites,
+            vec![("race.py:21".to_string(), "write".to_string())]
+        );
+
+        // Same op ("write") on both distinct sites, with only site 1 repeated twice -> still uncovered!
+        let same_op_pivot = ProofPivot {
+            step: 3,
+            pass_tid: "T1".to_string(),
+            pass_loc: "race.py:21".to_string(),
+            pass_op: "write".to_string(),
+            fail_tid: "T0".to_string(),
+            fail_loc: "race.py:12".to_string(),
+            fail_op: "write".to_string(),
+        };
+        let only_first_write = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(2, "T0", EventKind::MemWrite, "write", "race.py:12", "shared_x"),
+            make_event(3, "T1", EventKind::MemWrite, "write", "race.py:12", "shared_x"),
+        ];
+        let cov_same_op = pivot_anchor_events(&only_first_write, &same_op_pivot, Some(&flipped));
+        assert_eq!(cov_same_op.anchors.len(), 1);
+        assert_eq!(
+            cov_same_op.uncovered_sites,
+            vec![("race.py:21".to_string(), "write".to_string())]
+        );
+
+        // End-to-end verify_schedule_proof: fresh runs pass and hit `race.py:12` twice with a
+        // complete branch_points manifest, but never execute `race.py:21` -> INCONCLUSIVE, never FIXED.
+        struct FirstSiteOnlyAdapter;
+        impl WorkerAdapter for FirstSiteOnlyAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+events = [
+    {"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""},
+    {"step": 1, "t": 100, "tid": "T0", "kind": "THREAD_CREATE", "op": "thread.start", "loc": "race.py:5", "res": "T1", "detail": ""},
+    {"step": 2, "t": 200, "tid": "T0", "kind": "MEM_READ", "op": "read", "loc": "race.py:12", "res": "shared_x", "detail": ""},
+    {"step": 3, "t": 300, "tid": "T1", "kind": "MEM_READ", "op": "read", "loc": "race.py:12", "res": "shared_x", "detail": ""},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little") + bytes([0, 0, 0, 0, 1, 0])
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(data)
+with open(os.path.join(run_dir, "branch_points.json"), "w") as out:
+    json.dump({"schemaVersion": "rewind-branch-points/v1", "runId": cfg.get("runId"), "totalBranchPoints": 0, "truncated": False, "branchPoints": []}, out)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump({"status": "pass", "exitCode": 0, "steps": 3, "virtualTimeNs": 300}, out)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        let events = vec![make_event(0, "T0", EventKind::RunStart, "start", "", "")];
+        write_mock_run(&store, "f01_orig", RunStatus::Fail, 3, &events, None, Some(true));
+        let (rec, _) = store.read_run_record("f01_orig").unwrap();
+        let req = build_request_from_record(&rec, &ProveConfig::default());
+        store.delete_run("f01_orig").unwrap();
+
+        let mut proof = build_inconclusive_proof(
+            "single_schedule_switch",
+            "pivot".to_string(),
+            Some("f01_orig".to_string()),
+            Some(rec.target.clone()),
+            Some(7),
+            4,
+        )
+        .with_replay_metadata(&req, Some(&rec));
+        proof.verdict = ProofVerdict::ProvenCausal;
+        proof.pivot = Some(pivot);
+        proof.flipped_order = Some(flipped);
+        proof.fail_twin = Some(TwinRunSummary {
+            run_id: "f01_fail".to_string(),
+            event_hash: "sha256:gone".to_string(),
+            status: RunStatus::Fail,
+            steps: 4,
+            failure: Some(FailureInfo {
+                kind: "assertion".to_string(),
+                message: "lost update".to_string(),
+                step: Some(4),
+                thread: Some("T0".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+        });
+
+        let out = verify_proof(Some(&store), Some(&FirstSiteOnlyAdapter), &proof, None).unwrap();
+        assert_eq!(out.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(out.cause_kind, "not_reproduced");
+        assert!(
+            out.explanation.contains("race.py:21"),
+            "expected uncovered second pivot site in explanation: {}",
+            out.explanation
+        );
+    }
+
+    #[test]
+    fn f02_build_deterministic_persists_and_verifies_both_witness_orders() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let ord_a = s(&[":gen", ":use"]);
+        let ord_b = s(&[":use", ":gen"]);
+        let cfg = ProveBuildConfig {
+            project_dir: "/tmp/proj".to_string(),
+            tasks: ord_a.clone(),
+            ..Default::default()
+        };
+
+        let proof = prove_build_causation_with_eval(&ord_a, &ord_b, &cfg, |_| {
+            Ok(TaskOrderEval {
+                passed: false,
+                output_hashes: BTreeMap::new(),
+                excerpt: "Execution failed for task ':use'".to_string(),
+            })
+        })
+        .unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenDeterministic);
+        let ev = proof.build_evidence.as_ref().unwrap();
+        assert_eq!(ev.fail_order, ord_b);
+        assert_eq!(ev.second_fail_order, ord_a);
+
+        let json = serde_json::to_string(&proof).unwrap();
+        let reloaded: CausalProof = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            reloaded.build_evidence.as_ref().unwrap().second_fail_order,
+            ord_a
+        );
+
+        // Only fail_order passes while second_fail_order still fails -> NOT FIXED (INCONCLUSIVE).
+        let mut partial_fix = |order: &[String]| -> Result<TaskOrderEval> {
+            let pass = order == ord_b.as_slice();
+            Ok(TaskOrderEval {
+                passed: pass,
+                output_hashes: BTreeMap::new(),
+                excerpt: if pass {
+                    String::new()
+                } else {
+                    "Execution failed for task ':use'".to_string()
+                },
+            })
+        };
+        let partial = verify_proof(None, None, &reloaded, Some(&mut partial_fix)).unwrap();
+        assert_eq!(partial.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(partial.cause_kind, "verification_unexpected_failure");
+        assert_eq!(partial.probes_executed, 2);
+
+        // Both orders pass -> FIXED.
+        let mut both_pass = |_order: &[String]| -> Result<TaskOrderEval> {
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: BTreeMap::new(),
+                excerpt: String::new(),
+            })
+        };
+        let fixed = verify_proof(None, None, &reloaded, Some(&mut both_pass)).unwrap();
+        assert_eq!(fixed.verdict, ProofVerdict::Fixed);
+        assert_eq!(fixed.cause_kind, "fixed");
+        assert_eq!(fixed.probes_executed, 2);
+    }
+
+    #[test]
+    fn f03_adjacent_swap_checks_failure_identity_and_auto_all_failed_checks_distinct_orders() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let cfg = ProveBuildConfig {
+            project_dir: "/tmp/proj".to_string(),
+            tasks: s(&[":gen", ":use"]),
+            ..Default::default()
+        };
+
+        // Adjacent swap whose failing-order confirmations fail with DIFFERENT error messages must
+        // NOT certify ProvenBuildCausal.
+        let calls = std::cell::Cell::new(0usize);
+        let diff_replay = prove_build_causation_with_eval_and_verify(
+            &s(&[":gen", ":use"]),
+            &s(&[":use", ":gen"]),
+            &cfg,
+            |order| {
+                let ok = order == [":gen", ":use"];
+                Ok(TaskOrderEval {
+                    passed: ok,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if ok {
+                        String::new()
+                    } else {
+                        "missing output from :gen".to_string()
+                    },
+                })
+            },
+            |order| {
+                let n = calls.get();
+                calls.set(n + 1);
+                if order == [":gen", ":use"] {
+                    return Ok(TaskOrderEval {
+                        passed: true,
+                        output_hashes: BTreeMap::new(),
+                        excerpt: String::new(),
+                    });
+                }
+                Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if n % 2 == 0 {
+                        "Task :use FAILED: missing output".to_string()
+                    } else {
+                        "Connection timed out".to_string()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(diff_replay.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(diff_replay.cause_kind, "different_failures");
+
+        // Automatic all-failed discovery via mock gradlew with two distinct orders failing with
+        // DIFFERENT errors must NOT certify ProvenDeterministic.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempdir().unwrap();
+            let proj = dir.path();
+            let gradlew = proj.join("gradlew");
+            let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+order=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*) order="${arg#-Prewind.taskOrder=}" ;;
+  esac
+done
+if [ -z "$order" ]; then
+  order=":a,:b"
+fi
+mkdir -p build/reports/rewind
+printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
+if [[ "$order" == :a,* ]]; then
+  echo "Task :a FAILED: error alpha" >&2
+else
+  echo "Task :b FAILED: error beta" >&2
+fi
+exit 1
+"#;
+            fs::write(&gradlew, script).unwrap();
+            let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&gradlew, perms).unwrap();
+
+            let auto_cfg = ProveBuildConfig {
+                project_dir: proj.to_string_lossy().into_owned(),
+                tasks: s(&[":a", ":b"]),
+                check_seeds: 2,
+                ..Default::default()
+            };
+            let res = prove_build_causation(&auto_cfg).unwrap();
+            assert_eq!(res.verdict, ProofVerdict::Inconclusive);
+            assert_eq!(res.cause_kind, "different_failures");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f04_cc_fallback_on_one_twin_reevaluates_both_twins_under_fallback_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. End-to-end gradlew where failing order triggers CC fallback -> confirmation twins share CC=off.
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"f04\"\n").unwrap();
+        fs::write(proj.join("build.gradle.kts"), "// root\n").unwrap();
+        let log_path = proj.join("runs.log");
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+has_cc=0
+has_no_cc=0
+for arg in "$@"; do
+  case "$arg" in
+    --configuration-cache) has_cc=1 ;;
+    --no-configuration-cache) has_no_cc=1 ;;
+  esac
+done
+order=""
+if [ -f .rewind/active-task-order.bin ]; then
+  order=$(python3 -c '
+import struct
+with open(".rewind/active-task-order.bin", "rb") as f:
+    data = f.read()
+n = struct.unpack("<I", data[24:28])[0]
+pos = 28
+out = []
+for _ in range(n):
+    l = struct.unpack("<I", data[pos:pos+4])[0]
+    pos += 4
+    out.append(data[pos:pos+l].decode())
+    pos += l
+print(",".join(out))
+')
+fi
+echo "order=$order cc=$has_cc nocc=$has_no_cc" >> "{log}"
+mkdir -p build/reports/rewind
+printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
+if [ "$order" = ":use,:gen" ] && [ "$has_cc" -eq 1 ] && [ "$has_no_cc" -eq 0 ]; then
+  echo "Configuration cache problems found in this build." >&2
+  exit 1
+fi
+if [ "$order" = ":use,:gen" ]; then
+  echo "missing generated output" >&2
+  exit 1
+fi
+exit 0
+"#,
+            log = log_path.display()
+        );
+        let gradlew = proj.join("gradlew");
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let cfg = ProveBuildConfig {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: vec![":gen".to_string(), ":use".to_string()],
+            passing_order: Some(vec![":gen".to_string(), ":use".to_string()]),
+            failing_order: Some(vec![":use".to_string(), ":gen".to_string()]),
+            gradle_args: vec!["--configuration-cache".to_string()],
+            ..Default::default()
+        };
+        let proof = prove_build_causation(&cfg).unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenBuildCausal);
+        assert_eq!(
+            proof.build_evidence.as_ref().unwrap().configuration_cache_enabled,
+            Some(false)
+        );
+        let logged = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert!(lines.len() >= 4, "expected >= 4 runs: {logged}");
+        for line in &lines[lines.len() - 4..] {
+            assert!(
+                line.contains("cc=0 nocc=1"),
+                "confirmation twin must run under fallback CC-off mode: {line}\nfull log:\n{logged}"
+            );
+        }
+
+        // 2. Confirmation campaign where CC fallback happens midway through confirmation (`f1`)
+        // must re-evaluate BOTH passing and failing twins under the fallback mode (never mixing
+        // CC-on pass with CC-off fail).
+        let cc_mode = std::cell::Cell::new(Some(true));
+        let confirm_log: std::cell::RefCell<Vec<(Vec<String>, Option<bool>)>> = Default::default();
+        let confirm_calls = std::cell::Cell::new(0usize);
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let reeval_proof = prove_build_causation_with_eval_verify_and_cc(
+            &s(&[":gen", ":use"]),
+            &s(&[":use", ":gen"]),
+            &ProveBuildConfig {
+                project_dir: "/tmp/proj".to_string(),
+                tasks: s(&[":gen", ":use"]),
+                gradle_args: vec!["--configuration-cache".to_string()],
+                ..Default::default()
+            },
+            |order| {
+                let ok = order == [":gen", ":use"];
+                Ok(TaskOrderEval {
+                    passed: ok,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if ok {
+                        String::new()
+                    } else {
+                        "missing output".to_string()
+                    },
+                })
+            },
+            |order| {
+                let idx = confirm_calls.get();
+                confirm_calls.set(idx + 1);
+                if idx == 2 {
+                    // Simulate f1 triggering CC fallback during confirmation.
+                    cc_mode.set(Some(false));
+                }
+                let mode = cc_mode.get();
+                confirm_log.borrow_mut().push((order.to_vec(), mode));
+                // Under CC-off, the bug disappears so both orders pass!
+                let ok = mode == Some(false) || order == [":gen", ":use"];
+                Ok(TaskOrderEval {
+                    passed: ok,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if ok {
+                        String::new()
+                    } else {
+                        "missing output".to_string()
+                    },
+                })
+            },
+            &|| cc_mode.get(),
+        )
+        .unwrap();
+        assert_eq!(reeval_proof.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(reeval_proof.cause_kind, "non_deterministic_build");
+        let calls = confirm_log.into_inner();
+        assert_eq!(calls.len(), 8, "expected 4 initial + 4 re-evaluated calls: {calls:?}");
+        for (_, mode) in &calls[4..] {
+            assert_eq!(*mode, Some(false));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f05_verify_proof_preserves_input_proof_inside_cleaned_build_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"f05\"\n").unwrap();
+        fs::write(proj.join("build.gradle.kts"), "// root\n").unwrap();
+        let gradlew = proj.join("gradlew");
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+order=$(python3 -c '
+import struct
+with open(".rewind/active-task-order.bin", "rb") as f:
+    d = f.read()
+n = struct.unpack("<I", d[24:28])[0]
+p = 28
+out = []
+for _ in range(n):
+    l = struct.unpack("<I", d[p:p+4])[0]; p += 4
+    out.append(d[p:p+l].decode()); p += l
+print("\n".join(out))
+')
+mkdir -p build/reports/rewind
+printf '# rewind\n%s\n' "$order" > build/reports/rewind/task-order.txt
+printf 'deterministic-ok\n' > build/out.txt
+exit 0
+"#;
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let proof = make_build_causal_proof_with_outputs(
+            &proj.to_string_lossy(),
+            "build/out.txt",
+        );
+        let proof_path = proj.join("build/reports/rewind/proof.json");
+        proof.write_proof_file(&proof_path).unwrap();
+
+        let verified = verify_proof(None, None, &proof, None).unwrap();
+        assert_eq!(verified.verdict, ProofVerdict::Fixed);
+        assert!(
+            proof_path.is_file(),
+            "verify_proof must preserve and restore build/reports/rewind/proof.json"
+        );
+        let restored = CausalProof::read_proof_file(&proof_path).unwrap();
+        assert_eq!(restored, proof);
     }
 }

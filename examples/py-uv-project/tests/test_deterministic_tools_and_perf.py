@@ -387,7 +387,7 @@ def test_fasttrack_epoch_and_flat_list_vector_clocks(tmp_path: Path) -> None:
     guarded_entry = hb_sess.scheduler._race_accesses.get(("attr", hb_obj_id, "guarded"))
     assert guarded_entry is not None
 
-    # Part B: Concurrent read-only accesses promote read_slot to per-tid list with zero FP;
+    # Part B: Concurrent read-only accesses promote read_slot to per-actor dict with zero FP;
     # concurrent write+read detects diag.data_race cleanly.
     ro_box = _Box()
 
@@ -435,7 +435,9 @@ def test_fasttrack_epoch_and_flat_list_vector_clocks(tmp_path: Path) -> None:
     assert race_sess.scheduler is not None
     ro_obj_id = race_sess.scheduler._race_obj_ids[id(ro_box)]
     ro_entry = race_sess.scheduler._race_accesses[("attr", ro_obj_id, "shared_ro")]
-    assert isinstance(ro_entry[1], list)
+    assert isinstance(ro_entry[1], dict)
+    assert len(ro_entry[1]) == 2
+    assert all(isinstance(actor, tuple) and len(actor) == 2 for actor in ro_entry[1])
 
     race_events = _read_events(race_dir)
     data_races = [ev for ev in race_events if ev["op"] == "diag.data_race"]
@@ -1571,35 +1573,34 @@ def test_shared_op_per_offset_disable_speedup_and_race_detection(tmp_path: Path)
 
         # 2) Speedup & callback count measurement on tight_loop()
         _ = mod.tight_loop()  # warm-up
-        t0 = time.perf_counter()
+        t0 = _orig.orig_perf_counter()
         assert mod.tight_loop() == 4_999_950_000
-        baseline_sec = time.perf_counter() - t0
+        baseline_sec = _orig.orig_perf_counter() - t0
 
-        t0 = time.perf_counter()
-        shared_res = RewindSession(
-            run_dir=tmp_path / "bench-shared-op",
-            mode="run",
-            strategy="pct",
-            seed=0,
-            preempt_on="shared-op",
-            include_paths=[tmp_path],
-            project_root=tmp_path,
-        ).run(mod.tight_loop)
-        shared_op_sec = time.perf_counter() - t0
-        assert shared_res.status == "pass"
+        def _measure_tight_loop(preempt_on: str, run_dir: Path, iters: int = 3) -> float:
+            measured: list[float] = []
 
-        t0 = time.perf_counter()
-        instr_res = RewindSession(
-            run_dir=tmp_path / "bench-instruction",
-            mode="run",
-            strategy="pct",
-            seed=0,
-            preempt_on="instruction",
-            include_paths=[tmp_path],
-            project_root=tmp_path,
-        ).run(mod.tight_loop)
-        instruction_sec = time.perf_counter() - t0
-        assert instr_res.status == "pass"
+            def _bench() -> None:
+                start = _orig.orig_perf_counter()
+                for _ in range(iters):
+                    assert mod.tight_loop() == 4_999_950_000
+                measured.append(_orig.orig_perf_counter() - start)
+
+            res = RewindSession(
+                run_dir=run_dir,
+                mode="run",
+                strategy="pct",
+                seed=0,
+                preempt_on=preempt_on,
+                include_paths=[tmp_path],
+                project_root=tmp_path,
+            ).run(_bench)
+            assert res.status == "pass"
+            assert len(measured) == 1
+            return measured[0]
+
+        shared_op_sec = _measure_tight_loop("shared-op", tmp_path / "bench-shared-op")
+        instruction_sec = _measure_tight_loop("instruction", tmp_path / "bench-instruction")
 
         speedup = instruction_sec / shared_op_sec
         print(

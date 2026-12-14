@@ -49,6 +49,7 @@ static RewindTraceRingHeader *g_shm_ring = NULL;
 static uint32_t g_shm_slot_mask = 0;
 
 static _Atomic int g_trace_fd = -1;
+static atomic_flag g_trace_fd_lock = ATOMIC_FLAG_INIT;
 static _Atomic uint32_t g_trace_fd_writers = 0;
 static _Atomic uint64_t g_file_seq = 0;
 
@@ -260,11 +261,34 @@ static void rewind_unlock_init(void) {
     atomic_flag_clear_explicit(&g_init_lock, memory_order_release);
 }
 
+static void rewind_lock_trace_fd(void) {
+    uint32_t spins = 0u;
+    while (atomic_flag_test_and_set_explicit(&g_trace_fd_lock, memory_order_acquire)) {
+        spins++;
+        if ((spins & 63u) == 0u) {
+            int saved_errno = errno;
+            sched_yield();
+            errno = saved_errno;
+        }
+    }
+}
+
+static void rewind_unlock_trace_fd(void) {
+    atomic_flag_clear_explicit(&g_trace_fd_lock, memory_order_release);
+}
+
+static void rewind_cleanup_unlock_trace_fd(void *arg) {
+    (void)arg;
+    rewind_unlock_trace_fd();
+}
+
 static void rewind_atfork_prepare(void) {
     rewind_lock_init();
+    rewind_lock_trace_fd();
 }
 
 static void rewind_atfork_parent(void) {
+    rewind_unlock_trace_fd();
     rewind_unlock_init();
 }
 
@@ -282,6 +306,7 @@ static void rewind_atfork_child(void) {
         atomic_store_explicit(&g_file_seq, 0u, memory_order_relaxed);
         atomic_store_explicit(&g_init_state, 0, memory_order_release);
     }
+    rewind_unlock_trace_fd();
     rewind_unlock_init();
 }
 
@@ -415,8 +440,10 @@ static bool rewind_init_file(void) {
         return false;
     }
 
+    rewind_lock_trace_fd();
     int fd = rewind_raw_open(path_buf, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (fd < 0) {
+        rewind_unlock_trace_fd();
         return false;
     }
 
@@ -439,6 +466,7 @@ static bool rewind_init_file(void) {
     }
 
     atomic_store_explicit(&g_trace_fd, fd, memory_order_release);
+    rewind_unlock_trace_fd();
     return true;
 }
 
@@ -447,12 +475,19 @@ static void rewind_ensure_init(void) {
         return;
     }
 
+    int old_cancel_state = PTHREAD_CANCEL_ENABLE;
+    int cancel_rc = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
     pthread_once(&g_atfork_once, rewind_register_atfork);
     rewind_lock_init();
 
     if (atomic_load_explicit(&g_init_state, memory_order_relaxed) == 0) {
 #if defined(__linux__)
         (void)resolve_real_close();
+        (void)resolve_real_dup2();
+        (void)resolve_real_dup3();
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+        (void)resolve_real_close_range();
+#endif
 #endif
         if (!rewind_init_shm()) {
             (void)rewind_init_file();
@@ -461,6 +496,10 @@ static void rewind_ensure_init(void) {
     }
 
     rewind_unlock_init();
+    if (cancel_rc == 0) {
+        int unused_state = 0;
+        pthread_setcancelstate(old_cancel_state, &unused_state);
+    }
 }
 
 static inline void rewind_populate_slot(RewindTraceSlot *slot,
@@ -484,19 +523,34 @@ static inline void rewind_populate_slot(RewindTraceSlot *slot,
     atomic_store_explicit(&slot->flags, flags, pub_order);
 }
 
-static bool rewind_shm_acquire_slots(RewindTraceSlot *slots,
+static bool rewind_shm_acquire_slots(RewindTraceRingHeader *hdr,
+                                     RewindTraceSlot *slots,
                                      uint32_t mask,
                                      uint64_t base,
                                      size_t n_slots) {
+    uint64_t slot_count = (uint64_t)mask + 1u;
+    uint8_t prev_flags[REWIND_MAX_EVENT_SLOTS];
+
+    if (n_slots > REWIND_MAX_EVENT_SLOTS || n_slots > slot_count) {
+        return false;
+    }
+
+    uint64_t cur_head = atomic_load_explicit(&hdr->head, memory_order_seq_cst);
+    if ((cur_head - base) >= slot_count) {
+        return false;
+    }
+
     for (size_t i = 0; i < n_slots; i++) {
         RewindTraceSlot *slot = &slots[(base + (uint64_t)i) & (uint64_t)mask];
         bool acquired = false;
+        uint8_t saved_flags = 0u;
         for (uint32_t attempt = 0; attempt < 256u; attempt++) {
             uint8_t cur = atomic_load_explicit(&slot->flags, memory_order_relaxed);
             if ((cur & REWIND_TRACE_FLAG_IN_PROGRESS) == 0u) {
                 if (atomic_compare_exchange_strong_explicit(
                         &slot->flags, &cur, (uint8_t)REWIND_TRACE_FLAG_IN_PROGRESS,
-                        memory_order_acq_rel, memory_order_relaxed)) {
+                        memory_order_seq_cst, memory_order_relaxed)) {
+                    saved_flags = cur;
                     acquired = true;
                     break;
                 }
@@ -509,7 +563,22 @@ static bool rewind_shm_acquire_slots(RewindTraceSlot *slots,
             for (size_t j = 0; j < i; j++) {
                 RewindTraceSlot *prev =
                     &slots[(base + (uint64_t)j) & (uint64_t)mask];
-                atomic_store_explicit(&prev->flags, 0u, memory_order_release);
+                atomic_store_explicit(&prev->flags, prev_flags[j], memory_order_release);
+            }
+            return false;
+        }
+
+        prev_flags[i] = saved_flags;
+
+        cur_head = atomic_load_explicit(&hdr->head, memory_order_seq_cst);
+        bool stale_wrap = ((cur_head - base) >= slot_count);
+        bool newer_slot = ((saved_flags & REWIND_TRACE_FLAG_COMMITTED) != 0u &&
+                           slot->event_id > base);
+        if (stale_wrap || newer_slot) {
+            for (size_t j = 0; j <= i; j++) {
+                RewindTraceSlot *prev =
+                    &slots[(base + (uint64_t)j) & (uint64_t)mask];
+                atomic_store_explicit(&prev->flags, prev_flags[j], memory_order_release);
             }
             return false;
         }
@@ -552,9 +621,9 @@ static void rewind_trace_emit(uint8_t opcode, const char *path) {
         RewindTraceSlot *slots = (RewindTraceSlot *)(hdr + 1);
         uint32_t mask = g_shm_slot_mask;
         uint64_t base = atomic_fetch_add_explicit(&hdr->head, (uint64_t)n_slots,
-                                                  memory_order_acq_rel);
+                                                  memory_order_seq_cst);
 
-        if (!rewind_shm_acquire_slots(slots, mask, base, n_slots)) {
+        if (!rewind_shm_acquire_slots(hdr, slots, mask, base, n_slots)) {
             atomic_fetch_add_explicit(&hdr->dropped, 1u, memory_order_relaxed);
             return;
         }
@@ -578,6 +647,9 @@ static void rewind_trace_emit(uint8_t opcode, const char *path) {
     } else {
         int fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
         if (fd >= 0) {
+            int old_cancel_state = PTHREAD_CANCEL_ENABLE;
+            int cancel_rc =
+                pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
             atomic_fetch_add_explicit(&g_trace_fd_writers, 1u, memory_order_seq_cst);
             fd = atomic_load_explicit(&g_trace_fd, memory_order_seq_cst);
             if (fd >= 0) {
@@ -603,6 +675,10 @@ static void rewind_trace_emit(uint8_t opcode, const char *path) {
                 (void)nw;
             }
             atomic_fetch_sub_explicit(&g_trace_fd_writers, 1u, memory_order_release);
+            if (cancel_rc == 0) {
+                int unused_state = 0;
+                pthread_setcancelstate(old_cancel_state, &unused_state);
+            }
         }
     }
 }
@@ -720,15 +796,25 @@ static int rewind_renameat(int olddirfd, const char *oldpath,
 }
 
 static int rewind_close(int fd) {
+    int rc = -1;
+    rewind_lock_trace_fd();
+    pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
     rewind_invalidate_trace_fd_if_matches(fd);
-    return close(fd);
+    rc = close(fd);
+    pthread_cleanup_pop(1);
+    return rc;
 }
 
 static int rewind_dup2(int oldfd, int newfd) {
+    int rc = -1;
+    rewind_lock_trace_fd();
+    pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
     if (oldfd != newfd) {
         rewind_invalidate_trace_fd_if_matches(newfd);
     }
-    return dup2(oldfd, newfd);
+    rc = dup2(oldfd, newfd);
+    pthread_cleanup_pop(1);
+    return rc;
 }
 
 DYLD_INTERPOSE(rewind_open, open)
@@ -906,8 +992,13 @@ int close(int fd) {
         errno = ENOSYS;
         return -1;
     }
+    int rc = -1;
+    rewind_lock_trace_fd();
+    pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
     rewind_invalidate_trace_fd_if_matches(fd);
-    return real_fn(fd);
+    rc = real_fn(fd);
+    pthread_cleanup_pop(1);
+    return rc;
 }
 
 __attribute__((visibility("default")))
@@ -917,10 +1008,15 @@ int dup2(int oldfd, int newfd) {
         errno = ENOSYS;
         return -1;
     }
+    int rc = -1;
+    rewind_lock_trace_fd();
+    pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
     if (oldfd != newfd) {
         rewind_invalidate_trace_fd_if_matches(newfd);
     }
-    return real_fn(oldfd, newfd);
+    rc = real_fn(oldfd, newfd);
+    pthread_cleanup_pop(1);
+    return rc;
 }
 
 __attribute__((visibility("default")))
@@ -930,10 +1026,15 @@ int dup3(int oldfd, int newfd, int flags) {
         errno = ENOSYS;
         return -1;
     }
+    int rc = -1;
+    rewind_lock_trace_fd();
+    pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
     if (oldfd != newfd) {
         rewind_invalidate_trace_fd_if_matches(newfd);
     }
-    return real_fn(oldfd, newfd, flags);
+    rc = real_fn(oldfd, newfd, flags);
+    pthread_cleanup_pop(1);
+    return rc;
 }
 
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
@@ -944,8 +1045,13 @@ int close_range(unsigned int first, unsigned int last, int flags) {
         errno = ENOSYS;
         return -1;
     }
+    int rc = -1;
+    rewind_lock_trace_fd();
+    pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
     rewind_invalidate_trace_fd_if_in_range(first, last, flags);
-    return real_fn(first, last, flags);
+    rc = real_fn(first, last, flags);
+    pthread_cleanup_pop(1);
+    return rc;
 }
 #endif
 

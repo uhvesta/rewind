@@ -465,6 +465,7 @@ class ProcessWatchdog:
         "_parent_pids",
         "wall_timeout_s",
         "_explicit_stdin_sentinel",
+        "_is_control_fd",
         "_stdin_fd",
         "_owns_stdin_fd",
         "_initial_ppid",
@@ -496,6 +497,7 @@ class ProcessWatchdog:
         )
         stdin_fd: int | None = None
         self._owns_stdin_fd = False
+        self._is_control_fd: bool = bool(control_fd is not None and control_fd >= 0)
         if control_fd is not None and control_fd >= 0:
             stdin_fd = control_fd
             self._owns_stdin_fd = True
@@ -562,6 +564,14 @@ class ProcessWatchdog:
                 # The descriptor was closed behind our back; its number may be reused, so never touch it again.
                 self._stdin_fd = None
                 self._owns_stdin_fd = False
+                return False
+            if (
+                not self._explicit_stdin_sentinel
+                and not self._is_control_fd
+                and (mask & _orig._select.POLLIN)
+            ):
+                # Non-sentinel shell/input pipe with real bytes: stop watching stdin instead of killing on EOF.
+                self._close_stdin_fd()
                 return False
             if mask & _orig._select.POLLHUP:
                 return True
@@ -706,7 +716,15 @@ class LockState:
     preactivated_fallback_count: int = 0
 
 
-_NON_VALIDATED_PREFIX_OPS = frozenset({"pytest.item", "step_cost.timing_margin", "replay.reseed"})
+_NON_VALIDATED_PREFIX_OPS = frozenset(
+    {
+        "pytest.item",
+        "step_cost.timing_margin",
+        "replay.reseed",
+        "subprocess.leaked",
+        "subprocess.orphan",
+    }
+)
 
 
 def _is_canonical_prefix_event(kind: str, op: str) -> bool:
@@ -743,6 +761,12 @@ class _ReplayPrefixValidator:
         self._expected = expected
         self._idx = 0
         self.mismatch: tuple[int, str, str] | None = None
+
+    def peek_next_is(self, step: int, kind: str, op: str) -> bool:
+        if self.mismatch is not None or self._idx >= len(self._expected):
+            return False
+        e_step, _e_tid, e_kind, e_op, _e_loc, _e_res = self._expected[self._idx]
+        return e_step == step and e_kind == kind and e_op == op
 
     def check(self, step: int, tid: str, kind: str, op: str, loc: str, res: str) -> None:
         if not _is_canonical_prefix_event(kind, op):
@@ -790,8 +814,11 @@ class ConditionState:
 class EventState:
     res_id: str
     flag: bool = False
+    generation: int = 0
     waiters: deque[int] = field(default_factory=deque)
     set_vc: list[int] = field(default_factory=list)
+    notified_generations: dict[int, int] = field(default_factory=dict)
+    wakeup_vcs: dict[int, list[int]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -1199,6 +1226,7 @@ class RewindScheduler:
         self.virtual_time_ns: int = 0
         self._clock_read_offset_ns: int = 0
         self._consecutive_time_polls: int = 0
+        self._time_poll_advances: int = 0
         self._time_poll_quantum_ns: int = self._TIME_POLL_BASE_QUANTUM_NS
         self.base_wall_epoch_ns: int = resolve_base_wall_epoch_ns(self.clock_epoch_preset)
         self._wall_clock_skew_ns: int = 0
@@ -1246,12 +1274,14 @@ class RewindScheduler:
 
         self._in_turbo_prefix: bool = self._is_in_turbo_prefix_locked()
         self._turbo_parent_events: list[tuple[int, int, str, str, str, str, str, str]] = []
+        self._turbo_parent_raw: list[bytes | None] = []
         self._turbo_parent_idx: int = 0
         self._has_turbo_parent_events: bool = False
         self._turbo_diverge_step: int | None = None
         self._turbo_emitted_diag: set[tuple[int, str, str, str]] = set()
         self._turbo_replayed_diag_res: set[tuple[str, str]] = set()
         self._prefix_validator: _ReplayPrefixValidator | None = None
+        self._parent_selector_yield_steps: set[int] = set()
         self._replay_reseed_points: dict[int, int] = {}
         self._applied_reseed_steps: set[int] = set()
         self._recorded_reseed_points: list[tuple[int, int]] = []
@@ -1270,11 +1300,16 @@ class RewindScheduler:
                         eff_parent_events = cand
 
             parsed_parent_events: list[tuple[int, int, str, str, str, str, str, str]] = []
+            parsed_parent_raw: list[bytes | None] = []
             loaded_parent_events = False
+            collect_turbo_raw = self._in_turbo_prefix
+            canonical_jsonl: bool | None = None
+            turbo_until = self.turbo_prefix_until_step
             if eff_parent_events is not None or parent_events_text is not None:
                 try:
                     json_loads = json.loads
                     append_ev = parsed_parent_events.append
+                    append_raw = parsed_parent_raw.append
                     with _orig.suspend_blockbuster():
                         with (
                             io.StringIO(parent_events_text)
@@ -1286,21 +1321,52 @@ class RewindScheduler:
                                 if not line:
                                     continue
                                 rec = json_loads(line)
-                                append_ev(
-                                    (
-                                        int(rec["step"]),
-                                        int(rec.get("t", 0)),
-                                        str(rec.get("tid", "")),
-                                        str(rec.get("kind", "")),
-                                        str(rec.get("op", "")),
-                                        str(rec.get("loc", "")),
-                                        str(rec.get("res", "")),
-                                        str(rec.get("detail", "")),
-                                    )
+                                ev_tuple = (
+                                    int(rec["step"]),
+                                    int(rec.get("t", 0)),
+                                    str(rec.get("tid", "")),
+                                    str(rec.get("kind", "")),
+                                    str(rec.get("op", "")),
+                                    str(rec.get("loc", "")),
+                                    str(rec.get("res", "")),
+                                    str(rec.get("detail", "")),
                                 )
+                                append_ev(ev_tuple)
+                                if collect_turbo_raw:
+                                    raw_b: bytes | None = None
+                                    if ev_tuple[0] <= turbo_until and not ev_tuple[4].startswith("fs."):
+                                        if canonical_jsonl is None:
+                                            canonical_jsonl = (
+                                                line
+                                                == json.dumps(
+                                                    {
+                                                        "step": ev_tuple[0],
+                                                        "t": ev_tuple[1],
+                                                        "tid": ev_tuple[2],
+                                                        "kind": ev_tuple[3],
+                                                        "op": ev_tuple[4],
+                                                        "loc": ev_tuple[5],
+                                                        "res": ev_tuple[6],
+                                                        "detail": ev_tuple[7],
+                                                    },
+                                                    separators=(",", ":"),
+                                                    ensure_ascii=False,
+                                                )
+                                            )
+                                        if (
+                                            canonical_jsonl
+                                            and line.startswith('{"step":')
+                                            and '": "' not in line
+                                            and '", "' not in line
+                                            and "\\u" not in line
+                                            and ',"detail":' in line
+                                        ):
+                                            raw_b = (line + "\n").encode("utf-8")
+                                    append_raw(raw_b)
                     loaded_parent_events = True
                 except Exception:
                     parsed_parent_events.clear()
+                    parsed_parent_raw.clear()
                     loaded_parent_events = False
 
             for ev_step, _t, _tid, _kind, op, _loc, res, detail in parsed_parent_events:
@@ -1343,6 +1409,11 @@ class RewindScheduler:
                 self._replay_reseed_points[self.replay_reseed_after_step] = reseed_seed
 
             if self._in_prefix and loaded_parent_events:
+                self._parent_selector_yield_steps = {
+                    ev_step
+                    for ev_step, _t, _tid, kind, op, _loc, _res, _detail in parsed_parent_events
+                    if kind == "STEP" and op == "selector.yield"
+                }
                 end_step: int | None = None
                 if self.mode == "replay":
                     end_step = (self.forced_step - 1) if self.forced_step is not None else 10**18
@@ -1356,13 +1427,19 @@ class RewindScheduler:
                     self._prefix_validator = _ReplayPrefixValidator(
                         parsed_parent_events,
                         end_step=end_step,
-                        stop_after_end_decision=(self.mode == "fork"),
+                        stop_after_end_decision=(
+                            self.mode == "fork" and end_step == self.fork_from_step
+                        ),
                     )
 
             if self._in_turbo_prefix and parsed_parent_events:
-                turbo_until = self.turbo_prefix_until_step
                 self._turbo_parent_events = [
                     rec for rec in parsed_parent_events if rec[0] <= turbo_until
+                ]
+                self._turbo_parent_raw = [
+                    raw
+                    for rec, raw in zip(parsed_parent_events, parsed_parent_raw)
+                    if rec[0] <= turbo_until
                 ]
                 if self._turbo_parent_events:
                     self._has_turbo_parent_events = True
@@ -1708,6 +1785,7 @@ class RewindScheduler:
             )
             return loc
 
+        matched_raw_bytes: bytes | None = None
         if self._has_turbo_parent_events and self._turbo_parent_idx < len(self._turbo_parent_events):
             events = self._turbo_parent_events
             idx = self._turbo_parent_idx
@@ -1715,6 +1793,14 @@ class RewindScheduler:
             if fast_rec[0] == step and fast_rec[2] == tid and fast_rec[3] == kind and fast_rec[4] == op:
                 if not loc:
                     loc = fast_rec[5]
+                if (
+                    fast_rec[1] == t
+                    and fast_rec[5] == loc
+                    and fast_rec[6] == res
+                    and fast_rec[7] == detail
+                    and idx < len(self._turbo_parent_raw)
+                ):
+                    matched_raw_bytes = self._turbo_parent_raw[idx]
                 self._turbo_parent_idx = idx + 1
             else:
                 self._flush_turbo_diag_before_locked(step - 1, stop_at_step=step)
@@ -1730,6 +1816,14 @@ class RewindScheduler:
                             self._emit_turbo_diag_record_locked(drec)
                         if not loc:
                             loc = p_loc
+                        if (
+                            _p_t == t
+                            and p_loc == loc
+                            and _p_res == res
+                            and _p_detail == detail
+                            and scan < len(self._turbo_parent_raw)
+                        ):
+                            matched_raw_bytes = self._turbo_parent_raw[scan]
                         idx = scan + 1
                         break
                     if p_op.startswith("diag."):
@@ -1745,16 +1839,19 @@ class RewindScheduler:
                 self._prefix_validator.check(step, tid, kind, op, loc, res)
             except Exception:
                 pass
-        self.event_writer.emit(
-            step=step,
-            t=t,
-            tid=tid,
-            kind=kind,
-            op=op,
-            loc=loc,
-            res=res,
-            detail=detail,
-        )
+        if matched_raw_bytes is not None:
+            self.event_writer.emit_preformatted_line(matched_raw_bytes)
+        else:
+            self.event_writer.emit(
+                step=step,
+                t=t,
+                tid=tid,
+                kind=kind,
+                op=op,
+                loc=loc,
+                res=res,
+                detail=detail,
+            )
         return loc
 
     @staticmethod
@@ -1952,6 +2049,7 @@ class RewindScheduler:
             self._in_prefix = False
             self._in_turbo_prefix = False
             self._turbo_parent_events.clear()
+            self._turbo_parent_raw.clear()
             self._has_turbo_parent_events = False
             self._turbo_parent_idx = 0
             self._counterfactual_diverged = False
@@ -2576,8 +2674,10 @@ class RewindScheduler:
             self._race_accesses.clear()
             self._cta_state.clear()
         self._parent_decisions.clear()
+        self._parent_selector_yield_steps.clear()
         self._prefix_validator = None
         self._turbo_parent_events.clear()
+        self._turbo_parent_raw.clear()
         self._turbo_emitted_diag.clear()
         self._turbo_replayed_diag_res.clear()
         self._caller_loc_cache.clear()
@@ -3350,6 +3450,28 @@ class RewindScheduler:
                 for t in self._threads.values()
             )
 
+    def is_next_prefix_selector_yield(self) -> bool:
+        """Return True when replay/fork prefix expects a canonical selector.yield next."""
+        with self._sched_lock:
+            if not self._in_prefix or self._counterfactual_diverged:
+                return False
+            next_step = self.current_step + 1
+            if self.forced_step is not None and next_step > self.forced_step:
+                return False
+            if self.mode == "fork" and self.fork_from_step is not None and next_step > self.fork_from_step:
+                return False
+            idx = self.current_step
+            if idx < 0 or idx >= len(self._parent_decisions):
+                return False
+            if self._parent_decisions[idx].decision_kind != DECISION_YIELD:
+                return False
+            pv = self._prefix_validator
+            if pv is not None:
+                if next_step <= pv.end_step:
+                    return pv.peek_next_is(next_step, "STEP", "selector.yield")
+                return next_step in self._parent_selector_yield_steps
+            return True
+
     def pick_asyncio_ready_index(self, ready_len: int, loc: str = "") -> int:
         """Deterministically choose and record the next asyncio ready-queue index."""
         if ready_len <= 1 or self._should_bypass_sync():
@@ -3532,6 +3654,7 @@ class RewindScheduler:
     ASYNCIO_SPIN_TURNS = 64
     ASYNCIO_SPIN_QUANTUM_NS = 1_000_000
     _TIME_POLL_THRESHOLD = 64
+    _TIME_POLL_LINEAR_ADVANCES = 64
     _TIME_POLL_BASE_QUANTUM_NS = 1_000_000
     _TIME_POLL_MAX_QUANTUM_NS = 1_000_000_000
     # Program clock reads (time.monotonic/perf_counter/time, loop.time); a read during a
@@ -3540,6 +3663,7 @@ class RewindScheduler:
 
     def _reset_time_polls_locked(self) -> None:
         self._consecutive_time_polls = 0
+        self._time_poll_advances = 0
         self._time_poll_quantum_ns = self._TIME_POLL_BASE_QUANTUM_NS
 
     def _earliest_pending_timer_ns_locked(self) -> int | None:
@@ -3582,8 +3706,13 @@ class RewindScheduler:
             delta = max(1, min(earliest - now, quantum))
         else:
             delta = quantum
-        # Grow quantum geometrically while polling continues without progress (cap at 1 s)
-        self._time_poll_quantum_ns = min(quantum * 2, self._TIME_POLL_MAX_QUANTUM_NS)
+        # Keep 1 ms resolution for short (< 64 ms) polling loops; after 64 consecutive
+        # poll advances without progress, grow quantum geometrically (cap at 1 s).
+        self._time_poll_advances += 1
+        if self._time_poll_advances >= self._TIME_POLL_LINEAR_ADVANCES:
+            self._time_poll_quantum_ns = min(quantum * 2, self._TIME_POLL_MAX_QUANTUM_NS)
+        else:
+            self._time_poll_quantum_ns = self._TIME_POLL_BASE_QUANTUM_NS
         self._advance_clock_locked(delta)
         self._clock_jumped = True
         if (
@@ -3596,6 +3725,7 @@ class RewindScheduler:
                 self._abort_virtual_timeout_locked(self.current_step, caller, caller.loc)
         woken_sleep, woken_timed = self._wake_expired_timers_locked()
         if woken_sleep or woken_timed:
+            self._time_poll_advances = 0
             self._time_poll_quantum_ns = self._TIME_POLL_BASE_QUANTUM_NS
 
     def earliest_thread_deadline_ns_locked(self) -> int | None:
@@ -4170,7 +4300,7 @@ class RewindScheduler:
                     caller = self.get_managed_thread()
                     tid_name = caller.name if caller is not None else "T0"
                     eff_loc = fin_loc or loc or (caller.loc if caller is not None else "")
-                    self.event_writer.emit(
+                    self._emit_event_locked(
                         step=self.current_step,
                         t=self.virtual_time_ns,
                         tid=tid_name,
@@ -4400,7 +4530,7 @@ class RewindScheduler:
             caller = self.get_managed_thread()
             tid_name = caller.name if caller is not None else "T0"
             eff_loc = loc or (caller.loc if caller is not None else "")
-            self.event_writer.emit(
+            self._emit_event_locked(
                 step=self.current_step,
                 t=self.virtual_time_ns,
                 tid=tid_name,
@@ -5423,7 +5553,7 @@ class RewindScheduler:
                 tid_name = caller.name if caller is not None else "T0"
                 eff_loc = loc or (caller.loc if caller is not None else "")
                 coro_name = self._asyncio_coro_name(chosen_task)
-                self.event_writer.emit(
+                self._emit_event_locked(
                     step=self.current_step,
                     t=self.virtual_time_ns,
                     tid=tid_name,
@@ -7761,12 +7891,15 @@ class RewindScheduler:
             caller = self._require_caller_locked()
             est = self._get_event_state(event_obj)
             est.flag = True
+            est.generation += 1
             sync_fn = getattr(event_obj, "_sync_flag", None)
             if sync_fn is not None:
                 sync_fn(True)
-            if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
+            track_vc = (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix
+            if track_vc:
                 self._merge_vc(est.set_vc, caller.vc)
                 self._vc_inc(caller.vc, caller.tid)
+            snap_vc = list(est.set_vc) if track_vc and est.set_vc else []
             woken_tids: list[int] = []
             while est.waiters:
                 wtid = est.waiters.popleft()
@@ -7775,6 +7908,9 @@ class RewindScheduler:
                     w.state = "runnable"
                     w.blocked_res = ""
                     w.deadline_ns = None
+                    est.notified_generations[wtid] = est.generation
+                    if snap_vc:
+                        est.wakeup_vcs[wtid] = list(snap_vc)
                     woken_tids.append(wtid)
             eff_loc = self._turbo_eff_loc_locked(loc, caller.loc)
             eff_loc = self._emit_event_locked(
@@ -7844,8 +7980,11 @@ class RewindScheduler:
             caller = self._require_caller_locked()
             est = self._get_event_state(event_obj)
             eff_loc = self._turbo_eff_loc_locked(loc, caller.loc)
+            track_vc = (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix
             if est.flag:
-                if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix and est.set_vc:
+                est.notified_generations.pop(caller.tid, None)
+                est.wakeup_vcs.pop(caller.tid, None)
+                if track_vc and est.set_vc:
                     self._merge_vc(caller.vc, est.set_vc)
                 return True
             if (
@@ -7863,11 +8002,23 @@ class RewindScheduler:
                     res=est.res_id,
                 )
                 return False
+            est.notified_generations.pop(caller.tid, None)
+            est.wakeup_vcs.pop(caller.tid, None)
             deadline_ns = self._deadline_ns(timeout)
+            wait_gen = est.generation
             while not est.flag:
+                notified_gen = est.notified_generations.get(caller.tid)
+                if notified_gen is not None and notified_gen > wait_gen:
+                    est.notified_generations.pop(caller.tid, None)
+                    grant_vc = est.wakeup_vcs.pop(caller.tid, None)
+                    if track_vc and grant_vc:
+                        self._merge_vc(caller.vc, grant_vc)
+                    return True
                 if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
                     if caller.tid in est.waiters:
                         est.waiters.remove(caller.tid)
+                    est.notified_generations.pop(caller.tid, None)
+                    est.wakeup_vcs.pop(caller.tid, None)
                     return False
                 caller.state = "blocked"
                 caller.blocked_res = est.res_id
@@ -7896,11 +8047,24 @@ class RewindScheduler:
                     caller.timed_out = False
                     if caller.tid in est.waiters:
                         est.waiters.remove(caller.tid)
-                    if est.flag and (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix and est.set_vc:
-                        self._merge_vc(caller.vc, est.set_vc)
-                    return est.flag
-            if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix and est.set_vc:
-                self._merge_vc(caller.vc, est.set_vc)
+                    notified_gen = est.notified_generations.pop(caller.tid, None)
+                    grant_vc = est.wakeup_vcs.pop(caller.tid, None)
+                    if notified_gen is not None and notified_gen > wait_gen:
+                        if track_vc and grant_vc:
+                            self._merge_vc(caller.vc, grant_vc)
+                        return True
+                    if est.flag:
+                        if track_vc and est.set_vc:
+                            self._merge_vc(caller.vc, est.set_vc)
+                        return True
+                    return False
+            est.notified_generations.pop(caller.tid, None)
+            grant_vc = est.wakeup_vcs.pop(caller.tid, None)
+            if track_vc:
+                if grant_vc:
+                    self._merge_vc(caller.vc, grant_vc)
+                if est.set_vc:
+                    self._merge_vc(caller.vc, est.set_vc)
             return True
 
     def sem_acquire(
@@ -8551,6 +8715,7 @@ class RewindScheduler:
         self._in_prefix = False
         self._in_turbo_prefix = False
         self._turbo_parent_events.clear()
+        self._turbo_parent_raw.clear()
         self._has_turbo_parent_events = False
         self._turbo_parent_idx = 0
         self._counterfactual_diverged = False
@@ -8656,7 +8821,8 @@ class RewindScheduler:
             if self.first_concurrent_step is None:
                 self.first_concurrent_step = step
             self.last_concurrent_step = step
-        self._in_turbo_prefix = self._is_in_turbo_prefix_locked()
+        if self._in_turbo_prefix:
+            self._in_turbo_prefix = self._is_in_turbo_prefix_locked()
         turbo_prefix = self._in_turbo_prefix
 
         if not self._pct_initialized and not self._replay_tiebreak:
@@ -9324,6 +9490,13 @@ class RewindScheduler:
                 active_t.consecutive_sync_steps = 0
 
         return max(runnable, key=lambda t: (t.prio, -t.tid))
+
+    def report_divergence(self, expected: str, actual: str) -> None:
+        """Abort the active run with a schedule/wire divergence error."""
+        with self._sched_lock:
+            if self._finished:
+                return
+            self._abort_divergence_locked(self.current_step, expected, actual)
 
     def _abort_divergence_locked(self, step: int, expected: str, actual: str) -> None:
         self._in_turbo_prefix = False

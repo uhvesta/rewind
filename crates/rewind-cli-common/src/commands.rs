@@ -2771,15 +2771,21 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new() -> Self {
-            let p = std::env::temp_dir().join(format!(
-                "rewind_cli_common_test_{}_{}",
+            static NEXT_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = std::env::temp_dir();
+            std::fs::create_dir_all(&root).unwrap();
+            let p = root.join(format!(
+                "rewind_cli_common_test_{}_{}_{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                seq
             ));
-            std::fs::create_dir_all(&p).unwrap();
+            std::fs::create_dir(&p).unwrap();
             Self(p)
         }
         fn path(&self) -> &Path {
@@ -3352,16 +3358,8 @@ EOF
             }
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "rewind_fork_conflict_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = RunStore::new(dir.join("runs"));
+        let dir = TempDir::new();
+        let store = RunStore::new(dir.path().join("runs"));
         for (idx, parent_strategy) in [
             StrategyKind::Conflict,
             StrategyKind::Starve,
@@ -3456,7 +3454,6 @@ EOF
             .unwrap();
             assert_eq!(outcome.run.strategy, parent_strategy);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5244,16 +5241,8 @@ EOF
             }
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "rewind_fork_turbo_snapshot_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = RunStore::new(dir.join("runs"));
+        let dir = TempDir::new();
+        let store = RunStore::new(dir.path().join("runs"));
         let (parent_id, parent_dir) = store.allocate_run_dir("parent01").unwrap();
         let parent = RunRecord {
             format_version: 1,
@@ -5370,8 +5359,6 @@ EOF
         )
         .unwrap();
         assert!(below_cfg.get("turboPrefixUntilStep").is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn build_synthetic_test_class(include_flaky_patterns: bool) -> Vec<u8> {

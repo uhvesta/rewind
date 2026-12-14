@@ -232,4 +232,183 @@ class RewindNestedBuildForwardingTest {
             RewindJson.asString(report["harness_error"])
         )
     }
+
+    @Test
+    fun `parseTaskOrderReport parses taskOrderEnforced and violation headers and classifies unenforced runs separately`(@TempDir tempDir: File) {
+        val unenforcedFile = File(tempDir, "unenforced.txt").apply {
+            writeText(
+                """
+                # rewind task order seed=11
+                # rewind seedOrderNotEnforced=no_planned_tasks_registered
+                # rewind taskOrderEnforced=false
+                # rewind orderViolations=1
+                # rewind orderViolation=:subA:work: seeded task order (seed=11) could not be enforced
+                :subA:work	Executed
+                :subB:work	Executed
+                """.trimIndent() + "\n"
+            )
+        }
+        val parsedUnenforced = RewindCheckBuildTask.parseTaskOrderReport(unenforcedFile)
+        assertEquals(listOf(":subA:work", ":subB:work"), parsedUnenforced.taskOrder)
+        assertFalse(parsedUnenforced.orderEnforced)
+        assertEquals("no_planned_tasks_registered", parsedUnenforced.seedOrderNotEnforcedReason)
+        assertEquals(
+            listOf(":subA:work: seeded task order (seed=11) could not be enforced"),
+            parsedUnenforced.orderViolations
+        )
+
+        val violationOnlyFile = File(tempDir, "violation-only.txt").apply {
+            writeText(
+                """
+                # rewind task order seed=12
+                # rewind orderViolation=:subB:work: idle_frontier_release
+                :subB:work	Executed
+                """.trimIndent() + "\n"
+            )
+        }
+        val parsedViolationOnly = RewindCheckBuildTask.parseTaskOrderReport(violationOnlyFile)
+        assertFalse(parsedViolationOnly.orderEnforced)
+        assertEquals(listOf(":subB:work: idle_frontier_release"), parsedViolationOnly.orderViolations)
+
+        val enforcedFile = File(tempDir, "enforced.txt").apply {
+            writeText(
+                """
+                # rewind task order seed=13
+                # rewind taskOrderEnforced=true
+                :subA:work	Executed
+                """.trimIndent() + "\n"
+            )
+        }
+        val parsedEnforced = RewindCheckBuildTask.parseTaskOrderReport(enforcedFile)
+        assertTrue(parsedEnforced.orderEnforced)
+        assertEquals(listOf(":subA:work"), parsedEnforced.taskOrder)
+
+        val runs = listOf(
+            RewindCheckBuildTask.SeedRun(0L, true, 0, listOf(":a", ":b"), null, orderEnforced = true),
+            RewindCheckBuildTask.SeedRun(
+                1L,
+                true,
+                0,
+                listOf(":a", ":b"),
+                null,
+                orderEnforced = false,
+                orderViolations = listOf(":a: no_planned_tasks_registered"),
+                seedOrderNotEnforcedReason = "no_planned_tasks_registered"
+            ),
+            RewindCheckBuildTask.SeedRun(2L, false, 1, listOf(":b"), "boom", orderEnforced = false)
+        )
+        val project = org.gradle.testfixtures.ProjectBuilder.builder().withProjectDir(tempDir).build()
+        val task = project.tasks.register("checkBuildUnit", RewindCheckBuildTask::class.java).get()
+        val json = RewindJson.asObject(
+            RewindJson.parse(
+                task.formatFlakinessJson(
+                    buildTasks = listOf(":a", ":b"),
+                    baseSeed = 0L,
+                    runs = runs,
+                    flaky = true,
+                    conflictingPairs = emptyList()
+                )
+            )
+        )
+        assertEquals(3, RewindJson.asInt(json["seeds_run"]))
+        assertEquals(1, RewindJson.asInt(json["passed"]))
+        assertEquals(1, RewindJson.asInt(json["unenforced"]))
+        assertEquals(1, RewindJson.asInt(json["failed"]))
+        assertEquals(listOf(1L), RewindJson.asArray(json["unenforced_seeds"]).map { (it as Number).toLong() })
+
+        val jsonRuns = RewindJson.asArray(json["runs"]).map { RewindJson.asObject(it) }
+        assertEquals("passed", RewindJson.asString(jsonRuns[0]["classification"]))
+        assertTrue(RewindJson.asBoolean(jsonRuns[0]["passed"]))
+        assertEquals("unenforced", RewindJson.asString(jsonRuns[1]["classification"]))
+        assertFalse(RewindJson.asBoolean(jsonRuns[1]["passed"]))
+        assertTrue(RewindJson.asBoolean(jsonRuns[1]["build_passed"]))
+        assertFalse(RewindJson.asBoolean(jsonRuns[1]["order_enforced"]))
+        assertEquals("failed", RewindJson.asString(jsonRuns[2]["classification"]))
+
+        // RewindHermeticityAuditor must also separate unenforcedSeeds and avoid reporting clean
+        val hermJson = RewindJson.asObject(
+            RewindJson.parse(
+                RewindHermeticityAuditor.buildHermeticityReportJson(
+                    mode = "audit_build",
+                    buildTasks = listOf(":a"),
+                    seeds = 2,
+                    baseSeed = 0L,
+                    taskOverlaps = emptyList(),
+                    undeclaredOutputs = emptyList(),
+                    cachePoisoningRisks = emptyList(),
+                    cacheAudit = RewindHermeticityAuditor.emptyCacheAudit(),
+                    nonReproducibleArtifacts = emptyList(),
+                    orderDependentFailures = RewindHermeticityAuditor.OrderDependentSummary(
+                        passedSeeds = emptyList(),
+                        failedSeeds = emptyList(),
+                        flaky = false,
+                        conflictingTaskPairs = emptyList(),
+                        runs = listOf(
+                            RewindHermeticityAuditor.OrderRunRecord(
+                                seed = 0L,
+                                passed = false,
+                                exitCode = 0,
+                                errorSummary = null,
+                                orderEnforced = false,
+                                buildPassed = true,
+                                orderViolations = listOf(":a: not enforced"),
+                                seedOrderNotEnforcedReason = "no_planned_tasks_registered"
+                            )
+                        ),
+                        unenforcedSeeds = listOf(0L)
+                    )
+                )
+            )
+        )
+        assertEquals("inconclusive", RewindJson.asString(hermJson["status"]))
+        val orderDep = RewindJson.asObject(hermJson["orderDependentFailures"])
+        assertEquals(emptyList<Any?>(), RewindJson.asArray(orderDep["passedSeeds"]))
+        assertEquals(listOf(0L), RewindJson.asArray(orderDep["unenforcedSeeds"]).map { (it as Number).toLong() })
+    }
+
+    @Test
+    fun `rewindCheckBuild classifies unenforced taskOrderEnforced=false runs separately from passing runs`(@TempDir projectDir: File) {
+        writeProject(
+            projectDir,
+            """
+            mkdir -p build/reports/rewind
+            cat > build/reports/rewind/task-order.txt << 'EOF'
+            # rewind task order seed=0
+            # rewind seedOrderNotEnforced=no_planned_tasks_registered
+            # rewind taskOrderEnforced=false
+            # rewind orderViolations=1
+            # rewind orderViolation=:genConfig: seeded task order could not be enforced
+            :genConfig	Executed
+            EOF
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("rewindCheckBuild", "-Prewind.buildTasks=genConfig", "-Prewind.seeds=2")
+            .build()
+
+        assertTrue(result.output.contains("passed=0/2, unenforced=2/2, failed=0/2"), result.output)
+        assertTrue(result.output.contains("reporting status=inconclusive"), result.output)
+
+        val reportFile = File(projectDir, "build/reports/rewind/build-flakiness.json")
+        assertTrue(reportFile.isFile, result.output)
+        val report = RewindJson.asObject(RewindJson.parse(reportFile.readText()))
+        assertEquals("inconclusive", RewindJson.asString(report["status"]), reportFile.readText())
+        assertEquals(0, RewindJson.asInt(report["passed"]), reportFile.readText())
+        assertEquals(2, RewindJson.asInt(report["unenforced"]), reportFile.readText())
+        assertEquals(0, RewindJson.asInt(report["failed"]), reportFile.readText())
+        assertEquals(listOf(0L, 1L), RewindJson.asArray(report["unenforced_seeds"]).map { (it as Number).toLong() })
+
+        val runs = RewindJson.asArray(report["runs"]).map { RewindJson.asObject(it) }
+        assertEquals(2, runs.size)
+        for (r in runs) {
+            assertFalse(RewindJson.asBoolean(r["passed"]), reportFile.readText())
+            assertTrue(RewindJson.asBoolean(r["build_passed"]), reportFile.readText())
+            assertFalse(RewindJson.asBoolean(r["order_enforced"]), reportFile.readText())
+            assertEquals("unenforced", RewindJson.asString(r["classification"]), reportFile.readText())
+            assertEquals("no_planned_tasks_registered", RewindJson.asString(r["seed_order_not_enforced"]), reportFile.readText())
+        }
+    }
 }

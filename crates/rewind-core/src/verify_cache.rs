@@ -295,7 +295,17 @@ fn should_skip_copy_entry_for_mode(
 /// `.gradle`, and `.rewind*` entries, and preserves file permissions (including the
 /// executable bit on `gradlew`).
 pub fn copy_project_for_build(src: &Path, dst: &Path) -> Result<()> {
-    copy_project_with_mode(src, dst, ProjectCopyMode::CleanBuild)
+    copy_project_for_build_excluding(src, dst, &[])
+}
+
+/// Like [`copy_project_for_build`], additionally skipping any normalized project-relative
+/// paths in `extra_skip_rel_paths` (such as custom `--class-dir` output directories).
+pub(crate) fn copy_project_for_build_excluding(
+    src: &Path,
+    dst: &Path,
+    extra_skip_rel_paths: &[PathBuf],
+) -> Result<()> {
+    copy_project_with_mode(src, dst, ProjectCopyMode::CleanBuild, extra_skip_rel_paths)
 }
 
 /// Recursively copy a project directory while preserving `build/`, subproject `build/`,
@@ -304,10 +314,15 @@ pub fn copy_project_for_build(src: &Path, dst: &Path) -> Result<()> {
 /// Excludes `.git`, `.rewind`, `.rewind-rt`, `node_modules`, `.venv`, root `bazel-*`
 /// entries, symlinks escaping the project root, and transient daemon lock files (`*.lock`).
 pub fn copy_project_preserving_incremental_state(src: &Path, dst: &Path) -> Result<()> {
-    copy_project_with_mode(src, dst, ProjectCopyMode::PreserveIncrementalState)
+    copy_project_with_mode(src, dst, ProjectCopyMode::PreserveIncrementalState, &[])
 }
 
-fn copy_project_with_mode(src: &Path, dst: &Path, mode: ProjectCopyMode) -> Result<()> {
+fn copy_project_with_mode(
+    src: &Path,
+    dst: &Path,
+    mode: ProjectCopyMode,
+    extra_skip_rel_paths: &[PathBuf],
+) -> Result<()> {
     if !src.is_dir() {
         bail!("project_dir '{}' is not a directory", src.display());
     }
@@ -315,7 +330,14 @@ fn copy_project_with_mode(src: &Path, dst: &Path, mode: ProjectCopyMode) -> Resu
         .with_context(|| format!("failed to create destination '{}'", dst.display()))?;
 
     let root = src.canonicalize()?;
-    copy_dir_filtered(&root, dst, &dst.canonicalize()?, &root, mode)
+    copy_dir_filtered(
+        &root,
+        dst,
+        &dst.canonicalize()?,
+        &root,
+        mode,
+        extra_skip_rel_paths,
+    )
 }
 
 fn copy_dir_filtered(
@@ -324,6 +346,7 @@ fn copy_dir_filtered(
     dst_root: &Path,
     root: &Path,
     mode: ProjectCopyMode,
+    extra_skip_rel_paths: &[PathBuf],
 ) -> Result<()> {
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(src_dir)
         .with_context(|| format!("failed to read directory '{}'", src_dir.display()))?
@@ -340,7 +363,16 @@ fn copy_dir_filtered(
             .file_type()
             .with_context(|| format!("failed to stat '{}'", src_path.display()))?;
 
+        let skip_explicit = mode == ProjectCopyMode::CleanBuild
+            && !extra_skip_rel_paths.is_empty()
+            && src_path.strip_prefix(root).is_ok_and(|rel| {
+                extra_skip_rel_paths
+                    .iter()
+                    .any(|skip| !skip.as_os_str().is_empty() && rel == skip.as_path())
+            });
+
         if src_path == dst_root
+            || skip_explicit
             || should_skip_copy_entry_for_mode(root, &src_path, file_type.is_dir(), mode)
         {
             continue;
@@ -348,7 +380,14 @@ fn copy_dir_filtered(
         if file_type.is_dir() {
             fs::create_dir_all(&dst_path)
                 .with_context(|| format!("failed to create directory '{}'", dst_path.display()))?;
-            copy_dir_filtered(&src_path, &dst_path, dst_root, root, mode)?;
+            copy_dir_filtered(
+                &src_path,
+                &dst_path,
+                dst_root,
+                root,
+                mode,
+                extra_skip_rel_paths,
+            )?;
         } else if file_type.is_symlink() {
             match mode {
                 ProjectCopyMode::CleanBuild => {
@@ -437,7 +476,7 @@ fn copy_symlink_entry(
             if src.starts_with(&resolved) {
                 bail!("recursive directory link '{}'", src.display());
             }
-            copy_dir_filtered(&resolved, dst, dst, root, mode)?;
+            copy_dir_filtered(&resolved, dst, dst, root, mode, &[])?;
         } else if src.is_file() {
             fs::copy(src, dst)?;
         }
@@ -492,22 +531,44 @@ pub fn run_gradlew_command(inv: &GradleInvocation) -> Result<GradleInvocationOut
     })
 }
 
+fn strip_ansi_escapes(s: &str) -> String {
+    if !s.contains('\x1b') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_valid_gradle_task_path(tok: &str) -> bool {
+    tok.strip_prefix(':')
+        .is_some_and(|rest| !rest.is_empty() && rest.split(':').all(|seg| !seg.is_empty()))
+}
+
 /// Parse task paths marked `FROM-CACHE` in Gradle console output.
 pub(crate) fn parse_from_cache_tasks(stdout: &str, stderr: &str) -> Vec<String> {
     let mut tasks = BTreeSet::new();
     for line in stdout.lines().chain(stderr.lines()) {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("> Task ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() >= 2 && parts.last() == Some(&"FROM-CACHE") {
-                tasks.insert(parts[0].to_string());
-            }
-        } else if trimmed.contains("FROM-CACHE") {
-            if let Some(tok) = trimmed.split_whitespace().find(|t| t.starts_with(':')) {
-                tasks.insert(tok.to_string());
-            } else {
-                tasks.insert("<unknown>".to_string());
-            }
+        let cleaned = strip_ansi_escapes(line);
+        let trimmed = cleaned.trim();
+        let Some(rest) = trimmed.strip_prefix("> Task ") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() == 2 && parts[1] == "FROM-CACHE" && is_valid_gradle_task_path(parts[0]) {
+            tasks.insert(parts[0].to_string());
         }
     }
     tasks.into_iter().collect()
@@ -1396,13 +1457,14 @@ where
             format!("Build cache is NOT relocatable: {reason} ({checked})."),
         )
     } else if !from_cache_observed && compared_outputs == 0 && all_b_up_to_date_or_skipped {
+        let reason = format!(
+            "no FROM-CACHE hit in dirB and 0 outputs compared (all {} task(s) UP-TO-DATE/NO-SOURCE/SKIPPED)",
+            outcomes_b.len()
+        );
         (
-            CacheRelocationVerdict::Relocatable,
-            None,
-            format!(
-                "Build cache is relocatable across distinct workspace paths (all {} task(s) UP-TO-DATE/NO-SOURCE/SKIPPED with 0 cacheable outputs).",
-                outcomes_b.len()
-            ),
+            CacheRelocationVerdict::Inconclusive,
+            Some(reason.clone()),
+            format!("Build-cache relocatability INCONCLUSIVE: {reason}."),
         )
     } else if !from_cache_observed {
         let reason = "no FROM-CACHE hit in dirB and dirA stored no build-cache entries (build cache disabled, or no cacheable task ran)".to_string();
@@ -3287,5 +3349,84 @@ mod tests {
         assert_eq!(report.verdict, CacheRelocationVerdict::NotReproducible);
         assert_eq!(report.compared_outputs, 1);
         assert_eq!(report.diffs[0].relative_path, "build/libs/app.jar");
+    }
+
+    #[test]
+    fn cache01_no_source_or_skipped_without_cache_hit_is_inconclusive() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["build".to_string()],
+            output_paths: Vec::new(),
+            gradle_args: Vec::new(),
+            max_diff_entries: 16,
+        };
+
+        for outcome in ["NO-SOURCE", "SKIPPED", "UP-TO-DATE"] {
+            let report = verify_build_cache_with_runner(&cfg, |_| {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: format!("> Task :compileJava {outcome}\n> Task :jar {outcome}\nBUILD SUCCESSFUL\n"),
+                    stderr: String::new(),
+                })
+            })
+            .unwrap();
+            assert!(
+                !report.relocatable,
+                "outcome {outcome} with 0 cache hits and 0 outputs must not be relocatable"
+            );
+            assert_eq!(report.verdict, CacheRelocationVerdict::Inconclusive);
+            assert!(report.summary.contains("INCONCLUSIVE"));
+        }
+    }
+
+    #[test]
+    fn cache02_parse_from_cache_tasks_accepts_only_valid_task_lines_without_unknown() {
+        let stdout = "\
+Note: Checking FROM-CACHE behavior in compiler output\n\
+warning: :fakeTask FROM-CACHE inside diagnostic\n\
+> Task : FROM-CACHE\n\
+> Task :sub: FROM-CACHE\n\
+> Task ::bad FROM-CACHE\n\
+> Task jar FROM-CACHE\n\
+> Task :jar extra FROM-CACHE\n\
+> Task :jar FROM-CACHE\n\
+\x1b[1m> Task :sub:compileJava FROM-CACHE\x1b[m\n";
+        let stderr = "error: FROM-CACHE mentioned on stderr\n> Task :app:test FROM-CACHE\n";
+        let parsed = parse_from_cache_tasks(stdout, stderr);
+        assert_eq!(
+            parsed,
+            vec![
+                ":app:test".to_string(),
+                ":jar".to_string(),
+                ":sub:compileJava".to_string(),
+            ]
+        );
+        assert!(!parsed.iter().any(|t| t == "<unknown>"));
+
+        // Arbitrary log text mentioning FROM-CACHE must never fabricate a cache hit.
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["jar".to_string()],
+            output_paths: vec!["build/libs/app.txt".to_string()],
+            gradle_args: Vec::new(),
+            max_diff_entries: 16,
+        };
+        let report = verify_build_cache_with_runner(&cfg, |inv| {
+            write_out(&inv.work_dir, "build/libs/app.txt", b"ok\n")?;
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "info: checking FROM-CACHE string\n> Task :jar\nBUILD SUCCESSFUL\n"
+                    .to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(!report.from_cache_observed);
+        assert!(!report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::Inconclusive);
     }
 }

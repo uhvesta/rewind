@@ -482,10 +482,20 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         val passed: Boolean,
         val exitCode: Int,
         val taskOrder: List<String>,
-        val errorSummary: String?
+        val errorSummary: String?,
+        val orderEnforced: Boolean = true,
+        val orderViolations: List<String> = emptyList(),
+        val seedOrderNotEnforcedReason: String? = null
     ) {
         val pos: Map<String, Int> = taskOrder.withIndex().associate { (idx, path) -> path to idx }
     }
+
+    internal data class ParsedTaskOrder(
+        val taskOrder: List<String>,
+        val orderEnforced: Boolean = true,
+        val orderViolations: List<String> = emptyList(),
+        val seedOrderNotEnforcedReason: String? = null
+    )
 
     internal data class ConflictingTaskPair(
         val earlierInPass: String,
@@ -521,7 +531,7 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         val shouldAuditOutputs = auditOutputs.getOrElse(false) || explicitPatterns.isNotEmpty()
         val captureBaseDir = File(reportFile.parentFile.parentFile.parentFile, "tmp/rewind-check-build")
         if (shouldAuditOutputs) {
-            captureBaseDir.deleteRecursively()
+            RewindStaleOutputCleaner.deleteWithoutFollowingLinks(captureBaseDir.toPath())
             captureBaseDir.mkdirs()
         }
 
@@ -564,15 +574,34 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
             val exitCode = proc.waitFor()
             val passed = exitCode == 0
 
-            val taskOrder = parseTaskOrder(orderFile)
+            val parsedOrder = parseTaskOrderReport(orderFile)
+            val taskOrder = parsedOrder.taskOrder
             val errorSummary = if (passed) null else extractFailureLine(output)
-            runs.add(SeedRun(seed, passed, exitCode, taskOrder, errorSummary))
+            runs.add(
+                SeedRun(
+                    seed = seed,
+                    passed = passed,
+                    exitCode = exitCode,
+                    taskOrder = taskOrder,
+                    errorSummary = errorSummary,
+                    orderEnforced = parsedOrder.orderEnforced,
+                    orderViolations = parsedOrder.orderViolations,
+                    seedOrderNotEnforcedReason = parsedOrder.seedOrderNotEnforcedReason
+                )
+            )
 
-            val status = if (passed) "PASS" else "FAIL"
-            logger.lifecycle("[rewind] rewindCheckBuild seed=$seed -> $status (tasks=${taskOrder.size})")
+            val status = when {
+                !passed -> "FAIL"
+                !parsedOrder.orderEnforced -> "UNENFORCED"
+                else -> "PASS"
+            }
+            logger.lifecycle(
+                "[rewind] rewindCheckBuild seed=$seed -> $status (tasks=${taskOrder.size}, orderEnforced=${parsedOrder.orderEnforced})"
+            )
         }
 
-        val passingRuns = runs.filter { it.passed }
+        val passingRuns = runs.filter { it.passed && it.orderEnforced }
+        val unenforcedRuns = runs.filter { it.passed && !it.orderEnforced }
         val failingRuns = runs.filter { !it.passed }
         val flaky = passingRuns.isNotEmpty() && failingRuns.isNotEmpty()
 
@@ -678,8 +707,18 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
                         flaky = flaky,
                         conflictingTaskPairs = conflictingPairs,
                         runs = runs.map {
-                            RewindHermeticityAuditor.OrderRunRecord(it.seed, it.passed, it.exitCode, it.errorSummary)
-                        }
+                            RewindHermeticityAuditor.OrderRunRecord(
+                                seed = it.seed,
+                                passed = it.passed && it.orderEnforced,
+                                exitCode = it.exitCode,
+                                errorSummary = it.errorSummary,
+                                orderEnforced = it.orderEnforced,
+                                buildPassed = it.passed,
+                                orderViolations = it.orderViolations,
+                                seedOrderNotEnforcedReason = it.seedOrderNotEnforcedReason
+                            )
+                        },
+                        unenforcedSeeds = unenforcedRuns.map { it.seed }
                     )
                 )
             )
@@ -688,8 +727,15 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
 
         logger.lifecycle(
             "[rewind] rewindCheckBuild summary: passed=${passingRuns.size}/$numSeeds, " +
+                "unenforced=${unenforcedRuns.size}/$numSeeds, " +
                 "failed=${failingRuns.size}/$numSeeds, flaky=$flaky, outputVariants=${outputVariants.size}"
         )
+        if (unenforcedRuns.isNotEmpty() && failingRuns.isEmpty() && outputVariants.size <= 1) {
+            logger.warn(
+                "[rewind] rewindCheckBuild: ${unenforcedRuns.size}/$numSeeds seeded run(s) had taskOrderEnforced=false; " +
+                    "reporting status=inconclusive instead of counting unenforced runs as passing."
+            )
+        }
         for (pair in conflictingPairs) {
             logger.lifecycle(
                 "[rewind] Conflicting task pair: (${pair.earlierInPass}, ${pair.laterInPass}) " +
@@ -773,16 +819,8 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         }.getOrDefault(emptyMap())
     }
 
-    private fun parseTaskOrder(orderFile: File): List<String> {
-        if (!orderFile.isFile) return emptyList()
-        return orderFile.readLines()
-            .asSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
-            .map { it.substringBefore('\t').trim() }
-            .filter { it.isNotEmpty() }
-            .toList()
-    }
+    private fun parseTaskOrder(orderFile: File): List<String> =
+        parseTaskOrderReport(orderFile).taskOrder
 
     private fun extractFailureLine(output: String): String? = RewindNestedBuildSupport.extractFailureSummary(output)
 
@@ -797,14 +835,25 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         harnessError: String? = null,
         nestedCommand: String? = null
     ): String {
-        val passedCount = runs.count { it.passed }
-        val failedCount = runs.size - passedCount
+        val passedRuns = runs.filter { it.passed && it.orderEnforced }
+        val unenforcedRuns = runs.filter { it.passed && !it.orderEnforced }
+        val failedRuns = runs.filter { !it.passed }
+        val status = when {
+            harnessError != null -> "harness_error"
+            failedRuns.isNotEmpty() -> if (flaky) "flaky" else "failed"
+            outputVariants.size > 1 -> "nondeterministic_outputs"
+            unenforcedRuns.isNotEmpty() -> "inconclusive"
+            else -> "clean"
+        }
         val root = linkedMapOf<String, Any?>(
+            "status" to status,
             "build_tasks" to buildTasks,
             "base_seed" to baseSeed,
             "seeds_run" to runs.size,
-            "passed" to passedCount,
-            "failed" to failedCount,
+            "passed" to passedRuns.size,
+            "unenforced" to unenforcedRuns.size,
+            "failed" to failedRuns.size,
+            "unenforced_seeds" to unenforcedRuns.map { it.seed },
             "flaky" to flaky,
             "conflicting_task_pairs" to conflictingPairs.map { p ->
                 linkedMapOf(
@@ -825,25 +874,99 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         if (artifactDiffs.isNotEmpty()) {
             root["artifact_diffs"] = RewindHermeticityAuditor.serializeArtifactReports(artifactDiffs)
         }
+        if (status == "inconclusive") {
+            root["inconclusive_reason"] =
+                "${unenforcedRuns.size}/${runs.size} seeded run(s) exited 0 without task-order enforcement (taskOrderEnforced=false)."
+        }
         if (harnessError != null) {
-            root["status"] = "harness_error"
             root["harness_error"] = harnessError
             root["nested_command"] = nestedCommand
         }
         root["runs"] = runs.map { r ->
-            linkedMapOf(
+            linkedMapOf<String, Any?>(
                 "seed" to r.seed,
-                "passed" to r.passed,
+                "passed" to (r.passed && r.orderEnforced),
+                "build_passed" to r.passed,
                 "exit_code" to r.exitCode,
+                "order_enforced" to r.orderEnforced,
+                "classification" to when {
+                    !r.passed -> "failed"
+                    !r.orderEnforced -> "unenforced"
+                    else -> "passed"
+                },
                 "task_order" to r.taskOrder,
                 "error_summary" to r.errorSummary
-            )
+            ).apply {
+                if (r.seedOrderNotEnforcedReason != null) {
+                    put("seed_order_not_enforced", r.seedOrderNotEnforcedReason)
+                }
+                if (r.orderViolations.isNotEmpty()) {
+                    put("order_violations", r.orderViolations)
+                }
+            }
         }
         return RewindJson.write(root)
     }
 
     internal companion object {
         private val TASK_SPLIT_REGEX = Regex("[,\\s]+")
+
+        internal fun parseTaskOrderReport(orderFile: File): ParsedTaskOrder {
+            if (!orderFile.isFile) return ParsedTaskOrder(emptyList())
+            var explicitEnforced: Boolean? = null
+            var notEnforcedReason: String? = null
+            var reportedViolationCount: Int? = null
+            val violations = mutableListOf<String>()
+            val taskOrder = mutableListOf<String>()
+            for (rawLine in orderFile.readLines()) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                if (line.startsWith("#")) {
+                    val body = line.removePrefix("#").trim()
+                    val header = if (body.startsWith("rewind ")) body.removePrefix("rewind ").trim() else body
+                    when {
+                        header.startsWith("taskOrderEnforced=") -> {
+                            val raw = header.removePrefix("taskOrderEnforced=").trim()
+                            if (raw.equals("false", ignoreCase = true)) {
+                                explicitEnforced = false
+                            } else if (raw.equals("true", ignoreCase = true) && explicitEnforced == null) {
+                                explicitEnforced = true
+                            }
+                        }
+                        header.startsWith("seedOrderNotEnforced=") -> {
+                            val reason = header.removePrefix("seedOrderNotEnforced=").trim()
+                            if (reason.isNotEmpty()) {
+                                notEnforcedReason = reason
+                            }
+                        }
+                        header.startsWith("orderViolations=") -> {
+                            reportedViolationCount = header.removePrefix("orderViolations=").trim().toIntOrNull()
+                        }
+                        header.startsWith("orderViolation=") -> {
+                            val violation = header.removePrefix("orderViolation=").trim()
+                            if (violation.isNotEmpty()) {
+                                violations.add(violation)
+                            }
+                        }
+                    }
+                    continue
+                }
+                val taskPath = line.substringBefore('\t').trim()
+                if (taskPath.isNotEmpty()) {
+                    taskOrder.add(taskPath)
+                }
+            }
+            val enforced = explicitEnforced != false &&
+                notEnforcedReason == null &&
+                violations.isEmpty() &&
+                (reportedViolationCount == null || reportedViolationCount <= 0)
+            return ParsedTaskOrder(
+                taskOrder = taskOrder,
+                orderEnforced = enforced,
+                orderViolations = violations,
+                seedOrderNotEnforcedReason = notEnforcedReason
+            )
+        }
 
         internal fun parseBuildTasks(raw: String?): List<String> {
             return raw
@@ -1031,7 +1154,7 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
         val gradleCmd = RewindTaskSupport.resolveGradleCommand(rootDir, gradleHomeDir.orNull?.asFile)
 
         val workDir = File(reportFile.parentFile.parentFile.parentFile, "tmp/rewind-audit-build")
-        workDir.deleteRecursively()
+        RewindStaleOutputCleaner.deleteWithoutFollowingLinks(workDir.toPath())
         workDir.mkdirs()
 
         val includeTestReports = auditIncludeTestReports.getOrElse(false)
@@ -1158,7 +1281,8 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
             emptyList()
         }
 
-        val passingRuns = runs.filter { it.passed }
+        val passingRuns = runs.filter { it.passed && it.orderEnforced }
+        val unenforcedRuns = runs.filter { it.passed && !it.orderEnforced }
         val failingRuns = runs.filter { !it.passed }
         val flaky = passingRuns.isNotEmpty() && failingRuns.isNotEmpty()
         val conflictingPairs = RewindCheckBuildTask.computeConflictingPairs(passingRuns, failingRuns)
@@ -1170,8 +1294,18 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
             flaky = flaky,
             conflictingTaskPairs = conflictingPairs,
             runs = runs.map {
-                RewindHermeticityAuditor.OrderRunRecord(it.seed, it.passed, it.exitCode, it.errorSummary)
-            }
+                RewindHermeticityAuditor.OrderRunRecord(
+                    seed = it.seed,
+                    passed = it.passed && it.orderEnforced,
+                    exitCode = it.exitCode,
+                    errorSummary = it.errorSummary,
+                    orderEnforced = it.orderEnforced,
+                    buildPassed = it.passed,
+                    orderViolations = it.orderViolations,
+                    seedOrderNotEnforcedReason = it.seedOrderNotEnforcedReason
+                )
+            },
+            unenforcedSeeds = unenforcedRuns.map { it.seed }
         )
 
         val reportText = RewindHermeticityAuditor.buildHermeticityReportJson(
@@ -1186,7 +1320,8 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
             nonReproducibleArtifacts = nonReproArtifacts,
             orderDependentFailures = orderSummary,
             configLeaks = configLeaks,
-            harnessError = harnessError
+            harnessError = harnessError,
+            skippedAuditors = if (unenforcedRuns.isNotEmpty()) listOf("taskOrderEnforcement") else emptyList()
         )
         reportFile.parentFile.mkdirs()
         reportFile.writeText(reportText)
@@ -1286,19 +1421,18 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
         val output = proc.inputStream.bufferedReader().readText()
         val exitCode = proc.waitFor()
         val passed = exitCode == 0
-        val taskOrder = if (orderFile.isFile) {
-            orderFile.readLines()
-                .asSequence()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && !it.startsWith("#") }
-                .map { it.substringBefore('\t').trim() }
-                .filter { it.isNotEmpty() }
-                .toList()
-        } else {
-            emptyList()
-        }
+        val parsedOrder = RewindCheckBuildTask.parseTaskOrderReport(orderFile)
         val errorSummary = if (passed) null else extractFailureLine(output)
-        return RewindCheckBuildTask.SeedRun(seed, passed, exitCode, taskOrder, errorSummary)
+        return RewindCheckBuildTask.SeedRun(
+            seed = seed,
+            passed = passed,
+            exitCode = exitCode,
+            taskOrder = parsedOrder.taskOrder,
+            errorSummary = errorSummary,
+            orderEnforced = parsedOrder.orderEnforced,
+            orderViolations = parsedOrder.orderViolations,
+            seedOrderNotEnforcedReason = parsedOrder.seedOrderNotEnforcedReason
+        )
     }
 
     private fun extractFailureLine(output: String): String? = RewindNestedBuildSupport.extractFailureSummary(output)
@@ -1863,7 +1997,7 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
         val rootCanonPath = rootDir.canonicalFile.toPath().normalize()
         val reportFile = reportJson.get().asFile
         val workDir = File(reportFile.parentFile.parentFile.parentFile, "tmp/rewind-codegen-audit")
-        workDir.deleteRecursively()
+        RewindStaleOutputCleaner.deleteWithoutFollowingLinks(workDir.toPath())
         workDir.mkdirs()
 
         val projDirFiles = projectDirs.getOrElse(listOf(rootDir.absolutePath))
@@ -1994,12 +2128,27 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
     }
 
     private fun cleanCodegenDirs(projDirs: List<File>) {
-        for (projDir in projDirs) {
-            val buildDir = File(projDir, "build")
-            if (!buildDir.isDirectory) continue
-            buildDir.listFiles()?.forEach { child ->
-                if (child.isDirectory && (child.name == "classes" || child.name.startsWith("generated"))) {
-                    child.deleteRecursively()
+        Companion.cleanCodegenDirs(projDirs)
+    }
+
+    internal companion object {
+        /**
+         * Removes `<proj>/build/classes` and `<proj>/build/generated*` without following symlinks,
+         * unlinking symlinks directly so external symlink targets survive cleanup.
+         */
+        internal fun cleanCodegenDirs(projDirs: List<File>) {
+            for (projDir in projDirs) {
+                val buildDir = File(projDir, "build")
+                if (!java.nio.file.Files.isDirectory(buildDir.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    continue
+                }
+                buildDir.listFiles()?.forEach { child ->
+                    val childPath = child.toPath()
+                    val isDirOrLink = java.nio.file.Files.isDirectory(childPath, java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
+                        java.nio.file.Files.isSymbolicLink(childPath)
+                    if (isDirOrLink && (child.name == "classes" || child.name.startsWith("generated"))) {
+                        RewindStaleOutputCleaner.deleteWithoutFollowingLinks(childPath)
+                    }
                 }
             }
         }

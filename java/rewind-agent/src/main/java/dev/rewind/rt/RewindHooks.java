@@ -3009,6 +3009,9 @@ public final class RewindHooks {
         RewindCompletableFuture<Void> cf = new RewindCompletableFuture<>();
         String loc = resolveCallerLoc(sourceFile, line);
         Runnable rawTask = () -> {
+            if (cf.isDone()) {
+                return;
+            }
             try {
                 runnable.run();
                 cf.complete(null);
@@ -3055,6 +3058,9 @@ public final class RewindHooks {
         RewindCompletableFuture<U> cf = new RewindCompletableFuture<>();
         String loc = resolveCallerLoc(sourceFile, line);
         Runnable rawTask = () -> {
+            if (cf.isDone()) {
+                return;
+            }
             try {
                 cf.complete(supplier.get());
             } catch (RewindAbortError err) {
