@@ -26,7 +26,9 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class FieldMetaCache {
     public static final class ClassFieldInfo {
+        final String internalName;
         final String superName;
+        final List<String> interfaces;
         final Set<String> declaredFields;
         final Set<String> skipFields;
         final Set<String> volatileFields;
@@ -44,7 +46,7 @@ public final class FieldMetaCache {
                 boolean hasMutableStaticFields,
                 boolean hasClinit
         ) {
-            this(superName, declaredFields, skipFields, volatileFields, null, false, hasMutableStaticFields, hasClinit);
+            this(null, superName, null, declaredFields, skipFields, volatileFields, null, false, hasMutableStaticFields, hasClinit);
         }
 
         ClassFieldInfo(
@@ -57,7 +59,27 @@ public final class FieldMetaCache {
                 boolean hasMutableStaticFields,
                 boolean hasClinit
         ) {
+            this(null, superName, null, declaredFields, skipFields, volatileFields,
+                    fieldAccessByName, isEnum, hasMutableStaticFields, hasClinit);
+        }
+
+        ClassFieldInfo(
+                String internalName,
+                String superName,
+                List<String> interfaces,
+                Set<String> declaredFields,
+                Set<String> skipFields,
+                Set<String> volatileFields,
+                Map<String, Integer> fieldAccessByName,
+                boolean isEnum,
+                boolean hasMutableStaticFields,
+                boolean hasClinit
+        ) {
+            this.internalName = internalName;
             this.superName = superName;
+            this.interfaces = interfaces == null || interfaces.isEmpty()
+                    ? Collections.<String>emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(interfaces));
             this.skipFields = skipFields == null || skipFields.isEmpty()
                     ? Collections.emptySet()
                     : Collections.unmodifiableSet(new HashSet<>(skipFields));
@@ -84,6 +106,10 @@ public final class FieldMetaCache {
 
         public boolean hasClinit() {
             return hasClinit;
+        }
+
+        public String getInternalName() {
+            return internalName;
         }
 
         public String getSuperName() {
@@ -161,30 +187,15 @@ public final class FieldMetaCache {
                 && ("[L" + ownerInternalName + ";").equals(descriptor)) {
             return true;
         }
-        return (access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_TRANSIENT))
-                == (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_TRANSIENT)
-                && "$jacocoData".equals(fieldName)
-                && "[Z".equals(descriptor);
+        return false;
     }
 
     public boolean shouldSkipField(ClassLoader loader, String ownerInternalName, String fieldName) {
         if (fieldName == null) {
             return true;
         }
-        String cur = ownerInternalName;
-        int depth = 0;
-        while (cur != null && !"java/lang/Object".equals(cur) && depth < 32) {
-            ClassFieldInfo meta = getMeta(loader, cur);
-            if (meta == null) {
-                break;
-            }
-            if (meta.declaredFields.contains(fieldName)) {
-                return meta.skipFields.contains(fieldName);
-            }
-            cur = meta.superName;
-            depth++;
-        }
-        return false;
+        ClassFieldInfo declaring = findDeclaringClassInfo(loader, ownerInternalName, fieldName);
+        return declaring != null && declaring.skipFields.contains(fieldName);
     }
 
     /** Resolves declaring-class metadata for {@code fieldName} in {@code ownerInternalName}'s hierarchy, or null. */
@@ -192,9 +203,18 @@ public final class FieldMetaCache {
         if (fieldName == null || ownerInternalName == null) {
             return null;
         }
+        return findDeclaringClassInfo(loader, ownerInternalName, fieldName, new HashSet<String>(), 0);
+    }
+
+    private ClassFieldInfo findDeclaringClassInfo(
+            ClassLoader loader,
+            String ownerInternalName,
+            String fieldName,
+            Set<String> visited,
+            int depth) {
         String cur = ownerInternalName;
-        int depth = 0;
-        while (cur != null && !"java/lang/Object".equals(cur) && depth < 32) {
+        int curDepth = depth;
+        while (cur != null && !"java/lang/Object".equals(cur) && curDepth < 32 && visited.add(cur)) {
             ClassFieldInfo meta = getMeta(loader, cur);
             if (meta == null) {
                 break;
@@ -202,8 +222,14 @@ public final class FieldMetaCache {
             if (meta.declaredFields.contains(fieldName)) {
                 return meta;
             }
+            for (String iface : meta.interfaces) {
+                ClassFieldInfo ifaceMatch = findDeclaringClassInfo(loader, iface, fieldName, visited, curDepth + 1);
+                if (ifaceMatch != null) {
+                    return ifaceMatch;
+                }
+            }
             cur = meta.superName;
-            depth++;
+            curDepth++;
         }
         return null;
     }
@@ -212,20 +238,8 @@ public final class FieldMetaCache {
         if (fieldName == null) {
             return false;
         }
-        String cur = ownerInternalName;
-        int depth = 0;
-        while (cur != null && !"java/lang/Object".equals(cur) && depth < 32) {
-            ClassFieldInfo meta = getMeta(loader, cur);
-            if (meta == null) {
-                break;
-            }
-            if (meta.declaredFields.contains(fieldName)) {
-                return meta.volatileFields.contains(fieldName);
-            }
-            cur = meta.superName;
-            depth++;
-        }
-        return false;
+        ClassFieldInfo declaring = findDeclaringClassInfo(loader, ownerInternalName, fieldName);
+        return declaring != null && declaring.volatileFields.contains(fieldName);
     }
 
     public ClassFieldInfo getClassFieldInfo(ClassLoader loader, String internalName) {
@@ -347,7 +361,8 @@ public final class FieldMetaCache {
         if (internalName != null) {
             getCacheForLoader(loader).put(
                     internalName,
-                    new ClassFieldInfo(superName, null, skipFields, volatileFields, hasMutableStaticFields, hasClinit)
+                    new ClassFieldInfo(internalName, superName, null, null, skipFields, volatileFields,
+                            null, false, hasMutableStaticFields, hasClinit)
             );
         }
     }
@@ -389,7 +404,15 @@ public final class FieldMetaCache {
                 fields.add(access, field.getName(), org.objectweb.asm.Type.getDescriptor(field.getType()));
             }
             Class<?> parent = type.getSuperclass();
-            return fields.info(parent == null ? null : parent.getName().replace('.', '/'), false);
+            Class<?>[] rawIfaces = type.getInterfaces();
+            List<String> ifaces = null;
+            if (rawIfaces != null && rawIfaces.length > 0) {
+                ifaces = new ArrayList<>(rawIfaces.length);
+                for (Class<?> iface : rawIfaces) {
+                    ifaces.add(iface.getName().replace('.', '/'));
+                }
+            }
+            return fields.info(parent == null ? null : parent.getName().replace('.', '/'), ifaces, false);
         } catch (ClassNotFoundException | LinkageError | SecurityException ignored) {
             return null;
         }
@@ -423,8 +446,10 @@ public final class FieldMetaCache {
                     && (!immutableBinding || mutableReference(descriptor))) mutable = true;
         }
 
-        ClassFieldInfo info(String parent, boolean clinit) {
-            return new ClassFieldInfo(parent, declared, skip, volatiles, accessByName, ownerIsEnum, mutable, clinit);
+        ClassFieldInfo info(String parent, List<String> interfaces, boolean clinit) {
+            return new ClassFieldInfo(
+                    ownerInternalName, parent, interfaces, declared, skip, volatiles,
+                    accessByName, ownerIsEnum, mutable, clinit);
         }
     }
 
@@ -435,6 +460,7 @@ public final class FieldMetaCache {
     private static ClassFieldInfo parseMeta(ClassReader cr) {
         Fields fields = new Fields();
         String[] superHolder = new String[1];
+        List<String> interfacesHolder = new ArrayList<>();
         boolean[] clinit = new boolean[1];
         cr.accept(new ClassVisitor(Opcodes.ASM9) {
             @Override
@@ -442,6 +468,9 @@ public final class FieldMetaCache {
                 fields.ownerInternalName = name;
                 fields.ownerIsEnum = (access & Opcodes.ACC_ENUM) != 0;
                 superHolder[0] = superName;
+                if (interfaces != null) {
+                    Collections.addAll(interfacesHolder, interfaces);
+                }
             }
 
             @Override
@@ -458,6 +487,6 @@ public final class FieldMetaCache {
                 return null;
             }
         }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-        return fields.info(superHolder[0], clinit[0]);
+        return fields.info(superHolder[0], interfacesHolder, clinit[0]);
     }
 }

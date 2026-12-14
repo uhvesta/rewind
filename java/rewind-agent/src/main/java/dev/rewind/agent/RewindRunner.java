@@ -1284,19 +1284,19 @@ public final class RewindRunner {
         if (finalizationError != null) {
             return "end_session_error: " + finalizationError;
         }
-        if (result != null && result.retireReason != null) {
-            if ("surviving_threads".equals(result.retireReason)
-                    && result.survivingThreads != null && !result.survivingThreads.isEmpty()) {
-                StringBuilder sb = new StringBuilder("surviving_threads: ");
-                for (int i = 0; i < result.survivingThreads.size() && i < 10; i++) {
-                    if (i > 0) sb.append(", ");
-                    sb.append(result.survivingThreads.get(i));
-                }
-                if (result.survivingThreads.size() > 10) {
-                    sb.append(", ...");
-                }
-                return sb.toString();
+        if (result != null && result.survivingThreads != null && !result.survivingThreads.isEmpty()
+                && (result.retireReason == null || "surviving_threads".equals(result.retireReason))) {
+            StringBuilder sb = new StringBuilder("surviving_threads: ");
+            for (int i = 0; i < result.survivingThreads.size() && i < 10; i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(result.survivingThreads.get(i));
             }
+            if (result.survivingThreads.size() > 10) {
+                sb.append(", ...");
+            }
+            return sb.toString();
+        }
+        if (result != null && result.retireReason != null) {
             return result.retireReason;
         }
         if (sessionThreadReason != null) {

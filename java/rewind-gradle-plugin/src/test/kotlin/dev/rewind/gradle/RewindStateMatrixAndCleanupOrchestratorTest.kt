@@ -671,13 +671,37 @@ class RewindStateMatrixAndCleanupOrchestratorTest {
                     findingCount = 0,
                     incErrorSummary = null,
                     cleanErrorSummary = null,
-                    compared = true
+                    compared = true,
+                    examinedArtifacts = 2
                 )
             ),
             findings = emptyList()
         )
         assertEquals("clean", cleanClass.status)
         assertEquals(1, cleanClass.successfulComparisons)
+        assertEquals(2, cleanClass.examinedArtifacts)
+
+        val zeroArtifactsClass = RewindCheckIncrementalCleanupTask.classifyOutcome(
+            testedInputs = listOf(
+                RewindCheckIncrementalCleanupTask.TestedInputRecord(
+                    inputPath = "src/data/a.txt",
+                    incPassed = true,
+                    incExitCode = 0,
+                    cleanPassed = true,
+                    cleanExitCode = 0,
+                    findingCount = 0,
+                    incErrorSummary = null,
+                    cleanErrorSummary = null,
+                    compared = true,
+                    examinedArtifacts = 0
+                )
+            ),
+            findings = emptyList()
+        )
+        assertEquals("inconclusive", zeroArtifactsClass.status)
+        assertEquals(1, zeroArtifactsClass.successfulComparisons)
+        assertEquals(0, zeroArtifactsClass.examinedArtifacts)
+        assertNotNull(zeroArtifactsClass.inconclusiveReason)
 
         val (initScriptFile, pluginJar) = RewindBuildOrchestratorsTestSupport.prepareInitAndPluginJar(tempDir)
 
@@ -766,5 +790,74 @@ class RewindStateMatrixAndCleanupOrchestratorTest {
         assertFalse(RewindJson.asBoolean(testedInputs[0]["incPassed"]), pairedReportFile.readText())
         assertFalse(RewindJson.asBoolean(testedInputs[0]["cleanPassed"]), pairedReportFile.readText())
         assertFalse(RewindJson.asBoolean(testedInputs[0]["compared"]), pairedReportFile.readText())
+    }
+
+    @Test
+    fun `diffDirectories returns examinedArtifacts and rewindCheckIncrementalCleanup marks zero examined artifacts as inconclusive`(
+        @TempDir tempDir: File
+    ) {
+        // 1. diffDirectories returns examinedArtifacts count alongside differences
+        val dirA = File(tempDir, "dirA").apply { mkdirs() }
+        val dirB = File(tempDir, "dirB").apply { mkdirs() }
+        val emptyDiff = RewindArtifactAuditor.diffDirectories(dirA, dirB, "A", "B")
+        assertEquals(0, emptyDiff.examinedArtifacts)
+        assertTrue(emptyDiff.differences.isEmpty())
+
+        File(dirA, "build/tmp/excluded.txt").apply { parentFile.mkdirs(); writeText("ignored") }
+        File(dirB, "build/tmp/excluded.txt").apply { parentFile.mkdirs(); writeText("ignored-2") }
+        val excludedOnlyDiff = RewindArtifactAuditor.diffDirectories(dirA, dirB, "A", "B")
+        assertEquals(0, excludedOnlyDiff.examinedArtifacts)
+        assertTrue(excludedOnlyDiff.differences.isEmpty())
+
+        File(dirA, "build/out/one.txt").apply { parentFile.mkdirs(); writeText("same") }
+        File(dirB, "build/out/one.txt").apply { parentFile.mkdirs(); writeText("same") }
+        File(dirA, "build/out/two.txt").apply { parentFile.mkdirs(); writeText("a") }
+        File(dirB, "build/out/two.txt").apply { parentFile.mkdirs(); writeText("b") }
+        val twoDiff = RewindArtifactAuditor.diffDirectories(dirA, dirB, "A", "B")
+        assertEquals(2, twoDiff.examinedArtifacts)
+        assertEquals(1, twoDiff.differences.size)
+
+        // 2. End-to-end: when both incremental & clean builds succeed but emit 0 non-excluded artifacts, report inconclusive
+        val (initScriptFile, pluginJar) = RewindBuildOrchestratorsTestSupport.prepareInitAndPluginJar(tempDir)
+        val zeroArtifactsDir = File(tempDir, "inc-zero-artifacts").apply { mkdirs() }
+        File(zeroArtifactsDir, "settings.gradle.kts").writeText("rootProject.name = \"inc-zero-artifacts\"\n")
+        File(zeroArtifactsDir, "build.gradle.kts").writeText(
+            """
+            val tmpOnly by tasks.registering {
+                val src = layout.projectDirectory.file("src/data/in.txt")
+                val out = layout.buildDirectory.file("tmp/scratch/out.txt")
+                inputs.files(src)
+                outputs.file(out)
+                doLast {
+                    val f = out.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText("ok\n")
+                }
+            }
+            """.trimIndent()
+        )
+        File(zeroArtifactsDir, "src/data/in.txt").apply { parentFile.mkdirs(); writeText("hello\n") }
+
+        val res = GradleRunner.create()
+            .withProjectDir(zeroArtifactsDir)
+            .withArguments(
+                "rewindCheckIncrementalCleanup",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.buildTasks=tmpOnly",
+                "-Prewind.inputFile=src/data/in.txt",
+                "-Prewind.mutation=delete",
+                "--max-workers=2",
+                "-Dorg.gradle.daemon=false"
+            )
+            .build()
+
+        val reportFile = File(zeroArtifactsDir, "build/reports/rewind/incremental-cleanup.json")
+        assertTrue(reportFile.isFile, res.output)
+        val report = RewindJson.asObject(RewindJson.parse(reportFile.readText()))
+        assertEquals("inconclusive", RewindJson.asString(report["status"]), reportFile.readText())
+        assertEquals(1, RewindJson.asInt(report["successfulComparisons"]), reportFile.readText())
+        assertEquals(0, RewindJson.asInt(report["examinedArtifacts"]), reportFile.readText())
+        assertNotNull(RewindJson.asString(report["inconclusiveReason"]), reportFile.readText())
     }
 }

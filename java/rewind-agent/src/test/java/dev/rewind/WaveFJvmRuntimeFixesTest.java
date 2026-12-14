@@ -217,7 +217,11 @@ public class WaveFJvmRuntimeFixesTest {
         assertTrue((Boolean) isJvmInternalObj.invoke(null, bypassedCleaner));
 
         RewindThread runtimeInternal = new RewindThread(() -> {}, "rewind-watchdog");
-        assertTrue((Boolean) isJvmInternalObj.invoke(null, runtimeInternal));
+        assertFalse((Boolean) isJvmInternalObj.invoke(null, runtimeInternal),
+                "Unregistered RewindThread named rewind-watchdog must not bypass scheduling by name alone (Wave H JVM-04)");
+        runtimeInternal.setInternalJvmBypass(true);
+        assertTrue((Boolean) isJvmInternalObj.invoke(null, runtimeInternal),
+                "Explicitly bypassed RewindThread must be treated as internal");
 
         RewindThread poolWorker = new RewindThread(() -> {}, "rewind-pool-1");
         assertFalse((Boolean) isJvmInternalObj.invoke(null, poolWorker));

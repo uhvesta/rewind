@@ -25,6 +25,10 @@ pub const FLAG_RETURNS_FRESH: u16 = 0x0020;
 pub const FLAG_ARG_ESCAPE_MASK: u16 = 0x3FC0;
 pub const FLAG_IS_EFFECTIVELY_FINAL_CLASS: u16 = 0x4000;
 pub const FLAG_RESERVED: u16 = 0x8000;
+/// Internal analysis-only flag indicating the method must synchronize along all normal
+/// returning paths and across all resolved dispatch targets (shares bit 15 with
+/// `FLAG_RESERVED`; stripped before `MethodSummaryEntry` creation and binary serialization).
+pub(crate) const FLAG_MUST_SYNC: u16 = FLAG_RESERVED;
 
 pub const EF_STATIC_CLINIT_ONLY: u8 = 0x01;
 pub const EF_INSTANCE_INIT_ONLY_THIS_UNESCAPED: u8 = 0x02;
@@ -51,6 +55,10 @@ const MAX_ALLOC_SITE_BITS: usize = 64;
 const OP_NOP: u8 = 0x00;
 const OP_ACONST_NULL: u8 = 0x01;
 const OP_ICONST_M1: u8 = 0x02;
+#[cfg(test)]
+const OP_ICONST_0: u8 = 0x03;
+#[cfg(test)]
+const OP_ICONST_1: u8 = 0x04;
 const OP_ICONST_5: u8 = 0x08;
 const OP_LCONST_0: u8 = 0x09;
 const OP_LCONST_1: u8 = 0x0A;
@@ -69,6 +77,8 @@ const OP_FLOAD: u8 = 0x17;
 const OP_DLOAD: u8 = 0x18;
 const OP_ALOAD: u8 = 0x19;
 const OP_ILOAD_0: u8 = 0x1A;
+#[cfg(test)]
+const OP_ILOAD_1: u8 = 0x1B;
 const OP_ILOAD_3: u8 = 0x1D;
 const OP_LLOAD_0: u8 = 0x1E;
 const OP_LLOAD_3: u8 = 0x21;
@@ -79,6 +89,8 @@ const OP_DLOAD_3: u8 = 0x29;
 const OP_ALOAD_0: u8 = 0x2A;
 #[cfg(test)]
 const OP_ALOAD_1: u8 = 0x2B;
+#[cfg(test)]
+const OP_ALOAD_2: u8 = 0x2C;
 const OP_ALOAD_3: u8 = 0x2D;
 const OP_IALOAD: u8 = 0x2E;
 const OP_LALOAD: u8 = 0x2F;
@@ -442,6 +454,136 @@ pub fn build_hierarchy(classes: &[ClassView<'_>]) -> ClassHierarchy {
     hierarchy
 }
 
+const MAX_ATYPE_UNION: usize = 8;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum AType {
+    #[default]
+    Unset,
+    Null,
+    Class {
+        name: String,
+        exact: bool,
+    },
+    Union(BTreeSet<(String, bool)>),
+    Unknown,
+}
+
+impl AType {
+    fn from_internal_name(name: &str, hierarchy: &ClassHierarchy) -> Self {
+        if name == "java/lang/Object" {
+            Self::Unknown
+        } else if name.starts_with('[') {
+            Self::Class {
+                name: name.to_owned(),
+                exact: is_exact_array_descriptor(name),
+            }
+        } else {
+            Self::Class {
+                name: name.to_owned(),
+                exact: hierarchy.final_classes.contains(name),
+            }
+        }
+    }
+
+    fn from_descriptor(desc: &str, hierarchy: &ClassHierarchy) -> Self {
+        if let Some(cls) = desc.strip_prefix('L').and_then(|s| s.strip_suffix(';')) {
+            Self::from_internal_name(cls, hierarchy)
+        } else if desc.starts_with('[') {
+            Self::Class {
+                name: desc.to_owned(),
+                exact: is_exact_array_descriptor(desc),
+            }
+        } else {
+            Self::Unknown
+        }
+    }
+
+    fn join(&mut self, other: &Self) -> bool {
+        if self == other || matches!(other, Self::Unset) {
+            return false;
+        }
+        if matches!(self, Self::Unknown) {
+            return false;
+        }
+        if matches!(other, Self::Unknown) {
+            *self = Self::Unknown;
+            return true;
+        }
+        if matches!(self, Self::Unset) {
+            *self = other.clone();
+            return true;
+        }
+        // Null does not dispatch virtual methods; joining Null with Null stays Null,
+        // and joining Null with Class/Union preserves the Class/Union type set.
+        if matches!(other, Self::Null) {
+            return false;
+        }
+        if matches!(self, Self::Null) {
+            *self = other.clone();
+            return true;
+        }
+
+        let mut set = BTreeSet::new();
+        let insert_norm = |set: &mut BTreeSet<(String, bool)>, name: String, exact: bool| {
+            if !exact {
+                set.remove(&(name.clone(), true));
+                set.insert((name, false));
+            } else if !set.contains(&(name.clone(), false)) {
+                set.insert((name, true));
+            }
+        };
+        match self {
+            Self::Class { name, exact } => {
+                insert_norm(&mut set, name.clone(), *exact);
+            }
+            Self::Union(existing) => {
+                for (n, e) in existing.iter() {
+                    insert_norm(&mut set, n.clone(), *e);
+                }
+            }
+            _ => {}
+        }
+        match other {
+            Self::Class { name, exact } => {
+                insert_norm(&mut set, name.clone(), *exact);
+            }
+            Self::Union(existing) => {
+                for (n, e) in existing.iter() {
+                    insert_norm(&mut set, n.clone(), *e);
+                }
+            }
+            _ => {}
+        }
+        let next = if set.len() > MAX_ATYPE_UNION {
+            Self::Unknown
+        } else if set.len() == 1 {
+            let (name, exact) = set.into_iter().next().expect("non-empty set");
+            Self::Class { name, exact }
+        } else {
+            Self::Union(set)
+        };
+        if *self != next {
+            *self = next;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn is_exact_array_descriptor(desc: &str) -> bool {
+    let trimmed = desc.trim_start_matches('[');
+    if trimmed.len() == 1 {
+        return matches!(trimmed, "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D");
+    }
+    if let Some(cls) = trimmed.strip_prefix('L').and_then(|s| s.strip_suffix(';')) {
+        is_known_final_pure_jdk_value_type(cls)
+    } else {
+        false
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct AVal {
     param_bits: u64,
@@ -450,34 +592,50 @@ struct AVal {
     may_be_non_fresh: bool,
     alloc_ids: u64,
     return_call_sites: BTreeSet<usize>,
+    ty: AType,
 }
 
 impl AVal {
     fn non_fresh() -> Self {
         Self {
             may_be_non_fresh: true,
+            ty: AType::Unknown,
             ..Self::default()
         }
     }
 
-    fn fresh_alloc(alloc_bit: Option<u64>) -> Self {
+    fn null_val() -> Self {
+        Self {
+            may_be_non_fresh: true,
+            ty: AType::Null,
+            ..Self::default()
+        }
+    }
+
+    fn fresh_alloc(alloc_bit: Option<u64>, ty: AType) -> Self {
         match alloc_bit {
             Some(bit) => Self {
                 may_be_fresh: true,
                 alloc_ids: bit,
+                ty,
                 ..Self::default()
             },
-            None => Self::non_fresh(),
+            None => Self {
+                may_be_non_fresh: true,
+                ty,
+                ..Self::default()
+            },
         }
     }
 
-    fn call_result(site_idx: usize, alloc_bit: Option<u64>, is_external: bool) -> Self {
+    fn call_result(site_idx: usize, alloc_bit: Option<u64>, is_external: bool, ty: AType) -> Self {
         let mut return_call_sites = BTreeSet::new();
         return_call_sites.insert(site_idx);
         Self {
             alloc_ids: alloc_bit.unwrap_or(0),
             return_call_sites,
             may_be_non_fresh: is_external || alloc_bit.is_none(),
+            ty,
             ..Self::default()
         }
     }
@@ -506,6 +664,7 @@ impl AVal {
         self.alloc_ids |= other.alloc_ids;
         self.return_call_sites
             .extend(other.return_call_sites.iter().copied());
+        let ty_changed = self.ty.join(&other.ty);
 
         self.param_bits != old_bits
             || self.is_this != old_this
@@ -513,6 +672,7 @@ impl AVal {
             || self.may_be_non_fresh != old_non_fresh
             || self.alloc_ids != old_alloc_ids
             || self.return_call_sites.len() != old_sites_len
+            || ty_changed
     }
 }
 
@@ -629,6 +789,17 @@ struct CallArgFlow {
     external_args_safe: bool,
     /// True if this site is an `ObjectMethods` record bootstrap call.
     is_object_method_indy: bool,
+    /// Callback kind if this site is `java/util/Objects.{hashCode,hash,equals,deepEquals,toString}`.
+    objects_callback: Option<ObjectsCallbackKind>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ObjectsCallbackKind {
+    HashCode,
+    HashVarargs,
+    Equals,
+    DeepEquals,
+    ToString,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -658,6 +829,8 @@ struct MethodAnalysisIR {
     all_callees: Vec<usize>,
     has_non_field_reads_shared: bool,
     has_non_field_writes_shared: bool,
+    fresh_array_write_allocs: u64,
+    fresh_array_aastores: Vec<(u64, ArgFlow)>,
     field_reads: Vec<FieldId>,
     field_writes: Vec<(FieldId, bool)>,
     init_this_putfields: BTreeSet<FieldId>,
@@ -665,7 +838,11 @@ struct MethodAnalysisIR {
     backward_edges: Vec<(usize, usize)>,
     cfg_succs: Vec<Vec<usize>>,
     instr_has_local_sync: Vec<bool>,
+    instr_can_call_must_sync: Vec<bool>,
+    instr_is_normal_return: Vec<bool>,
     instr_callees: Vec<BTreeSet<usize>>,
+    is_synchronized: bool,
+    is_native: bool,
     is_abstract: bool,
     is_overridable: bool,
 }
@@ -716,10 +893,7 @@ fn is_known_final_pure_jdk_value_type(cls: &str) -> bool {
     )
 }
 
-fn inherits_only_object_method(hierarchy: &ClassHierarchy, cls: &str) -> bool {
-    if hierarchy.interface_classes.contains(cls) || !hierarchy.final_classes.contains(cls) {
-        return false;
-    }
+fn superclass_reaches_object_cleanly(hierarchy: &ClassHierarchy, cls: &str) -> bool {
     let mut visited = BTreeSet::new();
     let mut cur = Some(cls.to_owned());
     while let Some(ty) = cur {
@@ -744,6 +918,13 @@ fn inherits_only_object_method(hierarchy: &ClassHierarchy, cls: &str) -> bool {
         cur = hierarchy.super_of.get(&ty).and_then(|s| s.clone());
     }
     false
+}
+
+fn inherits_only_object_method(hierarchy: &ClassHierarchy, cls: &str) -> bool {
+    if hierarchy.interface_classes.contains(cls) || !hierarchy.final_classes.contains(cls) {
+        return false;
+    }
+    superclass_reaches_object_cleanly(hierarchy, cls)
 }
 
 fn external_call_may_return_receiver(
@@ -795,19 +976,38 @@ fn resolve_virtual_cached(
     (resolved, fanout_exceeded)
 }
 
+fn is_must_sync_node(
+    idx: usize,
+    instr_has_local_sync: &[bool],
+    instr_can_call_must_sync: &[bool],
+    instr_callees: &[BTreeSet<usize>],
+    flags: &[u16],
+) -> bool {
+    instr_has_local_sync.get(idx).copied().unwrap_or(false)
+        || (instr_can_call_must_sync.get(idx).copied().unwrap_or(false)
+            && !instr_callees[idx].is_empty()
+            && instr_callees[idx]
+                .iter()
+                .all(|&v| (flags[v] & FLAG_MUST_SYNC) != 0))
+}
+
 fn has_sync_free_path(
     start: usize,
     target: usize,
     cfg_succs: &[Vec<usize>],
     instr_has_local_sync: &[bool],
+    instr_can_call_must_sync: &[bool],
     instr_callees: &[BTreeSet<usize>],
     flags: &[u16],
 ) -> bool {
     let is_sync_node = |idx: usize| -> bool {
-        instr_has_local_sync[idx]
-            || instr_callees[idx]
-                .iter()
-                .any(|&v| (flags[v] & FLAG_HAS_SYNC) != 0)
+        is_must_sync_node(
+            idx,
+            instr_has_local_sync,
+            instr_can_call_must_sync,
+            instr_callees,
+            flags,
+        )
     };
     if is_sync_node(start) || is_sync_node(target) {
         return false;
@@ -827,6 +1027,71 @@ fn has_sync_free_path(
             if next == target {
                 return true;
             }
+            if !visited[next] {
+                visited[next] = true;
+                queue.push_back(next);
+            }
+        }
+    }
+    false
+}
+
+fn method_must_sync_on_all_normal_returns(ir: &MethodAnalysisIR, flags: &[u16]) -> bool {
+    if ir.is_native || ir.is_abstract {
+        return false;
+    }
+    if ir.is_synchronized {
+        return true;
+    }
+    if ir.cfg_succs.is_empty() || !ir.instr_is_normal_return.iter().any(|&r| r) {
+        return false;
+    }
+
+    // 1. Check whether any normal return is reachable from entry `0` without passing through a
+    //    must-sync node.
+    if !is_must_sync_node(
+        0,
+        &ir.instr_has_local_sync,
+        &ir.instr_can_call_must_sync,
+        &ir.instr_callees,
+        flags,
+    ) {
+        let mut visited = vec![false; ir.cfg_succs.len()];
+        let mut queue = VecDeque::new();
+        visited[0] = true;
+        queue.push_back(0usize);
+        while let Some(u) = queue.pop_front() {
+            if ir.instr_is_normal_return[u] {
+                return false;
+            }
+            for &next in &ir.cfg_succs[u] {
+                if !visited[next]
+                    && !is_must_sync_node(
+                        next,
+                        &ir.instr_has_local_sync,
+                        &ir.instr_can_call_must_sync,
+                        &ir.instr_callees,
+                        flags,
+                    )
+                {
+                    visited[next] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+
+    // 2. Require at least one normal return reachable from entry `0` overall so throw-only or
+    //    infinite-loop methods with no normal returning path are not vacuously marked MUST_SYNC.
+    let mut visited = vec![false; ir.cfg_succs.len()];
+    let mut queue = VecDeque::new();
+    visited[0] = true;
+    queue.push_back(0usize);
+    while let Some(u) = queue.pop_front() {
+        if ir.instr_is_normal_return[u] {
+            return true;
+        }
+        for &next in &ir.cfg_succs[u] {
             if !visited[next] {
                 visited[next] = true;
                 queue.push_back(next);
@@ -1121,6 +1386,7 @@ fn classify_external_call(
                 || name.starts_with("create")
                 || name.starts_with("delete")
                 || matches!(name, "copy" | "move")))
+        || (owner == "java/util/Objects" && !is_pure_objects_method(name, desc))
     {
         flags |= FLAG_WRITES_SHARED;
     }
@@ -1133,7 +1399,7 @@ fn classify_external_call(
         ))
         || owner == "java/lang/Math" && name != "random"
         || owner == "java/lang/StrictMath"
-        || owner == "java/util/Objects"
+        || (owner == "java/util/Objects" && is_pure_objects_method(name, desc))
         || (owner == "java/lang/String" && name != "intern")
         || owner == "java/lang/StringBuilder"
         || (matches!(
@@ -1163,7 +1429,45 @@ fn classify_external_call(
     (flags, args_safe)
 }
 
-fn initial_frame_state(method: &MethodView<'_>, max_locals: usize) -> FrameState {
+fn is_pure_objects_method(name: &str, desc: &str) -> bool {
+    matches!(
+        name,
+        "isNull"
+            | "nonNull"
+            | "requireNonNullElse"
+            | "checkIndex"
+            | "checkFromToIndex"
+            | "checkFromIndexSize"
+            | "toIdentityString"
+            | "<init>"
+    ) || (name == "requireNonNull" && !desc.contains("Ljava/util/function/Supplier;"))
+}
+
+fn objects_callback_kind(owner: &str, name: &str, desc: &str) -> Option<ObjectsCallbackKind> {
+    if owner != "java/util/Objects" {
+        return None;
+    }
+    match (name, desc) {
+        ("hashCode", "(Ljava/lang/Object;)I") => Some(ObjectsCallbackKind::HashCode),
+        ("hash", "([Ljava/lang/Object;)I") => Some(ObjectsCallbackKind::HashVarargs),
+        ("equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z") => Some(ObjectsCallbackKind::Equals),
+        ("deepEquals", "(Ljava/lang/Object;Ljava/lang/Object;)Z") => {
+            Some(ObjectsCallbackKind::DeepEquals)
+        }
+        ("toString", "(Ljava/lang/Object;)Ljava/lang/String;")
+        | ("toString", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;") => {
+            Some(ObjectsCallbackKind::ToString)
+        }
+        _ => None,
+    }
+}
+
+fn initial_frame_state(
+    method: &MethodView<'_>,
+    class_name: &str,
+    hierarchy: &ClassHierarchy,
+    max_locals: usize,
+) -> FrameState {
     let param_types = parse_descriptor_param_types(method.descriptor.as_ref());
     let is_static = (method.access_flags & ACC_STATIC) != 0;
     let mut locals = vec![AVal::non_fresh(); max_locals.max(param_types.len() * 2 + 2)];
@@ -1172,6 +1476,7 @@ fn initial_frame_state(method: &MethodView<'_>, max_locals: usize) -> FrameState
     if !is_static {
         locals[0] = AVal {
             is_this: true,
+            ty: AType::from_internal_name(class_name, hierarchy),
             ..AVal::default()
         };
         slot = 1;
@@ -1183,6 +1488,7 @@ fn initial_frame_state(method: &MethodView<'_>, max_locals: usize) -> FrameState
         let mut val = AVal::non_fresh();
         if idx < 64 && is_ref_type_desc(pty) {
             val.param_bits = 1u64 << idx;
+            val.ty = AType::from_descriptor(pty, hierarchy);
         }
         locals[slot] = val;
         slot += if is_two_slot_type(pty) { 2 } else { 1 };
@@ -1299,6 +1605,157 @@ fn resolve_object_method_component(
     is_external
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_objects_callback_class(
+    hierarchy: &ClassHierarchy,
+    method_index: &BTreeMap<MethodId, usize>,
+    concrete_methods: &BTreeSet<MethodId>,
+    native_method_indices: &BTreeSet<usize>,
+    cha_cache: &mut ChaTargetCache,
+    cls: &str,
+    exact: bool,
+    m_name: &str,
+    m_desc: &str,
+    target_set: &mut BTreeSet<usize>,
+) -> bool {
+    if cls.starts_with('[') || is_known_final_pure_jdk_value_type(cls) {
+        return false;
+    }
+    if cls == "java/lang/Object" {
+        return !exact;
+    }
+    if is_open_world_owner(cls) || !hierarchy.super_of.contains_key(cls) {
+        return true;
+    }
+    if exact {
+        let resolved = hierarchy.lookup_method_on_type(cls, m_name, m_desc, concrete_methods);
+        if resolved.is_empty() {
+            if !superclass_reaches_object_cleanly(hierarchy, cls) {
+                return true;
+            }
+            if m_name == "toString" {
+                return resolve_objects_callback_class(
+                    hierarchy,
+                    method_index,
+                    concrete_methods,
+                    native_method_indices,
+                    cha_cache,
+                    cls,
+                    true,
+                    "hashCode",
+                    "()I",
+                    target_set,
+                );
+            }
+            return false;
+        }
+        let mut incomplete = false;
+        let mut inherits_object_ts = false;
+        for mid in resolved {
+            if mid.class_name == "java/lang/Object" {
+                inherits_object_ts = true;
+                continue;
+            }
+            match method_index.get(&mid) {
+                Some(&t_idx) => {
+                    if native_method_indices.contains(&t_idx) {
+                        incomplete = true;
+                    }
+                    target_set.insert(t_idx);
+                }
+                None => incomplete = true,
+            }
+        }
+        if m_name == "toString" && inherits_object_ts {
+            incomplete |= resolve_objects_callback_class(
+                hierarchy,
+                method_index,
+                concrete_methods,
+                native_method_indices,
+                cha_cache,
+                cls,
+                true,
+                "hashCode",
+                "()I",
+                target_set,
+            );
+        }
+        return incomplete;
+    }
+
+    let mut is_external = resolve_object_method_component(
+        hierarchy,
+        method_index,
+        concrete_methods,
+        native_method_indices,
+        cha_cache,
+        cls,
+        m_name,
+        m_desc,
+        target_set,
+    );
+    if !is_external {
+        for ty in std::iter::once(cls.to_owned()).chain(hierarchy.all_subtypes(cls)) {
+            if hierarchy.interface_classes.contains(&ty) {
+                continue;
+            }
+            if hierarchy
+                .lookup_method_on_type(&ty, m_name, m_desc, concrete_methods)
+                .is_empty()
+                && !inherits_only_object_method(hierarchy, &ty)
+            {
+                is_external = true;
+                break;
+            }
+        }
+    }
+    is_external
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_objects_callback_type(
+    hierarchy: &ClassHierarchy,
+    method_index: &BTreeMap<MethodId, usize>,
+    concrete_methods: &BTreeSet<MethodId>,
+    native_method_indices: &BTreeSet<usize>,
+    cha_cache: &mut ChaTargetCache,
+    ty: &AType,
+    m_name: &str,
+    m_desc: &str,
+    is_deep_equals: bool,
+    target_set: &mut BTreeSet<usize>,
+) -> bool {
+    let mut check_one = |cls: &str, exact: bool| -> bool {
+        if is_deep_equals && cls.starts_with('[') {
+            return !is_exact_array_descriptor(cls);
+        }
+        resolve_objects_callback_class(
+            hierarchy,
+            method_index,
+            concrete_methods,
+            native_method_indices,
+            cha_cache,
+            cls,
+            exact,
+            m_name,
+            m_desc,
+            target_set,
+        )
+    };
+    match ty {
+        AType::Null => false,
+        AType::Unset | AType::Unknown => true,
+        AType::Class { name, exact } => check_one(name, *exact),
+        AType::Union(items) => {
+            let mut incomplete = false;
+            for (name, exact) in items {
+                incomplete |= check_one(name, *exact);
+            }
+            incomplete
+        }
+    }
+}
+
 fn simulate_method_body(
     cv: &ClassView<'_>,
     method: &MethodView<'_>,
@@ -1331,10 +1788,11 @@ fn simulate_method_body(
         && !hierarchy.effectively_final_classes.contains(&class_name);
 
     let mut local_flags = 0u16;
+    let is_native = (method.access_flags & ACC_NATIVE) != 0;
+    let is_synchronized = (method.access_flags & ACC_SYNCHRONIZED) != 0 && !is_native && !is_abstract;
     if (method.access_flags & ACC_SYNCHRONIZED) != 0 {
         local_flags |= FLAG_HAS_SYNC;
     }
-    let is_native = (method.access_flags & ACC_NATIVE) != 0;
     if is_native {
         local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
     }
@@ -1395,6 +1853,8 @@ fn simulate_method_body(
             all_callees: Vec::new(),
             has_non_field_reads_shared: is_native,
             has_non_field_writes_shared: is_native,
+            fresh_array_write_allocs: 0,
+            fresh_array_aastores: Vec::new(),
             field_reads: Vec::new(),
             field_writes: Vec::new(),
             init_this_putfields: BTreeSet::new(),
@@ -1402,7 +1862,11 @@ fn simulate_method_body(
             backward_edges: Vec::new(),
             cfg_succs: Vec::new(),
             instr_has_local_sync: Vec::new(),
+            instr_can_call_must_sync: Vec::new(),
+            instr_is_normal_return: Vec::new(),
             instr_callees: Vec::new(),
+            is_synchronized,
+            is_native,
             is_abstract,
             is_overridable,
         });
@@ -1431,10 +1895,13 @@ fn simulate_method_body(
     let mut local_returns_this = false;
     let mut return_call_sites = BTreeSet::new();
     let mut call_sites_by_instr: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut call_site_instr_idx: Vec<usize> = Vec::new();
     let mut indy_kinds: BTreeMap<usize, IndyKind> = BTreeMap::new();
     let mut call_sites: Vec<CallArgFlow> = Vec::new();
     let mut all_callees_set = BTreeSet::new();
     let mut instr_has_local_sync = vec![false; instrs.len()];
+    let mut instr_can_call_must_sync = vec![false; instrs.len()];
+    let mut instr_is_normal_return = vec![false; instrs.len()];
     let mut instr_callees: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); instrs.len()];
 
     let mut has_non_field_reads_shared = is_native;
@@ -1476,8 +1943,11 @@ fn simulate_method_body(
                 has_non_field_reads_shared = true;
             }
             OP_IASTORE..=OP_SASTORE => {
-                local_flags |= FLAG_WRITES_SHARED;
-                has_non_field_writes_shared = true;
+                // Handled precisely during abstract stack simulation (writes to non-escaping
+                // fresh local arrays stay local unless the array escapes or is returned).
+            }
+            OP_IRETURN..=OP_RETURN => {
+                instr_is_normal_return[idx] = true;
             }
             OP_MONITORENTER | OP_MONITOREXIT => {
                 local_flags |= FLAG_HAS_SYNC;
@@ -1589,31 +2059,44 @@ fn simulate_method_body(
 
                     let mut resolved_targets = Vec::new();
                     let mut fanout_exceeded = false;
-                    if instr.opcode == OP_INVOKEVIRTUAL || instr.opcode == OP_INVOKEINTERFACE {
-                        let (targets, exceeded) = resolve_virtual_cached(
+                    let obj_callback = if instr.opcode == OP_INVOKESTATIC {
+                        objects_callback_kind(owner, name, desc)
+                    } else {
+                        None
+                    };
+
+                    if obj_callback.is_none() {
+                        if instr.opcode == OP_INVOKEVIRTUAL || instr.opcode == OP_INVOKEINTERFACE {
+                            let (targets, exceeded) = resolve_virtual_cached(
+                                hierarchy,
+                                method_index,
+                                concrete_methods,
+                                cha_cache,
+                                owner,
+                                name,
+                                desc,
+                            );
+                            resolved_targets = targets;
+                            fanout_exceeded = exceeded;
+                        } else if let Some(target_idx) = resolve_static_or_special_method(
                             hierarchy,
                             method_index,
-                            concrete_methods,
-                            cha_cache,
                             owner,
                             name,
                             desc,
-                        );
-                        resolved_targets = targets;
-                        fanout_exceeded = exceeded;
-                    } else if let Some(target_idx) =
-                        resolve_static_or_special_method(hierarchy, method_index, owner, name, desc)
-                    {
-                        resolved_targets.push(target_idx);
+                        ) {
+                            resolved_targets.push(target_idx);
+                        }
                     }
 
                     let has_native_target = resolved_targets
                         .iter()
                         .any(|t| native_method_indices.contains(t));
-                    let has_external_target = resolved_targets.is_empty()
-                        || is_open_world_owner(owner)
-                        || fanout_exceeded
-                        || has_native_target;
+                    let has_external_target = obj_callback.is_none()
+                        && (resolved_targets.is_empty()
+                            || is_open_world_owner(owner)
+                            || fanout_exceeded
+                            || has_native_target);
                     let mut external_args_safe = false;
                     if fanout_exceeded {
                         local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
@@ -1630,10 +2113,21 @@ fn simulate_method_body(
                         if (ext_flags & FLAG_WRITES_SHARED) != 0 {
                             has_non_field_writes_shared = true;
                         }
-                        if (ext_flags & FLAG_HAS_SYNC) != 0 {
-                            instr_has_local_sync[idx] = true;
+                        let ext_has_sync = (ext_flags & FLAG_HAS_SYNC) != 0;
+                        if ext_has_sync && !fanout_exceeded && !has_native_target {
+                            if resolved_targets.is_empty() {
+                                instr_has_local_sync[idx] = true;
+                            } else {
+                                instr_can_call_must_sync[idx] = true;
+                            }
                         }
                         external_args_safe = args_safe && !fanout_exceeded && !has_native_target;
+                    } else if obj_callback.is_none()
+                        && !resolved_targets.is_empty()
+                        && !fanout_exceeded
+                        && !has_native_target
+                    {
+                        instr_can_call_must_sync[idx] = true;
                     }
 
                     if is_ref_return_type(desc) {
@@ -1645,14 +2139,25 @@ fn simulate_method_body(
                         instr_callees[idx].insert(t);
                     }
 
+                    let arg_slots = match obj_callback {
+                        Some(ObjectsCallbackKind::Equals | ObjectsCallbackKind::DeepEquals) => 1,
+                        Some(
+                            ObjectsCallbackKind::HashCode
+                            | ObjectsCallbackKind::HashVarargs
+                            | ObjectsCallbackKind::ToString,
+                        ) => 0,
+                        None => descriptor_param_count(desc).min(64),
+                    };
+
                     let site_idx = call_sites.len();
                     call_sites_by_instr.insert(idx, site_idx);
+                    call_site_instr_idx.push(idx);
                     call_sites.push(CallArgFlow {
                         site_idx,
                         owner: owner.to_owned(),
                         name: name.to_owned(),
                         desc: desc.to_owned(),
-                        args: vec![ArgFlow::default(); descriptor_param_count(desc).min(64)],
+                        args: vec![ArgFlow::default(); arg_slots],
                         receiver_param_bits: 0,
                         receiver_has_this: false,
                         receiver_alloc_ids: 0,
@@ -1664,6 +2169,7 @@ fn simulate_method_body(
                         own_or_super_init_safe,
                         external_args_safe,
                         is_object_method_indy: false,
+                        objects_callback: obj_callback,
                     });
                 }
             }
@@ -1818,11 +2324,21 @@ fn simulate_method_body(
                                     if (ext_flags & FLAG_WRITES_SHARED) != 0 {
                                         has_non_field_writes_shared = true;
                                     }
-                                    if (ext_flags & FLAG_HAS_SYNC) != 0 {
-                                        instr_has_local_sync[idx] = true;
+                                    let ext_has_sync = (ext_flags & FLAG_HAS_SYNC) != 0;
+                                    if ext_has_sync && !fanout_exceeded && !has_native_target {
+                                        if resolved_targets.is_empty() {
+                                            instr_has_local_sync[idx] = true;
+                                        } else {
+                                            instr_can_call_must_sync[idx] = true;
+                                        }
                                     }
                                     external_args_safe =
                                         args_safe && !fanout_exceeded && !has_native_target;
+                                } else if !resolved_targets.is_empty()
+                                    && !fanout_exceeded
+                                    && !has_native_target
+                                {
+                                    instr_can_call_must_sync[idx] = true;
                                 }
                                 IndyKind::Lambda { is_instance_impl }
                             } else {
@@ -1858,6 +2374,7 @@ fn simulate_method_body(
 
                     let site_idx = call_sites.len();
                     call_sites_by_instr.insert(idx, site_idx);
+                    call_site_instr_idx.push(idx);
                     indy_kinds.insert(idx, kind);
                     call_sites.push(CallArgFlow {
                         site_idx,
@@ -1876,6 +2393,7 @@ fn simulate_method_body(
                         own_or_super_init_safe: false,
                         external_args_safe,
                         is_object_method_indy,
+                        objects_callback: None,
                     });
                 }
             }
@@ -1937,19 +2455,24 @@ fn simulate_method_body(
             }
         }
     }
-    if backward_edges.is_empty() {
-        cfg_succs.clear();
-        instr_has_local_sync.clear();
-        instr_callees.clear();
-    }
+    // Retain CFG and per-instruction call/sync metadata for all methods so Phase 3b can compute
+    // `FLAG_MUST_SYNC` along normal returning paths even for non-looping helpers.
 
     let site_has_alloc_bit: Vec<bool> = call_sites
         .iter()
         .map(|s| s.return_alloc_bit.is_some())
         .collect();
 
+    let mut observed_obj_arg0_ty: BTreeMap<usize, AType> = BTreeMap::new();
+    let mut obj_varargs_arrays: BTreeMap<usize, AVal> = BTreeMap::new();
+    let mut obj_extra_vals: BTreeMap<usize, ArgFlow> = BTreeMap::new();
+    let mut alloc_array_elem_types = vec![AType::Unset; MAX_ALLOC_SITE_BITS];
+    let mut alloc_array_aastores = vec![ArgFlow::default(); MAX_ALLOC_SITE_BITS];
+    let mut fresh_array_write_allocs = 0u64;
+    let mut non_objects_hash_used_allocs = 0u64;
+
     // Forward abstract stack/locals simulation with exception_table edges and fallback seeding.
-    let init_state = initial_frame_state(method, max_locals);
+    let init_state = initial_frame_state(method, &class_name, hierarchy, max_locals);
     let mut in_states: Vec<Option<FrameState>> = vec![None; instrs.len()];
     let mut visits = vec![0usize; instrs.len()];
     let mut worklist = VecDeque::new();
@@ -2033,11 +2556,33 @@ fn simulate_method_body(
         let mut fallthrough = true;
         match instr.opcode {
             OP_NOP => {}
-            OP_ACONST_NULL
-            | OP_ICONST_M1..=OP_ICONST_5
+            OP_ACONST_NULL => {
+                state.push1(AVal::null_val());
+            }
+            OP_ICONST_M1..=OP_ICONST_5
             | OP_FCONST_0..=OP_FCONST_2
-            | OP_BIPUSH..=OP_LDC_W => {
+            | OP_BIPUSH
+            | OP_SIPUSH => {
                 state.push1(AVal::non_fresh());
+            }
+            OP_LDC | OP_LDC_W => {
+                let mut v = AVal::non_fresh();
+                if let Operand::CpIndex(cp_idx) = instr.operand {
+                    if let Some(slot) = cv.cp.slot(cp_idx) {
+                        if slot.tag == 8 {
+                            v.ty = AType::Class {
+                                name: "java/lang/String".to_owned(),
+                                exact: true,
+                            };
+                        } else if slot.tag == 7 {
+                            v.ty = AType::Class {
+                                name: "java/lang/Class".to_owned(),
+                                exact: true,
+                            };
+                        }
+                    }
+                }
+                state.push1(v);
             }
             OP_LCONST_0 | OP_LCONST_1 | OP_DCONST_0 | OP_DCONST_1 | OP_LDC2_W => {
                 state.push2_non_fresh();
@@ -2122,11 +2667,40 @@ fn simulate_method_body(
                 state.set_local(slot, v);
             }
             OP_IASTORE..=OP_SASTORE => {
-                if instr.opcode == OP_LASTORE || instr.opcode == OP_DASTORE {
-                    state.pop_n(4);
-                } else {
-                    let val = state.pop1();
+                let val = if instr.opcode == OP_LASTORE || instr.opcode == OP_DASTORE {
                     state.pop_n(2);
+                    AVal::non_fresh()
+                } else {
+                    state.pop1()
+                };
+                let _index = state.pop1();
+                let arrayref = state.pop1();
+                non_objects_hash_used_allocs |= val.alloc_ids;
+                if !arrayref.may_be_non_fresh
+                    && arrayref.alloc_ids != 0
+                    && arrayref.return_call_sites.is_empty()
+                {
+                    fresh_array_write_allocs |= arrayref.alloc_ids;
+                    if instr.opcode == OP_AASTORE {
+                        for b in 0..MAX_ALLOC_SITE_BITS {
+                            if (arrayref.alloc_ids & (1u64 << b)) != 0 {
+                                alloc_array_elem_types[b].join(&val.ty);
+                                let entry = &mut alloc_array_aastores[b];
+                                entry.param_bits |= val.param_bits;
+                                entry.has_this |= val.is_this;
+                                entry.alloc_ids |= val.alloc_ids;
+                                entry.is_ref = true;
+                                for &cs in &val.return_call_sites {
+                                    if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                        entry.call_sites.insert(cs);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    local_flags |= FLAG_WRITES_SHARED;
+                    has_non_field_writes_shared = true;
                     if instr.opcode == OP_AASTORE {
                         mark_val_escaped(
                             &val,
@@ -2283,6 +2857,7 @@ fn simulate_method_body(
             }
             OP_ARETURN => {
                 let val = state.pop1();
+                non_objects_hash_used_allocs |= val.alloc_ids;
                 if val.is_this {
                     local_this_escapes = true;
                     local_returns_this = true;
@@ -2302,10 +2877,15 @@ fn simulate_method_body(
             OP_GETSTATIC => {
                 if let Operand::CpIndex(cp_idx) = instr.operand {
                     let mref = cv.cp.member_ref(cp_idx)?;
-                    if is_two_slot_type(mref.descriptor.as_ref()) {
+                    let fdesc = mref.descriptor.as_ref();
+                    if is_two_slot_type(fdesc) {
                         state.push2_non_fresh();
                     } else {
-                        state.push1(AVal::non_fresh());
+                        let mut v = AVal::non_fresh();
+                        if is_ref_type_desc(fdesc) {
+                            v.ty = AType::from_descriptor(fdesc, hierarchy);
+                        }
+                        state.push1(v);
                     }
                 } else {
                     state.push1(AVal::non_fresh());
@@ -2315,10 +2895,15 @@ fn simulate_method_body(
                 let _ = state.pop1();
                 if let Operand::CpIndex(cp_idx) = instr.operand {
                     let mref = cv.cp.member_ref(cp_idx)?;
-                    if is_two_slot_type(mref.descriptor.as_ref()) {
+                    let fdesc = mref.descriptor.as_ref();
+                    if is_two_slot_type(fdesc) {
                         state.push2_non_fresh();
                     } else {
-                        state.push1(AVal::non_fresh());
+                        let mut v = AVal::non_fresh();
+                        if is_ref_type_desc(fdesc) {
+                            v.ty = AType::from_descriptor(fdesc, hierarchy);
+                        }
+                        state.push1(v);
                     }
                 } else {
                     state.push1(AVal::non_fresh());
@@ -2331,6 +2916,7 @@ fn simulate_method_body(
                         state.pop_n(2);
                     } else {
                         let val = state.pop1();
+                        non_objects_hash_used_allocs |= val.alloc_ids;
                         mark_val_escaped(
                             &val,
                             &site_has_alloc_bit,
@@ -2342,6 +2928,7 @@ fn simulate_method_body(
                     }
                 } else {
                     let val = state.pop1();
+                    non_objects_hash_used_allocs |= val.alloc_ids;
                     mark_val_escaped(
                         &val,
                         &site_has_alloc_bit,
@@ -2360,6 +2947,7 @@ fn simulate_method_body(
                         state.pop_n(2);
                     } else {
                         let val = state.pop1();
+                        non_objects_hash_used_allocs |= val.alloc_ids;
                         mark_val_escaped(
                             &val,
                             &site_has_alloc_bit,
@@ -2381,6 +2969,7 @@ fn simulate_method_body(
                     }
                 } else {
                     let val = state.pop1();
+                    non_objects_hash_used_allocs |= val.alloc_ids;
                     mark_val_escaped(
                         &val,
                         &site_has_alloc_bit,
@@ -2391,6 +2980,7 @@ fn simulate_method_body(
                     );
                 }
                 let objectref = state.pop1();
+                non_objects_hash_used_allocs |= objectref.alloc_ids;
                 if let Some(fid) = putfield_fid {
                     if fid.owner == class_name {
                         if objectref.is_strictly_this() {
@@ -2430,65 +3020,169 @@ fn simulate_method_body(
 
                     if let Some(&site_idx) = call_sites_by_instr.get(&idx) {
                         let site = &mut call_sites[site_idx];
-                        for (p_idx, (arg_val, pty)) in
-                            popped_args.iter().zip(param_types.iter()).enumerate()
-                        {
-                            let is_ref = is_ref_type_desc(pty);
-                            if let Some(slot) = site.args.get_mut(p_idx) {
-                                slot.param_bits |= arg_val.param_bits;
-                                slot.has_this |= arg_val.is_this;
-                                slot.alloc_ids |= arg_val.alloc_ids;
-                                slot.is_ref = is_ref;
-                                for &cs in &arg_val.return_call_sites {
-                                    if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
-                                        slot.call_sites.insert(cs);
-                                    }
-                                }
-                            } else if !site.targets.is_empty() {
-                                mark_val_escaped(
-                                    arg_val,
-                                    &site_has_alloc_bit,
-                                    &mut local_this_escapes,
-                                    &mut local_arg_escape_bits,
-                                    &mut local_escaped_alloc_ids,
-                                    &mut local_escaped_call_sites,
-                                );
+                        if site.objects_callback != Some(ObjectsCallbackKind::HashVarargs) {
+                            for arg_val in &popped_args {
+                                non_objects_hash_used_allocs |= arg_val.alloc_ids;
                             }
-                            if site.has_external_target && !site.external_args_safe {
-                                mark_val_escaped(
-                                    arg_val,
-                                    &site_has_alloc_bit,
-                                    &mut local_this_escapes,
-                                    &mut local_arg_escape_bits,
-                                    &mut local_escaped_alloc_ids,
-                                    &mut local_escaped_call_sites,
-                                );
+                            if let Some(ref recv) = receiver {
+                                non_objects_hash_used_allocs |= recv.alloc_ids;
                             }
                         }
-                        if let Some(recv) = receiver {
-                            site.receiver_param_bits |= recv.param_bits;
-                            site.receiver_has_this |= recv.is_this;
-                            site.receiver_alloc_ids |= recv.alloc_ids;
-                            for &cs in &recv.return_call_sites {
-                                if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
-                                    site.receiver_call_sites.insert(cs);
+                        if let Some(cb_kind) = site.objects_callback {
+                            match cb_kind {
+                                ObjectsCallbackKind::HashCode => {
+                                    if let Some(arg0) = popped_args.first() {
+                                        observed_obj_arg0_ty
+                                            .entry(site_idx)
+                                            .or_default()
+                                            .join(&arg0.ty);
+                                        site.receiver_param_bits |= arg0.param_bits;
+                                        site.receiver_has_this |= arg0.is_this;
+                                        site.receiver_alloc_ids |= arg0.alloc_ids;
+                                        for &cs in &arg0.return_call_sites {
+                                            if !site_has_alloc_bit.get(cs).copied().unwrap_or(false)
+                                            {
+                                                site.receiver_call_sites.insert(cs);
+                                            }
+                                        }
+                                    }
+                                }
+                                ObjectsCallbackKind::ToString => {
+                                    if let Some(arg0) = popped_args.first() {
+                                        observed_obj_arg0_ty
+                                            .entry(site_idx)
+                                            .or_default()
+                                            .join(&arg0.ty);
+                                        site.receiver_param_bits |= arg0.param_bits;
+                                        site.receiver_has_this |= arg0.is_this;
+                                        site.receiver_alloc_ids |= arg0.alloc_ids;
+                                        for &cs in &arg0.return_call_sites {
+                                            if !site_has_alloc_bit.get(cs).copied().unwrap_or(false)
+                                            {
+                                                site.receiver_call_sites.insert(cs);
+                                            }
+                                        }
+                                    }
+                                    if let Some(arg1) = popped_args.get(1) {
+                                        let entry = obj_extra_vals.entry(site_idx).or_default();
+                                        entry.param_bits |= arg1.param_bits;
+                                        entry.has_this |= arg1.is_this;
+                                        entry.alloc_ids |= arg1.alloc_ids;
+                                        entry.is_ref = true;
+                                        for &cs in &arg1.return_call_sites {
+                                            if !site_has_alloc_bit.get(cs).copied().unwrap_or(false)
+                                            {
+                                                entry.call_sites.insert(cs);
+                                            }
+                                        }
+                                    }
+                                }
+                                ObjectsCallbackKind::Equals | ObjectsCallbackKind::DeepEquals => {
+                                    if let Some(arg0) = popped_args.first() {
+                                        observed_obj_arg0_ty
+                                            .entry(site_idx)
+                                            .or_default()
+                                            .join(&arg0.ty);
+                                        site.receiver_param_bits |= arg0.param_bits;
+                                        site.receiver_has_this |= arg0.is_this;
+                                        site.receiver_alloc_ids |= arg0.alloc_ids;
+                                        for &cs in &arg0.return_call_sites {
+                                            if !site_has_alloc_bit.get(cs).copied().unwrap_or(false)
+                                            {
+                                                site.receiver_call_sites.insert(cs);
+                                            }
+                                        }
+                                    }
+                                    if let Some(arg1) = popped_args.get(1) {
+                                        if let Some(slot) = site.args.get_mut(0) {
+                                            slot.param_bits |= arg1.param_bits;
+                                            slot.has_this |= arg1.is_this;
+                                            slot.alloc_ids |= arg1.alloc_ids;
+                                            slot.is_ref = true;
+                                            for &cs in &arg1.return_call_sites {
+                                                if !site_has_alloc_bit
+                                                    .get(cs)
+                                                    .copied()
+                                                    .unwrap_or(false)
+                                                {
+                                                    slot.call_sites.insert(cs);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                ObjectsCallbackKind::HashVarargs => {
+                                    if let Some(arr_val) = popped_args.first() {
+                                        obj_varargs_arrays
+                                            .entry(site_idx)
+                                            .and_modify(|existing| {
+                                                existing.join(arr_val);
+                                            })
+                                            .or_insert_with(|| arr_val.clone());
+                                    }
                                 }
                             }
-                            if site.has_external_target {
-                                let skip_escape = if site.is_own_or_super_init {
-                                    site.own_or_super_init_safe
-                                } else {
-                                    site.external_args_safe
-                                };
-                                if !skip_escape {
+                        } else {
+                            for (p_idx, (arg_val, pty)) in
+                                popped_args.iter().zip(param_types.iter()).enumerate()
+                            {
+                                let is_ref = is_ref_type_desc(pty);
+                                if let Some(slot) = site.args.get_mut(p_idx) {
+                                    slot.param_bits |= arg_val.param_bits;
+                                    slot.has_this |= arg_val.is_this;
+                                    slot.alloc_ids |= arg_val.alloc_ids;
+                                    slot.is_ref = is_ref;
+                                    for &cs in &arg_val.return_call_sites {
+                                        if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                            slot.call_sites.insert(cs);
+                                        }
+                                    }
+                                } else if !site.targets.is_empty() {
                                     mark_val_escaped(
-                                        &recv,
+                                        arg_val,
                                         &site_has_alloc_bit,
                                         &mut local_this_escapes,
                                         &mut local_arg_escape_bits,
                                         &mut local_escaped_alloc_ids,
                                         &mut local_escaped_call_sites,
                                     );
+                                }
+                                if site.has_external_target && !site.external_args_safe {
+                                    mark_val_escaped(
+                                        arg_val,
+                                        &site_has_alloc_bit,
+                                        &mut local_this_escapes,
+                                        &mut local_arg_escape_bits,
+                                        &mut local_escaped_alloc_ids,
+                                        &mut local_escaped_call_sites,
+                                    );
+                                }
+                            }
+                            if let Some(recv) = receiver {
+                                site.receiver_param_bits |= recv.param_bits;
+                                site.receiver_has_this |= recv.is_this;
+                                site.receiver_alloc_ids |= recv.alloc_ids;
+                                for &cs in &recv.return_call_sites {
+                                    if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                        site.receiver_call_sites.insert(cs);
+                                    }
+                                }
+                                if site.has_external_target {
+                                    let skip_escape = if site.is_own_or_super_init {
+                                        site.own_or_super_init_safe
+                                    } else {
+                                        site.external_args_safe
+                                    };
+                                    if !skip_escape {
+                                        mark_val_escaped(
+                                            &recv,
+                                            &site_has_alloc_bit,
+                                            &mut local_this_escapes,
+                                            &mut local_arg_escape_bits,
+                                            &mut local_escaped_alloc_ids,
+                                            &mut local_escaped_call_sites,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2498,11 +3192,47 @@ fn simulate_method_body(
                             if is_two_slot_type(ret) {
                                 state.push2_non_fresh();
                             } else if is_ref_return_type(desc) {
-                                state.push1(AVal::call_result(
+                                let mut ret_ty = AType::from_descriptor(ret, hierarchy);
+                                if mref.owner.as_ref() == "java/util/Objects" {
+                                    if mref.name.as_ref() == "requireNonNull"
+                                        && !desc.contains("Ljava/util/function/Supplier;")
+                                    {
+                                        if let Some(arg0) = popped_args.first() {
+                                            ret_ty = arg0.ty.clone();
+                                        }
+                                    } else if mref.name.as_ref() == "requireNonNullElse" {
+                                        if let (Some(a0), Some(a1)) =
+                                            (popped_args.first(), popped_args.get(1))
+                                        {
+                                            let mut joined = a0.ty.clone();
+                                            joined.join(&a1.ty);
+                                            ret_ty = joined;
+                                        }
+                                    }
+                                }
+                                let mut res_val = AVal::call_result(
                                     site_idx,
                                     instr_alloc_bit[idx],
                                     site.has_external_target || site.targets.is_empty(),
-                                ));
+                                    ret_ty,
+                                );
+                                if site.objects_callback == Some(ObjectsCallbackKind::ToString) {
+                                    if let Some(default_str) = popped_args.get(1) {
+                                        res_val.param_bits |= default_str.param_bits;
+                                        res_val.is_this |= default_str.is_this;
+                                        res_val.alloc_ids |= default_str.alloc_ids;
+                                        for &cs in &default_str.return_call_sites {
+                                            if !site_has_alloc_bit
+                                                .get(cs)
+                                                .copied()
+                                                .unwrap_or(false)
+                                            {
+                                                res_val.return_call_sites.insert(cs);
+                                            }
+                                        }
+                                    }
+                                }
+                                state.push1(res_val);
                             } else {
                                 state.push1(AVal::non_fresh());
                             }
@@ -2526,6 +3256,9 @@ fn simulate_method_body(
                     }
                     popped_args.reverse();
 
+                    for arg_val in &popped_args {
+                        non_objects_hash_used_allocs |= arg_val.alloc_ids;
+                    }
                     let kind = indy_kinds.get(&idx).copied().unwrap_or(IndyKind::Unknown);
                     if let Some(&site_idx) = call_sites_by_instr.get(&idx) {
                         let site = &mut call_sites[site_idx];
@@ -2698,30 +3431,105 @@ fn simulate_method_body(
                 }
             }
             OP_NEW => {
-                state.push1(AVal::fresh_alloc(instr_alloc_bit[idx]));
+                let ty = if let Operand::CpIndex(cp_idx) = instr.operand {
+                    match cv.cp.class_name(cp_idx) {
+                        Ok(cls) => AType::Class {
+                            name: cls.into_owned(),
+                            exact: true,
+                        },
+                        Err(_) => AType::Unknown,
+                    }
+                } else {
+                    AType::Unknown
+                };
+                state.push1(AVal::fresh_alloc(instr_alloc_bit[idx], ty));
             }
-            OP_NEWARRAY | OP_ANEWARRAY => {
+            OP_NEWARRAY => {
                 state.pop_n(1);
-                state.push1(AVal::fresh_alloc(instr_alloc_bit[idx]));
+                let arr_desc = match instr.operand {
+                    Operand::NewArray(4) => Some("[Z"),
+                    Operand::NewArray(5) => Some("[C"),
+                    Operand::NewArray(6) => Some("[F"),
+                    Operand::NewArray(7) => Some("[D"),
+                    Operand::NewArray(8) => Some("[B"),
+                    Operand::NewArray(9) => Some("[S"),
+                    Operand::NewArray(10) => Some("[I"),
+                    Operand::NewArray(11) => Some("[J"),
+                    _ => None,
+                };
+                let ty = arr_desc.map_or(AType::Unknown, |d| AType::Class {
+                    name: d.to_owned(),
+                    exact: true,
+                });
+                state.push1(AVal::fresh_alloc(instr_alloc_bit[idx], ty));
+            }
+            OP_ANEWARRAY => {
+                state.pop_n(1);
+                let ty = if let Operand::CpIndex(cp_idx) = instr.operand {
+                    match cv.cp.class_name(cp_idx) {
+                        Ok(cls) => {
+                            let name = if cls.starts_with('[') {
+                                format!("[{cls}")
+                            } else {
+                                format!("[L{cls};")
+                            };
+                            AType::Class {
+                                exact: is_exact_array_descriptor(&name),
+                                name,
+                            }
+                        }
+                        Err(_) => AType::Unknown,
+                    }
+                } else {
+                    AType::Unknown
+                };
+                state.push1(AVal::fresh_alloc(instr_alloc_bit[idx], ty));
             }
             OP_MULTIANEWARRAY => {
-                let dims = match instr.operand {
-                    Operand::MultiANewArray { dimensions, .. } => dimensions as usize,
-                    _ => 1,
+                let (dims, ty) = match instr.operand {
+                    Operand::MultiANewArray {
+                        cp_index,
+                        dimensions,
+                    } => {
+                        let ty = match cv.cp.class_name(cp_index) {
+                            Ok(cls) => AType::Class {
+                                exact: is_exact_array_descriptor(cls.as_ref()),
+                                name: cls.into_owned(),
+                            },
+                            Err(_) => AType::Unknown,
+                        };
+                        (dimensions as usize, ty)
+                    }
+                    _ => (1, AType::Unknown),
                 };
                 state.pop_n(dims);
-                state.push1(AVal::fresh_alloc(instr_alloc_bit[idx]));
+                state.push1(AVal::fresh_alloc(instr_alloc_bit[idx], ty));
             }
             OP_ARRAYLENGTH | OP_INSTANCEOF => {
                 state.pop_n(1);
                 state.push1(AVal::non_fresh());
             }
             OP_CHECKCAST => {
-                let v = state.pop1();
+                let mut v = state.pop1();
+                if let Operand::CpIndex(cp_idx) = instr.operand {
+                    if let Ok(cls) = cv.cp.class_name(cp_idx) {
+                        let cls = cls.as_ref();
+                        if cls != "java/lang/Object" && v.ty != AType::Null {
+                            let keep_narrower = matches!(
+                                &v.ty,
+                                AType::Class { name, .. } if hierarchy.is_subclass_of(name, cls)
+                            );
+                            if !keep_narrower {
+                                v.ty = AType::from_internal_name(cls, hierarchy);
+                            }
+                        }
+                    }
+                }
                 state.push1(v);
             }
             OP_ATHROW => {
                 let val = state.pop1();
+                non_objects_hash_used_allocs |= val.alloc_ids;
                 mark_val_escaped(
                     &val,
                     &site_has_alloc_bit,
@@ -2734,6 +3542,7 @@ fn simulate_method_body(
             }
             OP_MONITORENTER => {
                 let val = state.pop1();
+                non_objects_hash_used_allocs |= val.alloc_ids;
                 mark_val_escaped(
                     &val,
                     &site_has_alloc_bit,
@@ -2769,6 +3578,230 @@ fn simulate_method_body(
             }
         }
     }
+
+    // Resolve `java/util/Objects` callback sites now that argument types and local varargs arrays
+    // have converged across all CFG paths.
+    for (site_idx, site) in call_sites.iter_mut().enumerate() {
+        let Some(cb_kind) = site.objects_callback else {
+            continue;
+        };
+        let mut target_set = BTreeSet::new();
+        let mut is_incomplete = false;
+        match cb_kind {
+            ObjectsCallbackKind::HashCode => {
+                let ty = observed_obj_arg0_ty
+                    .get(&site_idx)
+                    .cloned()
+                    .unwrap_or(AType::Unknown);
+                is_incomplete = resolve_objects_callback_type(
+                    hierarchy,
+                    method_index,
+                    concrete_methods,
+                    native_method_indices,
+                    cha_cache,
+                    &ty,
+                    "hashCode",
+                    "()I",
+                    false,
+                    &mut target_set,
+                );
+            }
+            ObjectsCallbackKind::ToString => {
+                let ty = observed_obj_arg0_ty
+                    .get(&site_idx)
+                    .cloned()
+                    .unwrap_or(AType::Unknown);
+                is_incomplete = resolve_objects_callback_type(
+                    hierarchy,
+                    method_index,
+                    concrete_methods,
+                    native_method_indices,
+                    cha_cache,
+                    &ty,
+                    "toString",
+                    "()Ljava/lang/String;",
+                    false,
+                    &mut target_set,
+                );
+            }
+            ObjectsCallbackKind::Equals => {
+                let ty = observed_obj_arg0_ty
+                    .get(&site_idx)
+                    .cloned()
+                    .unwrap_or(AType::Unknown);
+                is_incomplete = resolve_objects_callback_type(
+                    hierarchy,
+                    method_index,
+                    concrete_methods,
+                    native_method_indices,
+                    cha_cache,
+                    &ty,
+                    "equals",
+                    "(Ljava/lang/Object;)Z",
+                    false,
+                    &mut target_set,
+                );
+            }
+            ObjectsCallbackKind::DeepEquals => {
+                let ty = observed_obj_arg0_ty
+                    .get(&site_idx)
+                    .cloned()
+                    .unwrap_or(AType::Unknown);
+                is_incomplete = resolve_objects_callback_type(
+                    hierarchy,
+                    method_index,
+                    concrete_methods,
+                    native_method_indices,
+                    cha_cache,
+                    &ty,
+                    "equals",
+                    "(Ljava/lang/Object;)Z",
+                    true,
+                    &mut target_set,
+                );
+            }
+            ObjectsCallbackKind::HashVarargs => {
+                let arr_val = obj_varargs_arrays
+                    .get(&site_idx)
+                    .cloned()
+                    .unwrap_or_else(AVal::non_fresh);
+                if arr_val.ty == AType::Null {
+                    is_incomplete = false;
+                } else if !arr_val.may_be_non_fresh
+                    && arr_val.alloc_ids != 0
+                    && arr_val.return_call_sites.is_empty()
+                    && (non_objects_hash_used_allocs & arr_val.alloc_ids) == 0
+                    && (local_escaped_alloc_ids & arr_val.alloc_ids) == 0
+                {
+                    for b in 0..MAX_ALLOC_SITE_BITS {
+                        if (arr_val.alloc_ids & (1u64 << b)) != 0 {
+                            let af = &alloc_array_aastores[b];
+                            site.receiver_param_bits |= af.param_bits;
+                            site.receiver_has_this |= af.has_this;
+                            site.receiver_alloc_ids |= af.alloc_ids;
+                            site.receiver_call_sites.extend(af.call_sites.iter().copied());
+
+                            let elem_ty = &alloc_array_elem_types[b];
+                            if !matches!(elem_ty, AType::Unset) {
+                                is_incomplete |= resolve_objects_callback_type(
+                                    hierarchy,
+                                    method_index,
+                                    concrete_methods,
+                                    native_method_indices,
+                                    cha_cache,
+                                    elem_ty,
+                                    "hashCode",
+                                    "()I",
+                                    false,
+                                    &mut target_set,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    match &arr_val.ty {
+                        AType::Class { name, .. } if name.starts_with('[') => {
+                            if name.starts_with("[[") || is_exact_array_descriptor(name) {
+                                is_incomplete = false;
+                            } else if let Some(elem) =
+                                name.strip_prefix("[L").and_then(|s| s.strip_suffix(';'))
+                            {
+                                is_incomplete = resolve_objects_callback_class(
+                                    hierarchy,
+                                    method_index,
+                                    concrete_methods,
+                                    native_method_indices,
+                                    cha_cache,
+                                    elem,
+                                    false,
+                                    "hashCode",
+                                    "()I",
+                                    &mut target_set,
+                                );
+                            } else {
+                                is_incomplete = true;
+                            }
+                        }
+                        _ => is_incomplete = true,
+                    }
+                    if is_incomplete {
+                        mark_val_escaped(
+                            &arr_val,
+                            &site_has_alloc_bit,
+                            &mut local_this_escapes,
+                            &mut local_arg_escape_bits,
+                            &mut local_escaped_alloc_ids,
+                            &mut local_escaped_call_sites,
+                        );
+                    }
+                }
+            }
+        }
+
+        let targets: Vec<usize> = target_set.into_iter().collect();
+        let instr_idx = call_site_instr_idx[site_idx];
+        for &t in &targets {
+            all_callees_set.insert(t);
+            instr_callees[instr_idx].insert(t);
+        }
+        site.targets = targets;
+        if is_incomplete {
+            site.has_external_target = true;
+            site.external_args_safe = false;
+            local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
+            has_non_field_reads_shared = true;
+            has_non_field_writes_shared = true;
+
+            if site.receiver_has_this {
+                local_this_escapes = true;
+            }
+            local_arg_escape_bits |= site.receiver_param_bits;
+            local_escaped_alloc_ids |= site.receiver_alloc_ids;
+            local_escaped_call_sites.extend(site.receiver_call_sites.iter().copied());
+            for arg in &site.args {
+                if arg.is_ref {
+                    if arg.has_this {
+                        local_this_escapes = true;
+                    }
+                    local_arg_escape_bits |= arg.param_bits;
+                    local_escaped_alloc_ids |= arg.alloc_ids;
+                    local_escaped_call_sites.extend(arg.call_sites.iter().copied());
+                }
+            }
+            if let Some(extra) = obj_extra_vals.get(&site_idx) {
+                if extra.has_this {
+                    local_this_escapes = true;
+                }
+                local_arg_escape_bits |= extra.param_bits;
+                local_escaped_alloc_ids |= extra.alloc_ids;
+                local_escaped_call_sites.extend(extra.call_sites.iter().copied());
+            }
+            if cb_kind == ObjectsCallbackKind::HashVarargs {
+                if let Some(arr_val) = obj_varargs_arrays.get(&site_idx) {
+                    mark_val_escaped(
+                        arr_val,
+                        &site_has_alloc_bit,
+                        &mut local_this_escapes,
+                        &mut local_arg_escape_bits,
+                        &mut local_escaped_alloc_ids,
+                        &mut local_escaped_call_sites,
+                    );
+                }
+            }
+        } else {
+            site.has_external_target = false;
+            site.external_args_safe = true;
+        }
+    }
+
+    let fresh_array_aastores: Vec<(u64, ArgFlow)> = alloc_array_aastores
+        .into_iter()
+        .enumerate()
+        .filter(|(_, af)| {
+            af.param_bits != 0 || af.has_this || af.alloc_ids != 0 || !af.call_sites.is_empty()
+        })
+        .map(|(b, af)| (1u64 << b, af))
+        .collect();
 
     let total_params = descriptor_param_count(&descriptor).min(64);
     let full_mask_limit = if total_params == 64 {
@@ -2806,6 +3839,8 @@ fn simulate_method_body(
         all_callees: all_callees_set.into_iter().collect(),
         has_non_field_reads_shared,
         has_non_field_writes_shared,
+        fresh_array_write_allocs,
+        fresh_array_aastores,
         field_reads,
         field_writes,
         init_this_putfields,
@@ -2813,7 +3848,11 @@ fn simulate_method_body(
         backward_edges,
         cfg_succs,
         instr_has_local_sync,
+        instr_can_call_must_sync,
+        instr_is_normal_return,
         instr_callees,
+        is_synchronized,
+        is_native,
         is_abstract,
         is_overridable,
     };
@@ -3260,6 +4299,17 @@ pub fn compute_classpath_summary(
                         }
                     }
 
+                    for (arr_bit, elem_af) in &ir.fresh_array_aastores {
+                        if ((new_allocs | returned_alloc_ids[u]) & *arr_bit) != 0 {
+                            arg_bits |= elem_af.param_bits;
+                            if elem_af.has_this {
+                                new_this = true;
+                            }
+                            new_allocs |= elem_af.alloc_ids;
+                            new_sites.extend(elem_af.call_sites.iter().copied());
+                        }
+                    }
+
                     let total_params = descriptor_param_count(&ir.id.descriptor).min(64);
                     let full_mask_limit = if total_params == 64 {
                         u64::MAX
@@ -3358,7 +4408,7 @@ pub fn compute_classpath_summary(
     }
 
     // Recompute local `FLAG_READS_SHARED` / `FLAG_WRITES_SHARED` from converged `ef_fields_map`.
-    for ir in &mut method_irs {
+    for (u, ir) in method_irs.iter_mut().enumerate() {
         let mut updated_local = ir.local_flags & !(FLAG_READS_SHARED | FLAG_WRITES_SHARED);
         if ir.has_non_field_reads_shared
             || ir.field_reads.iter().any(|fid| !ef_fields_map.contains_key(fid))
@@ -3377,7 +4427,9 @@ pub fn compute_classpath_summary(
             };
             !is_safe_ef_write
         });
-        if ir.has_non_field_writes_shared || has_unsafe_write {
+        let has_escaped_fresh_array_write =
+            ((escaped_alloc_ids[u] | returned_alloc_ids[u]) & ir.fresh_array_write_allocs) != 0;
+        if ir.has_non_field_writes_shared || has_unsafe_write || has_escaped_fresh_array_write {
             updated_local |= FLAG_WRITES_SHARED;
         }
         ir.local_flags = updated_local;
@@ -3401,8 +4453,25 @@ pub fn compute_classpath_summary(
         &mut escaped_call_sites,
     );
 
-    // Phase 3b: Using converged `FLAG_HAS_SYNC`, evaluate sync-avoiding backward loops and propagate
-    // `FLAG_HAS_YIELD_FREE_LOOP` monotonically bottom-up across SCCs.
+    // Phase 3b: Compute `FLAG_MUST_SYNC` bottom-up across SCCs, evaluate sync-avoiding backward
+    // loops using `FLAG_MUST_SYNC`, and propagate `FLAG_HAS_YIELD_FREE_LOOP` monotonically.
+    for scc in &sccs {
+        loop {
+            let mut changed = false;
+            for &u in scc {
+                if (flags[u] & FLAG_MUST_SYNC) != 0 {
+                    continue;
+                }
+                if method_must_sync_on_all_normal_returns(&method_irs[u], &flags) {
+                    flags[u] |= FLAG_MUST_SYNC;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
     for (u, ir) in method_irs.iter().enumerate() {
         let has_own_yield_free_loop = ir.backward_edges.iter().any(|&(target_idx, back_idx)| {
             has_sync_free_path(
@@ -3410,6 +4479,7 @@ pub fn compute_classpath_summary(
                 back_idx,
                 &ir.cfg_succs,
                 &ir.instr_has_local_sync,
+                &ir.instr_can_call_must_sync,
                 &ir.instr_callees,
                 &flags,
             )
@@ -3417,6 +4487,9 @@ pub fn compute_classpath_summary(
         if has_own_yield_free_loop {
             flags[u] |= FLAG_HAS_YIELD_FREE_LOOP;
         }
+    }
+    for f in &mut flags {
+        *f &= !FLAG_MUST_SYNC;
     }
     for scc in &sccs {
         loop {
@@ -6680,6 +7753,487 @@ mod tests {
         assert_ne!(
             find_method(&summary, "pkg/PureToStringRecord", "hashCode").flags & FLAG_WRITES_SHARED,
             0
+        );
+    }
+
+    #[test]
+    fn cha01_objects_callbacks_model_virtual_effects_escapes_and_preserve_pure_helpers() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        // 1. PureLeaf (final, pure hashCode / equals / toString).
+        let mut pure_leaf = ClassBuilder::new("pkg/PureObjLeaf");
+        pure_leaf.access_flags(ACC_PUBLIC | ACC_FINAL);
+        pure_leaf.add_method(
+            ACC_PUBLIC,
+            "hashCode",
+            "()I",
+            Some(vec![OP_ICONST_M1, OP_IRETURN]),
+        );
+        pure_leaf.add_method(
+            ACC_PUBLIC,
+            "equals",
+            "(Ljava/lang/Object;)Z",
+            Some(vec![OP_ICONST_M1, OP_IRETURN]),
+        );
+        pure_leaf.add_method(
+            ACC_PUBLIC,
+            "toString",
+            "()Ljava/lang/String;",
+            Some(vec![OP_ACONST_NULL, OP_ARETURN]),
+        );
+        let pure_leaf_bytes = pure_leaf.build();
+
+        // 2. ImpureObj:
+        //    - <init>() writes `this.f` and calls `Objects.hashCode(this)` -> `this` escapes in
+        //      hashCode(), so `f` must NOT be effectively final!
+        //    - hashCode() writes `shared` AND escapes `this`.
+        //    - equals(Object other) writes `shared` AND leaks `other` (arg 0).
+        //    - toString() sets `FLAG_HAS_ENV_OR_CLOCK` (calls System.nanoTime).
+        let mut imp = ClassBuilder::new("pkg/ImpureObj");
+        imp.access_flags(ACC_PUBLIC | ACC_FINAL);
+        imp.add_field(ACC_PUBLIC | ACC_STATIC, "shared", "I");
+        imp.add_field(ACC_PUBLIC | ACC_STATIC, "leaked", "Ljava/lang/Object;");
+        imp.add_field(ACC_PUBLIC, "f", "I");
+
+        let obj_init = imp.add_methodref("java/lang/Object", "<init>", "()V");
+        let f_ref = imp.add_fieldref("pkg/ImpureObj", "f", "I");
+        let shared_ref = imp.add_fieldref("pkg/ImpureObj", "shared", "I");
+        let leaked_ref = imp.add_fieldref("pkg/ImpureObj", "leaked", "Ljava/lang/Object;");
+        let obj_hashcode = imp.add_methodref("java/util/Objects", "hashCode", "(Ljava/lang/Object;)I");
+        let nano_time = imp.add_methodref("java/lang/System", "nanoTime", "()J");
+
+        let mut imp_init = vec![OP_ALOAD_0];
+        emit_u16_op(&mut imp_init, OP_INVOKESPECIAL, obj_init);
+        imp_init.push(OP_ALOAD_0);
+        imp_init.push(OP_ICONST_M1);
+        emit_u16_op(&mut imp_init, OP_PUTFIELD, f_ref);
+        imp_init.push(OP_ALOAD_0);
+        emit_u16_op(&mut imp_init, OP_INVOKESTATIC, obj_hashcode);
+        imp_init.push(OP_POP);
+        imp_init.push(OP_RETURN);
+        imp.add_method(ACC_PUBLIC, "<init>", "()V", Some(imp_init));
+
+        let mut imp_hc = vec![OP_ICONST_M1];
+        emit_u16_op(&mut imp_hc, OP_PUTSTATIC, shared_ref);
+        imp_hc.push(OP_ALOAD_0);
+        emit_u16_op(&mut imp_hc, OP_PUTSTATIC, leaked_ref);
+        imp_hc.push(OP_ICONST_M1);
+        imp_hc.push(OP_IRETURN);
+        imp.add_method(ACC_PUBLIC, "hashCode", "()I", Some(imp_hc));
+
+        let mut imp_eq = vec![OP_ICONST_M1];
+        emit_u16_op(&mut imp_eq, OP_PUTSTATIC, shared_ref);
+        imp_eq.push(OP_ALOAD_0);
+        emit_u16_op(&mut imp_eq, OP_PUTSTATIC, leaked_ref);
+        imp_eq.push(OP_ALOAD_1);
+        emit_u16_op(&mut imp_eq, OP_PUTSTATIC, leaked_ref);
+        imp_eq.push(OP_ICONST_M1);
+        imp_eq.push(OP_IRETURN);
+        imp.add_method(ACC_PUBLIC, "equals", "(Ljava/lang/Object;)Z", Some(imp_eq));
+
+        let mut imp_ts = Vec::new();
+        emit_u16_op(&mut imp_ts, OP_INVOKESTATIC, nano_time);
+        imp_ts.push(OP_POP2);
+        imp_ts.push(OP_ACONST_NULL);
+        imp_ts.push(OP_ARETURN);
+        imp.add_method(ACC_PUBLIC, "toString", "()Ljava/lang/String;", Some(imp_ts));
+        let imp_bytes = imp.build();
+
+        // 3. Caller exercising pure Objects helpers, pure callbacks, impure callbacks, varargs hash,
+        //    and incomplete/open-world Object callbacks.
+        let mut caller = ClassBuilder::new("pkg/ObjectsCaller");
+        caller.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let m_is_null = caller.add_methodref("java/util/Objects", "isNull", "(Ljava/lang/Object;)Z");
+        let m_non_null = caller.add_methodref("java/util/Objects", "nonNull", "(Ljava/lang/Object;)Z");
+        let m_req = caller.add_methodref(
+            "java/util/Objects",
+            "requireNonNull",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let m_req_sup = caller.add_methodref(
+            "java/util/Objects",
+            "requireNonNull",
+            "(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;",
+        );
+        let m_check_idx = caller.add_methodref("java/util/Objects", "checkIndex", "(II)I");
+        let m_hc = caller.add_methodref("java/util/Objects", "hashCode", "(Ljava/lang/Object;)I");
+        let m_hash = caller.add_methodref("java/util/Objects", "hash", "([Ljava/lang/Object;)I");
+        let m_eq = caller.add_methodref(
+            "java/util/Objects",
+            "equals",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+        );
+        let m_deq = caller.add_methodref(
+            "java/util/Objects",
+            "deepEquals",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+        );
+        let m_ts = caller.add_methodref(
+            "java/util/Objects",
+            "toString",
+            "(Ljava/lang/Object;)Ljava/lang/String;",
+        );
+        let m_ts_def = caller.add_methodref(
+            "java/util/Objects",
+            "toString",
+            "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;",
+        );
+        let obj_cls = caller.add_class("java/lang/Object");
+
+        // pureHelpers(Object o, int idx): isNull, nonNull, requireNonNull, checkIndex -> MUST stay pure & non-escaping.
+        let mut code_pure_helpers = vec![OP_ALOAD_0];
+        emit_u16_op(&mut code_pure_helpers, OP_INVOKESTATIC, m_is_null);
+        code_pure_helpers.push(OP_POP);
+        code_pure_helpers.push(OP_ALOAD_0);
+        emit_u16_op(&mut code_pure_helpers, OP_INVOKESTATIC, m_non_null);
+        code_pure_helpers.push(OP_POP);
+        code_pure_helpers.push(OP_ALOAD_0);
+        emit_u16_op(&mut code_pure_helpers, OP_INVOKESTATIC, m_req);
+        code_pure_helpers.push(OP_POP);
+        code_pure_helpers.push(OP_ILOAD_1);
+        code_pure_helpers.push(OP_ICONST_5);
+        emit_u16_op(&mut code_pure_helpers, OP_INVOKESTATIC, m_check_idx);
+        code_pure_helpers.push(OP_IRETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "pureHelpers",
+            "(Ljava/lang/Object;I)I",
+            Some(code_pure_helpers),
+        );
+
+        // reqSupplier(Object o, Supplier s): Objects.requireNonNull(o, s) -> NOT pure, args escape.
+        let mut code_req_sup = vec![OP_ALOAD_0, OP_ALOAD_1];
+        emit_u16_op(&mut code_req_sup, OP_INVOKESTATIC, m_req_sup);
+        code_req_sup.push(OP_POP);
+        code_req_sup.push(OP_RETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "reqSupplier",
+            "(Ljava/lang/Object;Ljava/util/function/Supplier;)V",
+            Some(code_req_sup),
+        );
+
+        // pureCallbacks(PureObjLeaf a, PureObjLeaf b, String def):
+        // hashCode(a), hash(a), equals(a, b), deepEquals(a, b), toString(a), toString(a, def) -> pure & non-escaping.
+        let mut code_pure_cb = vec![OP_ALOAD_0];
+        emit_u16_op(&mut code_pure_cb, OP_INVOKESTATIC, m_hc);
+        code_pure_cb.push(OP_POP);
+        code_pure_cb.push(OP_ICONST_1);
+        emit_u16_op(&mut code_pure_cb, OP_ANEWARRAY, obj_cls);
+        code_pure_cb.push(OP_DUP);
+        code_pure_cb.push(OP_ICONST_0);
+        code_pure_cb.push(OP_ALOAD_0);
+        code_pure_cb.push(OP_AASTORE);
+        emit_u16_op(&mut code_pure_cb, OP_INVOKESTATIC, m_hash);
+        code_pure_cb.push(OP_POP);
+        code_pure_cb.push(OP_ALOAD_0);
+        code_pure_cb.push(OP_ALOAD_1);
+        emit_u16_op(&mut code_pure_cb, OP_INVOKESTATIC, m_eq);
+        code_pure_cb.push(OP_POP);
+        code_pure_cb.push(OP_ALOAD_0);
+        code_pure_cb.push(OP_ALOAD_1);
+        emit_u16_op(&mut code_pure_cb, OP_INVOKESTATIC, m_deq);
+        code_pure_cb.push(OP_POP);
+        code_pure_cb.push(OP_ALOAD_0);
+        emit_u16_op(&mut code_pure_cb, OP_INVOKESTATIC, m_ts);
+        code_pure_cb.push(OP_POP);
+        code_pure_cb.push(OP_ALOAD_0);
+        code_pure_cb.push(OP_ALOAD_2);
+        emit_u16_op(&mut code_pure_cb, OP_INVOKESTATIC, m_ts_def);
+        code_pure_cb.push(OP_POP);
+        code_pure_cb.push(OP_RETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "pureCallbacks",
+            "(Lpkg/PureObjLeaf;Lpkg/PureObjLeaf;Ljava/lang/String;)V",
+            Some(code_pure_cb),
+        );
+
+        // impureEquals(ImpureObj a, Object b): Objects.equals(a, b) -> WRITES_SHARED and escapes both a (arg0) & b (arg1)!
+        let mut code_imp_eq = vec![OP_ALOAD_0, OP_ALOAD_1];
+        emit_u16_op(&mut code_imp_eq, OP_INVOKESTATIC, m_eq);
+        code_imp_eq.push(OP_IRETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "impureEquals",
+            "(Lpkg/ImpureObj;Ljava/lang/Object;)Z",
+            Some(code_imp_eq),
+        );
+
+        // impureToString(ImpureObj a): Objects.toString(a) -> inherits FLAG_HAS_ENV_OR_CLOCK!
+        let mut code_imp_ts = vec![OP_ALOAD_0];
+        emit_u16_op(&mut code_imp_ts, OP_INVOKESTATIC, m_ts);
+        code_imp_ts.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "impureToString",
+            "(Lpkg/ImpureObj;)Ljava/lang/String;",
+            Some(code_imp_ts),
+        );
+
+        // impureHashVarargs(ImpureObj a): Objects.hash(a) -> WRITES_SHARED and escapes a!
+        let mut code_imp_hash = vec![OP_ICONST_1];
+        emit_u16_op(&mut code_imp_hash, OP_ANEWARRAY, obj_cls);
+        code_imp_hash.push(OP_DUP);
+        code_imp_hash.push(OP_ICONST_0);
+        code_imp_hash.push(OP_ALOAD_0);
+        code_imp_hash.push(OP_AASTORE);
+        emit_u16_op(&mut code_imp_hash, OP_INVOKESTATIC, m_hash);
+        code_imp_hash.push(OP_IRETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "impureHashVarargs",
+            "(Lpkg/ImpureObj;)I",
+            Some(code_imp_hash),
+        );
+
+        // openObjectDeepEquals(Object a, Object b): Objects.deepEquals(a, b) -> conservative effects & escapes.
+        let mut code_open_deq = vec![OP_ALOAD_0, OP_ALOAD_1];
+        emit_u16_op(&mut code_open_deq, OP_INVOKESTATIC, m_deq);
+        code_open_deq.push(OP_IRETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "openObjectDeepEquals",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            Some(code_open_deq),
+        );
+
+        // openHashVarargs(Object o): Objects.hash(o) -> incomplete resolution -> conservative effects & escapes.
+        let mut code_open_hash = vec![OP_ICONST_1];
+        emit_u16_op(&mut code_open_hash, OP_ANEWARRAY, obj_cls);
+        code_open_hash.push(OP_DUP);
+        code_open_hash.push(OP_ICONST_0);
+        code_open_hash.push(OP_ALOAD_0);
+        code_open_hash.push(OP_AASTORE);
+        emit_u16_op(&mut code_open_hash, OP_INVOKESTATIC, m_hash);
+        code_open_hash.push(OP_IRETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "openHashVarargs",
+            "(Ljava/lang/Object;)I",
+            Some(code_open_hash),
+        );
+
+        let caller_bytes = caller.build();
+        let views = vec![
+            parse_class(&pure_leaf_bytes).unwrap(),
+            parse_class(&imp_bytes).unwrap(),
+            parse_class(&caller_bytes).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [31u8; 32]).unwrap();
+
+        // ImpureObj.<init> escaped `this` via Objects.hashCode(this) -> field `f` must NOT be EF.
+        assert!(
+            !summary
+                .effectively_final_fields
+                .iter()
+                .any(|f| f.owner == "pkg/ImpureObj" && f.name == "f"),
+            "Objects.hashCode(this) in <init> calling escaping hashCode() must prevent EF"
+        );
+
+        let pure_helpers = find_method(&summary, "pkg/ObjectsCaller", "pureHelpers");
+        assert!(is_pure_method_flags(pure_helpers.flags), "{:?}", pure_helpers);
+        assert_eq!(pure_helpers.flags & FLAG_ARG_ESCAPE_MASK, 0);
+
+        let req_sup = find_method(&summary, "pkg/ObjectsCaller", "reqSupplier");
+        assert!(!is_pure_method_flags(req_sup.flags));
+        assert_ne!(req_sup.flags & FLAG_WRITES_SHARED, 0);
+        assert_eq!(req_sup.flags & FLAG_ARG_ESCAPE_MASK, 0b11u16 << 6);
+
+        let pure_cb = find_method(&summary, "pkg/ObjectsCaller", "pureCallbacks");
+        assert!(is_pure_method_flags(pure_cb.flags), "{:?}", pure_cb);
+        assert_eq!(pure_cb.flags & FLAG_ARG_ESCAPE_MASK, 0);
+
+        let imp_eq_m = find_method(&summary, "pkg/ObjectsCaller", "impureEquals");
+        assert_ne!(imp_eq_m.flags & FLAG_WRITES_SHARED, 0);
+        assert_eq!(imp_eq_m.flags & FLAG_ARG_ESCAPE_MASK, 0b11u16 << 6);
+
+        let imp_ts_m = find_method(&summary, "pkg/ObjectsCaller", "impureToString");
+        assert_ne!(imp_ts_m.flags & FLAG_HAS_ENV_OR_CLOCK, 0);
+
+        let imp_hash_m = find_method(&summary, "pkg/ObjectsCaller", "impureHashVarargs");
+        assert_ne!(imp_hash_m.flags & FLAG_WRITES_SHARED, 0);
+        assert_ne!(imp_hash_m.flags & (1u16 << 6), 0);
+
+        let open_deq_m = find_method(&summary, "pkg/ObjectsCaller", "openObjectDeepEquals");
+        assert_ne!(open_deq_m.flags & FLAG_READS_SHARED, 0);
+        assert_ne!(open_deq_m.flags & FLAG_WRITES_SHARED, 0);
+        assert_eq!(open_deq_m.flags & FLAG_ARG_ESCAPE_MASK, 0b11u16 << 6);
+
+        let open_hash_m = find_method(&summary, "pkg/ObjectsCaller", "openHashVarargs");
+        assert_ne!(open_hash_m.flags & FLAG_READS_SHARED, 0);
+        assert_ne!(open_hash_m.flags & FLAG_WRITES_SHARED, 0);
+        assert_ne!(open_hash_m.flags & (1u16 << 6), 0);
+    }
+
+    #[test]
+    fn cha02_must_sync_requires_all_normal_paths_and_all_dispatch_targets() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        // 1. Interface `pkg/SyncIface` with two implementations:
+        //    - `SyncImpl.step()` is ACC_SYNCHRONIZED (must-sync).
+        //    - `NoSyncImpl.step()` is empty (no sync).
+        let mut iface = ClassBuilder::new("pkg/SyncIface");
+        iface.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        iface.add_method(ACC_PUBLIC | ACC_ABSTRACT, "step", "()V", None);
+        let iface_bytes = iface.build();
+
+        let mut sync_impl = ClassBuilder::new("pkg/SyncImpl");
+        sync_impl
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .add_interface("pkg/SyncIface");
+        sync_impl.add_method(
+            ACC_PUBLIC | ACC_SYNCHRONIZED,
+            "step",
+            "()V",
+            Some(vec![OP_RETURN]),
+        );
+        let sync_impl_bytes = sync_impl.build();
+
+        let mut no_sync_impl = ClassBuilder::new("pkg/NoSyncImpl");
+        no_sync_impl
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .add_interface("pkg/SyncIface");
+        no_sync_impl.add_method(ACC_PUBLIC, "step", "()V", Some(vec![OP_RETURN]));
+        let no_sync_impl_bytes = no_sync_impl.build();
+
+        // 2. Interface `pkg/AllSyncIface` where ALL implementations must-sync on all normal paths:
+        //    - `AllSyncA.step()` is ACC_SYNCHRONIZED.
+        //    - `AllSyncB.step(boolean)` syncs in BOTH branches of an if/else before returning.
+        let mut all_iface = ClassBuilder::new("pkg/AllSyncIface");
+        all_iface.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        all_iface.add_method(ACC_PUBLIC | ACC_ABSTRACT, "step", "()V", None);
+        let all_iface_bytes = all_iface.build();
+
+        let mut all_a = ClassBuilder::new("pkg/AllSyncA");
+        all_a
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .add_interface("pkg/AllSyncIface");
+        all_a.add_method(
+            ACC_PUBLIC | ACC_SYNCHRONIZED,
+            "step",
+            "()V",
+            Some(vec![OP_RETURN]),
+        );
+        let all_a_bytes = all_a.build();
+
+        let mut all_b = ClassBuilder::new("pkg/AllSyncB");
+        all_b
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .add_interface("pkg/AllSyncIface");
+        let b_lock_ref = all_b.add_interface_methodref("java/util/concurrent/locks/Lock", "lock", "()V");
+        // if (iconst_0 == 0) lock() else lock(); return
+        let mut all_b_code = vec![OP_ICONST_0];
+        emit_branch_i16(&mut all_b_code, OP_IFEQ, 12); // -> bci 13
+        all_b_code.push(OP_ACONST_NULL);
+        emit_u16_op(&mut all_b_code, OP_INVOKEINTERFACE, b_lock_ref);
+        all_b_code.push(1);
+        all_b_code.push(0);
+        emit_branch_i16(&mut all_b_code, OP_GOTO, 9); // -> bci 19 (return)
+        // bci 13:
+        all_b_code.push(OP_ACONST_NULL);
+        emit_u16_op(&mut all_b_code, OP_INVOKEINTERFACE, b_lock_ref);
+        all_b_code.push(1);
+        all_b_code.push(0);
+        // bci 19:
+        all_b_code.push(OP_RETURN);
+        all_b.add_method(ACC_PUBLIC, "step", "()V", Some(all_b_code));
+        let all_b_bytes = all_b.build();
+
+        // 3. Caller `pkg/MustSyncCaller`:
+        //    - `maybeSync(boolean)`: has sync ONLY on one branch (`FLAG_HAS_SYNC != 0`, NOT `FLAG_MUST_SYNC`).
+        //    - `loopCallingMaybeSync()`: loops calling `maybeSync(false)` -> MUST have `FLAG_HAS_YIELD_FREE_LOOP`!
+        //    - `loopCallingMixedDispatch(SyncIface)`: loops calling `SyncIface.step()` -> MUST have `FLAG_HAS_YIELD_FREE_LOOP`!
+        //    - `loopCallingAllSyncDispatch(AllSyncIface)`: loops calling `AllSyncIface.step()` -> MUST NOT have `FLAG_HAS_YIELD_FREE_LOOP`!
+        let mut caller = ClassBuilder::new("pkg/MustSyncCaller");
+        caller.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let c_lock = caller.add_interface_methodref("java/util/concurrent/locks/Lock", "lock", "()V");
+        let c_maybe = caller.add_methodref("pkg/MustSyncCaller", "maybeSync", "(Z)V");
+        let c_mixed_step = caller.add_interface_methodref("pkg/SyncIface", "step", "()V");
+        let c_all_step = caller.add_interface_methodref("pkg/AllSyncIface", "step", "()V");
+
+        // maybeSync(boolean b): if (!b) return; lock.lock(); return;
+        let mut maybe_code = vec![0x1A]; // iload_0
+        emit_branch_i16(&mut maybe_code, OP_IFEQ, 9); // -> bci 10 (return)
+        maybe_code.push(OP_ACONST_NULL);
+        emit_u16_op(&mut maybe_code, OP_INVOKEINTERFACE, c_lock);
+        maybe_code.push(1);
+        maybe_code.push(0);
+        maybe_code.push(OP_RETURN);
+        caller.add_method(ACC_PUBLIC | ACC_STATIC, "maybeSync", "(Z)V", Some(maybe_code));
+
+        // loopCallingMaybeSync(): loop: maybeSync(false); goto loop
+        let mut loop_maybe = vec![OP_ICONST_0];
+        emit_u16_op(&mut loop_maybe, OP_INVOKESTATIC, c_maybe);
+        emit_branch_i16(&mut loop_maybe, OP_GOTO, -4);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopCallingMaybeSync",
+            "()V",
+            Some(loop_maybe),
+        );
+
+        // loopCallingMixedDispatch(SyncIface s): loop: s.step(); goto loop
+        let mut loop_mixed = vec![OP_ALOAD_0];
+        emit_u16_op(&mut loop_mixed, OP_INVOKEINTERFACE, c_mixed_step);
+        loop_mixed.push(1);
+        loop_mixed.push(0);
+        emit_branch_i16(&mut loop_mixed, OP_GOTO, -6);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopCallingMixedDispatch",
+            "(Lpkg/SyncIface;)V",
+            Some(loop_mixed),
+        );
+
+        // loopCallingAllSyncDispatch(AllSyncIface s): loop: s.step(); goto loop
+        let mut loop_all = vec![OP_ALOAD_0];
+        emit_u16_op(&mut loop_all, OP_INVOKEINTERFACE, c_all_step);
+        loop_all.push(1);
+        loop_all.push(0);
+        emit_branch_i16(&mut loop_all, OP_GOTO, -6);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopCallingAllSyncDispatch",
+            "(Lpkg/AllSyncIface;)V",
+            Some(loop_all),
+        );
+
+        let caller_bytes = caller.build();
+        let views = vec![
+            parse_class(&iface_bytes).unwrap(),
+            parse_class(&sync_impl_bytes).unwrap(),
+            parse_class(&no_sync_impl_bytes).unwrap(),
+            parse_class(&all_iface_bytes).unwrap(),
+            parse_class(&all_a_bytes).unwrap(),
+            parse_class(&all_b_bytes).unwrap(),
+            parse_class(&caller_bytes).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [32u8; 32]).unwrap();
+
+        let maybe_m = find_method(&summary, "pkg/MustSyncCaller", "maybeSync");
+        assert_ne!(maybe_m.flags & FLAG_HAS_SYNC, 0);
+        assert_eq!(maybe_m.flags & FLAG_RESERVED, 0, "FLAG_MUST_SYNC must not leak into MethodSummaryEntry");
+
+        let loop_maybe_m = find_method(&summary, "pkg/MustSyncCaller", "loopCallingMaybeSync");
+        assert_ne!(
+            loop_maybe_m.flags & FLAG_HAS_YIELD_FREE_LOOP,
+            0,
+            "conditional sync helper must NOT eliminate loop in caller"
+        );
+
+        let loop_mixed_m = find_method(&summary, "pkg/MustSyncCaller", "loopCallingMixedDispatch");
+        assert_ne!(
+            loop_mixed_m.flags & FLAG_HAS_YIELD_FREE_LOOP,
+            0,
+            "mixed sync/non-sync CHA dispatch must NOT eliminate loop in caller"
+        );
+
+        let loop_all_m = find_method(&summary, "pkg/MustSyncCaller", "loopCallingAllSyncDispatch");
+        assert_eq!(
+            loop_all_m.flags & FLAG_HAS_YIELD_FREE_LOOP,
+            0,
+            "loop calling interface where ALL dispatch targets must-sync along all normal paths should be eliminated"
         );
     }
 }

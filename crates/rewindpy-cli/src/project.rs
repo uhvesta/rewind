@@ -1315,7 +1315,36 @@ pub fn discover_project(
     discover_project_in(&cwd, cli_python, cli_venv, target_hint)
 }
 
+fn unquote_cli_token(token: &str) -> &str {
+    if token.len() >= 2 {
+        let bytes = token.as_bytes();
+        if (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
+            || (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+        {
+            return &token[1..token.len() - 1];
+        }
+    }
+    token
+}
+
+fn is_python_launcher_token(token: &str) -> bool {
+    let base = Path::new(unquote_cli_token(token))
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let lower = base.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem == "python" || stem == "python3" {
+        return true;
+    }
+    if let Some(suffix) = stem.strip_prefix("python") {
+        return !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    }
+    false
+}
+
 fn classify_module_name(module: &str) -> String {
+    let module = unquote_cli_token(module);
     if module == "pytest" || module.starts_with("pytest.") {
         "pytest".to_string()
     } else if module == "unittest" || module.starts_with("unittest.") {
@@ -1345,16 +1374,28 @@ pub fn classify_target_kind(
     }
 
     let trimmed = target.trim();
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let raw_tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let tokens: &[&str] = if raw_tokens.len() >= 2
+        && is_python_launcher_token(raw_tokens[0])
+        && unquote_cli_token(raw_tokens[1]).starts_with("-m")
+    {
+        &raw_tokens[1..]
+    } else {
+        &raw_tokens[..]
+    };
 
     if tokens.len() >= 2
-        && Path::new(tokens[0]).file_name().and_then(|s| s.to_str()) == Some("manage.py")
-        && tokens[1] == "test"
+        && Path::new(unquote_cli_token(tokens[0]))
+            .file_name()
+            .and_then(|s| s.to_str())
+            == Some("manage.py")
+        && unquote_cli_token(tokens[1]) == "test"
     {
         return "unittest".to_string();
     }
 
     if let Some(first) = tokens.first().copied() {
+        let first = unquote_cli_token(first);
         if first == "-m" {
             return tokens
                 .get(1)
@@ -1803,7 +1844,12 @@ where = ["extra_src"]
         assert_eq!(kind("manage.py runserver"), "script");
 
         assert_eq!(kind("-m pytest tests/test_a.py"), "pytest");
+        assert_eq!(kind("-mpytest tests/test_a.py"), "pytest");
+        assert_eq!(kind("'-m' 'pytest' tests/test_a.py"), "pytest");
+        assert_eq!(kind("python -m pytest.__main__ -k foo"), "pytest");
         assert_eq!(kind("-m unittest discover -s tests"), "unittest");
+        assert_eq!(kind("-munittest discover -s tests"), "unittest");
+        assert_eq!(kind("python3 -m unittest discover -s tests"), "unittest");
         assert_eq!(kind("-m app.run --port 8000"), "script");
         assert_eq!(kind("tests/test_a.py::TestCls::test_x[a::b]"), "pytest");
 

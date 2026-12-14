@@ -9,6 +9,7 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -3946,5 +3947,182 @@ class RewindPluginTest {
             .build()
 
         assertEquals(TaskOutcome.SUCCESS, result.task(":test")?.outcome, result.output)
+    }
+
+    @Test
+    fun `autoSeed generates fresh Test JVM seed and task-order seed on Configuration Cache reuse`(
+        @TempDir tempDir: File
+    ) {
+        val junitJars = localJunit5Jars()
+        assertTrue(junitJars.isNotEmpty(), "Expected local JUnit 5 jars on test classpath")
+        val junitFilesExpr = junitJars.joinToString(",\n                ") {
+            "\"${it.absolutePath.replace("\\", "\\\\")}\""
+        }
+
+        // 1. Level 1 Test JVM seed with -Prewind.enabled=true -Prewind.autoSeed=true --configuration-cache
+        val testProjDir = File(tempDir, "cc-autoseed-test").apply { mkdirs() }
+        val capturedSeedFile = File(testProjDir, "build/captured-seed.txt")
+        val escapedSeedFile = capturedSeedFile.absolutePath.replace("\\", "\\\\")
+        File(testProjDir, "src/test/java/sample/CaptureSeedTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+
+                import org.junit.jupiter.api.Test;
+                import java.nio.charset.StandardCharsets;
+                import java.nio.file.Files;
+                import java.nio.file.Paths;
+                import static org.junit.jupiter.api.Assertions.assertNotNull;
+
+                public class CaptureSeedTest {
+                    @Test
+                    void capturesRuntimeSeed() throws Exception {
+                        String seed = System.getProperty("rewind.seed");
+                        assertNotNull(seed);
+                        Files.createDirectories(Paths.get("$escapedSeedFile").getParent());
+                        Files.write(Paths.get("$escapedSeedFile"), seed.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        File(testProjDir, "settings.gradle.kts").writeText("rootProject.name = \"cc-autoseed-test\"\n")
+        File(testProjDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            val localJunit = files(
+                $junitFilesExpr
+            )
+
+            dependencies {
+                testImplementation(localJunit)
+                testRuntimeOnly(localJunit)
+            }
+
+            tasks.test {
+                useJUnitPlatform()
+            }
+            """.trimIndent()
+        )
+
+        val run1 = GradleRunner.create()
+            .withProjectDir(testProjDir)
+            .withPluginClasspath()
+            .withArguments(
+                "test",
+                "-Prewind.enabled=true",
+                "-Prewind.autoSeed=true",
+                "--configuration-cache"
+            )
+            .build()
+        assertEquals(TaskOutcome.SUCCESS, run1.task(":test")?.outcome, run1.output)
+        assertTrue(capturedSeedFile.isFile, run1.output)
+        val seed1 = capturedSeedFile.readText().trim()
+        assertNotNull(seed1.toLongOrNull(), "Expected numeric rewind.seed in Run 1, got '$seed1'")
+
+        val reportHtmlFile = File(testProjDir, "build/reports/rewind/index.html")
+        assertTrue(reportHtmlFile.isFile, run1.output)
+        assertTrue(reportHtmlFile.readText().contains("Seed: <code>$seed1</code>"), reportHtmlFile.readText())
+
+        capturedSeedFile.delete()
+        val run2 = GradleRunner.create()
+            .withProjectDir(testProjDir)
+            .withPluginClasspath()
+            .withArguments(
+                "test",
+                "-Prewind.enabled=true",
+                "-Prewind.autoSeed=true",
+                "--configuration-cache"
+            )
+            .build()
+        assertTrue(
+            run2.output.contains("Reusing configuration cache."),
+            "Expected Configuration Cache reuse in Run 2:\n${run2.output}"
+        )
+        assertEquals(TaskOutcome.SUCCESS, run2.task(":test")?.outcome, run2.output)
+        assertTrue(capturedSeedFile.isFile, run2.output)
+        val seed2 = capturedSeedFile.readText().trim()
+        assertNotNull(seed2.toLongOrNull(), "Expected numeric rewind.seed in Run 2, got '$seed2'")
+        assertNotEquals(seed1, seed2, "Expected fresh execution-time rewind.seed on CC reuse (both were $seed1)")
+        assertTrue(reportHtmlFile.readText().contains("Seed: <code>$seed2</code>"), reportHtmlFile.readText())
+
+        // 2. Level 2 task ordering with -Prewind.autoSeed=true --configuration-cache (default and isolatedOrderGate)
+        for (isolatedGate in listOf(false, true)) {
+            val orderProjDir = File(tempDir, "cc-autoseed-order-$isolatedGate").apply { mkdirs() }
+            File(orderProjDir, "settings.gradle.kts").writeText(
+                """
+                rootProject.name = "cc-autoseed-order"
+                include(":subA", ":subB", ":subC")
+                """.trimIndent()
+            )
+            File(orderProjDir, "build.gradle.kts").writeText(
+                """
+                plugins {
+                    id("dev.rewind.jvm")
+                }
+                """.trimIndent()
+            )
+            for (sub in listOf("subA", "subB", "subC")) {
+                val subDir = File(orderProjDir, sub).apply { mkdirs() }
+                File(subDir, "build.gradle.kts").writeText(
+                    """
+                    tasks.register("work") {
+                        doLast { println("EXECUTED :$sub:work") }
+                    }
+                    """.trimIndent()
+                )
+            }
+
+            val orderArgs = buildList {
+                add(":subA:work")
+                add(":subB:work")
+                add(":subC:work")
+                add("-Prewind.autoSeed=true")
+                if (isolatedGate) {
+                    add("-Prewind.isolatedOrderGate=true")
+                }
+                add("--configuration-cache")
+                add("--parallel")
+                add("--max-workers=3")
+            }
+
+            val orderFile = File(orderProjDir, "build/reports/rewind/task-order.txt")
+            GradleRunner.create()
+                .withProjectDir(orderProjDir)
+                .withPluginClasspath()
+                .withArguments(orderArgs)
+                .build()
+            assertTrue(orderFile.isFile, "Expected task-order.txt after Run 1")
+            val orderSeed1 = orderFile.readLines()
+                .firstOrNull { it.startsWith("# rewind task order seed=") }
+                ?.removePrefix("# rewind task order seed=")
+                ?.trim()
+            assertNotNull(orderSeed1?.toLongOrNull(), orderFile.readText())
+
+            val orderRun2 = GradleRunner.create()
+                .withProjectDir(orderProjDir)
+                .withPluginClasspath()
+                .withArguments(orderArgs)
+                .build()
+            assertTrue(
+                orderRun2.output.contains("Reusing configuration cache."),
+                "Expected Configuration Cache reuse (isolatedGate=$isolatedGate):\n${orderRun2.output}"
+            )
+            val orderSeed2 = orderFile.readLines()
+                .firstOrNull { it.startsWith("# rewind task order seed=") }
+                ?.removePrefix("# rewind task order seed=")
+                ?.trim()
+            assertNotNull(orderSeed2?.toLongOrNull(), orderFile.readText())
+            assertNotEquals(
+                orderSeed1,
+                orderSeed2,
+                "Expected fresh task-order seed on CC reuse (isolatedGate=$isolatedGate, both were $orderSeed1)"
+            )
+        }
     }
 }

@@ -57,6 +57,7 @@ class _FallbackWireFrame:
     direction: Any
     seq: int
     payload_bytes: bytes
+    peek: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1796,10 +1797,19 @@ def _is_inbound_direction(direction: Any) -> bool:
     if direction is None:
         return True
     if hasattr(direction, "name"):
-        return str(direction.name).lower() == "inbound"
+        return str(direction.name).lower() in ("inbound", "inbound_peek", "peek")
     if isinstance(direction, int):
         return direction == 1
-    return str(direction).strip().lower() == "inbound"
+    return str(direction).strip().lower() in ("inbound", "inbound_peek", "peek")
+
+
+def _is_peek_frame(frame: Any) -> bool:
+    if bool(getattr(frame, "peek", False) or getattr(frame, "is_peek", False)):
+        return True
+    direction = getattr(frame, "direction", None)
+    if isinstance(direction, str):
+        return direction.strip().lower() in ("inbound_peek", "peek")
+    return False
 
 
 def _decode_wire_payload(item: dict[str, Any]) -> bytes:
@@ -1844,16 +1854,25 @@ def _normalize_wire_frame(item: Any) -> Any:
         raw_cid = item.get("conn_id", item.get("connId", 0))
         cid = 0 if raw_cid is None else int(raw_cid)
         proto = _normalize_wire_enum(item.get("protocol"), wire_proto_cls, "TCP")
-        direction = _normalize_wire_enum(item.get("direction"), wire_dir_cls, "INBOUND")
+        raw_dir = item.get("direction")
+        dir_peek = isinstance(raw_dir, str) and raw_dir.strip().lower() in ("inbound_peek", "peek")
+        direction = _normalize_wire_enum(
+            "INBOUND" if dir_peek else raw_dir, wire_dir_cls, "INBOUND"
+        )
         raw_seq = item.get("seq", 0)
         seq = 0 if raw_seq is None else int(raw_seq)
         payload = _decode_wire_payload(item)
+        is_peek = bool(
+            dir_peek
+            or item.get("peek", item.get("is_peek", item.get("isPeek", False)))
+        )
         return wire_frame_cls(
             conn_id=cid,
             protocol=proto,
             direction=direction,
             seq=seq,
             payload_bytes=payload,
+            peek=is_peek,
         )
     raise TypeError(f"Unsupported wire frame entry: {type(item).__name__}")
 
@@ -1938,13 +1957,22 @@ class WireFrameNetController:
         protocol: Any,
         direction: Any,
         payload_bytes: bytes,
+        *,
+        peek: bool = False,
     ) -> Any:
         """Record a WireFrame and optionally forward it to the active capsule recorder."""
         wire_frame_cls, wire_proto_cls, wire_dir_cls, get_recorder_fn = (
             _import_capsule_v2_symbols()
         )
         norm_proto = _normalize_wire_enum(protocol, wire_proto_cls, "TCP")
-        norm_dir = _normalize_wire_enum(direction, wire_dir_cls, "OUTBOUND")
+        dir_peek = (
+            isinstance(direction, str)
+            and direction.strip().lower() in ("inbound_peek", "peek")
+        )
+        is_peek = bool(peek or dir_peek)
+        norm_dir = _normalize_wire_enum(
+            "INBOUND" if dir_peek else direction, wire_dir_cls, "OUTBOUND"
+        )
         cid = int(conn_id)
         payload = bytes(payload_bytes)
 
@@ -1957,6 +1985,7 @@ class WireFrameNetController:
                 direction=norm_dir,
                 seq=seq,
                 payload_bytes=payload,
+                peek=is_peek,
             )
             self._recorded.append(frame)
 
@@ -1964,9 +1993,14 @@ class WireFrameNetController:
             recorder = get_recorder_fn()
             if recorder is not None:
                 if callable(getattr(recorder, "record_wire_frame", None)):
-                    recorder.record_wire_frame(
-                        cid, norm_proto, norm_dir, payload, seq=seq
-                    )
+                    try:
+                        recorder.record_wire_frame(
+                            cid, norm_proto, norm_dir, payload, seq=seq, peek=is_peek
+                        )
+                    except TypeError:
+                        recorder.record_wire_frame(
+                            cid, norm_proto, norm_dir, payload, seq=seq
+                        )
                 elif callable(getattr(recorder, "add_wire_frame", None)):
                     recorder.add_wire_frame(frame)
 
@@ -2056,7 +2090,9 @@ class WireFrameNetController:
         ordinal = self._conn_id_by_sock.get(sock_key)
         if ordinal is None:
             ordinal = self._next_conn_ordinal
-            self._next_conn_ordinal += 1
+            while ordinal in self._pinned_conn_ids:
+                ordinal += 1
+            self._next_conn_ordinal = ordinal + 1
             self._conn_id_by_sock[sock_key] = ordinal
 
         recorded_conn_ids: list[int] = []
@@ -2071,8 +2107,11 @@ class WireFrameNetController:
                 _protocol_key(getattr(frame, "protocol", None))
             )
 
+        is_ordinal_recording = not seen_cids or all(rcid >= 1 for rcid in seen_cids)
         mapped_conn_id: int | None = None
-        if ordinal in seen_cids and ordinal not in self._pinned_conn_ids:
+        if is_ordinal_recording:
+            mapped_conn_id = ordinal
+        elif ordinal in seen_cids and ordinal not in self._pinned_conn_ids:
             mapped_conn_id = ordinal
         else:
             for rcid in recorded_conn_ids:
@@ -2086,8 +2125,11 @@ class WireFrameNetController:
                     if rcid not in self._pinned_conn_ids:
                         mapped_conn_id = rcid
                         break
-            if mapped_conn_id is None:
-                mapped_conn_id = ordinal
+            if mapped_conn_id is None or mapped_conn_id in self._pinned_conn_ids:
+                candidate = ordinal
+                while candidate in self._pinned_conn_ids or candidate in seen_cids:
+                    candidate += 1
+                mapped_conn_id = candidate
 
         self._pinned_conn_ids.add(mapped_conn_id)
         entry = (mapped_conn_id, address, norm_proto)
@@ -2201,6 +2243,37 @@ class WireFrameNetController:
             f"net_replay outbound payload mismatch: expected {expected_str}, got {actual_str}"
         )
 
+    def _find_next_replay_frame_locked(
+        self,
+        conn_id: int,
+        target_proto_key: str,
+        *,
+        allow_proto_fallback: bool,
+        peek_only: bool,
+    ) -> tuple[int | None, bool]:
+        """Locate the next unconsumed inbound frame (peek-only or consuming) for a connection."""
+        matched_any = False
+        fallback_idx: int | None = None
+        for idx, frame in enumerate(self._replay_frames):
+            if _is_peek_frame(frame) != peek_only:
+                continue
+            if not _is_inbound_direction(getattr(frame, "direction", None)):
+                continue
+            if int(getattr(frame, "conn_id", -1)) != conn_id:
+                continue
+            proto_matches = (
+                _protocol_key(getattr(frame, "protocol", None)) == target_proto_key
+            )
+            if proto_matches or allow_proto_fallback:
+                matched_any = True
+            if idx in self._replay_consumed:
+                continue
+            if proto_matches:
+                return idx, matched_any
+            if allow_proto_fallback and fallback_idx is None:
+                fallback_idx = idx
+        return fallback_idx, matched_any
+
     def replay_recv(
         self,
         sock: Any,
@@ -2225,27 +2298,29 @@ class WireFrameNetController:
             else:
                 target_proto_key = _protocol_key(conn_proto)
 
+            if peek:
+                matched_peek_idx, has_explicit_peeks = self._find_next_replay_frame_locked(
+                    conn_id,
+                    target_proto_key,
+                    allow_proto_fallback=(protocol is None),
+                    peek_only=True,
+                )
+                if matched_peek_idx is not None:
+                    self._replay_consumed.add(matched_peek_idx)
+                    peek_bytes = bytes(
+                        getattr(self._replay_frames[matched_peek_idx], "payload_bytes", b"")
+                    )
+                    return peek_bytes[:bufsize]
+                if has_explicit_peeks:
+                    return b""
+
             if not buf:
-                matched_idx: int | None = None
-                for idx, frame in enumerate(self._replay_frames):
-                    if idx in self._replay_consumed:
-                        continue
-                    if not _is_inbound_direction(getattr(frame, "direction", None)):
-                        continue
-                    if int(getattr(frame, "conn_id", -1)) != conn_id:
-                        continue
-                    if _protocol_key(getattr(frame, "protocol", None)) == target_proto_key:
-                        matched_idx = idx
-                        break
-                if matched_idx is None and protocol is None:
-                    for idx, frame in enumerate(self._replay_frames):
-                        if idx in self._replay_consumed:
-                            continue
-                        if not _is_inbound_direction(getattr(frame, "direction", None)):
-                            continue
-                        if int(getattr(frame, "conn_id", -1)) == conn_id:
-                            matched_idx = idx
-                            break
+                matched_idx, _ = self._find_next_replay_frame_locked(
+                    conn_id,
+                    target_proto_key,
+                    allow_proto_fallback=(protocol is None),
+                    peek_only=False,
+                )
                 if matched_idx is not None:
                     self._replay_consumed.add(matched_idx)
                     frame_bytes = bytes(
@@ -2287,9 +2362,11 @@ class WireFrameNetController:
         cid = int(conn_id)
 
         with self._lock:
-            # Pass 1: exact conn_id + protocol match on inbound frame
+            # Pass 1: exact conn_id + protocol match on inbound non-peek frame
             for idx, frame in enumerate(self._replay_frames):
                 if idx in self._replay_consumed:
+                    continue
+                if _is_peek_frame(frame):
                     continue
                 if not _is_inbound_direction(getattr(frame, "direction", None)):
                     continue
@@ -2303,6 +2380,8 @@ class WireFrameNetController:
             # Pass 2: protocol/sequence fallback when conn_id differs during replay
             for idx, frame in enumerate(self._replay_frames):
                 if idx in self._replay_consumed:
+                    continue
+                if _is_peek_frame(frame):
                     continue
                 if not _is_inbound_direction(getattr(frame, "direction", None)):
                     continue

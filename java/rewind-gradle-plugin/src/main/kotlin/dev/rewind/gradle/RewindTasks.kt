@@ -442,6 +442,10 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
     @get:Internal
     abstract val taskOrderFile: RegularFileProperty
 
+    init {
+        taskOrderFile.convention(project.layout.buildDirectory.file("reports/rewind/task-order.txt"))
+    }
+
     @get:Internal
     abstract val initScripts: ListProperty<String>
 
@@ -492,7 +496,7 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
 
     internal data class ParsedTaskOrder(
         val taskOrder: List<String>,
-        val orderEnforced: Boolean = true,
+        val orderEnforced: Boolean = false,
         val orderViolations: List<String> = emptyList(),
         val seedOrderNotEnforcedReason: String? = null
     )
@@ -529,10 +533,14 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
 
         val explicitPatterns = parseBuildTasks(outputFiles.orNull)
         val shouldAuditOutputs = auditOutputs.getOrElse(false) || explicitPatterns.isNotEmpty()
-        val captureBaseDir = File(reportFile.parentFile.parentFile.parentFile, "tmp/rewind-check-build")
+        val buildRoot = reportFile.parentFile?.parentFile?.parentFile ?: rootDir
+        val captureBaseDir = File(buildRoot, "tmp/rewind-check-build")
         if (shouldAuditOutputs) {
-            RewindStaleOutputCleaner.deleteWithoutFollowingLinks(captureBaseDir.toPath())
-            captureBaseDir.mkdirs()
+            val trustedRoot = RewindStaleOutputCleaner.selectTrustedRoot(rootDir.toPath(), buildRoot.toPath())
+            RewindStaleOutputCleaner.prepareCleanDirectoryWithoutFollowingLinks(
+                dir = captureBaseDir.toPath(),
+                trustedRoot = trustedRoot
+            )
         }
 
         val runs = mutableListOf<SeedRun>()
@@ -912,7 +920,14 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         private val TASK_SPLIT_REGEX = Regex("[,\\s]+")
 
         internal fun parseTaskOrderReport(orderFile: File): ParsedTaskOrder {
-            if (!orderFile.isFile) return ParsedTaskOrder(emptyList())
+            if (!orderFile.isFile) {
+                return ParsedTaskOrder(
+                    taskOrder = emptyList(),
+                    orderEnforced = false,
+                    seedOrderNotEnforcedReason = "missing_task_order_report"
+                )
+            }
+            var hasNonEmptyContent = false
             var explicitEnforced: Boolean? = null
             var notEnforcedReason: String? = null
             var reportedViolationCount: Int? = null
@@ -921,6 +936,7 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
             for (rawLine in orderFile.readLines()) {
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue
+                hasNonEmptyContent = true
                 if (line.startsWith("#")) {
                     val body = line.removePrefix("#").trim()
                     val header = if (body.startsWith("rewind ")) body.removePrefix("rewind ").trim() else body
@@ -956,7 +972,18 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
                     taskOrder.add(taskPath)
                 }
             }
-            val enforced = explicitEnforced != false &&
+            if (!hasNonEmptyContent) {
+                return ParsedTaskOrder(
+                    taskOrder = emptyList(),
+                    orderEnforced = false,
+                    seedOrderNotEnforcedReason = "empty_task_order_report"
+                )
+            }
+            if (taskOrder.isEmpty() && explicitEnforced != true && notEnforcedReason == null) {
+                notEnforcedReason = "empty_task_order_report"
+            }
+            val enforced = (taskOrder.isNotEmpty() || explicitEnforced == true) &&
+                explicitEnforced != false &&
                 notEnforcedReason == null &&
                 violations.isEmpty() &&
                 (reportedViolationCount == null || reportedViolationCount <= 0)
@@ -1128,6 +1155,10 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
     @get:Internal
     abstract val taskOrderFile: RegularFileProperty
 
+    init {
+        taskOrderFile.convention(project.layout.buildDirectory.file("reports/rewind/task-order.txt"))
+    }
+
     @get:OutputFile
     abstract val reportJson: RegularFileProperty
 
@@ -1153,9 +1184,12 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
         val reportFile = reportJson.get().asFile
         val gradleCmd = RewindTaskSupport.resolveGradleCommand(rootDir, gradleHomeDir.orNull?.asFile)
 
-        val workDir = File(reportFile.parentFile.parentFile.parentFile, "tmp/rewind-audit-build")
-        RewindStaleOutputCleaner.deleteWithoutFollowingLinks(workDir.toPath())
-        workDir.mkdirs()
+        val buildRoot = reportFile.parentFile?.parentFile?.parentFile ?: rootDir
+        val workDir = File(buildRoot, "tmp/rewind-audit-build")
+        RewindStaleOutputCleaner.prepareCleanDirectoryWithoutFollowingLinks(
+            dir = workDir.toPath(),
+            trustedRoot = RewindStaleOutputCleaner.selectTrustedRoot(rootDir.toPath(), buildRoot.toPath())
+        )
 
         val includeTestReports = auditIncludeTestReports.getOrElse(false)
         val doOverlap = auditTaskOverlap.getOrElse(true)
@@ -1634,7 +1668,7 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
                 comparedLabel = cmpLabel,
                 includeTestReports = includeTestReports,
                 taskByPath = taskByPath
-            )
+            ).differences
             for (d in diffs) {
                 if (explicitOutputPatterns.isNotEmpty() &&
                     !RewindArtifactAuditor.matchesAnyPattern(d.artifactPath, explicitOutputPatterns)
@@ -1710,7 +1744,7 @@ abstract class RewindDiffArtifactsTask : DefaultTask() {
                 baselineLabel = fileA.name,
                 comparedLabel = fileB.name,
                 includeTestReports = includeTestReports.getOrElse(false)
-            )
+            ).differences
         } else {
             listOfNotNull(
                 RewindArtifactAuditor.diffArtifacts(
@@ -1996,9 +2030,12 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
         val rootDir = projectRootDir.get().asFile
         val rootCanonPath = rootDir.canonicalFile.toPath().normalize()
         val reportFile = reportJson.get().asFile
-        val workDir = File(reportFile.parentFile.parentFile.parentFile, "tmp/rewind-codegen-audit")
-        RewindStaleOutputCleaner.deleteWithoutFollowingLinks(workDir.toPath())
-        workDir.mkdirs()
+        val buildRoot = reportFile.parentFile?.parentFile?.parentFile ?: rootDir
+        val workDir = File(buildRoot, "tmp/rewind-codegen-audit")
+        RewindStaleOutputCleaner.prepareCleanDirectoryWithoutFollowingLinks(
+            dir = workDir.toPath(),
+            trustedRoot = RewindStaleOutputCleaner.selectTrustedRoot(rootDir.toPath(), buildRoot.toPath())
+        )
 
         val projDirFiles = projectDirs.getOrElse(listOf(rootDir.absolutePath))
             .map { File(it) }
@@ -2070,7 +2107,7 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
             baselineLabel = "run-0-seed-${seeds[0]}",
             comparedLabel = "run-1-seed-${seeds[1]}",
             includeTestReports = false
-        )
+        ).differences
 
         val anyFailed = runRecords.any { !it.passed }
         val status = when {
@@ -2147,7 +2184,7 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
                     val isDirOrLink = java.nio.file.Files.isDirectory(childPath, java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
                         java.nio.file.Files.isSymbolicLink(childPath)
                     if (isDirOrLink && (child.name == "classes" || child.name.startsWith("generated"))) {
-                        RewindStaleOutputCleaner.deleteWithoutFollowingLinks(childPath)
+                        RewindStaleOutputCleaner.deleteWithoutFollowingLinks(childPath, projDir.toPath())
                     }
                 }
             }

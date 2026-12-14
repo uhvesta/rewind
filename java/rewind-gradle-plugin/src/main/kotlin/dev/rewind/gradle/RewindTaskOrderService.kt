@@ -101,7 +101,7 @@ abstract class RewindTaskOrderService :
                     if (runningTasks.isEmpty() && waitingByRank.isNotEmpty()) {
                         val graceNs = minOf(
                             remainingNs,
-                            if (waitingByRank.size >= workers) 30_000_000L else 100_000_000L
+                            if (waitingByRank.size >= workers) 100_000_000L else 1_000_000_000L
                         )
                         gateCond.awaitNanos(graceNs)
                         if (runningTasks.isEmpty() &&

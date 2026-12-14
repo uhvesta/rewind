@@ -612,7 +612,8 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
         val findingCount: Int,
         val incErrorSummary: String?,
         val cleanErrorSummary: String?,
-        val compared: Boolean = incPassed && cleanPassed
+        val compared: Boolean = incPassed && cleanPassed,
+        val examinedArtifacts: Int = 0
     )
 
     internal data class CleanupFinding(
@@ -633,7 +634,8 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
         val status: String,
         val anyMismatchFailure: Boolean,
         val successfulComparisons: Int,
-        val inconclusiveReason: String?
+        val inconclusiveReason: String?,
+        val examinedArtifacts: Int = 0
     )
 
     @TaskAction
@@ -772,6 +774,7 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
 
                 val inputFindings = mutableListOf<CleanupFinding>()
                 val compared = incRes.first && cleanRes.first
+                var examinedForInput = 0
                 if (compared) {
                     val cleanSnap = File(tempWorkDir, "snap-clean-$idx")
                     val incSnap = File(tempWorkDir, "snap-inc-$idx")
@@ -786,13 +789,15 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
                         relativeBuildDirs = relativeBuildDirs
                     )
 
-                    val diffs = RewindArtifactAuditor.diffDirectories(
+                    val diffResult = RewindArtifactAuditor.diffDirectories(
                         baselineDir = cleanSnap,
                         comparedDir = incSnap,
                         baselineLabel = "clean",
                         comparedLabel = "incremental",
                         includeTestReports = false
                     )
+                    examinedForInput = diffResult.examinedArtifacts
+                    val diffs = diffResult.differences
 
                     for (diff in diffs) {
                         val staleInInc = diff.baselineSha256 == null && diff.comparedSha256 != null
@@ -838,14 +843,15 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
                         findingCount = inputFindings.size,
                         incErrorSummary = incRes.third,
                         cleanErrorSummary = cleanRes.third,
-                        compared = compared
+                        compared = compared,
+                        examinedArtifacts = examinedForInput
                     )
                 )
                 logger.lifecycle(
                     "[rewind] rewindCheckIncrementalCleanup input='$relInput' ($effectiveMutation) -> " +
                         "inc=${if (incRes.first) "PASS" else "FAIL"}, " +
                         "clean=${if (cleanRes.first) "PASS" else "FAIL"}, " +
-                        "findings=${inputFindings.size}"
+                        "examinedArtifacts=$examinedForInput, findings=${inputFindings.size}"
                 )
             }
 
@@ -861,6 +867,7 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
                 testedInputs = testedInputs,
                 findings = findings,
                 successfulComparisons = classification.successfulComparisons,
+                examinedArtifacts = classification.examinedArtifacts,
                 inconclusiveReason = classification.inconclusiveReason
             )
 
@@ -870,7 +877,7 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
             logger.lifecycle(
                 "[rewind] rewindCheckIncrementalCleanup summary: status=$status, " +
                     "testedInputs=${testedInputs.size}, successfulComparisons=${classification.successfulComparisons}, " +
-                    "findings=${findings.size}"
+                    "examinedArtifacts=${classification.examinedArtifacts}, findings=${findings.size}"
             )
             logger.lifecycle("[rewind] Incremental cleanup report: file://${reportFile.absolutePath}")
 
@@ -957,6 +964,7 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
         testedInputs: List<TestedInputRecord>,
         findings: List<CleanupFinding>,
         successfulComparisons: Int = testedInputs.count { it.compared },
+        examinedArtifacts: Int = testedInputs.filter { it.compared }.sumOf { it.examinedArtifacts },
         inconclusiveReason: String? = null
     ) {
         reportFile.parentFile.mkdirs()
@@ -967,6 +975,7 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
             "mutation" to mutation,
             "findingCount" to findings.size,
             "successfulComparisons" to successfulComparisons,
+            "examinedArtifacts" to examinedArtifacts,
             "testedInputs" to testedInputs.map { t ->
                 linkedMapOf(
                     "inputPath" to t.inputPath,
@@ -975,6 +984,7 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
                     "cleanPassed" to t.cleanPassed,
                     "cleanExitCode" to t.cleanExitCode,
                     "compared" to t.compared,
+                    "examinedArtifacts" to t.examinedArtifacts,
                     "findingCount" to t.findingCount,
                     "incErrorSummary" to t.incErrorSummary,
                     "cleanErrorSummary" to t.cleanErrorSummary
@@ -1011,19 +1021,24 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
         ): CleanupClassification {
             val anyMismatchFailure = testedInputs.any { it.incPassed != it.cleanPassed }
             val successfulComparisons = testedInputs.count { it.compared }
+            val examinedArtifacts = testedInputs.filter { it.compared }.sumOf { it.examinedArtifacts }
             val pairedFailures = testedInputs.count { !it.incPassed && !it.cleanPassed }
             val status = when {
                 findings.isNotEmpty() -> "missing_incremental_cleanup"
                 anyMismatchFailure -> "failed"
-                successfulComparisons == 0 -> "inconclusive"
+                successfulComparisons == 0 || examinedArtifacts <= 0 -> "inconclusive"
                 else -> "clean"
             }
             val inconclusiveReason = if (status == "inconclusive") {
-                if (testedInputs.isEmpty()) {
-                    "No candidate inputs were selected for incremental cleanup comparison."
-                } else {
-                    "All ${testedInputs.size} candidate input mutation(s) resulted in paired build failures " +
-                        "($pairedFailures failed in both incremental and clean builds); 0 artifact comparisons succeeded."
+                when {
+                    testedInputs.isEmpty() ->
+                        "No candidate inputs were selected for incremental cleanup comparison."
+                    successfulComparisons == 0 ->
+                        "All ${testedInputs.size} candidate input mutation(s) resulted in paired build failures " +
+                            "($pairedFailures failed in both incremental and clean builds); 0 artifact comparisons succeeded."
+                    else ->
+                        "Zero output artifacts were examined across $successfulComparisons successful build pair(s); " +
+                            "cannot classify incremental cleanup as clean."
                 }
             } else {
                 null
@@ -1032,7 +1047,8 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
                 status = status,
                 anyMismatchFailure = anyMismatchFailure,
                 successfulComparisons = successfulComparisons,
-                inconclusiveReason = inconclusiveReason
+                inconclusiveReason = inconclusiveReason,
+                examinedArtifacts = examinedArtifacts
             )
         }
 
@@ -1358,12 +1374,13 @@ internal object RewindMatrixAndCleanupSupport {
         destSnapDir: File,
         buildDirs: Collection<File> = emptyList(),
         relativeBuildDirs: Collection<String> = emptyList()
-    ) {
+    ): Int {
         RewindStaleOutputCleaner.deleteWithoutFollowingLinks(destSnapDir.toPath())
         destSnapDir.mkdirs()
         val rootPath = projectDir.canonicalFile.toPath().normalize()
-        if (!Files.isDirectory(rootPath)) return
+        if (!Files.isDirectory(rootPath)) return 0
         val configuredBuildDirs = safeBuildDirs(projectDir, buildDirs) + resolveWorkspaceRelativeDirs(projectDir, relativeBuildDirs)
+        var copiedArtifacts = 0
         Files.walkFileTree(rootPath, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                 val name = dir.fileName?.toString().orEmpty()
@@ -1374,7 +1391,7 @@ internal object RewindMatrixAndCleanupSupport {
             }
 
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
+                if (!attrs.isRegularFile || attrs.isSymbolicLink) return FileVisitResult.CONTINUE
                 val matchedBuildDir = findEnclosingBuildDir(rootPath, file, configuredBuildDirs)
                     ?: return FileVisitResult.CONTINUE
                 val rel = rootPath.relativize(file).toString().replace(File.separatorChar, '/')
@@ -1387,9 +1404,11 @@ internal object RewindMatrixAndCleanupSupport {
                 val dest = File(destSnapDir, rel)
                 dest.parentFile.mkdirs()
                 Files.copy(file, dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                copiedArtifacts++
                 return FileVisitResult.CONTINUE
             }
         })
+        return copiedArtifacts
     }
 
     internal fun copyWorkspace(

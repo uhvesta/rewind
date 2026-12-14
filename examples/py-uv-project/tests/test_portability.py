@@ -444,7 +444,7 @@ class SampleCase(unittest.TestCase):
     )
     target_fn, _ = _build_target_callable(cfg, tmp_path)
     # Delegated to pytest.main(...) rather than calling cls().method() directly
-    assert target_fn.__name__ == "run_pytest_node"
+    assert target_fn.__name__ in ("run_pytest_node", "run_pytest_args")
     target_fn()
 
     async_file = tmp_path / "test_async_sample.py"
@@ -475,7 +475,7 @@ async def test_async_fn() -> None:
         project_root=tmp_path,
     )
     async_fn, _ = _build_target_callable(async_cfg, tmp_path)
-    assert async_fn.__name__ == "run_pytest_node"
+    assert async_fn.__name__ in ("run_pytest_node", "run_pytest_args")
 
 
 def test_gc_callback_reentrant_sched_lock_no_deadlock(tmp_path: Path) -> None:

@@ -5,10 +5,10 @@ import java.io.FileOutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -80,7 +80,7 @@ public final class RewindStaticUndoLog {
             "Ljava/util/Locale;",
             "Ljava/util/regex/Pattern;"));
 
-    private static final ThreadLocal<IdentityHashMap<Class<?>, Integer>> ACTIVE_CLINITS =
+    private static final ThreadLocal<ArrayList<Class<?>>> ACTIVE_CLINITS =
             new ThreadLocal<>();
 
     private static volatile SlotEntry[] slots = new SlotEntry[256];
@@ -110,6 +110,7 @@ public final class RewindStaticUndoLog {
         /** Resolved against {@link #cachedOwnerClass}; replaced when a different class (loader) writes. */
         volatile Field cachedField;
         volatile Class<?> cachedOwnerClass;
+        volatile Class<?> cachedSymbolicClass;
         int recordedEpoch = -1;
         /** Owner class whose first write was recorded in {@link #recordedEpoch}; cleared after rollback. */
         Class<?> recordedOwnerClass;
@@ -280,20 +281,15 @@ public final class RewindStaticUndoLog {
             boolean ownerIsEnum) {
         boolean isSynthetic = (fieldAccess & ACCESS_SYNTHETIC) != 0;
         boolean isFinal = (fieldAccess & ACCESS_FINAL) != 0;
-        boolean isStaticFinal =
-                (fieldAccess & (ACCESS_STATIC | ACCESS_FINAL)) == (ACCESS_STATIC | ACCESS_FINAL);
-        boolean isPrivateStaticTransient =
-                (fieldAccess & (ACCESS_PRIVATE | ACCESS_STATIC | ACCESS_TRANSIENT))
-                        == (ACCESS_PRIVATE | ACCESS_STATIC | ACCESS_TRANSIENT);
         if (isSyntheticEnumValuesArray(fieldName, descriptor)) {
             boolean ownEnumArray = !normOwner.isEmpty() && ("[L" + normOwner + ";").equals(descriptor);
             return ownEnumArray && (isSynthetic || (ownerIsEnum && isFinal));
         }
         if (isSyntheticSwitchMapArray(fieldName, descriptor)) {
-            return isSynthetic || isStaticFinal;
+            return isSynthetic;
         }
         if (isJacocoDataArray(fieldName, descriptor)) {
-            return isSynthetic || isPrivateStaticTransient;
+            return isSynthetic;
         }
         return false;
     }
@@ -310,8 +306,15 @@ public final class RewindStaticUndoLog {
             } catch (ClassNotFoundException | LinkageError ignored) {
             }
         }
+        ClassLoader ownLoader = RewindStaticUndoLog.class.getClassLoader();
+        if (ownLoader != null && ownLoader != tccl) {
+            try {
+                return Class.forName(dotted, false, ownLoader);
+            } catch (ClassNotFoundException | LinkageError ignored) {
+            }
+        }
         try {
-            return Class.forName(dotted, false, RewindStaticUndoLog.class.getClassLoader());
+            return Class.forName(dotted, false, ClassLoader.getSystemClassLoader());
         } catch (ClassNotFoundException | LinkageError ignored) {
             return null;
         }
@@ -361,13 +364,12 @@ public final class RewindStaticUndoLog {
         if (owner == null) {
             return;
         }
-        IdentityHashMap<Class<?>, Integer> map = ACTIVE_CLINITS.get();
-        if (map == null) {
-            map = new IdentityHashMap<>(4);
-            ACTIVE_CLINITS.set(map);
+        ArrayList<Class<?>> stack = ACTIVE_CLINITS.get();
+        if (stack == null) {
+            stack = new ArrayList<>(4);
+            ACTIVE_CLINITS.set(stack);
         }
-        Integer prev = map.get(owner);
-        map.put(owner, prev == null ? Integer.valueOf(1) : Integer.valueOf(prev.intValue() + 1));
+        stack.add(owner);
     }
 
     /** Balances {@link #enterClinit(Class)} on normal {@code <clinit>} completion. */
@@ -375,20 +377,17 @@ public final class RewindStaticUndoLog {
         if (owner == null) {
             return;
         }
-        IdentityHashMap<Class<?>, Integer> map = ACTIVE_CLINITS.get();
-        if (map == null) {
+        ArrayList<Class<?>> stack = ACTIVE_CLINITS.get();
+        if (stack == null) {
             return;
         }
-        Integer cur = map.get(owner);
-        if (cur != null) {
-            int next = cur.intValue() - 1;
-            if (next <= 0) {
-                map.remove(owner);
-            } else {
-                map.put(owner, Integer.valueOf(next));
+        for (int i = stack.size() - 1; i >= 0; i--) {
+            if (stack.get(i) == owner) {
+                stack.remove(i);
+                break;
             }
         }
-        if (map.isEmpty()) {
+        if (stack.isEmpty()) {
             ACTIVE_CLINITS.remove();
         }
     }
@@ -407,20 +406,16 @@ public final class RewindStaticUndoLog {
         }
     }
 
-    private static boolean isInClinit(Class<?> owner) {
-        if (owner == null) {
-            return false;
+    private static Class<?> currentActiveClinit() {
+        ArrayList<Class<?>> stack = ACTIVE_CLINITS.get();
+        if (stack == null || stack.isEmpty()) {
+            return null;
         }
-        IdentityHashMap<Class<?>, Integer> map = ACTIVE_CLINITS.get();
-        if (map == null) {
-            return false;
-        }
-        Integer depth = map.get(owner);
-        return depth != null && depth.intValue() > 0;
+        return stack.get(stack.size() - 1);
     }
 
     public static void onBeforePutStatic(Class<?> ownerClass, int slotId) {
-        if (!ACTIVE || slotId < 0 || isInClinit(ownerClass)) {
+        if (!ACTIVE || slotId < 0) {
             return;
         }
         SlotEntry[] arr = slots;
@@ -431,14 +426,39 @@ public final class RewindStaticUndoLog {
         if (entry == null) {
             return;
         }
-        int ep = currentEpoch;
-        if (entry.recordedEpoch == ep && entry.recordedOwnerClass == ownerClass) {
+        Class<?> declaringClass = null;
+        Field resolvedField = null;
+        if (ownerClass != null && entry.cachedSymbolicClass == ownerClass) {
+            declaringClass = entry.cachedOwnerClass;
+            resolvedField = entry.cachedField;
+        }
+        if (declaringClass == null || resolvedField == null) {
+            Class<?> symbolicClass = ownerClass != null ? ownerClass : loadClassWithoutInit(entry.ownerInternalName);
+            if (symbolicClass != null) {
+                resolvedField = findStaticFieldInHierarchy(symbolicClass, entry.fieldName);
+                if (resolvedField != null) {
+                    resolvedField.setAccessible(true);
+                    declaringClass = resolvedField.getDeclaringClass();
+                }
+            }
+        }
+        Class<?> targetClass = declaringClass != null ? declaringClass : ownerClass;
+        Class<?> activeClinit = currentActiveClinit();
+        if (activeClinit != null && activeClinit == targetClass) {
             return;
         }
-        if (ownerClass != null && entry.cachedOwnerClass != ownerClass) {
-            ensureOwnerClassInitialized(ownerClass);
+        if (declaringClass != null && entry.cachedOwnerClass != declaringClass) {
+            ensureOwnerClassInitialized(declaringClass);
         }
-        recordFirstWriteLocked(entry, ownerClass, ep);
+        if (activeClinit != null && targetClass != null && activeClinit != targetClass) {
+            requireRetire("clinit_foreign_write:" + activeClinit.getName() + "->"
+                    + targetClass.getName() + "." + entry.fieldName);
+        }
+        int ep = currentEpoch;
+        if (declaringClass != null && entry.recordedEpoch == ep && entry.recordedOwnerClass == declaringClass) {
+            return;
+        }
+        recordFirstWriteLocked(entry, ownerClass, declaringClass, resolvedField, ep);
     }
 
     private static void ensureOwnerClassInitialized(Class<?> ownerClass) {
@@ -451,23 +471,33 @@ public final class RewindStaticUndoLog {
         }
     }
 
-    private static void recordFirstWriteLocked(SlotEntry entry, Class<?> ownerClass, int ep) {
+    private static void recordFirstWriteLocked(
+            SlotEntry entry,
+            Class<?> symbolicOwnerClass,
+            Class<?> declaringClass,
+            Field resolvedField,
+            int ep) {
         synchronized (LOG_LOCK) {
-            if (!ACTIVE || (entry.recordedEpoch == ep && entry.recordedOwnerClass == ownerClass)) {
+            if (!ACTIVE || (declaringClass != null
+                    && entry.recordedEpoch == ep && entry.recordedOwnerClass == declaringClass)) {
                 return;
             }
             try {
                 Field f = entry.cachedField;
+                Class<?> actualOwner = declaringClass;
                 // WARM-08: never reuse a Field resolved against another class (e.g. the same name defined by a
                 // retired loader). With no owner class (pre-1.5 class files) resolve afresh via the TCCL.
-                if (f == null || ownerClass == null || entry.cachedOwnerClass != ownerClass) {
-                    f = resolveField(ownerClass, entry);
+                if (f == null || symbolicOwnerClass == null || actualOwner == null
+                        || entry.cachedOwnerClass != actualOwner) {
+                    f = resolvedField != null ? resolvedField : resolveField(symbolicOwnerClass, entry);
                     if (f == null) {
                         failEpochLocked(entry.ownerInternalName + "." + entry.fieldName + " could not be resolved");
                         return;
                     }
+                    actualOwner = f.getDeclaringClass();
                     entry.cachedField = f;
-                    entry.cachedOwnerClass = ownerClass;
+                    entry.cachedOwnerClass = actualOwner;
+                    entry.cachedSymbolicClass = symbolicOwnerClass;
                 }
                 if (Modifier.isFinal(f.getModifiers())) {
                     failEpochLocked(entry.ownerInternalName + "." + entry.fieldName + " is final");
@@ -504,14 +534,15 @@ public final class RewindStaticUndoLog {
                         break;
                 }
                 entry.recordedEpoch = ep;
-                entry.recordedOwnerClass = ownerClass;
+                entry.recordedOwnerClass = actualOwner;
                 if (dirtyCount >= dirtySlots.length) {
                     dirtySlots = Arrays.copyOf(dirtySlots, dirtySlots.length * 2);
                 }
                 dirtySlots[dirtyCount++] = rec;
             } catch (ExceptionInInitializerError err) {
-                if (ownerClass != null) {
-                    requireRetire("clinit_failed:" + ownerClass.getName());
+                Class<?> errOwner = declaringClass != null ? declaringClass : symbolicOwnerClass;
+                if (errOwner != null) {
+                    requireRetire("clinit_failed:" + errOwner.getName());
                 }
                 failEpochLocked(entry.ownerInternalName + "." + entry.fieldName + " could not be recorded: " + err);
                 throw err;
@@ -531,11 +562,8 @@ public final class RewindStaticUndoLog {
     private static Field resolveField(Class<?> ownerClass, SlotEntry entry) {
         Class<?> cls = ownerClass;
         if (cls == null && entry.ownerInternalName != null && !entry.ownerInternalName.isEmpty()) {
-            try {
-                cls = RewindCompat.loadReflectiveClass(
-                        entry.ownerInternalName.replace('/', '.'),
-                        Thread.currentThread().getContextClassLoader());
-            } catch (ClassNotFoundException ignored) {
+            cls = loadClassWithoutInit(entry.ownerInternalName);
+            if (cls == null) {
                 return null;
             }
         }
@@ -722,6 +750,7 @@ public final class RewindStaticUndoLog {
         for (int i = 0; i < count; i++) {
             SlotEntry entry = arr[i];
             if (entry != null) {
+                entry.cachedSymbolicClass = null;
                 entry.cachedField = null;
                 entry.cachedOwnerClass = null;
                 entry.recordedOwnerClass = null;

@@ -39,7 +39,7 @@ Environment:
                           directory or a fresh clone of REWIND_REPO_URL
   REWIND_REPO_URL         repository to clone when no checkout is found
   REWIND_GRADLE_MAX_WORKERS  Gradle --max-workers (default: 2)
-  CARGO_TARGET_DIR        honoured when locating the built binaries
+  CARGO_TARGET_DIR        Cargo target directory (relative paths resolve from PWD)
 
 Options:
   --with-plugins   Also install agent plugins for detected CLIs (claude, copilot, agy)
@@ -153,6 +153,8 @@ check_install_paths_safe() {
   done
 }
 
+CALLER_PWD="$(pwd -P)"
+
 SCRIPT_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -212,14 +214,20 @@ CARGO_BIN_ARGS=""
 for bin in $BINS; do
   CARGO_BIN_ARGS="$CARGO_BIN_ARGS --bin $bin"
 done
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  case "$CARGO_TARGET_DIR" in
+    /*) TARGET_DIR="$CARGO_TARGET_DIR" ;;
+    *) TARGET_DIR="$CALLER_PWD/$CARGO_TARGET_DIR" ;;
+  esac
+else
+  TARGET_DIR="$SRC_DIR/target"
+fi
+TARGET_DIR="$(canonical_path "$TARGET_DIR")"
+export CARGO_TARGET_DIR="$TARGET_DIR"
+
 # shellcheck disable=SC2086 # word splitting of the flag lists is intended
 cargo build --locked ${CARGO_PROFILE_FLAG:+$CARGO_PROFILE_FLAG} --manifest-path "$SRC_DIR/Cargo.toml" $CARGO_BIN_ARGS
 
-TARGET_DIR="${CARGO_TARGET_DIR:-$SRC_DIR/target}"
-case "$TARGET_DIR" in
-  /*) ;;
-  *) TARGET_DIR="$SRC_DIR/$TARGET_DIR" ;;
-esac
 for bin in $BINS; do
   if [[ ! -x "$TARGET_DIR/$PROFILE_DIR/$bin" ]]; then
     echo "Error: cargo did not produce $TARGET_DIR/$PROFILE_DIR/$bin" >&2

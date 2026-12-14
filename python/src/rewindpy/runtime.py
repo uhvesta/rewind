@@ -26,6 +26,7 @@ from .protocol import (
     STARTUP_PYTHONHASHSEED,
     VALID_STRATEGIES,
     EventWriter,
+    HarnessConfigError,
     ProbeOutcome,
     ScheduleWriter,
     WorkerResult,
@@ -585,7 +586,14 @@ class RewindSession:
                         except OSError:
                             events_aliased = False
                         if events_aliased:
-                            parent_events_text = parent_events.read_text(encoding="utf-8")
+                            raw_events = parent_events.read_bytes()
+                            try:
+                                parent_events_text = raw_events.decode("utf-8")
+                            except UnicodeDecodeError as exc:
+                                bad_line = raw_events[: exc.start].count(b"\n") + 1
+                                raise HarnessConfigError(
+                                    f"Invalid UTF-8 in parent events file {parent_events} at line {bad_line}: {exc}"
+                                ) from exc
             self.effective_timezone = self.timezone
             self.effective_locale = self.locale
             if self.tz_chaos or self.locale_chaos:

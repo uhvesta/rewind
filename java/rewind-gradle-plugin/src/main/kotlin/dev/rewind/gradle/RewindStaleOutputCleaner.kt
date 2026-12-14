@@ -1,6 +1,7 @@
 package dev.rewind.gradle
 
 import org.gradle.api.Action
+import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.execution.TaskExecutionGraph
@@ -92,11 +93,12 @@ internal object RewindStaleOutputCleaner {
                 buildDirByProject[projectPath] = if (reason == null) b else null
             }
             val buildDir = buildDirByProject[projectPath] ?: continue
+            val rawProjectDir = runCatching { task.project.projectDir.toPath() }.getOrNull()
             val outputs = runCatching { task.outputs.files.files }.getOrDefault(emptySet())
             for (output in outputs) {
                 val canonical = canonicalPath(output) ?: continue
                 if (!isSafeToDelete(canonical, buildDir, protectedCanonical) || !seen.add(canonical)) continue
-                if (runCatching { deleteWithoutFollowingLinks(output.absoluteFile.toPath()) }.getOrDefault(false)) {
+                if (runCatching { deleteWithoutFollowingLinks(output.absoluteFile.toPath(), rawProjectDir) }.getOrDefault(false)) {
                     removed++
                 }
             }
@@ -132,8 +134,105 @@ internal object RewindStaleOutputCleaner {
 
     private fun canonicalPath(file: File): Path? = runCatching { file.canonicalFile.toPath() }.getOrNull()
 
-    /** Deletes [path] (recursively for a directory) without following symbolic links; false if absent. */
-    internal fun deleteWithoutFollowingLinks(path: Path): Boolean {
+    /**
+     * Selects the trusted root for validating intermediate components of [buildRoot]:
+     * returns [projectRoot] when [buildRoot] is strictly inside [projectRoot] so symlinked
+     * `build/` or `build/tmp/` components are both caught, otherwise returns [buildRoot].
+     */
+    internal fun selectTrustedRoot(projectRoot: Path, buildRoot: Path): Path {
+        val projAbs = projectRoot.toAbsolutePath().normalize()
+        val buildAbs = buildRoot.toAbsolutePath().normalize()
+        if (buildAbs != projAbs && buildAbs.startsWith(projAbs)) {
+            return projAbs
+        }
+        if (!Files.isSymbolicLink(projAbs)) {
+            val projReal = runCatching { projAbs.toRealPath() }.getOrNull()
+            if (projReal != null && buildAbs != projReal && buildAbs.startsWith(projReal)) {
+                return projReal
+            }
+        }
+        return buildAbs
+    }
+
+    /**
+     * Returns `null` when [path] is strictly inside [trustedRoot] with no `..` traversal,
+     * [trustedRoot] itself is not a symbolic link, and every intermediate path component strictly
+     * between [trustedRoot] and [path] is a non-symlink directory (or absent).
+     */
+    internal fun unsafeIntermediatePathReason(path: Path, trustedRoot: Path): String? {
+        for (i in 0 until path.nameCount) {
+            if (path.getName(i).toString() == "..") {
+                return "path '$path' contains '..' traversal"
+            }
+        }
+        val targetAbs = path.toAbsolutePath().normalize()
+        val rootAbs = trustedRoot.toAbsolutePath().normalize()
+        if (Files.isSymbolicLink(rootAbs)) {
+            return "trusted root '$rootAbs' is a symbolic link"
+        }
+        val rootReal = runCatching { rootAbs.toRealPath() }.getOrNull()
+
+        val base: Path
+        val rel: Path
+        if (targetAbs.startsWith(rootAbs)) {
+            if (targetAbs == rootAbs) {
+                return "target path '$targetAbs' equals trusted root '$rootAbs'"
+            }
+            base = rootAbs
+            rel = rootAbs.relativize(targetAbs)
+        } else if (rootReal != null && targetAbs.startsWith(rootReal)) {
+            if (targetAbs == rootReal) {
+                return "target path '$targetAbs' equals trusted root '$rootReal'"
+            }
+            base = rootReal
+            rel = rootReal.relativize(targetAbs)
+        } else if (rootReal != null) {
+            // Handle OS ancestor symlinks above trustedRoot (e.g. macOS /var -> /private/var)
+            // when trustedRoot is canonical and targetAbs is uncanonical.
+            var matchedAncestor: Path? = null
+            for (i in 1 until targetAbs.nameCount) {
+                val prefix = targetAbs.root?.resolve(targetAbs.subpath(0, i)) ?: continue
+                if (!Files.isSymbolicLink(prefix) && runCatching { prefix.toRealPath() }.getOrNull() == rootReal) {
+                    matchedAncestor = prefix
+                    break
+                }
+            }
+            if (matchedAncestor == null) {
+                return "target path '$targetAbs' is outside trusted root '$rootAbs'"
+            }
+            base = matchedAncestor
+            rel = matchedAncestor.relativize(targetAbs)
+        } else {
+            return "target path '$targetAbs' is outside trusted root '$rootAbs'"
+        }
+
+        if (Files.isSymbolicLink(base)) {
+            return "trusted root '$base' is a symbolic link"
+        }
+
+        var current = base
+        for (i in 0 until rel.nameCount - 1) {
+            current = current.resolve(rel.getName(i))
+            if (Files.isSymbolicLink(current)) {
+                return "intermediate path component '$current' is a symbolic link"
+            }
+            if (Files.exists(current, LinkOption.NOFOLLOW_LINKS) &&
+                !Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS)
+            ) {
+                return "intermediate path component '$current' is not a directory"
+            }
+        }
+        return null
+    }
+
+    /**
+     * Deletes [path] (recursively for a directory) without following symbolic links; false if absent
+     * or rejected by [trustedRoot] intermediate-component validation.
+     */
+    internal fun deleteWithoutFollowingLinks(path: Path, trustedRoot: Path? = null): Boolean {
+        if (trustedRoot != null && unsafeIntermediatePathReason(path, trustedRoot) != null) {
+            return false
+        }
         if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return false
         if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
             Files.delete(path)
@@ -143,6 +242,13 @@ internal object RewindStaleOutputCleaner {
         Files.walkFileTree(
             path,
             object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (attrs.isSymbolicLink || Files.isSymbolicLink(dir)) {
+                        return FileVisitResult.SKIP_SUBTREE
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                     Files.delete(file)
                     return FileVisitResult.CONTINUE
@@ -156,5 +262,22 @@ internal object RewindStaleOutputCleaner {
             }
         )
         return true
+    }
+
+    /**
+     * Validates all intermediate components from [trustedRoot] down to [dir], removes any existing
+     * content at [dir] without following links, and recreates [dir] safely.
+     */
+    internal fun prepareCleanDirectoryWithoutFollowingLinks(dir: Path, trustedRoot: Path) {
+        val reason = unsafeIntermediatePathReason(dir, trustedRoot)
+        if (reason != null) {
+            throw GradleException("Refusing to clean or create directory '$dir': $reason.")
+        }
+        deleteWithoutFollowingLinks(dir, trustedRoot)
+        val postDeleteReason = unsafeIntermediatePathReason(dir, trustedRoot)
+        if (postDeleteReason != null) {
+            throw GradleException("Refusing to create directory '$dir': $postDeleteReason.")
+        }
+        Files.createDirectories(dir)
     }
 }

@@ -3416,13 +3416,14 @@ def _patched_socket_recv(self: Any, bufsize: int, flags: int = 0) -> bytes:
     ):
         eff_bufsize = sched.next_tcp_partial_read_cap(bufsize, loc=_external_caller_loc(sched))
     data = _cooperative_socket_recv(self, lambda: _orig.orig_socket_recv(self, eff_bufsize, flags))
-    if sota_cfg is not None and sota_cfg.net_record and data and not is_peek:
+    if sota_cfg is not None and sota_cfg.net_record and data:
         wire = get_active_wire_controller()
         wire.record(
             wire.get_or_assign_conn_id(self),
             WireProtocol.TCP,
             WireDirection.INBOUND,
             data,
+            peek=is_peek,
         )
     return data
 
@@ -3453,7 +3454,7 @@ def _patched_socket_recv_into(self: Any, buffer: Any, nbytes: int = 0, flags: in
     count = _cooperative_socket_recv(
         self, lambda: _orig.orig_socket_recv_into(self, buffer, eff_nbytes, flags)
     )
-    if sota_cfg is not None and sota_cfg.net_record and count > 0 and not is_peek:
+    if sota_cfg is not None and sota_cfg.net_record and count > 0:
         wire = get_active_wire_controller()
         with memoryview(buffer).cast("B") as view:
             payload = bytes(view[:count])
@@ -3462,6 +3463,7 @@ def _patched_socket_recv_into(self: Any, buffer: Any, nbytes: int = 0, flags: in
             WireProtocol.TCP,
             WireDirection.INBOUND,
             payload,
+            peek=is_peek,
         )
     return count
 

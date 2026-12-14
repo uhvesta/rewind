@@ -56,6 +56,7 @@ from .protocol import (
     DivergenceInfo,
     EventWriter,
     FailureInfo,
+    HarnessConfigError,
     LocationInfo,
     ScheduleDecision,
     ScheduleWriter,
@@ -762,10 +763,12 @@ class _ReplayPrefixValidator:
         self._idx = 0
         self.mismatch: tuple[int, str, str] | None = None
 
-    def peek_next_is(self, step: int, kind: str, op: str) -> bool:
+    def peek_next_is(self, step: int, kind: str, op: str, tid: str | None = None) -> bool:
         if self.mismatch is not None or self._idx >= len(self._expected):
             return False
-        e_step, _e_tid, e_kind, e_op, _e_loc, _e_res = self._expected[self._idx]
+        e_step, e_tid, e_kind, e_op, _e_loc, _e_res = self._expected[self._idx]
+        if tid is not None and e_tid != tid:
+            return False
         return e_step == step and e_kind == kind and e_op == op
 
     def check(self, step: int, tid: str, kind: str, op: str, loc: str, res: str) -> None:
@@ -1282,6 +1285,7 @@ class RewindScheduler:
         self._turbo_replayed_diag_res: set[tuple[str, str]] = set()
         self._prefix_validator: _ReplayPrefixValidator | None = None
         self._parent_selector_yield_steps: set[int] = set()
+        self._parent_thread_starts: dict[int, str] = {}
         self._replay_reseed_points: dict[int, int] = {}
         self._applied_reseed_steps: set[int] = set()
         self._recorded_reseed_points: list[tuple[int, int]] = []
@@ -1290,10 +1294,14 @@ class RewindScheduler:
         if self.mode in ("replay", "fork"):
             eff_parent_events: Path | None = None
             with _orig.suspend_blockbuster():
-                if parent_events_path is not None:
+                if parent_events_path is not None and str(parent_events_path):
                     cand = Path(parent_events_path)
                     if cand.is_file():
                         eff_parent_events = cand
+                    elif cand.exists() or cand.is_symlink():
+                        raise HarnessConfigError(
+                            f"Parent events path {cand} is not a readable regular file"
+                        )
                 elif parent_schedule_path is not None:
                     cand = Path(parent_schedule_path).with_name("events.jsonl")
                     if cand.is_file():
@@ -1306,31 +1314,61 @@ class RewindScheduler:
             canonical_jsonl: bool | None = None
             turbo_until = self.turbo_prefix_until_step
             if eff_parent_events is not None or parent_events_text is not None:
+                src_label = (
+                    str(eff_parent_events)
+                    if eff_parent_events is not None
+                    else (str(parent_events_path) if parent_events_path is not None else "<parent events>")
+                )
+                json_loads = json.loads
+                append_ev = parsed_parent_events.append
+                append_raw = parsed_parent_raw.append
                 try:
-                    json_loads = json.loads
-                    append_ev = parsed_parent_events.append
-                    append_raw = parsed_parent_raw.append
                     with _orig.suspend_blockbuster():
                         with (
                             io.StringIO(parent_events_text)
                             if parent_events_text is not None
-                            else _orig.orig_builtins_open(eff_parent_events, "r", encoding="utf-8")
+                            else _orig.orig_builtins_open(eff_parent_events, "rb")
                         ) as fp:
-                            for raw_line in fp:
-                                line = raw_line.strip()
+                            for line_no, raw_line in enumerate(fp, start=1):
+                                if isinstance(raw_line, (bytes, bytearray)):
+                                    try:
+                                        line = raw_line.decode("utf-8").strip()
+                                    except UnicodeDecodeError as exc:
+                                        preview_b = bytes(raw_line[:80])
+                                        raise HarnessConfigError(
+                                            f"Invalid UTF-8 in parent events file {src_label} at line {line_no} ({preview_b!r}): {exc}"
+                                        ) from exc
+                                else:
+                                    line = raw_line.strip()
                                 if not line:
                                     continue
-                                rec = json_loads(line)
-                                ev_tuple = (
-                                    int(rec["step"]),
-                                    int(rec.get("t", 0)),
-                                    str(rec.get("tid", "")),
-                                    str(rec.get("kind", "")),
-                                    str(rec.get("op", "")),
-                                    str(rec.get("loc", "")),
-                                    str(rec.get("res", "")),
-                                    str(rec.get("detail", "")),
-                                )
+                                try:
+                                    rec = json_loads(line)
+                                    if not isinstance(rec, dict):
+                                        raise TypeError(
+                                            f"expected JSON object, got {type(rec).__name__}"
+                                        )
+                                    raw_step = rec["step"]
+                                    if isinstance(raw_step, bool):
+                                        raise TypeError("field 'step' must be an integer, not bool")
+                                    raw_t = rec.get("t", 0)
+                                    if isinstance(raw_t, bool):
+                                        raise TypeError("field 't' must be an integer, not bool")
+                                    ev_tuple = (
+                                        int(raw_step),
+                                        int(raw_t),
+                                        str(rec.get("tid", "")),
+                                        str(rec.get("kind", "")),
+                                        str(rec.get("op", "")),
+                                        str(rec.get("loc", "")),
+                                        str(rec.get("res", "")),
+                                        str(rec.get("detail", "")),
+                                    )
+                                except Exception as exc:
+                                    preview = line if len(line) <= 120 else line[:117] + "..."
+                                    raise HarnessConfigError(
+                                        f"Invalid parent events file {src_label} at line {line_no} ({preview!r}): {exc}"
+                                    ) from exc
                                 append_ev(ev_tuple)
                                 if collect_turbo_raw:
                                     raw_b: bytes | None = None
@@ -1364,10 +1402,12 @@ class RewindScheduler:
                                             raw_b = (line + "\n").encode("utf-8")
                                     append_raw(raw_b)
                     loaded_parent_events = True
-                except Exception:
-                    parsed_parent_events.clear()
-                    parsed_parent_raw.clear()
-                    loaded_parent_events = False
+                except HarnessConfigError:
+                    raise
+                except OSError as exc:
+                    raise HarnessConfigError(
+                        f"Failed to read parent events file {src_label}: {exc}"
+                    ) from exc
 
             for ev_step, _t, _tid, _kind, op, _loc, res, detail in parsed_parent_events:
                 if op == "replay.reseed":
@@ -1413,6 +1453,11 @@ class RewindScheduler:
                     ev_step
                     for ev_step, _t, _tid, kind, op, _loc, _res, _detail in parsed_parent_events
                     if kind == "STEP" and op == "selector.yield"
+                }
+                self._parent_thread_starts = {
+                    ev_step: ev_tid
+                    for ev_step, _t, ev_tid, kind, op, _loc, _res, _detail in parsed_parent_events
+                    if kind == "THREAD_START" and op == "thread.begin"
                 }
                 end_step: int | None = None
                 if self.mode == "replay":
@@ -2675,6 +2720,7 @@ class RewindScheduler:
             self._cta_state.clear()
         self._parent_decisions.clear()
         self._parent_selector_yield_steps.clear()
+        self._parent_thread_starts.clear()
         self._prefix_validator = None
         self._turbo_parent_events.clear()
         self._turbo_parent_raw.clear()
@@ -3463,13 +3509,30 @@ class RewindScheduler:
             idx = self.current_step
             if idx < 0 or idx >= len(self._parent_decisions):
                 return False
-            if self._parent_decisions[idx].decision_kind != DECISION_YIELD:
+            rec = self._parent_decisions[idx]
+            if rec.decision_kind != DECISION_YIELD:
                 return False
+            target = self._threads.get(rec.thread_id)
+            expect_first_dispatch = (
+                target is not None
+                and not target.started_emitted
+                and target.tid != 0
+                and target.state == "runnable"
+            )
             pv = self._prefix_validator
             if pv is not None:
                 if next_step <= pv.end_step:
-                    return pv.peek_next_is(next_step, "STEP", "selector.yield")
-                return next_step in self._parent_selector_yield_steps
+                    if pv.peek_next_is(next_step, "STEP", "selector.yield"):
+                        return True
+                    return expect_first_dispatch and pv.peek_next_is(
+                        next_step, "THREAD_START", "thread.begin", tid=target.name
+                    )
+                if next_step in self._parent_selector_yield_steps:
+                    return True
+                return (
+                    expect_first_dispatch
+                    and self._parent_thread_starts.get(next_step) == target.name
+                )
             return True
 
     def pick_asyncio_ready_index(self, ready_len: int, loc: str = "") -> int:
@@ -8052,10 +8115,6 @@ class RewindScheduler:
                     if notified_gen is not None and notified_gen > wait_gen:
                         if track_vc and grant_vc:
                             self._merge_vc(caller.vc, grant_vc)
-                        return True
-                    if est.flag:
-                        if track_vc and est.set_vc:
-                            self._merge_vc(caller.vc, est.set_vc)
                         return True
                     return False
             est.notified_generations.pop(caller.tid, None)

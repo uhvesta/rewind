@@ -4,7 +4,8 @@ import java.util.concurrent.locks.ReentrantLock;
 public class Spawner implements Runnable {
     private static final ReentrantLock LOCK = new ReentrantLock();
     private static final Object MONITOR = new Object();
-    private static int total;
+    private static int lockTotal;
+    private static int monitorTotal;
     private final boolean choose;
 
     private Spawner(boolean choose) {
@@ -16,13 +17,13 @@ public class Spawner implements Runnable {
         Base b = choose ? new B() : new C();
         LOCK.lock();
         try {
-            total += b.n();
+            lockTotal += b.n();
         } finally {
             LOCK.unlock();
         }
         synchronized (MONITOR) {
             Base c = choose ? new C() : new B();
-            total += c.n() * 100;
+            monitorTotal += c.n() * 100;
         }
     }
 
@@ -35,7 +36,9 @@ public class Spawner implements Runnable {
         t2.join();
         LOCK.lock();
         try {
-            return total;
+            synchronized (MONITOR) {
+                return lockTotal + monitorTotal;
+            }
         } finally {
             LOCK.unlock();
         }

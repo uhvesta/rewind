@@ -5,10 +5,12 @@ use crate::pointers::{attach_next_json, print_next_pointers, shell_quote_arg, st
 use anyhow::{bail, Result};
 use clap::Args;
 use rewind_cli_common::cli::{
-    parse_duration_ns, CheckArgs, CliGranularity, CliStrategy, PerturbationArgs,
+    effective_timezone_for_clock_epoch, parse_duration_ns, resolve_wall_timeout_ms,
+    validate_cli_strategy, CheckArgs, CliGranularity, CliStrategy, PerturbationArgs,
 };
 use rewind_cli_common::commands::{
-    flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe, CliBackend, ResolvedRunContext,
+    flush_ignoring_broken_pipe, validate_python_target_bci_set, write_line_ignoring_broken_pipe,
+    CliBackend, ResolvedRunContext,
 };
 use rewind_core::bisect_time::{
     execute_bisect_time, execute_queue_delay_bisect, format_epoch_utc, parse_epoch_millis,
@@ -44,15 +46,11 @@ pub(crate) struct ConfirmParams<'a> {
 /// Execution parameters for `rewind check --sleep-sweep`.
 pub(crate) struct SleepSweepParams<'a> {
     pub runtime: RuntimeChoice,
-    pub store: Option<&'a Path>,
-    pub max_steps: u64,
-    pub timeout_virtual: &'a str,
-    pub json: bool,
+    pub check: &'a CheckArgs,
     pub expected_signature: &'a [String],
     pub signature_file: Option<&'a Path>,
     pub jvm: &'a JvmCliExtra,
     pub python: &'a PythonCliExtra,
-    pub target: &'a [String],
 }
 
 /// CLI arguments for `rewind bisect time`.
@@ -123,13 +121,10 @@ pub(crate) struct QueueDelaySweepParams<'a> {
     pub queue_delay_min_ms: u64,
     pub queue_delay_max_ms: u64,
     pub tolerance_ms: u64,
-    pub seed: u64,
     pub runtime: RuntimeChoice,
-    pub store: Option<&'a Path>,
-    pub json: bool,
+    pub check: &'a CheckArgs,
     pub jvm: &'a JvmCliExtra,
     pub python: &'a PythonCliExtra,
-    pub target: &'a [String],
 }
 
 /// Execution parameters for `rewind check --sweep-env`.
@@ -137,11 +132,9 @@ pub(crate) struct SweepEnvParams<'a> {
     pub manifest: Option<&'a Path>,
     pub all_factors: bool,
     pub runtime: RuntimeChoice,
-    pub store: Option<&'a Path>,
-    pub json: bool,
+    pub check: &'a CheckArgs,
     pub jvm: &'a JvmCliExtra,
     pub python: &'a PythonCliExtra,
-    pub target: &'a [String],
 }
 
 /// CLI arguments for `rewind hunt scan`.
@@ -211,6 +204,76 @@ pub(crate) fn build_check_args(
         perturbations: PerturbationArgs::default(),
         target,
     }
+}
+
+pub(crate) fn build_run_request_from_check_and_ctx(
+    check: &CheckArgs,
+    ctx: ResolvedRunContext,
+    conflict_sites: Vec<String>,
+    wall_timeout_ms: u64,
+    timeout_virtual_ns: u64,
+    no_cache: bool,
+) -> (Box<dyn WorkerAdapter>, RunRequest) {
+    let virtual_cpus = if ctx.virtual_cpus == 0 {
+        DEFAULT_VIRTUAL_CPUS
+    } else {
+        ctx.virtual_cpus
+    };
+    let timezone = effective_timezone_for_clock_epoch(&ctx.timezone, ctx.perturbations.clock_epoch);
+    let locale = if ctx.locale.is_empty() {
+        DEFAULT_LOCALE.to_string()
+    } else {
+        ctx.locale
+    };
+    let fault_inject: Vec<String> = check
+        .fault_inject
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let req = RunRequest {
+        runtime: ctx.runtime,
+        target: ctx.target,
+        mode: rewind_core::runner::RunMode::Check,
+        strategy: check.strategy.into(),
+        seed: check.seed,
+        depth: check.depth,
+        max_steps: check.max_steps,
+        timeout_virtual_ns,
+        debug: check.debug,
+        inputs_hash: ctx.inputs_hash,
+        runtime_version: ctx.runtime_version,
+        unmanaged_block_ms: unmanaged_block_ms_from_env(),
+        target_kind: ctx.target_kind,
+        preempt_on: ctx.preempt_on,
+        detect_external_io: check.detect_external_io,
+        fail_on_external_io: check.fail_on_external_io,
+        fault_inject,
+        granularity: check.granularity.as_str().to_string(),
+        virtual_cpus,
+        timezone,
+        locale,
+        perturbations: ctx.perturbations,
+        pct_horizon: None,
+        conflict_sites,
+        first_concurrent_step: None,
+        last_concurrent_step: None,
+        pass_fast: false,
+        no_cache,
+        wall_timeout_ms,
+        forced_step: None,
+        forced_tid: None,
+        record_branch_points: false,
+        port_isolation: check.port_isolation,
+        port_range_base: check.port_range_base,
+        port_range_size: check.port_range_size,
+        netns: check.netns,
+        snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+        no_warm_pool: check.no_warm_pool,
+    };
+
+    (ctx.adapter, req)
 }
 
 pub(crate) fn build_run_request_from_ctx(
@@ -288,6 +351,84 @@ struct TargetExecutionSetup {
     req: RunRequest,
 }
 
+fn resolve_target_execution_from_check_args(
+    runtime_choice: RuntimeChoice,
+    check: &CheckArgs,
+    jvm: &JvmCliExtra,
+    python: &PythonCliExtra,
+) -> Result<TargetExecutionSetup> {
+    validate_cli_strategy(check.strategy, check.perturbations.target_bci_set.as_deref())?;
+    let timeout_virtual_ns = parse_duration_ns(&check.timeout_virtual)?;
+    let wall_timeout_ms = resolve_wall_timeout_ms(check.wall_timeout.as_deref())?;
+    let effective_args = check.with_resolved_perturbations();
+    if effective_args.netns {
+        rewind_core::runner::validate_netns_support()?;
+    }
+    if effective_args.port_isolation
+        || effective_args.port_range_base.is_some()
+        || effective_args.port_range_size.is_some()
+    {
+        rewind_core::runner::compute_port_range_for_attempt(
+            effective_args.port_range_base,
+            effective_args.port_range_size,
+            0,
+        )?;
+    }
+    let resolved_perturbations = effective_args.try_resolved_perturbations()?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let runtime = infer_check_runtime(runtime_choice, &effective_args.target, jvm, python, &cwd);
+
+    let mut ctx = match runtime {
+        RuntimeKind::Jvm => {
+            let backend = JvmBackend { extra: jvm.clone() };
+            backend.resolve_for_check(&effective_args, timeout_virtual_ns)?
+        }
+        RuntimeKind::Python => {
+            let backend = PythonBackend {
+                extra: python.clone(),
+            };
+            backend.resolve_for_check(&effective_args, timeout_virtual_ns)?
+        }
+    };
+    let conflict_sites = if let Some(ref spec) = effective_args.perturbations.target_bci_set {
+        match ctx.runtime {
+            RuntimeKind::Jvm => {
+                let bci_set =
+                    rewind_core::classfile::slicer::TargetBciSet::from_path_or_json(spec)?;
+                bci_set.to_conflict_sites()
+            }
+            RuntimeKind::Python => validate_python_target_bci_set(spec)?,
+        }
+    } else {
+        Vec::new()
+    };
+    ctx.perturbations = resolved_perturbations;
+    rewind_core::prng::perturbation_caps::enforce_request_capabilities(
+        &mut ctx.perturbations,
+        effective_args.port_isolation,
+        ctx.runtime,
+        effective_args.all_deterministic,
+    )?;
+
+    let store_dir = resolve_store_dir(effective_args.store.as_deref());
+    let store = RunStore::new(store_dir.clone());
+    let (adapter, req) = build_run_request_from_check_and_ctx(
+        &effective_args,
+        ctx,
+        conflict_sites,
+        wall_timeout_ms,
+        timeout_virtual_ns,
+        true,
+    );
+
+    Ok(TargetExecutionSetup {
+        store,
+        store_dir,
+        adapter,
+        req,
+    })
+}
+
 fn resolve_target_execution(
     runtime_choice: RuntimeChoice,
     target: Vec<String>,
@@ -299,9 +440,6 @@ fn resolve_target_execution(
     jvm: &JvmCliExtra,
     python: &PythonCliExtra,
 ) -> Result<TargetExecutionSetup> {
-    rewind_cli_common::cli::validate_cli_strategy(strategy, None)?;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let runtime = infer_check_runtime(runtime_choice, &target, jvm, python, &cwd);
     let check_args = build_check_args(
         target,
         store_arg.map(Path::to_path_buf),
@@ -310,38 +448,7 @@ fn resolve_target_execution(
         max_steps,
         timeout_virtual.to_string(),
     );
-    let timeout_virtual_ns = parse_duration_ns(&check_args.timeout_virtual)?;
-
-    let ctx = match runtime {
-        RuntimeKind::Jvm => {
-            let backend = JvmBackend { extra: jvm.clone() };
-            backend.resolve_for_check(&check_args, timeout_virtual_ns)?
-        }
-        RuntimeKind::Python => {
-            let backend = PythonBackend {
-                extra: python.clone(),
-            };
-            backend.resolve_for_check(&check_args, timeout_virtual_ns)?
-        }
-    };
-
-    let store_dir = resolve_store_dir(store_arg);
-    let store = RunStore::new(store_dir.clone());
-    let (adapter, req) = build_run_request_from_ctx(
-        ctx,
-        strategy.into(),
-        seed,
-        max_steps,
-        timeout_virtual_ns,
-        true,
-    );
-
-    Ok(TargetExecutionSetup {
-        store,
-        store_dir,
-        adapter,
-        req,
-    })
+    resolve_target_execution_from_check_args(runtime_choice, &check_args, jvm, python)
 }
 
 fn write_json_with_next(out: &mut impl Write, val: Value, next: Vec<String>) -> Result<()> {
@@ -389,11 +496,12 @@ fn write_confirm_output(
     let mut keep = write_line_ignoring_broken_pipe(
         out,
         format_args!(
-            "confirm {}: {} candidate(s) ({} confirmed, {} benign, {} total attempts)",
+            "confirm {}: {} candidate(s) ({} confirmed, {} benign, {} inconclusive, {} total attempts)",
             report.parent_run_id,
             report.total_candidates,
             report.confirmed_count,
             report.benign_count,
+            report.inconclusive_count,
             report.total_attempts
         ),
     )?;
@@ -405,6 +513,7 @@ fn write_confirm_output(
         let status_label = match entry.status {
             ConfirmStatus::Confirmed => "confirmed",
             ConfirmStatus::Benign => "benign",
+            ConfirmStatus::Inconclusive => "inconclusive",
         };
         let fail_suffix = match &entry.failing_run_id {
             Some(fid) => {
@@ -417,6 +526,20 @@ fn write_confirm_output(
                     format!(" failing_run_id={fid}")
                 } else {
                     format!(" failing_run_id={fid} ({msg})")
+                }
+            }
+            None if entry.status == ConfirmStatus::Inconclusive => {
+                let kind = entry.failure_kind.as_deref().unwrap_or("");
+                let msg = entry
+                    .failure_message
+                    .as_deref()
+                    .and_then(|m| m.lines().next())
+                    .unwrap_or("");
+                match (kind.is_empty(), msg.is_empty()) {
+                    (false, false) => format!(" reason={kind} ({msg})"),
+                    (false, true) => format!(" reason={kind}"),
+                    (true, false) => format!(" ({msg})"),
+                    (true, true) => String::new(),
                 }
             }
             None => String::new(),
@@ -438,6 +561,16 @@ fn write_confirm_output(
         print_next_pointers(out, next)?;
     }
     flush_ignoring_broken_pipe(out)
+}
+
+pub(crate) fn confirm_exit_code(report: &ConfirmReport) -> i32 {
+    if report.confirmed_count > 0 {
+        1
+    } else if report.inconclusive_count > 0 {
+        2
+    } else {
+        0
+    }
 }
 
 /// Handler for `rewind check --confirm <RUN_ID>`.
@@ -474,7 +607,7 @@ pub(crate) fn handle_confirm(args: &ConfirmParams<'_>) -> Result<i32> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write_confirm_output(&report, &store_dir, &next, args.json, &mut out)?;
-    Ok(if report.confirmed_count > 0 { 1 } else { 0 })
+    Ok(confirm_exit_code(&report))
 }
 
 // ============================================================================
@@ -656,14 +789,9 @@ fn write_sleep_sweep_output(
 
 /// Handler for `rewind check --sleep-sweep`.
 pub(crate) fn handle_sleep_sweep(args: &SleepSweepParams<'_>) -> Result<i32> {
-    let setup = resolve_target_execution(
+    let setup = resolve_target_execution_from_check_args(
         args.runtime,
-        args.target.to_vec(),
-        args.store,
-        0,
-        CliStrategy::Pct,
-        args.max_steps,
-        args.timeout_virtual,
+        args.check,
         args.jvm,
         args.python,
     )?;
@@ -678,11 +806,11 @@ pub(crate) fn handle_sleep_sweep(args: &SleepSweepParams<'_>) -> Result<i32> {
         &setup.req,
         expected_sig.as_ref(),
     )?;
-    let next = build_sleep_sweep_next_pointers(&report, args.store);
+    let next = build_sleep_sweep_next_pointers(&report, args.check.store.as_deref());
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    write_sleep_sweep_output(&report, &setup.store_dir, &next, args.json, &mut out)?;
+    write_sleep_sweep_output(&report, &setup.store_dir, &next, args.check.json, &mut out)?;
     Ok(
         if !report.flipping_sites.is_empty()
             || report.baseline_status != rewind_core::schema::RunStatus::Pass
@@ -887,15 +1015,24 @@ fn write_queue_delay_output(
     let mut keep = write_line_ignoring_broken_pipe(
         out,
         format_args!(
-            "sweep-queue-delay: range=[{}ms .. {}ms] min_status={} max_status={} transition_found={} probes={}",
+            "sweep-queue-delay: range=[{}ms .. {}ms] verdict={} min_status={} max_status={} transition_found={} probes={}",
             report.min_delay_ms,
             report.max_delay_ms,
+            bisect_time_verdict_label(report.verdict),
             report.min_status,
             report.max_status,
             report.transition_found,
             report.probes_executed
         ),
     )?;
+    if keep {
+        if let Some(reason) = report.inconclusive_reason.as_deref() {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("  inconclusive_reason: {reason}"),
+            )?;
+        }
+    }
     if keep {
         if let Some(ms) = report.last_pass_delay_ms {
             keep = write_line_ignoring_broken_pipe(
@@ -938,14 +1075,9 @@ fn write_queue_delay_output(
 
 /// Handler for `rewind check --sweep-queue-delay` (and `bisect time --queue-delay`).
 pub(crate) fn handle_queue_delay_sweep(args: &QueueDelaySweepParams<'_>) -> Result<i32> {
-    let setup = resolve_target_execution(
+    let setup = resolve_target_execution_from_check_args(
         args.runtime,
-        args.target.to_vec(),
-        args.store,
-        args.seed,
-        CliStrategy::Pct,
-        100_000,
-        "30s",
+        args.check,
         args.jvm,
         args.python,
     )?;
@@ -956,18 +1088,12 @@ pub(crate) fn handle_queue_delay_sweep(args: &QueueDelaySweepParams<'_>) -> Resu
         tolerance_ms: args.tolerance_ms.max(1),
     };
     let report = execute_queue_delay_bisect(&setup.store, setup.adapter.as_ref(), &setup.req, &cfg)?;
-    let next = build_queue_delay_next_pointers(&report, &setup.req, args.store);
+    let next = build_queue_delay_next_pointers(&report, &setup.req, args.check.store.as_deref());
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    write_queue_delay_output(&report, &setup.store_dir, &next, args.json, &mut out)?;
-    Ok(
-        if report.transition_found || !report.min_status.is_pass() || !report.max_status.is_pass() {
-            1
-        } else {
-            0
-        },
-    )
+    write_queue_delay_output(&report, &setup.store_dir, &next, args.check.json, &mut out)?;
+    Ok(bisect_time_exit_code(report.verdict))
 }
 
 /// CLI handler for `rewind bisect time`.
@@ -981,17 +1107,23 @@ pub fn handle_bisect_time(args: &BisectTimeArgs) -> Result<i32> {
             Some(v) => (v as u64).max(1),
             None => 1,
         };
+        let mut check_args = build_check_args(
+            args.target.clone(),
+            args.store.clone(),
+            args.seed,
+            CliStrategy::Pct,
+            100_000,
+            "30s".to_string(),
+        );
+        check_args.json = args.json;
         let sweep_params = QueueDelaySweepParams {
             queue_delay_min_ms: args.queue_delay_min_ms.unwrap_or(0),
             queue_delay_max_ms: args.queue_delay_max_ms.unwrap_or(5_000),
             tolerance_ms: tol,
-            seed: args.seed,
             runtime: args.runtime,
-            store: args.store.as_deref(),
-            json: args.json,
+            check: &check_args,
             jvm: &args.jvm,
             python: &args.python,
-            target: &args.target,
         };
         return handle_queue_delay_sweep(&sweep_params);
     }
@@ -1143,14 +1275,9 @@ fn write_sweep_env_output(
 
 /// Handler for `rewind check --sweep-env`.
 pub(crate) fn handle_sweep_env(args: &SweepEnvParams<'_>) -> Result<i32> {
-    let setup = resolve_target_execution(
+    let setup = resolve_target_execution_from_check_args(
         args.runtime,
-        args.target.to_vec(),
-        args.store,
-        0,
-        CliStrategy::Pct,
-        100_000,
-        "30s",
+        args.check,
         args.jvm,
         args.python,
     )?;
@@ -1162,11 +1289,11 @@ pub(crate) fn handle_sweep_env(args: &SweepEnvParams<'_>) -> Result<i32> {
         args.manifest,
         args.all_factors,
     )?;
-    let next = build_sweep_env_next_pointers(&report, args.store);
+    let next = build_sweep_env_next_pointers(&report, args.check.store.as_deref());
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    write_sweep_env_output(&report, &setup.store_dir, &next, args.json, &mut out)?;
+    write_sweep_env_output(&report, &setup.store_dir, &next, args.check.json, &mut out)?;
     Ok(if !report.flipping_factors.is_empty() {
         1
     } else {
@@ -1593,6 +1720,8 @@ public class TimerTest {
             first_fail_run_id: Some("qd000001".to_string()),
             flip_run_id: Some("qd000001".to_string()),
             probes_executed: 11,
+            verdict: BisectVerdict::TransitionFound,
+            inconclusive_reason: None,
         };
         let req = RunRequest {
             runtime: RuntimeKind::Jvm,
@@ -1809,6 +1938,259 @@ public class TimerTest {
         assert!(txt.contains("verdict=inconclusive"), "txt={txt}");
         assert!(
             txt.contains("inconclusive_reason: probe at 1970-01-01T00:00:00.500Z (500ms) failed with a different failure signature"),
+            "txt={txt}"
+        );
+    }
+
+    #[test]
+    fn r06_sweep_request_builder_preserves_check_args_flags_and_perturbations() {
+        use crate::commands::UnifiedCheckArgs;
+        use clap::Parser;
+        use rewind_cli_common::commands::CliBackend;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: UnifiedCheckArgs,
+        }
+
+        let dir = tempdir().unwrap();
+        let py_script = dir.path().join("sample_target.py");
+        fs::write(&py_script, "print('ok')\n").unwrap();
+        let store_dir = dir.path().join("store");
+        let agent_jar = dir.path().join("fake-agent.jar");
+        fs::write(&agent_jar, b"PK").unwrap();
+        let cp_dir = dir.path().join("classes");
+        fs::create_dir_all(&cp_dir).unwrap();
+
+        // 1. Parse Python check flags with --sweep-env and verify `resolve_target_execution_from_check_args`
+        // preserves seed, strategy, max_steps, timeout_virtual, external-io, no_warm_pool, perturbations.
+        let parsed_py = TestCli::try_parse_from([
+            "check",
+            "--sweep-env",
+            "--runtime",
+            "python",
+            "--python",
+            "python3",
+            "--runner",
+            "script",
+            "--seed",
+            "77",
+            "--strategy",
+            "pct-sync",
+            "--max-steps",
+            "54321",
+            "--timeout-virtual",
+            "12s",
+            "--clock-chaos",
+            "--tz-chaos",
+            "--detect-external-io",
+            "--fail-on-external-io",
+            "--no-warm-pool",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--",
+            py_script.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        let py_setup = resolve_target_execution_from_check_args(
+            parsed_py.args.runtime,
+            &parsed_py.args.check,
+            &parsed_py.args.jvm,
+            &parsed_py.args.python,
+        )
+        .unwrap();
+        assert_eq!(py_setup.req.seed, 77);
+        assert_eq!(py_setup.req.strategy, StrategyKind::PctSync);
+        assert_eq!(py_setup.req.max_steps, 54321);
+        assert_eq!(py_setup.req.timeout_virtual_ns, 12_000_000_000);
+        assert!(py_setup.req.detect_external_io);
+        assert!(py_setup.req.fail_on_external_io);
+        assert!(py_setup.req.no_warm_pool);
+        assert!(py_setup.req.perturbations.clock_chaos);
+        assert!(py_setup.req.perturbations.tz_chaos);
+        assert_eq!(py_setup.store_dir, store_dir);
+
+        // 2. Parse JVM flags including `--port-isolation`, `--port-range-base`, `--port-range-size`,
+        // `--fault-spec`, `--netns`, and `--clock-chaos` across `--sleep-sweep` / `--sweep-queue-delay`,
+        // testing `resolve_target_execution_from_check_args` (without netns on non-Linux) and
+        // `build_run_request_from_check_and_ctx` (including `netns == true`).
+        let parsed_jvm = TestCli::try_parse_from([
+            "check",
+            "--sleep-sweep",
+            "--runtime",
+            "jvm",
+            "--cp",
+            cp_dir.to_str().unwrap(),
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--seed",
+            "91",
+            "--strategy",
+            "conflict",
+            "--max-steps",
+            "12345",
+            "--timeout-virtual",
+            "9s",
+            "--port-isolation",
+            "--port-range-base",
+            "24000",
+            "--port-range-size",
+            "32",
+            "--fault-spec",
+            "http:api.example.com:/v1/orders:1=stream_reset",
+            "--clock-chaos",
+            "--netns",
+            "--no-warm-pool",
+            "--",
+            "com.example.AppTest#race",
+        ])
+        .unwrap();
+
+        let mut check_no_netns = parsed_jvm.args.check.clone();
+        check_no_netns.netns = false;
+        let jvm_setup = resolve_target_execution_from_check_args(
+            parsed_jvm.args.runtime,
+            &check_no_netns,
+            &parsed_jvm.args.jvm,
+            &parsed_jvm.args.python,
+        )
+        .unwrap();
+        assert_eq!(jvm_setup.req.seed, 91);
+        assert_eq!(jvm_setup.req.strategy, StrategyKind::Conflict);
+        assert_eq!(jvm_setup.req.max_steps, 12345);
+        assert_eq!(jvm_setup.req.timeout_virtual_ns, 9_000_000_000);
+        assert!(jvm_setup.req.port_isolation);
+        assert_eq!(jvm_setup.req.port_range_base, Some(24000));
+        assert_eq!(jvm_setup.req.port_range_size, Some(32));
+        assert!(!jvm_setup.req.perturbations.fault_specs.is_empty());
+        assert!(jvm_setup.req.perturbations.clock_chaos);
+        assert!(jvm_setup.req.no_warm_pool);
+
+        let backend = JvmBackend {
+            extra: parsed_jvm.args.jvm.clone(),
+        };
+        let mut ctx = backend
+            .resolve_for_check(&parsed_jvm.args.check, 9_000_000_000)
+            .unwrap();
+        ctx.perturbations = parsed_jvm.args.check.try_resolved_perturbations().unwrap();
+        let (_, req_with_netns) = build_run_request_from_check_and_ctx(
+            &parsed_jvm.args.check,
+            ctx,
+            Vec::new(),
+            60_000,
+            9_000_000_000,
+            true,
+        );
+        assert!(req_with_netns.netns);
+        assert!(req_with_netns.port_isolation);
+        assert_eq!(req_with_netns.port_range_base, Some(24000));
+        assert_eq!(req_with_netns.port_range_size, Some(32));
+        assert!(!req_with_netns.perturbations.fault_specs.is_empty());
+    }
+
+    #[test]
+    fn r07_queue_delay_output_and_exit_code_reflect_verdict_and_inconclusive_reason() {
+        let report = QueueDelayBisectReport {
+            min_delay_ms: 0,
+            max_delay_ms: 500,
+            min_status: RunStatus::Pass,
+            max_status: RunStatus::Pass,
+            transition_found: false,
+            last_pass_delay_ms: None,
+            first_fail_delay_ms: None,
+            smallest_flip_delay_ms: None,
+            first_fail_run_id: None,
+            flip_run_id: None,
+            probes_executed: 2,
+            verdict: BisectVerdict::Inconclusive,
+            inconclusive_reason: Some(
+                "endpoint probe at 0ms ended with target_not_reached".to_string(),
+            ),
+        };
+        assert_eq!(bisect_time_exit_code(report.verdict), 2);
+        let mut buf = Vec::new();
+        write_queue_delay_output(
+            &report,
+            Path::new("/tmp/store"),
+            &["rewind inspect ls".to_string()],
+            false,
+            &mut buf,
+        )
+        .unwrap();
+        let txt = String::from_utf8(buf).unwrap();
+        assert!(txt.contains("verdict=inconclusive"), "txt={txt}");
+        assert!(
+            txt.contains("inconclusive_reason: endpoint probe at 0ms ended with target_not_reached"),
+            "txt={txt}"
+        );
+
+        let mut json_buf = Vec::new();
+        write_queue_delay_output(
+            &report,
+            Path::new("/tmp/store"),
+            &["rewind inspect ls".to_string()],
+            true,
+            &mut json_buf,
+        )
+        .unwrap();
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["verdict"], "inconclusive");
+        assert_eq!(
+            val["inconclusiveReason"],
+            "endpoint probe at 0ms ended with target_not_reached"
+        );
+    }
+
+    #[test]
+    fn r08_confirm_output_and_exit_code_surface_inconclusive_candidates() {
+        use rewind_core::confirm::{
+            CandidateKind, CandidatePair, ConfirmedCandidate, ConfirmReport,
+        };
+
+        let cand = ConfirmedCandidate {
+            candidate: CandidatePair {
+                id: "cand0".to_string(),
+                kind: CandidateKind::DataRace,
+                resource: "shared".to_string(),
+                tid_a: "T0".to_string(),
+                tid_b: "T1".to_string(),
+                step_a: 2,
+                step_b: 3,
+                loc_a: "App.java:10".to_string(),
+                loc_b: "App.java:20".to_string(),
+                op_a: "write".to_string(),
+                op_b: "read".to_string(),
+            },
+            status: ConfirmStatus::Inconclusive,
+            observed_a_before_b: true,
+            observed_b_before_a: true,
+            attempts: 3,
+            failing_run_id: None,
+            failure_kind: Some("harness_error".to_string()),
+            failure_message: Some("agent attach failed".to_string()),
+        };
+
+        let report = ConfirmReport {
+            parent_run_id: "parent01".to_string(),
+            total_candidates: 1,
+            confirmed_count: 0,
+            benign_count: 0,
+            inconclusive_count: 1,
+            total_attempts: 3,
+            candidates: vec![cand],
+            failing_run_ids: Vec::new(),
+        };
+        assert_eq!(confirm_exit_code(&report), 2);
+
+        let next = build_confirm_next_pointers(&report, None);
+        let mut buf = Vec::new();
+        write_confirm_output(&report, Path::new("/tmp/store"), &next, false, &mut buf).unwrap();
+        let txt = String::from_utf8(buf).unwrap();
+        assert!(txt.contains("1 inconclusive"), "txt={txt}");
+        assert!(
+            txt.contains("[inconclusive] cand0 (a<b=true, b<a=true, attempts=3) reason=harness_error (agent attach failed)"),
             "txt={txt}"
         );
     }

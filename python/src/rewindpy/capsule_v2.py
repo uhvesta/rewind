@@ -113,6 +113,7 @@ class WireFrame:
     direction: WireDirection = WireDirection.INBOUND
     seq: int = 0
     payload_bytes: bytes = b""
+    peek: bool = False
 
 
 @dataclass
@@ -1044,6 +1045,7 @@ class CapsuleV2Recorder:
         direction: WireDirection,
         payload_bytes: bytes,
         seq: int | None = None,
+        peek: bool = False,
     ) -> None:
         with self._lock:
             if self._frozen:
@@ -1060,6 +1062,7 @@ class CapsuleV2Recorder:
                     direction=WireDirection(direction),
                     seq=frame_seq,
                     payload_bytes=bytes(payload_bytes),
+                    peek=bool(peek),
                 )
             )
 

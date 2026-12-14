@@ -1171,9 +1171,10 @@ where
         .path()
         .join("b-clean-relocatability-longer-workspace-path");
 
-    copy_project_for_build(&cfg.project_dir, &dir_a)?;
-    copy_project_for_build(&cfg.project_dir, &dir_b)?;
-    copy_project_for_build(&cfg.project_dir, &dir_b_clean)?;
+    let skip_rel_paths: Vec<PathBuf> = explicit_outputs.iter().map(PathBuf::from).collect();
+    copy_project_for_build_excluding(&cfg.project_dir, &dir_a, &skip_rel_paths)?;
+    copy_project_for_build_excluding(&cfg.project_dir, &dir_b, &skip_rel_paths)?;
+    copy_project_for_build_excluding(&cfg.project_dir, &dir_b_clean, &skip_rel_paths)?;
 
     // Run 1: populate isolated local Gradle cache from dirA.
     let args_a = assemble_gradle_args(
@@ -2701,5 +2702,76 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
         assert!(!report.from_cache_observed);
         assert!(!report.relocatable);
         assert_eq!(report.verdict, CacheRelocationVerdict::Inconclusive);
+    }
+
+    #[test]
+    fn cache01_excludes_explicit_output_paths_from_all_project_copies() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        // Pre-existing stale output outside build/ and target/ (e.g. dist/result.json) plus a
+        // non-output fixture file in the same directory that should remain preserved.
+        write_out(proj.path(), "dist/result.json", br#"{"stale":true}"#).unwrap();
+        write_out(proj.path(), "dist/keep.txt", b"keep\n").unwrap();
+
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["distTask".to_string()],
+            output_paths: vec!["dist/result.json".to_string()],
+            gradle_args: Vec::new(),
+            max_diff_entries: 16,
+        };
+
+        let mut call = 0usize;
+        let report = verify_build_cache_with_runner(&cfg, |inv| {
+            call += 1;
+            // None of the three isolated copies may inherit stale dist/result.json.
+            assert!(
+                !inv.work_dir.join("dist/result.json").exists(),
+                "stale explicit output_path must not be copied into {}",
+                inv.work_dir.display()
+            );
+            assert!(
+                inv.work_dir.join("dist/keep.txt").is_file(),
+                "sibling non-output file in dist/ should still be copied"
+            );
+            match call {
+                1 => {
+                    // dirA populates cache entry and writes dist/result.json.
+                    let cache_path = extract_init_cache_dir(&inv.args);
+                    fs::write(cache_path.join("entry-dist"), b"cached").unwrap();
+                    write_out(&inv.work_dir, "dist/result.json", br#"{"fresh":true}"#)?;
+                    Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :distTask\nBUILD SUCCESSFUL\n".to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                2 => {
+                    // Simulate dirB hitting FROM-CACHE without restoring dist/result.json:
+                    // without excluding stale outputs, dirB would falsely match dirB_clean.
+                    Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :distTask FROM-CACHE\nBUILD SUCCESSFUL\n".to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                _ => {
+                    // dirB_clean produces fresh dist/result.json.
+                    write_out(&inv.work_dir, "dist/result.json", br#"{"fresh":true}"#)?;
+                    Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :distTask\nBUILD SUCCESSFUL\n".to_string(),
+                        stderr: String::new(),
+                    })
+                }
+            }
+        })
+        .unwrap();
+
+        assert!(!report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotRelocatable);
+        assert_eq!(report.diffs.len(), 1);
+        assert_eq!(report.diffs[0].relative_path, "dist/result.json");
+        assert_eq!(report.diffs[0].status, "missing_in_first");
     }
 }

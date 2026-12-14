@@ -341,6 +341,20 @@ pub(crate) fn build_failure_identity_matches(a: &TaskOrderEval, b: &TaskOrderEva
     !na.is_empty() && na == nb
 }
 
+fn matches_original_build_failure(
+    candidate: &TaskOrderEval,
+    pass_baseline: &TaskOrderEval,
+    original_fail: &TaskOrderEval,
+) -> bool {
+    if !original_fail.passed {
+        build_failure_identity_matches(original_fail, candidate)
+    } else {
+        candidate.passed
+            && !pass_baseline.output_hashes.is_empty()
+            && candidate.output_hashes != pass_baseline.output_hashes
+    }
+}
+
 /// Bisect a passing vs failing task ordering into the exact critical adjacent pair `(a, b)`
 /// and apply `ddmin` subset reduction over unrelated tasks to confirm the minimal conflict.
 pub fn bisect_task_order_with_eval<F>(
@@ -517,11 +531,32 @@ where
             Some(mid_eval) => {
                 if is_equivalent_pass(&mid_eval, &base_eval) {
                     lo = mid;
-                } else {
+                } else if matches_original_build_failure(&mid_eval, &base_eval, &end_eval) {
                     if let Some(ex) = non_empty_string(&mid_eval.excerpt) {
                         last_failure_excerpt = Some(ex);
                     }
                     hi = mid;
+                } else {
+                    return Ok(BisectTasksReport {
+                        status: "different_failures".to_string(),
+                        passing_order: norm_pass,
+                        failing_order: norm_fail,
+                        interpolation_steps: m,
+                        transition_index: None,
+                        minimal_subset: Vec::new(),
+                        critical_pass_order: Vec::new(),
+                        critical_fail_order: Vec::new(),
+                        critical_pair: None,
+                        runs_executed: runner.runs_executed,
+                        cache_hits: runner.cache_hits,
+                        truncated_by_budget: false,
+                        failure_excerpt: non_empty_string(&end_eval.excerpt),
+                        lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+                        diagnosis: format!(
+                            "Intermediate task order at interpolation step {mid}/{m} failed or diverged with a different failure identity than the original failing order; cannot isolate the original failure."
+                        ),
+                        snapshot_stats: None,
+                    });
                 }
             }
         }
@@ -577,15 +612,13 @@ where
         let Some(p_eval) = runner.run(&sub_pass)? else {
             return Ok(SubsetCheck::BudgetExhausted);
         };
-        if !p_eval.passed {
+        if !is_equivalent_pass(&p_eval, &base_eval) {
             return Ok(SubsetCheck::No);
         }
         let Some(f_eval) = runner.run(&sub_fail)? else {
             return Ok(SubsetCheck::BudgetExhausted);
         };
-        let diverges = !f_eval.passed
-            || (!p_eval.output_hashes.is_empty() && f_eval.output_hashes != p_eval.output_hashes);
-        if diverges {
+        if matches_original_build_failure(&f_eval, &p_eval, &end_eval) {
             Ok(SubsetCheck::Reproduces(
                 non_empty_string(&f_eval.excerpt),
                 sub_pass,
@@ -1202,11 +1235,27 @@ impl Drop for PreservedFileGuard {
     }
 }
 
-fn is_real_gradle_project_dir(project_dir: &Path) -> bool {
+pub(crate) fn is_real_gradle_project_dir(project_dir: &Path) -> bool {
     project_dir.join("settings.gradle.kts").is_file()
         || project_dir.join("settings.gradle").is_file()
         || project_dir.join("build.gradle.kts").is_file()
         || project_dir.join("build.gradle").is_file()
+}
+
+pub(crate) fn validate_real_gradle_project_dir(project_dir: &Path) -> Result<PathBuf> {
+    if !project_dir.is_dir() {
+        bail!(
+            "Gradle project_dir '{}' does not exist",
+            project_dir.display()
+        );
+    }
+    if !is_real_gradle_project_dir(project_dir) {
+        bail!(
+            "project_dir '{}' is not a real Gradle project (expected settings.gradle[.kts] or build.gradle[.kts])",
+            project_dir.display()
+        );
+    }
+    resolve_gradlew(project_dir)
 }
 
 /// Execute Gradle with explicit task-control options, warm-daemon default, binary
@@ -3542,5 +3591,69 @@ exit 0
             guard.disarm();
         }
         assert_eq!(fs::read_to_string(&custom_path).unwrap(), "updated");
+    }
+
+    #[test]
+    fn r04_bisect_task_order_rejects_unrelated_failures_during_interpolation_and_ddmin() {
+        // 1. Midpoint in binary search failing with a DIFFERENT error than failing_order -> `different_failures`.
+        let passing = s(&[":prep", ":gen", ":lint", ":use"]);
+        let failing = s(&[":use", ":lint", ":gen", ":prep"]);
+        let interp_diff = bisect_task_order_with_eval(&passing, &failing, 30, |order| {
+            if order == passing.as_slice() {
+                return Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                });
+            }
+            if order == failing.as_slice() {
+                return Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: "NoSuchFileException: missing build/gen.txt".to_string(),
+                });
+            }
+            Ok(TaskOrderEval {
+                passed: false,
+                output_hashes: BTreeMap::new(),
+                excerpt: "TimeoutException: network unreachable".to_string(),
+            })
+        })
+        .unwrap();
+        assert_eq!(interp_diff.status, "different_failures");
+        assert!(interp_diff.critical_pair.is_none());
+
+        // 2. ddmin subset reduction must reject subsets whose failing order fails with a
+        // DIFFERENT error (retaining `:setup` so `:use` reproduces the original failure).
+        let dd_pass = s(&[":setup", ":gen", ":noise", ":use"]);
+        let dd_fail = s(&[":use", ":noise", ":gen", ":setup"]);
+        let dd_report = bisect_task_order_with_eval(&dd_pass, &dd_fail, 60, |order| {
+            let has_setup = order.iter().any(|t| t == ":setup");
+            let gen_idx = order.iter().position(|t| t == ":gen");
+            let use_idx = order.iter().position(|t| t == ":use");
+            if !has_setup {
+                return Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: "NullPointerException: :setup task missing".to_string(),
+                });
+            }
+            let passed = matches!((gen_idx, use_idx), (Some(g), Some(u)) if g < u);
+            Ok(TaskOrderEval {
+                passed,
+                output_hashes: BTreeMap::new(),
+                excerpt: if passed {
+                    String::new()
+                } else {
+                    "NoSuchFileException: missing build/gen.txt".to_string()
+                },
+            })
+        })
+        .unwrap();
+        assert_eq!(dd_report.status, "found_critical_pair");
+        assert_eq!(dd_report.minimal_subset, s(&[":setup", ":gen", ":use"]));
+        let pair = dd_report.critical_pair.unwrap();
+        assert_eq!(pair.producer_before_in_pass, ":gen");
+        assert_eq!(pair.consumer_after_in_pass, ":use");
     }
 }

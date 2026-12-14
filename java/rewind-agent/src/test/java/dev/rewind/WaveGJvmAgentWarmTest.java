@@ -558,7 +558,10 @@ public class WaveGJvmAgentWarmTest {
         Class.forName(clsA.getName(), true, loader);
         assertEquals(123, clsA.getField("a").getInt(null));
         assertEquals(42, clsB.getField("x").getInt(null));
-        assertTrue(RewindStaticUndoLog.rollbackEpoch(), "Cross-class <clinit> write rollback must keep loader reusable");
+        assertFalse(RewindStaticUndoLog.rollbackEpoch(), "Cross-class <clinit> write must retire shared loader");
+        assertNotNull(RewindStaticUndoLog.getRetireReason());
+        assertTrue(RewindStaticUndoLog.getRetireReason().contains("clinit_foreign_write:"),
+                "Expected clinit_foreign_write retire reason, got: " + RewindStaticUndoLog.getRetireReason());
         assertEquals(10, clsB.getField("x").getInt(null), "Foreign B.x written in A.<clinit> must roll back to 10");
         assertEquals(123, clsA.getField("a").getInt(null), "A's own <clinit> field A.a=123 must survive rollback");
 
@@ -567,7 +570,7 @@ public class WaveGJvmAgentWarmTest {
         Class.forName(clsA2.getName(), true, loader);
         assertEquals(321, clsA2.getField("a2").getInt(null));
         assertEquals(99, clsC.getField("c").getInt(null));
-        assertTrue(RewindStaticUndoLog.rollbackEpoch());
+        assertFalse(RewindStaticUndoLog.rollbackEpoch(), "Cross-class <clinit> write must retire shared loader");
         assertEquals(77, clsC.getField("c").getInt(null),
                 "Foreign LazyForeignC.c must restore to C's <clinit> initial value 77 (not 0 or 99)");
         assertEquals(321, clsA2.getField("a2").getInt(null));

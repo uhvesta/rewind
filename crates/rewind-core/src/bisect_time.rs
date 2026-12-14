@@ -642,6 +642,10 @@ pub struct QueueDelayBisectReport {
     pub first_fail_run_id: Option<String>,
     pub flip_run_id: Option<String>,
     pub probes_executed: usize,
+    #[serde(default)]
+    pub verdict: BisectVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inconclusive_reason: Option<String>,
 }
 
 fn probe_at_queue_delay(
@@ -704,16 +708,21 @@ pub fn execute_queue_delay_bisect(
             first_fail_run_id: None,
             flip_run_id: None,
             probes_executed,
+            verdict: BisectVerdict::Inconclusive,
+            inconclusive_reason: Some(format!(
+                "endpoint probe at {}ms ended with {}",
+                cfg.min_delay_ms, min_class
+            )),
         });
     }
 
     if cfg.min_delay_ms == cfg.max_delay_ms {
         let passed = min_class == OutcomeClass::TargetPass;
-        let first_fail_run_id = if passed {
+        let (verdict, first_fail_run_id) = if passed {
             cleanup_run(store, &min_rec.run_id);
-            None
+            (BisectVerdict::AllPassed, None)
         } else {
-            Some(min_rec.run_id)
+            (BisectVerdict::AllFailed, Some(min_rec.run_id))
         };
         return Ok(QueueDelayBisectReport {
             min_delay_ms: cfg.min_delay_ms,
@@ -727,6 +736,8 @@ pub fn execute_queue_delay_bisect(
             first_fail_run_id,
             flip_run_id: None,
             probes_executed,
+            verdict,
+            inconclusive_reason: None,
         });
     }
 
@@ -758,6 +769,11 @@ pub fn execute_queue_delay_bisect(
             first_fail_run_id,
             flip_run_id: None,
             probes_executed,
+            verdict: BisectVerdict::Inconclusive,
+            inconclusive_reason: Some(format!(
+                "endpoint probe at {}ms ended with {}",
+                cfg.max_delay_ms, max_class
+            )),
         });
     }
 
@@ -777,8 +793,12 @@ pub fn execute_queue_delay_bisect(
                 first_fail_run_id: None,
                 flip_run_id: None,
                 probes_executed,
+                verdict: BisectVerdict::AllPassed,
+                inconclusive_reason: None,
             });
         } else {
+            let min_fp = FailureFingerprint::of(&min_rec);
+            let same_sig = matches_failure_signature(min_fp.as_ref(), &max_rec);
             cleanup_run(store, &max_rec.run_id);
             return Ok(QueueDelayBisectReport {
                 min_delay_ms: cfg.min_delay_ms,
@@ -792,6 +812,14 @@ pub fn execute_queue_delay_bisect(
                 first_fail_run_id: Some(min_rec.run_id),
                 flip_run_id: None,
                 probes_executed,
+                verdict: if same_sig {
+                    BisectVerdict::AllFailed
+                } else {
+                    BisectVerdict::Inconclusive
+                },
+                inconclusive_reason: (!same_sig).then(|| {
+                    "both endpoint probes failed with different failure signatures".to_string()
+                }),
             });
         }
     }
@@ -828,6 +856,15 @@ pub fn execute_queue_delay_bisect(
                 if mid_class == OutcomeClass::TargetFailure {
                     cleanup_run(store, &mid_rec.run_id);
                 }
+                let reason = if mid_class == OutcomeClass::TargetFailure {
+                    format!(
+                        "probe at {mid}ms failed with a different failure signature than the target failure"
+                    )
+                } else {
+                    format!(
+                        "probe at {mid}ms ended with {mid_class} instead of a valid target outcome"
+                    )
+                };
                 return Ok(QueueDelayBisectReport {
                     min_delay_ms: cfg.min_delay_ms,
                     max_delay_ms: cfg.max_delay_ms,
@@ -840,6 +877,8 @@ pub fn execute_queue_delay_bisect(
                     first_fail_run_id: Some(fail_run_id),
                     flip_run_id: None,
                     probes_executed,
+                    verdict: BisectVerdict::Inconclusive,
+                    inconclusive_reason: Some(reason),
                 });
             }
         }
@@ -856,6 +895,8 @@ pub fn execute_queue_delay_bisect(
             first_fail_run_id: Some(fail_run_id.clone()),
             flip_run_id: Some(fail_run_id),
             probes_executed,
+            verdict: BisectVerdict::TransitionFound,
+            inconclusive_reason: None,
         });
     }
 
@@ -888,6 +929,15 @@ pub fn execute_queue_delay_bisect(
             if mid_class == OutcomeClass::TargetFailure {
                 cleanup_run(store, &mid_rec.run_id);
             }
+            let reason = if mid_class == OutcomeClass::TargetFailure {
+                format!(
+                    "probe at {mid}ms failed with a different failure signature than the target failure"
+                )
+            } else {
+                format!(
+                    "probe at {mid}ms ended with {mid_class} instead of a valid target outcome"
+                )
+            };
             return Ok(QueueDelayBisectReport {
                 min_delay_ms: cfg.min_delay_ms,
                 max_delay_ms: cfg.max_delay_ms,
@@ -900,6 +950,8 @@ pub fn execute_queue_delay_bisect(
                 first_fail_run_id: Some(fail_run_id),
                 flip_run_id: None,
                 probes_executed,
+                verdict: BisectVerdict::Inconclusive,
+                inconclusive_reason: Some(reason),
             });
         }
     }
@@ -916,6 +968,8 @@ pub fn execute_queue_delay_bisect(
         first_fail_run_id: Some(fail_run_id),
         flip_run_id: Some(pass_run_id),
         probes_executed,
+        verdict: BisectVerdict::TransitionFound,
+        inconclusive_reason: None,
     })
 }
 
@@ -1494,5 +1548,119 @@ fi
             .as_deref()
             .is_some_and(|r| r.contains("different failure signature")));
         assert!(report.first_fail_run_id.is_some());
+    }
+
+    #[test]
+    fn r07_queue_delay_bisect_sets_verdict_and_inconclusive_reason_for_all_outcomes() {
+        struct QueueDelayOutcomeAdapter {
+            mode: &'static str,
+        }
+        impl WorkerAdapter for QueueDelayOutcomeAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+delay_ms="${{REWIND_QUEUE_DELAY_MAX_MS:-0}}"
+mode="{mode}"
+echo '{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}' > "$run_dir/events.jsonl"
+case "$mode" in
+  all_pass)
+    echo '{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}' > "$run_dir/.worker_result.json"
+    exit 0
+    ;;
+  all_fail_same)
+    echo '{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"race boom","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    exit 1
+    ;;
+  all_fail_diff)
+    if [ "$delay_ms" -eq 0 ]; then
+      echo '{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"error alpha","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    else
+      echo '{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{{"kind":"null_pointer","message":"error beta","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    fi
+    exit 1
+    ;;
+  endpoint_target_not_reached)
+    if [ "$delay_ms" -eq 0 ]; then
+      echo '{{"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"targetReached":false,"failure":null}}' > "$run_dir/.worker_result.json"
+    else
+      echo '{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}' > "$run_dir/.worker_result.json"
+    fi
+    exit 0
+    ;;
+  max_harness_error)
+    if [ "$delay_ms" -eq 0 ]; then
+      echo '{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}' > "$run_dir/.worker_result.json"
+      exit 0
+    else
+      echo '{{"status":"harness_error","exitCode":1,"steps":0,"virtualTimeNs":0,"failure":{{"kind":"agent_error","message":"broken agent","step":0,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+      exit 1
+    fi
+    ;;
+esac
+"#,
+                    mode = self.mode
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let cfg = QueueDelayBisectConfig {
+            min_delay_ms: 0,
+            max_delay_ms: 100,
+            tolerance_ms: 1,
+        };
+
+        let run_case = |mode: &'static str| -> QueueDelayBisectReport {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().to_path_buf());
+            execute_queue_delay_bisect(
+                &store,
+                &QueueDelayOutcomeAdapter { mode },
+                &base_req(),
+                &cfg,
+            )
+            .unwrap()
+        };
+
+        let all_pass = run_case("all_pass");
+        assert_eq!(all_pass.verdict, BisectVerdict::AllPassed);
+        assert!(all_pass.inconclusive_reason.is_none());
+
+        let all_fail = run_case("all_fail_same");
+        assert_eq!(all_fail.verdict, BisectVerdict::AllFailed);
+        assert!(all_fail.inconclusive_reason.is_none());
+
+        let diff_fail = run_case("all_fail_diff");
+        assert_eq!(diff_fail.verdict, BisectVerdict::Inconclusive);
+        assert!(diff_fail
+            .inconclusive_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("different failure signatures")));
+
+        let tnr = run_case("endpoint_target_not_reached");
+        assert_eq!(tnr.verdict, BisectVerdict::Inconclusive);
+        assert!(tnr
+            .inconclusive_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("target_not_reached")));
+
+        let herr = run_case("max_harness_error");
+        assert_eq!(herr.verdict, BisectVerdict::Inconclusive);
+        assert!(herr
+            .inconclusive_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("harness_error")));
     }
 }

@@ -275,6 +275,7 @@ _AGENT_TEST_CLASSES = [
     ("wave_f_jvm_agent_undo_test", "dev.rewind.WaveFJvmAgentUndoTest"),
     ("wave_g_jvm_runtime_test", "dev.rewind.WaveGJvmRuntimeTest"),
     ("wave_g_jvm_agent_warm_test", "dev.rewind.WaveGJvmAgentWarmTest"),
+    ("wave_h_jvm_fixes_test", "dev.rewind.WaveHJvmFixesTest"),
 ]
 
 [

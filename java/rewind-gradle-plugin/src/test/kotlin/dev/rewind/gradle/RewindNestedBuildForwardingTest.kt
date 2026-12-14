@@ -411,4 +411,70 @@ class RewindNestedBuildForwardingTest {
             assertEquals("no_planned_tasks_registered", RewindJson.asString(r["seed_order_not_enforced"]), reportFile.readText())
         }
     }
+
+    @Test
+    fun `parseTaskOrderReport marks missing and empty task-order reports as orderEnforced=false and inconclusive`(@TempDir tempDir: File) {
+        // 1. Unit tests: missing, empty, whitespace-only, and comment-only files
+        val missing = File(tempDir, "missing-task-order.txt")
+        val parsedMissing = RewindCheckBuildTask.parseTaskOrderReport(missing)
+        assertFalse(parsedMissing.orderEnforced)
+        assertTrue(parsedMissing.taskOrder.isEmpty())
+        assertEquals("missing_task_order_report", parsedMissing.seedOrderNotEnforcedReason)
+
+        val empty = File(tempDir, "empty-task-order.txt").apply { writeText("") }
+        val parsedEmpty = RewindCheckBuildTask.parseTaskOrderReport(empty)
+        assertFalse(parsedEmpty.orderEnforced)
+        assertTrue(parsedEmpty.taskOrder.isEmpty())
+        assertEquals("empty_task_order_report", parsedEmpty.seedOrderNotEnforcedReason)
+
+        val whitespace = File(tempDir, "whitespace-task-order.txt").apply { writeText("   \n\t\n") }
+        val parsedWhitespace = RewindCheckBuildTask.parseTaskOrderReport(whitespace)
+        assertFalse(parsedWhitespace.orderEnforced)
+        assertEquals("empty_task_order_report", parsedWhitespace.seedOrderNotEnforcedReason)
+
+        val commentOnly = File(tempDir, "comment-only.txt").apply {
+            writeText("# rewind task order seed=0\n")
+        }
+        val parsedCommentOnly = RewindCheckBuildTask.parseTaskOrderReport(commentOnly)
+        assertFalse(parsedCommentOnly.orderEnforced)
+        assertEquals("empty_task_order_report", parsedCommentOnly.seedOrderNotEnforcedReason)
+
+        // 2. End-to-end rewindCheckBuild when child build produces no task-order.txt -> inconclusive (never clean)
+        val missingProj = File(tempDir, "missing-report-proj").apply { mkdirs() }
+        writeProject(missingProj, "echo 'child ok'")
+        val missingRes = GradleRunner.create()
+            .withProjectDir(missingProj)
+            .withPluginClasspath()
+            .withArguments("rewindCheckBuild", "-Prewind.buildTasks=genConfig", "-Prewind.seeds=2")
+            .build()
+        assertTrue(missingRes.output.contains("passed=0/2, unenforced=2/2, failed=0/2"), missingRes.output)
+        val missingFlakiness = RewindJson.asObject(
+            RewindJson.parse(File(missingProj, "build/reports/rewind/build-flakiness.json").readText())
+        )
+        assertEquals("inconclusive", RewindJson.asString(missingFlakiness["status"]))
+        assertEquals(0, RewindJson.asInt(missingFlakiness["passed"]))
+        assertEquals(2, RewindJson.asInt(missingFlakiness["unenforced"]))
+
+        // 3. End-to-end rewindCheckBuild when child build writes an empty task-order.txt -> inconclusive
+        val emptyProj = File(tempDir, "empty-report-proj").apply { mkdirs() }
+        writeProject(
+            emptyProj,
+            """
+            mkdir -p build/reports/rewind
+            : > build/reports/rewind/task-order.txt
+            """.trimIndent()
+        )
+        val emptyRes = GradleRunner.create()
+            .withProjectDir(emptyProj)
+            .withPluginClasspath()
+            .withArguments("rewindCheckBuild", "-Prewind.buildTasks=genConfig", "-Prewind.seeds=2")
+            .build()
+        assertTrue(emptyRes.output.contains("passed=0/2, unenforced=2/2, failed=0/2"), emptyRes.output)
+        val emptyFlakiness = RewindJson.asObject(
+            RewindJson.parse(File(emptyProj, "build/reports/rewind/build-flakiness.json").readText())
+        )
+        assertEquals("inconclusive", RewindJson.asString(emptyFlakiness["status"]))
+        assertEquals(0, RewindJson.asInt(emptyFlakiness["passed"]))
+        assertEquals(2, RewindJson.asInt(emptyFlakiness["unenforced"]))
+    }
 }

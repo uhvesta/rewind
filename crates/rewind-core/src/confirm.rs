@@ -1,10 +1,11 @@
 //! Targeted schedule confirmation for candidate data races and lock cycles.
 
+use crate::evidence::{is_evidence_eligible, EvidenceRole};
 use crate::prng::derive_seed;
 use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
 use crate::schema::{
-    CanonicalEvent, EventKind, RunRecord, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
-    DEFAULT_VIRTUAL_CPUS,
+    classify_outcome, CanonicalEvent, EventKind, OutcomeClass, RunRecord, StrategyKind,
+    DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use crate::store::RunStore;
 use anyhow::Result;
@@ -51,6 +52,7 @@ pub struct CandidatePair {
 pub enum ConfirmStatus {
     Confirmed,
     Benign,
+    Inconclusive,
 }
 
 /// Confirmation details for a single candidate pair.
@@ -75,6 +77,8 @@ pub struct ConfirmReport {
     pub total_candidates: usize,
     pub confirmed_count: usize,
     pub benign_count: usize,
+    #[serde(default)]
+    pub inconclusive_count: usize,
     pub total_attempts: usize,
     pub candidates: Vec<ConfirmedCandidate>,
     pub failing_run_ids: Vec<String>,
@@ -817,17 +821,38 @@ pub fn execute_confirm(
     let mut confirmed_candidates = Vec::with_capacity(candidates.len());
     let mut confirmed_count = 0usize;
     let mut benign_count = 0usize;
+    let mut inconclusive_count = 0usize;
     let mut total_attempts = 0usize;
     let mut failing_run_ids = Vec::new();
+    let parent_pass_eligible = is_evidence_eligible(parent, EvidenceRole::PassingTwin);
 
     for (cand_idx, cand) in candidates.into_iter().enumerate() {
         let mut observed_a_before_b = false;
         let mut observed_b_before_a = false;
+        let mut passed_a_before_b = false;
+        let mut passed_b_before_a = false;
+        let mut failed_a_before_b = false;
+        let mut failed_b_before_a = false;
+        let mut fail_ab_run: Option<(String, Option<String>, Option<String>)> = None;
+        let mut fail_ba_run: Option<(String, Option<String>, Option<String>)> = None;
+        let mut saw_inconclusive = false;
+        let mut inconclusive_kind: Option<String> = None;
+        let mut inconclusive_message: Option<String> = None;
 
         if let Some(ord) = observed_order(&parent_events, &cand) {
             match ord {
-                ObservedOrder::ABeforeB => observed_a_before_b = true,
-                ObservedOrder::BBeforeA => observed_b_before_a = true,
+                ObservedOrder::ABeforeB => {
+                    observed_a_before_b = true;
+                    if parent_pass_eligible {
+                        passed_a_before_b = true;
+                    }
+                }
+                ObservedOrder::BBeforeA => {
+                    observed_b_before_a = true;
+                    if parent_pass_eligible {
+                        passed_b_before_a = true;
+                    }
+                }
             }
         }
 
@@ -841,11 +866,8 @@ pub fn execute_confirm(
         let conflict_sites: Vec<String> = sites_set.into_iter().collect();
 
         let mut attempts = 0usize;
-        let mut failing_run_id: Option<String> = None;
-        let mut failure_kind: Option<String> = None;
-        let mut failure_message: Option<String> = None;
 
-        for target_order in [ObservedOrder::ABeforeB, ObservedOrder::BBeforeA] {
+        'orders: for target_order in [ObservedOrder::ABeforeB, ObservedOrder::BBeforeA] {
             let order_offset = match target_order {
                 ObservedOrder::ABeforeB => 0usize,
                 ObservedOrder::BBeforeA => attempts_per_order,
@@ -872,27 +894,136 @@ pub fn execute_confirm(
                 attempts += 1;
                 total_attempts += 1;
 
-                if let Ok((_, child_dir)) = store.resolve_run(&child_rec.run_id) {
-                    if let Ok((child_events, _)) = store.read_run_events(&child_dir) {
-                        if let Some(ord) = observed_order(&child_events, &cand) {
-                            match ord {
-                                ObservedOrder::ABeforeB => observed_a_before_b = true,
-                                ObservedOrder::BBeforeA => observed_b_before_a = true,
-                            }
-                        }
+                let child_ord = store
+                    .resolve_run(&child_rec.run_id)
+                    .ok()
+                    .and_then(|(_, child_dir)| store.read_run_events(&child_dir).ok())
+                    .and_then(|(child_events, _)| observed_order(&child_events, &cand));
+
+                if let Some(ord) = child_ord {
+                    match ord {
+                        ObservedOrder::ABeforeB => observed_a_before_b = true,
+                        ObservedOrder::BBeforeA => observed_b_before_a = true,
                     }
                 }
 
-                if child_rec.status.is_pass() {
-                    let _ = store.delete_run(&child_rec.run_id);
-                } else {
-                    if failing_run_id.is_none() {
-                        failing_run_id = Some(child_rec.run_id.clone());
-                        failure_kind = child_rec.failure.as_ref().map(|f| f.kind.clone());
-                        failure_message = child_rec.failure.as_ref().map(|f| f.message.clone());
+                let outcome_class = classify_outcome(&child_rec);
+                match outcome_class {
+                    OutcomeClass::TargetPass
+                        if is_evidence_eligible(&child_rec, EvidenceRole::PassingTwin) =>
+                    {
+                        match child_ord {
+                            Some(ObservedOrder::ABeforeB) => passed_a_before_b = true,
+                            Some(ObservedOrder::BBeforeA) => passed_b_before_a = true,
+                            None => {
+                                saw_inconclusive = true;
+                                if inconclusive_kind.is_none() {
+                                    inconclusive_kind = Some("ordering_not_observed".to_string());
+                                    inconclusive_message = Some(
+                                        "passing fork did not observe both candidate endpoints"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        let _ = store.delete_run(&child_rec.run_id);
                     }
-                    failing_run_ids.push(child_rec.run_id.clone());
-                    break;
+                    OutcomeClass::TargetFailure
+                        if is_evidence_eligible(&child_rec, EvidenceRole::FailingTwin) =>
+                    {
+                        let kind = child_rec.failure.as_ref().map(|f| f.kind.clone());
+                        let msg = child_rec.failure.as_ref().map(|f| f.message.clone());
+                        match child_ord {
+                            Some(ObservedOrder::ABeforeB) => {
+                                failed_a_before_b = true;
+                                if fail_ab_run.is_none() {
+                                    fail_ab_run = Some((child_rec.run_id.clone(), kind, msg));
+                                } else {
+                                    let _ = store.delete_run(&child_rec.run_id);
+                                }
+                                if passed_a_before_b {
+                                    saw_inconclusive = true;
+                                    if inconclusive_kind.is_none() {
+                                        inconclusive_kind =
+                                            Some("unattributed_failure".to_string());
+                                        inconclusive_message = Some(
+                                            "target failure occurred under an ordering that previously passed"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                            Some(ObservedOrder::BBeforeA) => {
+                                failed_b_before_a = true;
+                                if fail_ba_run.is_none() {
+                                    fail_ba_run = Some((child_rec.run_id.clone(), kind, msg));
+                                } else {
+                                    let _ = store.delete_run(&child_rec.run_id);
+                                }
+                                if passed_b_before_a && !passed_a_before_b {
+                                    saw_inconclusive = true;
+                                    if inconclusive_kind.is_none() {
+                                        inconclusive_kind =
+                                            Some("unattributed_failure".to_string());
+                                        inconclusive_message = Some(
+                                            "target failure occurred under an ordering that previously passed"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                            None => {
+                                saw_inconclusive = true;
+                                if inconclusive_kind.is_none() {
+                                    inconclusive_kind = Some("unattributed_failure".to_string());
+                                    inconclusive_message = Some(msg.unwrap_or_else(|| {
+                                        "target failure occurred without observing candidate ordering"
+                                            .to_string()
+                                    }));
+                                }
+                                let _ = store.delete_run(&child_rec.run_id);
+                            }
+                        }
+                    }
+                    OutcomeClass::TargetPass | OutcomeClass::TargetFailure => {
+                        saw_inconclusive = true;
+                        if inconclusive_kind.is_none() {
+                            inconclusive_kind = Some("ineligible_evidence".to_string());
+                            inconclusive_message = child_rec
+                                .first_blocker
+                                .as_ref()
+                                .map(|b| b.message.clone())
+                                .or_else(|| {
+                                    child_rec.failure.as_ref().map(|f| f.message.clone())
+                                })
+                                .or_else(|| {
+                                    Some(format!(
+                                        "fork {outcome_class} is not evidence-eligible"
+                                    ))
+                                });
+                        }
+                        let _ = store.delete_run(&child_rec.run_id);
+                    }
+                    other => {
+                        saw_inconclusive = true;
+                        if inconclusive_kind.is_none() {
+                            inconclusive_kind = Some(other.as_str().to_string());
+                            inconclusive_message = child_rec
+                                .failure
+                                .as_ref()
+                                .map(|f| f.message.clone())
+                                .or_else(|| Some(format!("fork ended with {other}")));
+                        }
+                        let _ = store.delete_run(&child_rec.run_id);
+                    }
+                }
+
+                let confirmed_ba_now =
+                    passed_a_before_b && !failed_a_before_b && fail_ba_run.is_some();
+                let confirmed_ab_now =
+                    passed_b_before_a && !failed_b_before_a && fail_ab_run.is_some();
+                if confirmed_ba_now || confirmed_ab_now {
+                    break 'orders;
                 }
 
                 let target_satisfied = match target_order {
@@ -903,19 +1034,41 @@ pub fn execute_confirm(
                     break;
                 }
             }
-
-            if failing_run_id.is_some() && observed_a_before_b && observed_b_before_a {
-                break;
-            }
         }
 
-        let status = if failing_run_id.is_some() {
-            confirmed_count += 1;
-            ConfirmStatus::Confirmed
+        let confirmed_run = if passed_a_before_b && !failed_a_before_b {
+            fail_ba_run.take()
+        } else if passed_b_before_a && !failed_b_before_a {
+            fail_ab_run.take()
         } else {
-            benign_count += 1;
-            ConfirmStatus::Benign
+            None
         };
+        if let Some((unused_id, _, _)) = fail_ab_run.take() {
+            let _ = store.delete_run(&unused_id);
+        }
+        if let Some((unused_id, _, _)) = fail_ba_run.take() {
+            let _ = store.delete_run(&unused_id);
+        }
+
+        let (status, failing_run_id, failure_kind, failure_message) =
+            if let Some((fid, fk, fm)) = confirmed_run {
+                confirmed_count += 1;
+                failing_run_ids.push(fid.clone());
+                (ConfirmStatus::Confirmed, Some(fid), fk, fm)
+            } else if saw_inconclusive || failed_a_before_b || failed_b_before_a {
+                inconclusive_count += 1;
+                let fk = inconclusive_kind.or_else(|| Some("unattributed_failure".to_string()));
+                let fm = inconclusive_message.or_else(|| {
+                    Some(
+                        "target failure could not be attributed to candidate ordering contrast"
+                            .to_string(),
+                    )
+                });
+                (ConfirmStatus::Inconclusive, None, fk, fm)
+            } else {
+                benign_count += 1;
+                (ConfirmStatus::Benign, None, None, None)
+            };
 
         confirmed_candidates.push(ConfirmedCandidate {
             candidate: cand,
@@ -934,6 +1087,7 @@ pub fn execute_confirm(
         total_candidates: confirmed_candidates.len(),
         confirmed_count,
         benign_count,
+        inconclusive_count,
         total_attempts,
         candidates: confirmed_candidates,
         failing_run_ids,
@@ -1285,5 +1439,147 @@ exit 0
         // Passing ephemeral forks were cleaned up; only parent + 2 failing runs remain.
         let listed = store.list_runs(None, None, 100).unwrap();
         assert_eq!(listed.len(), 3);
+    }
+
+    #[test]
+    fn r08_execute_confirm_rejects_non_target_failures_and_unattributed_failures_as_inconclusive() {
+        struct NonTargetForkAdapter {
+            fork_mode: &'static str,
+        }
+
+        impl WorkerAdapter for NonTargetForkAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+strategy=$(sed -n 's/.*"strategy": *"\([^"]*\)".*/\1/p' "$cfg")
+mode="{mode}"
+
+write_ab_events() {{
+  cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:1","res":"T1","detail":""}}
+{{"step":2,"t":20,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:10","res":"shared","detail":""}}
+{{"step":3,"t":30,"tid":"T1","kind":"MEM_READ","op":"read","loc":"App.java:20","res":"shared","detail":""}}
+EOF
+}}
+
+write_ba_events() {{
+  cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:1","res":"T1","detail":""}}
+{{"step":2,"t":20,"tid":"T1","kind":"MEM_READ","op":"read","loc":"App.java:20","res":"shared","detail":""}}
+{{"step":3,"t":30,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:10","res":"shared","detail":""}}
+EOF
+}}
+
+if [ "$mode" = "same_order_fail" ]; then
+  write_ab_events
+  echo '{{"status":"fail","exitCode":1,"steps":3,"virtualTimeNs":30,"failure":{{"kind":"assertion","message":"failed in AB same as passing parent","step":3,"thread":"T1","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+  exit 1
+elif [ "$mode" = "unobserved_order_fail" ]; then
+  echo '{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}' > "$run_dir/events.jsonl"
+  echo '{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{{"kind":"assertion","message":"unrelated crash before race","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+  exit 1
+elif [ "$strategy" != "conflict" ]; then
+  write_ab_events
+  echo '{{"status":"pass","exitCode":0,"steps":3,"virtualTimeNs":30,"failure":null}}' > "$run_dir/.worker_result.json"
+  exit 0
+fi
+
+write_ba_events
+case "$mode" in
+  harness_error)
+    echo '{{"status":"harness_error","exitCode":1,"steps":0,"virtualTimeNs":0,"failure":{{"kind":"agent","message":"agent died","step":0,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    exit 1
+    ;;
+  divergence)
+    echo '{{"status":"divergence","exitCode":1,"steps":2,"virtualTimeNs":20,"failure":{{"kind":"divergence","message":"schedule diverged","step":2,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    exit 1
+    ;;
+  instrumentation_abort)
+    echo '{{"status":"error","exitCode":1,"steps":2,"virtualTimeNs":20,"failure":{{"kind":"instrumentation_abort","message":"bci failure","step":2,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    exit 1
+    ;;
+  step_budget_exhausted)
+    echo '{{"status":"timeout","exitCode":1,"steps":200,"virtualTimeNs":2000,"failure":{{"kind":"step_budget_exhausted","message":"hit max-steps","step":200,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    exit 1
+    ;;
+  target_not_reached)
+    echo '{{"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"targetReached":false,"failure":null}}' > "$run_dir/.worker_result.json"
+    exit 0
+    ;;
+esac
+"#,
+                    mode = self.fork_mode
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        for mode in [
+            "harness_error",
+            "divergence",
+            "instrumentation_abort",
+            "step_budget_exhausted",
+            "target_not_reached",
+            "same_order_fail",
+            "unobserved_order_fail",
+        ] {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let (parent_id, parent_dir) = store.allocate_run_dir("parent_r08").unwrap();
+            let parent_events = vec![
+                make_ev(0, "T0", EventKind::RunStart, "start", "", "", ""),
+                make_ev(1, "T0", EventKind::ThreadCreate, "spawn", "App.java:1", "T1", ""),
+                make_ev(2, "T0", EventKind::MemWrite, "write", "App.java:10", "shared", ""),
+                make_ev(3, "T1", EventKind::MemRead, "read", "App.java:20", "shared", ""),
+                make_ev(
+                    4,
+                    "T1",
+                    EventKind::Step,
+                    "diag.data_race",
+                    "App.java:20",
+                    "shared",
+                    "T1 READ@App.java:20 vs T0 WRITE@App.java:10",
+                ),
+            ];
+            fs::write(
+                parent_dir.join("events.jsonl"),
+                serialize_events(&parent_events).unwrap(),
+            )
+            .unwrap();
+            let parent_rec = dummy_parent_record(&parent_id, RunStatus::Pass, None);
+            store.write_run_record(&parent_dir, &parent_rec).unwrap();
+
+            let report = execute_confirm(
+                &store,
+                &NonTargetForkAdapter { fork_mode: mode },
+                &parent_rec,
+                &parent_dir,
+                3,
+            )
+            .unwrap();
+            assert_eq!(report.total_candidates, 1, "mode={mode}");
+            assert_eq!(report.confirmed_count, 0, "mode={mode} must never confirm: {report:?}");
+            assert_eq!(report.benign_count, 0, "mode={mode} must never be benign: {report:?}");
+            assert_eq!(report.inconclusive_count, 1, "mode={mode}: {report:?}");
+            assert_eq!(report.candidates[0].status, ConfirmStatus::Inconclusive, "mode={mode}");
+            assert!(report.candidates[0].failing_run_id.is_none(), "mode={mode}");
+            assert!(report.failing_run_ids.is_empty(), "mode={mode}");
+            // Ephemeral failing/invalid runs must be cleaned up when not Confirmed.
+            assert_eq!(store.list_runs(None, None, 100).unwrap().len(), 1, "mode={mode}");
+        }
     }
 }

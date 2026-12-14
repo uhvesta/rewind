@@ -272,6 +272,8 @@ pub struct AbiCopyDiff {
     pub missing_fields: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_flags_diff: Option<String>,
 }
 
 /// Summary of ABI differences across duplicate `.class` copies on a classpath.
@@ -529,6 +531,41 @@ fn format_linkage_flags(flags: u16) -> String {
     parts.join(" ")
 }
 
+fn linkage_relevant_class_flags(access_flags: u16) -> u16 {
+    const ACC_PUBLIC: u16 = 0x0001;
+    const ACC_FINAL: u16 = 0x0010;
+    const ACC_INTERFACE: u16 = 0x0200;
+    const ACC_ABSTRACT: u16 = 0x0400;
+
+    access_flags & (ACC_PUBLIC | ACC_FINAL | ACC_INTERFACE | ACC_ABSTRACT)
+}
+
+fn format_class_linkage_flags(flags: u16) -> String {
+    const ACC_PUBLIC: u16 = 0x0001;
+    const ACC_FINAL: u16 = 0x0010;
+    const ACC_INTERFACE: u16 = 0x0200;
+    const ACC_ABSTRACT: u16 = 0x0400;
+
+    let mut parts = Vec::new();
+    if (flags & ACC_PUBLIC) != 0 {
+        parts.push("public");
+    } else {
+        parts.push("package-private");
+    }
+    if (flags & ACC_FINAL) != 0 {
+        parts.push("final");
+    }
+    if (flags & ACC_ABSTRACT) != 0 {
+        parts.push("abstract");
+    }
+    if (flags & ACC_INTERFACE) != 0 {
+        parts.push("interface");
+    } else {
+        parts.push("class");
+    }
+    parts.join(" ")
+}
+
 type MemberFlagMap = BTreeMap<(String, String), u16>;
 
 fn member_maps(parsed: &ParsedClassFile) -> (MemberFlagMap, MemberFlagMap) {
@@ -593,6 +630,7 @@ fn diff_member_maps(
 fn compute_abi_diff(copies: &[ScannedCopy]) -> Option<AbiDiff> {
     let winner = copies.first()?;
     let winner_parsed = parse_class_file(&winner.bytes).ok()?;
+    let win_class_flags = linkage_relevant_class_flags(winner_parsed.access_flags);
     let (win_methods, win_fields) = member_maps(&winner_parsed);
 
     let mut diffs = Vec::new();
@@ -600,6 +638,14 @@ fn compute_abi_diff(copies: &[ScannedCopy]) -> Option<AbiDiff> {
         let Ok(other_parsed) = parse_class_file(&copy.bytes) else {
             continue;
         };
+        let other_class_flags = linkage_relevant_class_flags(other_parsed.access_flags);
+        let class_flags_diff = (win_class_flags != other_class_flags).then(|| {
+            format!(
+                "winner [{}] vs shadowed [{}]",
+                format_class_linkage_flags(win_class_flags),
+                format_class_linkage_flags(other_class_flags)
+            )
+        });
         let (other_methods, other_fields) = member_maps(&other_parsed);
         let (missing_methods, extra_methods) = diff_member_maps(&win_methods, &other_methods, true);
         let (missing_fields, extra_fields) = diff_member_maps(&win_fields, &other_fields, false);
@@ -608,6 +654,7 @@ fn compute_abi_diff(copies: &[ScannedCopy]) -> Option<AbiDiff> {
             || !extra_methods.is_empty()
             || !missing_fields.is_empty()
             || !extra_fields.is_empty()
+            || class_flags_diff.is_some()
         {
             diffs.push(AbiCopyDiff {
                 classpath_entry: copy.classpath_entry.clone(),
@@ -615,6 +662,7 @@ fn compute_abi_diff(copies: &[ScannedCopy]) -> Option<AbiDiff> {
                 extra_methods,
                 missing_fields,
                 extra_fields,
+                class_flags_diff,
             });
         }
     }
@@ -1719,6 +1767,7 @@ mod tests {
     use crate::artifact_diff::crc32_ieee;
     use tempfile::tempdir;
 
+    #[derive(Clone, Copy)]
     struct MemberSpec<'a> {
         access_flags: u16,
         name: &'a str,
@@ -1728,6 +1777,26 @@ mod tests {
     /// Build a valid JVM `.class` binary (major 61 / Java 17) including Long & Double CP entries
     /// to verify 2-slot constant pool parsing.
     fn build_minimal_class(
+        this_class: &str,
+        super_class: &str,
+        interfaces: &[&str],
+        fields: &[MemberSpec<'_>],
+        methods: &[MemberSpec<'_>],
+        include_wide_cp_slots: bool,
+    ) -> Vec<u8> {
+        build_minimal_class_with_flags(
+            0x0021, // ACC_PUBLIC | ACC_SUPER
+            this_class,
+            super_class,
+            interfaces,
+            fields,
+            methods,
+            include_wide_cp_slots,
+        )
+    }
+
+    fn build_minimal_class_with_flags(
+        class_access_flags: u16,
         this_class: &str,
         super_class: &str,
         interfaces: &[&str],
@@ -1804,7 +1873,7 @@ mod tests {
         out.extend_from_slice(&cp.next_idx.to_be_bytes()); // constant_pool_count
         out.extend_from_slice(&cp.bytes);
 
-        out.extend_from_slice(&0x0021u16.to_be_bytes()); // ACC_PUBLIC | ACC_SUPER
+        out.extend_from_slice(&class_access_flags.to_be_bytes());
         out.extend_from_slice(&this_cp.to_be_bytes());
         out.extend_from_slice(&super_cp.to_be_bytes());
 
@@ -2596,6 +2665,85 @@ mod tests {
             MemberSpec { access_flags: 0x0139, name: "call", descriptor: "()V" }, // public static final synchronized native
         );
         assert_eq!(benign.conflicting_duplicates, 0);
+        assert_eq!(benign.compute_verdict(false), ClasspathAuditVerdict::Clean);
+    }
+
+    #[test]
+    fn audit01_detects_class_level_linkage_flag_conflicts_with_identical_members() {
+        let dir = tempdir().unwrap();
+
+        let run_pair = |tag: &str, win_flags: u16, shadowed_flags: u16| {
+            let member_f = MemberSpec {
+                access_flags: 0x0001,
+                name: "f",
+                descriptor: "I",
+            };
+            let member_m = MemberSpec {
+                access_flags: 0x0001,
+                name: "call",
+                descriptor: "()V",
+            };
+            let c1 = build_minimal_class_with_flags(
+                win_flags,
+                "com/acme/ClassFlags",
+                "java/lang/Object",
+                &[],
+                &[member_f],
+                &[member_m],
+                false,
+            );
+            let c2 = build_minimal_class_with_flags(
+                shadowed_flags,
+                "com/acme/ClassFlags",
+                "java/lang/Object",
+                &[],
+                &[member_f],
+                &[member_m],
+                false,
+            );
+            let j1 = dir.path().join(format!("{tag}-a.jar"));
+            let j2 = dir.path().join(format!("{tag}-b.jar"));
+            fs::write(&j1, build_stored_jar(&[("com/acme/ClassFlags.class", &c1)])).unwrap();
+            fs::write(&j2, build_stored_jar(&[("com/acme/ClassFlags.class", &c2)])).unwrap();
+            audit_classpath(&[j1, j2], &[]).unwrap()
+        };
+
+        // 1. Package-private vs public class with identical members -> Conflict.
+        let vis = run_pair("cls-vis", 0x0020, 0x0021); // package-private ACC_SUPER vs ACC_PUBLIC | ACC_SUPER
+        assert_eq!(vis.conflicting_duplicates, 1);
+        assert_eq!(vis.duplicate_pairs[0].abi_differ, 1);
+        assert_eq!(vis.compute_verdict(false), ClasspathAuditVerdict::Conflict);
+        let diff = &vis.duplicates[0].abi_diff.as_ref().unwrap().diffs[0];
+        assert_eq!(
+            diff.class_flags_diff.as_deref(),
+            Some("winner [package-private class] vs shadowed [public class]")
+        );
+
+        // 2. Final, abstract, and interface flag mismatches -> Conflict.
+        for (tag, f1, f2) in [
+            ("cls-final", 0x0031, 0x0021),     // final vs non-final
+            ("cls-abstract", 0x0421, 0x0021),  // abstract vs concrete
+            ("cls-iface", 0x0601, 0x0421),     // interface+abstract vs abstract class
+        ] {
+            let rep = run_pair(tag, f1, f2);
+            assert_eq!(rep.conflicting_duplicates, 1, "expected conflict for {tag}");
+            assert_eq!(rep.compute_verdict(false), ClasspathAuditVerdict::Conflict);
+            assert!(
+                rep.duplicates[0]
+                    .abi_diff
+                    .as_ref()
+                    .unwrap()
+                    .diffs[0]
+                    .class_flags_diff
+                    .is_some(),
+                "expected class_flags_diff for {tag}"
+            );
+        }
+
+        // 3. Benign non-linkage class flags (ACC_SUPER / ACC_SYNTHETIC) -> Clean.
+        let benign = run_pair("cls-benign", 0x0021, 0x1001); // ACC_PUBLIC | ACC_SUPER vs ACC_PUBLIC | ACC_SYNTHETIC
+        assert_eq!(benign.conflicting_duplicates, 0);
+        assert!(benign.duplicates[0].abi_diff.is_none());
         assert_eq!(benign.compute_verdict(false), ClasspathAuditVerdict::Clean);
     }
 }

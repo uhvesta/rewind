@@ -813,6 +813,70 @@ public final class RewindScheduler {
             "rewind-timer-noop"
     )));
 
+    private static final ReferenceQueue<Thread> RUNTIME_INTERNAL_THREAD_QUEUE = new ReferenceQueue<>();
+    private static final Map<WeakThreadKey, Boolean> REGISTERED_RUNTIME_INTERNAL_THREADS = new HashMap<>();
+
+    private static final class WeakThreadKey extends WeakReference<Thread> {
+        private final int hash;
+
+        WeakThreadKey(Thread thread, ReferenceQueue<Thread> queue) {
+            super(thread, queue);
+            this.hash = System.identityHashCode(thread);
+        }
+
+        WeakThreadKey(Thread thread) {
+            super(thread);
+            this.hash = System.identityHashCode(thread);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) return true;
+            if (!(obj instanceof WeakThreadKey)) return false;
+            Thread mine = get();
+            Thread other = ((WeakThreadKey) obj).get();
+            return mine != null && mine == other;
+        }
+    }
+
+    private static void expungeRuntimeInternalThreadsLocked() {
+        WeakThreadKey ref;
+        while ((ref = (WeakThreadKey) RUNTIME_INTERNAL_THREAD_QUEUE.poll()) != null) {
+            REGISTERED_RUNTIME_INTERNAL_THREADS.remove(ref);
+        }
+    }
+
+    static void registerRuntimeInternalThread(Thread thread) {
+        if (thread == null) {
+            return;
+        }
+        synchronized (REGISTERED_RUNTIME_INTERNAL_THREADS) {
+            expungeRuntimeInternalThreadsLocked();
+            REGISTERED_RUNTIME_INTERNAL_THREADS.put(
+                    new WeakThreadKey(thread, RUNTIME_INTERNAL_THREAD_QUEUE), Boolean.TRUE);
+        }
+    }
+
+    static boolean isRegisteredRuntimeInternalThread(Thread thread) {
+        if (thread == null) {
+            return false;
+        }
+        synchronized (REGISTERED_RUNTIME_INTERNAL_THREADS) {
+            expungeRuntimeInternalThreadsLocked();
+            return REGISTERED_RUNTIME_INTERNAL_THREADS.containsKey(new WeakThreadKey(thread));
+        }
+    }
+
+    static boolean isRewindInternalBypassThread(Thread thread) {
+        return (thread instanceof RewindThread && ((RewindThread) thread).isInternalJvmBypass())
+                || isRegisteredRuntimeInternalThread(thread);
+    }
+
     static boolean isRewindRuntimeInternalThread(String name) {
         return name != null && REWIND_RUNTIME_INTERNAL_THREAD_NAMES.contains(name);
     }
@@ -881,10 +945,7 @@ public final class RewindScheduler {
             return false;
         }
         if (t instanceof RewindThread) {
-            if (((RewindThread) t).isInternalJvmBypass()) {
-                return true;
-            }
-            return isRewindRuntimeInternalThread(t.getName());
+            return isRewindInternalBypassThread(t);
         }
         if (isJvmInternalThread(t.getName())) {
             return true;
@@ -2085,6 +2146,7 @@ public final class RewindScheduler {
     private void startWatchdog() {
         watchdogThread = new Thread(this::watchdogLoop, "rewind-watchdog");
         watchdogThread.setDaemon(true);
+        registerRuntimeInternalThread(watchdogThread);
         watchdogThread.start();
     }
 
@@ -2793,7 +2855,7 @@ public final class RewindScheduler {
             }
             String name = curr.getName();
             if (isJvmInternalThreadObj(curr)
-                    || (curr instanceof RewindThread && ((RewindThread) curr).isInternalJvmBypass())
+                    || isRewindInternalBypassThread(curr)
                     || (httpBridgeUsed && isBridgedHttpThread(name))) {
                 return null;
             }
@@ -3404,6 +3466,9 @@ public final class RewindScheduler {
         schedLock.lock();
         try {
             Thread curr = Thread.currentThread();
+            if (isRewindInternalBypassThread(curr)) {
+                return;
+            }
             ThreadState me = threadMap.get(curr);
             if (me == null) {
                 return;
@@ -3603,6 +3668,9 @@ public final class RewindScheduler {
         schedLock.lock();
         try {
             Thread curr = Thread.currentThread();
+            if (isRewindInternalBypassThread(curr)) {
+                return;
+            }
             ThreadState me = threadMap.get(curr);
             if (me == null) {
                 return;
@@ -6676,7 +6744,7 @@ public final class RewindScheduler {
                 throw new IllegalThreadStateException();
             }
 
-            if (child.isInternalJvmBypass() || isRewindRuntimeInternalThread(child.getName())) {
+            if (isRewindInternalBypassThread(child)) {
                 actualStart.run();
                 return;
             }
@@ -6748,6 +6816,9 @@ public final class RewindScheduler {
         schedLock.lock();
         try {
             Thread curr = Thread.currentThread();
+            if (isRewindInternalBypassThread(curr)) {
+                return;
+            }
             ThreadState me = threadMap.get(curr);
             if (me == null) {
                 return;
@@ -12714,6 +12785,7 @@ public final class RewindScheduler {
         try {
             Thread supervisor = new Thread(this::abortSupervisorLoop, "rewind-abort-supervisor");
             supervisor.setDaemon(true);
+            registerRuntimeInternalThread(supervisor);
             supervisor.start();
         } catch (Throwable ignored) {
             // Never let supervision break the abort itself (e.g. thread creation refused during JVM shutdown).
@@ -12794,6 +12866,7 @@ public final class RewindScheduler {
             }
         }, "rewind-abort-finalizer");
         finalizer.setDaemon(true);
+        registerRuntimeInternalThread(finalizer);
         abortFinalizerThread = finalizer;
         finalizer.start();
         try {
@@ -13055,30 +13128,40 @@ public final class RewindScheduler {
         }
     }
 
-    private void scanUnmanagedThreadsAtSessionEndLocked() {
+    private boolean isExemptThreadAtSessionEnd(Thread t) {
+        if (t == null) {
+            return true;
+        }
+        if (isRewindInternalBypassThread(t)) {
+            return true;
+        }
+        if (RewindExecutor.isIdleWorker(t)
+                || RewindAsyncBoundary.isIdleExternalWorker(t)) {
+            return true;
+        }
+        if (isJvmInternalThreadObj(t)) {
+            return true;
+        }
+        return httpBridgeUsed && isBridgedHttpThread(t.getName());
+    }
+
+    private void scanUnmanagedThreadsAtSessionEndLocked(List<Thread> outUnmanaged) {
         for (Thread t : Thread.getAllStackTraces().keySet()) {
-            if (t == null) {
+            if (t == null || !t.isAlive()) {
                 continue;
             }
             if (baselineThreadIds.contains(t.getId()) || threadMap.containsKey(t)) {
                 continue;
             }
-            if (t instanceof RewindThread && ((RewindThread) t).isInternalJvmBypass()) {
+            if (isExemptThreadAtSessionEnd(t)) {
                 continue;
             }
-            if (RewindExecutor.isIdleWorker(t)
-                    || RewindAsyncBoundary.isIdleExternalWorker(t)
-                    || ignoredThreads.containsKey(t)) {
-                continue;
+            if (!ignoredThreads.containsKey(t)) {
+                recordUnmanagedThreadLocked(t.getName());
             }
-            String name = t.getName();
-            if (isJvmInternalThreadObj(t)) {
-                continue;
+            if (outUnmanaged != null) {
+                outUnmanaged.add(t);
             }
-            if (httpBridgeUsed && isBridgedHttpThread(name)) {
-                continue;
-            }
-            recordUnmanagedThreadLocked(name);
         }
     }
 
@@ -13092,6 +13175,7 @@ public final class RewindScheduler {
         }
         List<Thread> threadsToInterrupt = new ArrayList<>();
         List<ThreadState> adoptedInTask = new ArrayList<>();
+        List<Thread> unmanagedThreads = new ArrayList<>();
         String retireReason = null;
         List<Process> processesToDestroy = new ArrayList<>();
         List<Runnable> orphanDestroyers = new ArrayList<>();
@@ -13134,7 +13218,7 @@ public final class RewindScheduler {
             delayPoolToShutdown = this.delayPool;
             this.delayPool = null;
             if (!finished) {
-                scanUnmanagedThreadsAtSessionEndLocked();
+                scanUnmanagedThreadsAtSessionEndLocked(unmanagedThreads);
                 FAST_SINGLE_THREAD = null;
                 finished = true;
                 finishingInstance = this;
@@ -13157,6 +13241,10 @@ public final class RewindScheduler {
                         threadsToInterrupt.add(ts.javaThread);
                     } else if (ts.id != 0 && !ts.exited && ts.externalTaskDepth > 0) {
                         adoptedInTask.add(ts); // external pool thread still running a task of this session
+                    } else if (ts.id != 0 && !ts.exited && ts.adopted && !ts.idleInExternalPool
+                            && ts.javaThread != null && ts.javaThread.isAlive()
+                            && !isExemptThreadAtSessionEnd(ts.javaThread)) {
+                        unmanagedThreads.add(ts.javaThread);
                     }
                 }
 
@@ -13644,7 +13732,8 @@ public final class RewindScheduler {
             long joinBudgetMs = unmanagedBlockingAbort
                     ? Math.min(teardownJoinBudgetMs(), 250L)
                     : teardownJoinBudgetMs();
-            List<String> survivors = awaitSessionThreadsBounded(threadsToInterrupt, adoptedInTask, joinBudgetMs);
+            List<String> survivors = awaitSessionThreadsBounded(
+                    threadsToInterrupt, adoptedInTask, unmanagedThreads, joinBudgetMs);
             result.survivingThreads = survivors;
             if (retireReason == null && !survivors.isEmpty()) {
                 retireReason = "surviving_threads";
@@ -13717,12 +13806,13 @@ public final class RewindScheduler {
      * (WARM-04: they never exit, so they are polled for {@code externalTaskDepth == 0} instead of joined).
      */
     private List<String> awaitSessionThreadsBounded(List<Thread> managed, List<ThreadState> adoptedInTask) {
-        return awaitSessionThreadsBounded(managed, adoptedInTask, teardownJoinBudgetMs());
+        return awaitSessionThreadsBounded(managed, adoptedInTask, null, teardownJoinBudgetMs());
     }
 
     private List<String> awaitSessionThreadsBounded(
             List<Thread> managed,
             List<ThreadState> adoptedInTask,
+            List<Thread> unmanaged,
             long budgetMs
     ) {
         long deadlineNs = System.nanoTime() + Math.max(0L, budgetMs) * 1_000_000L;
@@ -13746,12 +13836,26 @@ public final class RewindScheduler {
                 busyAdopted = adoptedStillInTask(adoptedInTask);
             }
             List<String> survivors = new ArrayList<>();
+            IdentityHashMap<Thread, Boolean> seen = new IdentityHashMap<>();
             for (Thread t : managed) {
                 if (t.isAlive()) {
+                    seen.put(t, Boolean.TRUE);
                     survivors.add(t.getName());
                 }
             }
             survivors.addAll(busyAdopted);
+            if (unmanaged != null) {
+                for (Thread t : unmanaged) {
+                    if (t != null
+                            && !seen.containsKey(t)
+                            && t.isAlive()
+                            && !isExemptThreadAtSessionEnd(t)) {
+                        seen.put(t, Boolean.TRUE);
+                        String name = t.getName();
+                        survivors.add((name != null && !name.isEmpty()) ? name : "<unnamed>");
+                    }
+                }
+            }
             return survivors.isEmpty() ? Collections.<String>emptyList() : Collections.unmodifiableList(survivors);
         } finally {
             if (callerInterrupted || Thread.interrupted()) {

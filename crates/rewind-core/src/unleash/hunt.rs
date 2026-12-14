@@ -392,6 +392,16 @@ pub struct UnprobedEntry {
     pub reason: String,
 }
 
+/// Disposition of the verification replay attempted for an unconfirmed probe failure.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayDisposition {
+    /// A valid completed replay ran and did not reproduce the probe failure.
+    NotReproduced,
+    /// The replay failed to complete validly (e.g. harness error, timeout, instrumentation abort).
+    Invalid(String),
+}
+
 /// A probe failure that could not be verified into an admitted flake.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -405,14 +415,17 @@ pub struct UnconfirmedLead {
     pub other_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_disposition: Option<ReplayDisposition>,
 }
 
 impl UnconfirmedLead {
     /// Returns `true` when this probe failure was never cleanly resolved (e.g. time budget
-    /// expired before verification, attribution failed, or gate check rejected it), vs. a
-    /// completed replay showing the failure was not reproducible.
+    /// expired before verification, attribution failed, investigation cap exceeded, replay
+    /// ended invalidly, or gate check rejected it), vs. a valid completed replay showing the
+    /// failure was not reproducible (`ReplayDisposition::NotReproduced`).
     pub fn is_unresolved_failure(&self) -> bool {
-        !self.reason.starts_with("not reproducible")
+        !matches!(self.replay_disposition, Some(ReplayDisposition::NotReproduced))
     }
 }
 
@@ -1079,6 +1092,7 @@ impl Hunt<'_> {
         other: Option<&ProbeOutcome>,
         reason: String,
         category: FlakeCategory,
+        replay_disposition: Option<ReplayDisposition>,
     ) {
         self.attempted_leads.insert((
             spec.module.clone(),
@@ -1095,7 +1109,49 @@ impl Hunt<'_> {
             fail_run_id: fail.run_id.clone(),
             other_run_id: other.map(|o| o.run_id.clone()).filter(|s| !s.is_empty()),
             failure: fail.failure_message.clone(),
+            replay_disposition,
         });
+    }
+
+    fn classify_unreproduced_replay(
+        replay: &ProbeOutcome,
+        fail_spec: &ProbeSpec,
+        fail_out: &ProbeOutcome,
+    ) -> (String, ReplayDisposition) {
+        if !replay.outcome.is_valid_run() {
+            let detail = match replay.failure_message.as_deref().filter(|m| !m.is_empty()) {
+                Some(msg) => format!("{}: {msg}", replay.outcome),
+                None => replay.outcome.to_string(),
+            };
+            let why = format!("replay invalid: the identical request ended with {detail} on replay");
+            return (why, ReplayDisposition::Invalid(detail));
+        }
+        let is_timeout = replay.is_step_cost_budget_timeout(fail_spec)
+            || replay
+                .failure_kind
+                .as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case("timeout") || k.eq_ignore_ascii_case("wall_timeout"));
+        if is_timeout {
+            let kind = if replay.is_step_cost_budget_timeout(fail_spec) {
+                "step_cost_budget_timeout"
+            } else {
+                replay.failure_kind.as_deref().unwrap_or("timeout")
+            };
+            let detail = match replay.failure_message.as_deref().filter(|m| !m.is_empty()) {
+                Some(msg) => format!("{kind}: {msg}"),
+                None => kind.to_string(),
+            };
+            let why = format!("replay invalid: the identical request timed out ({detail}) on replay");
+            return (why, ReplayDisposition::Invalid(detail));
+        }
+        let why = if !replay.is_failure() {
+            format!("not reproducible: the identical request {} on replay", replay.outcome)
+        } else if replay.event_hash != fail_out.event_hash {
+            "not reproducible: replay failed with a different event hash (nondeterminism outside rewind's control)".to_string()
+        } else {
+            "not reproducible: replay failed a different test".to_string()
+        };
+        (why, ReplayDisposition::NotReproduced)
     }
 
     /// Replays `fail_spec`, checks the pass twin, and records a candidate or an unconfirmed
@@ -1122,26 +1178,34 @@ impl Hunt<'_> {
                 None,
                 "time budget exhausted before verification".to_string(),
                 category,
+                None,
             );
             return false;
         }
         let replay = self.verify_one(fail_spec);
+        let timeout_mismatch = replay.failure_kind.as_deref() == Some("timeout")
+            && fail_out.failure_kind.as_deref() != Some("timeout");
         let test_failed_again = |o: &ProbeOutcome| {
             o.is_failure()
                 && !o.is_step_cost_budget_timeout(fail_spec)
+                && !timeout_mismatch
                 && (o.test_results.is_empty()
                     || !test_id.contains('#')
                     || o.failed_tests().iter().any(|t| t == test_id))
         };
         if !test_failed_again(&replay) || replay.event_hash != fail_out.event_hash {
-            let why = if !replay.is_failure() {
-                format!("not reproducible: the identical request {} on replay", replay.outcome)
-            } else if replay.event_hash != fail_out.event_hash {
-                "not reproducible: replay failed with a different event hash (nondeterminism outside rewind's control)".to_string()
-            } else {
-                "not reproducible: replay failed a different test".to_string()
-            };
-            self.mark_unconfirmed(test_id, arm, fail_spec, fail_out, Some(&replay), why, category);
+            let (why, disposition) =
+                Self::classify_unreproduced_replay(&replay, fail_spec, fail_out);
+            self.mark_unconfirmed(
+                test_id,
+                arm,
+                fail_spec,
+                fail_out,
+                Some(&replay),
+                why,
+                category,
+                Some(disposition),
+            );
             return false;
         }
         if !pass_out.is_pass() {
@@ -1156,6 +1220,7 @@ impl Hunt<'_> {
                     pass_spec.variant, pass_out.outcome
                 ),
                 category,
+                None,
             );
             return false;
         }
@@ -1168,6 +1233,7 @@ impl Hunt<'_> {
                 Some(pass_out),
                 "pass and fail twins have identical event hashes".to_string(),
                 category,
+                None,
             );
             return false;
         }
@@ -1215,7 +1281,16 @@ impl Hunt<'_> {
                 .map(|g| format!("{}: {}", g.gate_name, g.detail))
                 .collect::<Vec<_>>()
                 .join("; ");
-            self.mark_unconfirmed(test_id, arm, fail_spec, fail_out, Some(pass_out), reason, category);
+            self.mark_unconfirmed(
+                test_id,
+                arm,
+                fail_spec,
+                fail_out,
+                Some(pass_out),
+                reason,
+                category,
+                None,
+            );
             false
         }
     }
@@ -1266,11 +1341,11 @@ impl Hunt<'_> {
             if !self.is_confirmed(&spec.module, &key, cat)
                 && !self.is_attempted(spec, &key, cat)
             {
-                self.mark_unconfirmed(&key, arm, spec, out, None, reason.to_string(), cat);
+                self.mark_unconfirmed(&key, arm, spec, out, None, reason.to_string(), cat, None);
             }
             return;
         }
-        for t in failing.into_iter().take(self.cfg.max_tests_per_lead.max(1)) {
+        for t in failing {
             let cat = if arm == ProbeArm::TuscanOrder {
                 Self::order_category_for(spec, &t)
             } else {
@@ -1288,7 +1363,7 @@ impl Hunt<'_> {
                 self.is_confirmed(&spec.module, &t, cat) || self.is_attempted(spec, &t, cat)
             };
             if !already_done {
-                self.mark_unconfirmed(&t, arm, spec, out, None, reason.to_string(), cat);
+                self.mark_unconfirmed(&t, arm, spec, out, None, reason.to_string(), cat, None);
             }
         }
     }
@@ -1318,6 +1393,24 @@ impl Hunt<'_> {
         if failing.is_empty() {
             // The event log did not name the failing test: attribute by re-running each
             // test method with the same perturbation and seed.
+            if self.cfg.max_tests_per_lead == 0 {
+                let key = class.clone();
+                if !self.is_confirmed(&spec.module, &key, category)
+                    && !self.is_attempted(spec, &key, category)
+                {
+                    self.mark_unconfirmed(
+                        &key,
+                        arm,
+                        spec,
+                        out,
+                        None,
+                        "investigation cap exceeded".to_string(),
+                        category,
+                        None,
+                    );
+                }
+                return false;
+            }
             if let Some(i) = ci {
                 let specs: Vec<ProbeSpec> = self.classes[i]
                     .test_methods
@@ -1348,6 +1441,7 @@ impl Hunt<'_> {
                             None,
                             "time budget exhausted before verification".to_string(),
                             category,
+                            None,
                         );
                         return false;
                     }
@@ -1363,10 +1457,27 @@ impl Hunt<'_> {
             }
         }
         let mut admitted = false;
-        for t in failing.into_iter().take(self.cfg.max_tests_per_lead) {
+        let mut investigated = 0usize;
+        for t in failing {
             if self.is_confirmed(&spec.module, &t, category)
                 || self.is_attempted(spec, &t, category)
             {
+                continue;
+            }
+            if investigated >= self.cfg.max_tests_per_lead {
+                let (dead_spec, dead_out) = method_outs
+                    .remove(&t)
+                    .unwrap_or_else(|| (spec.clone(), out.clone()));
+                self.mark_unconfirmed(
+                    &t,
+                    arm,
+                    &dead_spec,
+                    &dead_out,
+                    None,
+                    "investigation cap exceeded".to_string(),
+                    category,
+                    None,
+                );
                 continue;
             }
             if self.out_of_time() {
@@ -1381,9 +1492,11 @@ impl Hunt<'_> {
                     None,
                     "time budget exhausted before verification".to_string(),
                     category,
+                    None,
                 );
                 continue;
             }
+            investigated += 1;
             // Method-level attribution under the same perturbation (same seed first).
             let mut fail_pair = method_outs.remove(&t);
             if fail_pair.is_none() {
@@ -1414,6 +1527,7 @@ impl Hunt<'_> {
                     None,
                     "time budget exhausted before verification".to_string(),
                     category,
+                    None,
                 );
                 continue;
             }
@@ -1428,6 +1542,7 @@ impl Hunt<'_> {
                             None,
                             "time budget exhausted before verification".to_string(),
                             category,
+                            None,
                         );
                         continue;
                     }
@@ -1502,6 +1617,7 @@ impl Hunt<'_> {
                     None,
                     "time budget exhausted before verification".to_string(),
                     cat,
+                    None,
                 );
                 return false;
             }
@@ -1521,11 +1637,13 @@ impl Hunt<'_> {
                 None,
                 "could not attribute the order failure to a test (no per-test results)".to_string(),
                 cat,
+                None,
             );
             return false;
         }
         let mut admitted = false;
-        for v in failing.into_iter().take(self.cfg.max_tests_per_lead) {
+        let mut investigated = 0usize;
+        for v in failing {
             if [
                 FlakeCategory::OrderDependentVictim,
                 FlakeCategory::OrderDependentBrittle,
@@ -1534,6 +1652,19 @@ impl Hunt<'_> {
             .iter()
             .any(|c| self.is_confirmed(&spec.module, &v, *c) || self.is_attempted(spec, &v, *c))
             {
+                continue;
+            }
+            if investigated >= self.cfg.max_tests_per_lead {
+                self.mark_unconfirmed(
+                    &v,
+                    arm,
+                    spec,
+                    out,
+                    None,
+                    "investigation cap exceeded".to_string(),
+                    Self::order_category_for(spec, &v),
+                    None,
+                );
                 continue;
             }
             if self.out_of_time() {
@@ -1545,9 +1676,11 @@ impl Hunt<'_> {
                     None,
                     "time budget exhausted before verification".to_string(),
                     Self::order_category_for(spec, &v),
+                    None,
                 );
                 continue;
             }
+            investigated += 1;
             let order: Vec<String> = executed.iter().map(|r| r.test_id.clone()).collect();
             let alone_spec = self.unperturbed(&spec.module, vec![v.clone()]);
             let alone = self.verify_one(&alone_spec);
@@ -1560,6 +1693,7 @@ impl Hunt<'_> {
                     Some(&alone),
                     format!("running the test alone was {}", alone.outcome),
                     FlakeCategory::OrderDependentVictim,
+                    None,
                 );
                 continue;
             }
@@ -1599,6 +1733,7 @@ impl Hunt<'_> {
                         None,
                         "time budget exhausted before verification".to_string(),
                         FlakeCategory::OrderDependentBrittle,
+                        None,
                     );
                     continue;
                 }
@@ -1703,6 +1838,7 @@ impl Hunt<'_> {
                             None,
                             "time budget exhausted before verification".to_string(),
                             cat,
+                            None,
                         );
                         continue;
                     } else {
@@ -3094,5 +3230,235 @@ mod tests {
             .iter()
             .all(|u| u.reason == "time budget exhausted before verification" && !u.fail_run_id.is_empty()));
         assert_eq!(verdict_of(&r_mid), HuntVerdict::Inconclusive);
+    }
+
+    #[test]
+    fn hunt01_invalid_replay_remains_unresolved_and_yields_inconclusive() {
+        // Test HarnessError, InstrumentationAbort, and Timeout replays on failing probes:
+        // none of them may be marked NotReproduced or yield NoFlakesFoundWithinBudget.
+        let classes = vec![class("p.ReplayErr", &["t"], rng_risk())];
+
+        struct CustomReplayExecutor {
+            replay_outcome: OutcomeClass,
+            replay_failure_kind: Option<&'static str>,
+            replay_failure_msg: Option<&'static str>,
+            run_seq: usize,
+            evidence_log: Vec<ProbeSpec>,
+        }
+        impl ProbeExecutor for CustomReplayExecutor {
+            fn run_batch(&mut self, specs: &[ProbeSpec]) -> Vec<ProbeOutcome> {
+                specs
+                    .iter()
+                    .map(|spec| {
+                        self.run_seq += 1;
+                        self.evidence_log.push(spec.clone());
+                        let is_replay = self
+                            .evidence_log
+                            .iter()
+                            .filter(|s| *s == spec)
+                            .count()
+                            > 1;
+                        if !spec.perturbations.collection_shuffle {
+                            return ProbeOutcome {
+                                run_id: format!("run{:04}", self.run_seq),
+                                outcome: OutcomeClass::TargetPass,
+                                event_hash: "sha256:pass".to_string(),
+                                target: spec.target_string(),
+                                failure_kind: None,
+                                failure_message: None,
+                                failure_location: None,
+                                location_is_framework: true,
+                                test_results: vec![TestResult {
+                                    test_id: "p.ReplayErr#t".to_string(),
+                                    failed: false,
+                                }],
+                                cost_ms: 10.0,
+                            };
+                        }
+                        if is_replay {
+                            ProbeOutcome {
+                                run_id: if self.replay_outcome == OutcomeClass::HarnessError {
+                                    String::new()
+                                } else {
+                                    format!("run{:04}", self.run_seq)
+                                },
+                                outcome: self.replay_outcome,
+                                event_hash: "sha256:replay-bad".to_string(),
+                                target: spec.target_string(),
+                                failure_kind: self.replay_failure_kind.map(str::to_string),
+                                failure_message: self.replay_failure_msg.map(str::to_string),
+                                failure_location: None,
+                                location_is_framework: true,
+                                test_results: Vec::new(),
+                                cost_ms: 10.0,
+                            }
+                        } else {
+                            ProbeOutcome {
+                                run_id: format!("run{:04}", self.run_seq),
+                                outcome: OutcomeClass::TargetFailure,
+                                event_hash: format!("sha256:fail-{}", spec.seed),
+                                target: spec.target_string(),
+                                failure_kind: Some("assertion".to_string()),
+                                failure_message: Some("AssertionError".to_string()),
+                                failure_location: None,
+                                location_is_framework: true,
+                                test_results: vec![TestResult {
+                                    test_id: "p.ReplayErr#t".to_string(),
+                                    failed: true,
+                                }],
+                                cost_ms: 10.0,
+                            }
+                        }
+                    })
+                    .collect()
+            }
+            fn elapsed_ms(&self) -> u64 {
+                0
+            }
+        }
+
+        for (outcome, kind, msg) in [
+            (OutcomeClass::HarnessError, Some("harness_error"), Some("spawn failed")),
+            (OutcomeClass::InstrumentationAbort, Some("instrumentation_abort"), Some("VerifyError")),
+            (OutcomeClass::TargetFailure, Some("timeout"), Some("virtual timeout")),
+            (OutcomeClass::EnvironmentFailure, Some("wall_timeout"), Some("wall timeout")),
+        ] {
+            let mut exec = CustomReplayExecutor {
+                replay_outcome: outcome,
+                replay_failure_kind: kind,
+                replay_failure_msg: msg,
+                run_seq: 0,
+                evidence_log: Vec::new(),
+            };
+            let r = run_hunt(
+                &classes,
+                &HuntConfig {
+                    seeds_per_probe: 1,
+                    ..cfg_with(&[ProbeArm::NonDexShuffle])
+                },
+                &mut exec,
+            );
+            assert!(r.candidates.is_empty());
+            assert_eq!(r.unconfirmed.len(), 1);
+            let u = &r.unconfirmed[0];
+            assert!(
+                matches!(u.replay_disposition, Some(ReplayDisposition::Invalid(_))),
+                "expected Invalid disposition for {outcome:?}, got {:?}",
+                u
+            );
+            assert!(u.is_unresolved_failure());
+            assert_eq!(count_unresolved_failures(&r.unconfirmed), 1);
+            let v = verdict_of(&r);
+            assert_eq!(v, HuntVerdict::Inconclusive);
+            assert_eq!(v.exit_code(), 2);
+        }
+    }
+
+    #[test]
+    fn hunt02_max_tests_per_lead_records_remaining_failing_tests_as_unresolved() {
+        // 4 failing tests in one probe with max_tests_per_lead = 2:
+        // first 2 are investigated (non-repro on replay); remaining 2 MUST be recorded as
+        // UnconfirmedLead with their test_id, source fail_run_id, and "investigation cap exceeded",
+        // forcing Inconclusive instead of NoFlakesFoundWithinBudget.
+        let classes = vec![class("p.ManyFail", &["t1", "t2", "t3", "t4"], rng_risk())];
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|s: &ProbeSpec, order: &[String], nth: usize| {
+                if s.perturbations.collection_shuffle && nth == 0 && order.len() == 4 {
+                    FakeResult::Fail(order.to_vec())
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        );
+        let cfg = HuntConfig {
+            seeds_per_probe: 1,
+            max_tests_per_lead: 2,
+            ..cfg_with(&[ProbeArm::NonDexShuffle])
+        };
+        let r = run_hunt(&classes, &cfg, &mut fake);
+        assert!(r.candidates.is_empty());
+
+        let capped: Vec<&UnconfirmedLead> = r
+            .unconfirmed
+            .iter()
+            .filter(|u| u.reason == "investigation cap exceeded")
+            .collect();
+        assert_eq!(capped.len(), 2, "{:?}", r.unconfirmed);
+        let capped_ids: BTreeSet<&str> = capped.iter().map(|u| u.test_id.as_str()).collect();
+        assert_eq!(capped_ids, BTreeSet::from(["p.ManyFail#t3", "p.ManyFail#t4"]));
+        // Both capped entries must retain the source probe's fail_run_id and be unresolved.
+        for u in capped {
+            assert_eq!(u.fail_run_id, "run0002");
+            assert!(u.is_unresolved_failure());
+            assert_eq!(u.replay_disposition, None);
+        }
+        assert_eq!(verdict_of(&r), HuntVerdict::Inconclusive);
+
+        // Also check order arm (`investigate_order`): failing tests beyond max_tests_per_lead
+        // are recorded as "investigation cap exceeded" with source fail_run_id.
+        let static_risk = RiskVector {
+            static_writes: 1,
+            static_reads: 1,
+            ..RiskVector::default()
+        };
+        let order_classes = vec![class("p.ManyOrder", &["o1", "o2", "o3"], static_risk)];
+        let mut fake_order = Fake::new(
+            &order_classes,
+            Box::new(|s: &ProbeSpec, order: &[String], _: usize| {
+                if s.perturbations.test_order_seed.is_some() && order.len() == 3 {
+                    FakeResult::Fail(order.to_vec())
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        );
+        let cfg_order = HuntConfig {
+            seeds_per_probe: 1,
+            max_tests_per_lead: 1,
+            ..cfg_with(&[ProbeArm::TuscanOrder])
+        };
+        let r_order = run_hunt(&order_classes, &cfg_order, &mut fake_order);
+        let order_capped: Vec<&UnconfirmedLead> = r_order
+            .unconfirmed
+            .iter()
+            .filter(|u| u.reason == "investigation cap exceeded")
+            .collect();
+        assert!(
+            order_capped.len() >= 2,
+            "expected at least 2 capped order leads, got {:?}",
+            r_order.unconfirmed
+        );
+        assert!(order_capped.iter().all(|u| !u.fail_run_id.is_empty() && u.is_unresolved_failure()));
+
+        // Also check deadline drain: max_tests_per_lead must NOT drop failing tests when
+        // time budget expires before verification (no expensive verification runs happen).
+        let mut fake_deadline = Fake::new(
+            &classes,
+            Box::new(|s: &ProbeSpec, order: &[String], _: usize| {
+                if s.perturbations.collection_shuffle {
+                    FakeResult::Fail(order.to_vec())
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        );
+        let cfg_deadline = HuntConfig {
+            time_budget_ms: 200, // 1 baseline (100ms) + 1 probe (100ms) = 200ms -> deadline drain
+            seeds_per_probe: 1,
+            max_tests_per_lead: 1,
+            ..cfg_with(&[ProbeArm::NonDexShuffle])
+        };
+        let r_deadline = run_hunt(&classes, &cfg_deadline, &mut fake_deadline);
+        let drained_ids: BTreeSet<&str> = r_deadline
+            .unconfirmed
+            .iter()
+            .filter(|u| u.reason == "time budget exhausted before verification")
+            .map(|u| u.test_id.as_str())
+            .collect();
+        assert_eq!(
+            drained_ids,
+            BTreeSet::from(["p.ManyFail#t1", "p.ManyFail#t2", "p.ManyFail#t3", "p.ManyFail#t4"])
+        );
     }
 }

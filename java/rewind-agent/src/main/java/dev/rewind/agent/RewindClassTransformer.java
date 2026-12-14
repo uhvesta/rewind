@@ -3162,7 +3162,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
 
         private void maybeEmitStaticUndoBarrier(String owner, String name, String descriptor) {
-            if (!staticUndoLogEnabled || (isClinit && owner != null && owner.equals(className))) {
+            if (!staticUndoLogEnabled) {
                 return;
             }
             if (owner == null
@@ -3176,13 +3176,38 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
             FieldMetaCache.ClassFieldInfo declaringMeta =
                     fieldMetaCache.findDeclaringClassInfo(loader, owner, name);
+            String declaringOwner = (declaringMeta != null && declaringMeta.getInternalName() != null)
+                    ? declaringMeta.getInternalName()
+                    : owner;
+            if (isClinit && declaringOwner.equals(className)) {
+                return;
+            }
+            if (declaringOwner.startsWith("java/")
+                    || declaringOwner.startsWith("javax/")
+                    || declaringOwner.startsWith("org/jacoco/")
+                    || RewindTypeFilter.isJdkCore(declaringOwner)
+                    || isRewindInternal(declaringOwner)) {
+                return;
+            }
             int fieldAccess = declaringMeta != null ? declaringMeta.fieldAccess(name) : 0;
             boolean ownerIsEnum = declaringMeta != null && declaringMeta.isEnum();
             int slotId = dev.rewind.rt.RewindStaticUndoLog.registerStaticField(
-                    owner, name, descriptor, fieldAccess, ownerIsEnum);
+                    declaringOwner, name, descriptor, fieldAccess, ownerIsEnum);
             if ((classVersion & 0xFFFF) >= Opcodes.V1_5) {
                 super.visitLdcInsn(Type.getObjectType(owner));
             } else {
+                if (isClinit && className != null) {
+                    super.visitLdcInsn("clinit_foreign_write:"
+                            + className.replace('/', '.') + "->"
+                            + declaringOwner.replace('/', '.') + "." + name);
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            "dev/rewind/rt/RewindStaticUndoLog",
+                            "requireRetire",
+                            "(Ljava/lang/String;)V",
+                            false
+                    );
+                }
                 super.visitInsn(Opcodes.ACONST_NULL);
             }
             pushInt(slotId);

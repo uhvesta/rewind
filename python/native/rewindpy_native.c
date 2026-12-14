@@ -69,6 +69,7 @@ static _Atomic uint64_t g_ring_gen = 0;
 static atomic_flag g_table_lock = ATOMIC_FLAG_INIT;
 static atomic_flag g_ring_cursor_lock = ATOMIC_FLAG_INIT;
 static atomic_flag g_ring_clear_lock = ATOMIC_FLAG_INIT;
+static atomic_flag g_ring_drain_lock = ATOMIC_FLAG_INIT;
 
 static inline void table_lock(void) {
     while (atomic_flag_test_and_set_explicit(&g_table_lock, memory_order_acquire)) {
@@ -100,6 +101,16 @@ static inline void clear_unlock(void) {
     atomic_flag_clear_explicit(&g_ring_clear_lock, memory_order_release);
 }
 
+static inline void drain_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_ring_drain_lock, memory_order_acquire)) {
+        cpu_pause();
+    }
+}
+
+static inline void drain_unlock(void) {
+    atomic_flag_clear_explicit(&g_ring_drain_lock, memory_order_release);
+}
+
 static inline void slot_lock(size_t idx) {
     for (;;) {
         if (atomic_load_explicit(&g_ring_slot_lock[idx], memory_order_relaxed) == 0u &&
@@ -122,6 +133,7 @@ static volatile uint64_t g_ring_gen = 0;
 static volatile int g_table_lock_flag = 0;
 static volatile int g_ring_cursor_lock_flag = 0;
 static volatile int g_ring_clear_lock_flag = 0;
+static volatile int g_ring_drain_lock_flag = 0;
 
 static inline void table_lock(void) {
     while (g_table_lock_flag) {
@@ -154,6 +166,17 @@ static inline void clear_lock(void) {
 
 static inline void clear_unlock(void) {
     g_ring_clear_lock_flag = 0;
+}
+
+static inline void drain_lock(void) {
+    while (g_ring_drain_lock_flag) {
+        cpu_pause();
+    }
+    g_ring_drain_lock_flag = 1;
+}
+
+static inline void drain_unlock(void) {
+    g_ring_drain_lock_flag = 0;
 }
 
 static inline void slot_lock(size_t idx) {
@@ -747,23 +770,21 @@ static PyObject *py_drain_events(
         }
     }
 
-    PyObject *list = PyList_New(0);
-    if (list == NULL) {
-        return NULL;
-    }
-
+    drain_lock();
     cursor_lock();
     uint64_t gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
     if ((gen & 1u) != 0u) {
         cursor_unlock();
-        return list;
+        drain_unlock();
+        return PyList_New(0);
     }
     uint64_t w = atomic_load_explicit(&g_ring_write_seq, memory_order_relaxed);
     uint64_t r = atomic_load_explicit(&g_ring_read_seq, memory_order_relaxed);
     cursor_unlock();
 
     if (w <= r) {
-        return list;
+        drain_unlock();
+        return PyList_New(0);
     }
     if (w - r > REWIND_RING_CAPACITY) {
         r = w - REWIND_RING_CAPACITY;
@@ -773,7 +794,18 @@ static PyObject *py_drain_events(
         count = (uint64_t)max_events;
     }
 
+    RewindMemEvent stack_buf[256];
+    RewindMemEvent *events_buf = stack_buf;
+    if (count > 256u) {
+        events_buf = (RewindMemEvent *)malloc((size_t)count * sizeof(RewindMemEvent));
+        if (events_buf == NULL) {
+            drain_unlock();
+            return PyErr_NoMemory();
+        }
+    }
+
     uint64_t consumed = 0;
+    size_t out_count = 0;
     int gen_aborted = 0;
     for (uint64_t k = 0; k < count; ++k) {
         uint64_t s = r + k;
@@ -796,20 +828,8 @@ static PyObject *py_drain_events(
             slot_unlock(idx);
             continue;
         }
-        RewindMemEvent ev = g_ring[idx];
+        events_buf[out_count++] = g_ring[idx];
         slot_unlock(idx);
-
-        PyObject *tup = make_event_tuple(&ev);
-        if (tup == NULL) {
-            Py_DECREF(list);
-            return NULL;
-        }
-        int rc = PyList_Append(list, tup);
-        Py_DECREF(tup);
-        if (rc < 0) {
-            Py_DECREF(list);
-            return NULL;
-        }
     }
 
     if (consumed > 0u && !gen_aborted) {
@@ -822,6 +842,29 @@ static PyObject *py_drain_events(
             }
         }
         cursor_unlock();
+    }
+    drain_unlock();
+
+    PyObject *list = PyList_New((Py_ssize_t)out_count);
+    if (list == NULL) {
+        if (events_buf != stack_buf) {
+            free(events_buf);
+        }
+        return NULL;
+    }
+    for (size_t i = 0; i < out_count; ++i) {
+        PyObject *tup = make_event_tuple(&events_buf[i]);
+        if (tup == NULL) {
+            Py_DECREF(list);
+            if (events_buf != stack_buf) {
+                free(events_buf);
+            }
+            return NULL;
+        }
+        PyList_SET_ITEM(list, (Py_ssize_t)i, tup);
+    }
+    if (events_buf != stack_buf) {
+        free(events_buf);
     }
     return list;
 }
@@ -913,6 +956,7 @@ static PyObject *py_clear_ring(PyObject *self, PyObject *ignored) {
     (void)self;
     (void)ignored;
     clear_lock();
+    drain_lock();
     cursor_lock();
     uint64_t base_gen = atomic_load_explicit(&g_ring_gen, memory_order_relaxed);
     atomic_store_explicit(&g_ring_gen, base_gen + 1u, memory_order_release);
@@ -929,6 +973,7 @@ static PyObject *py_clear_ring(PyObject *self, PyObject *ignored) {
     cursor_lock();
     atomic_store_explicit(&g_ring_gen, base_gen + 2u, memory_order_release);
     cursor_unlock();
+    drain_unlock();
     clear_unlock();
     Py_RETURN_NONE;
 }
@@ -1164,8 +1209,10 @@ static void rewindpy_native_free(void *m) {
 
 static PyModuleDef_Slot rewindpy_native_slots[] = {
     {Py_mod_exec, (void *)rewindpy_native_exec},
-#ifdef Py_MOD_GIL_NOT_USED
+#if defined(Py_MOD_GIL_NOT_USED) && !defined(__STDC_NO_ATOMICS__)
     {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+#elif defined(Py_MOD_GIL_USED)
+    {Py_mod_gil, Py_MOD_GIL_USED},
 #endif
     {0, NULL},
 };

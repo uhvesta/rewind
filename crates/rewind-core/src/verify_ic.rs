@@ -583,6 +583,7 @@ struct RawCodeAttr {
     max_locals: u16,
     code: Vec<u8>,
     exception_table: Vec<RawExceptionHandler>,
+    stack_map_table: Option<Vec<u8>>,
 }
 
 struct RawExceptionHandler {
@@ -919,7 +920,7 @@ fn parse_module_attr(payload: &[u8], cp: &ConstantPool) -> Result<CanonicalModul
     })
 }
 
-fn parse_raw_code_attr(payload: &[u8]) -> Result<RawCodeAttr> {
+fn parse_raw_code_attr(payload: &[u8], cp: &ConstantPool) -> Result<RawCodeAttr> {
     let mut cursor = ClassCursor::new(payload);
     let max_stack = cursor.read_u16()?;
     let max_locals = cursor.read_u16()?;
@@ -935,20 +936,116 @@ fn parse_raw_code_attr(payload: &[u8]) -> Result<RawCodeAttr> {
             catch_type_idx: cursor.read_u16()?,
         });
     }
-    // Code sub-attributes (LineNumberTable, LocalVariableTable, LocalVariableTypeTable,
-    // StackMapTable, etc.) are intentionally skipped so debug/line info causes zero false positives.
+    // Debug/line sub-attributes (LineNumberTable, LocalVariableTable, LocalVariableTypeTable)
+    // remain ignored, while StackMapTable is captured and symbolically canonicalized.
     let attr_count = cursor.read_u16()? as usize;
+    let mut stack_map_table: Option<Vec<u8>> = None;
     for _ in 0..attr_count {
-        let _name_idx = cursor.read_u16()?;
+        let name_idx = cursor.read_u16()?;
         let len = cursor.read_u32()? as usize;
-        cursor.skip(len)?;
+        let sub_payload = cursor.read_bytes(len)?;
+        if cp.resolve_utf8(name_idx)? == "StackMapTable" {
+            if stack_map_table.is_some() {
+                bail!("duplicate StackMapTable sub-attribute in Code attribute");
+            }
+            stack_map_table = Some(sub_payload.to_vec());
+        }
     }
     Ok(RawCodeAttr {
         max_stack,
         max_locals,
         code,
         exception_table,
+        stack_map_table,
     })
+}
+
+fn feed_verification_type_info(
+    hasher: &mut Sha256,
+    cursor: &mut ClassCursor<'_>,
+    cp: &ConstantPool,
+) -> Result<()> {
+    let tag = cursor.read_u8()?;
+    hasher.update([tag]);
+    match tag {
+        // ITEM_Top, ITEM_Integer, ITEM_Float, ITEM_Double, ITEM_Long, ITEM_Null, ITEM_UninitializedThis
+        0..=6 => Ok(()),
+        // ITEM_Object: resolve CONSTANT_Class_info symbolically across CP reordering.
+        7 => {
+            let cp_idx = cursor.read_u16()?;
+            let cls_name = cp.resolve_class_name(cp_idx)?;
+            feed_str(hasher, &cls_name);
+            Ok(())
+        }
+        // ITEM_Uninitialized: u2 offset
+        8 => {
+            let offset = cursor.read_u16()?;
+            hasher.update(offset.to_be_bytes());
+            Ok(())
+        }
+        other => bail!("invalid StackMapTable verification_type_info tag {other}"),
+    }
+}
+
+fn feed_canonical_stack_map_table(
+    hasher: &mut Sha256,
+    payload: &[u8],
+    cp: &ConstantPool,
+) -> Result<()> {
+    let mut cursor = ClassCursor::new(payload);
+    let num_entries = cursor.read_u16()?;
+    hasher.update(num_entries.to_be_bytes());
+    for _ in 0..num_entries {
+        let frame_type = cursor.read_u8()?;
+        hasher.update([frame_type]);
+        match frame_type {
+            0..=63 => {}
+            64..=127 => {
+                feed_verification_type_info(hasher, &mut cursor, cp)?;
+            }
+            128..=246 => {
+                bail!("reserved StackMapTable frame_type {frame_type}");
+            }
+            247 => {
+                let offset_delta = cursor.read_u16()?;
+                hasher.update(offset_delta.to_be_bytes());
+                feed_verification_type_info(hasher, &mut cursor, cp)?;
+            }
+            248..=251 => {
+                let offset_delta = cursor.read_u16()?;
+                hasher.update(offset_delta.to_be_bytes());
+            }
+            252..=254 => {
+                let offset_delta = cursor.read_u16()?;
+                hasher.update(offset_delta.to_be_bytes());
+                let k = usize::from(frame_type - 251);
+                for _ in 0..k {
+                    feed_verification_type_info(hasher, &mut cursor, cp)?;
+                }
+            }
+            255 => {
+                let offset_delta = cursor.read_u16()?;
+                hasher.update(offset_delta.to_be_bytes());
+                let num_locals = cursor.read_u16()?;
+                hasher.update(num_locals.to_be_bytes());
+                for _ in 0..num_locals {
+                    feed_verification_type_info(hasher, &mut cursor, cp)?;
+                }
+                let num_stack = cursor.read_u16()?;
+                hasher.update(num_stack.to_be_bytes());
+                for _ in 0..num_stack {
+                    feed_verification_type_info(hasher, &mut cursor, cp)?;
+                }
+            }
+        }
+    }
+    if cursor.remaining() != 0 {
+        bail!(
+            "trailing {} byte(s) in StackMapTable attribute",
+            cursor.remaining()
+        );
+    }
+    Ok(())
 }
 
 fn canonicalize_code(
@@ -1169,6 +1266,14 @@ fn canonicalize_code(
             cp.resolve_class_name(handler.catch_type_idx)?
         };
         feed_str(&mut hasher, &catch_name);
+    }
+
+    match &raw.stack_map_table {
+        None => hasher.update([0]),
+        Some(smt_bytes) => {
+            hasher.update([1]);
+            feed_canonical_stack_map_table(&mut hasher, smt_bytes, cp)?;
+        }
     }
 
     Ok(format_sha256(hasher))
@@ -1557,7 +1662,7 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
                     exceptions.sort();
                 }
                 "Code" => {
-                    raw_code = Some(parse_raw_code_attr(payload)?);
+                    raw_code = Some(parse_raw_code_attr(payload, &cp)?);
                 }
                 "RuntimeVisibleAnnotations" => {
                     parse_annotations_attr(payload, &cp, &mut visible_annotations, None)?;
@@ -4397,5 +4502,143 @@ mod tests {
         .unwrap();
         assert_eq!(dot_report.verdict, IcVerdict::Diverged);
         assert!(!dot_report.clean_matches_incremental);
+    }
+
+    fn build_class_with_stack_map_table(
+        reordered_cp: bool,
+        obj_var_class: &str,
+        include_smt: bool,
+        extra_same_frame_delta: Option<u8>,
+    ) -> Vec<u8> {
+        let mut b = TestClassBuilder::new();
+        let (u_this, u_super, u_code, u_smt, u_mname, u_mdesc, obj_cls_idx) = if !reordered_cp {
+            let ut = b.add_utf8("com/acme/SmtSample");
+            let us = b.add_utf8("java/lang/Object");
+            let uc = b.add_utf8("Code");
+            let usmt = b.add_utf8("StackMapTable");
+            let umn = b.add_utf8("work");
+            let umd = b.add_utf8("(Ljava/lang/Object;)V");
+            let u_obj_cls = b.add_utf8(obj_var_class);
+            let ocls = b.add_class(u_obj_cls);
+            (ut, us, uc, usmt, umn, umd, ocls)
+        } else {
+            let _pad = b.add_utf8("com/acme/PaddingToShiftCpIndices");
+            let u_obj_cls = b.add_utf8(obj_var_class);
+            let ocls = b.add_class(u_obj_cls);
+            let umd = b.add_utf8("(Ljava/lang/Object;)V");
+            let umn = b.add_utf8("work");
+            let usmt = b.add_utf8("StackMapTable");
+            let uc = b.add_utf8("Code");
+            let us = b.add_utf8("java/lang/Object");
+            let ut = b.add_utf8("com/acme/SmtSample");
+            (ut, us, uc, usmt, umn, umd, ocls)
+        };
+
+        b.this_class_idx = b.add_class(u_this);
+        b.super_class_idx = b.add_class(u_super);
+        b.access_flags = 0x0021;
+
+        // Bytecode: return (0xB1)
+        let code = [0xB1u8];
+        let mut code_payload = Vec::new();
+        code_payload.extend_from_slice(&1u16.to_be_bytes()); // max_stack
+        code_payload.extend_from_slice(&2u16.to_be_bytes()); // max_locals
+        code_payload.extend_from_slice(&(code.len() as u32).to_be_bytes());
+        code_payload.extend_from_slice(&code);
+        code_payload.extend_from_slice(&0u16.to_be_bytes()); // exception_table_length
+
+        if include_smt {
+            let mut smt = Vec::new();
+            let entry_count: u16 = if extra_same_frame_delta.is_some() { 2 } else { 1 };
+            smt.extend_from_slice(&entry_count.to_be_bytes());
+            // full_frame (255): offset_delta=0, 1 local Object_variable_info(obj_cls_idx), 0 stack
+            smt.push(255u8);
+            smt.extend_from_slice(&0u16.to_be_bytes());
+            smt.extend_from_slice(&1u16.to_be_bytes());
+            smt.push(7u8); // ITEM_Object
+            smt.extend_from_slice(&obj_cls_idx.to_be_bytes());
+            smt.extend_from_slice(&0u16.to_be_bytes());
+            if let Some(delta) = extra_same_frame_delta {
+                smt.push(delta & 0x3F);
+            }
+            code_payload.extend_from_slice(&1u16.to_be_bytes()); // sub-attributes count
+            code_payload.extend_from_slice(&u_smt.to_be_bytes());
+            code_payload.extend_from_slice(&(smt.len() as u32).to_be_bytes());
+            code_payload.extend_from_slice(&smt);
+        } else {
+            code_payload.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        b.methods.push(TestMethod {
+            access_flags: 0x0009, // public static
+            name_idx: u_mname,
+            desc_idx: u_mdesc,
+            attrs: vec![(u_code, code_payload)],
+        });
+        b.build()
+    }
+
+    #[test]
+    fn ic01_stack_map_table_is_canonicalized_symbolically_and_detects_stale_frames() {
+        // 1. Reordered CP with identical symbolic StackMapTable Object_variable_info -> CpReorderedIdentical.
+        let clean_bytes =
+            build_class_with_stack_map_table(false, "com/acme/NewType", true, Some(4));
+        let reordered_bytes =
+            build_class_with_stack_map_table(true, "com/acme/NewType", true, Some(4));
+
+        // 2. Stale Object_variable_info class reference ("com/acme/OldType" vs "com/acme/NewType") -> Diverged.
+        let stale_obj_bytes =
+            build_class_with_stack_map_table(false, "com/acme/OldType", true, Some(4));
+
+        // 3. Differing frame structure / offset delta or missing StackMapTable -> Diverged.
+        let diff_frame_bytes =
+            build_class_with_stack_map_table(false, "com/acme/NewType", true, Some(9));
+        let missing_smt_bytes =
+            build_class_with_stack_map_table(false, "com/acme/NewType", false, None);
+
+        let clean_fp = fingerprint_class_bytes(&clean_bytes).unwrap();
+        let reordered_fp = fingerprint_class_bytes(&reordered_bytes).unwrap();
+        assert_ne!(clean_fp.raw_sha256, reordered_fp.raw_sha256);
+        assert!(compare_class_fingerprints("SmtSample.class", "java", &reordered_fp, &clean_fp).is_none());
+
+        for (label, stale_bytes) in [
+            ("stale Object_variable_info", &stale_obj_bytes),
+            ("different same_frame delta", &diff_frame_bytes),
+            ("missing StackMapTable", &missing_smt_bytes),
+        ] {
+            let stale_fp = fingerprint_class_bytes(stale_bytes).unwrap();
+            let diff = compare_class_fingerprints("SmtSample.class", "java", &stale_fp, &clean_fp)
+                .unwrap_or_else(|| panic!("expected bytecode discrepancy for {label}"));
+            assert_eq!(diff.kind, IcDiscrepancyKind::InlineOrBytecodeDrift);
+        }
+
+        // End-to-end tree comparison: CP-reordered matches as CpReorderedIdentical, stale SMT diverges.
+        let dir_reordered = tempdir().unwrap();
+        let dir_stale = tempdir().unwrap();
+        let dir_clean = tempdir().unwrap();
+        let rel = PathBuf::from("build/classes/java/main/com/acme/SmtSample.class");
+        for (root, bytes) in [
+            (dir_reordered.path(), &reordered_bytes),
+            (dir_stale.path(), &stale_obj_bytes),
+            (dir_clean.path(), &clean_bytes),
+        ] {
+            let p = root.join(&rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, bytes).unwrap();
+        }
+
+        let match_cmp =
+            compare_compiled_trees(dir_reordered.path(), dir_clean.path(), &[], 16).unwrap();
+        assert_eq!(match_cmp.total_findings, 0);
+        assert_eq!(match_cmp.cp_reordered_identical_count, 1);
+
+        let stale_cmp =
+            compare_compiled_trees(dir_stale.path(), dir_clean.path(), &[], 16).unwrap();
+        assert_eq!(stale_cmp.cp_reordered_identical_count, 0);
+        assert_eq!(stale_cmp.total_findings, 1);
+        assert_eq!(
+            stale_cmp.findings[0].kind,
+            IcDiscrepancyKind::InlineOrBytecodeDrift
+        );
     }
 }

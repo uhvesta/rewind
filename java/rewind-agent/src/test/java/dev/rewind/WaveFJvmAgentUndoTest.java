@@ -297,7 +297,7 @@ class WaveFJvmAgentUndoTest {
         RewindStaticUndoLog.onBeforePutStatic(DepthTargetA.class, slotA);
         DepthTargetA.val = 99;
         assertEquals(1, RewindStaticUndoLog.getDirtyCount());
-        assertTrue(RewindStaticUndoLog.rollbackEpoch());
+        assertTrue(RewindStaticUndoLog.rollbackEpoch(), "retireReason=" + RewindStaticUndoLog.getRetireReason());
         assertEquals(42, DepthTargetA.val, "Rollback must restore post-clinit value (42), not pre-clinit 0");
 
         // Reset static for test hygiene
@@ -361,7 +361,7 @@ class WaveFJvmAgentUndoTest {
         RewindStaticUndoLog.beginEpoch();
         mutate.invoke(null, 777, "dirty");
         assertEquals(777, getCount.invoke(null));
-        assertTrue(RewindStaticUndoLog.rollbackEpoch());
+        assertTrue(RewindStaticUndoLog.rollbackEpoch(), "retireReason=" + RewindStaticUndoLog.getRetireReason());
         assertEquals(42, getCount.invoke(null));
         assertEquals("booted", getLabel.invoke(null));
     }
@@ -551,11 +551,13 @@ class WaveFJvmAgentUndoTest {
         assertTrue(cache.shouldSkipField(getClass().getClassLoader(), name, "$SwitchMap$wavef$MyEnum"));
         assertTrue(cache.shouldSkipField(getClass().getClassLoader(), name, "this$0"));
         assertTrue(cache.shouldSkipField(getClass().getClassLoader(), name, "val$captured"));
-        assertTrue(cache.shouldSkipField(getClass().getClassLoader(), name, "$jacocoData"));
+        assertFalse(cache.shouldSkipField(getClass().getClassLoader(), name, "$jacocoData"),
+                "Non-synthetic $jacocoData field must not be skipped without ACC_SYNTHETIC (Wave H JVM-07)");
         assertTrue(cache.shouldSkipField(getClass().getClassLoader(), name, "$synthVol"));
         assertFalse(cache.isVolatileField(getClass().getClassLoader(), name, "$synthVol"));
 
         // Transform under field granularity (pureCopyEligible path active!) AND staticUndoLog=true
+        RewindStaticUndoLog.resetForTest();
         byte[] fieldTransformed = transform(name, raw, "field", true);
         assertNotNull(fieldTransformed);
         ClassNode fieldNode = new ClassNode();
@@ -578,8 +580,8 @@ class WaveFJvmAgentUndoTest {
 
         MethodNode synthMethod = findMethod(fieldNode, "readSynthetics");
         assertNotNull(synthMethod);
-        assertEquals(0, countMethodCalls(synthMethod, "dev/rewind/rt/RewindHooks", "onFieldAccess"),
-                "Compiler-synthetic fields must remain uninstrumented");
+        assertEquals(1, countMethodCalls(synthMethod, "dev/rewind/rt/RewindHooks", "onFieldAccess"),
+                "Only non-synthetic $jacocoData (without ACC_SYNTHETIC) is instrumented; true synthetics remain uninstrumented");
 
         // Transform under sync granularity -> volatile $ready and $instReady STILL get instrumented!
         byte[] syncTransformed = transform(name, raw, "sync", false);
@@ -598,7 +600,7 @@ class WaveFJvmAgentUndoTest {
         cls.getMethod("bump").invoke(null);
         assertEquals(1, cls.getField("$counter").getInt(null));
         assertTrue(cls.getField("$ready").getBoolean(null));
-        assertTrue(RewindStaticUndoLog.rollbackEpoch());
+        assertFalse(RewindStaticUndoLog.rollbackEpoch(), "Mutable static final int[] $SwitchMap$ retires shared loader");
         assertEquals(0, cls.getField("$counter").getInt(null), "$counter must roll back");
         assertFalse(cls.getField("$ready").getBoolean(null), "$ready must roll back");
     }

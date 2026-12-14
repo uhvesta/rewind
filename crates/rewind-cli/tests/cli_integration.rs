@@ -2754,15 +2754,23 @@ fn prove_build_adjacent_swap_and_verify_fixed_cli_e2e() {
     let script = format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
-if [ -f "{marker}" ]; then
-  exit 0
-fi
 order=""
+tasks=()
 for arg in "$@"; do
   case "$arg" in
     -Prewind.taskOrder=*) order="${{arg#-Prewind.taskOrder=}}" ;;
+    :*) tasks+=("$arg") ;;
   esac
 done
+mkdir -p build/reports/rewind
+if [ -n "$order" ]; then
+  printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
+elif [ "${{#tasks[@]}}" -gt 0 ]; then
+  printf '%s\n' "${{tasks[@]}}" > build/reports/rewind/task-order.txt
+fi
+if [ -f "{marker}" ]; then
+  exit 0
+fi
 if [[ "$order" == *":b"*":a"* ]]; then
   echo "Task :b missing output of :a" >&2
   exit 1
@@ -2771,6 +2779,7 @@ exit 0
 "#,
         marker = fixed_marker.display()
     );
+    fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
     fs::write(&gradlew, script).unwrap();
     let mut perms = fs::metadata(&gradlew).unwrap().permissions();
     perms.set_mode(0o755);
@@ -2784,6 +2793,7 @@ exit 0
             ":a,:b,:c",
             "--failing-order",
             ":c,:b,:a",
+            "--gradle-arg=--no-configuration-cache",
             "--json",
         ])
         .output()

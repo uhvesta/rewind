@@ -852,4 +852,91 @@ class Wave3IsolatedOrderGateTest {
         assertTrue(nonStrictLines.contains("# rewind seedOrderNotEnforced=no_planned_tasks_registered"), orderReport.readText())
         assertTrue(nonStrictLines.any { it.startsWith("# rewind orderViolation=") }, orderReport.readText())
     }
+
+    @Test
+    fun `RewindIsolatedOrderGateService and rewindCheckBuild use layout buildDirectory consistently for task-order txt`(
+        @TempDir projectDir: File
+    ) {
+        // 1. Unit check with ProjectBuilder: both root and subproject resolve root layout.buildDirectory
+        val unitRoot = ProjectBuilder.builder().withProjectDir(File(projectDir, "unit")).build()
+        unitRoot.layout.buildDirectory.set(unitRoot.layout.projectDirectory.dir("custom-out"))
+        val unitSub = ProjectBuilder.builder().withName("sub").withParent(unitRoot).build()
+        val unitService = RewindIsolatedOrderGateService.registerService(
+            project = unitSub,
+            seed = 7L,
+            seedConfigured = true
+        ).get()
+        unitService.registerPlannedTasks(listOf(":sub:work"))
+        unitService.markCompleted(":sub:work")
+        unitService.close()
+        val unitCustomOrder = File(projectDir, "unit/custom-out/reports/rewind/task-order.txt")
+        assertTrue(unitCustomOrder.isFile, "Expected task-order.txt in custom-out: ${unitCustomOrder.absolutePath}")
+        assertFalse(File(projectDir, "unit/build/reports/rewind/task-order.txt").exists())
+
+        // 2. End-to-end TestKit: custom layout.buildDirectory with isolatedOrderGate and rewindCheckBuild
+        val (initScriptFile, pluginJar) = RewindBuildOrchestratorsTestSupport.prepareInitAndPluginJar(projectDir)
+        val wsDir = File(projectDir, "e2e-custom-build").apply { mkdirs() }
+        File(wsDir, "settings.gradle.kts").writeText(
+            """
+            rootProject.name = "custom-build-order-gate"
+            include(":subA", ":subB")
+            """.trimIndent()
+        )
+        File(wsDir, "build.gradle.kts").writeText(
+            """
+            layout.buildDirectory.set(layout.projectDirectory.dir("custom-out"))
+            tasks.register("allWork") {
+                dependsOn(":subA:work", ":subB:work")
+            }
+            """.trimIndent()
+        )
+        for (sub in listOf("subA", "subB")) {
+            val subDir = File(wsDir, sub).apply { mkdirs() }
+            File(subDir, "build.gradle.kts").writeText(
+                """
+                tasks.register("work") {
+                    doLast { println("EXECUTED :$sub:work") }
+                }
+                """.trimIndent()
+            )
+        }
+
+        val orderFile = File(wsDir, "custom-out/reports/rewind/task-order.txt")
+        val directRun = GradleRunner.create()
+            .withProjectDir(wsDir)
+            .withArguments(
+                ":subA:work", ":subB:work",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.isolatedOrderGate=true",
+                "-Prewind.taskOrderSeed=9",
+                "--parallel",
+                "--max-workers=2",
+                "-Dorg.gradle.daemon=false"
+            )
+            .build()
+        assertTrue(orderFile.isFile, "Expected custom-out task-order.txt:\n${directRun.output}")
+        assertFalse(File(wsDir, "build/reports/rewind/task-order.txt").exists())
+        assertTrue(orderFile.readLines().contains("# rewind taskOrderEnforced=true"), orderFile.readText())
+
+        // Also run rewindCheckBuild forwarding -Prewind.isolatedOrderGate=true against custom-out
+        val checkBuildRes = GradleRunner.create()
+            .withProjectDir(wsDir)
+            .withArguments(
+                "rewindCheckBuild",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.buildTasks=allWork",
+                "-Prewind.seeds=2",
+                "-Prewind.isolatedOrderGate=true",
+                "-Dorg.gradle.daemon=false"
+            )
+            .build()
+        val flakinessFile = File(wsDir, "custom-out/reports/rewind/build-flakiness.json")
+        assertTrue(flakinessFile.isFile, checkBuildRes.output)
+        val flakiness = RewindJson.asObject(RewindJson.parse(flakinessFile.readText()))
+        assertEquals("clean", RewindJson.asString(flakiness["status"]), flakinessFile.readText())
+        assertEquals(2, RewindJson.asInt(flakiness["passed"]), flakinessFile.readText())
+        assertEquals(0, RewindJson.asInt(flakiness["unenforced"]), flakinessFile.readText())
+    }
 }

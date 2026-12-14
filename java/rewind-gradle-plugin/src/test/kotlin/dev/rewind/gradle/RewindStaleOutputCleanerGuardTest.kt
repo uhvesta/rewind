@@ -1,15 +1,18 @@
 package dev.rewind.gradle
 
+import org.gradle.api.GradleException
 import org.gradle.testkit.runner.GradleRunner
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption
 
 /**
  * `rewind.cleanStaleOutputs` never touches a project whose build directory is not strictly inside its project
@@ -207,5 +210,140 @@ class RewindStaleOutputCleanerGuardTest {
         assertTrue(reportFile.isFile, res.output)
         val report = RewindJson.asObject(RewindJson.parse(reportFile.readText()))
         assertEquals("clean", RewindJson.asString(report["status"]), reportFile.readText())
+    }
+
+    @Test
+    fun `deleteWithoutFollowingLinks and prepareCleanDirectory reject symlinked intermediate directory components`(@TempDir tempDir: File) {
+        val externalShared = File(tempDir, "external-shared").apply { mkdirs() }
+        val externalWorkDir = File(externalShared, "rewind-check-build").apply { mkdirs() }
+        val externalKeepFile = File(externalWorkDir, "keep.txt").apply { writeText("must-not-delete\n") }
+
+        val projectDir = File(tempDir, "proj").apply { mkdirs() }
+        val buildDir = File(projectDir, "build").apply { mkdirs() }
+        val symlinkTmp = File(buildDir, "tmp").toPath()
+        Files.createSymbolicLink(symlinkTmp, externalShared.toPath())
+
+        val targetThroughSymlink = File(projectDir, "build/tmp/rewind-check-build").toPath()
+        assertFalse(
+            RewindStaleOutputCleaner.deleteWithoutFollowingLinks(targetThroughSymlink, projectDir.toPath()),
+            "deleteWithoutFollowingLinks must reject symlinked intermediate build/tmp component"
+        )
+        assertTrue(externalKeepFile.isFile && externalKeepFile.readText() == "must-not-delete\n")
+
+        // Missing subdir under symlinked build/tmp must also be rejected before mkdirs() can create it
+        val missingThroughSymlink = File(projectDir, "build/tmp/rewind-audit-build").toPath()
+        assertThrows(GradleException::class.java) {
+            RewindStaleOutputCleaner.prepareCleanDirectoryWithoutFollowingLinks(
+                missingThroughSymlink,
+                projectDir.toPath()
+            )
+        }
+        assertFalse(File(externalShared, "rewind-audit-build").exists())
+
+        // Symlinked build/ itself is also rejected when projectDir is the trusted root
+        val symBuildProject = File(tempDir, "sym-build-proj").apply { mkdirs() }
+        Files.createSymbolicLink(File(symBuildProject, "build").toPath(), externalShared.toPath())
+        assertFalse(
+            RewindStaleOutputCleaner.deleteWithoutFollowingLinks(
+                File(symBuildProject, "build/tmp/rewind-check-build").toPath(),
+                symBuildProject.toPath()
+            )
+        )
+        assertTrue(externalKeepFile.isFile)
+
+        // Traversing through a symlink via '..' segments is also rejected
+        assertFalse(
+            RewindStaleOutputCleaner.deleteWithoutFollowingLinks(
+                projectDir.toPath().resolve("build/tmp/../other"),
+                projectDir.toPath()
+            )
+        )
+
+        // OS ancestor symlinks above trustedRoot (like macOS /var -> /private/var) are tolerated
+        val realRootContainer = File(tempDir, "real-container").apply { mkdirs() }
+        val realProj = File(realRootContainer, "real-proj").apply { mkdirs() }
+        val realTarget = File(realProj, "build/tmp/rewind-check-build").apply {
+            mkdirs()
+            File(this, "stale.txt").writeText("stale")
+        }
+        val aliasContainer = File(tempDir, "alias-container").toPath()
+        Files.createSymbolicLink(aliasContainer, realRootContainer.toPath())
+        val aliasProj = aliasContainer.resolve("real-proj")
+        val aliasTarget = aliasProj.resolve("build/tmp/rewind-check-build")
+        assertTrue(RewindStaleOutputCleaner.deleteWithoutFollowingLinks(aliasTarget, realProj.toPath()))
+        assertFalse(realTarget.exists())
+    }
+
+    @Test
+    fun `rewindCheckBuild rewindAuditBuild and rewindAuditCodegen refuse symlinked build tmp intermediate directory`(@TempDir tempDir: File) {
+        val (initScriptFile, pluginJar) = RewindBuildOrchestratorsTestSupport.prepareInitAndPluginJar(tempDir)
+        val externalShared = File(tempDir, "external-shared").apply { mkdirs() }
+        val externalSurvivor = File(externalShared, "rewind-check-build/keep.txt").apply {
+            parentFile.mkdirs()
+            writeText("preserve\n")
+        }
+
+        val projectDir = File(tempDir, "symlink-tmp-proj").apply { mkdirs() }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"symlink-tmp-proj\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "src/main/java/demo/Sample.java").apply {
+            parentFile.mkdirs()
+            writeText("package demo; public class Sample {}\n")
+        }
+
+        val buildDir = File(projectDir, "build").apply { mkdirs() }
+        Files.createSymbolicLink(File(buildDir, "tmp").toPath(), externalShared.toPath())
+
+        // 1. rewindCheckBuild with auditOutputs=true refuses symlinked build/tmp
+        val checkBuildFail = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "rewindCheckBuild",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.buildTasks=compileJava",
+                "-Prewind.seeds=1",
+                "-Prewind.auditOutputs=true",
+                "-Dorg.gradle.daemon=false"
+            )
+            .buildAndFail()
+        assertTrue(checkBuildFail.output.contains("symbolic link"), checkBuildFail.output)
+        assertTrue(externalSurvivor.isFile && externalSurvivor.readText() == "preserve\n")
+        assertTrue(Files.isSymbolicLink(File(buildDir, "tmp").toPath()))
+
+        // 2. rewindAuditBuild refuses symlinked build/tmp without creating external rewind-audit-build
+        val auditBuildFail = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "rewindAuditBuild",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.buildTasks=compileJava",
+                "-Prewind.seeds=1",
+                "-Dorg.gradle.daemon=false"
+            )
+            .buildAndFail()
+        assertTrue(auditBuildFail.output.contains("symbolic link"), auditBuildFail.output)
+        assertFalse(Files.exists(File(externalShared, "rewind-audit-build").toPath(), LinkOption.NOFOLLOW_LINKS))
+
+        // 3. rewindAuditCodegen refuses symlinked build/tmp without creating external rewind-codegen-audit
+        val auditCodegenFail = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "rewindAuditCodegen",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.codegenTasks=compileJava",
+                "-Dorg.gradle.daemon=false"
+            )
+            .buildAndFail()
+        assertTrue(auditCodegenFail.output.contains("symbolic link"), auditCodegenFail.output)
+        assertFalse(Files.exists(File(externalShared, "rewind-codegen-audit").toPath(), LinkOption.NOFOLLOW_LINKS))
     }
 }

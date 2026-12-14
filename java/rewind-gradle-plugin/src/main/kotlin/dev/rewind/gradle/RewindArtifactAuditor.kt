@@ -58,6 +58,11 @@ internal object RewindArtifactAuditor {
         val remediation: String
     )
 
+    internal data class DirectoryDiffResult(
+        val examinedArtifacts: Int,
+        val differences: List<NonReproducibleArtifactReport>
+    )
+
     private data class EntryKey(val name: String, val occurrenceIndex: Int)
 
     private class ZipEntrySnapshot(
@@ -141,7 +146,7 @@ internal object RewindArtifactAuditor {
         comparedLabel: String,
         includeTestReports: Boolean = false,
         taskByPath: Map<String, String> = emptyMap()
-    ): List<NonReproducibleArtifactReport> {
+    ): DirectoryDiffResult {
         val filesA = collectRelativeRegularFiles(baselineDir, includeTestReports)
         val filesB = collectRelativeRegularFiles(comparedDir, includeTestReports)
         val allRelPaths = (filesA.keys + filesB.keys).toSortedSet()
@@ -161,7 +166,10 @@ internal object RewindArtifactAuditor {
                 reports.add(report)
             }
         }
-        return reports
+        return DirectoryDiffResult(
+            examinedArtifacts = allRelPaths.size,
+            differences = reports
+        )
     }
 
     fun diffArtifacts(

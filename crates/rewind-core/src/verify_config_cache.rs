@@ -623,9 +623,13 @@ where
             && !first_warm.cache_reused
             && first_warm.cache_miss_reason.is_none()
             && first_findings.is_empty()
+            && first_warm.reported_problem_count == 0
         {
             rerun_changed_cache_key = true;
-            let (second_warm, mut second_findings) = run_warm("warm-after-rerun-store")?;
+            let (mut second_warm, mut second_findings) = run_warm("warm-after-rerun-store")?;
+            second_warm.reported_problem_count = second_warm
+                .reported_problem_count
+                .saturating_add(first_warm.reported_problem_count);
             let mut all = first_findings;
             all.append(&mut second_findings);
             (second_warm, all)
@@ -2441,5 +2445,49 @@ mod tests {
         assert!(!custom_args.contains(&"--console=plain".to_string()));
         assert!(custom_args.contains(&"--daemon".to_string()));
         assert!(custom_args.contains(&"--console=rich".to_string()));
+    }
+
+    #[test]
+    fn cc01_nonzero_problem_count_on_intermediate_warm_run_is_never_lost_under_rerun_tasks() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            tasks: vec!["jar".to_string()],
+            problems_mode: ConfigCacheProblemsMode::Warn,
+            clear_cache_before_cold_run: false,
+            rerun_tasks: true,
+            ..Default::default()
+        };
+
+        let mut call = 0usize;
+        let report = verify_config_cache_with(&cfg, |_| {
+            call += 1;
+            let stdout = match call {
+                1 => "> Task :jar\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+                // Intermediate warm run reports 2 problems in summary count only (no stdout bullets)
+                // while storing a new entry (e.g. warn mode). Must NOT be masked by a 3rd run.
+                2 => "Calculating task graph as no cached configuration is available for tasks: jar\n> Task :jar UP-TO-DATE\n2 problems were found storing the configuration cache.\nConfiguration cache entry stored.",
+                _ => "Reusing configuration cache.\nConfiguration cache entry reused.",
+            };
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        })
+        .expect("verify_config_cache_with should succeed");
+
+        assert_eq!(call, 2, "must not proceed to clean 3rd-run fallback when intermediate warm run reported problems");
+        assert!(!report.passed, "nonzero problem count on warm run must fail verification: {report:?}");
+        assert!(!report.rerun_changed_cache_key);
+        assert_eq!(report.warm_run.reported_problem_count, 2);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.source == "problem-count" && f.message.contains("2 configuration cache problem(s)")),
+            "expected synthetic problem-count finding, got {:?}",
+            report.findings
+        );
     }
 }

@@ -18,12 +18,20 @@ def _resolve_effective_config(ctx):
     flag_strategy = ctx.attr._flag_strategy[BuildSettingInfo].value
     flag_depth = ctx.attr._flag_depth[BuildSettingInfo].value
 
+    if flag_seeds < 0:
+        fail("--@rules_rewind//rewind/config:seeds must be >= 0 (got {})".format(flag_seeds))
+    if ctx.attr.seeds <= 0:
+        fail("seeds on {} must be > 0 (got {})".format(ctx.label, ctx.attr.seeds))
+
     if flag_seeds > 0:
         effective_seeds = flag_seeds
     elif ctx.attr.is_test and not enabled:
         effective_seeds = 1
     else:
         effective_seeds = ctx.attr.seeds
+
+    if effective_seeds <= 0:
+        fail("effective seeds on {} must be > 0 (got {})".format(ctx.label, effective_seeds))
 
     effective_strategy = flag_strategy if flag_strategy else ctx.attr.strategy
     effective_depth = flag_depth if flag_depth > 0 else ctx.attr.depth

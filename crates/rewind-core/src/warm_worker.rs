@@ -207,6 +207,22 @@ fn write_lifecycle_sidecar(run_dir: &std::path::Path, reason: &str, surviving_th
 }
 
 const MAX_SKIPPED_NOISE_LINES: usize = 5;
+const MAX_SKIPPED_NOISE_SAMPLE_BYTES: usize = 256;
+const MAX_STDOUT_LINE_BYTES: usize = 4 * 1024 * 1024;
+const STDOUT_CHANNEL_CAPACITY: usize = 64;
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum StdoutFrame {
+    Line(String),
+    OversizedNoise { byte_len: usize, preview: String },
+    OversizedProtocol { byte_len: usize, preview: String },
+    Eof,
+}
+
+enum StdoutLine {
+    Line(String),
+    OversizedNoise(String),
+}
 
 fn is_valid_ping_json(val: &serde_json::Value) -> bool {
     is_valid_ping_json_with_legacy(val, false)
@@ -276,9 +292,110 @@ fn is_protocol_error_json(val: &serde_json::Value) -> bool {
         || val.get("ok").and_then(|v| v.as_bool()) == Some(false)
 }
 
+fn truncate_utf8_preview(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+fn trim_ascii_start_bytes(bytes: &[u8]) -> &[u8] {
+    let mut idx = 0;
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    &bytes[idx..]
+}
+
+fn read_bounded_stdout_frame<R: BufRead>(
+    reader: &mut R,
+    max_line_bytes: usize,
+) -> std::io::Result<StdoutFrame> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut oversized = false;
+    let mut oversized_is_json = false;
+    let mut oversized_preview = String::new();
+
+    loop {
+        loop {
+            let chunk = match reader.fill_buf() {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if chunk.is_empty() {
+                if total_bytes == 0 {
+                    return Ok(StdoutFrame::Eof);
+                }
+                break;
+            }
+            let nl_pos = chunk.iter().position(|&b| b == b'\n');
+            let slice = match nl_pos {
+                Some(pos) => &chunk[..pos],
+                None => chunk,
+            };
+            total_bytes = total_bytes.saturating_add(slice.len());
+            if !oversized {
+                let effective = if buf.is_empty() {
+                    trim_ascii_start_bytes(slice)
+                } else {
+                    slice
+                };
+                if total_bytes <= max_line_bytes {
+                    buf.extend_from_slice(effective);
+                } else {
+                    let take = max_line_bytes.saturating_sub(buf.len()).min(effective.len());
+                    buf.extend_from_slice(&effective[..take]);
+                    oversized = true;
+                    let trimmed_start = trim_ascii_start_bytes(&buf);
+                    oversized_is_json = trimmed_start.first() == Some(&b'{');
+                    let lossy = String::from_utf8_lossy(trimmed_start);
+                    oversized_preview = truncate_utf8_preview(&lossy, MAX_SKIPPED_NOISE_SAMPLE_BYTES);
+                    buf = Vec::new();
+                }
+            }
+            let consume_len = match nl_pos {
+                Some(pos) => pos + 1,
+                None => chunk.len(),
+            };
+            reader.consume(consume_len);
+            if nl_pos.is_some() {
+                break;
+            }
+        }
+
+        if oversized {
+            return Ok(if oversized_is_json {
+                StdoutFrame::OversizedProtocol {
+                    byte_len: total_bytes,
+                    preview: oversized_preview,
+                }
+            } else {
+                StdoutFrame::OversizedNoise {
+                    byte_len: total_bytes,
+                    preview: oversized_preview,
+                }
+            });
+        }
+
+        let raw = String::from_utf8(std::mem::take(&mut buf))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(StdoutFrame::Line(trimmed.to_string()));
+        }
+        total_bytes = 0;
+    }
+}
+
 fn push_skipped_noise(skipped_lines: &mut Vec<String>, line: &str) {
     if skipped_lines.len() < MAX_SKIPPED_NOISE_LINES {
-        skipped_lines.push(line.to_string());
+        skipped_lines.push(truncate_utf8_preview(line, MAX_SKIPPED_NOISE_SAMPLE_BYTES));
     }
 }
 
@@ -295,7 +412,7 @@ pub struct WarmWorkerClient {
     guard: ChildKillGuard,
     stdin_tx: Option<mpsc::SyncSender<StdinWriteMsg>>,
     writer_thread: Option<JoinHandle<()>>,
-    stdout_rx: mpsc::Receiver<std::io::Result<Option<String>>>,
+    stdout_rx: Option<mpsc::Receiver<std::io::Result<StdoutFrame>>>,
     reader_thread: Option<JoinHandle<()>>,
     wall_timeout_ms: u64,
     supports_request_id: bool,
@@ -380,22 +497,17 @@ impl WarmWorkerClient {
             drop(stdin);
         });
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel::<std::io::Result<StdoutFrame>>(STDOUT_CHANNEL_CAPACITY);
         let reader_thread = std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => {
-                        let _ = tx.send(Ok(None));
+                match read_bounded_stdout_frame(&mut reader, MAX_STDOUT_LINE_BYTES) {
+                    Ok(StdoutFrame::Eof) => {
+                        let _ = tx.send(Ok(StdoutFrame::Eof));
                         break;
                     }
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty()
-                            && tx.send(Ok(Some(trimmed.to_string()))).is_err()
-                        {
+                    Ok(frame) => {
+                        if tx.send(Ok(frame)).is_err() {
                             break;
                         }
                     }
@@ -411,7 +523,7 @@ impl WarmWorkerClient {
             guard,
             stdin_tx: Some(stdin_tx),
             writer_thread: Some(writer_thread),
-            stdout_rx: rx,
+            stdout_rx: Some(rx),
             reader_thread: Some(reader_thread),
             wall_timeout_ms: effective_timeout_ms,
             supports_request_id: false,
@@ -494,13 +606,31 @@ impl WarmWorkerClient {
         }
     }
 
-    fn read_non_empty_line_timeout(
+    fn read_next_stdout_line_timeout(
         &mut self,
         timeout: Duration,
-    ) -> std::result::Result<String, WarmRunError> {
-        match self.stdout_rx.recv_timeout(timeout) {
-            Ok(Ok(Some(line))) => Ok(line),
-            Ok(Ok(None)) => Err(WarmRunError::Transport(anyhow::anyhow!(
+    ) -> std::result::Result<StdoutLine, WarmRunError> {
+        let recv_res = {
+            let rx = self.stdout_rx.as_ref().ok_or_else(|| {
+                WarmRunError::Transport(anyhow::anyhow!("warm worker stdout reader closed"))
+            })?;
+            rx.recv_timeout(timeout)
+        };
+        match recv_res {
+            Ok(Ok(StdoutFrame::Line(line))) => Ok(StdoutLine::Line(line)),
+            Ok(Ok(StdoutFrame::OversizedNoise { byte_len, preview })) => {
+                Ok(StdoutLine::OversizedNoise(format!(
+                    "<oversized non-JSON stdout line ({byte_len} bytes): {preview}>"
+                )))
+            }
+            Ok(Ok(StdoutFrame::OversizedProtocol { byte_len, preview })) => {
+                self.stdin_tx.take();
+                self.guard.kill_and_reap();
+                Err(WarmRunError::Transport(anyhow::anyhow!(
+                    "warm worker emitted oversized malformed protocol frame ({byte_len} bytes > {MAX_STDOUT_LINE_BYTES} byte limit): {preview}"
+                )))
+            }
+            Ok(Ok(StdoutFrame::Eof)) => Err(WarmRunError::Transport(anyhow::anyhow!(
                 "warm worker closed stdout unexpectedly (EOF)"
             ))),
             Ok(Err(e)) => Err(WarmRunError::Transport(
@@ -550,8 +680,12 @@ impl WarmWorkerClient {
                     );
                 }
             };
-            let line = match self.read_non_empty_line_timeout(remaining) {
-                Ok(l) => l,
+            let line = match self.read_next_stdout_line_timeout(remaining) {
+                Ok(StdoutLine::Line(l)) => l,
+                Ok(StdoutLine::OversizedNoise(sample)) => {
+                    push_skipped_noise(&mut skipped_lines, &sample);
+                    continue;
+                }
                 Err(e) => {
                     return Err(anyhow::anyhow!(
                         "{e}{}",
@@ -647,8 +781,12 @@ impl WarmWorkerClient {
                     timeout.as_millis().min(u64::MAX as u128) as u64,
                 ));
             }
-            let line = match self.read_non_empty_line_timeout(remaining) {
-                Ok(l) => l,
+            let line = match self.read_next_stdout_line_timeout(remaining) {
+                Ok(StdoutLine::Line(l)) => l,
+                Ok(StdoutLine::OversizedNoise(sample)) => {
+                    push_skipped_noise(&mut skipped_lines, &sample);
+                    continue;
+                }
                 Err(WarmRunError::Transport(err)) if !skipped_lines.is_empty() => {
                     return Err(WarmRunError::Transport(anyhow::anyhow!(
                         "{err}{}",
@@ -776,6 +914,7 @@ impl WarmWorkerClient {
             self.stdin_tx.take();
             self.guard.close_stdin();
         }
+        self.stdout_rx.take();
         if let Some(handle) = self.writer_thread.take() {
             join_thread_bounded(handle, Duration::from_millis(500));
         }
@@ -3157,6 +3296,226 @@ time.sleep(30)
         assert!(
             shutdown_start.elapsed() < Duration::from_secs(4),
             "shutdown must not block indefinitely"
+        );
+    }
+
+    #[test]
+    fn warm_worker_bounds_stdout_lines_and_fails_oversized_protocol_frames() {
+        // 1. Direct bounded frame reader tests (small cap = 32 bytes)
+        let input = format!(
+            "\n   \r\nhello world\n{}\n  {{bad-protocol-frame:{}\n{{\"ok\":true}}\n",
+            "noise_".repeat(12),
+            "x".repeat(64),
+        );
+        let mut reader = BufReader::with_capacity(7, input.as_bytes());
+        assert_eq!(
+            read_bounded_stdout_frame(&mut reader, 32).unwrap(),
+            StdoutFrame::Line("hello world".to_string())
+        );
+        match read_bounded_stdout_frame(&mut reader, 32).unwrap() {
+            StdoutFrame::OversizedNoise { byte_len, preview } => {
+                assert_eq!(byte_len, 72);
+                assert!(preview.starts_with("noise_"));
+            }
+            other => panic!("expected OversizedNoise, got {other:?}"),
+        }
+        match read_bounded_stdout_frame(&mut reader, 32).unwrap() {
+            StdoutFrame::OversizedProtocol { byte_len, preview } => {
+                assert!(byte_len > 32);
+                assert!(preview.starts_with("{bad-protocol-frame:"));
+            }
+            other => panic!("expected OversizedProtocol, got {other:?}"),
+        }
+        assert_eq!(
+            read_bounded_stdout_frame(&mut reader, 32).unwrap(),
+            StdoutFrame::Line("{\"ok\":true}".to_string())
+        );
+        assert_eq!(
+            read_bounded_stdout_frame(&mut reader, 32).unwrap(),
+            StdoutFrame::Eof
+        );
+
+        // Oversized JSON-like frame hitting EOF without trailing newline still yields OversizedProtocol
+        let eof_json = format!("   {{{}", "z".repeat(48));
+        let mut eof_reader = BufReader::new(eof_json.as_bytes());
+        assert!(matches!(
+            read_bounded_stdout_frame(&mut eof_reader, 32).unwrap(),
+            StdoutFrame::OversizedProtocol { .. }
+        ));
+
+        // Skipped noise samples are bounded in length (with valid UTF-8 boundary handling)
+        let mut samples = Vec::new();
+        let big_utf8 = "é".repeat(300);
+        push_skipped_noise(&mut samples, &big_utf8);
+        assert_eq!(samples.len(), 1);
+        assert!(samples[0].len() <= MAX_SKIPPED_NOISE_SAMPLE_BYTES + 3);
+        assert!(samples[0].ends_with("..."));
+
+        // 2. Live process test: >4 MiB non-JSON noise is drained without retaining, >4 MiB '{...' fails Transport,
+        //    and bounded sync_channel shuts down rapidly even under stdout flooding.
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+        let make_cfg = |run_id: &str, seed: u64| WorkerConfig {
+            run_id: run_id.to_string(),
+            run_dir: dir.path().join(run_id).to_string_lossy().into_owned(),
+            mode: "run".to_string(),
+            strategy: StrategyKind::Pct,
+            seed,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1000,
+            fork_from_step: None,
+            parent_schedule_path: None,
+            parent_events_path: None,
+            target: "t".to_string(),
+            target_kind: "main".to_string(),
+            preempt_on: "line".to_string(),
+            debug: false,
+            unmanaged_block_ms: 2000,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: 4,
+            timezone: "UTC".to_string(),
+            locale: "ROOT".to_string(),
+            clock_chaos: false,
+            clock_epoch: None,
+            clock_epoch_preset: None,
+            listdir_shuffle: false,
+            hermetic_fs: false,
+            fail_on_unhermetic_fs: false,
+            scrub_env: false,
+            gc_chaos: false,
+            test_order_seed: None,
+            check_state_leak: false,
+            detect_subprocess: false,
+            detect_lock_cycles: false,
+            detect_races: false,
+            check_resource_leaks: false,
+            cancel_chaos: false,
+            seed_entropy: false,
+            spurious_wakeups: false,
+            stale_reads: false,
+            timeout_chaos: false,
+            interrupt_chaos: false,
+            collection_shuffle: false,
+            check_static_mutation: false,
+            detect_port_leaks: false,
+            detect_check_then_act: false,
+            detect_fragile_asserts: false,
+            shuffle_classpath: false,
+            step_cost_ns: None,
+            sleep_jitter_pct: None,
+            fail_on_unmanaged: false,
+            unmanaged_policy: None,
+            executor_descriptors: None,
+            queue_delay_max_ms: None,
+            fault_specs: Vec::new(),
+            sql_row_shuffle: false,
+            detect_fs_case_mismatch: false,
+            check_obstruction_freedom: false,
+            tz_chaos: false,
+            locale_chaos: false,
+            fs_chaos: false,
+            dns_chaos: false,
+            net_record: false,
+            net_replay: false,
+            propagate_children: false,
+            port_isolation: false,
+            port_range_start: None,
+            port_range_end: None,
+            pass_fast: false,
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            turbo_prefix_until_step: None,
+            protocol_version: Some(crate::schema::CLI_PROTOCOL_VERSION),
+        };
+
+        let server_script = r#"
+import sys, json
+BIG = 4 * 1024 * 1024 + 8192
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    op = msg.get("op")
+    if op == "ping":
+        print(json.dumps({
+            "op": "pong",
+            "ok": True,
+            "agentProtocolVersion": 2,
+            "supportsRequestId": True,
+            "requestId": msg.get("requestId"),
+        }), flush=True)
+    elif op == "run":
+        rid = msg.get("requestId")
+        seed = msg["config"]["seed"]
+        if seed == 1:
+            # 1) >4 MiB non-JSON noise drained before valid result
+            sys.stdout.write("NOISE:" + ("n" * BIG) + "\n")
+            sys.stdout.flush()
+            print(json.dumps({
+                "op": "result",
+                "ok": True,
+                "requestId": rid,
+                "reusable": True,
+                "result": {"status": "pass", "exitCode": 0, "steps": 19, "virtualTimeNs": 0, "failure": None},
+            }), flush=True)
+        elif seed == 2:
+            # 2) >4 MiB malformed protocol frame must fail with Transport error
+            sys.stdout.write('{"op":"result","corrupt":"' + ("a" * BIG) + "\n")
+            sys.stdout.flush()
+        elif seed == 3:
+            # 3) Flood more lines than STDOUT_CHANNEL_CAPACITY without consumer draining
+            for i in range(256):
+                sys.stdout.write(f"flood-{i}\n")
+            sys.stdout.flush()
+    elif op == "shutdown":
+        break
+"#;
+        let cmd = WorkerCommand {
+            program: py,
+            args: vec!["-u".to_string(), "-c".to_string(), server_script.to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let mut client = WarmWorkerClient::spawn_with_timeout(&cmd, 10_000).unwrap();
+        let reply = client
+            .run_reply(&make_cfg("r_noise", 1), &BTreeMap::new(), Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(reply.result.status, RunStatus::Pass);
+        assert_eq!(reply.result.steps, 19);
+
+        let err = client
+            .run_reply(&make_cfg("r_bad_proto", 2), &BTreeMap::new(), Duration::from_secs(10))
+            .unwrap_err();
+        assert!(
+            matches!(err, WarmRunError::Transport(_)),
+            "expected Transport error for oversized malformed protocol frame, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("oversized malformed protocol frame"),
+            "unexpected error message: {err}"
+        );
+
+        // Verify bounded channel shutdown doesn't block when stdout floods
+        let mut flood_client = WarmWorkerClient::spawn_with_timeout(&cmd, 5_000).unwrap();
+        let flood_err = flood_client
+            .run_reply(&make_cfg("r_flood", 3), &BTreeMap::new(), Duration::from_millis(250))
+            .unwrap_err();
+        assert!(matches!(flood_err, WarmRunError::Timeout(_)));
+        let t_drop = Instant::now();
+        flood_client.shutdown();
+        assert!(
+            t_drop.elapsed() < Duration::from_secs(4),
+            "bounded sync_channel shutdown stalled: {:?}",
+            t_drop.elapsed()
         );
     }
 }

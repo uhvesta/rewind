@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import functools
 import importlib.util
 import inspect
@@ -14,7 +15,7 @@ import sys
 import traceback
 import unittest
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from . import _orig
 from .patch import install_patches
@@ -338,7 +339,125 @@ def _target_args(target: str, project_root: Path) -> list[str]:
     return shlex.split(target)
 
 
+def _is_python_launcher(arg: str) -> bool:
+    name = Path(arg).name.lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    if name in ("python", "python3"):
+        return True
+    if name.startswith("python"):
+        suffix = name[6:]
+        return bool(suffix) and all(ch.isdigit() or ch == "." for ch in suffix)
+    return False
+
+
+def _split_module_prefix(raw_args: list[str]) -> tuple[str | None, list[str]]:
+    """Split leading ``[python] -m <module>`` (or ``-m<module>``) from target args."""
+    args = list(raw_args)
+    if len(args) >= 2 and _is_python_launcher(args[0]) and args[1].startswith("-m"):
+        args = args[1:]
+    if args:
+        if args[0] == "-m" and len(args) >= 2:
+            return args[1], args[2:]
+        if args[0].startswith("-m") and len(args[0]) > 2:
+            return args[0][2:], args[1:]
+    return None, list(raw_args)
+
+
+def _strip_module_invocation(raw_args: list[str]) -> tuple[str | None, list[str]]:
+    """Normalize leading ``-m pytest`` / ``-m unittest`` (with optional python binary)."""
+    module, rest = _split_module_prefix(raw_args)
+    if module is None:
+        return None, list(raw_args)
+    if module == "pytest" or module.startswith("pytest."):
+        return "pytest", rest
+    if module == "unittest" or module.startswith("unittest."):
+        return "unittest", rest
+    return None, list(raw_args)
+
+
+@contextlib.contextmanager
+def _temporary_chdir_root(project_root: Path) -> Iterator[None]:
+    """Temporarily run with cwd == project_root when currently elsewhere."""
+    orig_cwd: str | None = None
+    try:
+        try:
+            cur_cwd = Path(_orig.orig_os_getcwd()).resolve()
+        except OSError:
+            cur_cwd = None
+        resolved_root = project_root.resolve()
+        if cur_cwd != resolved_root:
+            orig_cwd = _orig.orig_os_getcwd()
+            os.chdir(resolved_root)
+        yield
+    finally:
+        if orig_cwd is not None:
+            os.chdir(orig_cwd)
+
+
+def _run_unittest_cli(unittest_args: list[str], project_root: Path, target: str) -> None:
+    """Run ``-m unittest ...`` CLI invocations through unittest's own argument parser."""
+    _ensure_sys_path(project_root)
+    loader = unittest.TestLoader()
+
+    class Result(unittest.TextTestResult):
+        def startTest(self, test: unittest.TestCase) -> None:
+            mark_active_target_reached(test.id())
+            super().startTest(test)
+
+    class _Runner(unittest.TextTestRunner):
+        def __init__(self, **kwargs: Any) -> None:
+            kwargs["stream"] = sys.stdout
+            kwargs.setdefault("verbosity", 2)
+            kwargs["resultclass"] = Result
+            super().__init__(**kwargs)
+
+        def run(self, test: Any) -> Any:
+            if loader.errors:
+                raise RuntimeError("\n".join(loader.errors))
+            if not test.countTestCases():
+                raise RuntimeError(f"No unittest tests discovered for {target}")
+            return super().run(test)
+
+    with _temporary_chdir_root(project_root):
+        try:
+            prog = unittest.main(
+                module=None,
+                argv=["unittest", *unittest_args],
+                testRunner=_Runner,
+                testLoader=loader,
+                verbosity=2,
+                exit=False,
+            )
+        except SystemExit as exc:
+            code = exc.code
+            if code not in (None, 0):
+                raise RuntimeError(f"unittest exited with code {code} for {target}") from exc
+            return
+
+    result = getattr(prog, "result", None)
+    if result is None:
+        raise RuntimeError(f"No unittest tests discovered for {target}")
+    if not result.wasSuccessful():
+        details = "\n".join(f"{test}: {tb}" for test, tb in result.failures + result.errors)
+        raise AssertionError(f"unittest failed for {target}\n{details}")
+
+
 def _run_unittest_target(target: str, project_root: Path) -> None:
+    raw_args = _target_args(target, project_root)
+    module_kind, normalized_args = _strip_module_invocation(raw_args)
+    if module_kind == "unittest":
+        if len(normalized_args) == 1 and "::" in normalized_args[0]:
+            target = normalized_args[0]
+        else:
+            _run_unittest_cli(normalized_args, project_root, target)
+            return
+    elif raw_args and (
+        raw_args[0] == "discover" or raw_args[0].startswith("-") or len(raw_args) > 1
+    ):
+        _run_unittest_cli(raw_args, project_root, target)
+        return
+
     _ensure_sys_path(project_root)
     loader = unittest.TestLoader()
     name, *selectors = _split_nodeid(target)
@@ -405,29 +524,40 @@ def _is_pytest_module_name(arg: str) -> bool:
 
 def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Callable[[], Any], list[Path]]:
     target = cfg.target
-    if cfg.target_kind == "unittest":
+    raw_args = _target_args(target, project_root)
+    module_kind, normalized_args = _strip_module_invocation(raw_args)
+
+    if cfg.target_kind == "unittest" or (
+        cfg.target_kind not in ("pytest", "script") and module_kind == "unittest"
+    ):
         return lambda: _run_unittest_target(target, project_root), [project_root]
 
-    raw_args = _target_args(target, project_root)
-    parts = _split_nodeid(target)
+    effective_args = normalized_args if module_kind == "pytest" else raw_args
+    parts = (
+        _split_nodeid(effective_args[0])
+        if len(effective_args) == 1
+        else _split_nodeid(target)
+    )
     is_pytest_target = cfg.target_kind == "pytest" or (
         cfg.target_kind != "script"
         and (
-            len(parts) > 1
-            or (len(raw_args) > 1 and raw_args[:1] != ["-m"])
-            or (len(raw_args) == 1 and raw_args[0].startswith("-"))
+            module_kind == "pytest"
+            or len(parts) > 1
+            or (len(effective_args) > 1 and effective_args[:1] != ["-m"])
+            or (len(effective_args) == 1 and effective_args[0].startswith("-"))
             # A bare pytest-style module (pytest's default test_*.py / *_test.py) is a test target,
             # never a script: running it with runpy would execute no test (X03).
-            or (len(raw_args) == 1 and _is_pytest_module_name(raw_args[0]))
+            or (len(effective_args) == 1 and _is_pytest_module_name(effective_args[0]))
         )
     )
     if is_pytest_target:
         if importlib.util.find_spec("pytest") is None:
-            if len(raw_args) != 1:
+            if len(effective_args) != 1:
                 raise ImportError("pytest is required for pytest arguments")
-            return _without_pytest(target, project_root)
+            return _without_pytest(effective_args[0], project_root)
         include_paths = [project_root]
         pytest_args: list[str] = []
+        has_path_arg = False
         expect_opt_value = False
         value_flags = {
             "-k",
@@ -443,7 +573,7 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
             "--rootdir",
             "--deselect",
         }
-        for arg in raw_args:
+        for arg in effective_args:
             if expect_opt_value:
                 pytest_args.append(arg)
                 expect_opt_value = False
@@ -466,6 +596,7 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
                 except OSError:
                     cand_exists = False
             if cand_resolved is not None and cand_exists:
+                has_path_arg = True
                 parent = cand_resolved if cand_resolved.is_dir() else cand_resolved.parent
                 if parent not in include_paths:
                     include_paths.append(parent)
@@ -476,19 +607,18 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
             else:
                 pytest_args.append(arg)
 
-        if len(raw_args) == 1 and len(parts) > 1:
-            def run_pytest_node() -> None:
-                _run_pytest_with_target_plugin(pytest_args, cfg.target)
-
-            return run_pytest_node, include_paths
-
         def run_pytest_args() -> None:
-            _run_pytest_with_target_plugin(pytest_args, cfg.target)
+            if not has_path_arg:
+                with _temporary_chdir_root(project_root):
+                    _run_pytest_with_target_plugin(pytest_args, cfg.target)
+            else:
+                _run_pytest_with_target_plugin(pytest_args, cfg.target)
 
         return run_pytest_args, include_paths
 
-    is_module = raw_args[:1] == ["-m"]
-    argv = raw_args[1:] if is_module else raw_args
+    script_mod, script_mod_rest = _split_module_prefix(raw_args)
+    is_module = script_mod is not None
+    argv = [script_mod, *script_mod_rest] if script_mod is not None else raw_args
     if not argv:
         raise ValueError("Missing script or module name")
     script = (project_root / argv[0]).resolve()
@@ -875,6 +1005,15 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
         os.environ["REWIND_TEST_ORDER_SEED"] = str(cfg.test_order_seed)
     try:
         return session.run(target_fn, write_result=write_result)
+    except HarnessConfigError as exc:
+        sys.stderr.write(f"rewindpy.worker: {exc}\n")
+        return _write_harness_error(
+            cfg.run_dir,
+            str(exc),
+            write_result=write_result,
+            target_reached=False,
+            target_name=cfg.target,
+        )
     finally:
         if cfg.test_order_seed is not None:
             if had_order_env and prev_order_env is not None:

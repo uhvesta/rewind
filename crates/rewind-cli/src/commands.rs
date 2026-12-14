@@ -434,15 +434,11 @@ pub fn handle_check_unified(args: &UnifiedCheckArgs) -> Result<i32> {
     if args.sleep_sweep {
         return crate::search_cmds::handle_sleep_sweep(&crate::search_cmds::SleepSweepParams {
             runtime: args.runtime,
-            store: args.check.store.as_deref(),
-            max_steps: args.check.max_steps,
-            timeout_virtual: &args.check.timeout_virtual,
-            json: args.check.json,
+            check: &args.check,
             expected_signature: &args.expected_signature,
             signature_file: args.signature_file.as_deref(),
             jvm: &args.jvm,
             python: &args.python,
-            target: &args.check.target,
         });
     }
     if args.sweep_queue_delay {
@@ -451,13 +447,10 @@ pub fn handle_check_unified(args: &UnifiedCheckArgs) -> Result<i32> {
                 queue_delay_min_ms: args.queue_delay_min_ms.unwrap_or(0),
                 queue_delay_max_ms: args.check.perturbations.queue_delay_max_ms.unwrap_or(5_000),
                 tolerance_ms: args.tolerance_ms.unwrap_or(1),
-                seed: args.check.seed,
                 runtime: args.runtime,
-                store: args.check.store.as_deref(),
-                json: args.check.json,
+                check: &args.check,
                 jvm: &args.jvm,
                 python: &args.python,
-                target: &args.check.target,
             },
         );
     }
@@ -466,11 +459,9 @@ pub fn handle_check_unified(args: &UnifiedCheckArgs) -> Result<i32> {
             manifest: args.manifest.as_deref(),
             all_factors: args.all_factors,
             runtime: args.runtime,
-            store: args.check.store.as_deref(),
-            json: args.check.json,
+            check: &args.check,
             jvm: &args.jvm,
             python: &args.python,
-            target: &args.check.target,
         });
     }
 
@@ -5267,5 +5258,68 @@ mod tests {
                 .any(|c| c == "rewind inspect diff forkpass fail0001"),
             "{next_with_fork:?}"
         );
+    }
+
+    #[test]
+    fn r06_unified_check_args_preserves_and_forwards_flags_in_all_sweep_modes() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: UnifiedCheckArgs,
+        }
+
+        // `--sweep-env`, `--sleep-sweep`, and `--sweep-queue-delay` must all retain parsed
+        // `CheckArgs` flags and forward them into `resolve_target_execution_from_check_args`
+        // (verified cleanly via `--strategy surgical` without `--target-bci-set`).
+        for mode_flag in ["--sweep-env", "--sleep-sweep", "--sweep-queue-delay"] {
+            let parsed = TestCli::try_parse_from([
+                "check",
+                mode_flag,
+                "--seed",
+                "42",
+                "--strategy",
+                "surgical",
+                "--max-steps",
+                "7777",
+                "--timeout-virtual",
+                "15s",
+                "--port-isolation",
+                "--port-range-base",
+                "25000",
+                "--port-range-size",
+                "16",
+                "--netns",
+                "--clock-chaos",
+                "--tz-chaos",
+                "--fault-spec",
+                "http:api.example.com:/v1/orders:1=stream_reset",
+                "--",
+                "tests/test_app.py::test_fn",
+            ])
+            .unwrap();
+
+            assert_eq!(parsed.args.check.seed, 42, "{mode_flag}");
+            assert_eq!(parsed.args.check.max_steps, 7777, "{mode_flag}");
+            assert_eq!(parsed.args.check.timeout_virtual, "15s", "{mode_flag}");
+            assert!(parsed.args.check.port_isolation, "{mode_flag}");
+            assert_eq!(parsed.args.check.port_range_base, Some(25000), "{mode_flag}");
+            assert_eq!(parsed.args.check.port_range_size, Some(16), "{mode_flag}");
+            assert!(parsed.args.check.netns, "{mode_flag}");
+            assert!(parsed.args.check.perturbations.clock_chaos, "{mode_flag}");
+            assert!(parsed.args.check.perturbations.tz_chaos, "{mode_flag}");
+            assert_eq!(
+                parsed.args.check.perturbations.fault_spec,
+                vec!["http:api.example.com:/v1/orders:1=stream_reset".to_string()],
+                "{mode_flag}"
+            );
+
+            let err = handle_check_unified(&parsed.args).unwrap_err();
+            assert!(
+                err.to_string().contains("--strategy surgical"),
+                "expected forwarded surgical validation error for {mode_flag}: {err:#}"
+            );
+        }
     }
 }

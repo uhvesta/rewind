@@ -504,22 +504,9 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     @SuppressWarnings("unchecked")
     private static <X> void attachCompletionConsumer(
             CompletionStage<X> stage, BiConsumer<? super X, ? super Throwable> consumer) {
-        attachCompletionConsumer(stage, null, consumer);
-    }
-
-    /**
-     * With a non-null {@code winner} gate only the first input to complete reaches the consumer, and only
-     * that input's outcome (and completion clock) is read: a losing input must not order the action.
-     */
-    @SuppressWarnings("unchecked")
-    private static <X> void attachCompletionConsumer(
-            CompletionStage<X> stage, AtomicBoolean winner, BiConsumer<? super X, ? super Throwable> consumer) {
         if (stage instanceof RewindCompletableFuture<?>) {
             RewindCompletableFuture<X> rcf = (RewindCompletableFuture<X>) stage;
             rcf.onCompleteInternal(() -> {
-                if (winner != null && !winner.compareAndSet(false, true)) {
-                    return;
-                }
                 if (rcf.isCompletedExceptionally()) {
                     Throwable ex = rcf.readExceptionOutcome();
                     consumer.accept(null, ex != null ? ex : new CompletionException(new IllegalStateException()));
@@ -529,15 +516,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             });
             return;
         }
-        if (winner == null) {
-            stage.whenComplete(consumer);
-        } else {
-            stage.whenComplete((x, ex) -> {
-                if (winner.compareAndSet(false, true)) {
-                    consumer.accept(x, ex);
-                }
-            });
-        }
+        stage.whenComplete(consumer);
     }
 
     private static <X> void attachStageToChild(CompletionStage<X> stage, CompletableFuture<X> child) {
@@ -558,6 +537,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     }
 
     private Throwable readExceptionOutcome() {
+        RewindScheduler.mergeHbClock(completionHb);
         Throwable ex = this.recordedEx;
         if (ex != null) {
             return ex;
@@ -668,6 +648,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         if (child.isDone()) {
             return;
         }
+        RewindScheduler.mergeHbClock(completionHb);
         if (isCompletedExceptionally()) {
             child.completeExceptionally(wrapCompletionException(readExceptionOutcome()));
             return;
@@ -945,36 +926,44 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             EitherRunner<Object, V> runner) {
         CallbackMeta meta = registerStage(stageOp);
         CompletableFuture<V> child = newIncompleteFuture();
-        final AtomicBoolean won = new AtomicBoolean(false);
 
-        // The gate is taken before the winner's outcome is read (attachCompletionConsumer), so the action merges
-        // exactly the winning input's completion clock and never a loser's.
-        BiConsumer<Object, Throwable> onWinner = (val, ex) -> {
-            if (child.isDone()) {
-                return;
-            }
-            if (ex != null) {
-                child.completeExceptionally(wrapCompletionException(ex));
-                return;
-            }
-            runWithExecutor(child, executor, meta.regLoc,
-                    () -> runStageAction(child, meta, () -> {
-                        if (child.isDone()) {
-                            return;
-                        }
-                        runner.run(child, val);
-                    }));
-        };
+        // Only the winning input's completion clock is merged, and losing inputs are detached as soon as
+        // the winner claims the child or the child completes/cancels.
+        final WinnerCoordinator<CompletableFuture<V>> coordinator = new WinnerCoordinator<>(
+                child,
+                (claimedChild, val, ex) -> {
+                    if (claimedChild.isDone()) {
+                        return;
+                    }
+                    if (ex != null) {
+                        claimedChild.completeExceptionally(wrapCompletionException(ex));
+                        return;
+                    }
+                    runWithExecutor(claimedChild, executor, meta.regLoc,
+                            () -> runStageAction(claimedChild, meta, () -> {
+                                if (claimedChild.isDone()) {
+                                    return;
+                                }
+                                runner.run(claimedChild, val);
+                            }));
+                },
+                2);
+        if (child instanceof RewindCompletableFuture<?>) {
+            ((RewindCompletableFuture<?>) child).setInternalCleanup(coordinator::detachAll);
+        }
 
         List<Runnable> registrations = new ArrayList<>(2);
-        registrations.add(() -> attachCompletionConsumer(this, won, (t, ex) -> onWinner.accept(t, ex)));
-        registrations.add(() -> attachCompletionConsumer(other, won, (u, ex) -> onWinner.accept(u, ex)));
+        registrations.add(() -> attachWinnerStage(this, coordinator));
+        registrations.add(() -> attachWinnerStage(other, coordinator));
 
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null && RewindScheduler.isActive()) {
             sched.shuffleCompletionCallbacks(registrations);
         }
         for (int i = 0; i < registrations.size(); i++) {
+            if (coordinator.isSettled()) {
+                break;
+            }
             registrations.get(i).run();
         }
         return child;
@@ -1551,42 +1540,22 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             return result;
         }
 
-        final AnyOfCoordinator coordinator = new AnyOfCoordinator(result, cfs.length);
+        final WinnerCoordinator<RewindCompletableFuture<Object>> coordinator = new WinnerCoordinator<>(
+                result,
+                (agg, val, ex) -> {
+                    if (ex != null) {
+                        agg.completeExceptionally(wrapCompletionException(ex));
+                    } else {
+                        agg.complete(val);
+                    }
+                },
+                cfs.length);
         result.setInternalCleanup(coordinator::detachAll);
 
         List<Runnable> registrations = new ArrayList<>(cfs.length);
         for (int i = 0; i < cfs.length; i++) {
             final CompletableFuture<?> cf = cfs[i];
-            registrations.add(() -> {
-                if (coordinator.isSettled()) {
-                    return;
-                }
-                if (cf instanceof RewindCompletableFuture<?>) {
-                    final RewindCompletableFuture<?> rcf = (RewindCompletableFuture<?>) cf;
-                    CallbackEntry entry = rcf.onCompleteInternalRemovable(() -> {
-                        RewindCompletableFuture<Object> agg = coordinator.tryClaimResult();
-                        if (agg == null) {
-                            return;
-                        }
-                        if (rcf.isCompletedExceptionally()) {
-                            RewindScheduler.mergeHbClock(rcf.getCompletionHb());
-                            Throwable ex = rcf.readExceptionOutcome();
-                            coordinator.detachAll();
-                            agg.completeExceptionally(wrapCompletionException(
-                                    ex != null ? ex : new CompletionException(new IllegalStateException())));
-                        } else {
-                            Object val = rcf.getNow(null);
-                            coordinator.detachAll();
-                            agg.complete(val);
-                        }
-                    });
-                    if (entry != null) {
-                        coordinator.addDetachAction(entry::detach);
-                    }
-                    return;
-                }
-                attachPlainAnyOf(cf, coordinator);
-            });
+            registrations.add(() -> attachWinnerStage(cf, coordinator));
         }
         if (registrations.size() > 1 && active) {
             sched.shuffleCompletionCallbacks(registrations);
@@ -1600,42 +1569,84 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         return result;
     }
 
-    private static <X> void attachPlainAnyOf(CompletableFuture<X> cf, AnyOfCoordinator coordinator) {
-        final CompletableFuture<X> dep = cf.whenComplete((v, ex) -> {
-            RewindCompletableFuture<Object> agg = coordinator.tryClaimResult();
-            if (agg == null) {
-                return;
-            }
-            if (ex != null) {
-                RewindHooks.mergeFutureCompletionHb(cf);
+    @FunctionalInterface
+    private interface WinnerHandler<F extends CompletableFuture<?>> {
+        void onWin(F target, Object val, Throwable ex);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <X, F extends CompletableFuture<?>> void attachWinnerStage(
+            CompletionStage<X> stage,
+            WinnerCoordinator<F> coordinator) {
+        if (coordinator.isSettled()) {
+            return;
+        }
+        if (stage instanceof RewindCompletableFuture<?>) {
+            final RewindCompletableFuture<X> rcf = (RewindCompletableFuture<X>) stage;
+            CallbackEntry entry = rcf.onCompleteInternalRemovable(() -> {
+                F claimed = coordinator.tryClaimResult();
+                if (claimed == null) {
+                    return;
+                }
+                WinnerHandler<F> handler = coordinator.takeHandler();
+                Object val = null;
+                Throwable ex = null;
+                if (rcf.isCompletedExceptionally()) {
+                    RewindScheduler.mergeHbClock(rcf.getCompletionHb());
+                    Throwable raw = rcf.readExceptionOutcome();
+                    ex = raw != null ? raw : new CompletionException(new IllegalStateException());
+                } else {
+                    val = rcf.getNow(null);
+                }
                 coordinator.detachAll();
-                agg.completeExceptionally(wrapCompletionException(ex));
-            } else {
-                RewindHooks.mergeFutureCompletionHb(cf);
-                coordinator.detachAll();
-                agg.complete(v);
-            }
-        });
-        if (dep != null && !dep.isDone()) {
-            coordinator.addDetachAction(() -> {
-                if (!dep.isDone()) {
-                    try {
-                        dep.complete(null);
-                    } catch (Throwable ignored) {
-                    }
+                if (handler != null) {
+                    handler.onWin(claimed, val, ex);
                 }
             });
+            if (entry != null) {
+                coordinator.addDetachAction(entry::detach);
+            }
+            return;
+        }
+        final CompletionStage<X> dep = stage.whenComplete((v, ex) -> {
+            F claimed = coordinator.tryClaimResult();
+            if (claimed == null) {
+                return;
+            }
+            WinnerHandler<F> handler = coordinator.takeHandler();
+            if (stage instanceof CompletableFuture<?>) {
+                RewindHooks.mergeFutureCompletionHb(stage);
+            }
+            coordinator.detachAll();
+            if (handler != null) {
+                handler.onWin(claimed, v, ex);
+            }
+        });
+        if (dep instanceof CompletableFuture<?>) {
+            final CompletableFuture<?> depCf = (CompletableFuture<?>) dep;
+            if (!depCf.isDone()) {
+                coordinator.addDetachAction(() -> {
+                    if (!depCf.isDone()) {
+                        try {
+                            depCf.complete(null);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
         }
     }
 
-    private static final class AnyOfCoordinator {
-        private final AtomicReference<RewindCompletableFuture<Object>> resultRef;
+    private static final class WinnerCoordinator<F extends CompletableFuture<?>> {
+        private final AtomicReference<F> resultRef;
+        private final AtomicReference<WinnerHandler<F>> handlerRef;
         private List<Runnable> detachActions;
         private boolean settled;
         private boolean detached;
 
-        AnyOfCoordinator(RewindCompletableFuture<Object> result, int capacity) {
+        WinnerCoordinator(F result, WinnerHandler<F> handler, int capacity) {
             this.resultRef = new AtomicReference<>(result);
+            this.handlerRef = new AtomicReference<>(handler);
             this.detachActions = new ArrayList<>(capacity);
         }
 
@@ -1643,8 +1654,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             return resultRef.get() == null || settled;
         }
 
-        RewindCompletableFuture<Object> tryClaimResult() {
+        F tryClaimResult() {
             return resultRef.getAndSet(null);
+        }
+
+        WinnerHandler<F> takeHandler() {
+            return handlerRef.getAndSet(null);
         }
 
         void addDetachAction(Runnable detachAction) {
@@ -1669,6 +1684,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
         void detachAll() {
             resultRef.set(null);
+            handlerRef.set(null);
             List<Runnable> actions;
             synchronized (this) {
                 settled = true;

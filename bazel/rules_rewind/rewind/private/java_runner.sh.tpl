@@ -52,6 +52,10 @@ fi
 
 base_seed="${REWIND_SEED:-%%SEED%%}"
 total_seeds="%%SEEDS%%"
+if [[ ! "$total_seeds" =~ ^-?[0-9]+$ ]] || (( total_seeds <= 0 )); then
+  echo "rewind: effective total seeds must be > 0 (got: $total_seeds)" >&2
+  exit 1
+fi
 default_strategy=%%STRATEGY%%
 strategy="${REWIND_STRATEGY:-$default_strategy}"
 depth="${REWIND_DEPTH:-%%DEPTH%%}"

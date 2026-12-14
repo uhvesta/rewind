@@ -1156,6 +1156,7 @@ pub(crate) fn run_unleash(args: &UnleashArgs) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rewind_core::unleash::hunt::ReplayDisposition;
 
     #[test]
     fn unleash_glob_and_arm_parsing() {
@@ -1448,6 +1449,7 @@ mod tests {
             fail_run_id: "run0002".to_string(),
             other_run_id: None,
             failure: Some("AssertionError".to_string()),
+            replay_disposition: None,
         };
         let non_repro_lead = UnconfirmedLead {
             test_id: "p.NonRepro#t".to_string(),
@@ -1457,6 +1459,18 @@ mod tests {
             fail_run_id: "run0003".to_string(),
             other_run_id: Some("run0004".to_string()),
             failure: Some("AssertionError".to_string()),
+            replay_disposition: Some(ReplayDisposition::NotReproduced),
+        };
+        let invalid_replay_lead = UnconfirmedLead {
+            test_id: "p.InvalidReplay#t".to_string(),
+            arm: "nondex_shuffle".to_string(),
+            variant: "collection_shuffle seed=9".to_string(),
+            reason: "replay invalid: the identical request ended with harness_error on replay"
+                .to_string(),
+            fail_run_id: "run0005".to_string(),
+            other_run_id: None,
+            failure: Some("AssertionError".to_string()),
+            replay_disposition: Some(ReplayDisposition::Invalid("harness_error".to_string())),
         };
 
         assert_eq!(count_unresolved_failures(&[non_repro_lead.clone()]), 0);
@@ -1472,5 +1486,12 @@ mod tests {
         assert_eq!(verdict, HuntVerdict::Inconclusive);
         assert_eq!(verdict.exit_code(), 2);
         assert!(reason.as_deref().is_some_and(|r| r.contains("unresolved")));
+
+        let invalid_unresolved = count_unresolved_failures(&[invalid_replay_lead]);
+        assert_eq!(invalid_unresolved, 1);
+        let (inv_verdict, inv_reason) = hunt_verdict_with_unresolved(5, 0, invalid_unresolved);
+        assert_eq!(inv_verdict, HuntVerdict::Inconclusive);
+        assert_eq!(inv_verdict.exit_code(), 2);
+        assert!(inv_reason.as_deref().is_some_and(|r| r.contains("unresolved")));
     }
 }
