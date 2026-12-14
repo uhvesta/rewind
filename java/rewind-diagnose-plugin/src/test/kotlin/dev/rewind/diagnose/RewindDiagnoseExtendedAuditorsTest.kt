@@ -649,7 +649,13 @@ class RewindDiagnoseExtendedAuditorsTest {
             ext["leakedEpoch"] = System.currentTimeMillis().toString()
 
             tasks.register("noop") {
-                doLast { println("done: " + cfgSysProp) }
+                doLast {
+                    val cc = file("build/reports/configuration-cache/abc123/configuration-cache-report.html")
+                    if (cc.isFile) {
+                        cc.setLastModified(System.currentTimeMillis())
+                    }
+                    println("done: " + cfgSysProp)
+                }
             }
             """.trimIndent()
         )

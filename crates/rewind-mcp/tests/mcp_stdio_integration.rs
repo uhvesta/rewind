@@ -176,8 +176,11 @@ def test_counter_fixed() -> None:
         };
     assert!(py_example.is_dir());
 
-    let mut cmd = Command::new(&mcp_bin);
-    cmd.current_dir(workspace_root());
+    let mcp_bin_abs = std::fs::canonicalize(&mcp_bin).unwrap_or_else(|_| mcp_bin.clone());
+    let mut cmd = Command::new(&mcp_bin_abs);
+    if workspace_root().is_dir() {
+        cmd.current_dir(workspace_root());
+    }
     cmd.env("REWIND_PY_BIN", &rewindpy);
     if let Some(ref py) = maybe_venv {
         cmd.env("REWIND_VENV", py);
