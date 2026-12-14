@@ -426,4 +426,24 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn requested_perturbations_covers_sql_fs_case_fs_and_dns_chaos() {
+        let p = PerturbationConfig {
+            sql_row_shuffle: true,
+            detect_fs_case_mismatch: true,
+            fs_chaos: true,
+            dns_chaos: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            requested_perturbations(&p, false),
+            vec![
+                Capability::FsChaos,
+                Capability::DnsChaos,
+                Capability::SqlRowShuffle,
+                Capability::DetectFsCaseMismatch,
+            ]
+        );
+    }
 }

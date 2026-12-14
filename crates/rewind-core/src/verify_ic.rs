@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 use walkdir::{DirEntry, WalkDir};
 
 use crate::verify_cache::{
-    copy_project_for_build, run_gradlew_command, GradleInvocation, GradleInvocationOutput,
-    TempDirGuard,
+    copy_project_for_build, copy_project_preserving_incremental_state, run_gradlew_command,
+    GradleInvocation, GradleInvocationOutput, TempDirGuard,
 };
 
 const CLASS_FILE_MAGIC: u32 = 0xCAFE_BABE;
@@ -1185,19 +1185,70 @@ fn parse_record_attribute(payload: &[u8], cp: &ConstantPool) -> Result<Vec<Strin
         let desc = cp.resolve_utf8(desc_idx)?;
         let attr_count = cursor.read_u16()? as usize;
         let mut sig: Option<String> = None;
+        let mut visible_annotations = Vec::new();
+        let mut invisible_annotations = Vec::new();
+        let mut visible_type_annotations = Vec::new();
+        let mut invisible_type_annotations = Vec::new();
         for _ in 0..attr_count {
             let attr_name_idx = cursor.read_u16()?;
             let attr_len = cursor.read_u32()? as usize;
             let attr_payload = cursor.read_bytes(attr_len)?;
-            if cp.resolve_utf8(attr_name_idx)? == "Signature" && attr_payload.len() == 2 {
-                let sig_idx = u16::from_be_bytes([attr_payload[0], attr_payload[1]]);
-                sig = Some(cp.resolve_utf8(sig_idx)?.to_string());
+            match cp.resolve_utf8(attr_name_idx)? {
+                "Signature" => {
+                    if attr_payload.len() != 2 {
+                        bail!(
+                            "invalid record component Signature attribute length {}",
+                            attr_payload.len()
+                        );
+                    }
+                    let sig_idx = u16::from_be_bytes([attr_payload[0], attr_payload[1]]);
+                    sig = Some(cp.resolve_utf8(sig_idx)?.to_string());
+                }
+                "RuntimeVisibleAnnotations" => {
+                    parse_annotations_attr(attr_payload, cp, &mut visible_annotations, None)?;
+                    visible_annotations.sort();
+                }
+                "RuntimeInvisibleAnnotations" => {
+                    parse_annotations_attr(attr_payload, cp, &mut invisible_annotations, None)?;
+                    invisible_annotations.sort();
+                }
+                "RuntimeVisibleTypeAnnotations" => {
+                    parse_type_annotations_attr(attr_payload, cp, &mut visible_type_annotations)?;
+                    visible_type_annotations.sort();
+                }
+                "RuntimeInvisibleTypeAnnotations" => {
+                    parse_type_annotations_attr(
+                        attr_payload,
+                        cp,
+                        &mut invisible_type_annotations,
+                    )?;
+                    invisible_type_annotations.sort();
+                }
+                _ => {}
             }
         }
-        let formatted = match sig {
+        let mut formatted = match sig {
             Some(s) => format!("{name}:{desc}<{s}>"),
             None => format!("{name}:{desc}"),
         };
+        let mut ann_sections = Vec::new();
+        if !visible_annotations.is_empty() {
+            ann_sections.push(format!("rva=[{}]", visible_annotations.join(",")));
+        }
+        if !invisible_annotations.is_empty() {
+            ann_sections.push(format!("ria=[{}]", invisible_annotations.join(",")));
+        }
+        if !visible_type_annotations.is_empty() {
+            ann_sections.push(format!("rvta=[{}]", visible_type_annotations.join(",")));
+        }
+        if !invisible_type_annotations.is_empty() {
+            ann_sections.push(format!("rita=[{}]", invisible_type_annotations.join(",")));
+        }
+        if !ann_sections.is_empty() {
+            formatted.push('{');
+            formatted.push_str(&ann_sections.join(";"));
+            formatted.push('}');
+        }
         components.push(formatted);
     }
     Ok(components)
@@ -2623,9 +2674,45 @@ where
         .map(|d| relativize_class_dir(&cfg.project_dir, d))
         .collect::<Result<_>>()?;
 
-    // Run 1 (Incremental): copy project into an isolated TempDirGuard so cfg.project_dir is never mutated.
+    if let Some(flag) = cfg
+        .gradle_args
+        .iter()
+        .chain(cfg.tasks.iter())
+        .find(|a| matches!(a.as_str(), "--rerun-tasks" | "--dry-run" | "-m"))
+    {
+        let reason = format!(
+            "Gradle flag '{}' defeats incremental compilation verification (--rerun-tasks forces a clean rebuild; --dry-run/-m skips task actions)",
+            flag
+        );
+        return Ok(VerifyIcReport {
+            clean_matches_incremental: false,
+            verdict: IcVerdict::Inconclusive,
+            verdict_reason: reason.clone(),
+            total_findings: 0,
+            scan_errors: Vec::new(),
+            incremental_exit_code: -1,
+            clean_exit_code: -1,
+            class_dirs_inspected: explicit_class_dirs
+                .iter()
+                .map(|p| to_posix_path(p))
+                .collect(),
+            classes_compared: 0,
+            exact_raw_matches: 0,
+            cp_reordered_identical_count: 0,
+            findings: Vec::new(),
+            truncated: false,
+            remediations: vec![
+                "Remove `--rerun-tasks`, `--dry-run`, and `-m` from `--gradle-arg` and re-run `rewind verify-ic`."
+                    .to_string(),
+            ],
+            summary: format!("Inconclusive: {reason}."),
+        });
+    }
+
+    // Run 1 (Incremental): copy project into an isolated TempDirGuard preserving build/ & .gradle/
+    // incremental state so cfg.project_dir is never mutated.
     let inc_guard = TempDirGuard::new("verify-ic-inc")?;
-    copy_project_for_build(&cfg.project_dir, inc_guard.path())?;
+    copy_project_preserving_incremental_state(&cfg.project_dir, inc_guard.path())?;
     let inc_args = build_ic_gradle_args(&cfg.tasks, &cfg.gradle_args, &[]);
     let inc_out = runner(&GradleInvocation {
         work_dir: inc_guard.path().to_path_buf(),
@@ -3875,5 +3962,278 @@ mod tests {
             "class App { int x = 1; }"
         );
         assert!(!project.path().join("build").exists());
+    }
+
+    #[test]
+    fn test_verify_ic_preserves_stale_classes_in_inc_guard_and_detects_divergence() {
+        let project = tempdir().unwrap();
+        fs::write(project.path().join("build.gradle.kts"), "// root").unwrap();
+        fs::create_dir_all(project.path().join("src/main/java")).unwrap();
+        fs::write(project.path().join("src/main/java/App.java"), "class App {}").unwrap();
+
+        // Pre-existing stale classes and incremental Gradle state in project_dir.
+        let pre_classes = project.path().join("build/classes/java/main/com/acme");
+        fs::create_dir_all(&pre_classes).unwrap();
+        let stale_bytes = build_sample_class(false, 10, 42, "stale", "()V", &[], None);
+        let fresh_bytes = build_sample_class(false, 10, 42, "fresh", "()V", &[], None);
+        fs::write(pre_classes.join("StaleOrphan.class"), &stale_bytes).unwrap();
+        fs::write(pre_classes.join("App.class"), &stale_bytes).unwrap();
+
+        fs::create_dir_all(project.path().join(".gradle/8.0/executionHistory")).unwrap();
+        fs::write(
+            project
+                .path()
+                .join(".gradle/8.0/executionHistory/executionHistory.bin"),
+            b"inc-state",
+        )
+        .unwrap();
+        fs::write(project.path().join(".gradle/8.0/daemon.lock"), "locked").unwrap();
+        fs::create_dir_all(project.path().join(".git")).unwrap();
+        fs::write(project.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(project.path().join(".rewind/runs")).unwrap();
+        fs::write(project.path().join(".rewind/runs/r.json"), "{}").unwrap();
+
+        let cfg = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        let mut call_count = 0usize;
+        let report = verify_incremental_compilation_with(&cfg, |inv| {
+            call_count += 1;
+            if call_count == 1 {
+                // Incremental run must start with preserved build/ & .gradle/ state,
+                // excluding .git, .rewind, and *.lock.
+                assert!(inv
+                    .work_dir
+                    .join("build/classes/java/main/com/acme/StaleOrphan.class")
+                    .is_file());
+                assert!(inv
+                    .work_dir
+                    .join("build/classes/java/main/com/acme/App.class")
+                    .is_file());
+                assert!(inv
+                    .work_dir
+                    .join(".gradle/8.0/executionHistory/executionHistory.bin")
+                    .is_file());
+                assert!(!inv.work_dir.join(".gradle/8.0/daemon.lock").exists());
+                assert!(!inv.work_dir.join(".git").exists());
+                assert!(!inv.work_dir.join(".rewind").exists());
+                // Incremental build skips recompiling stale files (no-op).
+            } else {
+                // Clean run starts with build/ and .gradle/ stripped.
+                assert!(!inv.work_dir.join("build").exists());
+                assert!(!inv.work_dir.join(".gradle").exists());
+                let clean_dir = inv.work_dir.join("build/classes/java/main/com/acme");
+                fs::create_dir_all(&clean_dir)?;
+                fs::write(clean_dir.join("App.class"), &fresh_bytes)?;
+            }
+            Ok(ok_output(0))
+        })
+        .unwrap();
+
+        assert_eq!(call_count, 2);
+        assert_eq!(report.verdict, IcVerdict::Diverged);
+        assert!(!report.clean_matches_incremental);
+        assert_eq!(report.total_findings, 2);
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.kind == IcDiscrepancyKind::InlineOrBytecodeDrift
+                && f.relative_class_path.ends_with("App.class")));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.kind == IcDiscrepancyKind::StaleExtraInIncremental
+                && f.relative_class_path.ends_with("StaleOrphan.class")));
+    }
+
+    #[test]
+    fn test_verify_ic_rejects_defeating_gradle_flags_as_inconclusive() {
+        let project = tempdir().unwrap();
+        for flag in ["--rerun-tasks", "--dry-run", "-m"] {
+            let cfg = VerifyIcConfig {
+                project_dir: project.path().to_path_buf(),
+                gradle_args: vec![flag.to_string()],
+                ..Default::default()
+            };
+            let report = verify_incremental_compilation_with(&cfg, |_| {
+                panic!("runner must not be called when '{flag}' is present")
+            })
+            .unwrap();
+            assert_eq!(report.verdict, IcVerdict::Inconclusive);
+            assert!(!report.clean_matches_incremental);
+            assert!(report.verdict_reason.contains(flag), "{}", report.verdict_reason);
+        }
+    }
+
+    fn encode_empty_type_annotation_attr(
+        type_idx: u16,
+        key_idx: u16,
+        val_idx: u16,
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&1u16.to_be_bytes()); // num_annotations
+        p.push(0x13); // target_type = 0x13 (empty_target for field / record_component)
+        p.push(0); // type_path.path_length = 0
+        p.extend_from_slice(&type_idx.to_be_bytes());
+        p.extend_from_slice(&1u16.to_be_bytes()); // num_element_value_pairs
+        p.extend_from_slice(&key_idx.to_be_bytes());
+        p.push(b's');
+        p.extend_from_slice(&val_idx.to_be_bytes());
+        p
+    }
+
+    fn build_record_class_with_component_annotations(
+        reordered_cp: bool,
+        rva_val: Option<&str>,
+        ria_val: Option<&str>,
+        rvta_val: Option<&str>,
+        rita_val: Option<&str>,
+    ) -> Vec<u8> {
+        let mut b = TestClassBuilder::new();
+        if reordered_cp {
+            let _pad1 = b.add_utf8("com/acme/RecordCpPaddingA");
+            let _pad2 = b.add_utf8("com/acme/RecordCpPaddingB");
+        }
+        let u_this = b.add_utf8("com/acme/Person");
+        let u_super = b.add_utf8("java/lang/Record");
+        let u_record = b.add_utf8("Record");
+        let u_comp_name = b.add_utf8("name");
+        let u_comp_desc = b.add_utf8("Ljava/lang/String;");
+        let u_sig_attr = b.add_utf8("Signature");
+        let u_sig_val = b.add_utf8("Ljava/lang/String;");
+        let u_rva = b.add_utf8("RuntimeVisibleAnnotations");
+        let u_ria = b.add_utf8("RuntimeInvisibleAnnotations");
+        let u_rvta = b.add_utf8("RuntimeVisibleTypeAnnotations");
+        let u_rita = b.add_utf8("RuntimeInvisibleTypeAnnotations");
+        let u_anno_type = b.add_utf8("Lcom/acme/Ann;");
+        let u_type_anno_type = b.add_utf8("Lcom/acme/TypeAnn;");
+        let u_key = b.add_utf8("value");
+
+        let mut comp_attrs: Vec<(u16, Vec<u8>)> =
+            vec![(u_sig_attr, u_sig_val.to_be_bytes().to_vec())];
+        if let Some(v) = rva_val {
+            let val_idx = b.add_utf8(v);
+            comp_attrs.push((
+                u_rva,
+                encode_single_string_annotation_attr(u_anno_type, u_key, val_idx),
+            ));
+        }
+        if let Some(v) = ria_val {
+            let val_idx = b.add_utf8(v);
+            comp_attrs.push((
+                u_ria,
+                encode_single_string_annotation_attr(u_anno_type, u_key, val_idx),
+            ));
+        }
+        if let Some(v) = rvta_val {
+            let val_idx = b.add_utf8(v);
+            comp_attrs.push((
+                u_rvta,
+                encode_empty_type_annotation_attr(u_type_anno_type, u_key, val_idx),
+            ));
+        }
+        if let Some(v) = rita_val {
+            let val_idx = b.add_utf8(v);
+            comp_attrs.push((
+                u_rita,
+                encode_empty_type_annotation_attr(u_type_anno_type, u_key, val_idx),
+            ));
+        }
+
+        b.this_class_idx = b.add_class(u_this);
+        b.super_class_idx = b.add_class(u_super);
+        b.access_flags = 0x0031; // public final super
+
+        let mut record_payload = Vec::new();
+        record_payload.extend_from_slice(&1u16.to_be_bytes()); // components_count = 1
+        record_payload.extend_from_slice(&u_comp_name.to_be_bytes());
+        record_payload.extend_from_slice(&u_comp_desc.to_be_bytes());
+        record_payload.extend_from_slice(&(comp_attrs.len() as u16).to_be_bytes());
+        for (attr_name_idx, payload) in comp_attrs {
+            record_payload.extend_from_slice(&attr_name_idx.to_be_bytes());
+            record_payload.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            record_payload.extend_from_slice(&payload);
+        }
+        b.class_attrs.push((u_record, record_payload));
+        b.build()
+    }
+
+    #[test]
+    fn test_record_component_annotations_fingerprinted_and_diffed() {
+        let base_bytes = build_record_class_with_component_annotations(
+            false,
+            Some("v1"),
+            Some("i1"),
+            Some("vt1"),
+            Some("it1"),
+        );
+        let reordered_bytes = build_record_class_with_component_annotations(
+            true,
+            Some("v1"),
+            Some("i1"),
+            Some("vt1"),
+            Some("it1"),
+        );
+        let base_fp = fingerprint_class_bytes(&base_bytes).unwrap();
+        let reordered_fp = fingerprint_class_bytes(&reordered_bytes).unwrap();
+
+        assert_ne!(base_fp.raw_sha256, reordered_fp.raw_sha256);
+        assert_eq!(base_fp.abi_sha256, reordered_fp.abi_sha256);
+        assert!(
+            compare_class_fingerprints("Person.class", "java", &reordered_fp, &base_fp).is_none()
+        );
+
+        let variants = [
+            build_record_class_with_component_annotations(
+                false,
+                Some("v2"),
+                Some("i1"),
+                Some("vt1"),
+                Some("it1"),
+            ),
+            build_record_class_with_component_annotations(
+                false,
+                Some("v1"),
+                Some("i2"),
+                Some("vt1"),
+                Some("it1"),
+            ),
+            build_record_class_with_component_annotations(
+                false,
+                Some("v1"),
+                Some("i1"),
+                Some("vt2"),
+                Some("it1"),
+            ),
+            build_record_class_with_component_annotations(
+                false,
+                Some("v1"),
+                Some("i1"),
+                Some("vt1"),
+                Some("it2"),
+            ),
+            build_record_class_with_component_annotations(
+                false,
+                None,
+                Some("i1"),
+                Some("vt1"),
+                Some("it1"),
+            ),
+        ];
+
+        for variant in variants {
+            let var_fp = fingerprint_class_bytes(&variant).unwrap();
+            assert_ne!(base_fp.abi_sha256, var_fp.abi_sha256);
+            let diff = compare_class_fingerprints("Person.class", "java", &var_fp, &base_fp)
+                .expect("expected AbiMismatch for record component annotation change");
+            assert_eq!(diff.kind, IcDiscrepancyKind::AbiMismatch);
+            assert!(
+                diff.details.iter().any(|d| d.contains("Record components differ")),
+                "{:?}",
+                diff.details
+            );
+        }
     }
 }

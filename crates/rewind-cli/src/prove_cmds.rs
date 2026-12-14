@@ -289,6 +289,24 @@ fn apply_proof_replay_config(rec: &mut RunRecord, proof: &CausalProof) {
             }
         }
     }
+    if let Some(h) = rc
+        .pct_horizon
+        .or(rc.perturbations.calibration.pct_horizon)
+    {
+        rec.perturbations.calibration.pct_horizon = Some(h);
+    }
+    if let Some(s) = rc
+        .first_concurrent_step
+        .or(rc.perturbations.calibration.first_concurrent_step)
+    {
+        rec.perturbations.calibration.first_concurrent_step = Some(s);
+    }
+    if let Some(s) = rc
+        .last_concurrent_step
+        .or(rc.perturbations.calibration.last_concurrent_step)
+    {
+        rec.perturbations.calibration.last_concurrent_step = Some(s);
+    }
 }
 
 fn build_prove_template_req_with_dir(
@@ -1134,6 +1152,7 @@ mod tests {
                 project_dir: ".".to_string(),
                 tasks: vec![":a".into(), ":b".into()],
                 gradle_args: Vec::new(),
+                configuration_cache_enabled: None,
                 pass_order: vec![":a".into(), ":b".into()],
                 fail_order: vec![":b".into(), ":a".into()],
                 swapped_pair: (":a".into(), ":b".into()),
@@ -2257,6 +2276,12 @@ fi
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            sufficiency_pass_twin: None,
+            sufficiency_fail_twin: None,
         };
 
         // a) Empty rec.command adopts proof.replay_config.command verbatim.
@@ -2371,5 +2396,160 @@ fi
             assert_eq!(cmd.cwd, Some(proj_dir));
             assert_eq!(cmd.program, fake_py.to_string_lossy());
         }
+
+        // d) apply_proof_replay_config and build_prove_template_req_with_dir preserve
+        // pct_horizon, conflict_sites, first_concurrent_step, and last_concurrent_step.
+        let mut cal_proof = sample_schedule_proof();
+        let mut rc = make_replay_cfg(Vec::new());
+        rc.pct_horizon = Some(64);
+        rc.conflict_sites = vec!["race.py:12".to_string(), "race.py:21".to_string()];
+        rc.first_concurrent_step = Some(3);
+        rc.last_concurrent_step = Some(48);
+        cal_proof.replay_config = Some(rc);
+
+        let mut rec_cal = make_rec(Vec::new());
+        apply_proof_replay_config(&mut rec_cal, &cal_proof);
+        assert_eq!(rec_cal.perturbations.calibration.pct_horizon, Some(64));
+        assert_eq!(rec_cal.perturbations.calibration.first_concurrent_step, Some(3));
+        assert_eq!(rec_cal.perturbations.calibration.last_concurrent_step, Some(48));
+
+        let synth_cal = cal_proof.synthesize_run_record().unwrap();
+        assert_eq!(synth_cal.perturbations.calibration.pct_horizon, Some(64));
+        assert_eq!(synth_cal.perturbations.calibration.first_concurrent_step, Some(3));
+        assert_eq!(synth_cal.perturbations.calibration.last_concurrent_step, Some(48));
+
+        let tmp_wc = tempfile::tempdir().unwrap();
+        let wc_dir = tmp_wc.path();
+        let wc = rewind_core::schema::WorkerConfig {
+            run_id: rec_cal.run_id.clone(),
+            run_dir: wc_dir.to_string_lossy().into_owned(),
+            mode: "run".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 7,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            fork_from_step: None,
+            parent_schedule_path: None,
+            parent_events_path: None,
+            target: rec_cal.target.clone(),
+            target_kind: "pytest".to_string(),
+            preempt_on: "shared-op".to_string(),
+            debug: false,
+            unmanaged_block_ms: 2000,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            clock_chaos: false,
+            clock_epoch: None,
+            clock_epoch_preset: None,
+            listdir_shuffle: false,
+            hermetic_fs: false,
+            fail_on_unhermetic_fs: false,
+            scrub_env: false,
+            gc_chaos: false,
+            test_order_seed: None,
+            check_state_leak: false,
+            detect_subprocess: false,
+            detect_lock_cycles: false,
+            detect_races: false,
+            check_resource_leaks: false,
+            cancel_chaos: false,
+            seed_entropy: false,
+            spurious_wakeups: false,
+            stale_reads: false,
+            timeout_chaos: false,
+            interrupt_chaos: false,
+            collection_shuffle: false,
+            check_static_mutation: false,
+            detect_port_leaks: false,
+            detect_check_then_act: false,
+            detect_fragile_asserts: false,
+            shuffle_classpath: false,
+            step_cost_ns: None,
+            sleep_jitter_pct: None,
+            fail_on_unmanaged: false,
+            unmanaged_policy: None,
+            executor_descriptors: None,
+            queue_delay_max_ms: None,
+            fault_specs: Vec::new(),
+            sql_row_shuffle: false,
+            detect_fs_case_mismatch: false,
+            check_obstruction_freedom: false,
+            tz_chaos: false,
+            locale_chaos: false,
+            fs_chaos: false,
+            dns_chaos: false,
+            net_record: false,
+            net_replay: false,
+            propagate_children: false,
+            port_isolation: false,
+            port_range_start: None,
+            port_range_end: None,
+            pass_fast: false,
+            first_concurrent_step: Some(5),
+            last_concurrent_step: Some(72),
+            pct_horizon: Some(80),
+            conflict_sites: vec!["race.py:12".to_string(), "race.py:21".to_string()],
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            turbo_prefix_until_step: None,
+            protocol_version: None,
+        };
+        std::fs::write(
+            wc_dir.join(".worker_config.json"),
+            serde_json::to_string_pretty(&wc).unwrap(),
+        )
+        .unwrap();
+        let prove_args = ProveArgs {
+            run_id: Some(rec_cal.run_id.clone()),
+            store: None,
+            mode: ProveModeArg::Auto,
+            max_probes: 16,
+            out: None,
+            json: false,
+            deciding_step: None,
+            verify: None,
+            expected_signature: Vec::new(),
+            signature_file: None,
+            runtime: RuntimeChoice::Auto,
+            jvm: JvmCliExtra::default(),
+            python: ProvePythonArgs {
+                python: None,
+                venv: None,
+                runner: rewindpy_cli::project::RunnerMode::Auto,
+                preempt_on: None,
+            },
+            unmanaged: None,
+            executor_descriptors: None,
+            queue_delay_max_ms: None,
+            fault_spec: Vec::new(),
+            jobs: None,
+            no_warm_pool: false,
+            snapshot: SnapshotCliArgs::default(),
+        };
+        let tmpl_req = build_prove_template_req_with_dir(
+            &prove_args,
+            &rec_cal,
+            Some(wc_dir),
+            "pytest".to_string(),
+            "shared-op".to_string(),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tmpl_req.pct_horizon, Some(80));
+        assert_eq!(tmpl_req.first_concurrent_step, Some(5));
+        assert_eq!(tmpl_req.last_concurrent_step, Some(72));
+        assert_eq!(
+            tmpl_req.conflict_sites,
+            vec!["race.py:12".to_string(), "race.py:21".to_string()]
+        );
     }
 }

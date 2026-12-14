@@ -131,6 +131,8 @@ class RewindDiagnoseWave1Test {
     @Test fun tracerArgumentsOnScheduledForks(@TempDir dir: File) {
         dir.resolve("settings.gradle").writeText("rootProject.name = 'tracer-test'")
         dir.resolve("tracer.jar").createNewFile()
+        val expectedUnitSlug = RewindDiagnosePlugin.sanitizeTaskPathForFile(":unit")
+        val expectedAppSlug = RewindDiagnosePlugin.sanitizeTaskPathForFile(":app")
         dir.resolve("build.gradle").writeText(
             """
             plugins { id 'dev.rewind.diagnose' }
@@ -146,10 +148,11 @@ class RewindDiagnoseWave1Test {
             }
             gradle.taskGraph.whenReady {
                 def key = 'java.nio.file.spi.DefaultFileSystemProvider'
+                def expectedSlugs = [':unit': '$expectedUnitSlug', ':app': '$expectedAppSlug']
                 [tasks.unit, tasks.app].each { fork ->
                     assert fork.systemProperties[key] == 'dev.rewind.gradle.tracer.RewindTaskIoFileSystemProvider'
                     assert fork.systemProperties['rewind.taskIoTaskPath'] == fork.path
-                    assert fork.systemProperties['rewind.taskIoManifest'].endsWith('/task-io/' + fork.name + '.json')
+                    assert fork.systemProperties['rewind.taskIoManifest'].endsWith('/task-io/' + expectedSlugs[fork.path] + '.json')
                     assert fork.jvmArgs.count { it == '-Xbootclasspath/a:' + file('tracer.jar').absolutePath } == 1
                 }
                 assert tasks.custom.systemProperties[key] == 'custom.Provider'

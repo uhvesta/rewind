@@ -2070,6 +2070,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         /** The input class, scanned on the first bridge for the method names it already declares (A1:BC-15). */
         ClassReader sourceReader;
         private Set<String> declaredMethodNames;
+        private Set<String> dollarFieldPureMethods;
         /** While set, {@link #locationBridge} emits nothing (serializable-lambda probe, A1:BC-02). */
         boolean probeOnlyBridges;
         /** JDK owners not substituted anywhere in this class (see {@link #skippedSubstitutions}). */
@@ -2332,7 +2333,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     && !isClinit
                     && descriptorRunCall == null
                     && !isThreadSubclass
-                    && !isLockSubclass) {
+                    && !isLockSubclass
+                    && !hasUserDollarFieldAccess(name, descriptor)) {
                 PURE_METHOD_RAW_COPY_COUNT.incrementAndGet();
                 return mv;
             }
@@ -2353,6 +2355,38 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         trackingMv, outAccess, name, descriptor, signature, exceptions);
             }
             return trackingMv;
+        }
+
+        private boolean hasUserDollarFieldAccess(String methodName, String methodDescriptor) {
+            if (sourceReader == null || classAnalysis == null || methodName == null || methodDescriptor == null) {
+                return false;
+            }
+            if (dollarFieldPureMethods == null) {
+                final Set<String> found = new HashSet<String>();
+                sourceReader.accept(new ClassVisitor(Opcodes.ASM9) {
+                    @Override
+                    public MethodVisitor visitMethod(
+                            int access, final String mName, final String mDesc, String signature, String[] exceptions) {
+                        TwoPassMethodAnalyzer.MethodAnalysis ma = classAnalysis.getMethod(mName, mDesc);
+                        if (ma == null || !ma.pureCopyEligible) {
+                            return null;
+                        }
+                        final String key = mName + mDesc;
+                        return new MethodVisitor(Opcodes.ASM9) {
+                            @Override
+                            public void visitFieldInsn(int opcode, String owner, String fieldName, String desc) {
+                                if (fieldName != null
+                                        && fieldName.startsWith("$")
+                                        && !FieldMetaCache.isKnownCompilerSyntheticField(fieldName)) {
+                                    found.add(key);
+                                }
+                            }
+                        };
+                    }
+                }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+                dollarFieldPureMethods = found;
+            }
+            return dollarFieldPureMethods.contains(methodName + methodDescriptor);
         }
 
         void recordEmittedSurgicalTarget(String targetKey) {
@@ -2688,6 +2722,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             methodEntered = true;
             if (isClinit) {
                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onClinitEnter", "()V", false);
+                emitStaticUndoClinitHook("enterClinit");
             }
             if (isThreadRun) {
                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onThreadBodyEnter", "()V", false);
@@ -2745,6 +2780,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onClinitDone", "(Ljava/lang/String;)V", false);
                 }
                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onClinitExit", "()V", false);
+                emitStaticUndoClinitHook("exitClinit");
             }
         }
 
@@ -2793,6 +2829,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onThreadBodyExit", "()V", false);
                 }
                 if (isClinit) {
+                    emitStaticUndoClinitHook("exitClinit");
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onClinitExit", "()V", false);
                 }
                 mv.visitInsn(Opcodes.ATHROW);
@@ -2802,6 +2839,20 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
             }
             super.visitMaxs(maxStack, maxLocals);
+        }
+
+        private void emitStaticUndoClinitHook(String methodName) {
+            if (!staticUndoLogEnabled || className == null || (classVersion & 0xFFFF) < Opcodes.V1_5) {
+                return;
+            }
+            mv.visitLdcInsn(Type.getObjectType(className));
+            mv.visitMethodInsn(
+                    Opcodes.INVOKESTATIC,
+                    "dev/rewind/rt/RewindStaticUndoLog",
+                    methodName,
+                    "(Ljava/lang/Class;)V",
+                    false
+            );
         }
 
         private void emitDescriptorRunHook(String hookMethodName) {
@@ -3599,6 +3650,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             String desc = h.getDesc();
             if (tag == Opcodes.H_INVOKESTATIC) {
                 if ("java/util/concurrent/locks/LockSupport".equals(owner)) {
+                    if ("getBlocker".equals(name) && "(Ljava/lang/Thread;)Ljava/lang/Object;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "lockSupportGetBlocker", desc, false);
+                    }
                     switch (name + desc) {
                         case "unpark(Ljava/lang/Thread;)V":
                         case "park()V": case "park(Ljava/lang/Object;)V":
@@ -4804,6 +4858,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("unpark".equals(name) && "(Ljava/lang/Thread;)V".equals(descriptor)) {
                     pushFileLine();
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "unpark", "(Ljava/lang/Thread;Ljava/lang/String;I)V", false);
+                    return;
+                }
+                if ("getBlocker".equals(name) && "(Ljava/lang/Thread;)Ljava/lang/Object;".equals(descriptor)) {
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            HOOKS,
+                            "lockSupportGetBlocker",
+                            "(Ljava/lang/Thread;)Ljava/lang/Object;",
+                            false
+                    );
                     return;
                 }
             }

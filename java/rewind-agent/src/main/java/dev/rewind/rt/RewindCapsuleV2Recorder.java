@@ -330,6 +330,7 @@ public final class RewindCapsuleV2Recorder {
         volatile int generation;
         long writeCount;
         volatile long published;
+        final AtomicLong inFlightSeq = new AtomicLong(0L);
         long threadEpoch;
 
         ThreadSyncRing(Thread owner, int generation) {
@@ -552,10 +553,15 @@ public final class RewindCapsuleV2Recorder {
         ThreadSyncRing ring = THREAD_RING.get();
         int gen = GENERATION.get();
         if (ring.generation != gen) {
-            ring.published = 0L;
-            ring.writeCount = 0L;
-            ring.threadEpoch = 0L;
-            ring.generation = gen;
+            ring.inFlightSeq.incrementAndGet();
+            try {
+                ring.published = 0L;
+                ring.writeCount = 0L;
+                ring.threadEpoch = 0L;
+                ring.generation = gen;
+            } finally {
+                ring.inFlightSeq.incrementAndGet();
+            }
         }
 
         int bucket = lockBucket(resourceId);
@@ -588,15 +594,20 @@ public final class RewindCapsuleV2Recorder {
                 return 0L;
         }
 
-        int idx = (int) (ring.writeCount & SYNC_SLOT_MASK);
-        ring.lamportClocks[idx] = next;
-        ring.resourceIds[idx] = resourceId;
-        ring.siteIds[idx] = siteId;
-        ring.opKinds[idx] = opKind.code();
+        ring.inFlightSeq.incrementAndGet();
+        try {
+            int idx = (int) (ring.writeCount & SYNC_SLOT_MASK);
+            ring.lamportClocks[idx] = next;
+            ring.resourceIds[idx] = resourceId;
+            ring.siteIds[idx] = siteId;
+            ring.opKinds[idx] = opKind.code();
 
-        long nextCount = ring.writeCount + 1L;
-        ring.writeCount = nextCount;
-        ring.published = nextCount;
+            long nextCount = ring.writeCount + 1L;
+            ring.writeCount = nextCount;
+            ring.published = nextCount;
+        } finally {
+            ring.inFlightSeq.incrementAndGet();
+        }
         return next;
     }
 
@@ -1022,38 +1033,61 @@ public final class RewindCapsuleV2Recorder {
         return MessageDigest.isEqual(computed, footer);
     }
 
+    private static final int SYNC_SNAPSHOT_MAX_RETRIES = 64;
+
     public static List<SyncRingEntry> snapshotSyncEntries() {
         int curGen = GENERATION.get();
         List<SyncRingEntry> out = new ArrayList<SyncRingEntry>();
         for (ThreadSyncRing ring : ALL_RINGS) {
-            if (ring.generation != curGen) {
-                continue;
-            }
-            long published = ring.published;
-            if (published <= 0L) {
-                continue;
-            }
-            long start = Math.max(0L, published - SYNC_SLOTS_PER_THREAD);
-            List<SyncRingEntry> ringEntries = new ArrayList<SyncRingEntry>((int) (published - start));
-            for (long seq = start; seq < published; seq++) {
-                int idx = (int) (seq & SYNC_SLOT_MASK);
-                SyncOpKind kind = SyncOpKind.fromCode(ring.opKinds[idx]);
-                if (kind == null) {
+            List<SyncRingEntry> committedRingEntries = null;
+            for (int attempt = 0; attempt < SYNC_SNAPSHOT_MAX_RETRIES; attempt++) {
+                long seqBefore = ring.inFlightSeq.get();
+                if ((seqBefore & 1L) != 0L) {
+                    if (attempt >= 8) {
+                        Thread.yield();
+                    }
                     continue;
                 }
-                ringEntries.add(new SyncRingEntry(
-                        ring.threadId,
-                        ring.lamportClocks[idx],
-                        kind,
-                        ring.resourceIds[idx],
-                        ring.siteIds[idx]
-                ));
+                if (ring.generation != curGen) {
+                    committedRingEntries = Collections.emptyList();
+                    break;
+                }
+                long published = ring.published;
+                if (published <= 0L) {
+                    committedRingEntries = Collections.emptyList();
+                    break;
+                }
+                long start = Math.max(0L, published - SYNC_SLOTS_PER_THREAD);
+                List<SyncRingEntry> ringEntries = new ArrayList<SyncRingEntry>((int) (published - start));
+                for (long seq = start; seq < published; seq++) {
+                    int idx = (int) (seq & SYNC_SLOT_MASK);
+                    SyncOpKind kind = SyncOpKind.fromCode(ring.opKinds[idx]);
+                    if (kind == null) {
+                        continue;
+                    }
+                    ringEntries.add(new SyncRingEntry(
+                            ring.threadId,
+                            ring.lamportClocks[idx],
+                            kind,
+                            ring.resourceIds[idx],
+                            ring.siteIds[idx]
+                    ));
+                }
+                long publishedAfter = ring.published;
+                long seqAfter = ring.inFlightSeq.get();
+                if ((seqAfter & 1L) == 0L
+                        && seqAfter == seqBefore
+                        && ring.generation == curGen
+                        && publishedAfter == published) {
+                    committedRingEntries = ringEntries;
+                    break;
+                }
+                if (attempt >= 8) {
+                    Thread.yield();
+                }
             }
-            long publishedAfter = ring.published;
-            if (ring.generation == curGen
-                    && publishedAfter >= published
-                    && publishedAfter - start <= SYNC_SLOTS_PER_THREAD) {
-                out.addAll(ringEntries);
+            if (committedRingEntries != null && !committedRingEntries.isEmpty()) {
+                out.addAll(committedRingEntries);
             }
         }
         Collections.sort(out, new Comparator<SyncRingEntry>() {

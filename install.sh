@@ -76,9 +76,66 @@ cleanup() {
 }
 trap cleanup EXIT
 
+canonical_path() {
+  local target="$1"
+  if [[ -d "$target" ]]; then
+    (cd "$target" 2>/dev/null && pwd -P)
+    return $?
+  fi
+  if command -v realpath >/dev/null 2>&1; then
+    realpath "$target" 2>/dev/null && return 0
+  fi
+  local suffix=""
+  local cur="$target"
+  while [[ ! -d "$cur" ]]; do
+    local parent
+    parent="$(dirname "$cur")"
+    if [[ "$parent" == "$cur" ]]; then
+      break
+    fi
+    suffix="/$(basename "$cur")$suffix"
+    cur="$parent"
+  done
+  if [[ -d "$cur" ]]; then
+    local base
+    base="$(cd "$cur" 2>/dev/null && pwd -P)" || return 1
+    if [[ "$base" == "/" ]]; then
+      printf '/%s\n' "${suffix#/}"
+    else
+      printf '%s%s\n' "$base" "$suffix"
+    fi
+    return 0
+  fi
+  printf '%s\n' "$target"
+}
+
+check_install_paths_safe() {
+  local canon_src canon_home canon_src_py_src canon_dest_py_src
+  canon_src="$(canonical_path "$SRC_DIR")"
+  canon_home="$(canonical_path "$REWIND_HOME")"
+  canon_src_py_src="$(canonical_path "$canon_src/python/src")"
+  canon_dest_py_src="$(canonical_path "$canon_home/python/src")"
+
+  if [[ "$canon_home" == "$canon_src" ]]; then
+    echo "Error: REWIND_HOME ($canon_home) must not equal SRC_DIR ($canon_src)" >&2
+    exit 1
+  fi
+  if [[ "$canon_home" == "$canon_src_py_src" || "$canon_home" == "$canon_src_py_src/"* ]]; then
+    echo "Error: REWIND_HOME ($canon_home) overlaps source directory $canon_src_py_src" >&2
+    exit 1
+  fi
+  if [[ "$canon_dest_py_src" == "$canon_src_py_src" || \
+        "$canon_dest_py_src" == "$canon_src_py_src/"* || \
+        "$canon_src_py_src" == "$canon_dest_py_src/"* || \
+        "$canon_dest_py_src" == "$canon_src" ]]; then
+    echo "Error: $REWIND_HOME/python/src ($canon_dest_py_src) overlaps source directory $canon_src_py_src" >&2
+    exit 1
+  fi
+}
+
 SCRIPT_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
-  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 fi
 
 if [[ -n "${REWIND_SRC_DIR:-}" ]]; then
@@ -86,15 +143,17 @@ if [[ -n "${REWIND_SRC_DIR:-}" ]]; then
     echo "Error: REWIND_SRC_DIR=$REWIND_SRC_DIR is not a Rewind checkout" >&2
     exit 1
   fi
-  SRC_DIR="$(cd "$REWIND_SRC_DIR" && pwd)"
+  SRC_DIR="$(cd "$REWIND_SRC_DIR" && pwd -P)"
 elif [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/Cargo.toml" && -d "$SCRIPT_DIR/crates/rewind-core" ]]; then
   SRC_DIR="$SCRIPT_DIR"
 else
   TMP_DIR="$(mktemp -d)"
   echo "Cloning $REPO_URL..."
   git clone --depth 1 "$REPO_URL" "$TMP_DIR" >/dev/null
-  SRC_DIR="$TMP_DIR"
+  SRC_DIR="$(cd "$TMP_DIR" && pwd -P)"
 fi
+
+check_install_paths_safe
 
 if ! command -v cargo >/dev/null 2>&1; then
   echo "Error: cargo is required (install Rust via https://rustup.rs)" >&2
@@ -102,8 +161,9 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 mkdir -p "$BIN_DIR" "$REWIND_HOME"
-REWIND_HOME="$(cd "$REWIND_HOME" && pwd)"
-BIN_DIR="$(cd "$BIN_DIR" && pwd)"
+REWIND_HOME="$(cd "$REWIND_HOME" && pwd -P)"
+BIN_DIR="$(cd "$BIN_DIR" && pwd -P)"
+check_install_paths_safe
 
 # 1. JVM jars first: the Rust build scripts (crates/rewind-cli/build.rs,
 #    crates/rewindjvm-cli/build.rs) embed whatever jars exist at cargo build time.
@@ -179,6 +239,7 @@ fi
 
 # 4. Python runtime. rewindpy falls back to $REWIND_HOME/python/src when the
 #    target interpreter cannot import rewindpy itself.
+check_install_paths_safe
 rm -rf "$REWIND_HOME/python/src"
 mkdir -p "$REWIND_HOME/python/src"
 cp -R "$SRC_DIR/python/src/rewindpy" "$REWIND_HOME/python/src/rewindpy"

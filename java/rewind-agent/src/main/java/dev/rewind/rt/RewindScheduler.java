@@ -685,6 +685,7 @@ public final class RewindScheduler {
         volatile boolean waitingInScheduler = false;
         volatile boolean yieldedByWatchdog = false;
         volatile boolean schedulerClearedInterrupt = false;
+        volatile Object parkBlocker = null;
         /** Reactor wait key (RewindIoReactor Dir/Listener/SELECTORS_KEY) while virtually blocked in {@link #awaitIoReady}. */
         Object ioWaitKey;
         BooleanSupplier ioReadyPredicate = null;
@@ -792,16 +793,23 @@ public final class RewindScheduler {
             "junit-jupiter-timeout-watcher"
     )));
 
+    static boolean isRewindRuntimeInternalThread(String name) {
+        if (name == null) {
+            return false;
+        }
+        return name.startsWith("rewind-")
+                && !name.startsWith("rewind-pool-")
+                && !name.startsWith("rewind-tpe-")
+                && !"rewind-http-bridge".equals(name)
+                && !"rewind-httpclient-bridge".equals(name);
+    }
+
     static boolean isJvmInternalThread(String name) {
         if (name == null) {
             return false;
         }
         return INTERNAL_THREAD_NAMES.contains(name)
-                || (name.startsWith("rewind-")
-                        && !name.startsWith("rewind-pool-")
-                        && !name.startsWith("rewind-tpe-")
-                        && !"rewind-http-bridge".equals(name)
-                        && !"rewind-httpclient-bridge".equals(name))
+                || isRewindRuntimeInternalThread(name)
                 || "process reaper".equals(name)
                 || name.startsWith("process reaper")
                 || name.startsWith("ByteBuddy")
@@ -859,10 +867,16 @@ public final class RewindScheduler {
         if (t == null) {
             return false;
         }
+        if (t instanceof RewindThread) {
+            if (((RewindThread) t).isInternalJvmBypass()) {
+                return true;
+            }
+            return isRewindRuntimeInternalThread(t.getName());
+        }
         if (isJvmInternalThread(t.getName())) {
             return true;
         }
-        if (t.isDaemon() && !(t instanceof RewindThread)) {
+        if (t.isDaemon()) {
             if (isLoggingHousekeepingThreadName(t.getName())) {
                 return true;
             }
@@ -6505,11 +6519,6 @@ public final class RewindScheduler {
                 consumeInterruptHbLocked(me);
                 throw new InterruptedException();
             }
-            if (timed && timeoutNs <= 0L) {
-                me.tinyPollCount = 0;
-                yieldPointLocked(me, EventKind.STEP, "cond.await.expired", loc, vc.id, "", ScheduleCodec.KIND_YIELD);
-                return false;
-            }
             VirtualLock lock = vc.lock;
             int savedHold = lock.holdCount;
             awaitLock = lock;
@@ -6527,6 +6536,15 @@ public final class RewindScheduler {
             List<ThreadState> wokenOnAwait = wakeLockWaitersLocked(lock);
             if (!wokenOnAwait.isEmpty()) {
                 recordWakeupTargetsLocked(wokenOnAwait);
+                pendingWakeupHandoff = true;
+            }
+
+            if (timed && timeoutNs <= 0L) {
+                me.spuriousWakeupDeadlineNs = 0L;
+                me.tinyPollCount = 0;
+                yieldPointLocked(me, EventKind.STEP, "cond.await.expired", loc, vc.id, "", ScheduleCodec.KIND_YIELD, true);
+                reacquireLockAfterAwaitLocked(lock, me, savedHold, loc);
+                return false;
             }
 
             long scaledTimeoutNs = (timed && timeoutNs > 0L) ? scaleDurationNsForSite(timeoutNs, loc) : timeoutNs;
@@ -6637,18 +6655,44 @@ public final class RewindScheduler {
         }
         schedLock.lock();
         try {
-            ThreadState me = requireManagedThreadLocked();
-            if (me == null) return;
-            checkAbortedLocked();
-
+            if (!active || finished) {
+                actualStart.run();
+                return;
+            }
             if (child.getState() != Thread.State.NEW || threadMap.containsKey(child)) {
                 throw new IllegalThreadStateException();
             }
 
-            if (isJvmInternalThread(child.getName()) || child.isInternalJvmBypass()) {
+            if (child.isInternalJvmBypass() || isRewindRuntimeInternalThread(child.getName())) {
                 actualStart.run();
                 return;
             }
+
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) {
+                Thread curr = Thread.currentThread();
+                boolean callerIsInternal = isJvmInternalThreadObj(curr)
+                        || (curr instanceof RewindThread && ((RewindThread) curr).isInternalJvmBypass())
+                        || (httpBridgeUsed && isBridgedHttpThread(curr.getName()));
+                if (!callerIsInternal && !aborted && !finished) {
+                    recordUnmanagedThreadLocked(curr.getName());
+                    partiallyControlled = true;
+                    replayable = false;
+                    if (getEffectiveUnmanagedPolicy() == UnmanagedThreadPolicy.FAIL) {
+                        FailureInfo info = new FailureInfo();
+                        info.kind = "unmanaged_thread";
+                        info.message = "unmanaged thread started RewindThread: " + curr.getName();
+                        info.step = step;
+                        info.thread = curr.getName();
+                        emitEventLocked(step, curr.getName(), EventKind.UNMANAGED, "thread", "", "", info.message);
+                        abortLocked("unmanaged_error", info);
+                        throw new RewindAbortError("unmanaged_thread", info.message);
+                    }
+                }
+                actualStart.run();
+                return;
+            }
+            checkAbortedLocked();
 
             FAST_SINGLE_THREAD = null;
             int tid = nextThreadId++;
@@ -7704,9 +7748,33 @@ public final class RewindScheduler {
         }
     }
 
+    public Object getManagedParkBlockerOrSentinel(Thread t, Object unmanagedSentinel) {
+        if (t == null || !active) {
+            return unmanagedSentinel;
+        }
+        schedLock.lock();
+        try {
+            if (!active || aborted || finished) {
+                return unmanagedSentinel;
+            }
+            ThreadState st = threadMap.get(t);
+            if (st == null || st.exited) {
+                return unmanagedSentinel;
+            }
+            return st.parkBlocker;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
     public void park(long timeoutNs, boolean isDeadlineMs, String loc) {
+        park(null, timeoutNs, isDeadlineMs, loc);
+    }
+
+    public void park(Object blocker, long timeoutNs, boolean isDeadlineMs, String loc) {
         if (!active) return;
         boolean fallbackRealPark = false;
+        ThreadState parkedState = null;
         schedLock.lock();
         try {
             ThreadState me = requireManagedThreadLocked();
@@ -7714,6 +7782,8 @@ public final class RewindScheduler {
                 fallbackRealPark = !aborted && !finished;
             } else {
                 checkAbortedLocked();
+                parkedState = me;
+                me.parkBlocker = blocker;
                 if (Thread.currentThread().isInterrupted() || me.schedulerClearedInterrupt) {
                     if (me.unparkPermit) {
                         me.unparkPermit = false;
@@ -7823,15 +7893,30 @@ public final class RewindScheduler {
                 }
             }
         } finally {
+            if (parkedState != null) {
+                parkedState.parkBlocker = null;
+            }
             schedLock.unlock();
         }
         if (fallbackRealPark) {
             if (isDeadlineMs) {
-                java.util.concurrent.locks.LockSupport.parkUntil(timeoutNs);
+                if (blocker != null) {
+                    java.util.concurrent.locks.LockSupport.parkUntil(blocker, timeoutNs);
+                } else {
+                    java.util.concurrent.locks.LockSupport.parkUntil(timeoutNs);
+                }
             } else if (timeoutNs > 0L) {
-                java.util.concurrent.locks.LockSupport.parkNanos(timeoutNs);
+                if (blocker != null) {
+                    java.util.concurrent.locks.LockSupport.parkNanos(blocker, timeoutNs);
+                } else {
+                    java.util.concurrent.locks.LockSupport.parkNanos(timeoutNs);
+                }
             } else if (timeoutNs < 0L) {
-                java.util.concurrent.locks.LockSupport.park();
+                if (blocker != null) {
+                    java.util.concurrent.locks.LockSupport.park(blocker);
+                } else {
+                    java.util.concurrent.locks.LockSupport.park();
+                }
             }
         }
     }

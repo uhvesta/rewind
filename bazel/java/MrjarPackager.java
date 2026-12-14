@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
@@ -28,8 +29,8 @@ import java.util.zip.ZipOutputStream;
  * Deterministic multi-release JAR (MRJAR) packager and ASM bytecode relocator for Bazel.
  */
 public final class MrjarPackager {
-    // Fixed DOS epoch timestamp (1980-01-01 00:00:00 UTC) for bit-reproducible JARs.
-    private static final long FIXED_ZIP_TIME_MS = 315532800000L;
+    // Fixed local DOS timestamp (1980-01-02 00:00:00) for timezone-independent, bit-reproducible JARs.
+    private static final LocalDateTime FIXED_ZIP_LOCAL_TIME = LocalDateTime.of(1980, 1, 2, 0, 0, 0);
 
     public static void main(String[] args) throws Exception {
         Path output = null;
@@ -235,7 +236,7 @@ public final class MrjarPackager {
 
     private static void writeEntry(ZipOutputStream zos, String name, byte[] bytes) throws IOException {
         ZipEntry ze = new ZipEntry(name);
-        ze.setTime(FIXED_ZIP_TIME_MS);
+        ze.setTimeLocal(FIXED_ZIP_LOCAL_TIME);
         zos.putNextEntry(ze);
         zos.write(bytes);
         zos.closeEntry();

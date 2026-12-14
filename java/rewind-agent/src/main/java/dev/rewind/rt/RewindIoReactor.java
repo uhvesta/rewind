@@ -1626,8 +1626,49 @@ public final class RewindIoReactor {
     public static long readChannel(
             SocketChannel ch, ByteBuffer[] dsts, int offset, int length, String loc) throws IOException {
         if (!ch.isBlocking()) {
-            long n = ch.read(dsts, offset, length);
+            if (dsts == null || offset < 0 || length < 0 || offset > dsts.length - length) {
+                return ch.read(dsts, offset, length);
+            }
+            long totalRemaining = 0L;
+            for (int i = offset; i < offset + length; i++) {
+                if (dsts[i] == null) {
+                    return ch.read(dsts, offset, length);
+                }
+                totalRemaining += dsts[i].remaining();
+            }
             RewindScheduler sched = activeScheduler();
+            int[] oldLimits = null;
+            if (totalRemaining > 1L && sched != null && sched.isTcpPartialReadEnabled()) {
+                int boundedTotal = (int) Math.min(totalRemaining, Integer.MAX_VALUE);
+                int cap = Math.max(1, Math.min(boundedTotal, sched.choosePartialReadCap(boundedTotal, loc)));
+                if (cap < totalRemaining) {
+                    oldLimits = new int[length];
+                    int budget = cap;
+                    for (int i = 0; i < length; i++) {
+                        ByteBuffer buf = dsts[offset + i];
+                        oldLimits[i] = buf.limit();
+                        int rem = buf.remaining();
+                        if (budget <= 0) {
+                            buf.limit(buf.position());
+                        } else if (rem > budget) {
+                            buf.limit(buf.position() + budget);
+                            budget = 0;
+                        } else {
+                            budget -= rem;
+                        }
+                    }
+                }
+            }
+            long n;
+            try {
+                n = ch.read(dsts, offset, length);
+            } finally {
+                if (oldLimits != null) {
+                    for (int i = 0; i < length; i++) {
+                        dsts[offset + i].limit(oldLimits[i]);
+                    }
+                }
+            }
             if (sched != null) {
                 Session s = sessionFor(sched);
                 Endpoint ep = s.endpointByChannel(ch);

@@ -22,6 +22,7 @@ def rewind_java_test(
         debug = False,
         junit = False,
         jvm_args = [],
+        no_cache = None,
         **kwargs):
     """Deterministic JVM concurrency test driven by rewindjvm."""
     lib_name = name + "_lib"
@@ -141,6 +142,7 @@ def rewind_py_test(
         runner = "auto",
         preempt_on = "line",
         debug = False,
+        no_cache = None,
         **kwargs):
     """Deterministic Python concurrency test driven by rewindpy."""
     lib_name = name + "_lib"

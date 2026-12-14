@@ -1,12 +1,16 @@
 package dev.rewind.gradle
 
+import org.gradle.api.GradleException
 import org.gradle.testkit.runner.GradleRunner
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.nio.file.Files
 
 class RewindStateMatrixAndCleanupOrchestratorTest {
 
@@ -276,5 +280,303 @@ class RewindStateMatrixAndCleanupOrchestratorTest {
         assertEquals("rewind-incremental-cleanup/v1", RewindJson.asString(syncReport["schemaVersion"]))
         assertEquals("clean", RewindJson.asString(syncReport["status"]), syncReportFile.readText())
         assertEquals(0, RewindJson.asArray(syncReport["findings"]).size, syncReportFile.readText())
+    }
+
+    // -------------------------------------------------------------------------
+    // RW-01: Candidate path validation & mutation failure propagation
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `selectCandidateInputs and applyMutation validate workspace containment and propagate failures`(@TempDir tempDir: File) {
+        val rootDir = File(tempDir, "root").apply { mkdirs() }
+        val workspace = File(tempDir, "workspace").apply { mkdirs() }
+        val outsideFile = File(tempDir, "outside.txt").apply { writeText("secret\n") }
+        val validFile = File(workspace, "src/data/a.txt").apply {
+            parentFile.mkdirs()
+            writeText("alpha\n")
+        }
+        File(rootDir, "src/data/a.txt").apply {
+            parentFile.mkdirs()
+            writeText("alpha\n")
+        }
+        val symlinkInside = File(workspace, "src/data/escape.txt").toPath()
+        Files.createSymbolicLink(symlinkInside, outsideFile.toPath())
+
+        // 1. Explicit inputs with traversal / root prefixes / outside symlinks are rejected
+        for (bad in listOf("../outside.txt", "src/../../outside.txt", "/etc/passwd", "\\outside.txt", "C:/outside.txt", "src/data/escape.txt")) {
+            assertThrows(GradleException::class.java) {
+                RewindCheckIncrementalCleanupTask.selectCandidateInputs(
+                    rootDir = rootDir,
+                    baselineDir = workspace,
+                    explicitInput = bad,
+                    manifest = emptyList(),
+                    maxInputs = 5
+                )
+            }
+        }
+
+        // Valid relative path with '.' normalizes cleanly
+        assertEquals(
+            listOf("src/data/a.txt"),
+            RewindCheckIncrementalCleanupTask.selectCandidateInputs(
+                rootDir = rootDir,
+                baselineDir = workspace,
+                explicitInput = "src/./data/a.txt",
+                manifest = emptyList(),
+                maxInputs = 5
+            )
+        )
+
+        // 2. Manifest-derived inputs with '..' or root prefixes are ignored while valid ones stay
+        val manifest = listOf(
+            RewindHermeticityAuditor.TaskIoManifestEntry(
+                taskPath = ":compile",
+                didWork = true,
+                skipped = false,
+                isTestTask = false,
+                hasActions = true,
+                inputProperties = emptyMap(),
+                inputFiles = linkedMapOf(
+                    "../outside.txt" to "h1",
+                    "/outside.txt" to "h2",
+                    "src/../../outside.txt" to "h3",
+                    "src/data/escape.txt" to "h4",
+                    "src/data/a.txt" to "h5"
+                ),
+                outputFiles = emptyMap()
+            )
+        )
+        assertEquals(
+            listOf("src/data/a.txt"),
+            RewindCheckIncrementalCleanupTask.selectCandidateInputs(
+                rootDir = rootDir,
+                baselineDir = workspace,
+                explicitInput = null,
+                manifest = manifest,
+                maxInputs = 5
+            )
+        )
+        assertTrue(outsideFile.isFile, "Outside file must remain untouched")
+
+        // 3. applyMutation validates path containment before delete/rename
+        for (bad in listOf("../outside.txt", "src/../../outside.txt", "/etc/passwd", "src/data/escape.txt")) {
+            assertThrows(GradleException::class.java) {
+                RewindCheckIncrementalCleanupTask.applyMutation(workspace, bad, "delete")
+            }
+            assertThrows(GradleException::class.java) {
+                RewindCheckIncrementalCleanupTask.applyMutation(workspace, bad, "rename")
+            }
+        }
+        assertTrue(outsideFile.isFile, "Outside file must never be mutated")
+
+        // 4. applyMutation propagates failed delete() (non-empty directory cannot be deleted via File.delete())
+        val nonEmptyDirRel = "src/nonempty"
+        File(workspace, "$nonEmptyDirRel/child.txt").apply {
+            parentFile.mkdirs()
+            writeText("keep\n")
+        }
+        assertThrows(GradleException::class.java) {
+            RewindCheckIncrementalCleanupTask.applyMutation(workspace, nonEmptyDirRel, "delete")
+        }
+
+        // 5. applyMutation propagates failed renameTo() when destination is a non-empty directory
+        val collisionRenamed = File(workspace, "src/data/a.txt.renamed/nested.txt").apply {
+            parentFile.mkdirs()
+            writeText("blocker\n")
+        }
+        assertTrue(collisionRenamed.isFile)
+        assertThrows(GradleException::class.java) {
+            RewindCheckIncrementalCleanupTask.applyMutation(workspace, "src/data/a.txt", "rename")
+        }
+        assertTrue(validFile.isFile)
+    }
+
+    // -------------------------------------------------------------------------
+    // RW-09: Custom projectBuildDirs & inconclusive explicit outputFiles
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `rewindStateMatrix and rewindCheckIncrementalCleanup handle custom layout buildDirectory and inconclusive outputFiles`(
+        @TempDir tempDir: File
+    ) {
+        val (initScriptFile, pluginJar) = RewindBuildOrchestratorsTestSupport.prepareInitAndPluginJar(tempDir)
+
+        // 1. Custom buildDirectory in RewindMatrixAndCleanupSupport
+        val customWs = File(tempDir, "custom-ws").apply { mkdirs() }
+        val customOut = File(customWs, "custom-out").apply { mkdirs() }
+        val subTarget = File(customWs, "sub/target").apply { mkdirs() }
+        File(customOut, "libs/app.jar").apply { parentFile.mkdirs(); writeText("jar1") }
+        File(subTarget, "classes/Main.class").apply { parentFile.mkdirs(); writeText("cls1") }
+        File(customOut, "reports/rewind/ignore.json").apply { parentFile.mkdirs(); writeText("{}") }
+        File(customWs, "src/main/Keep.java").apply { parentFile.mkdirs(); writeText("class Keep {}") }
+
+        val relDirs = RewindMatrixAndCleanupSupport.toWorkspaceRelativeBuildDirs(
+            customWs,
+            listOf(customOut, subTarget)
+        )
+        assertEquals(listOf("custom-out", "sub/target"), relDirs)
+
+        val hashed = RewindMatrixAndCleanupSupport.hashBuildOutputs(
+            rootDir = customWs,
+            explicitPatterns = emptyList(),
+            relativeBuildDirs = relDirs
+        )
+        assertEquals(
+            setOf("custom-out/libs/app.jar", "sub/target/classes/Main.class"),
+            hashed.keys
+        )
+
+        val snap = File(tempDir, "custom-snap")
+        RewindMatrixAndCleanupSupport.snapshotBuildOutputs(
+            projectDir = customWs,
+            destSnapDir = snap,
+            relativeBuildDirs = relDirs
+        )
+        assertTrue(File(snap, "custom-out/libs/app.jar").isFile)
+        assertTrue(File(snap, "sub/target/classes/Main.class").isFile)
+        assertFalse(File(snap, "custom-out/reports/rewind/ignore.json").exists())
+
+        RewindMatrixAndCleanupSupport.deleteBuildDirectories(
+            rootDir = customWs,
+            relativeBuildDirs = relDirs,
+            includeConventionBuildDirs = true
+        )
+        assertFalse(customOut.exists())
+        assertFalse(subTarget.exists())
+        assertTrue(File(customWs, "src/main/Keep.java").isFile)
+
+        // 2. End-to-end rewindStateMatrix with custom layout.buildDirectory ("custom-out") & no clean task
+        val matrixDir = File(tempDir, "custom-matrix").apply { mkdirs() }
+        File(matrixDir, "settings.gradle.kts").writeText("rootProject.name = \"custom-matrix\"\n")
+        File(matrixDir, "build.gradle.kts").writeText(
+            """
+            layout.buildDirectory.set(layout.projectDirectory.dir("custom-out"))
+
+            val gen by tasks.registering {
+                val outFile = layout.buildDirectory.file("generated/out.txt")
+                outputs.file(outFile)
+                doLast {
+                    val f = outFile.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText("deterministic\n")
+                }
+            }
+            """.trimIndent()
+        )
+
+        val matrixResult = GradleRunner.create()
+            .withProjectDir(matrixDir)
+            .withArguments(
+                "rewindStateMatrix",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.buildTasks=gen",
+                "-Prewind.outputFiles=custom-out/generated/*.txt",
+                "--max-workers=2",
+                "-Dorg.gradle.daemon=false"
+            )
+            .build()
+
+        val matrixReportFile = File(matrixDir, "custom-out/reports/rewind/state-matrix.json")
+        assertTrue(matrixReportFile.isFile, "Expected custom-out state-matrix.json:\n${matrixResult.output}")
+        val matrixReport = RewindJson.asObject(RewindJson.parse(matrixReportFile.readText()))
+        assertEquals("clean", RewindJson.asString(matrixReport["status"]), matrixReportFile.readText())
+        val variants = RewindJson.asArray(matrixReport["outputVariants"]).map { RewindJson.asObject(it) }
+        assertEquals(1, variants.size)
+        val hashedFiles = RewindJson.asObject(variants[0]["files"])
+        assertTrue(
+            hashedFiles.containsKey("custom-out/generated/out.txt"),
+            "Expected custom-out/generated/out.txt in hashed outputs: $hashedFiles"
+        )
+
+        // 3. Explicit outputFiles matching zero files reports inconclusive (never clean)
+        val inconclusiveResult = GradleRunner.create()
+            .withProjectDir(matrixDir)
+            .withArguments(
+                "rewindStateMatrix",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.buildTasks=gen",
+                "-Prewind.outputFiles=custom-out/does-not-exist/*.jar",
+                "--max-workers=2",
+                "-Dorg.gradle.daemon=false"
+            )
+            .build()
+        val inconclusiveReport = RewindJson.asObject(RewindJson.parse(matrixReportFile.readText()))
+        assertEquals(
+            "inconclusive",
+            RewindJson.asString(inconclusiveReport["status"]),
+            "Expected inconclusive status when explicit outputFiles matched 0 files:\n${inconclusiveResult.output}\n${matrixReportFile.readText()}"
+        )
+
+        // 4. End-to-end rewindCheckIncrementalCleanup detects stale outputs under custom-out
+        val incCustomDir = File(tempDir, "custom-inc").apply { mkdirs() }
+        File(incCustomDir, "settings.gradle.kts").writeText("rootProject.name = \"custom-inc\"\n")
+        File(incCustomDir, "build.gradle.kts").writeText(
+            """
+            import org.gradle.api.DefaultTask
+            import org.gradle.api.file.DirectoryProperty
+            import org.gradle.api.file.FileType
+            import org.gradle.api.tasks.InputDirectory
+            import org.gradle.api.tasks.OutputDirectory
+            import org.gradle.api.tasks.TaskAction
+            import org.gradle.work.ChangeType
+            import org.gradle.work.Incremental
+            import org.gradle.work.InputChanges
+
+            layout.buildDirectory.set(layout.projectDirectory.dir("custom-out"))
+
+            abstract class BuggyCustomOutTask : DefaultTask() {
+                @get:Incremental
+                @get:InputDirectory
+                abstract val srcDir: DirectoryProperty
+
+                @get:OutputDirectory
+                abstract val outDir: DirectoryProperty
+
+                @TaskAction
+                fun copyFiles(inputChanges: InputChanges) {
+                    val destRoot = outDir.get().asFile
+                    destRoot.mkdirs()
+                    inputChanges.getFileChanges(srcDir).forEach { change ->
+                        if (change.fileType == FileType.FILE && change.changeType != ChangeType.REMOVED) {
+                            change.file.copyTo(java.io.File(destRoot, change.file.name), overwrite = true)
+                        }
+                    }
+                }
+            }
+
+            tasks.register<BuggyCustomOutTask>("copyData") {
+                srcDir.set(layout.projectDirectory.dir("src/data"))
+                outDir.set(layout.buildDirectory.dir("copied"))
+            }
+            """.trimIndent()
+        )
+        File(incCustomDir, "src/data/a.txt").apply { parentFile.mkdirs(); writeText("alpha\n") }
+        File(incCustomDir, "src/data/b.txt").apply { parentFile.mkdirs(); writeText("beta\n") }
+
+        GradleRunner.create()
+            .withProjectDir(incCustomDir)
+            .withArguments(
+                "rewindCheckIncrementalCleanup",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.buildTasks=copyData",
+                "-Prewind.inputFile=src/data/a.txt",
+                "-Prewind.mutation=delete",
+                "--max-workers=2",
+                "-Dorg.gradle.daemon=false"
+            )
+            .buildAndFail()
+
+        val incReportFile = File(incCustomDir, "custom-out/reports/rewind/incremental-cleanup.json")
+        assertTrue(incReportFile.isFile)
+        val incReport = RewindJson.asObject(RewindJson.parse(incReportFile.readText()))
+        assertEquals("missing_incremental_cleanup", RewindJson.asString(incReport["status"]), incReportFile.readText())
+        val incFindings = RewindJson.asArray(incReport["findings"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            incFindings.any { RewindJson.asString(it["artifactPath"]) == "custom-out/copied/a.txt" },
+            "Expected stale finding inside custom-out/copied/a.txt: ${incReportFile.readText()}"
+        )
     }
 }

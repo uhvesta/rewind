@@ -910,8 +910,11 @@ class RewindBuildOrchestratorsTest {
             tracerFile
         )
         assertTrue(
-            File(projectDir, "build/reports/rewind/task-io/test.json").isFile,
-            "Expected task-io/test.json after clean test"
+            File(
+                projectDir,
+                "build/reports/rewind/task-io/${RewindPlugin.sanitizeTaskPathForFile(":test")}.json"
+            ).isFile,
+            "Expected injective task-io manifest for :test after clean test"
         )
 
         // When .gradle/rewind is not writable, fallback to java.io.tmpdir/rewind-jars succeeds cleanly.

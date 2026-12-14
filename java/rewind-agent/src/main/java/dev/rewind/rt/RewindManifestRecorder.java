@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -37,6 +38,27 @@ public final class RewindManifestRecorder {
 
     private static final String ENV_DECLARED_TEST_INPUTS = "REWIND_DECLARED_TEST_INPUTS";
     private static final String PROP_DECLARED_TEST_INPUTS = "rewind.declaredTestInputs";
+    private static final String ENV_PLAINTEXT_MANIFEST = "REWIND_MANIFEST_PLAINTEXT";
+    private static final String PROP_PLAINTEXT_ENV = "rewind.manifest.plaintextEnv";
+    private static final Set<String> SAFE_PLAINTEXT_KEYS = Collections.unmodifiableSet(new java.util.HashSet<>(
+            java.util.Arrays.asList(
+                    "TZ",
+                    "LANG",
+                    "LC_ALL",
+                    "LC_CTYPE",
+                    "JAVA_HOME",
+                    "os.name",
+                    "os.arch",
+                    "os.version",
+                    "java.version",
+                    "java.vendor",
+                    "file.encoding",
+                    "line.separator",
+                    "path.separator",
+                    "user.timezone",
+                    "user.language",
+                    "user.country"
+            )));
     private static final Pattern SPLIT_PATTERN =
             Pattern.compile(Pattern.quote(File.pathSeparator) + "|,|\\r?\\n");
     private static final int MAX_STACK_FRAMES = 16;
@@ -158,8 +180,9 @@ public final class RewindManifestRecorder {
         if (key == null) {
             return;
         }
+        String stored = redactManifestValue(key, value);
         synchronized (lock) {
-            envRead.put(key, value);
+            envRead.put(key, stored);
         }
     }
 
@@ -167,8 +190,46 @@ public final class RewindManifestRecorder {
         if (key == null) {
             return;
         }
+        String stored = redactManifestValue(key, value);
         synchronized (lock) {
-            sysPropsRead.put(key, value);
+            sysPropsRead.put(key, stored);
+        }
+    }
+
+    private static String redactManifestValue(String key, String value) {
+        if (value == null) {
+            return null;
+        }
+        if (isPlaintextEnvEnabled() || SAFE_PLAINTEXT_KEYS.contains(key)) {
+            return value;
+        }
+        return sha256Prefixed(value);
+    }
+
+    private static boolean isPlaintextEnvEnabled() {
+        String prop = System.getProperty(PROP_PLAINTEXT_ENV);
+        if (prop != null) {
+            String trimmed = prop.trim();
+            if ("true".equalsIgnoreCase(trimmed) || "1".equals(trimmed)) {
+                return true;
+            }
+        }
+        String env = System.getenv(ENV_PLAINTEXT_MANIFEST);
+        if (env != null) {
+            String trimmed = env.trim();
+            if ("1".equals(trimmed) || "true".equalsIgnoreCase(trimmed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String sha256Prefixed(String value) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return "sha256:" + EventLog.toLowerHex(md.digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
         }
     }
 

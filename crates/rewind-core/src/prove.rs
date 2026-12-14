@@ -3,9 +3,9 @@
 //! proof re-verification (`verify_proof`).
 
 use crate::bisect_tasks::{
-    bisect_task_order_with_eval, execute_gradle_task_order,
-    execute_gradle_task_order_with_snapshot_control, find_single_adjacent_swap, BisectTasksConfig,
-    TaskOrderEval,
+    bisect_task_order_with_eval, build_failure_identity_matches, execute_gradle_task_order_with_cc,
+    execute_gradle_task_order_with_snapshot_control, execute_gradle_with_task_control_options,
+    find_single_adjacent_swap, BisectTasksConfig, TaskOrderEval,
 };
 use crate::build_snapshot::{
     evaluate_task_order_with_snapshot_cache, AcceleratedEvalRequest, BuildPrefixSnapshotCache,
@@ -582,6 +582,8 @@ pub struct FactorIntervention {
 pub struct BuildCausalEvidence {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gradle_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration_cache_enabled: Option<bool>,
     pub project_dir: String,
     pub tasks: Vec<String>,
     pub pass_order: Vec<String>,
@@ -633,6 +635,18 @@ pub struct ProofReplayConfig {
     pub fault_inject: Vec<String>,
     #[serde(default)]
     pub perturbations: PerturbationConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pct_horizon: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_sites: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_concurrent_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_concurrent_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sufficiency_pass_twin: Option<TwinRunSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sufficiency_fail_twin: Option<TwinRunSummary>,
 }
 
 impl ProofReplayConfig {
@@ -659,6 +673,18 @@ impl ProofReplayConfig {
             fail_on_external_io: req.fail_on_external_io,
             fault_inject: req.fault_inject.clone(),
             perturbations: req.perturbations.clone(),
+            pct_horizon: req
+                .pct_horizon
+                .or_else(|| rec.and_then(|r| r.perturbations.calibration.pct_horizon)),
+            conflict_sites: req.conflict_sites.clone(),
+            first_concurrent_step: req
+                .first_concurrent_step
+                .or_else(|| rec.and_then(|r| r.perturbations.calibration.first_concurrent_step)),
+            last_concurrent_step: req
+                .last_concurrent_step
+                .or_else(|| rec.and_then(|r| r.perturbations.calibration.last_concurrent_step)),
+            sufficiency_pass_twin: None,
+            sufficiency_fail_twin: None,
         }
     }
 
@@ -702,10 +728,16 @@ impl ProofReplayConfig {
                 self.locale.clone()
             },
             perturbations: self.perturbations.clone(),
-            pct_horizon: None,
-            conflict_sites: Vec::new(),
-            first_concurrent_step: None,
-            last_concurrent_step: None,
+            pct_horizon: self
+                .pct_horizon
+                .or(self.perturbations.calibration.pct_horizon),
+            conflict_sites: self.conflict_sites.clone(),
+            first_concurrent_step: self
+                .first_concurrent_step
+                .or(self.perturbations.calibration.first_concurrent_step),
+            last_concurrent_step: self
+                .last_concurrent_step
+                .or(self.perturbations.calibration.last_concurrent_step),
             pass_fast: false,
             no_cache: true,
             wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
@@ -880,7 +912,29 @@ impl CausalProof {
             perturbation_kind: None,
             signature_matched: None,
             matched_signature: None,
-            perturbations: rc.perturbations.clone(),
+            perturbations: {
+                let mut p = rc.perturbations.clone();
+                if let Some(h) = rc.pct_horizon {
+                    p.calibration.pct_horizon = Some(h);
+                }
+                if let Some(s) = rc.first_concurrent_step {
+                    p.calibration.first_concurrent_step = Some(s);
+                }
+                if let Some(s) = rc.last_concurrent_step {
+                    p.calibration.last_concurrent_step = Some(s);
+                }
+                if !rc.conflict_sites.is_empty() && p.calibration.conflict_site_count == 0 {
+                    let cal_from_sites = crate::schema::RunCalibration::from_parts(
+                        p.calibration.pct_horizon,
+                        &rc.conflict_sites,
+                        p.calibration.first_concurrent_step,
+                        p.calibration.last_concurrent_step,
+                    );
+                    p.calibration.conflict_site_count = cal_from_sites.conflict_site_count;
+                    p.calibration.conflict_sites_digest = cal_from_sites.conflict_sites_digest;
+                }
+                p
+            },
         })
     }
 
@@ -899,6 +953,30 @@ impl CausalProof {
             self.signature_matched = expected_signature_matches_run(expected_signature, r);
         }
         self
+    }
+}
+
+fn apply_replay_calibration_to_request(req: &mut RunRequest, rc: Option<&ProofReplayConfig>) {
+    let Some(rc) = rc else {
+        return;
+    };
+    if req.pct_horizon.is_none() {
+        req.pct_horizon = rc
+            .pct_horizon
+            .or(rc.perturbations.calibration.pct_horizon);
+    }
+    if req.conflict_sites.is_empty() && !rc.conflict_sites.is_empty() {
+        req.conflict_sites = rc.conflict_sites.clone();
+    }
+    if req.first_concurrent_step.is_none() {
+        req.first_concurrent_step = rc
+            .first_concurrent_step
+            .or(rc.perturbations.calibration.first_concurrent_step);
+    }
+    if req.last_concurrent_step.is_none() {
+        req.last_concurrent_step = rc
+            .last_concurrent_step
+            .or(rc.perturbations.calibration.last_concurrent_step);
     }
 }
 
@@ -1268,9 +1346,51 @@ fn effective_fail_record(rec: &RunRecord, cfg: &ProveConfig) -> RunRecord {
     out
 }
 
+fn read_worker_config_for_dir(run_dir: Option<&Path>) -> Option<crate::schema::WorkerConfig> {
+    let dir = run_dir?;
+    let raw = fs::read_to_string(dir.join(".worker_config.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
 fn build_request_from_record(rec: &RunRecord, cfg: &ProveConfig) -> RunRequest {
+    build_request_from_record_with_dir(rec, cfg, None)
+}
+
+fn build_request_from_record_with_dir(
+    rec: &RunRecord,
+    cfg: &ProveConfig,
+    run_dir: Option<&Path>,
+) -> RunRequest {
     let tmpl = cfg.template_req.as_ref();
     let effective_rec = effective_fail_record(rec, cfg);
+    let wc = read_worker_config_for_dir(run_dir);
+    let cal = &effective_rec.perturbations.calibration;
+    let pct_horizon = tmpl
+        .and_then(|t| t.pct_horizon)
+        .or_else(|| wc.as_ref().and_then(|w| w.pct_horizon))
+        .or(cal.pct_horizon);
+    let conflict_sites = if let Some(sites) = tmpl
+        .map(|t| &t.conflict_sites)
+        .filter(|s| !s.is_empty())
+    {
+        sites.clone()
+    } else if let Some(sites) = wc
+        .as_ref()
+        .map(|w| &w.conflict_sites)
+        .filter(|s| !s.is_empty())
+    {
+        sites.clone()
+    } else {
+        Vec::new()
+    };
+    let first_concurrent_step = tmpl
+        .and_then(|t| t.first_concurrent_step)
+        .or_else(|| wc.as_ref().and_then(|w| w.first_concurrent_step))
+        .or(cal.first_concurrent_step);
+    let last_concurrent_step = tmpl
+        .and_then(|t| t.last_concurrent_step)
+        .or_else(|| wc.as_ref().and_then(|w| w.last_concurrent_step))
+        .or(cal.last_concurrent_step);
     RunRequest {
         runtime: rec.runtime,
         target: rec.target.clone(),
@@ -1330,10 +1450,10 @@ fn build_request_from_record(rec: &RunRecord, cfg: &ProveConfig) -> RunRequest {
             rec.locale.clone()
         },
         perturbations: effective_rec.perturbations,
-        pct_horizon: tmpl.and_then(|t| t.pct_horizon),
-        conflict_sites: Vec::new(),
-        first_concurrent_step: None,
-        last_concurrent_step: None,
+        pct_horizon,
+        conflict_sites,
+        first_concurrent_step,
+        last_concurrent_step,
         pass_fast: false,
         no_cache: true,
         wall_timeout_ms: tmpl.map_or(DEFAULT_WALL_TIMEOUT_MS, |t| t.wall_timeout_ms),
@@ -2189,7 +2309,7 @@ pub fn prove_schedule_causation(
     let mut outcome_breakdown = OutcomeBreakdown::default();
     outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
 
-    let base_req = build_request_from_record(&fail_rec, config);
+    let base_req = build_request_from_record_with_dir(&fail_rec, config, Some(&fail_dir));
     let warm_pool = create_warm_pool_with_options(
         adapter,
         &base_req,
@@ -2781,6 +2901,18 @@ enum ActivePerturbation {
     ExecutorDescriptors(String),
     QueueDelayMaxMs(u64),
     FaultSpec(crate::fault_spec::FaultRule),
+    SqlRowShuffle,
+    DetectFsCaseMismatch,
+    CheckObstructionFreedom,
+    TzChaos,
+    LocaleChaos,
+    FsChaos,
+    DnsChaos,
+    NetRecord,
+    NetReplay,
+    PropagateChildren,
+    SleepScaleFactor(String),
+    SleepScaleSite(String),
 }
 
 impl ActivePerturbation {
@@ -2820,6 +2952,18 @@ impl ActivePerturbation {
             ActivePerturbation::ExecutorDescriptors(_) => "executorDescriptors",
             ActivePerturbation::QueueDelayMaxMs(_) => "queueDelayMaxMs",
             ActivePerturbation::FaultSpec(_) => "faultSpecs",
+            ActivePerturbation::SqlRowShuffle => "sqlRowShuffle",
+            ActivePerturbation::DetectFsCaseMismatch => "detectFsCaseMismatch",
+            ActivePerturbation::CheckObstructionFreedom => "checkObstructionFreedom",
+            ActivePerturbation::TzChaos => "tzChaos",
+            ActivePerturbation::LocaleChaos => "localeChaos",
+            ActivePerturbation::FsChaos => "fsChaos",
+            ActivePerturbation::DnsChaos => "dnsChaos",
+            ActivePerturbation::NetRecord => "netRecord",
+            ActivePerturbation::NetReplay => "netReplay",
+            ActivePerturbation::PropagateChildren => "propagateChildren",
+            ActivePerturbation::SleepScaleFactor(_) => "sleepScaleFactor",
+            ActivePerturbation::SleepScaleSite(_) => "sleepScaleSite",
         }
     }
 
@@ -2833,7 +2977,9 @@ impl ActivePerturbation {
             | ActivePerturbation::UnmanagedPolicy(_)
             | ActivePerturbation::ExecutorDescriptors(_)
             | ActivePerturbation::QueueDelayMaxMs(_)
-            | ActivePerturbation::FaultSpec(_) => "none".to_string(),
+            | ActivePerturbation::FaultSpec(_)
+            | ActivePerturbation::SleepScaleFactor(_)
+            | ActivePerturbation::SleepScaleSite(_) => "none".to_string(),
             _ => "false".to_string(),
         }
     }
@@ -2849,6 +2995,8 @@ impl ActivePerturbation {
             ActivePerturbation::ExecutorDescriptors(path) => path.clone(),
             ActivePerturbation::QueueDelayMaxMs(ms) => ms.to_string(),
             ActivePerturbation::FaultSpec(rule) => rule.to_inline_string(),
+            ActivePerturbation::SleepScaleFactor(val) => val.clone(),
+            ActivePerturbation::SleepScaleSite(val) => val.clone(),
             _ => "true".to_string(),
         }
     }
@@ -2913,6 +3061,22 @@ impl ActivePerturbation {
                 } else {
                     p.fault_specs.retain(|r| r != rule);
                 }
+            }
+            ActivePerturbation::SqlRowShuffle => p.sql_row_shuffle = enabled,
+            ActivePerturbation::DetectFsCaseMismatch => p.detect_fs_case_mismatch = enabled,
+            ActivePerturbation::CheckObstructionFreedom => p.check_obstruction_freedom = enabled,
+            ActivePerturbation::TzChaos => p.tz_chaos = enabled,
+            ActivePerturbation::LocaleChaos => p.locale_chaos = enabled,
+            ActivePerturbation::FsChaos => p.fs_chaos = enabled,
+            ActivePerturbation::DnsChaos => p.dns_chaos = enabled,
+            ActivePerturbation::NetRecord => p.net_record = enabled,
+            ActivePerturbation::NetReplay => p.net_replay = enabled,
+            ActivePerturbation::PropagateChildren => p.propagate_children = enabled,
+            ActivePerturbation::SleepScaleFactor(val) => {
+                p.sleep_scale_factor = enabled.then(|| val.clone());
+            }
+            ActivePerturbation::SleepScaleSite(val) => {
+                p.sleep_scale_site = enabled.then(|| val.clone());
             }
         }
     }
@@ -3028,80 +3192,165 @@ fn is_deterministic_perturbation_failure(rec: &RunRecord) -> bool {
     }
 }
 
-fn enumerate_active_perturbations(rec: &RunRecord) -> Vec<ActivePerturbation> {
-    let p = &rec.perturbations;
+fn enumerate_active_perturbations_parts(
+    p: &PerturbationConfig,
+    fail_on_external_io: bool,
+    fault_inject: &[String],
+) -> Vec<ActivePerturbation> {
+    // Exhaustive destructuring guarantees any field added to PerturbationConfig must be classified.
+    let PerturbationConfig {
+        target_kind: _, // launch metadata, not a perturbation
+        preempt_on: _,  // launch metadata, not a perturbation
+        clock_chaos,
+        clock_epoch,
+        listdir_shuffle,
+        hermetic_fs,
+        fail_on_unhermetic_fs,
+        scrub_env,
+        gc_chaos,
+        test_order_seed,
+        check_state_leak,
+        detect_subprocess,
+        detect_lock_cycles,
+        detect_races,
+        check_resource_leaks,
+        cancel_chaos,
+        seed_entropy,
+        spurious_wakeups,
+        stale_reads,
+        timeout_chaos,
+        interrupt_chaos,
+        collection_shuffle,
+        check_static_mutation,
+        detect_port_leaks,
+        detect_check_then_act,
+        detect_fragile_asserts,
+        shuffle_classpath,
+        step_cost_ns,
+        sleep_jitter_pct,
+        fail_on_unmanaged,
+        unmanaged_policy,
+        ref executor_descriptors,
+        queue_delay_max_ms,
+        ref fault_specs,
+        sql_row_shuffle,
+        detect_fs_case_mismatch,
+        check_obstruction_freedom,
+        tz_chaos,
+        locale_chaos,
+        fs_chaos,
+        dns_chaos,
+        net_record,
+        net_replay,
+        propagate_children,
+        ref sleep_scale_factor,
+        ref sleep_scale_site,
+        calibration: _, // record-only scheduler calibration, not a perturbation
+    } = *p;
+
     let mut active = Vec::new();
     let bool_fields = [
-        (p.clock_chaos, ActivePerturbation::ClockChaos),
-        (p.listdir_shuffle, ActivePerturbation::ListdirShuffle),
-        (p.hermetic_fs, ActivePerturbation::HermeticFs),
+        (clock_chaos, ActivePerturbation::ClockChaos),
+        (listdir_shuffle, ActivePerturbation::ListdirShuffle),
+        (hermetic_fs, ActivePerturbation::HermeticFs),
         (
-            p.fail_on_unhermetic_fs,
+            fail_on_unhermetic_fs,
             ActivePerturbation::FailOnUnhermeticFs,
         ),
-        (p.scrub_env, ActivePerturbation::ScrubEnv),
-        (p.gc_chaos, ActivePerturbation::GcChaos),
-        (p.check_state_leak, ActivePerturbation::CheckStateLeak),
-        (p.detect_subprocess, ActivePerturbation::DetectSubprocess),
-        (p.detect_lock_cycles, ActivePerturbation::DetectLockCycles),
-        (p.detect_races, ActivePerturbation::DetectRaces),
-        (p.check_resource_leaks, ActivePerturbation::CheckResourceLeaks),
-        (p.cancel_chaos, ActivePerturbation::CancelChaos),
-        (p.seed_entropy, ActivePerturbation::SeedEntropy),
-        (p.spurious_wakeups, ActivePerturbation::SpuriousWakeups),
-        (p.stale_reads, ActivePerturbation::StaleReads),
-        (p.timeout_chaos, ActivePerturbation::TimeoutChaos),
-        (p.interrupt_chaos, ActivePerturbation::InterruptChaos),
-        (p.collection_shuffle, ActivePerturbation::CollectionShuffle),
+        (scrub_env, ActivePerturbation::ScrubEnv),
+        (gc_chaos, ActivePerturbation::GcChaos),
+        (check_state_leak, ActivePerturbation::CheckStateLeak),
+        (detect_subprocess, ActivePerturbation::DetectSubprocess),
+        (detect_lock_cycles, ActivePerturbation::DetectLockCycles),
+        (detect_races, ActivePerturbation::DetectRaces),
+        (check_resource_leaks, ActivePerturbation::CheckResourceLeaks),
+        (cancel_chaos, ActivePerturbation::CancelChaos),
+        (seed_entropy, ActivePerturbation::SeedEntropy),
+        (spurious_wakeups, ActivePerturbation::SpuriousWakeups),
+        (stale_reads, ActivePerturbation::StaleReads),
+        (timeout_chaos, ActivePerturbation::TimeoutChaos),
+        (interrupt_chaos, ActivePerturbation::InterruptChaos),
+        (collection_shuffle, ActivePerturbation::CollectionShuffle),
         (
-            p.check_static_mutation,
+            check_static_mutation,
             ActivePerturbation::CheckStaticMutation,
         ),
-        (p.detect_port_leaks, ActivePerturbation::DetectPortLeaks),
+        (detect_port_leaks, ActivePerturbation::DetectPortLeaks),
         (
-            p.detect_check_then_act,
+            detect_check_then_act,
             ActivePerturbation::DetectCheckThenAct,
         ),
         (
-            p.detect_fragile_asserts,
+            detect_fragile_asserts,
             ActivePerturbation::DetectFragileAsserts,
         ),
-        (p.shuffle_classpath, ActivePerturbation::ShuffleClasspath),
-        (p.fail_on_unmanaged, ActivePerturbation::FailOnUnmanaged),
-        (rec.fail_on_external_io, ActivePerturbation::FailOnExternalIo),
+        (shuffle_classpath, ActivePerturbation::ShuffleClasspath),
+        (fail_on_unmanaged, ActivePerturbation::FailOnUnmanaged),
+        (fail_on_external_io, ActivePerturbation::FailOnExternalIo),
+        (sql_row_shuffle, ActivePerturbation::SqlRowShuffle),
+        (
+            detect_fs_case_mismatch,
+            ActivePerturbation::DetectFsCaseMismatch,
+        ),
+        (
+            check_obstruction_freedom,
+            ActivePerturbation::CheckObstructionFreedom,
+        ),
+        (tz_chaos, ActivePerturbation::TzChaos),
+        (locale_chaos, ActivePerturbation::LocaleChaos),
+        (fs_chaos, ActivePerturbation::FsChaos),
+        (dns_chaos, ActivePerturbation::DnsChaos),
+        (net_record, ActivePerturbation::NetRecord),
+        (net_replay, ActivePerturbation::NetReplay),
+        (propagate_children, ActivePerturbation::PropagateChildren),
     ];
     for (is_on, variant) in bool_fields {
         if is_on {
             active.push(variant);
         }
     }
-    if let Some(e) = p.clock_epoch {
+    if let Some(e) = clock_epoch {
         active.push(ActivePerturbation::ClockEpoch(e));
     }
-    if let Some(s) = p.test_order_seed {
+    if let Some(s) = test_order_seed {
         active.push(ActivePerturbation::TestOrderSeed(s));
     }
-    if let Some(ns) = p.step_cost_ns {
+    if let Some(ns) = step_cost_ns {
         active.push(ActivePerturbation::StepCostNs(ns));
     }
-    if let Some(pct) = p.sleep_jitter_pct {
+    if let Some(pct) = sleep_jitter_pct {
         active.push(ActivePerturbation::SleepJitterPct(pct));
     }
-    for spec in &rec.fault_inject {
+    for spec in fault_inject {
         active.push(ActivePerturbation::FaultInject(spec.clone()));
     }
-    if let Some(policy) = p.unmanaged_policy {
+    if let Some(policy) = unmanaged_policy {
         active.push(ActivePerturbation::UnmanagedPolicy(policy));
     }
-    if let Some(ref path) = p.executor_descriptors {
+    if let Some(ref path) = executor_descriptors {
         active.push(ActivePerturbation::ExecutorDescriptors(path.clone()));
     }
-    if let Some(ms) = p.queue_delay_max_ms {
+    if let Some(ms) = queue_delay_max_ms {
         active.push(ActivePerturbation::QueueDelayMaxMs(ms));
     }
-    for rule in &p.fault_specs {
+    for rule in fault_specs {
         active.push(ActivePerturbation::FaultSpec(rule.clone()));
     }
+    if let Some(ref factor) = sleep_scale_factor {
+        active.push(ActivePerturbation::SleepScaleFactor(factor.clone()));
+    }
+    if let Some(ref site) = sleep_scale_site {
+        active.push(ActivePerturbation::SleepScaleSite(site.clone()));
+    }
+    active
+}
+
+fn enumerate_active_perturbations(rec: &RunRecord) -> Vec<ActivePerturbation> {
+    let mut active = enumerate_active_perturbations_parts(
+        &rec.perturbations,
+        rec.fail_on_external_io,
+        &rec.fault_inject,
+    );
     if let Some(pref) = preferred_perturbation_for_failure(rec) {
         if let Some(pos) = active.iter().position(|item| *item == pref) {
             if pos > 0 {
@@ -3111,6 +3360,36 @@ fn enumerate_active_perturbations(rec: &RunRecord) -> Vec<ActivePerturbation> {
         }
     }
     active
+}
+
+fn enumerate_active_perturbations_for_request(req: &RunRequest) -> Vec<ActivePerturbation> {
+    enumerate_active_perturbations_parts(
+        &req.perturbations,
+        req.fail_on_external_io,
+        &req.fault_inject,
+    )
+}
+
+/// If `req.timezone` / `req.locale` only came from resolving `tz_chaos`, `locale_chaos`, or
+/// `clock_epoch == Dst` in `runner.rs`, revert them to defaults so toggling those flags off
+/// actually reverts the effective zone/locale in `normalize_run_env_defaults`.
+fn normalize_perturbation_chaos_zone_locale(req: &mut RunRequest) {
+    if req.perturbations.tz_chaos
+        && req.timezone
+            == crate::prng::perturbation_caps::chaos_timezone_for_seed(req.seed)
+    {
+        req.timezone = DEFAULT_TIMEZONE.to_string();
+    }
+    if req.perturbations.locale_chaos
+        && req.locale == crate::prng::perturbation_caps::chaos_locale_for_seed(req.seed)
+    {
+        req.locale = DEFAULT_LOCALE.to_string();
+    }
+    if req.perturbations.clock_epoch == Some(ClockEpoch::Dst)
+        && req.timezone == "America/Los_Angeles"
+    {
+        req.timezone = DEFAULT_TIMEZONE.to_string();
+    }
 }
 
 /// One run configuration of a single-factor contrast: the request and the environment overlay it
@@ -3600,8 +3879,9 @@ pub fn prove_perturbation_causation(
     let mut outcome_breakdown = OutcomeBreakdown::default();
     outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
 
-    let mut full_req = build_request_from_record(&fail_rec, config);
+    let mut full_req = build_request_from_record_with_dir(&fail_rec, config, Some(&fail_dir));
     full_req.seed = fail_rec.seed;
+    normalize_perturbation_chaos_zone_locale(&mut full_req);
 
     let active = enumerate_active_perturbations(&fail_rec);
     if active.is_empty() {
@@ -3741,7 +4021,7 @@ pub fn prove_perturbation_causation(
         )
     };
 
-    let proof = CausalProof {
+    let mut proof = CausalProof {
         schema_version: PROOF_SCHEMA_VERSION.to_string(),
         verdict: ProofVerdict::ProvenPerturbationCausal,
         cause_kind: "single_perturbation".to_string(),
@@ -3779,6 +4059,12 @@ pub fn prove_perturbation_causation(
     }
     .with_replay_metadata(&full_req, Some(&fail_rec))
     .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
+    if !w.single_active {
+        if let Some(ref mut rc) = proof.replay_config {
+            rc.sufficiency_pass_twin = Some(TwinRunSummary::from_record(&w.clean));
+            rc.sufficiency_fail_twin = Some(TwinRunSummary::from_record(&w.clean_plus));
+        }
+    }
     proof.write_proof_file(&proof_path)?;
     Ok(proof)
 }
@@ -4169,6 +4455,40 @@ fn non_default_env_dimensions(rec: &RunRecord) -> Vec<EnvDimension> {
     dims
 }
 
+fn env_dimensions_of_request(req: &RunRequest) -> Vec<EnvDimension> {
+    let mut dims = Vec::new();
+    if !req.timezone.is_empty() && req.timezone != DEFAULT_TIMEZONE {
+        dims.push(EnvDimension::Timezone(req.timezone.clone()));
+    }
+    if !req.locale.is_empty() && req.locale != DEFAULT_LOCALE {
+        dims.push(EnvDimension::Locale(req.locale.clone()));
+    }
+    if req.virtual_cpus != 0 && req.virtual_cpus != DEFAULT_VIRTUAL_CPUS {
+        dims.push(EnvDimension::VirtualCpus(req.virtual_cpus));
+    }
+    if req.perturbations.listdir_shuffle {
+        dims.push(EnvDimension::ListdirShuffle);
+    }
+    if req.perturbations.scrub_env {
+        dims.push(EnvDimension::ScrubEnv);
+    }
+    dims
+}
+
+fn merge_env_overrides(
+    mut base: Vec<(String, String)>,
+    extra: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    for (k, v) in extra {
+        if let Some(existing) = base.iter_mut().find(|(ek, _)| *ek == k) {
+            existing.1 = v;
+        } else {
+            base.push((k, v));
+        }
+    }
+    base
+}
+
 fn clean_env_request(req: &RunRequest) -> RunRequest {
     let mut clean = req.clone();
     clean.timezone = DEFAULT_TIMEZONE.to_string();
@@ -4211,7 +4531,7 @@ pub fn prove_env_causation(
     let mut outcome_breakdown = OutcomeBreakdown::default();
     outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
 
-    let full_req = build_request_from_record(&fail_rec, config);
+    let full_req = build_request_from_record_with_dir(&fail_rec, config, Some(&fail_dir));
     let clean_req = clean_env_request(&full_req);
     let dims = non_default_env_dimensions(&fail_rec);
     let mut probes_executed = 0usize;
@@ -4306,7 +4626,7 @@ pub fn prove_env_causation(
             "Environment factor '{name}={fail_label}' is necessary and sufficient for '{}'. Necessity: the original configuration re-executed (run '{}') fails the same way and the same configuration with only '{name}' reverted to '{pass_label}' (run '{}') passes. Sufficiency: {sufficiency}. Each pair differs in '{name}' alone and every run replayed identically.",
             w.full.status, w.full.run_id, w.full_minus.run_id
         );
-        let proof = CausalProof {
+        let mut proof = CausalProof {
             schema_version: PROOF_SCHEMA_VERSION.to_string(),
             verdict: ProofVerdict::ProvenInputCausal,
             cause_kind: "single_env_factor".to_string(),
@@ -4344,6 +4664,12 @@ pub fn prove_env_causation(
         }
         .with_replay_metadata(&full_req, Some(&fail_rec))
         .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
+        if !w.single_active {
+            if let Some(ref mut rc) = proof.replay_config {
+                rc.sufficiency_pass_twin = Some(TwinRunSummary::from_record(&w.clean));
+                rc.sufficiency_fail_twin = Some(TwinRunSummary::from_record(&w.clean_plus));
+            }
+        }
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     } else if probes_executed < config.max_probes {
@@ -4534,6 +4860,16 @@ fn missing_expected_outputs(eval: &TaskOrderEval, expected_files: &[String]) -> 
     missing.into_iter().collect()
 }
 
+fn infer_cc_from_gradle_args(gradle_args: &[String]) -> Option<bool> {
+    if gradle_args.iter().any(|a| a == "--no-configuration-cache") {
+        Some(false)
+    } else if gradle_args.iter().any(|a| a == "--configuration-cache") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// Isolate and verify a single adjacent task swap `(TaskA, TaskB)` from `(passing_order, failing_order)`
 /// using a custom task-order evaluator (`PROVEN_BUILD_CAUSAL`, `PROVEN_DETERMINISTIC`, or `INCONCLUSIVE`).
 pub fn prove_build_causation_with_eval<F>(
@@ -4546,12 +4882,14 @@ where
     F: FnMut(&[String]) -> Result<TaskOrderEval>,
 {
     let eval = std::cell::RefCell::new(eval);
-    prove_build_causation_with_eval_and_verify(
+    let cc = infer_cc_from_gradle_args(&cfg.gradle_args);
+    prove_build_causation_with_eval_verify_and_cc(
         passing_order,
         failing_order,
         cfg,
         |order| (*eval.borrow_mut())(order),
         |order| (*eval.borrow_mut())(order),
+        &|| cc,
     )
 }
 
@@ -4562,8 +4900,31 @@ fn prove_build_causation_with_eval_and_verify<F, V>(
     passing_order: &[String],
     failing_order: &[String],
     cfg: &ProveBuildConfig,
+    eval: F,
+    verify: V,
+) -> Result<CausalProof>
+where
+    F: FnMut(&[String]) -> Result<TaskOrderEval>,
+    V: FnMut(&[String]) -> Result<TaskOrderEval>,
+{
+    let cc = infer_cc_from_gradle_args(&cfg.gradle_args);
+    prove_build_causation_with_eval_verify_and_cc(
+        passing_order,
+        failing_order,
+        cfg,
+        eval,
+        verify,
+        &|| cc,
+    )
+}
+
+fn prove_build_causation_with_eval_verify_and_cc<F, V>(
+    passing_order: &[String],
+    failing_order: &[String],
+    cfg: &ProveBuildConfig,
     mut eval: F,
     mut verify: V,
+    get_cc: &dyn Fn() -> Option<bool>,
 ) -> Result<CausalProof>
 where
     F: FnMut(&[String]) -> Result<TaskOrderEval>,
@@ -4577,10 +4938,26 @@ where
     )?;
 
     match report.status.as_str() {
-        "passing_order_failed" => {
-            let recheck = verify(&report.passing_order)?;
-            let probes = report.runs_executed + 1;
-            if !recheck.passed {
+        "both_orders_failed" | "passing_order_failed" => {
+            if report.passing_order == report.failing_order {
+                let proof = build_inconclusive_proof(
+                    "no_conflict",
+                    "Passing and failing task orders are identical; two distinct orders are required to establish deterministic build failure.".to_string(),
+                    None,
+                    (!cfg.tasks.is_empty()).then(|| cfg.tasks.join(" ")),
+                    cfg.task_order_seed,
+                    report.runs_executed,
+                );
+                persist_if_requested(&proof, cfg.out_path.as_deref())?;
+                return Ok(proof);
+            }
+            let recheck_a = verify(&report.passing_order)?;
+            let recheck_b = verify(&report.failing_order)?;
+            let probes = report.runs_executed + 2;
+            if !recheck_a.passed
+                && !recheck_b.passed
+                && build_failure_identity_matches(&recheck_a, &recheck_b)
+            {
                 let proof = CausalProof {
                     schema_version: PROOF_SCHEMA_VERSION.to_string(),
                     verdict: ProofVerdict::ProvenDeterministic,
@@ -4600,8 +4977,10 @@ where
                         prefix_identical: true,
                     },
                     explanation: format!(
-                        "Supposed passing task order failed deterministically across repeated evaluations ({}), indicating a task-order-independent build failure.",
-                        recheck.excerpt.trim()
+                        "Both distinct task orders ([{}] and [{}]) failed deterministically with matching failure identity ({}), indicating a task-order-independent build failure.",
+                        report.passing_order.join(", "),
+                        report.failing_order.join(", "),
+                        recheck_a.excerpt.trim()
                     ),
                     original_run_id: None,
                     target: (!cfg.tasks.is_empty()).then(|| cfg.tasks.join(" ")),
@@ -4609,18 +4988,19 @@ where
                     factor: None,
                     build_evidence: Some(BuildCausalEvidence {
                         gradle_args: cfg.gradle_args.clone(),
+                        configuration_cache_enabled: get_cc(),
                         project_dir: cfg.project_dir.clone(),
                         tasks: cfg.tasks.clone(),
                         pass_order: Vec::new(),
-                        fail_order: report.passing_order,
+                        fail_order: report.failing_order,
                         swapped_pair: (String::new(), String::new()),
                         kotlin_fix: String::new(),
                         groovy_fix: String::new(),
                         inputs_fix: String::new(),
                         pass_output_hashes: BTreeMap::new(),
-                        fail_output_hashes: recheck.output_hashes,
-                        failure_excerpt: (!recheck.excerpt.trim().is_empty())
-                            .then(|| recheck.excerpt.trim().to_string())
+                        fail_output_hashes: recheck_b.output_hashes,
+                        failure_excerpt: (!recheck_b.excerpt.trim().is_empty())
+                            .then(|| recheck_b.excerpt.trim().to_string())
                             .or(report.failure_excerpt),
                     }),
                     probes_executed: probes,
@@ -4633,9 +5013,20 @@ where
                 persist_if_requested(&proof, cfg.out_path.as_deref())?;
                 return Ok(proof);
             }
+            let (cause_kind, explanation) = if !recheck_a.passed && !recheck_b.passed {
+                (
+                    "different_failures",
+                    "Both distinct task orders failed on re-evaluation, but with different failure identities; cannot conclude a deterministic build failure.".to_string(),
+                )
+            } else {
+                (
+                    "non_deterministic_build",
+                    "At least one task order passed on re-evaluation; build failure is not deterministic.".to_string(),
+                )
+            };
             let proof = build_inconclusive_proof(
-                "non_deterministic_build",
-                "Supposed passing order failed initially but passed on re-evaluation.".to_string(),
+                cause_kind,
+                explanation,
                 None,
                 (!cfg.tasks.is_empty()).then(|| cfg.tasks.join(" ")),
                 cfg.task_order_seed,
@@ -4787,6 +5178,7 @@ where
                 factor: None,
                 build_evidence: Some(BuildCausalEvidence {
                     gradle_args: cfg.gradle_args.clone(),
+                    configuration_cache_enabled: get_cc(),
                     project_dir: cfg.project_dir.clone(),
                     tasks: if cfg.tasks.is_empty() {
                         order_pass.clone()
@@ -4960,9 +5352,23 @@ fn run_prove_build_orders(
     failing_order: &[String],
 ) -> Result<CausalProof> {
     if eval_cfg.snapshot.mode == crate::snapshot::SnapshotMode::None {
-        prove_build_causation_with_eval(passing_order, failing_order, eval_cfg, |order| {
-            execute_gradle_task_order(project_dir, gradlew, bisect_cfg, order)
-        })
+        let observed_cc = std::cell::Cell::new(infer_cc_from_gradle_args(&eval_cfg.gradle_args));
+        let eval = std::cell::RefCell::new(|order: &[String]| -> Result<TaskOrderEval> {
+            let (ev, cc) =
+                execute_gradle_task_order_with_cc(project_dir, gradlew, bisect_cfg, order)?;
+            if cc.is_some() {
+                observed_cc.set(cc);
+            }
+            Ok(ev)
+        });
+        prove_build_causation_with_eval_verify_and_cc(
+            passing_order,
+            failing_order,
+            eval_cfg,
+            |order| (*eval.borrow_mut())(order),
+            |order| (*eval.borrow_mut())(order),
+            &|| observed_cc.get(),
+        )
     } else if let Some(cache_ref) = cache {
         let (mut proof, stats) = prove_build_causation_with_eval_and_cache(
             passing_order,
@@ -4982,6 +5388,16 @@ fn run_prove_build_orders(
         if proof.snapshot_stats.is_none() {
             proof.snapshot_stats = Some(stats);
         }
+        if let Some(ref mut be) = proof.build_evidence {
+            if be.configuration_cache_enabled.is_none() {
+                be.configuration_cache_enabled =
+                    Some(bisect_cfg.gradle_args.iter().any(|a| a == "--configuration-cache")
+                        && !bisect_cfg
+                            .gradle_args
+                            .iter()
+                            .any(|a| a == "--no-configuration-cache"));
+            }
+        }
         Ok(proof)
     } else {
         let (mut proof, stats) = prove_build_causation_with_eval_and_snapshots(
@@ -5000,6 +5416,16 @@ fn run_prove_build_orders(
         )?;
         if proof.snapshot_stats.is_none() {
             proof.snapshot_stats = stats;
+        }
+        if let Some(ref mut be) = proof.build_evidence {
+            if be.configuration_cache_enabled.is_none() {
+                be.configuration_cache_enabled =
+                    Some(bisect_cfg.gradle_args.iter().any(|a| a == "--configuration-cache")
+                        && !bisect_cfg
+                            .gradle_args
+                            .iter()
+                            .any(|a| a == "--no-configuration-cache"));
+            }
         }
         Ok(proof)
     }
@@ -5069,7 +5495,7 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
             let order_wr = vec![writer.clone(), reader.clone()];
             let order_rw = vec![reader, writer];
             let eval_wr = if cfg.snapshot.mode == crate::snapshot::SnapshotMode::None {
-                execute_gradle_task_order(&project_dir, &gradlew, &bisect_cfg, &order_wr)?
+                execute_gradle_task_order_with_cc(&project_dir, &gradlew, &bisect_cfg, &order_wr)?.0
             } else {
                 execute_gradle_task_order_with_snapshot_control(
                     &project_dir,
@@ -5080,7 +5506,7 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
                 )?
             };
             let eval_rw = if cfg.snapshot.mode == crate::snapshot::SnapshotMode::None {
-                execute_gradle_task_order(&project_dir, &gradlew, &bisect_cfg, &order_rw)?
+                execute_gradle_task_order_with_cc(&project_dir, &gradlew, &bisect_cfg, &order_rw)?.0
             } else {
                 execute_gradle_task_order_with_snapshot_control(
                     &project_dir,
@@ -5167,8 +5593,12 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
             match (p_opt, f_opt) {
                 (Some(p), Some(f)) if !p.is_empty() && !f.is_empty() => (p, f),
                 (None, Some(f)) => {
-                    let recheck =
-                        execute_gradle_task_order(&project_dir, &gradlew, &bisect_cfg, &f)?;
+                    let (recheck, recheck_cc) = execute_gradle_task_order_with_cc(
+                        &project_dir,
+                        &gradlew,
+                        &bisect_cfg,
+                        &f,
+                    )?;
                     if !recheck.passed {
                         let proof = CausalProof {
                             schema_version: PROOF_SCHEMA_VERSION.to_string(),
@@ -5199,6 +5629,7 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
                             factor: None,
                             build_evidence: Some(BuildCausalEvidence {
                                 gradle_args: cfg.gradle_args.clone(),
+                                configuration_cache_enabled: recheck_cc,
                                 project_dir: project_dir.to_string_lossy().into_owned(),
                                 tasks: cfg.tasks.clone(),
                                 pass_order: Vec::new(),
@@ -5335,8 +5766,13 @@ fn fallback_request_for_proof(
         .into_iter()
         .flatten()
         {
-            if let Ok((rec, _)) = store.read_run_record(candidate_id) {
-                let mut req = build_request_from_record(&rec, &ProveConfig::default());
+            if let Ok((rec, run_dir)) = store.read_run_record(candidate_id) {
+                let mut req = build_request_from_record_with_dir(
+                    &rec,
+                    &ProveConfig::default(),
+                    Some(&run_dir),
+                );
+                apply_replay_calibration_to_request(&mut req, proof.replay_config.as_ref());
                 if let Some(seed) = proof.seed {
                     req.seed = seed;
                 }
@@ -5460,6 +5896,22 @@ fn apply_factor_value(req: &mut RunRequest, factor: &FactorIntervention, is_fail
             "queueDelayMaxMs" => val.parse::<u64>().ok().map(ActivePerturbation::QueueDelayMaxMs),
             "faultSpecs" => parse_fault_rule_for_factor(&factor.fail_value)
                 .map(ActivePerturbation::FaultSpec),
+            "sqlRowShuffle" => Some(ActivePerturbation::SqlRowShuffle),
+            "detectFsCaseMismatch" => Some(ActivePerturbation::DetectFsCaseMismatch),
+            "checkObstructionFreedom" => Some(ActivePerturbation::CheckObstructionFreedom),
+            "tzChaos" => Some(ActivePerturbation::TzChaos),
+            "localeChaos" => Some(ActivePerturbation::LocaleChaos),
+            "fsChaos" => Some(ActivePerturbation::FsChaos),
+            "dnsChaos" => Some(ActivePerturbation::DnsChaos),
+            "netRecord" => Some(ActivePerturbation::NetRecord),
+            "netReplay" => Some(ActivePerturbation::NetReplay),
+            "propagateChildren" => Some(ActivePerturbation::PropagateChildren),
+            "sleepScaleFactor" => {
+                enabled.then(|| ActivePerturbation::SleepScaleFactor(val.clone()))
+            }
+            "sleepScaleSite" => {
+                enabled.then(|| ActivePerturbation::SleepScaleSite(val.clone()))
+            }
             _ => None,
         };
         if let Some(p) = pert {
@@ -5476,6 +5928,8 @@ fn apply_factor_value(req: &mut RunRequest, factor: &FactorIntervention, is_fail
                 "executorDescriptors" => req.perturbations.executor_descriptors = None,
                 "queueDelayMaxMs" => req.perturbations.queue_delay_max_ms = None,
                 "faultSpecs" => req.perturbations.fault_specs.clear(),
+                "sleepScaleFactor" => req.perturbations.sleep_scale_factor = None,
+                "sleepScaleSite" => req.perturbations.sleep_scale_site = None,
                 _ => {}
             }
         }
@@ -5535,6 +5989,8 @@ const VERIFICATION_CAUSE_KINDS: &[&str] = &[
     "verification_unexpected_failure",
     "verification_incidental_failure",
     "verification_missing_outputs",
+    "verification_sufficiency_not_proven",
+    "verification_sufficiency_unverifiable",
 ];
 
 /// The proof kind `verify_proof` re-executes.
@@ -5862,8 +6318,18 @@ fn verify_schedule_proof(
                 && p_dir.join("schedule.bin").is_file()
                 && f_dir.join("schedule.bin").is_file()
             {
-                let p_req = build_request_from_record(&p_rec, &ProveConfig::default());
-                let f_req = build_request_from_record(&f_rec, &ProveConfig::default());
+                let mut p_req = build_request_from_record_with_dir(
+                    &p_rec,
+                    &ProveConfig::default(),
+                    Some(&p_dir),
+                );
+                let mut f_req = build_request_from_record_with_dir(
+                    &f_rec,
+                    &ProveConfig::default(),
+                    Some(&f_dir),
+                );
+                apply_replay_calibration_to_request(&mut p_req, proof.replay_config.as_ref());
+                apply_replay_calibration_to_request(&mut f_req, proof.replay_config.as_ref());
                 let p_ok = replay_run_and_verify(store, adapter, &p_rec, &p_req, &mut probes, None)?;
                 let f_ok = p_ok
                     && replay_run_and_verify(store, adapter, &f_rec, &f_req, &mut probes, None)?;
@@ -6265,6 +6731,231 @@ fn verify_deterministic_proof(
     Ok(out)
 }
 
+fn collect_env_dims_for_factor_verify(
+    reqs: &[&RunRequest],
+    factor_name: &str,
+) -> Vec<EnvDimension> {
+    let mut by_name: BTreeMap<&'static str, EnvDimension> = BTreeMap::new();
+    for req in reqs {
+        for dim in env_dimensions_of_request(req) {
+            by_name.entry(dim.name()).or_insert(dim);
+        }
+    }
+    match factor_name {
+        "timezone" => {
+            by_name
+                .entry("timezone")
+                .or_insert_with(|| EnvDimension::Timezone(DEFAULT_TIMEZONE.to_string()));
+        }
+        "locale" => {
+            by_name
+                .entry("locale")
+                .or_insert_with(|| EnvDimension::Locale(DEFAULT_LOCALE.to_string()));
+        }
+        "virtualCpus" | "virtual_cpus" => {
+            by_name
+                .entry("virtualCpus")
+                .or_insert(EnvDimension::VirtualCpus(DEFAULT_VIRTUAL_CPUS));
+        }
+        "listdirShuffle" | "listdir_shuffle" => {
+            by_name
+                .entry("listdirShuffle")
+                .or_insert(EnvDimension::ListdirShuffle);
+        }
+        "scrubEnv" | "scrub_env" => {
+            by_name
+                .entry("scrubEnv")
+                .or_insert(EnvDimension::ScrubEnv);
+        }
+        _ => {}
+    }
+    by_name.into_values().collect()
+}
+
+fn normalized_factor_field_name(name: &str) -> &str {
+    match name {
+        "virtual_cpus" => "virtualCpus",
+        "listdir_shuffle" => "listdirShuffle",
+        "scrub_env" => "scrubEnv",
+        other => other,
+    }
+}
+
+fn reconstruct_sufficiency_contrast(
+    store: &RunStore,
+    proof: &CausalProof,
+    factor: &FactorIntervention,
+    pass_req: &RunRequest,
+    fail_req: &RunRequest,
+    base_req: &RunRequest,
+    all_env_dims: &[EnvDimension],
+) -> std::result::Result<(ContrastSpec, ContrastSpec), String> {
+    let rc_opt = proof.replay_config.as_ref();
+    let stored_suff_pass = rc_opt
+        .and_then(|rc| rc.sufficiency_pass_twin.as_ref())
+        .and_then(|t| store.read_run_record(&t.run_id).ok());
+    let has_stored_context = stored_suff_pass.is_some()
+        || proof
+            .original_run_id
+            .as_deref()
+            .is_some_and(|id| store.read_run_record(id).is_ok())
+        || proof
+            .fail_twin
+            .as_ref()
+            .is_some_and(|t| store.read_run_record(&t.run_id).is_ok())
+        || proof
+            .pass_twin
+            .as_ref()
+            .is_some_and(|t| store.read_run_record(&t.run_id).is_ok());
+    if rc_opt.is_none() && !has_stored_context {
+        return Err(
+            "replayConfig and stored runs are missing, so the clean baseline cannot be reconstructed"
+                .to_string(),
+        );
+    }
+
+    let mut clean_req = if let Some((rec, dir)) = stored_suff_pass.as_ref() {
+        let mut req = build_request_from_record_with_dir(rec, &ProveConfig::default(), Some(dir));
+        apply_replay_calibration_to_request(&mut req, rc_opt);
+        req
+    } else {
+        match factor.kind.as_str() {
+            "perturbation" => pass_req.clone(),
+            "env" => pass_req.clone(),
+            _ => {
+                return Err(format!(
+                    "multi-factor '{}' proof has no stored clean baseline twin",
+                    factor.kind
+                ));
+            }
+        }
+    };
+
+    if factor.kind == "perturbation" {
+        normalize_perturbation_chaos_zone_locale(&mut clean_req);
+        for p in enumerate_active_perturbations_for_request(&clean_req) {
+            p.set_enabled(&mut clean_req, false);
+        }
+        normalize_perturbation_chaos_zone_locale(&mut clean_req);
+    } else if factor.kind == "env" {
+        clean_req = clean_env_request(&clean_req);
+    }
+
+    let clean_factor_env = apply_factor_value(&mut clean_req, factor, false);
+    clean_req.mode = RunMode::Check;
+    clean_req.no_cache = true;
+    clean_req.pass_fast = false;
+    if let Some(seed) = proof.seed {
+        clean_req.seed = seed;
+    }
+
+    if factor.kind == "perturbation" && !enumerate_active_perturbations_for_request(&clean_req).is_empty() {
+        return Err("clean baseline still contains active perturbations after stripping".to_string());
+    }
+    if factor.kind == "env" && !env_dimensions_of_request(&clean_req).is_empty() {
+        return Err("clean baseline still contains non-default environment dimensions".to_string());
+    }
+
+    let mut clean_plus_req = if let Some(t) = rc_opt.and_then(|rc| rc.sufficiency_fail_twin.as_ref()) {
+        if let Ok((rec, dir)) = store.read_run_record(&t.run_id) {
+            let mut r = build_request_from_record_with_dir(&rec, &ProveConfig::default(), Some(&dir));
+            apply_replay_calibration_to_request(&mut r, rc_opt);
+            if factor.kind == "perturbation" {
+                normalize_perturbation_chaos_zone_locale(&mut r);
+                for p in enumerate_active_perturbations_for_request(&r) {
+                    p.set_enabled(&mut r, false);
+                }
+                normalize_perturbation_chaos_zone_locale(&mut r);
+            } else if factor.kind == "env" {
+                r = clean_env_request(&r);
+            }
+            r
+        } else {
+            clean_req.clone()
+        }
+    } else {
+        clean_req.clone()
+    };
+    let clean_plus_factor_env = apply_factor_value(&mut clean_plus_req, factor, true);
+    clean_plus_req.mode = RunMode::Check;
+    clean_plus_req.no_cache = true;
+    clean_plus_req.pass_fast = false;
+    if let Some(seed) = proof.seed {
+        clean_plus_req.seed = seed;
+    }
+
+    let env_dims = if factor.kind == "env" {
+        if all_env_dims.is_empty() {
+            collect_env_dims_for_factor_verify(&[base_req, fail_req, pass_req], &factor.name)
+        } else {
+            all_env_dims.to_vec()
+        }
+    } else {
+        Vec::new()
+    };
+    let clean_env = if factor.kind == "env" {
+        merge_env_overrides(env_dims_overlay(&clean_req, &env_dims), clean_factor_env)
+    } else {
+        clean_factor_env
+    };
+    let clean_plus_env = if factor.kind == "env" {
+        merge_env_overrides(env_dims_overlay(&clean_plus_req, &env_dims), clean_plus_factor_env)
+    } else {
+        clean_plus_factor_env
+    };
+
+    let clean_spec = ContrastSpec {
+        req: clean_req,
+        env: clean_env,
+    };
+    let clean_plus_spec = ContrastSpec {
+        req: clean_plus_req,
+        env: clean_plus_env,
+    };
+    let diff = factor_contrast_fields(&clean_spec, &clean_plus_spec);
+    if diff.is_empty() {
+        return Err(format!(
+            "reconstructed clean and clean-plus-'{}' configurations are identical",
+            factor.name
+        ));
+    }
+    let expected_field = normalized_factor_field_name(&factor.name);
+    let valid_diff = match factor.kind.as_str() {
+        "perturbation" => diff.iter().all(|f| f == expected_field),
+        "env" => {
+            diff.iter().any(|f| f == expected_field || f.starts_with("env:"))
+                && diff
+                    .iter()
+                    .all(|f| f == expected_field || f.starts_with("env:"))
+        }
+        _ => diff.iter().all(|f| f == expected_field || f.starts_with("env:")),
+    };
+    if !valid_diff {
+        return Err(format!(
+            "reconstructed clean contrast differs in [{}] instead of '{}' alone",
+            diff.join(", "),
+            factor.name
+        ));
+    }
+    Ok((clean_spec, clean_plus_spec))
+}
+
+fn run_contrast_spec(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    spec: &ContrastSpec,
+) -> Result<RunRecord> {
+    if spec.env.is_empty() {
+        execute_single_run(store, adapter, &spec.req)
+    } else {
+        let overlay = EnvOverlayAdapter {
+            inner: adapter,
+            env_overrides: spec.env.clone(),
+        };
+        execute_single_run(store, &overlay, &spec.req)
+    }
+}
+
 /// Re-verify a perturbation / environment factor proof with fresh pass and fail runs.
 fn verify_factor_proof(
     store: &RunStore,
@@ -6279,49 +6970,83 @@ fn verify_factor_proof(
 
     let base_req = fallback_request_for_proof(Some(store), proof)?;
     let mut pass_req = if let Some(pt) = &proof.pass_twin {
-        if let Ok((rec, _)) = store.read_run_record(&pt.run_id) {
-            build_request_from_record(&rec, &ProveConfig::default())
+        if let Ok((rec, dir)) = store.read_run_record(&pt.run_id) {
+            let mut req =
+                build_request_from_record_with_dir(&rec, &ProveConfig::default(), Some(&dir));
+            apply_replay_calibration_to_request(&mut req, proof.replay_config.as_ref());
+            req
         } else {
             base_req.clone()
         }
     } else {
         base_req.clone()
     };
-    let pass_env = apply_factor_value(&mut pass_req, factor, false);
+    if factor.kind == "perturbation" {
+        normalize_perturbation_chaos_zone_locale(&mut pass_req);
+    }
+
+    let mut fail_req = if let Some(ft) = &proof.fail_twin {
+        if let Ok((rec, dir)) = store.read_run_record(&ft.run_id) {
+            let mut req =
+                build_request_from_record_with_dir(&rec, &ProveConfig::default(), Some(&dir));
+            apply_replay_calibration_to_request(&mut req, proof.replay_config.as_ref());
+            req
+        } else {
+            base_req.clone()
+        }
+    } else {
+        base_req.clone()
+    };
+    if factor.kind == "perturbation" {
+        normalize_perturbation_chaos_zone_locale(&mut fail_req);
+    }
+
+    let all_env_dims = if factor.kind == "env" {
+        collect_env_dims_for_factor_verify(&[&base_req, &pass_req, &fail_req], &factor.name)
+    } else {
+        Vec::new()
+    };
+
+    let pass_factor_env = apply_factor_value(&mut pass_req, factor, false);
     pass_req.mode = RunMode::Check;
     pass_req.no_cache = true;
+    pass_req.pass_fast = false;
     if let Some(seed) = proof.seed {
         pass_req.seed = seed;
     }
 
-    let mut fail_req = if let Some(ft) = &proof.fail_twin {
-        if let Ok((rec, _)) = store.read_run_record(&ft.run_id) {
-            build_request_from_record(&rec, &ProveConfig::default())
-        } else {
-            base_req
-        }
-    } else {
-        base_req
-    };
-    let fail_env = apply_factor_value(&mut fail_req, factor, true);
+    let fail_factor_env = apply_factor_value(&mut fail_req, factor, true);
     fail_req.mode = RunMode::Check;
     fail_req.no_cache = true;
+    fail_req.pass_fast = false;
     if let Some(seed) = proof.seed {
         fail_req.seed = seed;
     }
 
-    let pass_overlay = EnvOverlayAdapter {
-        inner: adapter,
-        env_overrides: pass_env,
+    let pass_env = if factor.kind == "env" {
+        merge_env_overrides(env_dims_overlay(&pass_req, &all_env_dims), pass_factor_env)
+    } else {
+        pass_factor_env
     };
-    let fail_overlay = EnvOverlayAdapter {
-        inner: adapter,
-        env_overrides: fail_env,
+    let fail_env = if factor.kind == "env" {
+        merge_env_overrides(env_dims_overlay(&fail_req, &all_env_dims), fail_factor_env)
+    } else {
+        fail_factor_env
     };
 
-    let pass_cand = execute_single_run(store, &pass_overlay, &pass_req)?;
-    let fail_cand = execute_single_run(store, &fail_overlay, &fail_req)?;
+    let pass_spec = ContrastSpec {
+        req: pass_req.clone(),
+        env: pass_env,
+    };
+    let fail_spec = ContrastSpec {
+        req: fail_req.clone(),
+        env: fail_env,
+    };
 
+    let pass_cand = run_contrast_spec(store, adapter, &pass_spec)?;
+    let fail_cand = run_contrast_spec(store, adapter, &fail_spec)?;
+
+    let mut probes = 2usize;
     let mut bd = OutcomeBreakdown::default();
     bd.add_outcome(classify_outcome(&pass_cand));
     bd.add_outcome(classify_outcome(&fail_cand));
@@ -6342,7 +7067,113 @@ fn verify_factor_proof(
     let pass_setting = setting(&factor.pass_value);
     let fail_setting = setting(&factor.fail_value);
 
+    let claims_sufficiency = proof.sufficiency_proven || !proof.verdict.is_proven();
+    let has_stored_suff_twins = proof.replay_config.as_ref().is_some_and(|rc| {
+        rc.sufficiency_pass_twin.is_some() || rc.sufficiency_fail_twin.is_some()
+    });
+    let has_remaining_other_factors = match factor.kind.as_str() {
+        "perturbation" => !enumerate_active_perturbations_for_request(&pass_req).is_empty(),
+        "env" => !env_dimensions_of_request(&pass_req).is_empty(),
+        _ => false,
+    };
+    let claims_separate_clean_baseline = proof
+        .explanation
+        .contains("clean baseline with every active factor disabled")
+        || proof
+            .explanation
+            .contains("the default-environment baseline (");
+    let is_multi_factor =
+        has_remaining_other_factors || has_stored_suff_twins || claims_separate_clean_baseline;
+
     if pass_ok && fail_class == FreshRunClass::Pass {
+        if is_multi_factor && claims_sufficiency {
+            let (clean_spec, clean_plus_spec) = match reconstruct_sufficiency_contrast(
+                store,
+                proof,
+                factor,
+                &pass_req,
+                &fail_req,
+                &base_req,
+                &all_env_dims,
+            ) {
+                Ok(specs) => specs,
+                Err(why) => {
+                    delete_passes(&[&pass_cand, &fail_cand]);
+                    return Ok(inconclusive_verification(
+                        proof,
+                        "verification_sufficiency_unverifiable",
+                        format!(
+                            "Factor verification is inconclusive: {pass_setting} and {fail_setting} passed on the full configuration, but the clean baseline contrast could not be reconstructed ({why})."
+                        ),
+                        probes,
+                        bd,
+                    ));
+                }
+            };
+            let clean_cand = run_contrast_spec(store, adapter, &clean_spec)?;
+            let clean_plus_cand = run_contrast_spec(store, adapter, &clean_plus_spec)?;
+            probes += 2;
+            bd.add_outcome(classify_outcome(&clean_cand));
+            bd.add_outcome(classify_outcome(&clean_plus_cand));
+            let clean_ok = is_evidence_eligible(&clean_cand, EvidenceRole::PassingTwin);
+            let clean_plus_class = classify_fresh_run(&clean_plus_cand, reference.as_ref());
+            delete_passes(&[&pass_cand, &fail_cand, &clean_cand, &clean_plus_cand]);
+            if clean_ok && clean_plus_class == FreshRunClass::Pass {
+                let mut out = proof.clone();
+                out.verdict = ProofVerdict::Fixed;
+                out.cause_kind = "fixed".to_string();
+                out.necessity_proven = false;
+                out.sufficiency_proven = false;
+                out.verification = ProofVerification::default();
+                out.probes_executed = probes;
+                out.outcome_breakdown = bd;
+                out.explanation = format!(
+                    "Fixed on the current code: both necessity ({pass_setting}, {fail_setting}) and isolated sufficiency (clean baseline, clean+{fail_setting}) pairs are now evidence-eligible passes; the causal factor no longer triggers the failure."
+                );
+                return Ok(out);
+            }
+            if clean_plus_class == FreshRunClass::MatchingFailure {
+                let mut out = inconclusive_verification(
+                    proof,
+                    "still_failing",
+                    format!(
+                        "Not fixed: although {fail_setting} passed with other factors active (run '{}'), isolated clean+{fail_setting} STILL fails with the proof's failure ({reference_text}, run '{}').",
+                        fail_cand.run_id, clean_plus_cand.run_id
+                    ),
+                    probes,
+                    bd,
+                );
+                out.fail_twin = Some(TwinRunSummary::from_record(&clean_plus_cand));
+                return Ok(out);
+            }
+            let (cause_kind, detail) = if clean_ok && clean_plus_class == FreshRunClass::OtherFailure
+            {
+                (
+                    "verification_incidental_failure",
+                    format!(
+                        "clean+{fail_setting} failed with a different failure than the proof's ({reference_text}): {}",
+                        describe_fresh_run(&clean_plus_cand)
+                    ),
+                )
+            } else {
+                (
+                    "verification_unexpected_failure",
+                    format!(
+                        "clean baseline: {}; clean+{fail_setting}: {}",
+                        describe_fresh_run(&clean_cand),
+                        describe_fresh_run(&clean_plus_cand)
+                    ),
+                )
+            };
+            return Ok(inconclusive_verification(
+                proof,
+                cause_kind,
+                format!("Factor verification is inconclusive: {detail}."),
+                probes,
+                bd,
+            ));
+        }
+
         delete_passes(&[&pass_cand, &fail_cand]);
         let mut out = proof.clone();
         out.verdict = ProofVerdict::Fixed;
@@ -6350,42 +7181,138 @@ fn verify_factor_proof(
         out.necessity_proven = false;
         out.sufficiency_proven = false;
         out.verification = ProofVerification::default();
-        out.probes_executed = 2;
+        out.probes_executed = probes;
         out.outcome_breakdown = bd;
         out.explanation = format!(
             "Fixed on the current code: both {pass_setting} and {fail_setting} are now evidence-eligible passes; the causal factor no longer triggers the failure."
         );
         return Ok(out);
     }
+
     if pass_ok && fail_class == FreshRunClass::MatchingFailure {
-        delete_passes(&[]);
-        let mut out = proof.clone();
-        if !proof.verdict.is_proven() {
-            out.verdict = if factor.kind == "perturbation" {
-                ProofVerdict::ProvenPerturbationCausal
+        if !is_multi_factor || !claims_sufficiency {
+            let mut out = proof.clone();
+            if !proof.verdict.is_proven() {
+                out.verdict = if factor.kind == "perturbation" {
+                    ProofVerdict::ProvenPerturbationCausal
+                } else {
+                    ProofVerdict::ProvenInputCausal
+                };
+                out.cause_kind = if factor.kind == "perturbation" {
+                    "single_perturbation".to_string()
+                } else {
+                    "single_env_factor".to_string()
+                };
+            }
+            out.necessity_proven = true;
+            out.sufficiency_proven = if is_multi_factor {
+                false
             } else {
-                ProofVerdict::ProvenInputCausal
+                claims_sufficiency
             };
-            out.cause_kind = if factor.kind == "perturbation" {
-                "single_perturbation".to_string()
-            } else {
-                "single_env_factor".to_string()
-            };
+            out.pass_twin = Some(TwinRunSummary::from_record(&pass_cand));
+            out.fail_twin = Some(TwinRunSummary::from_record(&fail_cand));
+            out.verification = ProofVerification::default();
+            out.minimal_events_diff.clear();
+            out.probes_executed = probes;
+            out.outcome_breakdown = bd;
+            out.explanation = format!(
+                "Not fixed: on the current code {pass_setting} passes (run '{}') while {fail_setting} still fails with the proof's failure ({reference_text}, run '{}').",
+                pass_cand.run_id, fail_cand.run_id
+            );
+            return Ok(out);
         }
-        out.necessity_proven = true;
-        out.sufficiency_proven = true;
-        out.pass_twin = Some(TwinRunSummary::from_record(&pass_cand));
-        out.fail_twin = Some(TwinRunSummary::from_record(&fail_cand));
-        out.verification = ProofVerification::default();
-        out.minimal_events_diff.clear();
-        out.probes_executed = 2;
-        out.outcome_breakdown = bd;
-        out.explanation = format!(
-            "Not fixed: on the current code {pass_setting} passes (run '{}') while {fail_setting} still fails with the proof's failure ({reference_text}, run '{}').",
-            pass_cand.run_id, fail_cand.run_id
-        );
-        return Ok(out);
+
+        let (clean_spec, clean_plus_spec) = match reconstruct_sufficiency_contrast(
+            store,
+            proof,
+            factor,
+            &pass_req,
+            &fail_req,
+            &base_req,
+            &all_env_dims,
+        ) {
+            Ok(specs) => specs,
+            Err(why) => {
+                delete_passes(&[&pass_cand, &fail_cand]);
+                return Ok(inconclusive_verification(
+                    proof,
+                    "verification_sufficiency_unverifiable",
+                    format!(
+                        "Factor verification is inconclusive: necessity held ({pass_setting} passed in '{}', {fail_setting} failed in '{}'), but the clean baseline sufficiency contrast could not be reconstructed ({why}).",
+                        pass_cand.run_id, fail_cand.run_id
+                    ),
+                    probes,
+                    bd,
+                ));
+            }
+        };
+
+        let clean_cand = run_contrast_spec(store, adapter, &clean_spec)?;
+        let clean_plus_cand = run_contrast_spec(store, adapter, &clean_plus_spec)?;
+        probes += 2;
+        bd.add_outcome(classify_outcome(&clean_cand));
+        bd.add_outcome(classify_outcome(&clean_plus_cand));
+        let clean_ok = is_evidence_eligible(&clean_cand, EvidenceRole::PassingTwin);
+        let clean_plus_class = classify_fresh_run(&clean_plus_cand, reference.as_ref());
+
+        if clean_ok && clean_plus_class == FreshRunClass::MatchingFailure {
+            let mut out = proof.clone();
+            if !proof.verdict.is_proven() {
+                out.verdict = if factor.kind == "perturbation" {
+                    ProofVerdict::ProvenPerturbationCausal
+                } else {
+                    ProofVerdict::ProvenInputCausal
+                };
+                out.cause_kind = if factor.kind == "perturbation" {
+                    "single_perturbation".to_string()
+                } else {
+                    "single_env_factor".to_string()
+                };
+            }
+            out.necessity_proven = true;
+            out.sufficiency_proven = true;
+            out.pass_twin = Some(TwinRunSummary::from_record(&pass_cand));
+            out.fail_twin = Some(TwinRunSummary::from_record(&fail_cand));
+            out.verification = ProofVerification::default();
+            out.minimal_events_diff.clear();
+            out.probes_executed = probes;
+            out.outcome_breakdown = bd;
+            let rc = out.replay_config.get_or_insert_with(|| {
+                ProofReplayConfig::from_request_and_record(&fail_req, None)
+            });
+            rc.sufficiency_pass_twin = Some(TwinRunSummary::from_record(&clean_cand));
+            rc.sufficiency_fail_twin = Some(TwinRunSummary::from_record(&clean_plus_cand));
+            out.explanation = format!(
+                "Not fixed: on the current code both necessity ({pass_setting} passes in '{}', {fail_setting} fails in '{}') and sufficiency (clean baseline passes in '{}', clean+{fail_setting} fails with {reference_text} in '{}') still hold.",
+                pass_cand.run_id, fail_cand.run_id, clean_cand.run_id, clean_plus_cand.run_id
+            );
+            return Ok(out);
+        }
+
+        delete_passes(&[&pass_cand, &fail_cand, &clean_cand, &clean_plus_cand]);
+        let detail = if !clean_ok {
+            format!(
+                "the clean baseline did not produce an evidence-eligible pass ({})",
+                describe_fresh_run(&clean_cand)
+            )
+        } else {
+            format!(
+                "clean+{fail_setting} did not reproduce the proof's failure ({reference_text}): {}",
+                describe_fresh_run(&clean_plus_cand)
+            )
+        };
+        return Ok(inconclusive_verification(
+            proof,
+            "verification_sufficiency_not_proven",
+            format!(
+                "Factor verification is inconclusive: necessity held ({pass_setting} passed, {fail_setting} failed), but isolated sufficiency is not proven because {detail}."
+            ),
+            probes,
+            bd,
+        ));
     }
+
     delete_passes(&[&pass_cand, &fail_cand]);
     let (cause_kind, what) = if pass_ok && fail_class == FreshRunClass::OtherFailure {
         (
@@ -6409,9 +7336,29 @@ fn verify_factor_proof(
         proof,
         cause_kind,
         format!("Factor verification is inconclusive: {what}."),
-        2,
+        probes,
         bd,
     ))
+}
+
+fn restore_build_evidence_config(evidence: &BuildCausalEvidence) -> (Vec<String>, Option<bool>) {
+    let mut args = evidence.gradle_args.clone();
+    match evidence.configuration_cache_enabled {
+        Some(true) => {
+            args.retain(|a| a != "--no-configuration-cache");
+            if !args.iter().any(|a| a == "--configuration-cache") {
+                args.push("--configuration-cache".to_string());
+            }
+        }
+        Some(false) => {
+            args.retain(|a| a != "--configuration-cache");
+            if !args.iter().any(|a| a == "--no-configuration-cache") {
+                args.push("--no-configuration-cache".to_string());
+            }
+        }
+        None => {}
+    }
+    (args, evidence.configuration_cache_enabled)
 }
 
 /// Re-verify an existing [`CausalProof`] against the current codebase or build to determine
@@ -6467,24 +7414,21 @@ pub fn verify_proof(
                 let project_dir = Path::new(&evidence.project_dir);
                 crate::bisect_tasks::clean_all_gradle_build_dirs(project_dir)?;
                 let gradlew = resolve_gradlew(project_dir)?;
-                let mut gradle_args = evidence.gradle_args.clone();
-                if !gradle_args.iter().any(|a| a == "--no-configuration-cache") {
-                    gradle_args.retain(|a| a != "--configuration-cache");
-                    gradle_args.push("--no-configuration-cache".to_string());
-                }
-                let bisect_cfg = BisectTasksConfig {
-                    project_dir: evidence.project_dir.clone(),
-                    tasks: evidence.tasks.clone(),
-                    passing_order: None,
-                    failing_order: None,
-                    output_files: output_files.clone(),
-                    gradle_args,
-                    check_seeds: 2,
-                    base_seed: 0,
-                    max_runs: 10,
-                    snapshot: Default::default(),
-                };
-                execute_gradle_task_order(project_dir, &gradlew, &bisect_cfg, order)
+                let (gradle_args, cc_mode) = restore_build_evidence_config(evidence);
+                execute_gradle_with_task_control_options(
+                    project_dir,
+                    &gradlew,
+                    &evidence.tasks,
+                    &gradle_args,
+                    &output_files,
+                    Some(order),
+                    None,
+                    None,
+                    crate::bisect_tasks::TaskControlOptions {
+                        configuration_cache: cc_mode,
+                        ..Default::default()
+                    },
+                )
             };
 
             let eval: &mut dyn FnMut(&[String]) -> Result<TaskOrderEval> = match build_eval_opt {
@@ -6551,19 +7495,21 @@ pub fn verify_proof(
                     let project_dir = Path::new(&evidence.project_dir);
                     crate::bisect_tasks::clean_all_gradle_build_dirs(project_dir)?;
                     let gradlew = resolve_gradlew(project_dir)?;
-                    let bisect_cfg = BisectTasksConfig {
-                        project_dir: evidence.project_dir.clone(),
-                        tasks: evidence.tasks.clone(),
-                        passing_order: None,
-                        failing_order: None,
-                        output_files: output_files.clone(),
-                        gradle_args: evidence.gradle_args.clone(),
-                        check_seeds: 2,
-                        base_seed: 0,
-                        max_runs: 10,
-                        snapshot: Default::default(),
-                    };
-                    execute_gradle_task_order(project_dir, &gradlew, &bisect_cfg, order)
+                    let (gradle_args, cc_mode) = restore_build_evidence_config(evidence);
+                    execute_gradle_with_task_control_options(
+                        project_dir,
+                        &gradlew,
+                        &evidence.tasks,
+                        &gradle_args,
+                        &output_files,
+                        Some(order),
+                        None,
+                        None,
+                        crate::bisect_tasks::TaskControlOptions {
+                            configuration_cache: cc_mode,
+                            ..Default::default()
+                        },
+                    )
                 };
                 let eval: &mut dyn FnMut(&[String]) -> Result<TaskOrderEval> = match build_eval_opt {
                     Some(e) => e,
@@ -9623,7 +10569,11 @@ exit 0
         fs::create_dir_all(proj.join("buildSrc/build")).unwrap();
         fs::write(proj.join("buildSrc/build/stale.jar"), "buildsrc-stale").unwrap();
         fs::create_dir_all(proj.join("sub-a/build")).unwrap();
+        fs::write(proj.join("sub-a/build.gradle.kts"), "// subproject a\n").unwrap();
         fs::write(proj.join("sub-a/build/stale.txt"), "sub-a-stale").unwrap();
+        let pkg_build_java = proj.join("src/main/java/com/example/build/BuildConfig.java");
+        fs::create_dir_all(pkg_build_java.parent().unwrap()).unwrap();
+        fs::write(&pkg_build_java, "package com.example.build;\nclass BuildConfig {}\n").unwrap();
 
         let script = r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -9654,12 +10604,17 @@ exit 0
             &proj.to_string_lossy(),
             "sub-a/build/out.txt",
         );
-        proof.build_evidence.as_mut().unwrap().gradle_args =
-            vec!["--configuration-cache".to_string()];
+        let ev = proof.build_evidence.as_mut().unwrap();
+        ev.gradle_args = vec!["--configuration-cache".to_string()];
+        ev.configuration_cache_enabled = Some(false);
 
         let verified = verify_proof(None, None, &proof, None).unwrap();
         assert_eq!(verified.verdict, ProofVerdict::Fixed);
         assert_eq!(verified.cause_kind, "fixed");
+        assert!(
+            pkg_build_java.is_file(),
+            "source package directory named 'build' must never be deleted"
+        );
 
         let logged = fs::read_to_string(&args_log).unwrap();
         let lines: Vec<&str> = logged.lines().collect();
@@ -9667,12 +10622,1144 @@ exit 0
         for line in lines {
             assert!(
                 line.contains("--no-configuration-cache"),
-                "expected --no-configuration-cache in verify run: {line}"
+                "expected --no-configuration-cache when configuration_cache_enabled=Some(false): {line}"
             );
             assert!(
                 !line.split_whitespace().any(|t| t == "--configuration-cache"),
-                "verify run must not keep --configuration-cache: {line}"
+                "verify run must not keep --configuration-cache when disabled: {line}"
             );
         }
+    }
+
+    #[test]
+    fn rt03_enumerate_and_roundtrip_all_supported_perturbations() {
+        let p = PerturbationConfig {
+            clock_chaos: true,
+            clock_epoch: Some(ClockEpoch::Dst),
+            listdir_shuffle: true,
+            hermetic_fs: true,
+            fail_on_unhermetic_fs: true,
+            scrub_env: true,
+            gc_chaos: true,
+            test_order_seed: Some(77),
+            check_state_leak: true,
+            detect_subprocess: true,
+            detect_lock_cycles: true,
+            detect_races: true,
+            check_resource_leaks: true,
+            cancel_chaos: true,
+            seed_entropy: true,
+            spurious_wakeups: true,
+            stale_reads: true,
+            timeout_chaos: true,
+            interrupt_chaos: true,
+            collection_shuffle: true,
+            check_static_mutation: true,
+            detect_port_leaks: true,
+            detect_check_then_act: true,
+            detect_fragile_asserts: true,
+            shuffle_classpath: true,
+            step_cost_ns: Some(250),
+            sleep_jitter_pct: Some(15),
+            fail_on_unmanaged: true,
+            unmanaged_policy: Some(crate::schema::UnmanagedPolicy::Fail),
+            executor_descriptors: Some("executors.json".to_string()),
+            queue_delay_max_ms: Some(120),
+            fault_specs: vec![
+                crate::fault_spec::parse_inline_fault_rule("http:api.example.com=status:503")
+                    .unwrap(),
+            ],
+            sql_row_shuffle: true,
+            detect_fs_case_mismatch: true,
+            check_obstruction_freedom: true,
+            tz_chaos: true,
+            locale_chaos: true,
+            fs_chaos: true,
+            dns_chaos: true,
+            net_record: true,
+            net_replay: true,
+            propagate_children: true,
+            sleep_scale_factor: Some("2x".to_string()),
+            sleep_scale_site: Some("Sleeper.java:14".to_string()),
+            ..PerturbationConfig::default()
+        };
+
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![make_event(0, "T0", EventKind::RunStart, "start", "", "")];
+        let dir = write_mock_run(&store, "all_perts", RunStatus::Fail, 1, &events, None, Some(true));
+        let (mut rec, _) = store.read_run_record("all_perts").unwrap();
+        rec.perturbations = p.clone();
+        rec.fail_on_external_io = true;
+        rec.fault_inject = vec!["io:timeout".to_string()];
+        store.write_run_record(&dir, &rec).unwrap();
+
+        let active = enumerate_active_perturbations(&rec);
+        let active_names: BTreeSet<&str> = active.iter().map(ActivePerturbation::name).collect();
+        for expected in [
+            "sqlRowShuffle",
+            "detectFsCaseMismatch",
+            "checkObstructionFreedom",
+            "tzChaos",
+            "localeChaos",
+            "fsChaos",
+            "dnsChaos",
+            "netRecord",
+            "netReplay",
+            "propagateChildren",
+            "sleepScaleFactor",
+            "sleepScaleSite",
+        ] {
+            assert!(
+                active_names.contains(expected),
+                "missing active perturbation {expected}: {active_names:?}"
+            );
+        }
+
+        // Every PerturbationConfig-backed Capability in perturbation_caps::CAPABILITIES must map
+        // through enumerate_active_perturbations and round-trip through apply_factor_value.
+        for &(cap, _, _, _) in crate::prng::perturbation_caps::CAPABILITIES {
+            if cap == crate::prng::perturbation_caps::Capability::PortIsolation {
+                continue;
+            }
+            let cap_name = match cap {
+                crate::prng::perturbation_caps::Capability::TzChaos => "tzChaos",
+                crate::prng::perturbation_caps::Capability::LocaleChaos => "localeChaos",
+                crate::prng::perturbation_caps::Capability::FsChaos => "fsChaos",
+                crate::prng::perturbation_caps::Capability::DnsChaos => "dnsChaos",
+                crate::prng::perturbation_caps::Capability::SqlRowShuffle => "sqlRowShuffle",
+                crate::prng::perturbation_caps::Capability::DetectFsCaseMismatch => {
+                    "detectFsCaseMismatch"
+                }
+                crate::prng::perturbation_caps::Capability::NetRecord => "netRecord",
+                crate::prng::perturbation_caps::Capability::NetReplay => "netReplay",
+                crate::prng::perturbation_caps::Capability::CancelChaos => "cancelChaos",
+                crate::prng::perturbation_caps::Capability::CheckObstructionFreedom => {
+                    "checkObstructionFreedom"
+                }
+                crate::prng::perturbation_caps::Capability::PropagateChildren => {
+                    "propagateChildren"
+                }
+                crate::prng::perturbation_caps::Capability::FaultSpec => "faultSpecs",
+                crate::prng::perturbation_caps::Capability::QueueDelayMaxMs => "queueDelayMaxMs",
+                crate::prng::perturbation_caps::Capability::ExecutorDescriptors => {
+                    "executorDescriptors"
+                }
+                crate::prng::perturbation_caps::Capability::PortIsolation => unreachable!(),
+            };
+            assert!(
+                active_names.contains(cap_name),
+                "capability {cap:?} ({cap_name}) missing from enumerate_active_perturbations"
+            );
+        }
+
+        // Clean baseline disabling reverts every single active perturbation.
+        let base_req = build_request_from_record(&rec, &ProveConfig::default());
+        let mut clean_req = base_req.clone();
+        for pert in &active {
+            pert.set_enabled(&mut clean_req, false);
+        }
+        assert!(enumerate_active_perturbations_for_request(&clean_req).is_empty());
+        assert_eq!(clean_req.perturbations, PerturbationConfig::default());
+        assert!(!clean_req.fail_on_external_io);
+        assert!(clean_req.fault_inject.is_empty());
+
+        // Serialization via ProofReplayConfig preserves all perturbation fields.
+        let rc = ProofReplayConfig::from_request_and_record(&base_req, Some(&rec));
+        let json = serde_json::to_string(&rc).unwrap();
+        let decoded: ProofReplayConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.perturbations, p);
+
+        // apply_factor_value toggles every active perturbation off and back on cleanly.
+        for pert in &active {
+            let factor = FactorIntervention {
+                kind: "perturbation".to_string(),
+                name: pert.name().to_string(),
+                pass_value: pert.pass_value(),
+                fail_value: pert.fail_value(),
+            };
+            let mut toggled = clean_req.clone();
+            apply_factor_value(&mut toggled, &factor, true);
+            assert!(
+                !enumerate_active_perturbations_for_request(&toggled).is_empty(),
+                "apply_factor_value failed to enable {}",
+                factor.name
+            );
+            apply_factor_value(&mut toggled, &factor, false);
+            assert!(
+                enumerate_active_perturbations_for_request(&toggled).is_empty(),
+                "apply_factor_value failed to disable {}",
+                factor.name
+            );
+        }
+
+        // End-to-end isolation + verification of sqlRowShuffle, detectFsCaseMismatch, fsChaos, dnsChaos.
+        struct FieldToggleAdapter;
+        impl WorkerAdapter for FieldToggleAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+target_flag = cfg["target"]
+triggered = bool(cfg.get(target_flag, False))
+events = [
+    {"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""},
+    {"step": 1, "t": 100, "tid": "T0", "kind": "STEP", "op": "check", "loc": "mod.py:5", "res": "bad" if triggered else "ok", "detail": ""},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little") + bytes([0, 0])
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(data)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump({"status": "fail" if triggered else "pass", "exitCode": 1 if triggered else 0, "steps": 1, "virtualTimeNs": 100,
+               "failure": {"kind": "assertion", "message": f"{target_flag} triggered", "step": 1} if triggered else None}, out)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        for flag in ["sqlRowShuffle", "detectFsCaseMismatch", "fsChaos", "dnsChaos"] {
+            let run_id = format!("orig_{flag}");
+            let run_dir = write_mock_run(&store, &run_id, RunStatus::Fail, 1, &events, None, Some(true));
+            let (mut fail_rec, _) = store.read_run_record(&run_id).unwrap();
+            fail_rec.target = flag.to_string();
+            fail_rec.perturbations.clock_chaos = true;
+            match flag {
+                "sqlRowShuffle" => fail_rec.perturbations.sql_row_shuffle = true,
+                "detectFsCaseMismatch" => fail_rec.perturbations.detect_fs_case_mismatch = true,
+                "fsChaos" => fail_rec.perturbations.fs_chaos = true,
+                "dnsChaos" => fail_rec.perturbations.dns_chaos = true,
+                _ => unreachable!(),
+            }
+            fail_rec.failure = Some(FailureInfo {
+                kind: "assertion".to_string(),
+                message: format!("{flag} triggered"),
+                step: Some(1),
+                thread: Some("T0".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            });
+            store.write_run_record(&run_dir, &fail_rec).unwrap();
+
+            let proof = prove_perturbation_causation(
+                &store,
+                &FieldToggleAdapter,
+                &run_id,
+                &ProveConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(proof.verdict, ProofVerdict::ProvenPerturbationCausal, "{flag}: {}", proof.explanation);
+            assert_eq!(proof.factor.as_ref().unwrap().name, flag);
+            assert!(proof.sufficiency_proven);
+
+            let verified = verify_proof(Some(&store), Some(&FieldToggleAdapter), &proof, None).unwrap();
+            assert_eq!(verified.verdict, ProofVerdict::ProvenPerturbationCausal, "{flag}: {}", verified.explanation);
+            assert!(verified.sufficiency_proven);
+        }
+    }
+
+    #[test]
+    fn rt04_verify_factor_proof_checks_sufficiency_for_multi_factor_configs() {
+        use std::sync::Mutex;
+
+        // Mode 0: staleReads alone fails (both necessity & sufficiency hold).
+        // Mode 1: conjunction (staleReads && clockChaos required): necessity holds, sufficiency FAILS (clean+staleReads passes).
+        // Mode 2: clockChaos masks staleReads: full passes, isolated clean+staleReads STILL fails.
+        struct MultiFactorVerifyAdapter {
+            mode: Mutex<u8>,
+        }
+        impl WorkerAdapter for MultiFactorVerifyAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let m = *self.mode.lock().unwrap();
+                let script = format!(
+                    r#"
+import json, os, sys
+mode = {m}
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+sr = bool(cfg.get("staleReads", False))
+cc = bool(cfg.get("clockChaos", False))
+if mode == 0:
+    fail = sr
+elif mode == 1:
+    fail = sr and cc
+else:
+    fail = sr and (not cc)
+events = [
+    {{"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""}},
+    {{"step": 1, "t": 100, "tid": "T0", "kind": "STEP", "op": "read", "loc": "cache.py:9", "res": "bad" if fail else "ok", "detail": ""}},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little") + bytes([0, 0])
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(data)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump({{"status": "fail" if fail else "pass", "exitCode": 1 if fail else 0, "steps": 1, "virtualTimeNs": 100,
+               "failure": {{"kind": "assertion", "message": "counter mismatch", "step": 1}} if fail else None}}, out)
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script,
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![make_event(0, "T0", EventKind::RunStart, "start", "", "")];
+        let dir = write_mock_run(&store, "mf_orig", RunStatus::Fail, 1, &events, None, Some(true));
+        let (mut rec, _) = store.read_run_record("mf_orig").unwrap();
+        rec.perturbations.clock_chaos = true;
+        rec.perturbations.stale_reads = true;
+        rec.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "counter mismatch".to_string(),
+            step: Some(1),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        store.write_run_record(&dir, &rec).unwrap();
+
+        let adapter = MultiFactorVerifyAdapter {
+            mode: Mutex::new(0),
+        };
+        let proof = prove_perturbation_causation(
+            &store,
+            &adapter,
+            "mf_orig",
+            &ProveConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenPerturbationCausal);
+        assert!(proof.sufficiency_proven);
+
+        // Delete twins and original from store so verify_proof must reconstruct from replay_config.
+        if let Some(pt) = &proof.pass_twin {
+            let _ = store.delete_run(&pt.run_id);
+        }
+        if let Some(ft) = &proof.fail_twin {
+            let _ = store.delete_run(&ft.run_id);
+        }
+        let _ = store.delete_run("mf_orig");
+
+        // 1) Sufficiency holds: verifies both necessity and sufficiency (4 probes).
+        let still_ok = verify_proof(Some(&store), Some(&adapter), &proof, None).unwrap();
+        assert_eq!(still_ok.verdict, ProofVerdict::ProvenPerturbationCausal);
+        assert!(still_ok.necessity_proven && still_ok.sufficiency_proven);
+        assert_eq!(still_ok.probes_executed, 4);
+        assert!(still_ok
+            .replay_config
+            .as_ref()
+            .and_then(|rc| rc.sufficiency_pass_twin.as_ref())
+            .is_some());
+        assert!(still_ok
+            .replay_config
+            .as_ref()
+            .and_then(|rc| rc.sufficiency_fail_twin.as_ref())
+            .is_some());
+
+        // 2) Necessity passes while isolated sufficiency fails (clean+staleReads passes).
+        *adapter.mode.lock().unwrap() = 1;
+        let suff_failed = verify_proof(Some(&store), Some(&adapter), &proof, None).unwrap();
+        assert_eq!(suff_failed.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(suff_failed.cause_kind, "verification_sufficiency_not_proven");
+        assert!(!suff_failed.sufficiency_proven);
+        assert_eq!(suff_failed.probes_executed, 4);
+
+        // Re-verifying verification_sufficiency_not_proven while mode=0 recovers ProvenPerturbationCausal.
+        *adapter.mode.lock().unwrap() = 0;
+        let recovered = verify_proof(Some(&store), Some(&adapter), &suff_failed, None).unwrap();
+        assert_eq!(recovered.verdict, ProofVerdict::ProvenPerturbationCausal);
+        assert!(recovered.sufficiency_proven);
+
+        // 3) Full configuration passes while clean+staleReads STILL fails -> not fixed!
+        *adapter.mode.lock().unwrap() = 2;
+        let hidden_bug = verify_proof(Some(&store), Some(&adapter), &proof, None).unwrap();
+        assert_eq!(hidden_bug.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(hidden_bug.cause_kind, "still_failing");
+        assert!(!hidden_bug.sufficiency_proven);
+        assert!(hidden_bug.fail_twin.is_some());
+
+        // 4) Un-reconstructible clean contrast (replay_config stripped, runs gone):
+        let mut unreconstructible = proof.clone();
+        unreconstructible.replay_config = None;
+        if let Some(pt) = &unreconstructible.pass_twin {
+            let _ = store.delete_run(&pt.run_id);
+        }
+        if let Some(ft) = &unreconstructible.fail_twin {
+            let _ = store.delete_run(&ft.run_id);
+        }
+        *adapter.mode.lock().unwrap() = 0;
+        let unverified =
+            verify_proof(Some(&store), Some(&adapter), &unreconstructible, None).unwrap();
+        assert_eq!(unverified.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(
+            unverified.cause_kind,
+            "verification_sufficiency_unverifiable"
+        );
+        assert!(!unverified.sufficiency_proven);
+    }
+
+    #[test]
+    fn rt05_prove_build_handles_reversed_orders_and_distinct_failure_identities() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let cfg = ProveBuildConfig {
+            project_dir: "/tmp/proj".to_string(),
+            tasks: s(&[":gen", ":use"]),
+            ..Default::default()
+        };
+
+        // 1) "passing_order" fails and "failing_order" passes -> swap and isolate causal pair, never ProvenDeterministic.
+        let reversed = prove_build_causation_with_eval(
+            &s(&[":use", ":gen"]),
+            &s(&[":gen", ":use"]),
+            &cfg,
+            |order| {
+                let g = order.iter().position(|t| t == ":gen").unwrap();
+                let u = order.iter().position(|t| t == ":use").unwrap();
+                let ok = g < u;
+                Ok(TaskOrderEval {
+                    passed: ok,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if ok {
+                        String::new()
+                    } else {
+                        "missing output from :gen".to_string()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(reversed.verdict, ProofVerdict::ProvenBuildCausal);
+        let ev = reversed.build_evidence.as_ref().unwrap();
+        assert_eq!(ev.pass_order, s(&[":gen", ":use"]));
+        assert_eq!(ev.fail_order, s(&[":use", ":gen"]));
+
+        // 2) Both distinct orders fail with DIFFERENT failure identities -> Inconclusive, never ProvenDeterministic.
+        let diff_fail = prove_build_causation_with_eval(
+            &s(&[":gen", ":use"]),
+            &s(&[":use", ":gen"]),
+            &cfg,
+            |order| {
+                let excerpt = if order.first().map(String::as_str) == Some(":gen") {
+                    "Task :gen FAILED\nerror: bad input\nBUILD FAILED in 1s"
+                } else {
+                    "Task :use FAILED\nerror: missing output\nBUILD FAILED in 1s"
+                };
+                Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: excerpt.to_string(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(diff_fail.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(diff_fail.cause_kind, "different_failures");
+
+        // 3) Both distinct orders fail with matching normalized failure (differing only in duration) -> ProvenDeterministic.
+        let same_fail = prove_build_causation_with_eval(
+            &s(&[":gen", ":use"]),
+            &s(&[":use", ":gen"]),
+            &cfg,
+            |order| {
+                let secs = if order.first().map(String::as_str) == Some(":gen") {
+                    "1s"
+                } else {
+                    "9s"
+                };
+                Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: format!("Execution failed for task ':use'.\nBUILD FAILED in {secs}"),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(same_fail.verdict, ProofVerdict::ProvenDeterministic);
+
+        // 4) Identical passing and failing orders failing -> Inconclusive ("no_conflict").
+        let identical = prove_build_causation_with_eval(
+            &s(&[":gen", ":use"]),
+            &s(&[":gen", ":use"]),
+            &cfg,
+            |_| {
+                Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: "compile error".to_string(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(identical.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(identical.cause_kind, "no_conflict");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rt06_build_causal_persists_and_restores_configuration_cache_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Legacy BuildCausalEvidence without configurationCacheEnabled deserializes as None
+        // and preserves gradle_args during verify_proof.
+        let legacy_json = r#"{
+            "schemaVersion": "rewind-proof/v1",
+            "verdict": "PROVEN_BUILD_CAUSAL",
+            "causeKind": "single_adjacent_task_swap",
+            "commonPrefixSteps": 0,
+            "minimalDiffSize": 1,
+            "pivot": null,
+            "flippedOrder": null,
+            "minimalEventsDiff": [],
+            "passTwin": null,
+            "failTwin": null,
+            "necessityProven": true,
+            "sufficiencyProven": true,
+            "verification": {"passReplayedIdentical": true, "failReplayedIdentical": true, "prefixIdentical": true},
+            "explanation": "legacy",
+            "buildEvidence": {
+                "projectDir": "/tmp/legacy",
+                "tasks": [":gen", ":use"],
+                "gradleArgs": ["--configuration-cache"],
+                "passOrder": [":gen", ":use"],
+                "failOrder": [":use", ":gen"],
+                "swappedPair": [":gen", ":use"],
+                "kotlinFix": "",
+                "groovyFix": "",
+                "inputsFix": "",
+                "passOutputHashes": {},
+                "failOutputHashes": {},
+                "failureExcerpt": null
+            },
+            "probesExecuted": 4
+        }"#;
+        let legacy: CausalProof = serde_json::from_str(legacy_json).unwrap();
+        let legacy_ev = legacy.build_evidence.as_ref().unwrap();
+        assert_eq!(legacy_ev.configuration_cache_enabled, None);
+        assert_eq!(
+            restore_build_evidence_config(legacy_ev),
+            (vec!["--configuration-cache".to_string()], None)
+        );
+
+        // Helper for building a mock CC-aware Gradle project.
+        let setup_proj = |cc_incompatible: bool| {
+            let dir = tempdir().unwrap();
+            let proj = dir.path();
+            fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"cc-demo\"\n").unwrap();
+            fs::write(proj.join("build.gradle.kts"), "// root\n").unwrap();
+            let script = format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> args.log
+has_cc=0
+has_no_cc=0
+for arg in "$@"; do
+  case "$arg" in
+    --configuration-cache) has_cc=1 ;;
+    --no-configuration-cache) has_no_cc=1 ;;
+  esac
+done
+if [ "{cc_incompatible}" = "true" ] && [ "$has_cc" -eq 1 ] && [ "$has_no_cc" -eq 0 ]; then
+  echo "Configuration cache problems found in this build." >&2
+  exit 1
+fi
+order=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*) order="${{arg#-Prewind.taskOrder=}}" ;;
+  esac
+done
+if [ -z "$order" ] && [ -f .rewind/active-task-order.bin ]; then
+  # Extract task names in active-task-order.bin order cleanly via python3 (RWTO0001 format).
+  order=$(python3 -c '
+import struct
+with open(".rewind/active-task-order.bin", "rb") as f:
+    data = f.read()
+assert data[:8] == b"RWTO0001"
+n = struct.unpack("<I", data[24:28])[0]
+pos = 28
+out = []
+for _ in range(n):
+    l = struct.unpack("<I", data[pos:pos+4])[0]
+    pos += 4
+    out.append(data[pos:pos+l].decode())
+    pos += l
+print(",".join(out))
+')
+fi
+mkdir -p build/reports/rewind
+printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
+if [ "$order" = ":use,:gen" ]; then
+  echo "missing generated artifact" >&2
+  exit 1
+fi
+exit 0
+"#
+            );
+            let gradlew = proj.join("gradlew");
+            fs::write(&gradlew, script).unwrap();
+            let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&gradlew, perms).unwrap();
+            dir
+        };
+
+        // Case A: CC works cleanly -> persisted Some(true) and restored with --configuration-cache.
+        let dir_cc = setup_proj(false);
+        let cfg_cc = ProveBuildConfig {
+            project_dir: dir_cc.path().to_string_lossy().into_owned(),
+            tasks: vec![":gen".to_string(), ":use".to_string()],
+            passing_order: Some(vec![":gen".to_string(), ":use".to_string()]),
+            failing_order: Some(vec![":use".to_string(), ":gen".to_string()]),
+            gradle_args: vec!["--configuration-cache".to_string()],
+            ..Default::default()
+        };
+        let proof_cc = prove_build_causation(&cfg_cc).unwrap();
+        assert_eq!(proof_cc.verdict, ProofVerdict::ProvenBuildCausal);
+        assert_eq!(
+            proof_cc.build_evidence.as_ref().unwrap().configuration_cache_enabled,
+            Some(true)
+        );
+        let log_path_cc = dir_cc.path().join("args.log");
+        fs::write(&log_path_cc, "").unwrap();
+        let verified_cc = verify_proof(None, None, &proof_cc, None).unwrap();
+        assert_eq!(verified_cc.verdict, ProofVerdict::ProvenBuildCausal);
+        let verify_log_cc = fs::read_to_string(&log_path_cc).unwrap();
+        assert_eq!(verify_log_cc.lines().count(), 2);
+        for line in verify_log_cc.lines() {
+            assert!(line.contains("--configuration-cache"), "expected --configuration-cache: {line}");
+            assert!(!line.contains("--no-configuration-cache"), "unexpected --no-configuration-cache: {line}");
+        }
+
+        // Case B: CC fails incompatibility and falls back -> persisted Some(false) and verify disables CC.
+        let dir_nocc = setup_proj(true);
+        let cfg_nocc = ProveBuildConfig {
+            project_dir: dir_nocc.path().to_string_lossy().into_owned(),
+            tasks: vec![":gen".to_string(), ":use".to_string()],
+            passing_order: Some(vec![":gen".to_string(), ":use".to_string()]),
+            failing_order: Some(vec![":use".to_string(), ":gen".to_string()]),
+            gradle_args: vec!["--configuration-cache".to_string()],
+            ..Default::default()
+        };
+        let proof_nocc = prove_build_causation(&cfg_nocc).unwrap();
+        assert_eq!(proof_nocc.verdict, ProofVerdict::ProvenBuildCausal);
+        assert_eq!(
+            proof_nocc.build_evidence.as_ref().unwrap().configuration_cache_enabled,
+            Some(false)
+        );
+        let log_path_nocc = dir_nocc.path().join("args.log");
+        fs::write(&log_path_nocc, "").unwrap();
+        let verified_nocc = verify_proof(None, None, &proof_nocc, None).unwrap();
+        assert_eq!(verified_nocc.verdict, ProofVerdict::ProvenBuildCausal);
+        let verify_log_nocc = fs::read_to_string(&log_path_nocc).unwrap();
+        assert_eq!(verify_log_nocc.lines().count(), 2);
+        for line in verify_log_nocc.lines() {
+            assert!(line.contains("--no-configuration-cache"), "expected --no-configuration-cache: {line}");
+            assert!(!line.split_whitespace().any(|t| t == "--configuration-cache"), "unexpected --configuration-cache: {line}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rt07_verify_build_rejects_partial_pass_and_empty_fail_task_order_logs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let setup = |script: &str| {
+            let dir = tempdir().unwrap();
+            let proj = dir.path();
+            fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"rt07\"\n").unwrap();
+            fs::write(proj.join("build.gradle.kts"), "// root\n").unwrap();
+            let gradlew = proj.join("gradlew");
+            fs::write(&gradlew, script).unwrap();
+            let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&gradlew, perms).unwrap();
+            dir
+        };
+
+        // Passing build emits only ':gen' when [':gen', ':use'] were requested -> OrderNotEnforced.
+        let dir_partial = setup(
+            r#"#!/usr/bin/env bash
+mkdir -p build/reports/rewind
+printf '# rewind\n:gen\n' > build/reports/rewind/task-order.txt
+exit 0
+"#,
+        );
+        let partial_proof = make_build_causal_proof_with_outputs(
+            &dir_partial.path().to_string_lossy(),
+            "build/out.txt",
+        );
+        let err_partial = verify_proof(None, None, &partial_proof, None).unwrap_err();
+        assert!(
+            err_partial
+                .downcast_ref::<crate::bisect_tasks::OrderNotEnforced>()
+                .is_some(),
+            "expected OrderNotEnforced for partial passing log: {err_partial}"
+        );
+
+        // Failing build emits header-only empty task-order.txt -> OrderNotEnforced.
+        let dir_empty_fail = setup(
+            r#"#!/usr/bin/env bash
+mkdir -p build/reports/rewind
+if [[ "$*" == *":gen,:use"* ]] || python3 -c '
+import struct, sys
+try:
+    d = open(".rewind/active-task-order.bin","rb").read()
+    assert d[:8] == b"RWTO0001"
+    n = struct.unpack("<I", d[24:28])[0]
+    p = 28; out = []
+    for _ in range(n):
+        l = struct.unpack("<I", d[p:p+4])[0]; p += 4
+        out.append(d[p:p+l].decode()); p += l
+    sys.exit(0 if out == [":gen", ":use"] else 1)
+except Exception:
+    sys.exit(1)
+'; then
+  printf '# rewind\n:gen\n:use\n' > build/reports/rewind/task-order.txt
+  mkdir -p build && printf 'ok' > build/out.txt
+  exit 0
+else
+  printf '# rewind header-only log\n' > build/reports/rewind/task-order.txt
+  exit 1
+fi
+"#,
+        );
+        let empty_fail_proof = make_build_causal_proof_with_outputs(
+            &dir_empty_fail.path().to_string_lossy(),
+            "build/out.txt",
+        );
+        let err_empty_fail = verify_proof(None, None, &empty_fail_proof, None).unwrap_err();
+        assert!(
+            err_empty_fail
+                .downcast_ref::<crate::bisect_tasks::OrderNotEnforced>()
+                .is_some(),
+            "expected OrderNotEnforced for empty failing log: {err_empty_fail}"
+        );
+
+        // Failing build emitting non-empty valid prefix [":use"] passes verification as ProvenBuildCausal.
+        let dir_valid_prefix = setup(
+            r#"#!/usr/bin/env bash
+mkdir -p build/reports/rewind build
+if python3 -c '
+import struct, sys
+d = open(".rewind/active-task-order.bin","rb").read()
+assert d[:8] == b"RWTO0001"
+n = struct.unpack("<I", d[24:28])[0]
+p = 28; out = []
+for _ in range(n):
+    l = struct.unpack("<I", d[p:p+4])[0]; p += 4
+    out.append(d[p:p+l].decode()); p += l
+sys.exit(0 if out == [":gen", ":use"] else 1)
+'; then
+  printf '# rewind\n:gen\n:use\n' > build/reports/rewind/task-order.txt
+  printf 'ok' > build/out.txt
+  exit 0
+else
+  printf '# rewind failed on first task\n:use\n' > build/reports/rewind/task-order.txt
+  exit 1
+fi
+"#,
+        );
+        let valid_prefix_proof = make_build_causal_proof_with_outputs(
+            &dir_valid_prefix.path().to_string_lossy(),
+            "build/out.txt",
+        );
+        let verified = verify_proof(None, None, &valid_prefix_proof, None).unwrap();
+        assert_eq!(verified.verdict, ProofVerdict::ProvenBuildCausal);
+    }
+
+    #[test]
+    fn rt10_build_request_and_replay_metadata_preserve_calibration_and_conflict_sites() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(1, "T0", EventKind::ThreadCreate, "spawn", "app.py:2", "T1"),
+            make_event(2, "T0", EventKind::MemRead, "read", "app.py:10", "x"),
+            make_event(3, "T1", EventKind::MemWrite, "write", "app.py:20", "x"),
+        ];
+        let sched = Schedule::new(
+            7,
+            vec![
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+            ],
+        );
+        let dir = write_mock_run(&store, "rt10_orig", RunStatus::Fail, 3, &events, Some(&sched), Some(true));
+        let (mut rec, _) = store.read_run_record("rt10_orig").unwrap();
+        rec.perturbations.calibration = crate::schema::RunCalibration::from_parts(
+            Some(99),
+            &["cal_site.py:1".to_string()],
+            Some(10),
+            Some(90),
+        );
+        store.write_run_record(&dir, &rec).unwrap();
+
+        // 1) Without .worker_config.json or template_req: preserves RunCalibration values.
+        let req_cal = build_request_from_record_with_dir(&rec, &ProveConfig::default(), Some(&dir));
+        assert_eq!(req_cal.pct_horizon, Some(99));
+        assert_eq!(req_cal.first_concurrent_step, Some(10));
+        assert_eq!(req_cal.last_concurrent_step, Some(90));
+        assert!(req_cal.conflict_sites.is_empty());
+
+        // 2) With .worker_config.json: preserves conflict_sites & overrides/fills calibration.
+        let wc = crate::schema::WorkerConfig {
+            run_id: "rt10_orig".to_string(),
+            run_dir: dir.to_string_lossy().into_owned(),
+            mode: "run".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 7,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            fork_from_step: None,
+            parent_schedule_path: None,
+            parent_events_path: None,
+            target: rec.target.clone(),
+            target_kind: "pytest".to_string(),
+            preempt_on: "shared-op".to_string(),
+            debug: false,
+            unmanaged_block_ms: 2000,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            clock_chaos: false,
+            clock_epoch: None,
+            clock_epoch_preset: None,
+            listdir_shuffle: false,
+            hermetic_fs: false,
+            fail_on_unhermetic_fs: false,
+            scrub_env: false,
+            gc_chaos: false,
+            test_order_seed: None,
+            check_state_leak: false,
+            detect_subprocess: false,
+            detect_lock_cycles: false,
+            detect_races: false,
+            check_resource_leaks: false,
+            cancel_chaos: false,
+            seed_entropy: false,
+            spurious_wakeups: false,
+            stale_reads: false,
+            timeout_chaos: false,
+            interrupt_chaos: false,
+            collection_shuffle: false,
+            check_static_mutation: false,
+            detect_port_leaks: false,
+            detect_check_then_act: false,
+            detect_fragile_asserts: false,
+            shuffle_classpath: false,
+            step_cost_ns: None,
+            sleep_jitter_pct: None,
+            fail_on_unmanaged: false,
+            unmanaged_policy: None,
+            executor_descriptors: None,
+            queue_delay_max_ms: None,
+            fault_specs: Vec::new(),
+            sql_row_shuffle: false,
+            detect_fs_case_mismatch: false,
+            check_obstruction_freedom: false,
+            tz_chaos: false,
+            locale_chaos: false,
+            fs_chaos: false,
+            dns_chaos: false,
+            net_record: false,
+            net_replay: false,
+            propagate_children: false,
+            port_isolation: false,
+            port_range_start: None,
+            port_range_end: None,
+            pass_fast: false,
+            first_concurrent_step: Some(2),
+            last_concurrent_step: Some(42),
+            pct_horizon: Some(55),
+            conflict_sites: vec!["app.py:10".to_string(), "app.py:20".to_string()],
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            turbo_prefix_until_step: None,
+            protocol_version: None,
+        };
+        fs::write(
+            dir.join(".worker_config.json"),
+            serde_json::to_string_pretty(&wc).unwrap(),
+        )
+        .unwrap();
+
+        let req_wc = build_request_from_record_with_dir(&rec, &ProveConfig::default(), Some(&dir));
+        assert_eq!(req_wc.pct_horizon, Some(55));
+        assert_eq!(req_wc.first_concurrent_step, Some(2));
+        assert_eq!(req_wc.last_concurrent_step, Some(42));
+        assert_eq!(
+            req_wc.conflict_sites,
+            vec!["app.py:10".to_string(), "app.py:20".to_string()]
+        );
+
+        // 3) template_req overrides worker config / calibration cleanly.
+        let mut tmpl = req_wc.clone();
+        tmpl.pct_horizon = Some(77);
+        tmpl.first_concurrent_step = Some(1);
+        tmpl.last_concurrent_step = Some(88);
+        tmpl.conflict_sites = vec!["tmpl.py:5".to_string()];
+        let cfg = ProveConfig {
+            template_req: Some(tmpl.clone()),
+            ..Default::default()
+        };
+        let req_tmpl = build_request_from_record_with_dir(&rec, &cfg, Some(&dir));
+        assert_eq!(req_tmpl.pct_horizon, Some(77));
+        assert_eq!(req_tmpl.first_concurrent_step, Some(1));
+        assert_eq!(req_tmpl.last_concurrent_step, Some(88));
+        assert_eq!(req_tmpl.conflict_sites, vec!["tmpl.py:5".to_string()]);
+
+        // 4) ProofReplayConfig persists all 4 fields and fallback_request_for_proof /
+        // synthesize_run_record / verify_proof restore them even after store runs are deleted.
+        let mut proof = build_inconclusive_proof(
+            "single_schedule_switch",
+            "switch".to_string(),
+            Some("rt10_orig".to_string()),
+            Some(rec.target.clone()),
+            Some(rec.seed),
+            1,
+        )
+        .with_replay_metadata(&req_tmpl, Some(&rec));
+        proof.verdict = ProofVerdict::ProvenCausal;
+        proof.pivot = Some(ProofPivot {
+            step: 2,
+            pass_tid: "T1".to_string(),
+            pass_loc: "app.py:20".to_string(),
+            pass_op: "write".to_string(),
+            fail_tid: "T0".to_string(),
+            fail_loc: "app.py:10".to_string(),
+            fail_op: "read".to_string(),
+        });
+        let rc = proof.replay_config.as_ref().unwrap();
+        assert_eq!(rc.pct_horizon, Some(77));
+        assert_eq!(rc.first_concurrent_step, Some(1));
+        assert_eq!(rc.last_concurrent_step, Some(88));
+        assert_eq!(rc.conflict_sites, vec!["tmpl.py:5".to_string()]);
+
+        let synth = proof.synthesize_run_record().unwrap();
+        assert_eq!(synth.perturbations.calibration.pct_horizon, Some(77));
+        assert_eq!(synth.perturbations.calibration.first_concurrent_step, Some(1));
+        assert_eq!(synth.perturbations.calibration.last_concurrent_step, Some(88));
+
+        let _ = store.delete_run("rt10_orig");
+        let restored = fallback_request_for_proof(Some(&store), &proof).unwrap();
+        assert_eq!(restored.pct_horizon, Some(77));
+        assert_eq!(restored.first_concurrent_step, Some(1));
+        assert_eq!(restored.last_concurrent_step, Some(88));
+        assert_eq!(restored.conflict_sites, vec!["tmpl.py:5".to_string()]);
+
+        // Capture what verify_proof actually passes to the worker config!
+        struct CaptureAdapter {
+            seen: std::sync::Mutex<Vec<(Option<u64>, Vec<String>, Option<u64>, Option<u64>)>>,
+        }
+        impl WorkerAdapter for CaptureAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.seen.lock().unwrap().push((
+                    req.pct_horizon,
+                    req.conflict_sites.clone(),
+                    req.first_concurrent_step,
+                    req.last_concurrent_step,
+                ));
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+events = [
+    {"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""},
+    {"step": 1, "t": 100, "tid": "T0", "kind": "STEP", "op": "done", "loc": "ok.py:1", "res": "", "detail": ""},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little") + bytes([0, 0])
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(data)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump({"status": "pass", "exitCode": 0, "steps": 1, "virtualTimeNs": 100, "failure": None}, out)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+        let adapter = CaptureAdapter {
+            seen: Default::default(),
+        };
+        let _ = verify_proof(Some(&store), Some(&adapter), &proof, None).unwrap();
+        let seen = adapter.seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        for entry in seen.iter() {
+            assert_eq!(
+                entry,
+                &(
+                    Some(77),
+                    vec!["tmpl.py:5".to_string()],
+                    Some(1),
+                    Some(88)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn rt04_verify_env_factor_proof_checks_multi_factor_sufficiency() {
+        use std::sync::Mutex;
+
+        // Mode 0: TZ=America/Los_Angeles triggers bug regardless of LANG (both necessity and sufficiency pass).
+        // Mode 1: bug only triggers when TZ=America/Los_Angeles AND LANG=de-DE (necessity holds, sufficiency fails).
+        struct MultiEnvAdapter {
+            mode: Mutex<u8>,
+        }
+        impl WorkerAdapter for MultiEnvAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let m = *self.mode.lock().unwrap();
+                let script = format!(
+                    r#"
+import json, os, sys
+mode = {m}
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+tz = os.environ.get("TZ", cfg.get("timezone", "UTC"))
+lang = os.environ.get("LANG", cfg.get("locale", "C.UTF-8"))
+if mode == 0:
+    fail = (tz == "America/Los_Angeles")
+else:
+    fail = (tz == "America/Los_Angeles" and lang == "de-DE")
+events = [
+    {{"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""}},
+    {{"step": 1, "t": 100, "tid": "T0", "kind": "STEP", "op": "tz", "loc": "tz.py:3", "res": "bad" if fail else "ok", "detail": ""}},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little") + bytes([0, 0])
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(data)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump({{"status": "fail" if fail else "pass", "exitCode": 1 if fail else 0, "steps": 1, "virtualTimeNs": 100,
+               "failure": {{"kind": "assertion", "message": "tz failure", "step": 1}} if fail else None}}, out)
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script,
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![make_event(0, "T0", EventKind::RunStart, "start", "", "")];
+        let dir = write_mock_run(&store, "env_mf", RunStatus::Fail, 1, &events, None, Some(true));
+        let (mut rec, _) = store.read_run_record("env_mf").unwrap();
+        rec.timezone = "America/Los_Angeles".to_string();
+        rec.locale = "de-DE".to_string();
+        rec.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "tz failure".to_string(),
+            step: Some(1),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        store.write_run_record(&dir, &rec).unwrap();
+
+        let adapter = MultiEnvAdapter {
+            mode: Mutex::new(0),
+        };
+        let proof = prove_env_causation(&store, &adapter, "env_mf", &ProveConfig::default()).unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenInputCausal);
+        assert_eq!(proof.factor.as_ref().unwrap().name, "timezone");
+        assert!(proof.sufficiency_proven);
+
+        // Delete twins & original run so verify_proof reconstructs from replayConfig.
+        if let Some(pt) = &proof.pass_twin {
+            let _ = store.delete_run(&pt.run_id);
+        }
+        if let Some(ft) = &proof.fail_twin {
+            let _ = store.delete_run(&ft.run_id);
+        }
+        let _ = store.delete_run("env_mf");
+
+        let ok = verify_proof(Some(&store), Some(&adapter), &proof, None).unwrap();
+        assert_eq!(ok.verdict, ProofVerdict::ProvenInputCausal);
+        assert!(ok.sufficiency_proven);
+        assert_eq!(ok.probes_executed, 4);
+
+        *adapter.mode.lock().unwrap() = 1;
+        let broken_suff = verify_proof(Some(&store), Some(&adapter), &proof, None).unwrap();
+        assert_eq!(broken_suff.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(broken_suff.cause_kind, "verification_sufficiency_not_proven");
+        assert!(!broken_suff.sufficiency_proven);
     }
 }

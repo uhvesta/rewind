@@ -24,6 +24,8 @@ import org.gradle.api.tasks.testing.TestResult
 import org.gradle.api.tasks.wrapper.Wrapper
 import org.gradle.build.event.BuildEventsListenerRegistry
 import java.io.File
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -172,7 +174,6 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             parameters.outputFile.set(outputFile)
             parameters.rootDir.set(rootProjectDir)
             parameters.gradleUserHomeDir.set(project.gradle.gradleUserHomeDir)
-            parameters.buildStartTimeMillis.set(buildState?.buildStartTimeMillis ?: System.currentTimeMillis())
             parameters.gradleVersion.set(project.gradle.gradleVersion)
             parameters.javaVersion.set(System.getProperty("java.version").orEmpty())
             parameters.taskOrderSeed.set(taskOrderSeedProvider)
@@ -299,7 +300,7 @@ abstract class RewindDiagnosePlugin @Inject constructor(
                             val dir = File(rootDirForAnalysis, "build/reports/rewind/task-io")
                             for (task in allTasks) {
                                 if (task is Test || task is JavaExec) {
-                                    configureIoTracer(task as org.gradle.process.JavaForkOptions, task.path, tracer, dir)
+                                    configureIoTracer(task as org.gradle.process.JavaForkOptions, task.path, tracer, dir, serviceProvider)
                                 }
                             }
                         }
@@ -481,6 +482,11 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             val junitXmlDirProvider = reports.junitXml.outputLocation
             addTestListener(DiagnoseTestListener(serviceProvider, taskPath, junitXmlDirProvider))
         }
+        if (traceTaskIo && !isOrchestratorTask) {
+            project.tasks.withType(JavaExec::class.java).configureEach {
+                usesService(serviceProvider)
+            }
+        }
     }
 
     private fun locateIoTracer(project: Project, root: File): File? {
@@ -499,23 +505,31 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             .firstOrNull { it.isFile && it.canRead() }
     }
 
-    private fun configureIoTracer(fork: org.gradle.process.JavaForkOptions, path: String, jar: File, dir: File) {
+    private fun configureIoTracer(
+        fork: org.gradle.process.JavaForkOptions,
+        path: String,
+        jar: File,
+        dir: File,
+        serviceProvider: Provider<RewindDiagnoseService>? = null
+    ) {
         val provider = "java.nio.file.spi.DefaultFileSystemProvider"
         val existingArgs = runCatching { fork.allJvmArgs.filterNotNull() }.getOrDefault(emptyList())
         if (provider in fork.systemProperties || existingArgs.any { it.startsWith("-D$provider=") }) return
-        val slug = path.removePrefix(":").replace(Regex("[^A-Za-z0-9_.-]"), "_")
+        val slug = sanitizeTaskPathForFile(path)
         val manifest = File(dir, "$slug.json")
         fork.jvmArgs("-Xbootclasspath/a:${jar.absolutePath}")
         fork.systemProperty(provider, "dev.rewind.gradle.tracer.RewindTaskIoFileSystemProvider")
         fork.systemProperty("rewind.taskIoManifest", manifest.absolutePath)
         fork.systemProperty("rewind.taskIoTaskPath", path)
-        (fork as? Task)?.doFirst(RewindDiagnoseClearTaskIoManifestsAction(manifest))
+        (fork as? Task)?.doFirst(RewindDiagnoseClearTaskIoManifestsAction(manifest, serviceProvider))
     }
 
     internal class RewindDiagnoseClearTaskIoManifestsAction(
-        private val manifestFile: File
+        private val manifestFile: File,
+        private val serviceProvider: Provider<RewindDiagnoseService>? = null
     ) : Action<Task> {
         override fun execute(task: Task) {
+            serviceProvider?.get()
             runCatching {
                 if (manifestFile.isFile) {
                     manifestFile.delete()
@@ -527,7 +541,8 @@ abstract class RewindDiagnosePlugin @Inject constructor(
                 parent.listFiles { file ->
                     file.isFile &&
                         file.name.startsWith(pidPrefix) &&
-                        file.name.endsWith(".json")
+                        file.name.endsWith(".json") &&
+                        file.name.removePrefix(pidPrefix).removeSuffix(".json").toLongOrNull() != null
                 }?.forEach { stale ->
                     stale.delete()
                 }
@@ -693,7 +708,11 @@ abstract class RewindDiagnosePlugin @Inject constructor(
         private val taskPath: String,
         private val junitXmlDirProvider: Provider<Directory>
     ) : TestListener {
-        override fun beforeSuite(suite: TestDescriptor) {}
+        override fun beforeSuite(suite: TestDescriptor) {
+            if (suite.parent == null) {
+                serviceProvider.get()
+            }
+        }
         override fun afterSuite(suite: TestDescriptor, result: TestResult) {}
         override fun beforeTest(testDescriptor: TestDescriptor) {}
 
@@ -834,6 +853,24 @@ abstract class RewindDiagnosePlugin @Inject constructor(
         internal const val SERVICE_NAME = "rewindDiagnoseService"
         private const val MAX_STACK_FRAMES = 20
         private const val MAX_FORKED_ARGV_ITEMS = 32
+        private val TASK_PATH_HEX_DIGITS = "0123456789abcdef".toCharArray()
+        private val TASK_PATH_UNSAFE_CHARS = Regex("[^A-Za-z0-9_.-]")
+
+        internal fun sanitizeTaskPathForFile(taskPath: String): String {
+            val prefix = taskPath.removePrefix(":")
+                .replace(TASK_PATH_UNSAFE_CHARS, "_")
+                .ifEmpty { "root" }
+                .take(120)
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(taskPath.toByteArray(StandardCharsets.UTF_8))
+            val hex = CharArray(12)
+            for (i in 0 until 6) {
+                val b = digest[i].toInt() and 0xFF
+                hex[i * 2] = TASK_PATH_HEX_DIGITS[b ushr 4]
+                hex[i * 2 + 1] = TASK_PATH_HEX_DIGITS[b and 0x0F]
+            }
+            return "${prefix}_${String(hex)}"
+        }
         private val ORCHESTRATOR_TASK_NAMES = setOf(
             "rewindAuditBuild",
             "rewindAuditCodegen",

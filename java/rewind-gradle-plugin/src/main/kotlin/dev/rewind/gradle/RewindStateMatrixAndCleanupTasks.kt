@@ -15,7 +15,9 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.Paths
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
@@ -139,6 +141,8 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
         val explicitPatterns = RewindCheckBuildTask.parseBuildTasks(outputFiles.orNull)
         val hasCleanTask = cleanTaskAvailable.getOrElse(true)
         val ws = workerSeed.orNull
+        val configuredBuildDirs = projectBuildDirs.get()
+        val relativeBuildDirs = RewindMatrixAndCleanupSupport.toWorkspaceRelativeBuildDirs(rootDir, configuredBuildDirs)
 
         val tempWorkDir = Files.createTempDirectory("rewind-state-matrix-").toFile()
         try {
@@ -147,7 +151,8 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
                 srcDir = rootDir,
                 destDir = workRoot,
                 excludeBuildAndGradle = true,
-                excludedBuildDirs = projectBuildDirs.get()
+                excludedBuildDirs = configuredBuildDirs,
+                excludedRelativeBuildDirs = relativeBuildDirs
             )
             val localCacheDir = File(tempWorkDir, "local-build-cache").apply { mkdirs() }
             val cacheInitScript = File(tempWorkDir, "rewind-matrix-cache.init.gradle")
@@ -177,7 +182,11 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
                     File(workRoot, ".gradle/configuration-cache").deleteRecursively()
                 }
                 if (spec.clean && !hasCleanTask) {
-                    RewindMatrixAndCleanupSupport.deleteBuildDirectories(workRoot, emptyList())
+                    RewindMatrixAndCleanupSupport.deleteBuildDirectories(
+                        rootDir = workRoot,
+                        relativeBuildDirs = relativeBuildDirs,
+                        includeConventionBuildDirs = true
+                    )
                 }
 
                 val cellTasks = if (spec.clean && hasCleanTask) {
@@ -220,7 +229,11 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
                 val passed = exitCode == 0
                 val errorSummary = if (passed) null else RewindTaskSupport.extractFailureLine(output)
 
-                val filesMap = RewindMatrixAndCleanupSupport.hashBuildOutputs(workRoot, explicitPatterns)
+                val filesMap = RewindMatrixAndCleanupSupport.hashBuildOutputs(
+                    rootDir = workRoot,
+                    explicitPatterns = explicitPatterns,
+                    relativeBuildDirs = relativeBuildDirs
+                )
                 val sigSha = RewindMatrixAndCleanupSupport.signatureSha256(filesMap)
                 val ccOutcome = parseCcOutcome(spec.configurationCache, output)
                 val cacheHits = parseCacheHitTasks(output)
@@ -263,60 +276,70 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
             val axisFlips = computeAxisFlips(cellResults)
 
             val anyCellFailed = cellResults.any { !it.passed }
+            val noExplicitOutputsMatched = explicitPatterns.isNotEmpty() && cellResults.all { it.outputFilesMap.isEmpty() }
             val status = when {
                 anyCellFailed -> "failed"
                 outputVariants.size > 1 -> "state_matrix_drift"
+                noExplicitOutputsMatched -> "inconclusive"
                 else -> "clean"
             }
 
             reportFile.parentFile.mkdirs()
-            reportFile.writeText(
-                RewindJson.write(
+            val reportPayload = linkedMapOf<String, Any?>(
+                "schemaVersion" to "rewind-state-matrix/v1",
+                "status" to status,
+                "buildTasks" to tasks,
+                "anyCellFailed" to anyCellFailed,
+                "outputVariantCount" to outputVariants.size,
+                "cells" to cellResults.map { r ->
                     linkedMapOf(
-                        "schemaVersion" to "rewind-state-matrix/v1",
-                        "status" to status,
-                        "buildTasks" to tasks,
-                        "anyCellFailed" to anyCellFailed,
-                        "outputVariantCount" to outputVariants.size,
-                        "cells" to cellResults.map { r ->
-                            linkedMapOf(
-                                "cellId" to r.spec.cellId,
-                                "clean" to r.spec.clean,
-                                "buildCache" to r.spec.buildCache,
-                                "daemon" to r.spec.daemon,
-                                "configurationCache" to r.spec.configurationCache,
-                                "passed" to r.passed,
-                                "exitCode" to r.exitCode,
-                                "durationMs" to r.durationMs,
-                                "outputsSignatureSha256" to r.outputsSignatureSha256,
-                                "outputFileCount" to r.outputFilesMap.size,
-                                "ccOutcome" to r.ccOutcome,
-                                "cacheHitTasks" to r.cacheHitTasks,
-                                "errorSummary" to r.errorSummary
-                            )
-                        },
-                        "outputVariants" to outputVariants.map { v ->
-                            linkedMapOf(
-                                "variantIndex" to v.variantIndex,
-                                "cells" to v.cells,
-                                "outputsSignatureSha256" to v.outputsSignatureSha256,
-                                "fileCount" to v.files.size,
-                                "files" to v.files
-                            )
-                        },
-                        "axisFlips" to axisFlips.map { f ->
-                            linkedMapOf(
-                                "axis" to f.axis,
-                                "baselineCell" to f.baselineCell,
-                                "comparedCell" to f.comparedCell,
-                                "passFailFlipped" to f.passFailFlipped,
-                                "outputHashFlipped" to f.outputHashFlipped,
-                                "differingArtifacts" to f.differingArtifacts
-                            )
-                        }
+                        "cellId" to r.spec.cellId,
+                        "clean" to r.spec.clean,
+                        "buildCache" to r.spec.buildCache,
+                        "daemon" to r.spec.daemon,
+                        "configurationCache" to r.spec.configurationCache,
+                        "passed" to r.passed,
+                        "exitCode" to r.exitCode,
+                        "durationMs" to r.durationMs,
+                        "outputsSignatureSha256" to r.outputsSignatureSha256,
+                        "outputFileCount" to r.outputFilesMap.size,
+                        "ccOutcome" to r.ccOutcome,
+                        "cacheHitTasks" to r.cacheHitTasks,
+                        "errorSummary" to r.errorSummary
                     )
-                )
+                },
+                "outputVariants" to outputVariants.map { v ->
+                    linkedMapOf(
+                        "variantIndex" to v.variantIndex,
+                        "cells" to v.cells,
+                        "outputsSignatureSha256" to v.outputsSignatureSha256,
+                        "fileCount" to v.files.size,
+                        "files" to v.files
+                    )
+                },
+                "axisFlips" to axisFlips.map { f ->
+                    linkedMapOf(
+                        "axis" to f.axis,
+                        "baselineCell" to f.baselineCell,
+                        "comparedCell" to f.comparedCell,
+                        "passFailFlipped" to f.passFailFlipped,
+                        "outputHashFlipped" to f.outputHashFlipped,
+                        "differingArtifacts" to f.differingArtifacts
+                    )
+                }
             )
+            if (noExplicitOutputsMatched) {
+                reportPayload["inconclusiveReason"] =
+                    "Explicit outputFiles patterns (${explicitPatterns.joinToString(", ")}) matched zero files across all matrix cells."
+            }
+            reportFile.writeText(RewindJson.write(reportPayload))
+
+            if (noExplicitOutputsMatched && !anyCellFailed && outputVariants.size <= 1) {
+                logger.warn(
+                    "[rewind] rewindStateMatrix: explicit outputFiles patterns (${explicitPatterns.joinToString(", ")}) " +
+                        "matched zero files; reporting status=inconclusive."
+                )
+            }
 
             logger.lifecycle(
                 "[rewind] rewindStateMatrix summary: status=$status, cells=${cellResults.size}, " +
@@ -629,11 +652,14 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
 
         val tempWorkDir = Files.createTempDirectory("rewind-inc-cleanup-").toFile()
         try {
+            val configuredBuildDirs = projectBuildDirs.get()
+            val relativeBuildDirs = RewindMatrixAndCleanupSupport.toWorkspaceRelativeBuildDirs(rootDir, configuredBuildDirs)
             val captureDir = File(tempWorkDir, "baseline-capture")
             val sourceCopyDir = File(tempWorkDir, "clean-source")
             RewindMatrixAndCleanupSupport.copyWorkspace(
                 srcDir = rootDir,
-                excludedBuildDirs = projectBuildDirs.get(),
+                excludedBuildDirs = configuredBuildDirs,
+                excludedRelativeBuildDirs = relativeBuildDirs,
                 destDir = sourceCopyDir,
                 excludeBuildAndGradle = true
             )
@@ -644,7 +670,8 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
                 RewindMatrixAndCleanupSupport.copyWorkspace(
                     srcDir = sourceCopyDir,
                     destDir = probeDir,
-                    excludeBuildAndGradle = true
+                    excludeBuildAndGradle = true,
+                    excludedRelativeBuildDirs = relativeBuildDirs
                 )
                 val probeRes = runBuild(
                     gradleCmd = gradleCmd,
@@ -685,7 +712,8 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
                 baselineDir = sourceCopyDir,
                 explicitInput = explicitInputRaw,
                 manifest = manifest,
-                maxInputs = effectiveMaxInputs
+                maxInputs = effectiveMaxInputs,
+                excludedRelativeBuildDirs = relativeBuildDirs
             )
 
             val testedInputs = mutableListOf<TestedInputRecord>()
@@ -697,12 +725,14 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
                 RewindMatrixAndCleanupSupport.copyWorkspace(
                     srcDir = sourceCopyDir,
                     destDir = incDir,
-                    excludeBuildAndGradle = true
+                    excludeBuildAndGradle = true,
+                    excludedRelativeBuildDirs = relativeBuildDirs
                 )
                 RewindMatrixAndCleanupSupport.copyWorkspace(
                     srcDir = sourceCopyDir,
                     destDir = cleanDir,
-                    excludeBuildAndGradle = true
+                    excludeBuildAndGradle = true,
+                    excludedRelativeBuildDirs = relativeBuildDirs
                 )
 
                 // Run the baseline build directly inside incDir so Gradle's executionHistory
@@ -734,8 +764,16 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
                 if (incRes.first && cleanRes.first) {
                     val cleanSnap = File(tempWorkDir, "snap-clean-$idx")
                     val incSnap = File(tempWorkDir, "snap-inc-$idx")
-                    RewindMatrixAndCleanupSupport.snapshotBuildOutputs(cleanDir, cleanSnap)
-                    RewindMatrixAndCleanupSupport.snapshotBuildOutputs(incDir, incSnap)
+                    RewindMatrixAndCleanupSupport.snapshotBuildOutputs(
+                        projectDir = cleanDir,
+                        destSnapDir = cleanSnap,
+                        relativeBuildDirs = relativeBuildDirs
+                    )
+                    RewindMatrixAndCleanupSupport.snapshotBuildOutputs(
+                        projectDir = incDir,
+                        destSnapDir = incSnap,
+                        relativeBuildDirs = relativeBuildDirs
+                    )
 
                     val diffs = RewindArtifactAuditor.diffDirectories(
                         baselineDir = cleanSnap,
@@ -837,54 +875,16 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
         baselineDir: File,
         explicitInput: String?,
         manifest: List<RewindHermeticityAuditor.TaskIoManifestEntry>,
-        maxInputs: Int
-    ): List<String> {
-        val rawExplicit = explicitInput?.trim()?.takeIf { it.isNotEmpty() }
-        if (rawExplicit != null) {
-            val f = File(rawExplicit)
-            val rel = if (f.isAbsolute) {
-                val rootCanon = rootDir.canonicalFile.toPath().normalize()
-                val fCanon = f.canonicalFile.toPath().normalize()
-                if (fCanon.startsWith(rootCanon)) {
-                    rootCanon.relativize(fCanon).toString().replace(File.separatorChar, '/')
-                } else {
-                    throw GradleException("rewind.inputFile '$rawExplicit' must be inside project root '${rootDir.absolutePath}'.")
-                }
-            } else {
-                rawExplicit.replace('\\', '/').trimStart('/')
-            }
-            val target = File(baselineDir, rel)
-            if (!target.isFile) {
-                throw GradleException("rewind.inputFile '$rel' does not exist as a regular file.")
-            }
-            return listOf(rel)
-        }
-
-        val candidates = LinkedHashSet<String>()
-        val nonTestEntries = manifest.filter { it.hasActions && !it.isTestTask }
-            .ifEmpty { manifest }
-        for (entry in nonTestEntries) {
-            for (relRaw in entry.inputFiles.keys) {
-                val norm = relRaw.replace('\\', '/').trimStart('/')
-                if (norm.isEmpty()) continue
-                if (norm.startsWith("build/") || norm.contains("/build/") ||
-                    norm.startsWith(".gradle/") || norm.startsWith(".git/")
-                ) {
-                    continue
-                }
-                if (File(baselineDir, norm).isFile) {
-                    candidates.add(norm)
-                }
-            }
-        }
-
-        return candidates
-            .sortedWith(
-                compareBy<String> { isCodeFile(it) }
-                    .thenBy { it }
-            )
-            .take(maxInputs)
-    }
+        maxInputs: Int,
+        excludedRelativeBuildDirs: List<String> = emptyList()
+    ): List<String> = Companion.selectCandidateInputs(
+        rootDir = rootDir,
+        baselineDir = baselineDir,
+        explicitInput = explicitInput,
+        manifest = manifest,
+        maxInputs = maxInputs,
+        excludedRelativeBuildDirs = excludedRelativeBuildDirs
+    )
 
     private fun isCodeFile(relPath: String): Boolean {
         val ext = relPath.substringAfterLast('.', "").lowercase()
@@ -892,14 +892,7 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
     }
 
     private fun applyMutation(projectDir: File, relInput: String, mutation: String) {
-        val target = File(projectDir, relInput)
-        if (!target.exists()) return
-        if (mutation == "delete") {
-            target.delete()
-        } else if (mutation == "rename") {
-            val renamed = File(target.parentFile, "${target.name}.renamed")
-            target.renameTo(renamed)
-        }
+        Companion.applyMutation(projectDir, relInput, mutation)
     }
 
     private fun runBuild(
@@ -986,8 +979,153 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
         )
     }
 
-    private companion object {
+    internal companion object {
         private val CODE_EXTENSIONS = setOf("java", "kt", "kts", "groovy", "scala", "class")
+
+        internal fun validateWorkspaceRelativeInputPath(workspace: File, rawPath: String): String {
+            val unified = rawPath.trim().replace('\\', '/')
+            if (unified.isEmpty()) {
+                throw GradleException("Candidate input path must not be empty.")
+            }
+            if (unified.startsWith("/")) {
+                throw GradleException("Candidate input path '$rawPath' must be relative (root prefix rejected).")
+            }
+            if (unified.length >= 2 && unified[0].isLetter() && unified[1] == ':') {
+                throw GradleException("Candidate input path '$rawPath' must be relative (drive prefix rejected).")
+            }
+            if (unified.split('/').any { it == ".." }) {
+                throw GradleException("Candidate input path '$rawPath' must not contain '..' traversal.")
+            }
+            val rawAsPath = Paths.get(unified)
+            if (rawAsPath.isAbsolute || rawAsPath.root != null) {
+                throw GradleException("Candidate input path '$rawPath' must be relative (root prefix rejected).")
+            }
+            val normRel = rawAsPath.normalize()
+            val normRelStr = normRel.toString().replace(File.separatorChar, '/')
+            if (normRelStr.isEmpty() || normRelStr == "." || normRel.any { it.toString() == ".." }) {
+                throw GradleException("Candidate input path '$rawPath' resolves outside workspace.")
+            }
+            val workspaceNorm = workspace.toPath().normalize()
+            val target = File(workspace, normRelStr)
+            val targetNorm = target.toPath().normalize()
+            if (targetNorm == workspaceNorm || !targetNorm.startsWith(workspaceNorm)) {
+                throw GradleException(
+                    "Candidate input path '$rawPath' escapes workspace '${workspace.absolutePath}'."
+                )
+            }
+            val workspaceCanon = workspace.canonicalFile.toPath().normalize()
+            val targetCanon = target.canonicalFile.toPath().normalize()
+            if (targetCanon == workspaceCanon || !targetCanon.startsWith(workspaceCanon)) {
+                throw GradleException(
+                    "Candidate input path '$rawPath' resolves outside workspace '${workspace.absolutePath}'."
+                )
+            }
+            return normRelStr
+        }
+
+        internal fun selectCandidateInputs(
+            rootDir: File,
+            baselineDir: File,
+            explicitInput: String?,
+            manifest: List<RewindHermeticityAuditor.TaskIoManifestEntry>,
+            maxInputs: Int,
+            excludedRelativeBuildDirs: List<String> = emptyList()
+        ): List<String> {
+            val rawExplicit = explicitInput?.trim()?.takeIf { it.isNotEmpty() }
+            if (rawExplicit != null) {
+                val f = File(rawExplicit)
+                val candidateRel = if (f.isAbsolute) {
+                    val rootCanon = rootDir.canonicalFile.toPath().normalize()
+                    val fCanon = f.canonicalFile.toPath().normalize()
+                    if (fCanon != rootCanon && fCanon.startsWith(rootCanon)) {
+                        rootCanon.relativize(fCanon).toString().replace(File.separatorChar, '/')
+                    } else {
+                        throw GradleException(
+                            "rewind.inputFile '$rawExplicit' must be inside project root '${rootDir.absolutePath}'."
+                        )
+                    }
+                } else {
+                    rawExplicit
+                }
+                val rel = validateWorkspaceRelativeInputPath(baselineDir, candidateRel)
+                val target = File(baselineDir, rel)
+                if (!target.toPath().normalize().startsWith(baselineDir.toPath().normalize())) {
+                    throw GradleException("rewind.inputFile '$rel' escapes baseline workspace.")
+                }
+                if (!target.isFile) {
+                    throw GradleException("rewind.inputFile '$rel' does not exist as a regular file.")
+                }
+                return listOf(rel)
+            }
+
+            val candidates = LinkedHashSet<String>()
+            val nonTestEntries = manifest.filter { it.hasActions && !it.isTestTask }
+                .ifEmpty { manifest }
+            for (entry in nonTestEntries) {
+                for (relRaw in entry.inputFiles.keys) {
+                    val norm = runCatching { validateWorkspaceRelativeInputPath(baselineDir, relRaw) }.getOrNull()
+                        ?: continue
+                    if (norm.startsWith("build/") || norm.contains("/build/") ||
+                        norm.startsWith(".gradle/") || norm.startsWith(".git/") ||
+                        excludedRelativeBuildDirs.any { b -> norm == b || norm.startsWith("$b/") }
+                    ) {
+                        continue
+                    }
+                    if (File(baselineDir, norm).isFile) {
+                        candidates.add(norm)
+                    }
+                }
+            }
+
+            return candidates
+                .sortedWith(
+                    compareBy<String> { it.substringAfterLast('.', "").lowercase() in CODE_EXTENSIONS }
+                        .thenBy { it }
+                )
+                .take(maxInputs)
+        }
+
+        internal fun applyMutation(projectDir: File, relInput: String, mutation: String) {
+            val validatedRel = validateWorkspaceRelativeInputPath(projectDir, relInput)
+            val workspaceNorm = projectDir.toPath().normalize()
+            val workspaceCanon = projectDir.canonicalFile.toPath().normalize()
+            val target = File(projectDir, validatedRel)
+            val targetNorm = target.toPath().normalize()
+            val targetCanon = target.canonicalFile.toPath().normalize()
+            if (targetNorm == workspaceNorm || !targetNorm.startsWith(workspaceNorm) ||
+                targetCanon == workspaceCanon || !targetCanon.startsWith(workspaceCanon)
+            ) {
+                throw GradleException(
+                    "Refusing to mutate path outside workspace '${projectDir.absolutePath}': '$relInput'."
+                )
+            }
+            if (!Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) return
+            when (mutation) {
+                "delete" -> {
+                    if (!target.delete()) {
+                        throw GradleException(
+                            "Failed to delete candidate input '${target.absolutePath}' during incremental cleanup check."
+                        )
+                    }
+                }
+                "rename" -> {
+                    val renamed = File(target.parentFile, "${target.name}.renamed")
+                    val renamedNorm = renamed.toPath().normalize()
+                    val renamedCanon = renamed.canonicalFile.toPath().normalize()
+                    if (renamedNorm == workspaceNorm || !renamedNorm.startsWith(workspaceNorm) ||
+                        renamedCanon == workspaceCanon || !renamedCanon.startsWith(workspaceCanon)
+                    ) {
+                        throw GradleException("Refusing to rename outside workspace: '${renamed.absolutePath}'.")
+                    }
+                    if (!target.renameTo(renamed)) {
+                        throw GradleException(
+                            "Failed to rename candidate input '${target.absolutePath}' to '${renamed.absolutePath}'."
+                        )
+                    }
+                }
+                else -> throw GradleException("Unsupported mutation '$mutation' (expected 'delete' or 'rename').")
+            }
+        }
     }
 }
 
@@ -1004,25 +1142,85 @@ internal object RewindMatrixAndCleanupSupport {
             root.relativize(dir).none { it.toString() == "src" } &&
             (dir.parent == root || scripts.any { Files.isRegularFile(dir.parent.resolve(it)) })
 
+    internal fun toWorkspaceRelativeBuildDirs(rootDir: File, buildDirs: Collection<File>): List<String> {
+        val rootCanon = rootDir.canonicalFile.toPath().normalize()
+        val rootAbs = rootDir.absoluteFile.toPath().normalize()
+        val result = LinkedHashSet<String>()
+        for (dir in buildDirs) {
+            val absPath = dir.absoluteFile.toPath().normalize()
+            val canonPath = runCatching { dir.canonicalFile.toPath().normalize() }.getOrNull()
+            val rel: Path? = when {
+                canonPath != null && canonPath.startsWith(rootCanon) && canonPath != rootCanon -> {
+                    if (absPath.startsWith(rootAbs)) {
+                        val expectedCanon = rootCanon.resolve(rootAbs.relativize(absPath)).normalize()
+                        if (canonPath == expectedCanon) rootCanon.relativize(canonPath) else null
+                    } else {
+                        rootCanon.relativize(canonPath)
+                    }
+                }
+                absPath.startsWith(rootAbs) && absPath != rootAbs -> {
+                    val expectedCanon = rootCanon.resolve(rootAbs.relativize(absPath)).normalize()
+                    if (canonPath == null || canonPath == expectedCanon) rootAbs.relativize(absPath) else null
+                }
+                else -> null
+            }
+            if (rel == null) continue
+            val relStr = rel.normalize().toString().replace(File.separatorChar, '/')
+            if (relStr.isEmpty() || relStr == ".") continue
+            val segments = relStr.split('/')
+            if (segments.any { it == ".." || it == "src" }) continue
+            result.add(relStr)
+        }
+        return result.toList()
+    }
+
+    private fun resolveWorkspaceRelativeDirs(rootDir: File, relativeBuildDirs: Collection<String>): Set<Path> {
+        if (relativeBuildDirs.isEmpty()) return emptySet()
+        val rootCanon = rootDir.canonicalFile.toPath().normalize()
+        val out = LinkedHashSet<Path>()
+        for (relRaw in relativeBuildDirs) {
+            val unified = relRaw.trim().replace('\\', '/')
+            if (unified.isEmpty() || unified.startsWith("/")) continue
+            if (unified.length >= 2 && unified[0].isLetter() && unified[1] == ':') continue
+            val segments = unified.split('/')
+            if (segments.any { it == ".." || it == "src" }) continue
+            val relPath = Paths.get(unified).normalize()
+            if (relPath.isAbsolute || relPath.root != null) continue
+            val candidate = rootCanon.resolve(relPath).normalize()
+            if (candidate != rootCanon &&
+                candidate.startsWith(rootCanon) &&
+                candidate.toFile().canonicalFile.toPath().normalize() == candidate
+            ) {
+                out.add(candidate)
+            }
+        }
+        return out
+    }
+
     private fun safeBuildDirs(rootDir: File, dirs: Collection<File>): Set<Path> {
-        val root = rootDir.canonicalFile.toPath()
+        val root = rootDir.canonicalFile.toPath().normalize()
         val original = rootDir.absoluteFile.toPath().normalize()
         return dirs.mapNotNull { file ->
             val path = file.absoluteFile.toPath().normalize()
-            val candidate = if (path.startsWith(original)) root.resolve(original.relativize(path)) else path
+            val candidate = if (path.startsWith(original)) root.resolve(original.relativize(path)).normalize() else path
             // Reject symlink aliases, including links to unrelated directories within this workspace.
             candidate.takeIf {
                 it != root && it.startsWith(root) && root.relativize(it).none { part -> part.toString() == "src" } &&
-                    it.toFile().canonicalFile.toPath() == it
+                    it.toFile().canonicalFile.toPath().normalize() == it
             }
         }.toSet()
     }
 
-    internal fun deleteBuildDirectories(rootDir: File, buildDirs: Collection<File> = emptyList()) {
-        val root = rootDir.canonicalFile.toPath()
+    internal fun deleteBuildDirectories(
+        rootDir: File,
+        buildDirs: Collection<File> = emptyList(),
+        relativeBuildDirs: Collection<String> = emptyList(),
+        includeConventionBuildDirs: Boolean = false
+    ) {
+        val root = rootDir.canonicalFile.toPath().normalize()
         if (!Files.isDirectory(root)) return
-        val targets = safeBuildDirs(rootDir, buildDirs).toMutableSet()
-        if (buildDirs.isEmpty()) {
+        val targets = (safeBuildDirs(rootDir, buildDirs) + resolveWorkspaceRelativeDirs(rootDir, relativeBuildDirs)).toMutableSet()
+        if ((buildDirs.isEmpty() && relativeBuildDirs.isEmpty()) || includeConventionBuildDirs) {
             Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
                 override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                     if (dir == root) return FileVisitResult.CONTINUE
@@ -1037,7 +1235,7 @@ internal object RewindMatrixAndCleanupSupport {
             })
         }
         for (target in targets) {
-            if (!Files.isDirectory(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+            if (!Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) continue
             // walkFileTree does not follow links embedded in build outputs.
             Files.walkFileTree(target, object : SimpleFileVisitor<Path>() {
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
@@ -1056,10 +1254,13 @@ internal object RewindMatrixAndCleanupSupport {
 
     internal fun hashBuildOutputs(
         rootDir: File,
-        explicitPatterns: List<String>
+        explicitPatterns: List<String>,
+        buildDirs: Collection<File> = emptyList(),
+        relativeBuildDirs: Collection<String> = emptyList()
     ): Map<String, String> {
         val rootPath = rootDir.canonicalFile.toPath().normalize()
         if (!Files.isDirectory(rootPath)) return emptyMap()
+        val configuredBuildDirs = safeBuildDirs(rootDir, buildDirs) + resolveWorkspaceRelativeDirs(rootDir, relativeBuildDirs)
         val collected = mutableListOf<Pair<String, File>>()
         Files.walkFileTree(rootPath, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
@@ -1072,9 +1273,13 @@ internal object RewindMatrixAndCleanupSupport {
 
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
+                val matchedBuildDir = findEnclosingBuildDir(rootPath, file, configuredBuildDirs)
+                    ?: return FileVisitResult.CONTINUE
                 val rel = rootPath.relativize(file).toString().replace(File.separatorChar, '/')
-                if (!isUnderBuildDir(rootPath, file)) return FileVisitResult.CONTINUE
-                if (RewindArtifactAuditor.isExcludedArtifactPath(rel, includeTestReports = false)) {
+                val subRel = matchedBuildDir.relativize(file).toString().replace(File.separatorChar, '/')
+                if (RewindArtifactAuditor.isExcludedArtifactPath(rel, includeTestReports = false) ||
+                    RewindArtifactAuditor.isExcludedArtifactPath("build/$subRel", includeTestReports = false)
+                ) {
                     return FileVisitResult.CONTINUE
                 }
                 if (explicitPatterns.isNotEmpty() &&
@@ -1094,11 +1299,17 @@ internal object RewindMatrixAndCleanupSupport {
         return out
     }
 
-    internal fun snapshotBuildOutputs(projectDir: File, destSnapDir: File) {
+    internal fun snapshotBuildOutputs(
+        projectDir: File,
+        destSnapDir: File,
+        buildDirs: Collection<File> = emptyList(),
+        relativeBuildDirs: Collection<String> = emptyList()
+    ) {
         destSnapDir.deleteRecursively()
         destSnapDir.mkdirs()
         val rootPath = projectDir.canonicalFile.toPath().normalize()
         if (!Files.isDirectory(rootPath)) return
+        val configuredBuildDirs = safeBuildDirs(projectDir, buildDirs) + resolveWorkspaceRelativeDirs(projectDir, relativeBuildDirs)
         Files.walkFileTree(rootPath, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                 val name = dir.fileName?.toString().orEmpty()
@@ -1110,9 +1321,13 @@ internal object RewindMatrixAndCleanupSupport {
 
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
+                val matchedBuildDir = findEnclosingBuildDir(rootPath, file, configuredBuildDirs)
+                    ?: return FileVisitResult.CONTINUE
                 val rel = rootPath.relativize(file).toString().replace(File.separatorChar, '/')
-                if (!isUnderBuildDir(rootPath, file)) return FileVisitResult.CONTINUE
-                if (RewindArtifactAuditor.isExcludedArtifactPath(rel, includeTestReports = false)) {
+                val subRel = matchedBuildDir.relativize(file).toString().replace(File.separatorChar, '/')
+                if (RewindArtifactAuditor.isExcludedArtifactPath(rel, includeTestReports = false) ||
+                    RewindArtifactAuditor.isExcludedArtifactPath("build/$subRel", includeTestReports = false)
+                ) {
                     return FileVisitResult.CONTINUE
                 }
                 val dest = File(destSnapDir, rel)
@@ -1127,12 +1342,13 @@ internal object RewindMatrixAndCleanupSupport {
         srcDir: File,
         destDir: File,
         excludeBuildAndGradle: Boolean,
-        excludedBuildDirs: Collection<File> = emptyList()
+        excludedBuildDirs: Collection<File> = emptyList(),
+        excludedRelativeBuildDirs: Collection<String> = emptyList()
     ) {
         destDir.deleteRecursively()
         destDir.mkdirs()
         val srcRoot = srcDir.canonicalFile.toPath().normalize()
-        val excluded = safeBuildDirs(srcDir, excludedBuildDirs)
+        val excluded = safeBuildDirs(srcDir, excludedBuildDirs) + resolveWorkspaceRelativeDirs(srcDir, excludedRelativeBuildDirs)
         val dstRoot = destDir.canonicalFile.toPath().normalize()
         Files.walkFileTree(srcRoot, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
@@ -1181,6 +1397,11 @@ internal object RewindMatrixAndCleanupSupport {
         return "sha256:" + String(hexChars)
     }
 
+    private fun findEnclosingBuildDir(root: Path, file: Path, configuredBuildDirs: Set<Path>): Path? =
+        generateSequence(file.parent) { it.parent }
+            .takeWhile { it != root }
+            .firstOrNull { it in configuredBuildDirs || isProjectBuild(root, it) }
+
     private fun isUnderBuildDir(root: Path, file: Path): Boolean =
-        generateSequence(file.parent) { it.parent }.takeWhile { it != root }.any { isProjectBuild(root, it) }
+        findEnclosingBuildDir(root, file, emptySet()) != null
 }

@@ -360,7 +360,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         CallbackMeta meta = registerStage(stageOp);
         CompletableFuture<U> child = newIncompleteFuture();
         Runnable action = actionFactory.apply(child, meta);
-        onCompleteInternal(action);
+        onCompleteInternal(() -> {
+            if (child.isDone()) {
+                return;
+            }
+            action.run();
+        });
         return child;
     }
 
@@ -405,6 +410,9 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
     private static <X> void attachStageToChild(CompletionStage<X> stage, CompletableFuture<X> child) {
         attachCompletionConsumer(stage, (u, ex) -> {
+            if (child.isDone()) {
+                return;
+            }
             if (ex != null) {
                 child.completeExceptionally(wrapCompletionException(ex));
             } else {
@@ -438,11 +446,19 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
     private static void runWithExecutor(
             CompletableFuture<?> child, Executor executor, String loc, Runnable task) {
+        if (child.isDone()) {
+            return;
+        }
         if (executor == null) {
             task.run();
             return;
         }
-        Runnable wrapped = RewindAsyncBoundary.wrapInternalAsyncTask(executor, task, "cf.callback", loc);
+        Runnable wrapped = RewindAsyncBoundary.wrapInternalAsyncTask(executor, () -> {
+            if (child.isDone()) {
+                return;
+            }
+            task.run();
+        }, "cf.callback", loc);
         try {
             executor.execute(wrapped);
         } catch (RewindAbortError err) {
@@ -454,9 +470,15 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     }
 
     private static void runStageAction(CompletableFuture<?> child, CallbackMeta meta, ThrowingRunnable action) {
+        if (child.isDone()) {
+            return;
+        }
         boolean started = false;
         try {
             emitCallbackStart(meta);
+            if (child.isDone()) {
+                return;
+            }
             started = true;
             action.run();
         } catch (RewindAbortError err) {
@@ -473,23 +495,37 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
     private <U> void completeApply(
             CompletableFuture<U> child, Function<? super T, ? extends U> fn, Executor executor, CallbackMeta meta) {
+        if (child.isDone()) {
+            return;
+        }
         if (isCompletedExceptionally()) {
             child.completeExceptionally(wrapCompletionException(readExceptionOutcome()));
             return;
         }
         final T val = getNow(null);
         runWithExecutor(child, executor, meta.regLoc,
-                () -> runStageAction(child, meta, () -> child.complete(fn.apply(val))));
+                () -> runStageAction(child, meta, () -> {
+                    if (child.isDone()) {
+                        return;
+                    }
+                    child.complete(fn.apply(val));
+                }));
     }
 
     private void completeAccept(
             CompletableFuture<Void> child, Consumer<? super T> action, Executor executor, CallbackMeta meta) {
+        if (child.isDone()) {
+            return;
+        }
         if (isCompletedExceptionally()) {
             child.completeExceptionally(wrapCompletionException(readExceptionOutcome()));
             return;
         }
         final T val = getNow(null);
         runWithExecutor(child, executor, meta.regLoc, () -> runStageAction(child, meta, () -> {
+            if (child.isDone()) {
+                return;
+            }
             action.accept(val);
             child.complete(null);
         }));
@@ -497,11 +533,17 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
     private void completeRun(
             CompletableFuture<Void> child, Runnable action, Executor executor, CallbackMeta meta) {
+        if (child.isDone()) {
+            return;
+        }
         if (isCompletedExceptionally()) {
             child.completeExceptionally(wrapCompletionException(readExceptionOutcome()));
             return;
         }
         runWithExecutor(child, executor, meta.regLoc, () -> runStageAction(child, meta, () -> {
+            if (child.isDone()) {
+                return;
+            }
             action.run();
             child.complete(null);
         }));
@@ -512,13 +554,22 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             BiConsumer<? super T, ? super Throwable> action,
             Executor executor,
             CallbackMeta meta) {
+        if (child.isDone()) {
+            return;
+        }
         final boolean failed = isCompletedExceptionally();
         final Throwable rawEx = failed ? readExceptionOutcome() : null;
         final T val = failed ? null : getNow(null);
         runWithExecutor(child, executor, meta.regLoc, () -> {
+            if (child.isDone()) {
+                return;
+            }
             boolean started = false;
             try {
                 emitCallbackStart(meta);
+                if (child.isDone()) {
+                    return;
+                }
                 started = true;
                 action.accept(val, rawEx);
                 if (failed) {
@@ -544,11 +595,19 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             BiFunction<? super T, Throwable, ? extends U> fn,
             Executor executor,
             CallbackMeta meta) {
+        if (child.isDone()) {
+            return;
+        }
         final boolean failed = isCompletedExceptionally();
         final Throwable rawEx = failed ? readExceptionOutcome() : null;
         final T val = failed ? null : getNow(null);
         runWithExecutor(child, executor, meta.regLoc,
-                () -> runStageAction(child, meta, () -> child.complete(fn.apply(val, rawEx))));
+                () -> runStageAction(child, meta, () -> {
+                    if (child.isDone()) {
+                        return;
+                    }
+                    child.complete(fn.apply(val, rawEx));
+                }));
     }
 
     private <U> void completeCompose(
@@ -556,16 +615,25 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             Function<? super T, ? extends CompletionStage<U>> fn,
             Executor executor,
             CallbackMeta meta) {
+        if (child.isDone()) {
+            return;
+        }
         if (isCompletedExceptionally()) {
             child.completeExceptionally(wrapCompletionException(readExceptionOutcome()));
             return;
         }
         final T val = getNow(null);
         runWithExecutor(child, executor, meta.regLoc, () -> {
+            if (child.isDone()) {
+                return;
+            }
             CompletionStage<U> stage;
             boolean started = false;
             try {
                 emitCallbackStart(meta);
+                if (child.isDone()) {
+                    return;
+                }
                 started = true;
                 stage = fn.apply(val);
             } catch (RewindAbortError err) {
@@ -578,6 +646,9 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 if (started) {
                     emitCallbackEnd(meta);
                 }
+            }
+            if (child.isDone()) {
+                return;
             }
             if (stage == null) {
                 child.completeExceptionally(new CompletionException(new NullPointerException()));
@@ -592,13 +663,21 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             Function<Throwable, ? extends T> fn,
             Executor executor,
             CallbackMeta meta) {
+        if (child.isDone()) {
+            return;
+        }
         if (!isCompletedExceptionally()) {
             child.complete(getNow(null));
             return;
         }
         final Throwable rawEx = readExceptionOutcome();
         runWithExecutor(child, executor, meta.regLoc,
-                () -> runStageAction(child, meta, () -> child.complete(fn.apply(rawEx))));
+                () -> runStageAction(child, meta, () -> {
+                    if (child.isDone()) {
+                        return;
+                    }
+                    child.complete(fn.apply(rawEx));
+                }));
     }
 
     private void completeExceptionallyComposeStage(
@@ -606,16 +685,25 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             Function<Throwable, ? extends CompletionStage<T>> fn,
             Executor executor,
             CallbackMeta meta) {
+        if (child.isDone()) {
+            return;
+        }
         if (!isCompletedExceptionally()) {
             child.complete(getNow(null));
             return;
         }
         final Throwable rawEx = readExceptionOutcome();
         runWithExecutor(child, executor, meta.regLoc, () -> {
+            if (child.isDone()) {
+                return;
+            }
             CompletionStage<T> stage;
             boolean started = false;
             try {
                 emitCallbackStart(meta);
+                if (child.isDone()) {
+                    return;
+                }
                 started = true;
                 stage = fn.apply(rawEx);
             } catch (RewindAbortError err) {
@@ -628,6 +716,9 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 if (started) {
                     emitCallbackEnd(meta);
                 }
+            }
+            if (child.isDone()) {
+                return;
             }
             if (stage == null) {
                 child.completeExceptionally(new CompletionException(new NullPointerException()));
@@ -657,6 +748,9 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
         Runnable onOneDone = () -> {
             if (remaining.decrementAndGet() == 0) {
+                if (child.isDone()) {
+                    return;
+                }
                 RewindScheduler.mergeHbClock(hbA.get());
                 RewindScheduler.mergeHbClock(hbB.get());
                 Throwable exA = errA.get();
@@ -672,11 +766,19 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 final T a = valA.get();
                 final U b = valB.get();
                 runWithExecutor(child, executor, meta.regLoc,
-                        () -> runStageAction(child, meta, () -> runner.run(child, a, b)));
+                        () -> runStageAction(child, meta, () -> {
+                            if (child.isDone()) {
+                                return;
+                            }
+                            runner.run(child, a, b);
+                        }));
             }
         };
 
         onCompleteInternal(() -> {
+            if (child.isDone()) {
+                return;
+            }
             if (isCompletedExceptionally()) {
                 Throwable ex = readExceptionOutcome();
                 errA.set(ex != null ? ex : new CompletionException(new IllegalStateException()));
@@ -688,6 +790,9 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         });
 
         attachCompletionConsumer(other, (u, ex) -> {
+            if (child.isDone()) {
+                return;
+            }
             if (ex != null) {
                 errB.set(ex);
             } else {
@@ -713,12 +818,20 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         // The gate is taken before the winner's outcome is read (attachCompletionConsumer), so the action merges
         // exactly the winning input's completion clock and never a loser's.
         BiConsumer<Object, Throwable> onWinner = (val, ex) -> {
+            if (child.isDone()) {
+                return;
+            }
             if (ex != null) {
                 child.completeExceptionally(wrapCompletionException(ex));
                 return;
             }
             runWithExecutor(child, executor, meta.regLoc,
-                    () -> runStageAction(child, meta, () -> runner.run(child, val)));
+                    () -> runStageAction(child, meta, () -> {
+                        if (child.isDone()) {
+                            return;
+                        }
+                        runner.run(child, val);
+                    }));
         };
 
         List<Runnable> registrations = new ArrayList<>(2);

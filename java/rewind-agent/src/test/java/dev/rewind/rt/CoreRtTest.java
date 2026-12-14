@@ -1441,11 +1441,11 @@ class CoreRtTest {
         RewindScheduler sched = RewindScheduler.startSession(cfg);
         Throwable err = null;
         java.lang.ref.ReferenceQueue<Object> queue = new java.lang.ref.ReferenceQueue<>();
-        RewindThread cleaner = null;
+        Thread cleaner = null;
         try {
             // Simulates kotlin.concurrent.thread(isDaemon = true, name = "Coroutines Debugger Cleaner")
             // whose run() blocks natively inside ReferenceQueue.remove().
-            cleaner = new RewindThread(() -> {
+            cleaner = new Thread(() -> {
                 try {
                     queue.remove(350L);
                 } catch (InterruptedException ignored) {

@@ -242,6 +242,7 @@ pub struct ClassHierarchy {
     pub direct_subtypes: BTreeMap<String, BTreeSet<String>>,
     pub final_classes: BTreeSet<String>,
     pub effectively_final_classes: BTreeSet<String>,
+    pub interface_classes: BTreeSet<String>,
 }
 
 impl ClassHierarchy {
@@ -307,7 +308,7 @@ impl ClassHierarchy {
         candidates.extend(self.all_subtypes(owner));
 
         for ty in candidates {
-            if let Some(resolved) = self.lookup_method_on_type(&ty, name, desc, defined_methods) {
+            for resolved in self.lookup_method_on_type(&ty, name, desc, defined_methods) {
                 targets.insert(resolved);
             }
         }
@@ -321,7 +322,7 @@ impl ClassHierarchy {
         name: &str,
         desc: &str,
         defined_methods: &BTreeSet<MethodId>,
-    ) -> Option<MethodId> {
+    ) -> Vec<MethodId> {
         let mut visited = BTreeSet::new();
         let mut cur = Some(start_type.to_owned());
         let mut class_chain = Vec::new();
@@ -336,13 +337,14 @@ impl ClassHierarchy {
                 descriptor: desc.to_owned(),
             };
             if defined_methods.contains(&candidate) {
-                return Some(candidate);
+                return vec![candidate];
             }
             class_chain.push(ty.clone());
             cur = self.super_of.get(&ty).and_then(|s| s.clone());
         }
 
-        // Fall back to interface default methods along the type and its superclasses.
+        // Fall back to interface default methods along the type and its superclasses,
+        // applying the maximally specific superinterface rule (JVMS §5.4.3.3).
         let mut iface_visited = BTreeSet::new();
         let mut queue = VecDeque::new();
         for cls in class_chain {
@@ -355,6 +357,7 @@ impl ClassHierarchy {
             }
         }
 
+        let mut iface_candidates = Vec::new();
         while let Some(iface) = queue.pop_front() {
             let candidate = MethodId {
                 class_name: iface.clone(),
@@ -362,7 +365,7 @@ impl ClassHierarchy {
                 descriptor: desc.to_owned(),
             };
             if defined_methods.contains(&candidate) {
-                return Some(candidate);
+                iface_candidates.push(candidate);
             }
             if let Some(parents) = self.interfaces_of.get(&iface) {
                 for parent in parents {
@@ -373,7 +376,17 @@ impl ClassHierarchy {
             }
         }
 
-        None
+        iface_candidates
+            .iter()
+            .filter(|cand_i| {
+                !iface_candidates.iter().any(|cand_j| {
+                    cand_j.class_name != cand_i.class_name
+                        && self.is_subclass_of(&cand_j.class_name, &cand_i.class_name)
+                        && !self.is_subclass_of(&cand_i.class_name, &cand_j.class_name)
+                })
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -412,6 +425,9 @@ pub fn build_hierarchy(classes: &[ClassView<'_>]) -> ClassHierarchy {
         if (cv.access_flags & ACC_FINAL) != 0 {
             hierarchy.final_classes.insert(name.clone());
         }
+        if (cv.access_flags & ACC_INTERFACE) != 0 {
+            hierarchy.interface_classes.insert(name.clone());
+        }
         if (cv.access_flags & (ACC_INTERFACE | ACC_ABSTRACT)) == 0 {
             concrete_classes.push((name, cv.access_flags));
         }
@@ -428,7 +444,7 @@ pub fn build_hierarchy(classes: &[ClassView<'_>]) -> ClassHierarchy {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct AVal {
-    param_bits: u8,
+    param_bits: u64,
     is_this: bool,
     may_be_fresh: bool,
     may_be_non_fresh: bool,
@@ -455,18 +471,14 @@ impl AVal {
         }
     }
 
-    fn call_result(site_idx: usize, alloc_bit: Option<u64>) -> Self {
-        match alloc_bit {
-            Some(bit) => {
-                let mut return_call_sites = BTreeSet::new();
-                return_call_sites.insert(site_idx);
-                Self {
-                    alloc_ids: bit,
-                    return_call_sites,
-                    ..Self::default()
-                }
-            }
-            None => Self::non_fresh(),
+    fn call_result(site_idx: usize, alloc_bit: Option<u64>, is_external: bool) -> Self {
+        let mut return_call_sites = BTreeSet::new();
+        return_call_sites.insert(site_idx);
+        Self {
+            alloc_ids: alloc_bit.unwrap_or(0),
+            return_call_sites,
+            may_be_non_fresh: is_external || alloc_bit.is_none(),
+            ..Self::default()
         }
     }
 
@@ -578,20 +590,33 @@ impl FrameState {
 
 type ChaTargetCache = BTreeMap<(String, String, String), (Vec<usize>, bool)>;
 
+#[derive(Clone, Debug, Default)]
+struct ArgFlow {
+    param_bits: u64,
+    has_this: bool,
+    alloc_ids: u64,
+    call_sites: BTreeSet<usize>,
+    is_ref: bool,
+}
+
 #[derive(Clone, Debug)]
 struct CallArgFlow {
-    /// For each callee descriptor arg position `j in 0..8`, which caller `param_bits` flow in.
-    arg_param_bits: [u8; 8],
-    /// For each callee descriptor arg position `j in 0..8`, whether caller `this` flows in.
-    arg_has_this: [bool; 8],
-    /// For each callee descriptor arg position `j in 0..8`, which local allocation IDs flow in.
-    arg_alloc_ids: [u64; 8],
+    site_idx: usize,
+    owner: String,
+    name: String,
+    desc: String,
+    /// Per-argument caller flow for descriptor positions `0..min(len, 64)`.
+    args: Vec<ArgFlow>,
     /// Caller `param_bits` passed as the receiver (if instance call).
-    receiver_param_bits: u8,
+    receiver_param_bits: u64,
     /// Whether caller `this` is passed as the receiver (if instance call).
     receiver_has_this: bool,
     /// Local allocation IDs passed as the receiver (if instance call).
     receiver_alloc_ids: u64,
+    /// Overflowed call sites passed as the receiver (when `alloc_ids == 0`).
+    receiver_call_sites: BTreeSet<usize>,
+    /// Synthetic allocation bit assigned to the reference return value of this call site.
+    return_alloc_bit: Option<u64>,
     /// Resolved classpath callee indices for this call site.
     targets: Vec<usize>,
     /// True if the call targets an external/unknown method (not in classpath) or open-world owner.
@@ -602,11 +627,14 @@ struct CallArgFlow {
     own_or_super_init_safe: bool,
     /// True if all external targets at this site are known non-escaping to arguments.
     external_args_safe: bool,
+    /// True if this site is an `ObjectMethods` record bootstrap call.
+    is_object_method_indy: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IndyKind {
     PureBuiltIn,
+    ObjectMethod { is_equals: bool },
     Lambda { is_instance_impl: bool },
     Unknown,
 }
@@ -616,11 +644,15 @@ struct MethodAnalysisIR {
     local_flags: u16,
     local_this_escapes: bool,
     local_arg_escape_mask: u16,
+    local_arg_escape_bits: u64,
     local_escaped_alloc_ids: u64,
+    local_escaped_call_sites: BTreeSet<usize>,
     returns_ref: bool,
     has_areturn: bool,
     returns_non_fresh: bool,
     returned_alloc_ids: u64,
+    local_returned_param_bits: u64,
+    local_returns_this: bool,
     return_call_sites: BTreeSet<usize>,
     call_sites: Vec<CallArgFlow>,
     all_callees: Vec<usize>,
@@ -647,15 +679,82 @@ struct FieldWriteStats {
 
 fn mark_val_escaped(
     val: &AVal,
+    site_has_alloc_bit: &[bool],
     this_escapes: &mut bool,
-    arg_bits: &mut u8,
+    arg_bits: &mut u64,
     escaped_alloc_ids: &mut u64,
+    escaped_call_sites: &mut BTreeSet<usize>,
 ) {
     if val.is_this {
         *this_escapes = true;
     }
     *arg_bits |= val.param_bits;
     *escaped_alloc_ids |= val.alloc_ids;
+    for &cs in &val.return_call_sites {
+        if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+            escaped_call_sites.insert(cs);
+        }
+    }
+}
+
+fn is_ref_type_desc(desc: &str) -> bool {
+    desc.starts_with('L') || desc.starts_with('[')
+}
+
+fn is_known_final_pure_jdk_value_type(cls: &str) -> bool {
+    matches!(
+        cls,
+        "java/lang/String"
+            | "java/lang/Boolean"
+            | "java/lang/Byte"
+            | "java/lang/Short"
+            | "java/lang/Character"
+            | "java/lang/Integer"
+            | "java/lang/Long"
+            | "java/lang/Float"
+            | "java/lang/Double"
+    )
+}
+
+fn inherits_only_object_method(hierarchy: &ClassHierarchy, cls: &str) -> bool {
+    if hierarchy.interface_classes.contains(cls) || !hierarchy.final_classes.contains(cls) {
+        return false;
+    }
+    let mut visited = BTreeSet::new();
+    let mut cur = Some(cls.to_owned());
+    while let Some(ty) = cur {
+        if ty == "java/lang/Object" {
+            return true;
+        }
+        if !visited.insert(ty.clone()) || !hierarchy.super_of.contains_key(&ty) {
+            return false;
+        }
+        if let Some(ifaces) = hierarchy.interfaces_of.get(&ty) {
+            for iface in ifaces {
+                if !hierarchy.super_of.contains_key(iface)
+                    && !matches!(
+                        iface.as_str(),
+                        "java/io/Serializable" | "java/lang/Cloneable" | "java/lang/Comparable"
+                    )
+                {
+                    return false;
+                }
+            }
+        }
+        cur = hierarchy.super_of.get(&ty).and_then(|s| s.clone());
+    }
+    false
+}
+
+fn external_call_may_return_receiver(
+    owner: &str,
+    _name: &str,
+    _desc: &str,
+    external_args_safe: bool,
+) -> bool {
+    !external_args_safe
+        || owner == "java/lang/StringBuilder"
+        || owner == "java/lang/String"
 }
 
 fn is_open_world_owner(owner: &str) -> bool {
@@ -1082,8 +1181,8 @@ fn initial_frame_state(method: &MethodView<'_>, max_locals: usize) -> FrameState
             locals.resize_with(slot + 2, AVal::non_fresh);
         }
         let mut val = AVal::non_fresh();
-        if idx < 8 {
-            val.param_bits = 1u8 << idx;
+        if idx < 64 && is_ref_type_desc(pty) {
+            val.param_bits = 1u64 << idx;
         }
         locals[slot] = val;
         slot += if is_two_slot_type(pty) { 2 } else { 1 };
@@ -1185,11 +1284,15 @@ fn simulate_method_body(
             local_flags,
             local_this_escapes: is_native_init,
             local_arg_escape_mask: 0,
+            local_arg_escape_bits: 0,
             local_escaped_alloc_ids: 0,
+            local_escaped_call_sites: BTreeSet::new(),
             returns_ref,
             has_areturn: false,
             returns_non_fresh: false,
             returned_alloc_ids: 0,
+            local_returned_param_bits: 0,
+            local_returns_this: false,
             return_call_sites: BTreeSet::new(),
             call_sites: Vec::new(),
             all_callees: Vec::new(),
@@ -1221,11 +1324,14 @@ fn simulate_method_body(
 
     // Track instruction-level metadata indexed by `instr_idx` so multi-visit dataflow merges cleanly.
     let mut local_this_escapes = false;
-    let mut local_arg_escape_bits = 0u8;
+    let mut local_arg_escape_bits = 0u64;
     let mut local_escaped_alloc_ids = 0u64;
+    let mut local_escaped_call_sites = BTreeSet::new();
     let mut has_areturn = false;
     let mut returns_non_fresh = false;
     let mut returned_alloc_ids = 0u64;
+    let mut local_returned_param_bits = 0u64;
+    let mut local_returns_this = false;
     let mut return_call_sites = BTreeSet::new();
     let mut call_sites_by_instr: BTreeMap<usize, usize> = BTreeMap::new();
     let mut indy_kinds: BTreeMap<usize, IndyKind> = BTreeMap::new();
@@ -1429,10 +1535,7 @@ fn simulate_method_body(
                         external_args_safe = args_safe && !fanout_exceeded;
                     }
 
-                    if is_ref_return_type(desc)
-                        && !resolved_targets.is_empty()
-                        && !has_external_target
-                    {
+                    if is_ref_return_type(desc) {
                         instr_alloc_bit[idx] = alloc_bit_for();
                     }
 
@@ -1444,26 +1547,32 @@ fn simulate_method_body(
                     let site_idx = call_sites.len();
                     call_sites_by_instr.insert(idx, site_idx);
                     call_sites.push(CallArgFlow {
-                        arg_param_bits: [0; 8],
-                        arg_has_this: [false; 8],
-                        arg_alloc_ids: [0; 8],
+                        site_idx,
+                        owner: owner.to_owned(),
+                        name: name.to_owned(),
+                        desc: desc.to_owned(),
+                        args: vec![ArgFlow::default(); descriptor_param_count(desc).min(64)],
                         receiver_param_bits: 0,
                         receiver_has_this: false,
                         receiver_alloc_ids: 0,
+                        receiver_call_sites: BTreeSet::new(),
+                        return_alloc_bit: instr_alloc_bit[idx],
                         targets: resolved_targets,
                         has_external_target,
                         is_own_or_super_init,
                         own_or_super_init_safe,
                         external_args_safe,
+                        is_object_method_indy: false,
                     });
                 }
             }
             OP_INVOKEDYNAMIC => {
                 if let Operand::InvokeDynamic { cp_index } = instr.operand {
                     let indy = cv.cp.invoke_dynamic(cp_index)?;
-                    let bsm_owner = cv
+                    let bsm_opt = cv
                         .bootstrap_methods
-                        .get(indy.bootstrap_method_attr_index as usize)
+                        .get(indy.bootstrap_method_attr_index as usize);
+                    let bsm_owner = bsm_opt
                         .and_then(|bsm| cv.cp.method_handle(bsm.method_ref).ok())
                         .and_then(|mh| mh.target)
                         .map(|t| t.owner.into_owned());
@@ -1471,12 +1580,94 @@ fn simulate_method_body(
                     let mut resolved_targets = Vec::new();
                     let mut has_external_target = false;
                     let mut external_args_safe = false;
+                    let mut is_object_method_indy = false;
 
                     let kind = match bsm_owner.as_deref() {
-                        Some("java/lang/invoke/StringConcatFactory")
-                        | Some("java/lang/runtime/ObjectMethods") => {
+                        Some("java/lang/invoke/StringConcatFactory") => {
                             external_args_safe = true;
                             IndyKind::PureBuiltIn
+                        }
+                        Some("java/lang/runtime/ObjectMethods") => {
+                            is_object_method_indy = true;
+                            let target_sig = match indy.name.as_ref() {
+                                "toString" => Some(("toString", "()Ljava/lang/String;", false)),
+                                "equals" => Some(("equals", "(Ljava/lang/Object;)Z", true)),
+                                "hashCode" => Some(("hashCode", "()I", false)),
+                                _ => None,
+                            };
+                            if let Some((m_name, m_desc, is_equals)) = target_sig {
+                                let mut component_descs: Vec<String> = if !cv.record_components.is_empty() {
+                                    cv.record_components
+                                        .iter()
+                                        .map(|rc| rc.descriptor.as_ref().to_owned())
+                                        .collect()
+                                } else {
+                                    cv.fields
+                                        .iter()
+                                        .filter(|f| (f.access_flags & ACC_STATIC) == 0)
+                                        .map(|f| f.descriptor.as_ref().to_owned())
+                                        .collect()
+                                };
+                                if component_descs.is_empty() {
+                                    if let Some(bsm) = bsm_opt {
+                                        for &arg_idx in bsm.arguments.iter().skip(2) {
+                                            if let Ok(mh) = cv.cp.method_handle(arg_idx) {
+                                                if let Some(t) = mh.target {
+                                                    component_descs.push(t.descriptor.into_owned());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut target_set = BTreeSet::new();
+                                for comp_desc in component_descs {
+                                    if let Some(comp_cls) = comp_desc
+                                        .strip_prefix('L')
+                                        .and_then(|s| s.strip_suffix(';'))
+                                    {
+                                        if is_known_final_pure_jdk_value_type(comp_cls) {
+                                            continue;
+                                        }
+                                        if comp_cls == "java/lang/Object"
+                                            || is_open_world_owner(comp_cls)
+                                            || !hierarchy.super_of.contains_key(comp_cls)
+                                        {
+                                            has_external_target = true;
+                                            local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
+                                            has_non_field_reads_shared = true;
+                                            has_non_field_writes_shared = true;
+                                            continue;
+                                        }
+                                        let (targets, exceeded) = resolve_virtual_cached(
+                                            hierarchy,
+                                            method_index,
+                                            concrete_methods,
+                                            cha_cache,
+                                            comp_cls,
+                                            m_name,
+                                            m_desc,
+                                        );
+                                        if exceeded
+                                            || (targets.is_empty()
+                                                && !inherits_only_object_method(hierarchy, comp_cls))
+                                        {
+                                            has_external_target = true;
+                                            local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
+                                            has_non_field_reads_shared = true;
+                                            has_non_field_writes_shared = true;
+                                        }
+                                        target_set.extend(targets);
+                                    }
+                                }
+                                resolved_targets = target_set.into_iter().collect();
+                                IndyKind::ObjectMethod { is_equals }
+                            } else {
+                                local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
+                                has_non_field_reads_shared = true;
+                                has_non_field_writes_shared = true;
+                                has_external_target = true;
+                                IndyKind::Unknown
+                            }
                         }
                         Some("java/lang/invoke/LambdaMetafactory") => {
                             if let Some(target) = cv.resolve_invokedynamic_target(cp_index) {
@@ -1553,21 +1744,35 @@ fn simulate_method_body(
                         instr_callees[idx].insert(t);
                     }
 
+                    let indy_param_count = descriptor_param_count(indy.descriptor.as_ref());
+                    let arg_slots = match kind {
+                        IndyKind::ObjectMethod { is_equals } => usize::from(is_equals),
+                        IndyKind::Lambda { is_instance_impl } => {
+                            indy_param_count.saturating_sub(usize::from(is_instance_impl)).min(64)
+                        }
+                        IndyKind::PureBuiltIn | IndyKind::Unknown => indy_param_count.min(64),
+                    };
+
                     let site_idx = call_sites.len();
                     call_sites_by_instr.insert(idx, site_idx);
                     indy_kinds.insert(idx, kind);
                     call_sites.push(CallArgFlow {
-                        arg_param_bits: [0; 8],
-                        arg_has_this: [false; 8],
-                        arg_alloc_ids: [0; 8],
+                        site_idx,
+                        owner: bsm_owner.unwrap_or_default(),
+                        name: indy.name.as_ref().to_owned(),
+                        desc: indy.descriptor.as_ref().to_owned(),
+                        args: vec![ArgFlow::default(); arg_slots],
                         receiver_param_bits: 0,
                         receiver_has_this: false,
                         receiver_alloc_ids: 0,
+                        receiver_call_sites: BTreeSet::new(),
+                        return_alloc_bit: None,
                         targets: resolved_targets,
                         has_external_target,
                         is_own_or_super_init: false,
                         own_or_super_init_safe: false,
                         external_args_safe,
+                        is_object_method_indy,
                     });
                 }
             }
@@ -1635,6 +1840,12 @@ fn simulate_method_body(
         instr_callees.clear();
     }
 
+    let site_has_alloc_bit: Vec<bool> = call_sites
+        .iter()
+        .map(|s| s.return_alloc_bit.is_some())
+        .collect();
+    let is_static_method = (method.access_flags & ACC_STATIC) != 0;
+
     // Forward abstract stack/locals simulation with exception_table edges and fallback seeding.
     let init_state = initial_frame_state(method, max_locals);
     let mut in_states: Vec<Option<FrameState>> = vec![None; instrs.len()];
@@ -1668,8 +1879,14 @@ fn simulate_method_body(
         };
         if visits[idx] >= 16 {
             local_this_escapes = true;
-            local_arg_escape_bits = 0xFF;
+            local_arg_escape_bits = u64::MAX;
             returns_non_fresh = true;
+            if returns_ref {
+                local_returned_param_bits = u64::MAX;
+                if !is_static_method {
+                    local_returns_this = true;
+                }
+            }
             break;
         }
         visits[idx] += 1;
@@ -1811,9 +2028,11 @@ fn simulate_method_body(
                     if instr.opcode == OP_AASTORE {
                         mark_val_escaped(
                             &val,
+                            &site_has_alloc_bit,
                             &mut local_this_escapes,
                             &mut local_arg_escape_bits,
                             &mut local_escaped_alloc_ids,
+                            &mut local_escaped_call_sites,
                         );
                     }
                 }
@@ -1964,6 +2183,7 @@ fn simulate_method_body(
                 let val = state.pop1();
                 if val.is_this {
                     local_this_escapes = true;
+                    local_returns_this = true;
                 }
                 has_areturn = true;
                 if val.may_be_non_fresh
@@ -1973,6 +2193,7 @@ fn simulate_method_body(
                     returns_non_fresh = true;
                 }
                 returned_alloc_ids |= val.alloc_ids;
+                local_returned_param_bits |= val.param_bits;
                 return_call_sites.extend(val.return_call_sites.iter().copied());
                 fallthrough = false;
             }
@@ -2010,18 +2231,22 @@ fn simulate_method_body(
                         let val = state.pop1();
                         mark_val_escaped(
                             &val,
+                            &site_has_alloc_bit,
                             &mut local_this_escapes,
                             &mut local_arg_escape_bits,
                             &mut local_escaped_alloc_ids,
+                            &mut local_escaped_call_sites,
                         );
                     }
                 } else {
                     let val = state.pop1();
                     mark_val_escaped(
                         &val,
+                        &site_has_alloc_bit,
                         &mut local_this_escapes,
                         &mut local_arg_escape_bits,
                         &mut local_escaped_alloc_ids,
+                        &mut local_escaped_call_sites,
                     );
                 }
             }
@@ -2035,9 +2260,11 @@ fn simulate_method_body(
                         let val = state.pop1();
                         mark_val_escaped(
                             &val,
+                            &site_has_alloc_bit,
                             &mut local_this_escapes,
                             &mut local_arg_escape_bits,
                             &mut local_escaped_alloc_ids,
+                            &mut local_escaped_call_sites,
                         );
                     }
                     if method_name == "<init>" {
@@ -2054,9 +2281,11 @@ fn simulate_method_body(
                     let val = state.pop1();
                     mark_val_escaped(
                         &val,
+                        &site_has_alloc_bit,
                         &mut local_this_escapes,
                         &mut local_arg_escape_bits,
                         &mut local_escaped_alloc_ids,
+                        &mut local_escaped_call_sites,
                     );
                 }
                 let objectref = state.pop1();
@@ -2099,25 +2328,38 @@ fn simulate_method_body(
 
                     if let Some(&site_idx) = call_sites_by_instr.get(&idx) {
                         let site = &mut call_sites[site_idx];
-                        for (p_idx, arg_val) in popped_args.iter().enumerate() {
-                            if p_idx < 8 {
-                                site.arg_param_bits[p_idx] |= arg_val.param_bits;
-                                site.arg_has_this[p_idx] |= arg_val.is_this;
-                                site.arg_alloc_ids[p_idx] |= arg_val.alloc_ids;
+                        for (p_idx, (arg_val, pty)) in
+                            popped_args.iter().zip(param_types.iter()).enumerate()
+                        {
+                            let is_ref = is_ref_type_desc(pty);
+                            if let Some(slot) = site.args.get_mut(p_idx) {
+                                slot.param_bits |= arg_val.param_bits;
+                                slot.has_this |= arg_val.is_this;
+                                slot.alloc_ids |= arg_val.alloc_ids;
+                                slot.is_ref = is_ref;
+                                for &cs in &arg_val.return_call_sites {
+                                    if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                        slot.call_sites.insert(cs);
+                                    }
+                                }
                             } else if !site.targets.is_empty() {
                                 mark_val_escaped(
                                     arg_val,
+                                    &site_has_alloc_bit,
                                     &mut local_this_escapes,
                                     &mut local_arg_escape_bits,
                                     &mut local_escaped_alloc_ids,
+                                    &mut local_escaped_call_sites,
                                 );
                             }
                             if site.has_external_target && !site.external_args_safe {
                                 mark_val_escaped(
                                     arg_val,
+                                    &site_has_alloc_bit,
                                     &mut local_this_escapes,
                                     &mut local_arg_escape_bits,
                                     &mut local_escaped_alloc_ids,
+                                    &mut local_escaped_call_sites,
                                 );
                             }
                         }
@@ -2125,6 +2367,11 @@ fn simulate_method_body(
                             site.receiver_param_bits |= recv.param_bits;
                             site.receiver_has_this |= recv.is_this;
                             site.receiver_alloc_ids |= recv.alloc_ids;
+                            for &cs in &recv.return_call_sites {
+                                if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                    site.receiver_call_sites.insert(cs);
+                                }
+                            }
                             if site.has_external_target {
                                 let skip_escape = if site.is_own_or_super_init {
                                     site.own_or_super_init_safe
@@ -2134,9 +2381,11 @@ fn simulate_method_body(
                                 if !skip_escape {
                                     mark_val_escaped(
                                         &recv,
+                                        &site_has_alloc_bit,
                                         &mut local_this_escapes,
                                         &mut local_arg_escape_bits,
                                         &mut local_escaped_alloc_ids,
+                                        &mut local_escaped_call_sites,
                                     );
                                 }
                             }
@@ -2146,11 +2395,12 @@ fn simulate_method_body(
                         if ret != "V" {
                             if is_two_slot_type(ret) {
                                 state.push2_non_fresh();
-                            } else if is_ref_return_type(desc)
-                                && !site.targets.is_empty()
-                                && !site.has_external_target
-                            {
-                                state.push1(AVal::call_result(site_idx, instr_alloc_bit[idx]));
+                            } else if is_ref_return_type(desc) {
+                                state.push1(AVal::call_result(
+                                    site_idx,
+                                    instr_alloc_bit[idx],
+                                    site.has_external_target || site.targets.is_empty(),
+                                ));
                             } else {
                                 state.push1(AVal::non_fresh());
                             }
@@ -2179,62 +2429,144 @@ fn simulate_method_body(
                         let site = &mut call_sites[site_idx];
                         match kind {
                             IndyKind::PureBuiltIn => {}
-                            IndyKind::Lambda { is_instance_impl } => {
-                                let args_slice: &[AVal] = if is_instance_impl {
-                                    if let Some(recv) = popped_args.first() {
-                                        site.receiver_param_bits |= recv.param_bits;
-                                        site.receiver_has_this |= recv.is_this;
-                                        site.receiver_alloc_ids |= recv.alloc_ids;
-                                        if site.has_external_target && !site.external_args_safe {
-                                            mark_val_escaped(
-                                                recv,
-                                                &mut local_this_escapes,
-                                                &mut local_arg_escape_bits,
-                                                &mut local_escaped_alloc_ids,
-                                            );
+                            IndyKind::ObjectMethod { is_equals } => {
+                                if let Some(recv) = popped_args.first() {
+                                    site.receiver_param_bits |= recv.param_bits;
+                                    site.receiver_has_this |= recv.is_this;
+                                    site.receiver_alloc_ids |= recv.alloc_ids;
+                                    for &cs in &recv.return_call_sites {
+                                        if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                            site.receiver_call_sites.insert(cs);
                                         }
-                                        &popped_args[1..]
-                                    } else {
-                                        &[]
                                     }
-                                } else {
-                                    &popped_args
-                                };
-                                for (p_idx, arg_val) in args_slice.iter().enumerate() {
-                                    if p_idx < 8 {
-                                        site.arg_param_bits[p_idx] |= arg_val.param_bits;
-                                        site.arg_has_this[p_idx] |= arg_val.is_this;
-                                        site.arg_alloc_ids[p_idx] |= arg_val.alloc_ids;
-                                    } else if !site.targets.is_empty() {
+                                    if site.has_external_target && !site.external_args_safe {
                                         mark_val_escaped(
-                                            arg_val,
+                                            recv,
+                                            &site_has_alloc_bit,
                                             &mut local_this_escapes,
                                             &mut local_arg_escape_bits,
                                             &mut local_escaped_alloc_ids,
+                                            &mut local_escaped_call_sites,
+                                        );
+                                    }
+                                }
+                                if is_equals {
+                                    if let Some(other) = popped_args.get(1) {
+                                        if let Some(slot) = site.args.get_mut(0) {
+                                            slot.param_bits |= other.param_bits;
+                                            slot.has_this |= other.is_this;
+                                            slot.alloc_ids |= other.alloc_ids;
+                                            slot.is_ref = true;
+                                            for &cs in &other.return_call_sites {
+                                                if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                                    slot.call_sites.insert(cs);
+                                                }
+                                            }
+                                        }
+                                        if site.has_external_target && !site.external_args_safe {
+                                            mark_val_escaped(
+                                                other,
+                                                &site_has_alloc_bit,
+                                                &mut local_this_escapes,
+                                                &mut local_arg_escape_bits,
+                                                &mut local_escaped_alloc_ids,
+                                                &mut local_escaped_call_sites,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            IndyKind::Lambda { is_instance_impl } => {
+                                let (args_slice, arg_param_types): (&[AVal], &[&str]) =
+                                    if is_instance_impl {
+                                        if let Some(recv) = popped_args.first() {
+                                            site.receiver_param_bits |= recv.param_bits;
+                                            site.receiver_has_this |= recv.is_this;
+                                            site.receiver_alloc_ids |= recv.alloc_ids;
+                                            for &cs in &recv.return_call_sites {
+                                                if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                                    site.receiver_call_sites.insert(cs);
+                                                }
+                                            }
+                                            if site.has_external_target && !site.external_args_safe {
+                                                mark_val_escaped(
+                                                    recv,
+                                                    &site_has_alloc_bit,
+                                                    &mut local_this_escapes,
+                                                    &mut local_arg_escape_bits,
+                                                    &mut local_escaped_alloc_ids,
+                                                    &mut local_escaped_call_sites,
+                                                );
+                                            }
+                                            (
+                                                &popped_args[1..],
+                                                param_types.get(1..).unwrap_or(&[]),
+                                            )
+                                        } else {
+                                            (&[], &[])
+                                        }
+                                    } else {
+                                        (&popped_args, &param_types)
+                                    };
+                                for (p_idx, arg_val) in args_slice.iter().enumerate() {
+                                    let is_ref = arg_param_types
+                                        .get(p_idx)
+                                        .is_some_and(|pty| is_ref_type_desc(pty));
+                                    if let Some(slot) = site.args.get_mut(p_idx) {
+                                        slot.param_bits |= arg_val.param_bits;
+                                        slot.has_this |= arg_val.is_this;
+                                        slot.alloc_ids |= arg_val.alloc_ids;
+                                        slot.is_ref = is_ref;
+                                        for &cs in &arg_val.return_call_sites {
+                                            if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                                slot.call_sites.insert(cs);
+                                            }
+                                        }
+                                    } else if !site.targets.is_empty() {
+                                        mark_val_escaped(
+                                            arg_val,
+                                            &site_has_alloc_bit,
+                                            &mut local_this_escapes,
+                                            &mut local_arg_escape_bits,
+                                            &mut local_escaped_alloc_ids,
+                                            &mut local_escaped_call_sites,
                                         );
                                     }
                                     if site.has_external_target && !site.external_args_safe {
                                         mark_val_escaped(
                                             arg_val,
+                                            &site_has_alloc_bit,
                                             &mut local_this_escapes,
                                             &mut local_arg_escape_bits,
                                             &mut local_escaped_alloc_ids,
+                                            &mut local_escaped_call_sites,
                                         );
                                     }
                                 }
                             }
                             IndyKind::Unknown => {
                                 for (p_idx, arg_val) in popped_args.iter().enumerate() {
-                                    if p_idx < 8 {
-                                        site.arg_param_bits[p_idx] |= arg_val.param_bits;
-                                        site.arg_has_this[p_idx] |= arg_val.is_this;
-                                        site.arg_alloc_ids[p_idx] |= arg_val.alloc_ids;
+                                    let is_ref = param_types
+                                        .get(p_idx)
+                                        .is_some_and(|pty| is_ref_type_desc(pty));
+                                    if let Some(slot) = site.args.get_mut(p_idx) {
+                                        slot.param_bits |= arg_val.param_bits;
+                                        slot.has_this |= arg_val.is_this;
+                                        slot.alloc_ids |= arg_val.alloc_ids;
+                                        slot.is_ref = is_ref;
+                                        for &cs in &arg_val.return_call_sites {
+                                            if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                                slot.call_sites.insert(cs);
+                                            }
+                                        }
                                     }
                                     mark_val_escaped(
                                         arg_val,
+                                        &site_has_alloc_bit,
                                         &mut local_this_escapes,
                                         &mut local_arg_escape_bits,
                                         &mut local_escaped_alloc_ids,
+                                        &mut local_escaped_call_sites,
                                     );
                                 }
                             }
@@ -2250,6 +2582,11 @@ fn simulate_method_body(
                                 lambda_val.is_this |= arg_val.is_this;
                                 lambda_val.param_bits |= arg_val.param_bits;
                                 lambda_val.alloc_ids |= arg_val.alloc_ids;
+                                for &cs in &arg_val.return_call_sites {
+                                    if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+                                        lambda_val.return_call_sites.insert(cs);
+                                    }
+                                }
                             }
                             state.push1(lambda_val);
                         } else {
@@ -2285,9 +2622,11 @@ fn simulate_method_body(
                 let val = state.pop1();
                 mark_val_escaped(
                     &val,
+                    &site_has_alloc_bit,
                     &mut local_this_escapes,
                     &mut local_arg_escape_bits,
                     &mut local_escaped_alloc_ids,
+                    &mut local_escaped_call_sites,
                 );
                 fallthrough = false;
             }
@@ -2295,9 +2634,11 @@ fn simulate_method_body(
                 let val = state.pop1();
                 mark_val_escaped(
                     &val,
+                    &site_has_alloc_bit,
                     &mut local_this_escapes,
                     &mut local_arg_escape_bits,
                     &mut local_escaped_alloc_ids,
+                    &mut local_escaped_call_sites,
                 );
             }
             OP_MONITOREXIT => {
@@ -2327,24 +2668,37 @@ fn simulate_method_body(
         }
     }
 
-    let param_count = descriptor_param_count(&descriptor).min(8);
+    let total_params = descriptor_param_count(&descriptor).min(64);
+    let full_mask_limit = if total_params == 64 {
+        u64::MAX
+    } else {
+        (1u64 << total_params) - 1
+    };
+    let local_arg_escape_bits = local_arg_escape_bits & full_mask_limit;
+    let local_returned_param_bits = local_returned_param_bits & full_mask_limit;
+
+    let param_count = total_params.min(8);
     let mask_limit = if param_count == 8 {
         0xFFu8
     } else {
         (1u8 << param_count) - 1
     };
-    let local_arg_escape_mask = u16::from(local_arg_escape_bits & mask_limit) << 6;
+    let local_arg_escape_mask = u16::from((local_arg_escape_bits as u8) & mask_limit) << 6;
 
     let ir = MethodAnalysisIR {
         id,
         local_flags,
         local_this_escapes,
         local_arg_escape_mask,
+        local_arg_escape_bits,
         local_escaped_alloc_ids,
+        local_escaped_call_sites,
         returns_ref,
         has_areturn,
         returns_non_fresh,
         returned_alloc_ids,
+        local_returned_param_bits,
+        local_returns_this,
         return_call_sites,
         call_sites,
         all_callees: all_callees_set.into_iter().collect(),
@@ -2560,6 +2914,115 @@ pub fn compute_classpath_summary(
     let adj: Vec<Vec<usize>> = method_irs.iter().map(|ir| ir.all_callees.clone()).collect();
     let sccs = tarjan_sccs(&adj);
 
+    // Converge `returned_param_bits` and `returns_this` bottom-up across SCCs so call-site
+    // escape propagation knows which arguments (and `this`) flow back through return values.
+    let mut returned_param_bits: Vec<u64> = method_irs
+        .iter()
+        .map(|ir| ir.local_returned_param_bits)
+        .collect();
+    let mut returns_this: Vec<bool> = method_irs.iter().map(|ir| ir.local_returns_this).collect();
+    let mut returned_alloc_ids: Vec<u64> =
+        method_irs.iter().map(|ir| ir.returned_alloc_ids).collect();
+    let mut returned_call_sites: Vec<BTreeSet<usize>> = method_irs
+        .iter()
+        .map(|ir| ir.return_call_sites.clone())
+        .collect();
+
+    for scc in &sccs {
+        loop {
+            let mut changed = false;
+            for &u in scc {
+                let ir = &method_irs[u];
+                if !ir.returns_ref || !ir.has_areturn {
+                    continue;
+                }
+                let old_params = returned_param_bits[u];
+                let old_this = returns_this[u];
+                let old_allocs = returned_alloc_ids[u];
+                let old_sites_len = returned_call_sites[u].len();
+
+                let mut new_params = old_params;
+                let mut new_this = old_this;
+                let mut new_allocs = old_allocs;
+                let mut new_sites = returned_call_sites[u].clone();
+
+                for site in &ir.call_sites {
+                    if site.is_object_method_indy {
+                        continue;
+                    }
+                    let site_returned = site
+                        .return_alloc_bit
+                        .is_some_and(|b| (new_allocs & b) != 0)
+                        || new_sites.contains(&site.site_idx);
+                    if !site_returned {
+                        continue;
+                    }
+                    if site.has_external_target {
+                        for arg in &site.args {
+                            if arg.is_ref {
+                                new_params |= arg.param_bits;
+                                new_this |= arg.has_this;
+                                new_allocs |= arg.alloc_ids;
+                                new_sites.extend(arg.call_sites.iter().copied());
+                            }
+                        }
+                        if external_call_may_return_receiver(
+                            &site.owner,
+                            &site.name,
+                            &site.desc,
+                            site.external_args_safe,
+                        ) {
+                            new_params |= site.receiver_param_bits;
+                            new_this |= site.receiver_has_this;
+                            new_allocs |= site.receiver_alloc_ids;
+                            new_sites.extend(site.receiver_call_sites.iter().copied());
+                        }
+                    }
+                    for &v in &site.targets {
+                        let v_ret_params = returned_param_bits[v];
+                        for (j, arg) in site.args.iter().enumerate() {
+                            if j < 64 && (v_ret_params & (1u64 << j)) != 0 {
+                                new_params |= arg.param_bits;
+                                new_this |= arg.has_this;
+                                new_allocs |= arg.alloc_ids;
+                                new_sites.extend(arg.call_sites.iter().copied());
+                            }
+                        }
+                        if returns_this[v] {
+                            new_params |= site.receiver_param_bits;
+                            new_this |= site.receiver_has_this;
+                            new_allocs |= site.receiver_alloc_ids;
+                            new_sites.extend(site.receiver_call_sites.iter().copied());
+                        }
+                    }
+                }
+
+                let total_params = descriptor_param_count(&ir.id.descriptor).min(64);
+                let full_mask_limit = if total_params == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << total_params) - 1
+                };
+                new_params &= full_mask_limit;
+
+                if new_params != old_params
+                    || new_this != old_this
+                    || new_allocs != old_allocs
+                    || new_sites.len() != old_sites_len
+                {
+                    returned_param_bits[u] = new_params;
+                    returns_this[u] = new_this;
+                    returned_alloc_ids[u] = new_allocs;
+                    returned_call_sites[u] = new_sites;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     let mut flags: Vec<u16> = method_irs
         .iter()
         .map(|ir| {
@@ -2567,45 +3030,61 @@ pub fn compute_classpath_summary(
                 & !(FLAG_RESERVED | FLAG_HAS_YIELD_FREE_LOOP | FLAG_RETURNS_FRESH)
         })
         .collect();
+    let mut arg_escape_bits: Vec<u64> = method_irs
+        .iter()
+        .map(|ir| ir.local_arg_escape_bits)
+        .collect();
     let mut this_escapes: Vec<bool> = method_irs.iter().map(|ir| ir.local_this_escapes).collect();
     let mut escaped_alloc_ids: Vec<u64> = method_irs
         .iter()
         .map(|ir| ir.local_escaped_alloc_ids)
         .collect();
+    let mut escaped_call_sites: Vec<BTreeSet<usize>> = method_irs
+        .iter()
+        .map(|ir| ir.local_escaped_call_sites.clone())
+        .collect();
 
     let run_base_and_escape_scc = |sccs: &[Vec<usize>],
                                    method_irs: &[MethodAnalysisIR],
+                                   returned_param_bits: &[u64],
+                                   returns_this: &[bool],
                                    flags: &mut [u16],
+                                   arg_escape_bits: &mut [u64],
                                    this_escapes: &mut [bool],
-                                   escaped_alloc_ids: &mut [u64]| {
+                                   escaped_alloc_ids: &mut [u64],
+                                   escaped_call_sites: &mut [BTreeSet<usize>]| {
         for scc in sccs {
             loop {
                 let mut changed = false;
                 for &u in scc {
                     let ir = &method_irs[u];
                     let old_flags = flags[u];
+                    let old_arg_bits = arg_escape_bits[u];
                     let old_this = this_escapes[u];
                     let old_allocs = escaped_alloc_ids[u];
+                    let old_sites_len = escaped_call_sites[u].len();
 
                     let mut new_flags = ir.local_flags & !(FLAG_HAS_YIELD_FREE_LOOP | FLAG_RETURNS_FRESH);
                     for &v in &ir.all_callees {
                         new_flags |= flags[v] & PROPAGATED_BASE_FLAGS;
                     }
 
-                    let mut arg_bits = ((ir.local_arg_escape_mask & FLAG_ARG_ESCAPE_MASK) >> 6) as u8;
+                    let mut arg_bits = ir.local_arg_escape_bits;
                     let mut new_this = ir.local_this_escapes;
                     let mut new_allocs = ir.local_escaped_alloc_ids;
+                    let mut new_sites = escaped_call_sites[u].clone();
 
                     for site in &ir.call_sites {
                         for &v in &site.targets {
-                            let callee_arg_bits = ((flags[v] & FLAG_ARG_ESCAPE_MASK) >> 6) as u8;
-                            for j in 0..8 {
-                                if (callee_arg_bits & (1u8 << j)) != 0 {
-                                    arg_bits |= site.arg_param_bits[j];
-                                    if site.arg_has_this[j] {
+                            let callee_arg_bits = arg_escape_bits[v];
+                            for (j, arg) in site.args.iter().enumerate() {
+                                if j < 64 && (callee_arg_bits & (1u64 << j)) != 0 {
+                                    arg_bits |= arg.param_bits;
+                                    if arg.has_this {
                                         new_this = true;
                                     }
-                                    new_allocs |= site.arg_alloc_ids[j];
+                                    new_allocs |= arg.alloc_ids;
+                                    new_sites.extend(arg.call_sites.iter().copied());
                                 }
                             }
                             if this_escapes[v] {
@@ -2614,23 +3093,94 @@ pub fn compute_classpath_summary(
                                     new_this = true;
                                 }
                                 new_allocs |= site.receiver_alloc_ids;
+                                new_sites.extend(site.receiver_call_sites.iter().copied());
+                            }
+                        }
+
+                        if !site.is_object_method_indy {
+                            let site_escaped = site
+                                .return_alloc_bit
+                                .is_some_and(|b| (new_allocs & b) != 0)
+                                || new_sites.contains(&site.site_idx);
+                            if site_escaped {
+                                if site.has_external_target {
+                                    for arg in &site.args {
+                                        if arg.is_ref {
+                                            arg_bits |= arg.param_bits;
+                                            if arg.has_this {
+                                                new_this = true;
+                                            }
+                                            new_allocs |= arg.alloc_ids;
+                                            new_sites.extend(arg.call_sites.iter().copied());
+                                        }
+                                    }
+                                    if external_call_may_return_receiver(
+                                        &site.owner,
+                                        &site.name,
+                                        &site.desc,
+                                        site.external_args_safe,
+                                    ) {
+                                        arg_bits |= site.receiver_param_bits;
+                                        if site.receiver_has_this {
+                                            new_this = true;
+                                        }
+                                        new_allocs |= site.receiver_alloc_ids;
+                                        new_sites.extend(site.receiver_call_sites.iter().copied());
+                                    }
+                                }
+                                for &v in &site.targets {
+                                    let v_ret_params = returned_param_bits[v];
+                                    for (j, arg) in site.args.iter().enumerate() {
+                                        if j < 64 && (v_ret_params & (1u64 << j)) != 0 {
+                                            arg_bits |= arg.param_bits;
+                                            if arg.has_this {
+                                                new_this = true;
+                                            }
+                                            new_allocs |= arg.alloc_ids;
+                                            new_sites.extend(arg.call_sites.iter().copied());
+                                        }
+                                    }
+                                    if returns_this[v] {
+                                        arg_bits |= site.receiver_param_bits;
+                                        if site.receiver_has_this {
+                                            new_this = true;
+                                        }
+                                        new_allocs |= site.receiver_alloc_ids;
+                                        new_sites.extend(site.receiver_call_sites.iter().copied());
+                                    }
+                                }
                             }
                         }
                     }
 
-                    let param_count = descriptor_param_count(&ir.id.descriptor).min(8);
+                    let total_params = descriptor_param_count(&ir.id.descriptor).min(64);
+                    let full_mask_limit = if total_params == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << total_params) - 1
+                    };
+                    arg_bits &= full_mask_limit;
+
+                    let param_count = total_params.min(8);
                     let mask_limit = if param_count == 8 {
                         0xFFu8
                     } else {
                         (1u8 << param_count) - 1
                     };
-                    new_flags |= u16::from(arg_bits & mask_limit) << 6;
+                    new_flags |= u16::from((arg_bits as u8) & mask_limit) << 6;
                     new_flags &= !FLAG_RESERVED;
 
-                    if new_flags != old_flags || new_this != old_this || new_allocs != old_allocs {
+                    if new_flags != old_flags
+                        || arg_bits != old_arg_bits
+                        || new_this != old_this
+                        || new_allocs != old_allocs
+                        || new_sites.len() != old_sites_len
+                    {
                         flags[u] = new_flags;
+                        arg_escape_bits[u] = arg_bits;
                         this_escapes[u] = new_this;
                         escaped_alloc_ids[u] = new_allocs;
+                        escaped_call_sites[u] = new_sites;
                         changed = true;
                     }
                 }
@@ -2645,9 +3195,13 @@ pub fn compute_classpath_summary(
     run_base_and_escape_scc(
         &sccs,
         &method_irs,
+        &returned_param_bits,
+        &returns_this,
         &mut flags,
+        &mut arg_escape_bits,
         &mut this_escapes,
         &mut escaped_alloc_ids,
+        &mut escaped_call_sites,
     );
 
     let mut class_init_this_escapes: BTreeMap<String, bool> = BTreeMap::new();
@@ -2731,9 +3285,13 @@ pub fn compute_classpath_summary(
     run_base_and_escape_scc(
         &sccs,
         &method_irs,
+        &returned_param_bits,
+        &returns_this,
         &mut flags,
+        &mut arg_escape_bits,
         &mut this_escapes,
         &mut escaped_alloc_ids,
+        &mut escaped_call_sites,
     );
 
     // Phase 3b: Using converged `FLAG_HAS_SYNC`, evaluate sync-avoiding backward loops and propagate
@@ -2787,9 +3345,9 @@ pub fn compute_classpath_summary(
                 if ir.returns_ref
                     && ir.has_areturn
                     && !ir.returns_non_fresh
-                    && (ir.returned_alloc_ids & escaped_alloc_ids[u]) == 0
+                    && (returned_alloc_ids[u] & escaped_alloc_ids[u]) == 0
                 {
-                    let all_return_calls_fresh = ir.return_call_sites.iter().all(|&site_idx| {
+                    let all_return_calls_fresh = returned_call_sites[u].iter().all(|&site_idx| {
                         let site = &ir.call_sites[site_idx];
                         !site.has_external_target
                             && !site.targets.is_empty()
@@ -4893,5 +5451,641 @@ mod tests {
         let m_exec_caller = find_method(&summary, "pkg/ExecCaller", "run");
         assert_ne!(m_exec_caller.flags & FLAG_HAS_SYNC, 0);
         assert_ne!(m_exec_caller.flags & FLAG_WRITES_SHARED, 0);
+    }
+
+    #[test]
+    fn cha01_identity_call_escape_prevents_false_returns_fresh_and_this_escape() {
+        const OP_ASTORE_1: u8 = 0x4C;
+        const OP_ALOAD_2: u8 = 0x2C;
+        const OP_ASTORE_2: u8 = 0x4D;
+
+        let mut cp = MiniCp::new();
+        let box_cls = cp.class("pkg/IdEsc");
+        let obj_init = cp.methodref("java/lang/Object", "<init>", "()V");
+        let leaked_f = cp.fieldref("pkg/IdEsc", "leaked", "Ljava/lang/Object;");
+        let id_m = cp.methodref("pkg/IdEsc", "id", "(Ljava/lang/Object;)Ljava/lang/Object;");
+        let wrap_id_m = cp.methodref(
+            "pkg/IdEsc",
+            "wrapId",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let wide_id_m = cp.methodref(
+            "pkg/IdEsc",
+            "wideId",
+            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let req_non_null = cp.methodref(
+            "java/util/Objects",
+            "requireNonNull",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+
+        // id(Object x) -> return x
+        let code_id = vec![OP_ALOAD_0, OP_ARETURN];
+
+        // wrapId(Object x) -> return id(id(x))
+        let mut code_wrap_id = vec![OP_ALOAD_0];
+        emit_u16_op(&mut code_wrap_id, OP_INVOKESTATIC, id_m);
+        emit_u16_op(&mut code_wrap_id, OP_INVOKESTATIC, id_m);
+        code_wrap_id.push(OP_ARETURN);
+
+        // wideId(10 Object params) -> return param 9 (slot 9)
+        let code_wide_id = vec![OP_ALOAD, 9, OP_ARETURN];
+
+        // publishViaId(): x = new; y = id(x); leaked = y; return x (must NOT be RETURNS_FRESH)
+        let mut code_pub_id = Vec::new();
+        emit_u16_op(&mut code_pub_id, OP_NEW, box_cls);
+        code_pub_id.push(OP_DUP);
+        emit_u16_op(&mut code_pub_id, OP_INVOKESPECIAL, obj_init);
+        code_pub_id.push(OP_ASTORE_1);
+        code_pub_id.push(OP_ALOAD_1);
+        emit_u16_op(&mut code_pub_id, OP_INVOKESTATIC, id_m);
+        code_pub_id.push(OP_ASTORE_2);
+        code_pub_id.push(OP_ALOAD_2);
+        emit_u16_op(&mut code_pub_id, OP_PUTSTATIC, leaked_f);
+        code_pub_id.push(OP_ALOAD_1);
+        code_pub_id.push(OP_ARETURN);
+
+        // publishViaChainedWrapId(): x = new; y = wrapId(x); leaked = y; return x
+        let mut code_pub_wrap = Vec::new();
+        emit_u16_op(&mut code_pub_wrap, OP_NEW, box_cls);
+        code_pub_wrap.push(OP_DUP);
+        emit_u16_op(&mut code_pub_wrap, OP_INVOKESPECIAL, obj_init);
+        code_pub_wrap.push(OP_ASTORE_1);
+        code_pub_wrap.push(OP_ALOAD_1);
+        emit_u16_op(&mut code_pub_wrap, OP_INVOKESTATIC, wrap_id_m);
+        emit_u16_op(&mut code_pub_wrap, OP_PUTSTATIC, leaked_f);
+        code_pub_wrap.push(OP_ALOAD_1);
+        code_pub_wrap.push(OP_ARETURN);
+
+        // publishViaWideParam(): x = new; y = wideId(null..null, x); leaked = y; return x
+        let mut code_pub_wide = Vec::new();
+        emit_u16_op(&mut code_pub_wide, OP_NEW, box_cls);
+        code_pub_wide.push(OP_DUP);
+        emit_u16_op(&mut code_pub_wide, OP_INVOKESPECIAL, obj_init);
+        code_pub_wide.push(OP_ASTORE_1);
+        for _ in 0..9 {
+            code_pub_wide.push(OP_ACONST_NULL);
+        }
+        code_pub_wide.push(OP_ALOAD_1);
+        emit_u16_op(&mut code_pub_wide, OP_INVOKESTATIC, wide_id_m);
+        emit_u16_op(&mut code_pub_wide, OP_PUTSTATIC, leaked_f);
+        code_pub_wide.push(OP_ALOAD_1);
+        code_pub_wide.push(OP_ARETURN);
+
+        // publishViaExternal(): x = new; y = Objects.requireNonNull(x); leaked = y; return x
+        let mut code_pub_ext = Vec::new();
+        emit_u16_op(&mut code_pub_ext, OP_NEW, box_cls);
+        code_pub_ext.push(OP_DUP);
+        emit_u16_op(&mut code_pub_ext, OP_INVOKESPECIAL, obj_init);
+        code_pub_ext.push(OP_ASTORE_1);
+        code_pub_ext.push(OP_ALOAD_1);
+        emit_u16_op(&mut code_pub_ext, OP_INVOKESTATIC, req_non_null);
+        emit_u16_op(&mut code_pub_ext, OP_PUTSTATIC, leaked_f);
+        code_pub_ext.push(OP_ALOAD_1);
+        code_pub_ext.push(OP_ARETURN);
+
+        // unescapedId(): x = new; _ = id(x); return x (MUST still be RETURNS_FRESH)
+        let mut code_clean = Vec::new();
+        emit_u16_op(&mut code_clean, OP_NEW, box_cls);
+        code_clean.push(OP_DUP);
+        emit_u16_op(&mut code_clean, OP_INVOKESPECIAL, obj_init);
+        code_clean.push(OP_ASTORE_1);
+        code_clean.push(OP_ALOAD_1);
+        emit_u16_op(&mut code_clean, OP_INVOKESTATIC, id_m);
+        code_clean.push(OP_POP);
+        code_clean.push(OP_ALOAD_1);
+        code_clean.push(OP_ARETURN);
+
+        let id_esc_bytes = build_test_class(
+            ACC_PUBLIC | ACC_FINAL,
+            "pkg/IdEsc",
+            Some("java/lang/Object"),
+            &[],
+            &[MiniField {
+                access_flags: ACC_PUBLIC | ACC_STATIC,
+                name: "leaked",
+                descriptor: "Ljava/lang/Object;",
+            }],
+            &[
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "id",
+                    descriptor: "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    code: Some(code_id),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "wrapId",
+                    descriptor: "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    code: Some(code_wrap_id),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "wideId",
+                    descriptor: "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    code: Some(code_wide_id),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "publishViaId",
+                    descriptor: "()Ljava/lang/Object;",
+                    code: Some(code_pub_id),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "publishViaChainedWrapId",
+                    descriptor: "()Ljava/lang/Object;",
+                    code: Some(code_pub_wrap),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "publishViaWideParam",
+                    descriptor: "()Ljava/lang/Object;",
+                    code: Some(code_pub_wide),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "publishViaExternal",
+                    descriptor: "()Ljava/lang/Object;",
+                    code: Some(code_pub_ext),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "unescapedId",
+                    descriptor: "()Ljava/lang/Object;",
+                    code: Some(code_clean),
+                },
+            ],
+            cp,
+        );
+
+        // SelfEscaper.<init>() writes `this.f = -1` and leaks `id(this)`.
+        let mut cp_self = MiniCp::new();
+        let self_obj_init = cp_self.methodref("java/lang/Object", "<init>", "()V");
+        let self_f = cp_self.fieldref("pkg/SelfEscaper", "f", "I");
+        let self_id = cp_self.methodref("pkg/IdEsc", "id", "(Ljava/lang/Object;)Ljava/lang/Object;");
+        let self_leaked = cp_self.fieldref("pkg/IdEsc", "leaked", "Ljava/lang/Object;");
+        let mut self_init = vec![OP_ALOAD_0];
+        emit_u16_op(&mut self_init, OP_INVOKESPECIAL, self_obj_init);
+        self_init.push(OP_ALOAD_0);
+        self_init.push(OP_ICONST_M1);
+        emit_u16_op(&mut self_init, OP_PUTFIELD, self_f);
+        self_init.push(OP_ALOAD_0);
+        emit_u16_op(&mut self_init, OP_INVOKESTATIC, self_id);
+        emit_u16_op(&mut self_init, OP_PUTSTATIC, self_leaked);
+        self_init.push(OP_RETURN);
+        let self_escaper_bytes = build_test_class(
+            ACC_PUBLIC | ACC_FINAL,
+            "pkg/SelfEscaper",
+            Some("java/lang/Object"),
+            &[],
+            &[MiniField {
+                access_flags: ACC_PUBLIC,
+                name: "f",
+                descriptor: "I",
+            }],
+            &[MiniMethod {
+                access_flags: ACC_PUBLIC,
+                name: "<init>",
+                descriptor: "()V",
+                code: Some(self_init),
+            }],
+            cp_self,
+        );
+
+        // SelfReturner.retThis() returns `this`; <init>() leaks `this.retThis()`.
+        let mut cp_ret = MiniCp::new();
+        let ret_obj_init = cp_ret.methodref("java/lang/Object", "<init>", "()V");
+        let ret_g = cp_ret.fieldref("pkg/SelfReturner", "g", "I");
+        let ret_this_m = cp_ret.methodref("pkg/SelfReturner", "retThis", "()Lpkg/SelfReturner;");
+        let ret_leaked = cp_ret.fieldref("pkg/IdEsc", "leaked", "Ljava/lang/Object;");
+        let mut ret_init = vec![OP_ALOAD_0];
+        emit_u16_op(&mut ret_init, OP_INVOKESPECIAL, ret_obj_init);
+        ret_init.push(OP_ALOAD_0);
+        ret_init.push(OP_ICONST_M1);
+        emit_u16_op(&mut ret_init, OP_PUTFIELD, ret_g);
+        ret_init.push(OP_ALOAD_0);
+        emit_u16_op(&mut ret_init, OP_INVOKEVIRTUAL, ret_this_m);
+        emit_u16_op(&mut ret_init, OP_PUTSTATIC, ret_leaked);
+        ret_init.push(OP_RETURN);
+        let ret_bytes = build_test_class(
+            ACC_PUBLIC | ACC_FINAL,
+            "pkg/SelfReturner",
+            Some("java/lang/Object"),
+            &[],
+            &[MiniField {
+                access_flags: ACC_PUBLIC,
+                name: "g",
+                descriptor: "I",
+            }],
+            &[
+                MiniMethod {
+                    access_flags: ACC_PUBLIC,
+                    name: "retThis",
+                    descriptor: "()Lpkg/SelfReturner;",
+                    code: Some(vec![OP_ALOAD_0, OP_ARETURN]),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC,
+                    name: "<init>",
+                    descriptor: "()V",
+                    code: Some(ret_init),
+                },
+            ],
+            cp_ret,
+        );
+
+        let views = vec![
+            parse_class(&id_esc_bytes).unwrap(),
+            parse_class(&self_escaper_bytes).unwrap(),
+            parse_class(&ret_bytes).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [11u8; 32]).unwrap();
+
+        assert_eq!(find_method(&summary, "pkg/IdEsc", "publishViaId").flags & FLAG_RETURNS_FRESH, 0);
+        assert_eq!(find_method(&summary, "pkg/IdEsc", "publishViaChainedWrapId").flags & FLAG_RETURNS_FRESH, 0);
+        assert_eq!(find_method(&summary, "pkg/IdEsc", "publishViaWideParam").flags & FLAG_RETURNS_FRESH, 0);
+        assert_eq!(find_method(&summary, "pkg/IdEsc", "publishViaExternal").flags & FLAG_RETURNS_FRESH, 0);
+        assert_ne!(find_method(&summary, "pkg/IdEsc", "unescapedId").flags & FLAG_RETURNS_FRESH, 0);
+
+        let ef_owners: BTreeSet<(String, String)> = summary
+            .effectively_final_fields
+            .iter()
+            .map(|f| (f.owner.clone(), f.name.clone()))
+            .collect();
+        assert!(!ef_owners.contains(&("pkg/SelfEscaper".into(), "f".into())));
+        assert!(!ef_owners.contains(&("pkg/SelfReturner".into(), "g".into())));
+    }
+
+    #[test]
+    fn cha02_maximally_specific_superinterface_and_multi_candidate_dispatch() {
+        // SuperIface.m() is pure; SubIface extends SuperIface and overrides m() writing a static field.
+        // Impl lists [SuperIface, SubIface] in that order and does not override m().
+        let super_iface_bytes = build_test_class(
+            ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+            "pkg/SuperIface",
+            Some("java/lang/Object"),
+            &[],
+            &[],
+            &[MiniMethod {
+                access_flags: ACC_PUBLIC,
+                name: "m",
+                descriptor: "()V",
+                code: Some(vec![OP_RETURN]),
+            }],
+            MiniCp::new(),
+        );
+
+        let mut cp_sub_iface = MiniCp::new();
+        let shared_f = cp_sub_iface.fieldref("pkg/SubIface", "shared", "I");
+        let mut sub_m_code = vec![OP_ICONST_M1];
+        emit_u16_op(&mut sub_m_code, OP_PUTSTATIC, shared_f);
+        sub_m_code.push(OP_RETURN);
+        let sub_iface_bytes = build_test_class(
+            ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+            "pkg/SubIface",
+            Some("java/lang/Object"),
+            &["pkg/SuperIface"],
+            &[MiniField {
+                access_flags: ACC_PUBLIC | ACC_STATIC,
+                name: "shared",
+                descriptor: "I",
+            }],
+            &[MiniMethod {
+                access_flags: ACC_PUBLIC,
+                name: "m",
+                descriptor: "()V",
+                code: Some(sub_m_code),
+            }],
+            cp_sub_iface,
+        );
+
+        let impl_bytes = build_test_class(
+            ACC_PUBLIC,
+            "pkg/Impl",
+            Some("java/lang/Object"),
+            &["pkg/SuperIface", "pkg/SubIface"],
+            &[],
+            &[],
+            MiniCp::new(),
+        );
+
+        // Two unrelated interfaces IfaceA (pure) and IfaceB (synchronized) both defining `work()V`,
+        // combined by MultiSub without overriding `work()V`.
+        let iface_a_bytes = build_test_class(
+            ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+            "pkg/IfaceA",
+            Some("java/lang/Object"),
+            &[],
+            &[],
+            &[MiniMethod {
+                access_flags: ACC_PUBLIC,
+                name: "work",
+                descriptor: "()V",
+                code: Some(vec![OP_RETURN]),
+            }],
+            MiniCp::new(),
+        );
+        let iface_b_bytes = build_test_class(
+            ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+            "pkg/IfaceB",
+            Some("java/lang/Object"),
+            &[],
+            &[],
+            &[MiniMethod {
+                access_flags: ACC_PUBLIC | ACC_SYNCHRONIZED,
+                name: "work",
+                descriptor: "()V",
+                code: Some(vec![OP_RETURN]),
+            }],
+            MiniCp::new(),
+        );
+        let multi_sub_bytes = build_test_class(
+            ACC_PUBLIC | ACC_ABSTRACT,
+            "pkg/MultiSub",
+            Some("java/lang/Object"),
+            &["pkg/IfaceA", "pkg/IfaceB"],
+            &[],
+            &[],
+            MiniCp::new(),
+        );
+
+        let mut cp_caller = MiniCp::new();
+        let impl_m = cp_caller.methodref("pkg/Impl", "m", "()V");
+        let multi_work = cp_caller.methodref("pkg/MultiSub", "work", "()V");
+        let mut call_impl_code = vec![OP_ALOAD_0];
+        emit_u16_op(&mut call_impl_code, OP_INVOKEVIRTUAL, impl_m);
+        call_impl_code.push(OP_RETURN);
+        let mut call_multi_code = vec![OP_ALOAD_0];
+        emit_u16_op(&mut call_multi_code, OP_INVOKEVIRTUAL, multi_work);
+        call_multi_code.push(OP_RETURN);
+        let caller_bytes = build_test_class(
+            ACC_PUBLIC | ACC_FINAL,
+            "pkg/Cha02Caller",
+            Some("java/lang/Object"),
+            &[],
+            &[],
+            &[
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "callImpl",
+                    descriptor: "(Lpkg/Impl;)V",
+                    code: Some(call_impl_code),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "callMulti",
+                    descriptor: "(Lpkg/MultiSub;)V",
+                    code: Some(call_multi_code),
+                },
+            ],
+            cp_caller,
+        );
+
+        let views = vec![
+            parse_class(&super_iface_bytes).unwrap(),
+            parse_class(&sub_iface_bytes).unwrap(),
+            parse_class(&impl_bytes).unwrap(),
+            parse_class(&iface_a_bytes).unwrap(),
+            parse_class(&iface_b_bytes).unwrap(),
+            parse_class(&multi_sub_bytes).unwrap(),
+            parse_class(&caller_bytes).unwrap(),
+        ];
+        let h = build_hierarchy(&views);
+        let mut defined = BTreeSet::new();
+        for (cls, m) in [
+            ("pkg/SuperIface", "m"),
+            ("pkg/SubIface", "m"),
+            ("pkg/IfaceA", "work"),
+            ("pkg/IfaceB", "work"),
+        ] {
+            defined.insert(MethodId {
+                class_name: cls.to_owned(),
+                method_name: m.to_owned(),
+                descriptor: "()V".to_owned(),
+            });
+        }
+
+        assert_eq!(
+            h.resolve_virtual_targets("pkg/Impl", "m", "()V", &defined),
+            vec![MethodId {
+                class_name: "pkg/SubIface".into(),
+                method_name: "m".into(),
+                descriptor: "()V".into(),
+            }]
+        );
+        assert_eq!(
+            h.resolve_virtual_targets("pkg/MultiSub", "work", "()V", &defined),
+            vec![
+                MethodId {
+                    class_name: "pkg/IfaceA".into(),
+                    method_name: "work".into(),
+                    descriptor: "()V".into(),
+                },
+                MethodId {
+                    class_name: "pkg/IfaceB".into(),
+                    method_name: "work".into(),
+                    descriptor: "()V".into(),
+                },
+            ]
+        );
+
+        let summary = compute_classpath_summary(&views, [12u8; 32]).unwrap();
+        assert_ne!(
+            find_method(&summary, "pkg/Cha02Caller", "callImpl").flags & FLAG_WRITES_SHARED,
+            0
+        );
+        assert_ne!(
+            find_method(&summary, "pkg/Cha02Caller", "callMulti").flags & FLAG_HAS_SYNC,
+            0
+        );
+    }
+
+    #[test]
+    fn cha03_object_methods_record_bootstrap_resolves_components_via_cha() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        fn add_record_object_methods(b: &mut ClassBuilder, rec_internal: &str) {
+            let bsm_ref = b.add_methodref(
+                "java/lang/runtime/ObjectMethods",
+                "bootstrap",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;",
+            );
+            let bsm_mh = b.add_method_handle(6, bsm_ref);
+            let bsm_idx = b.add_bootstrap_method(bsm_mh, Vec::new());
+
+            let ts_indy = b.add_invoke_dynamic(
+                bsm_idx,
+                "toString",
+                &format!("(L{rec_internal};)Ljava/lang/String;"),
+            );
+            let mut ts_code = vec![OP_ALOAD_0, OP_INVOKEDYNAMIC];
+            ts_code.extend_from_slice(&ts_indy.to_be_bytes());
+            ts_code.extend_from_slice(&[0, 0, OP_ARETURN]);
+            b.add_method(ACC_PUBLIC | ACC_FINAL, "toString", "()Ljava/lang/String;", Some(ts_code));
+
+            let eq_indy = b.add_invoke_dynamic(
+                bsm_idx,
+                "equals",
+                &format!("(L{rec_internal};Ljava/lang/Object;)Z"),
+            );
+            let mut eq_code = vec![OP_ALOAD_0, OP_ALOAD_1, OP_INVOKEDYNAMIC];
+            eq_code.extend_from_slice(&eq_indy.to_be_bytes());
+            eq_code.extend_from_slice(&[0, 0, 0xAC]); // ireturn
+            b.add_method(ACC_PUBLIC | ACC_FINAL, "equals", "(Ljava/lang/Object;)Z", Some(eq_code));
+
+            let hc_indy = b.add_invoke_dynamic(
+                bsm_idx,
+                "hashCode",
+                &format!("(L{rec_internal};)I"),
+            );
+            let mut hc_code = vec![OP_ALOAD_0, OP_INVOKEDYNAMIC];
+            hc_code.extend_from_slice(&hc_indy.to_be_bytes());
+            hc_code.extend_from_slice(&[0, 0, 0xAC]); // ireturn
+            b.add_method(ACC_PUBLIC | ACC_FINAL, "hashCode", "()I", Some(hc_code));
+        }
+
+        // PureLeaf (final, inherits Object methods cleanly).
+        let mut pure_leaf = ClassBuilder::new("pkg/PureLeaf");
+        pure_leaf.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let pure_leaf_bytes = pure_leaf.build();
+
+        // PureRecord(int n, String s, PureLeaf leaf) -> all ObjectMethods calls must stay pure.
+        let mut pure_rec = ClassBuilder::new("pkg/PureRecord");
+        pure_rec
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("java/lang/Record"))
+            .add_record_component("n", "I", Vec::new())
+            .add_record_component("s", "Ljava/lang/String;", Vec::new())
+            .add_record_component("leaf", "Lpkg/PureLeaf;", Vec::new());
+        add_record_object_methods(&mut pure_rec, "pkg/PureRecord");
+        let pure_rec_bytes = pure_rec.build();
+
+        // ImpureComp: toString() writes shared; equals(Object) leaks arg0; hashCode() is pure.
+        let mut cp_imp = MiniCp::new();
+        let imp_shared = cp_imp.fieldref("pkg/ImpureComp", "shared", "I");
+        let imp_leaked = cp_imp.fieldref("pkg/ImpureComp", "leaked", "Ljava/lang/Object;");
+        let mut imp_ts = vec![OP_ICONST_M1];
+        emit_u16_op(&mut imp_ts, OP_PUTSTATIC, imp_shared);
+        imp_ts.push(OP_ACONST_NULL);
+        imp_ts.push(OP_ARETURN);
+        let mut imp_eq = vec![OP_ALOAD_1];
+        emit_u16_op(&mut imp_eq, OP_PUTSTATIC, imp_leaked);
+        imp_eq.push(OP_ICONST_M1);
+        imp_eq.push(0xAC); // ireturn
+        let imp_hc = vec![OP_ICONST_M1, 0xAC];
+        let imp_comp_bytes = build_test_class(
+            ACC_PUBLIC | ACC_FINAL,
+            "pkg/ImpureComp",
+            Some("java/lang/Object"),
+            &[],
+            &[
+                MiniField {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "shared",
+                    descriptor: "I",
+                },
+                MiniField {
+                    access_flags: ACC_PUBLIC | ACC_STATIC,
+                    name: "leaked",
+                    descriptor: "Ljava/lang/Object;",
+                },
+            ],
+            &[
+                MiniMethod {
+                    access_flags: ACC_PUBLIC,
+                    name: "toString",
+                    descriptor: "()Ljava/lang/String;",
+                    code: Some(imp_ts),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC,
+                    name: "equals",
+                    descriptor: "(Ljava/lang/Object;)Z",
+                    code: Some(imp_eq),
+                },
+                MiniMethod {
+                    access_flags: ACC_PUBLIC,
+                    name: "hashCode",
+                    descriptor: "()I",
+                    code: Some(imp_hc),
+                },
+            ],
+            cp_imp,
+        );
+
+        let mut imp_rec = ClassBuilder::new("pkg/ImpureCompRecord");
+        imp_rec
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("java/lang/Record"))
+            .add_record_component("comp", "Lpkg/ImpureComp;", Vec::new());
+        add_record_object_methods(&mut imp_rec, "pkg/ImpureCompRecord");
+        let imp_rec_bytes = imp_rec.build();
+
+        // ObjectCompRecord(Object o) -> conservative external/impure effects.
+        let mut obj_rec = ClassBuilder::new("pkg/ObjectCompRecord");
+        obj_rec
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("java/lang/Record"))
+            .add_record_component("o", "Ljava/lang/Object;", Vec::new());
+        add_record_object_methods(&mut obj_rec, "pkg/ObjectCompRecord");
+        let obj_rec_bytes = obj_rec.build();
+
+        // UnresolvedCompRecord(ext/Missing m) -> conservative external/impure effects.
+        let mut unres_rec = ClassBuilder::new("pkg/UnresolvedCompRecord");
+        unres_rec
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("java/lang/Record"))
+            .add_record_component("m", "Lext/Missing;", Vec::new());
+        add_record_object_methods(&mut unres_rec, "pkg/UnresolvedCompRecord");
+        let unres_rec_bytes = unres_rec.build();
+
+        // OpenIfaceRecord(pkg/OpenIface i) where OpenIface has no concrete impls -> conservative effects.
+        let mut open_iface = ClassBuilder::new("pkg/OpenIface");
+        open_iface.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        let open_iface_bytes = open_iface.build();
+        let mut iface_rec = ClassBuilder::new("pkg/OpenIfaceRecord");
+        iface_rec
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("java/lang/Record"))
+            .add_record_component("i", "Lpkg/OpenIface;", Vec::new());
+        add_record_object_methods(&mut iface_rec, "pkg/OpenIfaceRecord");
+        let iface_rec_bytes = iface_rec.build();
+
+        let views = vec![
+            parse_class(&pure_leaf_bytes).unwrap(),
+            parse_class(&pure_rec_bytes).unwrap(),
+            parse_class(&imp_comp_bytes).unwrap(),
+            parse_class(&imp_rec_bytes).unwrap(),
+            parse_class(&obj_rec_bytes).unwrap(),
+            parse_class(&unres_rec_bytes).unwrap(),
+            parse_class(&open_iface_bytes).unwrap(),
+            parse_class(&iface_rec_bytes).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [13u8; 32]).unwrap();
+
+        assert!(is_pure_method_flags(find_method(&summary, "pkg/PureRecord", "toString").flags));
+        assert!(is_pure_method_flags(find_method(&summary, "pkg/PureRecord", "equals").flags));
+        assert!(is_pure_method_flags(find_method(&summary, "pkg/PureRecord", "hashCode").flags));
+
+        let imp_ts_m = find_method(&summary, "pkg/ImpureCompRecord", "toString");
+        assert_ne!(imp_ts_m.flags & FLAG_WRITES_SHARED, 0);
+        let imp_eq_m = find_method(&summary, "pkg/ImpureCompRecord", "equals");
+        assert_ne!(imp_eq_m.flags & FLAG_WRITES_SHARED, 0);
+        assert_ne!(imp_eq_m.flags & 0x0040, 0, "equals arg 0 must escape");
+        assert!(is_pure_method_flags(find_method(&summary, "pkg/ImpureCompRecord", "hashCode").flags));
+
+        for rec in [
+            "pkg/ObjectCompRecord",
+            "pkg/UnresolvedCompRecord",
+            "pkg/OpenIfaceRecord",
+        ] {
+            for m in ["toString", "equals", "hashCode"] {
+                let entry = find_method(&summary, rec, m);
+                assert_ne!(entry.flags & FLAG_READS_SHARED, 0, "{rec}.{m}");
+                assert_ne!(entry.flags & FLAG_WRITES_SHARED, 0, "{rec}.{m}");
+            }
+        }
     }
 }

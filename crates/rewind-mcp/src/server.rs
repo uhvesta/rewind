@@ -16,7 +16,7 @@ enum Event {
     Line(String),
     TooLong(usize),
     Eof,
-    Done(Value, String),
+    Done(u64, Value, String),
 }
 
 struct Pending {
@@ -29,6 +29,7 @@ struct Pending {
 
 struct DoneOnDrop {
     tx: Sender<Event>,
+    seq: u64,
     id: Value,
     sent: bool,
 }
@@ -54,12 +55,18 @@ impl Drop for DoneOnDrop {
                 }
             })
             .to_string();
-            let _ = self.tx.send(Event::Done(self.id.clone(), panic_resp));
+            let _ = self.tx.send(Event::Done(self.seq, self.id.clone(), panic_resp));
         }
     }
 }
 
+struct DrainingEntry {
+    seq: u64,
+    until: Instant,
+}
+
 struct Running {
+    seq: u64,
     id: Value,
     token: CancelToken,
     deadline: Instant,
@@ -85,6 +92,13 @@ fn max_request_bytes() -> usize {
 /// report) before the server answers for it and abandons the worker.
 fn stop_grace() -> Duration {
     Duration::from_millis(env_num("REWIND_MCP_STOP_GRACE_MS", 10_000))
+}
+
+/// Bounded extra drain window after `stop_grace` before evicting a wedged
+/// abandoned worker so it cannot permanently block subsequent tool calls
+/// (`REWIND_MCP_DRAIN_GRACE_MS`, default 10s).
+fn drain_grace() -> Duration {
+    Duration::from_millis(env_num("REWIND_MCP_DRAIN_GRACE_MS", 10_000))
 }
 
 /// Read one `\n`-terminated line without buffering more than `cap` bytes.
@@ -129,7 +143,7 @@ fn read_line_bounded<R: BufRead>(
     }
 }
 
-fn start_with<F>(p: Pending, tx: &Sender<Event>, exec: &Arc<F>) -> Running
+fn start_with<F>(seq: u64, p: Pending, tx: &Sender<Event>, exec: &Arc<F>) -> Running
 where
     F: Fn(Value, String, Value, CancelToken) -> String + Send + Sync + 'static,
 {
@@ -142,6 +156,7 @@ where
     std::thread::spawn(move || {
         let mut guard = DoneOnDrop {
             tx: tx.clone(),
+            seq,
             id: p.id.clone(),
             sent: false,
         };
@@ -149,9 +164,10 @@ where
             exec(p.id.clone(), p.name, p.args, exec_token)
         });
         guard.sent = true;
-        let _ = tx.send(Event::Done(p.id, resp));
+        let _ = tx.send(Event::Done(seq, p.id, resp));
     });
     Running {
+        seq,
         id,
         token,
         deadline: Instant::now() + Duration::from_secs(p.timeout_s),
@@ -169,22 +185,36 @@ fn stop(r: &mut Running, why: Stop, grace: Duration) {
 
 /// Serve JSON-RPC over `input`/`out` until input ends and all calls finished.
 pub fn serve(input: impl Read + Send + 'static, out: impl Write) {
-    serve_with(input, out, |id, name, args, _token| {
+    serve_with_graces(input, out, stop_grace(), drain_grace(), |id, name, args, _token| {
         protocol::execute_call(id, &name, args)
     });
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn serve_with<F>(input: impl Read + Send + 'static, out: impl Write, exec: F)
 where
     F: Fn(Value, String, Value, CancelToken) -> String + Send + Sync + 'static,
 {
-    serve_with_grace(input, out, stop_grace(), exec);
+    serve_with_graces(input, out, stop_grace(), drain_grace(), exec);
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn serve_with_grace<F>(
+    input: impl Read + Send + 'static,
+    out: impl Write,
+    grace: Duration,
+    exec: F,
+) where
+    F: Fn(Value, String, Value, CancelToken) -> String + Send + Sync + 'static,
+{
+    serve_with_graces(input, out, grace, grace.saturating_mul(6), exec);
+}
+
+fn serve_with_graces<F>(
     input: impl Read + Send + 'static,
     mut out: impl Write,
     grace: Duration,
+    drain_window: Duration,
     exec: F,
 ) where
     F: Fn(Value, String, Value, CancelToken) -> String + Send + Sync + 'static,
@@ -213,7 +243,8 @@ fn serve_with_grace<F>(
     });
 
     let mut running: Option<Running> = None;
-    let mut draining_ids: Vec<Value> = Vec::new();
+    let mut draining: Vec<DrainingEntry> = Vec::new();
+    let mut next_seq: u64 = 0;
     let mut queue: VecDeque<Pending> = VecDeque::new();
     let mut eof = false;
     let mut write = |line: String| -> bool {
@@ -223,10 +254,14 @@ fn serve_with_grace<F>(
     };
 
     loop {
+        let now = Instant::now();
+        draining.retain(|d| d.until > now);
+
         if running.is_none() {
-            if draining_ids.is_empty() {
+            if draining.is_empty() {
                 if let Some(next) = queue.pop_front() {
-                    running = Some(start_with(next, &tx, &exec));
+                    next_seq = next_seq.wrapping_add(1);
+                    running = Some(start_with(next_seq, next, &tx, &exec));
                 } else if eof {
                     break;
                 }
@@ -234,26 +269,28 @@ fn serve_with_grace<F>(
                 break;
             }
         }
-        let event = if let Some(r) = &running {
-            let wake = r.stopping.map_or(r.deadline, |(_, until)| until);
+        let next_wake = if let Some(r) = &running {
+            Some(r.stopping.map_or(r.deadline, |(_, until)| until))
+        } else if !draining.is_empty() {
+            let min_drain = draining.iter().map(|d| d.until).min();
+            let min_queue = queue
+                .iter()
+                .map(|p| p.enqueued_at + Duration::from_secs(p.timeout_s))
+                .min();
+            match (min_drain, min_queue) {
+                (Some(d), Some(q)) => Some(d.min(q)),
+                (Some(d), None) => Some(d),
+                (None, Some(q)) => Some(q),
+                (None, None) => None,
+            }
+        } else {
+            None
+        };
+        let event = if let Some(wake) = next_wake {
             match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
                 Ok(ev) => Some(ev),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
-            }
-        } else if !draining_ids.is_empty() {
-            if let Some(front) = queue.front() {
-                let wake = front.enqueued_at + Duration::from_secs(front.timeout_s);
-                match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
-                    Ok(ev) => Some(ev),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-            } else {
-                match rx.recv() {
-                    Ok(ev) => Some(ev),
-                    Err(_) => break,
-                }
             }
         } else {
             match rx.recv() {
@@ -263,6 +300,7 @@ fn serve_with_grace<F>(
         };
         let ok = match event {
             None => {
+                let now = Instant::now();
                 if let Some(r) = running.as_mut() {
                     // Deadline reached, or a stopped call did not unwind in time.
                     let stopping = r.stopping;
@@ -273,18 +311,29 @@ fn serve_with_grace<F>(
                         }
                         Some((why, _)) => {
                             let r = running.take().unwrap();
-                            draining_ids.push(r.id.clone());
+                            if !drain_window.is_zero() {
+                                draining.push(DrainingEntry {
+                                    seq: r.seq,
+                                    until: now + drain_window,
+                                });
+                            }
                             write(protocol::stopped_response(r.id, why.kind(), r.timeout_s))
                         }
                     }
-                } else if !draining_ids.is_empty() {
-                    if let Some(p) = queue.pop_front() {
-                        write(protocol::stopped_response(p.id, "timeout", p.timeout_s))
-                    } else {
-                        true
-                    }
                 } else {
-                    unreachable!("timer only runs with a running or queued call");
+                    draining.retain(|d| d.until > now);
+                    let mut ok = true;
+                    while let Some(pos) = queue
+                        .iter()
+                        .position(|p| p.enqueued_at + Duration::from_secs(p.timeout_s) <= now)
+                    {
+                        let p = queue.remove(pos).unwrap();
+                        if !write(protocol::stopped_response(p.id, "timeout", p.timeout_s)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
                 }
             }
             Some(Event::Line(line)) => match protocol::classify(&line) {
@@ -321,14 +370,15 @@ fn serve_with_grace<F>(
                 }
                 true
             }
-            Some(Event::Done(id, resp)) => {
-                // A worker abandoned after its stop grace reports late: release its drain slot.
-                if running.as_ref().map_or(false, |r| r.id == id) {
+            Some(Event::Done(seq, _id, resp)) => {
+                // Only complete `running` when the worker generation matches; otherwise a late
+                // worker evicted after `drain_window` could hijack a newer call with the same ID.
+                if running.as_ref().is_some_and(|r| r.seq == seq) {
                     running = None;
                     write(resp)
                 } else {
-                    if let Some(pos) = draining_ids.iter().position(|d| d == &id) {
-                        draining_ids.remove(pos);
+                    if let Some(pos) = draining.iter().position(|d| d.seq == seq) {
+                        draining.remove(pos);
                     }
                     true
                 }
@@ -666,6 +716,127 @@ mod tests {
         let resp2: Value = serde_json::from_str(&line2).unwrap();
         assert_eq!(resp2["id"], 2);
         assert_eq!(resp2["result"]["isError"], false);
+
+        drop(in_tx);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn serve_evicts_wedged_abandoned_worker_after_drain_grace_and_ignores_stale_done() {
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (call1_started_tx, call1_started_rx) = mpsc::channel::<()>();
+        let (call3_started_tx, call3_started_rx) = mpsc::channel::<()>();
+        let (release1_tx, release1_rx) = mpsc::channel::<()>();
+        let (release3_tx, release3_rx) = mpsc::channel::<()>();
+        let release1_rx = Arc::new(Mutex::new(release1_rx));
+        let release3_rx = Arc::new(Mutex::new(release3_rx));
+        let call1_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let call1_once_w = Arc::clone(&call1_once);
+
+        let srv = std::thread::spawn(move || {
+            serve_with_graces(
+                ChannelReader::new(in_rx),
+                LineWriter::new(out_tx),
+                Duration::from_millis(20),
+                Duration::from_millis(60),
+                move |id, _name, args, _token| {
+                    let run_id = args["run_id"].as_str().unwrap_or("");
+                    if run_id == "aaaa0001" && !call1_once_w.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let _ = call1_started_tx.send(());
+                        // Simulate a permanently hung worker until test explicitly releases it at the end.
+                        let _ = release1_rx.lock().unwrap().recv();
+                        return serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"content": [{"type": "text", "text": "stale1"}], "isError": false}
+                        })
+                        .to_string();
+                    }
+                    if run_id == "aaaa0003" {
+                        let _ = call3_started_tx.send(());
+                        let _ = release3_rx.lock().unwrap().recv();
+                        return serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"content": [{"type": "text", "text": "fresh3"}], "isError": false}
+                        })
+                        .to_string();
+                    }
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"content": [{"type": "text", "text": run_id}], "isError": false}
+                    })
+                    .to_string()
+                },
+            );
+        });
+
+        // 1. Start call 1 (id=1), queue call 2 (id=2), cancel call 1 -> call 1 abandons into drain.
+        in_tx
+            .send(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"rewind_where\",\"arguments\":{\"run_id\":\"aaaa0001\"}}}\n"
+                    .to_vec(),
+            )
+            .unwrap();
+        call1_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("call 1 did not start");
+
+        in_tx
+            .send(
+                concat!(
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"rewind_where\",\"arguments\":{\"run_id\":\"aaaa0002\"}}}\n",
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            )
+            .unwrap();
+
+        let line1 = out_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stopped response for call 1 missing");
+        let resp1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(resp1["id"], 1);
+        assert_eq!(resp1["result"]["isError"], true);
+
+        // Call 1 never returns Event::Done; after bounded drain_window (60ms), call 2 MUST start and succeed!
+        let line2 = out_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("call 2 remained permanently blocked by wedged call 1 in draining");
+        let resp2: Value = serde_json::from_str(&line2).unwrap();
+        assert_eq!(resp2["id"], 2);
+        assert_eq!(resp2["result"]["isError"], false);
+        assert_eq!(resp2["result"]["content"][0]["text"], "aaaa0002");
+
+        // 2. Reuse the exact JSON-RPC id=1 for call 3 while wedged call 1 is STILL running;
+        // when call 1 finally finishes late, its stale Done MUST NOT complete/hijack call 3!
+        in_tx
+            .send(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"rewind_where\",\"arguments\":{\"run_id\":\"aaaa0003\"}}}\n"
+                    .to_vec(),
+            )
+            .unwrap();
+        call3_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("call 3 did not start");
+
+        release1_tx.send(()).unwrap();
+        assert!(
+            out_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "stale late Event::Done from wedged call 1 hijacked active call 3 with the same id"
+        );
+
+        release3_tx.send(()).unwrap();
+        let line3 = out_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("call 3 response missing");
+        let resp3: Value = serde_json::from_str(&line3).unwrap();
+        assert_eq!(resp3["id"], 1);
+        assert_eq!(resp3["result"]["isError"], false);
+        assert_eq!(resp3["result"]["content"][0]["text"], "fresh3");
 
         drop(in_tx);
         srv.join().unwrap();

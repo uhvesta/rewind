@@ -197,7 +197,6 @@ abstract class RewindDiagnoseService :
         val outputFile: RegularFileProperty
         val rootDir: DirectoryProperty
         val gradleUserHomeDir: DirectoryProperty
-        val buildStartTimeMillis: Property<Long>
         val gradleVersion: Property<String>
         val javaVersion: Property<String>
         val taskOrderSeed: Property<String>
@@ -322,7 +321,7 @@ abstract class RewindDiagnoseService :
         }
     }
 
-    private val serviceInitTimeMillis = System.currentTimeMillis()
+    private val invocationStartTimeMillis = System.currentTimeMillis()
     val executedTasks: ConcurrentLinkedQueue<String> = ConcurrentLinkedQueue()
     val failedTasks: ConcurrentLinkedQueue<FailedTaskRecord> = ConcurrentLinkedQueue()
     val failedTests: ConcurrentLinkedQueue<FailedTestRecord> = ConcurrentLinkedQueue()
@@ -565,12 +564,7 @@ abstract class RewindDiagnoseService :
         val rootDir = parameters.rootDir.asFile.orNull ?: out.parentFile?.parentFile?.parentFile?.parentFile
         val gradleVersion = parameters.gradleVersion.orNull?.takeIf { it.isNotBlank() }
         val gradleUserHome = parameters.gradleUserHomeDir.asFile.orNull
-        val paramStart = parameters.buildStartTimeMillis.orNull
-        val effectiveStart = if (paramStart != null && paramStart > 0L) {
-            minOf(paramStart, serviceInitTimeMillis)
-        } else {
-            serviceInitTimeMillis
-        }
+        val effectiveStart = invocationStartTimeMillis
 
         val failedTasksList = failedTasks.toList()
         val crashDiagnostics = harvestCrashDiagnostics(
@@ -816,8 +810,7 @@ abstract class RewindDiagnoseService :
             val key = extractConfigIoDedupKey(rawJson) ?: rawJson
             byKey.putIfAbsent(key, rawJson)
         }
-        val minLastModifiedMs = (parameters.buildStartTimeMillis.orNull ?: 0L)
-            .let { if (it > 0L) it - 1000L else 0L }
+        val minLastModifiedMs = invocationStartTimeMillis - 1000L
         for (finding in RewindDiagnoseConfigLeakAnalyzer.inspectConfigurationCacheReports(rootDir, minLastModifiedMs)) {
             byKey.putIfAbsent(finding.dedupKey(), finding.toJson())
         }
@@ -854,7 +847,7 @@ abstract class RewindDiagnoseService :
 
         collectTaskIoManifestsFromDirs(
             manifestDirs = manifestDirs,
-            buildStartTimeMillis = parameters.buildStartTimeMillis.orNull,
+            buildStartTimeMillis = invocationStartTimeMillis,
             target = merged
         )
         return merged

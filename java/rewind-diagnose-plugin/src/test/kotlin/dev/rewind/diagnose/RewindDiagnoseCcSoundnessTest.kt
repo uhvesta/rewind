@@ -420,4 +420,199 @@ class RewindDiagnoseCcSoundnessTest {
         assertEquals("inconclusive", explainJson["status"], "Expected inconclusive when explainCache skipped under CC: $explainJson")
         assertEquals(listOf("explainCache"), explainJson["skippedAuditors"])
     }
+
+    @Test
+    fun `cc hit excludes stale pid manifests and cc reports created after cc store timestamp`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"cc-stale-after-store\"\n")
+        val declaredInput = File(projectDir, "declared.txt").apply { writeText("v1") }
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.diagnose")
+            }
+
+            abstract class TraceSimTask : DefaultTask() {
+                @get:InputFile
+                @get:PathSensitive(PathSensitivity.RELATIVE)
+                abstract val inFile: RegularFileProperty
+
+                @get:OutputFile
+                abstract val outFile: RegularFileProperty
+
+                @get:Internal
+                abstract val manifestFile: RegularFileProperty
+
+                @TaskAction
+                fun run() {
+                    val text = inFile.get().asFile.readText()
+                    outFile.get().asFile.apply {
+                        parentFile.mkdirs()
+                        writeText(text)
+                    }
+                    manifestFile.get().asFile.apply {
+                        parentFile.mkdirs()
+                        writeText("{\"taskPath\": \":simTask\", \"readFiles\": [\"declared.txt\"]}")
+                    }
+                }
+            }
+
+            tasks.register<TraceSimTask>("simTask") {
+                inFile.set(layout.projectDirectory.file("declared.txt"))
+                outFile.set(layout.buildDirectory.file("sim/out.txt"))
+                manifestFile.set(layout.buildDirectory.file("reports/rewind/task-io/simTask.json"))
+            }
+            """.trimIndent()
+        )
+
+        val hermeticityFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+        val cold = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("simTask", "--configuration-cache", "-Prewind.traceTaskIo=true", "-Prewind.auditConfigIo=true")
+            .build()
+        assertTrue(cold.output.contains("Configuration cache entry stored."), cold.output)
+        val afterStoreMs = System.currentTimeMillis()
+
+        // Plant stale files strictly AFTER the CC-store timestamp (but before the CC-hit invocation)
+        val staleTimestamp = afterStoreMs + 150L
+        File(projectDir, "build/reports/rewind/task-io/simTask-pid88888.json").apply {
+            parentFile.mkdirs()
+            writeText("""{"taskPath": ":simTask", "readFiles": ["stale-after-store.txt"]}""")
+            assertTrue(setLastModified(staleTimestamp))
+        }
+        File(projectDir, "build/reports/configuration-cache/stale-after-store/configuration-cache-report.html").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                <html><body><script>
+                // begin-report-data
+                {
+                  "inputs": [
+                    {
+                      "input": "environment variable 'STALE_AFTER_STORE_ENV'",
+                      "trace": [{"kind": "Project", "location": "build.gradle.kts"}]
+                    }
+                  ]
+                }
+                // end-report-data
+                </script></body></html>
+                """.trimIndent()
+            )
+            assertTrue(setLastModified(staleTimestamp))
+        }
+
+        // Wait past the 1000ms FS-truncation slack so the CC-hit invocation starts well after staleTimestamp
+        Thread.sleep(1500L)
+        assertTrue(hermeticityFile.delete())
+        declaredInput.writeText("v2")
+
+        val warm = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("simTask", "--configuration-cache", "-Prewind.traceTaskIo=true", "-Prewind.auditConfigIo=true")
+            .build()
+        assertTrue(warm.output.contains("Reusing configuration cache."), warm.output)
+        assertTrue(hermeticityFile.isFile, warm.output)
+
+        val warmJson = RewindCacheExplainAnalyzer.parseJsonObject(hermeticityFile.readText())
+        assertEquals("clean", warmJson["status"], "Expected stale files after CC store to be excluded: $warmJson")
+        @Suppress("UNCHECKED_CAST")
+        val undeclared = warmJson["undeclaredInputs"] as? List<Map<String, Any?>> ?: emptyList()
+        assertFalse(
+            undeclared.any { it["path"] == "stale-after-store.txt" },
+            "Stale -pid manifest created after CC store must be excluded on CC hit: $undeclared"
+        )
+        @Suppress("UNCHECKED_CAST")
+        val configIo = warmJson["configIoFindings"] as? List<Map<String, Any?>> ?: emptyList()
+        assertFalse(
+            configIo.any { (it["detail"] as? String).orEmpty().contains("STALE_AFTER_STORE_ENV") },
+            "Stale CC report created after CC store must be excluded on CC hit: $configIo"
+        )
+    }
+
+    @Test
+    fun `cc hit excludes stale hs_err_pid log created after cc store timestamp`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"cc-stale-hserr\"\n")
+        val exitCodeFile = File(projectDir, "exitcode.txt").apply { writeText("0") }
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.diagnose")
+            }
+
+            tasks.register<Exec>("runStep") {
+                commandLine("sh", "-c", "exit ${'$'}(cat exitcode.txt)")
+            }
+            """.trimIndent()
+        )
+
+        val cold = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("runStep", "--configuration-cache")
+            .build()
+        assertTrue(cold.output.contains("Configuration cache entry stored."), cold.output)
+        val afterStoreMs = System.currentTimeMillis()
+
+        // Create stale hs_err_pid log strictly AFTER CC store (within old frozen window, before CC hit)
+        val staleHsErr = File(projectDir, "hs_err_pid54321.log").apply {
+            writeText(
+                """
+                # A fatal error has been detected by the Java Runtime Environment:
+                #  SIGSEGV (0xb) at pc=0x0000000100000000, pid=54321
+                """.trimIndent()
+            )
+            assertTrue(setLastModified(afterStoreMs + 100L))
+        }
+
+        // Wait past the 5000ms hs_err slack so invocationStartTimeMillis - 5000 > staleHsErr.lastModified()
+        Thread.sleep(5600L)
+        exitCodeFile.writeText("137")
+
+        val warm = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("runStep", "--configuration-cache")
+            .buildAndFail()
+        assertTrue(warm.output.contains("Reusing configuration cache."), warm.output)
+
+        val failureReportFile = File(projectDir, "build/reports/rewind/failure-report.json")
+        assertTrue(failureReportFile.isFile, warm.output)
+        val failureJson = RewindCacheExplainAnalyzer.parseJsonObject(failureReportFile.readText())
+        @Suppress("UNCHECKED_CAST")
+        val crashDiag = failureJson["crashDiagnostics"] as? Map<String, Any?>
+        assertNotNull(crashDiag, "Expected crashDiagnostics on exit 137: $failureJson")
+        @Suppress("UNCHECKED_CAST")
+        val hsErrLogs = (crashDiag!!["hsErrLogs"] as? List<String>).orEmpty()
+        assertFalse(
+            hsErrLogs.any { it.endsWith(staleHsErr.name) },
+            "Stale hs_err_pid created after CC store must be excluded on CC hit: $hsErrLogs"
+        )
+    }
+
+    @Test
+    fun `injective task path encoding prevents app_test collision in diagnose plugin`(@TempDir projectDir: File) {
+        val slugColon = RewindDiagnosePlugin.sanitizeTaskPathForFile(":app:test")
+        val slugUnderscore = RewindDiagnosePlugin.sanitizeTaskPathForFile(":app_test")
+        assertFalse(
+            slugColon == slugUnderscore,
+            "Task paths :app:test and :app_test must produce distinct slugs ($slugColon)"
+        )
+        assertTrue(Regex("^app_test_[0-9a-f]{12}$").matches(slugColon), "Unexpected slug: $slugColon")
+        assertTrue(Regex("^app_test_[0-9a-f]{12}$").matches(slugUnderscore), "Unexpected slug: $slugUnderscore")
+
+        val taskIoDir = File(projectDir, "build/reports/rewind/task-io").apply { mkdirs() }
+        val colonMain = File(taskIoDir, "$slugColon.json").apply { writeText("""{"taskPath":":app:test"}""") }
+        val colonPid = File(taskIoDir, "$slugColon-pid101.json").apply { writeText("""{"taskPath":":app:test"}""") }
+        val underMain = File(taskIoDir, "$slugUnderscore.json").apply { writeText("""{"taskPath":":app_test"}""") }
+        val underPid = File(taskIoDir, "$slugUnderscore-pid202.json").apply { writeText("""{"taskPath":":app_test"}""") }
+
+        val dummyTask = ProjectBuilder.builder().withProjectDir(projectDir).build().tasks.register("dummy").get()
+        RewindDiagnosePlugin.RewindDiagnoseClearTaskIoManifestsAction(colonMain).execute(dummyTask)
+
+        assertFalse(colonMain.exists())
+        assertFalse(colonPid.exists())
+        assertTrue(underMain.isFile, "Clearing :app:test must preserve :app_test manifest")
+        assertTrue(underPid.isFile, "Clearing :app:test must preserve :app_test pid manifest")
+    }
 }

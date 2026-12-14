@@ -1,5 +1,6 @@
 package dev.rewind.gradle
 
+import org.gradle.api.GradleException
 import org.gradle.testfixtures.ProjectBuilder
 import org.gradle.testkit.runner.GradleRunner
 import org.gradle.testkit.runner.TaskOutcome
@@ -7,6 +8,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -506,5 +508,224 @@ class Wave3IsolatedOrderGateTest {
         assertEquals(TaskOutcome.SUCCESS, run2.task(":subA:work")?.outcome)
         assertEquals(TaskOutcome.SUCCESS, run2.task(":subB:work")?.outcome)
         assertEquals(listOf(":subA:work", ":subB:work"), parseTaskOrderPaths(orderReport))
+    }
+
+    @Test
+    fun `effectiveOrderedTasks computes deterministic dependency-respecting seeded order and records unenforced when unplanned`(
+        @TempDir tempDir: File
+    ) {
+        val tasks = listOf(":sub0:work", ":sub1:work", ":sub2:work", ":sub3:work", ":sub4:work")
+        val predecessors = mapOf(":sub4:work" to setOf(":sub0:work"))
+
+        val orderSeed1A = RewindIsolatedOrderGateService.effectiveOrderedTasks(
+            spec = ActiveTaskOrderSpec(seed = 101L, orderedTasks = emptyList()),
+            plannedTasks = tasks,
+            predecessors = predecessors
+        )
+        val orderSeed1B = RewindIsolatedOrderGateService.effectiveOrderedTasks(
+            spec = ActiveTaskOrderSpec(seed = 101L, orderedTasks = emptyList()),
+            plannedTasks = tasks,
+            predecessors = predecessors
+        )
+        val orderSeed2 = RewindIsolatedOrderGateService.effectiveOrderedTasks(
+            spec = ActiveTaskOrderSpec(seed = 202L, orderedTasks = emptyList()),
+            plannedTasks = tasks,
+            predecessors = predecessors
+        )
+        assertEquals(orderSeed1A, orderSeed1B)
+        assertEquals(tasks.toSet(), orderSeed1A.toSet())
+        assertNotEquals(orderSeed1A, orderSeed2)
+        assertTrue(
+            orderSeed1A.indexOf(":sub0:work") < orderSeed1A.indexOf(":sub4:work"),
+            "Dependency :sub0:work -> :sub4:work must be respected: $orderSeed1A"
+        )
+        assertTrue(
+            orderSeed2.indexOf(":sub0:work") < orderSeed2.indexOf(":sub4:work"),
+            "Dependency :sub0:work -> :sub4:work must be respected: $orderSeed2"
+        )
+
+        // When only a seed is configured and NO planned tasks are registered, mark seed ordering as not enforced
+        val outFile = File(tempDir, "build/reports/rewind/task-order.txt")
+        val project = ProjectBuilder.builder().withProjectDir(tempDir).build()
+        val unenforcedService = RewindIsolatedOrderGateService.registerService(
+            project = project,
+            seed = 777L,
+            outputFile = outFile,
+            logSeedOnFailure = true,
+            seedConfigured = true
+        ).get()
+        assertTrue(unenforcedService.effectiveOrderedTasks().isEmpty())
+        assertTrue(unenforcedService.isSeedOrderNotEnforced())
+        assertFalse(unenforcedService.isOrderEnforced())
+        unenforcedService.close()
+        val lines = outFile.readLines()
+        assertTrue(lines.contains("# rewind taskOrderEnforced=false"), "Lines: $lines")
+        assertTrue(
+            lines.any { it.startsWith("# rewind seedOrderNotEnforced=") },
+            "Expected seedOrderNotEnforced header in $lines"
+        )
+    }
+
+    @Test
+    fun `RewindIsolatedOrderGateEnterAction propagates enforcement failures and marks strict order not enforced`(
+        @TempDir tempDir: File
+    ) {
+        // 1. Strict explicit ordering throws GradleException and records violation when awaitTurn returns false
+        val strictProject = ProjectBuilder.builder().withProjectDir(File(tempDir, "strict")).build()
+        val strictControl = File(tempDir, "strict/.rewind/active-task-order.bin")
+        val strictOut = File(tempDir, "strict/build/reports/rewind/task-order.txt")
+        RewindIsolatedOrderGateService.writeControlFileBinary(
+            strictControl,
+            ActiveTaskOrderSpec(seed = 5L, orderedTasks = listOf(":missing", ":target"))
+        )
+        val strictProvider = RewindIsolatedOrderGateService.registerService(
+            project = strictProject,
+            seed = 5L,
+            controlFile = strictControl,
+            outputFile = strictOut,
+            gateTimeoutMs = 2_000L
+        )
+        val dummyTask = strictProject.tasks.register("target").get()
+        assertThrows(GradleException::class.java) {
+            RewindIsolatedOrderGateEnterAction(strictProvider, ":target").execute(dummyTask)
+        }
+        val strictService = strictProvider.get()
+        assertFalse(strictService.isOrderEnforced())
+        assertTrue(strictService.recordedViolations().isNotEmpty())
+        strictService.close()
+        val strictLines = strictOut.readLines()
+        assertTrue(strictLines.contains("# rewind taskOrderEnforced=false"), "Lines: $strictLines")
+        assertTrue(strictLines.any { it.startsWith("# rewind orderViolation=") }, "Lines: $strictLines")
+
+        // 2. Non-strict mode records violation and taskOrderEnforced=false without throwing
+        val relaxedProject = ProjectBuilder.builder().withProjectDir(File(tempDir, "relaxed")).build()
+        val relaxedControl = File(tempDir, "relaxed/.rewind/active-task-order.bin")
+        val relaxedOut = File(tempDir, "relaxed/build/reports/rewind/task-order.txt")
+        RewindIsolatedOrderGateService.writeControlFileBinary(
+            relaxedControl,
+            ActiveTaskOrderSpec(seed = 6L, orderedTasks = listOf(":missing", ":target"))
+        )
+        val relaxedProvider = RewindIsolatedOrderGateService.registerService(
+            project = relaxedProject,
+            seed = 6L,
+            controlFile = relaxedControl,
+            outputFile = relaxedOut,
+            gateTimeoutMs = 2_000L,
+            strictOrdering = false
+        )
+        val relaxedTask = relaxedProject.tasks.register("target").get()
+        RewindIsolatedOrderGateEnterAction(relaxedProvider, ":target").execute(relaxedTask)
+        val relaxedService = relaxedProvider.get()
+        assertFalse(relaxedService.isOrderEnforced())
+        assertTrue(relaxedService.recordedViolations().isNotEmpty())
+        relaxedService.close()
+        val relaxedLines = relaxedOut.readLines()
+        assertTrue(relaxedLines.contains("# rewind taskOrderEnforced=false"), "Lines: $relaxedLines")
+        assertTrue(relaxedLines.any { it.startsWith("# rewind orderViolation=") }, "Lines: $relaxedLines")
+    }
+
+    @Test
+    fun `Gradle TestKit isolatedOrderGate enforces seeded order under CC and rejects strict ordering timeout`(
+        @TempDir projectDir: File
+    ) {
+        File(projectDir, "settings.gradle.kts").writeText(
+            """
+            rootProject.name = "isolated-seed-and-strict-test"
+            include(":subA", ":subB", ":subC")
+            """.trimIndent()
+        )
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.jvm") apply false
+            }
+            """.trimIndent()
+        )
+        for (sub in listOf("subA", "subB", "subC")) {
+            val subDir = File(projectDir, sub).apply { mkdirs() }
+            File(subDir, "build.gradle.kts").writeText(
+                """
+                plugins {
+                    id("dev.rewind.jvm")
+                }
+                tasks.register("work") {
+                    doLast { println("EXECUTED :$sub:work") }
+                }
+                """.trimIndent()
+            )
+        }
+
+        val orderReport = File(projectDir, "build/reports/rewind/task-order.txt")
+        val tasksToRun = listOf(":subA:work", ":subB:work", ":subC:work")
+
+        // Find two seeds that produce different computeSeededOrder results for tasksToRun
+        val order1 = RewindIsolatedOrderGateService.computeSeededOrder(11L, tasksToRun)
+        val seed2 = (12L..200L).first {
+            RewindIsolatedOrderGateService.computeSeededOrder(it, tasksToRun) != order1
+        }
+        val order2 = RewindIsolatedOrderGateService.computeSeededOrder(seed2, tasksToRun)
+
+        // Run 1 (seed=11, CC store)
+        GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                ":subA:work", ":subB:work", ":subC:work",
+                "-Prewind.isolatedOrderGate=true",
+                "-Prewind.taskOrderSeed=11",
+                "--configuration-cache",
+                "--parallel",
+                "--max-workers=3"
+            )
+            .build()
+        assertEquals(order1, parseTaskOrderPaths(orderReport))
+        assertTrue(orderReport.readLines().contains("# rewind taskOrderEnforced=true"))
+
+        // Run 2 (seed=11, CC hit) must still enforce identical seeded order
+        val warm = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                ":subA:work", ":subB:work", ":subC:work",
+                "-Prewind.isolatedOrderGate=true",
+                "-Prewind.taskOrderSeed=11",
+                "--configuration-cache",
+                "--parallel",
+                "--max-workers=3"
+            )
+            .build()
+        assertTrue(warm.output.contains("Reusing configuration cache."), warm.output)
+        assertEquals(order1, parseTaskOrderPaths(orderReport))
+        assertTrue(orderReport.readLines().contains("# rewind taskOrderEnforced=true"))
+
+        // Run 3 (seed2) must enforce the distinct order2
+        GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                ":subA:work", ":subB:work", ":subC:work",
+                "-Prewind.isolatedOrderGate=true",
+                "-Prewind.taskOrderSeed=$seed2",
+                "--parallel",
+                "--max-workers=3"
+            )
+            .build()
+        assertEquals(order2, parseTaskOrderPaths(orderReport))
+
+        // Run 4 (strict explicit order under isolated-projects where missing predecessor triggers idle-frontier release)
+        val failRes = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                ":subB:work",
+                "-Dorg.gradle.unsafe.isolated-projects=true",
+                "-Prewind.forceTaskOrder=:subA:work,:subB:work"
+            )
+            .buildAndFail()
+        assertTrue(
+            failRes.output.contains("Strict task ordering could not be enforced"),
+            "Expected strict ordering failure message:\n${failRes.output}"
+        )
+        assertTrue(orderReport.readLines().contains("# rewind taskOrderEnforced=false"), orderReport.readText())
     }
 }

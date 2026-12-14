@@ -104,8 +104,22 @@ public final class FieldMetaCache {
     private final WeakLoaderIdentityMap<ConcurrentHashMap<String, ClassFieldInfo>> loaderCaches =
             new WeakLoaderIdentityMap<>();
 
+    static boolean isKnownCompilerSyntheticField(String fieldName) {
+        if (fieldName == null) {
+            return false;
+        }
+        return "$assertionsDisabled".equals(fieldName)
+                || "$VALUES".equals(fieldName)
+                || "ENUM$VALUES".equals(fieldName)
+                || fieldName.startsWith("$SwitchMap$")
+                || fieldName.startsWith("$SWITCH_TABLE$")
+                || fieldName.startsWith("this$")
+                || fieldName.startsWith("val$")
+                || "$jacocoData".equals(fieldName);
+    }
+
     public boolean shouldSkipField(ClassLoader loader, String ownerInternalName, String fieldName) {
-        if (fieldName.startsWith("$")) {
+        if (fieldName == null) {
             return true;
         }
         String cur = ownerInternalName;
@@ -121,11 +135,11 @@ public final class FieldMetaCache {
             cur = meta.superName;
             depth++;
         }
-        return false;
+        return isKnownCompilerSyntheticField(fieldName);
     }
 
     public boolean isVolatileField(ClassLoader loader, String ownerInternalName, String fieldName) {
-        if (fieldName.startsWith("$")) {
+        if (fieldName == null) {
             return false;
         }
         String cur = ownerInternalName;
@@ -301,7 +315,8 @@ public final class FieldMetaCache {
             Class<?> type = Class.forName(internalName.replace('/', '.'), false, null);
             Fields fields = new Fields();
             for (java.lang.reflect.Field field : type.getDeclaredFields()) {
-                fields.add(field.getModifiers(), field.getName(), org.objectweb.asm.Type.getDescriptor(field.getType()));
+                int access = field.getModifiers() | (field.isSynthetic() ? Opcodes.ACC_SYNTHETIC : 0);
+                fields.add(access, field.getName(), org.objectweb.asm.Type.getDescriptor(field.getType()));
             }
             Class<?> parent = type.getSuperclass();
             return fields.info(parent == null ? null : parent.getName().replace('.', '/'), false);
@@ -318,12 +333,13 @@ public final class FieldMetaCache {
 
         void add(int access, String name, String descriptor) {
             declared.add(name);
-            boolean synthetic = (access & Opcodes.ACC_SYNTHETIC) != 0;
+            boolean synthetic = (access & Opcodes.ACC_SYNTHETIC) != 0
+                    || isKnownCompilerSyntheticField(name);
             boolean immutableBinding = (access & Opcodes.ACC_FINAL) != 0;
             if (synthetic || immutableBinding) skip.add(name);
             else if ((access & Opcodes.ACC_VOLATILE) != 0) volatiles.add(name);
             if (!synthetic && (access & Opcodes.ACC_STATIC) != 0
-                    && (immutableBinding ? mutableReference(descriptor) : !name.startsWith("$"))) mutable = true;
+                    && (!immutableBinding || mutableReference(descriptor))) mutable = true;
         }
 
         ClassFieldInfo info(String parent, boolean clinit) {
@@ -332,16 +348,7 @@ public final class FieldMetaCache {
     }
 
     private static boolean mutableReference(String descriptor) {
-        if (descriptor.startsWith("[")) return true;
-        if (!descriptor.startsWith("L") || descriptor.contains("Logger")) return false;
-        switch (descriptor) {
-            case "Ljava/lang/String;": case "Ljava/lang/Class;": case "Ljava/util/regex/Pattern;":
-            case "Ljava/lang/Integer;": case "Ljava/lang/Long;": case "Ljava/lang/Short;":
-            case "Ljava/lang/Boolean;": case "Ljava/lang/Character;": case "Ljava/lang/Byte;":
-            case "Ljava/lang/Float;": case "Ljava/lang/Double;": case "Ljava/lang/Void;":
-                return false;
-            default: return true;
-        }
+        return !dev.rewind.rt.RewindStaticUndoLog.isKnownImmutableDescriptor(descriptor);
     }
 
     private static ClassFieldInfo parseMeta(ClassReader cr) {

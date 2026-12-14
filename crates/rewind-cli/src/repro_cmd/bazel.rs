@@ -344,6 +344,8 @@ pub(crate) struct BazelReplayPlan {
     pub recorded_exit_code: i32,
     /// Exception type in the recorded excerpts (`None`: only exit codes are compared).
     pub recorded_signature: Option<String>,
+    /// Effective failure signature (CLI override when provided, else synthesized from capsule).
+    pub expected_signature: Option<ExpectedSignature>,
     wrapper_quoted: String,
     agent_jar_quoted: Option<String>,
 }
@@ -421,9 +423,29 @@ impl BazelReplayPlan {
     }
 
     fn signature_note(&self) -> String {
-        match self.recorded_signature {
-            Some(ref sig) => format!("failure signature compared: exception type {sig} plus exit code {}", self.recorded_exit_code),
-            None => format!(
+        match (&self.expected_signature, &self.recorded_signature) {
+            (Some(sig), Some(rec))
+                if sig.exception_type.as_deref() == Some(rec.as_str())
+                    && sig.stack_contains.is_empty()
+                    && sig.assertion_contains.is_empty()
+                    && sig.rpc_status.is_none()
+                    && sig.rpc_method.is_none() =>
+            {
+                format!(
+                    "failure signature compared: exception type {rec} plus exit code {}",
+                    self.recorded_exit_code
+                )
+            }
+            (Some(sig), _) => format!(
+                "failure signature compared: {} plus exit code {}",
+                sig.describe(),
+                self.recorded_exit_code
+            ),
+            (None, Some(rec)) => format!(
+                "failure signature compared: exception type {rec} plus exit code {}",
+                self.recorded_exit_code
+            ),
+            (None, None) => format!(
                 "the recorded capsule has no failure excerpt with an exception type (bazel-wrap --capture-output was off or the output named none): only exit codes were compared (recorded exit {})",
                 self.recorded_exit_code
             ),
@@ -450,10 +472,20 @@ fn decide(
 
 /// Build the replay plan from validated capsule values and local inputs (no process, no I/O
 /// besides checking the workspace marker files). Every element is recorded in the trust report.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_plan(
     cap: &BazelCapsuleV1,
     local: &LocalInputs,
     trust_capsule_flag: bool,
+) -> (std::result::Result<BazelReplayPlan, Missing>, CapsuleTrustReport) {
+    build_plan_with_signature(cap, local, trust_capsule_flag, None)
+}
+
+pub(crate) fn build_plan_with_signature(
+    cap: &BazelCapsuleV1,
+    local: &LocalInputs,
+    trust_capsule_flag: bool,
+    cli_expected_sig: Option<&ExpectedSignature>,
 ) -> (std::result::Result<BazelReplayPlan, Missing>, CapsuleTrustReport) {
     let mut trust = CapsuleTrustReport {
         mode: TRUST_MODE_DEFAULT.to_string(),
@@ -565,7 +597,23 @@ pub(crate) fn build_plan(
         None => None,
     };
 
-    let recorded_signature = capsule_exception_type(cap);
+    let cli_sig = cli_expected_sig.filter(|s| !s.is_empty()).cloned();
+    let capsule_exc = capsule_exception_type(cap);
+    let recorded_signature = match cli_sig {
+        Some(ref sig) => sig
+            .exception_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        None => capsule_exc.clone(),
+    };
+    let expected_signature = cli_sig.or_else(|| {
+        capsule_exc.map(|t| ExpectedSignature {
+            exception_type: Some(t),
+            ..Default::default()
+        })
+    });
     let plan = BazelReplayPlan {
         workspace: ws.clone(),
         label,
@@ -577,6 +625,7 @@ pub(crate) fn build_plan(
         agent_jar,
         recorded_exit_code: cap.exit_code,
         recorded_signature,
+        expected_signature,
         wrapper_quoted,
         agent_jar_quoted,
     };
@@ -675,6 +724,83 @@ fn read_fresh_capsule(path: &Path) -> std::result::Result<FreshCapsule, String> 
     })
 }
 
+fn bazel_exception_matches(got: &str, want: &str) -> bool {
+    if got == want || got.eq_ignore_ascii_case(want) {
+        return true;
+    }
+    if !want.contains('.') {
+        return got
+            .rsplit('.')
+            .next()
+            .is_some_and(|seg| seg.eq_ignore_ascii_case(want));
+    }
+    false
+}
+
+fn bazel_signature_mismatch(plan: &BazelReplayPlan, cap: &BazelCapsuleV1) -> Option<String> {
+    let want_exc = plan
+        .expected_signature
+        .as_ref()
+        .and_then(|s| s.exception_type.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(plan.recorded_signature.as_deref());
+
+    if let Some(want) = want_exc {
+        match capsule_exception_type(cap) {
+            Some(got) if bazel_exception_matches(&got, want) => {}
+            Some(got) => {
+                return Some(format!("{got} instead of the recorded {want}"));
+            }
+            None => {
+                return Some(format!(
+                    "no identifiable exception in failure excerpts (expected {want})"
+                ));
+            }
+        }
+    }
+
+    if let Some(sig) = plan.expected_signature.as_ref().filter(|s| !s.is_empty()) {
+        let lower_excerpts = format!("{}\n{}", cap.stdout_excerpt, cap.stderr_excerpt).to_ascii_lowercase();
+        for item in &sig.stack_contains {
+            let needle = item.trim().to_ascii_lowercase();
+            if !needle.is_empty() && !lower_excerpts.contains(&needle) {
+                return Some(format!("failure excerpts missing stack signature '{item}'"));
+            }
+        }
+        for item in &sig.assertion_contains {
+            let needle = item.trim().to_ascii_lowercase();
+            if !needle.is_empty() && !lower_excerpts.contains(&needle) {
+                return Some(format!(
+                    "failure excerpts missing assertion signature '{item}'"
+                ));
+            }
+        }
+        if let Some(st) = sig
+            .rpc_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !lower_excerpts.contains(&st.to_ascii_lowercase()) {
+                return Some(format!("failure excerpts missing rpc_status '{st}'"));
+            }
+        }
+        if let Some(m) = sig
+            .rpc_method
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !lower_excerpts.contains(&m.to_ascii_lowercase()) {
+                return Some(format!("failure excerpts missing rpc_method '{m}'"));
+            }
+        }
+    }
+
+    None
+}
+
 /// Classify one run from Bazel's exit and the fresh capsules (pure).
 pub(crate) fn classify_run(
     plan: &BazelReplayPlan,
@@ -749,12 +875,7 @@ pub(crate) fn classify_run(
                 f.cap.exit_code, plan.recorded_exit_code
             ))
         } else {
-            match (plan.recorded_signature.as_deref(), capsule_exception_type(&f.cap)) {
-                (Some(want), Some(got)) if want != got => {
-                    Some(format!("{got} instead of the recorded {want}"))
-                }
-                _ => None,
-            }
+            bazel_signature_mismatch(plan, &f.cap)
         };
         match difference {
             None => return RunOutcome::Fail,
@@ -1433,10 +1554,12 @@ pub(crate) fn replay_to(
     args: &ReproArgs,
     capsule_path: &Path,
     cap: &BazelCapsuleV1,
+    cli_expected_sig: Option<ExpectedSignature>,
     out: &mut impl Write,
 ) -> Result<i32> {
     let local = resolve_local(args, cap.runtime);
-    let (plan, trust) = build_plan(cap, &local, args.trust_capsule);
+    let (plan, trust) =
+        build_plan_with_signature(cap, &local, args.trust_capsule, cli_expected_sig.as_ref());
     let plan = match plan {
         Ok(plan) => plan,
         Err(missing) => {
@@ -1455,7 +1578,7 @@ pub(crate) fn replay_to(
                 ReproVerdict::Inconclusive { reason },
                 stages,
                 diagnosis_next(args, capsule_path, &missing),
-                None,
+                cli_expected_sig.filter(|s| !s.is_empty()),
                 0,
                 0,
             );
@@ -1489,10 +1612,7 @@ pub(crate) fn replay_to(
     ];
     stages.extend(result.stages);
     let reported_capsule = preserved.as_deref().unwrap_or(capsule_path);
-    let expected_signature = plan.recorded_signature.clone().map(|t| ExpectedSignature {
-        exception_type: Some(t),
-        ..Default::default()
-    });
+    let expected_signature = plan.expected_signature.clone();
     let rep = report(
         reported_capsule,
         plan.label.clone(),
@@ -1512,10 +1632,11 @@ pub(crate) fn run_bazel_replay(
     args: &ReproArgs,
     capsule_path: &Path,
     cap: &BazelCapsuleV1,
+    expected_sig: Option<ExpectedSignature>,
 ) -> Result<i32> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    replay_to(args, capsule_path, cap, &mut out)
+    replay_to(args, capsule_path, cap, expected_sig, &mut out)
 }
 
 #[cfg(test)]
@@ -1803,8 +1924,16 @@ mod tests {
         };
         let cls = |exit: BazelExit, caps: &[FreshCapsule]| classify_run(&plan, 7, &exit, caps, "tail", "dir");
         assert_eq!(cls(BazelExit::Code(3), &[fresh(7, 1, "java.lang.AssertionError: x", None)]), RunOutcome::Fail);
-        // No excerpt on the fresh side: exit code decides.
-        assert_eq!(cls(BazelExit::Code(3), &[fresh(7, 1, "", None)]), RunOutcome::Fail);
+        // When an expected exception type is required, an empty/unidentifiable excerpt must NOT match.
+        assert!(matches!(cls(BazelExit::Code(3), &[fresh(7, 1, "", None)]), RunOutcome::FailedDifferently(_)));
+        // When neither the capsule nor the CLI requires an exception type, exit code decides.
+        let mut no_sig_cap = capsule(Some("//pkg:t"), BazelTargetKind::Jvm, 1);
+        no_sig_cap.stderr_excerpt.clear();
+        let no_sig_plan = plan_ok(&no_sig_cap, &local(&ws, "/opt/rewind", Some("/a.jar")));
+        assert_eq!(
+            classify_run(&no_sig_plan, 7, &BazelExit::Code(3), &[fresh(7, 1, "", None)], "tail", "dir"),
+            RunOutcome::Fail
+        );
         assert!(matches!(cls(BazelExit::Code(3), &[fresh(7, 1, "java.lang.IllegalStateException: y", None)]), RunOutcome::FailedDifferently(_)));
         assert!(matches!(cls(BazelExit::Code(3), &[fresh(7, 2, "", None)]), RunOutcome::FailedDifferently(_)));
         assert_eq!(cls(BazelExit::Code(0), &[fresh(7, 0, "", None)]), RunOutcome::Pass);
@@ -1915,8 +2044,13 @@ exit 2
             PreparedCapsule::BazelReplay(cap) => cap,
             other => panic!("expected a Bazel replay, got {other:?}"),
         };
+        let expected_sig = crate::commands::load_expected_signature(
+            &args.expected_signature,
+            args.signature_file.as_deref(),
+        )
+        .unwrap();
         let mut buf = Vec::new();
-        let code = replay_to(&args, &f.capsule, &cap, &mut buf).unwrap();
+        let code = replay_to(&args, &f.capsule, &cap, expected_sig, &mut buf).unwrap();
         // Exactly one JSON document on stdout.
         let val: Value = serde_json::from_slice(&buf).expect("single valid JSON document");
         let argv_log = fs::read_to_string(f.state.join("argv.log")).unwrap_or_default();
@@ -2063,5 +2197,150 @@ exit 2
         assert!(reason.starts_with("diagnosis_only: missing workspace:"), "{reason}");
         assert!(argv_log.is_empty());
         assert_next(&val);
+    }
+
+    #[test]
+    fn rt09_classify_run_rejects_missing_exception_and_matches_cli_expected_signature() {
+        let tmp = tempdir().unwrap();
+        let ws = workspace(tmp.path());
+        let cap = capsule(Some("//pkg:t"), BazelTargetKind::Jvm, 1);
+
+        let fresh = |seed: u64, exit: i32, stdout: &str, stderr: &str| {
+            let mut c = capsule(Some("//pkg:t"), BazelTargetKind::Jvm, exit);
+            c.seed = seed;
+            c.stdout_excerpt = stdout.to_string();
+            c.stderr_excerpt = stderr.to_string();
+            FreshCapsule {
+                path: PathBuf::from("c.json"),
+                cap: c,
+                activation: None,
+            }
+        };
+
+        // 1. CLI expected signature overrides capsule's AssertionError with IllegalStateException.
+        let cli_sig = ExpectedSignature {
+            exception_type: Some("java.lang.IllegalStateException".into()),
+            assertion_contains: vec!["queue empty".into()],
+            ..Default::default()
+        };
+        let (plan_res, _) = build_plan_with_signature(
+            &cap,
+            &local(&ws, "/opt/rewind", Some("/a.jar")),
+            false,
+            Some(&cli_sig),
+        );
+        let plan = plan_res.unwrap();
+        assert_eq!(plan.expected_signature.as_ref(), Some(&cli_sig));
+        assert_eq!(
+            plan.recorded_signature.as_deref(),
+            Some("java.lang.IllegalStateException")
+        );
+
+        // Capsule's original AssertionError is now rejected.
+        assert!(matches!(
+            classify_run(
+                &plan,
+                7,
+                &BazelExit::Code(3),
+                &[fresh(7, 1, "", "java.lang.AssertionError: queue empty")],
+                "tail",
+                "dir"
+            ),
+            RunOutcome::FailedDifferently(_)
+        ));
+        // Non-exception output (`fatal error` -> None) MUST NOT match when exception_type is required.
+        assert!(matches!(
+            classify_run(
+                &plan,
+                7,
+                &BazelExit::Code(3),
+                &[fresh(7, 1, "", "fatal error: queue empty")],
+                "tail",
+                "dir"
+            ),
+            RunOutcome::FailedDifferently(_)
+        ));
+        // Matching exception without matching assertion_contains is rejected.
+        assert!(matches!(
+            classify_run(
+                &plan,
+                7,
+                &BazelExit::Code(3),
+                &[fresh(7, 1, "", "java.lang.IllegalStateException: other msg")],
+                "tail",
+                "dir"
+            ),
+            RunOutcome::FailedDifferently(_)
+        ));
+        // Exact match across both exception type and assertion clause passes.
+        assert_eq!(
+            classify_run(
+                &plan,
+                7,
+                &BazelExit::Code(3),
+                &[fresh(7, 1, "", "java.lang.IllegalStateException: queue empty")],
+                "tail",
+                "dir"
+            ),
+            RunOutcome::Fail
+        );
+        // Sharded: first shard lacks exception excerpt, second shard matches -> Fail.
+        assert_eq!(
+            classify_run(
+                &plan,
+                7,
+                &BazelExit::Code(3),
+                &[
+                    fresh(7, 1, "", ""),
+                    fresh(7, 1, "", "java.lang.IllegalStateException: queue empty")
+                ],
+                "tail",
+                "dir"
+            ),
+            RunOutcome::Fail
+        );
+    }
+
+    #[test]
+    fn rt09_bazel_replay_forwards_cli_expected_signature_end_to_end() {
+        // Capsule recorded AssertionError, fake bazel produces AssertionError on `fail`,
+        // but CLI overrides with `--expected-signature exception:java.lang.IllegalStateException`.
+        let f = fixture("jvm", &["fail", "fail", "fail"]);
+        let (code, val, _) = run_fixture(
+            &f,
+            &[
+                "--seeds",
+                "2",
+                "--expected-signature",
+                "exception:java.lang.IllegalStateException",
+            ],
+        );
+        assert_eq!(code, 0);
+        let (v, reason) = verdict(&val);
+        assert_eq!(v, "inconclusive", "{val}");
+        assert!(reason.starts_with("different_failure:"), "{reason}");
+        assert_eq!(
+            val["expectedSignature"]["exceptionType"],
+            "java.lang.IllegalStateException",
+            "{val}"
+        );
+        assert_eq!(val["signatureMatchedRuns"], Value::Null, "{val}");
+        assert_eq!(val["unmatchedFailures"], 3, "{val}");
+
+        // Now fake bazel emits `other` (IllegalStateException): should reproduce and count matches!
+        let f2 = fixture("jvm", &["other", "other", "other", "pass"]);
+        let (code2, val2, _) = run_fixture(
+            &f2,
+            &[
+                "--seeds",
+                "1",
+                "--expected-signature",
+                "exception:java.lang.IllegalStateException",
+            ],
+        );
+        assert_eq!(code2, 0);
+        let (v2, _) = verdict(&val2);
+        assert_eq!(v2, "flake_suspected", "{val2}");
+        assert_eq!(val2["signatureMatchedRuns"], 3, "{val2}");
     }
 }

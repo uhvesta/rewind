@@ -18,7 +18,7 @@ use super::{RiskVector, TestRiskProfile};
 use crate::classfile::parser::{
     descriptor_param_count, descriptor_return_type, parse_class, parse_descriptor_param_types,
     ClassView, CodeView, Instruction, Operand, ACC_ABSTRACT, ACC_ANNOTATION, ACC_FINAL,
-    ACC_INTERFACE, ACC_PUBLIC, ACC_STATIC, ACC_SYNCHRONIZED, ACC_SYNTHETIC,
+    ACC_INTERFACE, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ACC_SYNCHRONIZED, ACC_SYNTHETIC,
 };
 
 /// Constant-pool reachability depth used for risk profiling.
@@ -34,6 +34,7 @@ pub const TEST_METHOD_ANNOTATIONS: &[(&str, &str)] = &[
     ("Lorg/junit/jupiter/params/ParameterizedTest;", "junit5"),
     ("Lorg/junit/jupiter/api/RepeatedTest;", "junit5"),
     ("Lorg/junit/jupiter/api/TestFactory;", "junit5"),
+    ("Lorg/junit/jupiter/api/TestTemplate;", "junit5"),
     ("Lorg/testng/annotations/Test;", "testng"),
 ];
 
@@ -104,6 +105,7 @@ struct ClassFacts {
 struct ParsedClass {
     access_flags: u16,
     super_class: Option<String>,
+    interfaces: Vec<String>,
     source_file: Option<String>,
     /// (name, access, descriptor, annotation descriptors, first line)
     methods: Vec<(String, u16, String, Vec<String>, Option<u32>)>,
@@ -300,6 +302,7 @@ fn parse_summary(cv: &ClassView<'_>) -> ParsedClass {
     ParsedClass {
         access_flags: cv.access_flags,
         super_class: cv.super_class.as_ref().map(|s| s.to_string()),
+        interfaces: cv.interfaces.iter().map(|s| s.to_string()).collect(),
         source_file: cv.source_file.as_ref().map(|s| s.to_string()),
         methods,
     }
@@ -1196,6 +1199,47 @@ impl ClassFactsTable {
         chain
     }
 
+    /// Transitive superinterfaces of `internal` and its superclass chain, deduplicated
+    /// with a visited set and ordered with subinterfaces before their superinterfaces.
+    fn super_interfaces(&self, internal: &str) -> Vec<String> {
+        let mut roots = Vec::new();
+        let mut chain = vec![internal.to_string()];
+        chain.extend(self.super_chain(internal));
+        for cls in &chain {
+            if let Some(p) = self.parsed.get(cls) {
+                roots.extend(p.interfaces.iter().cloned());
+            }
+        }
+
+        let mut visited = BTreeSet::new();
+        let mut post_order = Vec::new();
+        let mut stack: Vec<(String, bool)> = Vec::new();
+        for root in roots.into_iter().rev() {
+            if !visited.contains(&root) {
+                stack.push((root, false));
+            }
+        }
+        while let Some((iface, expanded)) = stack.pop() {
+            if expanded {
+                post_order.push(iface);
+                continue;
+            }
+            if !visited.insert(iface.clone()) {
+                continue;
+            }
+            stack.push((iface.clone(), true));
+            if let Some(p) = self.parsed.get(&iface) {
+                for parent in p.interfaces.iter().rev() {
+                    if !visited.contains(parent) {
+                        stack.push((parent.clone(), false));
+                    }
+                }
+            }
+        }
+        post_order.reverse();
+        post_order
+    }
+
     /// Returns `(framework, test methods)` when `internal` is a runnable test class.
     fn test_methods_of(&self, internal: &str) -> Option<(String, Vec<String>)> {
         let pc = self.parsed.get(internal)?;
@@ -1208,6 +1252,8 @@ impl ClassFactsTable {
         }
         let mut frameworks = BTreeSet::new();
         let mut methods = BTreeSet::new();
+        let mut seen_concrete: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut seen_tests: BTreeSet<(String, String)> = BTreeSet::new();
         let mut chain = vec![internal.to_string()];
         chain.extend(self.super_chain(internal));
         let junit3 = chain.iter().any(|c| c == JUNIT3_TEST_CASE);
@@ -1216,20 +1262,61 @@ impl ClassFactsTable {
                 continue;
             };
             for (name, access, desc, annos, _) in &p.methods {
+                if name == "<init>" || name == "<clinit>" {
+                    continue;
+                }
+                let is_overridable_concrete =
+                    (access & (ACC_ABSTRACT | ACC_STATIC | ACC_PRIVATE)) == 0;
+                if is_overridable_concrete && !seen_concrete.insert((name.clone(), desc.clone())) {
+                    continue;
+                }
                 if let Some((_, fw)) = TEST_METHOD_ANNOTATIONS
                     .iter()
                     .find(|(d, _)| annos.iter().any(|a| a == d))
                 {
-                    frameworks.insert(*fw);
-                    methods.insert(name.clone());
+                    if seen_tests.insert((name.clone(), desc.clone())) {
+                        frameworks.insert(*fw);
+                        methods.insert(name.clone());
+                    }
                 } else if junit3
                     && name.starts_with("test")
                     && desc == "()V"
                     && (access & ACC_PUBLIC) != 0
                     && (access & ACC_STATIC) == 0
                 {
-                    frameworks.insert("junit3");
-                    methods.insert(name.clone());
+                    if seen_tests.insert((name.clone(), desc.clone())) {
+                        frameworks.insert("junit3");
+                        methods.insert(name.clone());
+                    }
+                }
+            }
+        }
+        for iface in self.super_interfaces(internal) {
+            let Some(p) = self.parsed.get(&iface) else {
+                continue;
+            };
+            if (p.access_flags & ACC_INTERFACE) == 0 {
+                continue;
+            }
+            for (name, access, desc, annos, _) in &p.methods {
+                if name == "<init>" || name == "<clinit>" {
+                    continue;
+                }
+                // Concrete/default JUnit Jupiter methods inherited from transitive interfaces.
+                if (access & (ACC_ABSTRACT | ACC_STATIC | ACC_PRIVATE)) != 0 {
+                    continue;
+                }
+                if !seen_concrete.insert((name.clone(), desc.clone())) {
+                    continue;
+                }
+                if let Some((_, fw)) = TEST_METHOD_ANNOTATIONS
+                    .iter()
+                    .find(|(d, fw)| *fw == "junit5" && annos.iter().any(|a| a == d))
+                {
+                    if seen_tests.insert((name.clone(), desc.clone())) {
+                        frameworks.insert(*fw);
+                        methods.insert(name.clone());
+                    }
                 }
             }
         }
@@ -1261,6 +1348,11 @@ impl ClassFactsTable {
         for s in self.super_chain(internal) {
             if seen.insert(s.clone()) {
                 queue.push_back((s, 0));
+            }
+        }
+        for iface in self.super_interfaces(internal) {
+            if seen.insert(iface.clone()) {
+                queue.push_back((iface, 0));
             }
         }
         while let Some((name, depth)) = queue.pop_front() {
@@ -1329,12 +1421,15 @@ pub fn enumerate_test_classes(
         let mut method_lines = BTreeMap::new();
         let mut chain = vec![internal.clone()];
         chain.extend(table.super_chain(internal));
+        chain.extend(table.super_interfaces(internal));
         for cls in &chain {
             if let Some(p) = table.parsed.get(cls) {
-                for (name, _, _, _, line) in &p.methods {
-                    if let Some(l) = line {
-                        if test_methods.contains(name) {
-                            method_lines.entry(name.clone()).or_insert(*l);
+                for (name, access, _, _, line) in &p.methods {
+                    if (access & ACC_ABSTRACT) == 0 {
+                        if let Some(l) = line {
+                            if test_methods.contains(name) {
+                                method_lines.entry(name.clone()).or_insert(*l);
+                            }
                         }
                     }
                 }
@@ -2048,5 +2143,231 @@ mod tests {
         assert!(cp_idx
             .unparseable
             .contains_key(corrupt_jar.to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn uh03_discovers_junit5_default_methods_across_transitive_interfaces_with_overrides_and_dedup() {
+        use crate::classfile::parser::LineNumberEntry;
+
+        fn add_method_with_line(
+            b: &mut ClassBuilder,
+            access: u16,
+            name: &str,
+            desc: &str,
+            anno_desc: Option<&str>,
+            code: Option<Vec<u8>>,
+            line: Option<u16>,
+        ) {
+            let lines = line
+                .map(|ln| {
+                    vec![LineNumberEntry {
+                        start_pc: 0,
+                        line_number: ln,
+                    }]
+                })
+                .unwrap_or_default();
+            let annos = anno_desc
+                .map(|d| {
+                    vec![AnnotationInfo {
+                        descriptor: d.to_string(),
+                        visible: true,
+                        elements: Vec::new(),
+                    }]
+                })
+                .unwrap_or_default();
+            b.add_method_full(
+                access,
+                name,
+                desc,
+                4,
+                2,
+                code,
+                Vec::new(),
+                lines,
+                Vec::new(),
+                annos,
+                Vec::new(),
+            );
+        }
+
+        // GrandIface: @Test default grandTest (overridden without @Test in MidIfaceB),
+        // @ParameterizedTest default paramTest(int), @TestTemplate default templateTest,
+        // abstract @Test abstractNotDefault (must be ignored), static @Test staticHelper (ignored),
+        // JUnit 4 @org.junit.Test default junit4Default (ignored on interface).
+        let mut grand = ClassBuilder::new("fx/GrandIface");
+        grand.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        add_method_with_line(
+            &mut grand,
+            ACC_PUBLIC,
+            "grandTest",
+            "()V",
+            Some("Lorg/junit/jupiter/api/Test;"),
+            Some(vec![0xb1]),
+            Some(10),
+        );
+        add_method_with_line(
+            &mut grand,
+            ACC_PUBLIC,
+            "paramTest",
+            "(I)V",
+            Some("Lorg/junit/jupiter/params/ParameterizedTest;"),
+            Some(vec![0xb1]),
+            Some(20),
+        );
+        add_method_with_line(
+            &mut grand,
+            ACC_PUBLIC,
+            "templateTest",
+            "()V",
+            Some("Lorg/junit/jupiter/api/TestTemplate;"),
+            Some(vec![0xb1]),
+            Some(30),
+        );
+        add_method_with_line(
+            &mut grand,
+            ACC_PUBLIC | ACC_ABSTRACT,
+            "abstractNotDefault",
+            "()V",
+            Some("Lorg/junit/jupiter/api/Test;"),
+            None,
+            None,
+        );
+        add_method_with_line(
+            &mut grand,
+            ACC_PUBLIC | ACC_STATIC,
+            "staticHelper",
+            "()V",
+            Some("Lorg/junit/jupiter/api/Test;"),
+            Some(vec![0xb1]),
+            Some(32),
+        );
+        add_method_with_line(
+            &mut grand,
+            ACC_PUBLIC,
+            "junit4Default",
+            "()V",
+            Some("Lorg/junit/Test;"),
+            Some(vec![0xb1]),
+            Some(33),
+        );
+
+        // MidIfaceA extends GrandIface: @RepeatedTest default repeatedTest, @TestFactory default factoryTest
+        // (calls System.nanoTime so risk profile picks it up), overrides templateTest with @TestTemplate at line 35.
+        let mut mid_a = ClassBuilder::new("fx/MidIfaceA");
+        mid_a.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        mid_a.add_interface("fx/GrandIface");
+        add_method_with_line(
+            &mut mid_a,
+            ACC_PUBLIC,
+            "repeatedTest",
+            "()V",
+            Some("Lorg/junit/jupiter/api/RepeatedTest;"),
+            Some(vec![0xb1]),
+            Some(40),
+        );
+        let nano_ref = mid_a.add_methodref("java/lang/System", "nanoTime", "()J");
+        let mut factory_code = Vec::new();
+        factory_code.extend_from_slice(&op_u16(0xb8, nano_ref));
+        factory_code.push(0x58); // pop2
+        factory_code.push(0x01); // aconst_null
+        factory_code.push(0xb0); // areturn
+        add_method_with_line(
+            &mut mid_a,
+            ACC_PUBLIC,
+            "factoryTest",
+            "()Ljava/util/List;",
+            Some("Lorg/junit/jupiter/api/TestFactory;"),
+            Some(factory_code),
+            Some(50),
+        );
+        add_method_with_line(
+            &mut mid_a,
+            ACC_PUBLIC,
+            "templateTest",
+            "()V",
+            Some("Lorg/junit/jupiter/api/TestTemplate;"),
+            Some(vec![0xb1]),
+            Some(35),
+        );
+
+        // MidIfaceB extends GrandIface (diamond): overrides grandTest() WITHOUT @Test, suppressing GrandIface.grandTest.
+        let mut mid_b = ClassBuilder::new("fx/MidIfaceB");
+        mid_b.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        mid_b.add_interface("fx/GrandIface");
+        add_method_with_line(
+            &mut mid_b,
+            ACC_PUBLIC,
+            "grandTest",
+            "()V",
+            None,
+            Some(vec![0xb1]),
+            Some(60),
+        );
+
+        // BaseTest implements MidIfaceA, MidIfaceB (also checks superclass->interface traversal).
+        let mut base = ClassBuilder::new("fx/BaseContractTest");
+        base.access_flags(ACC_PUBLIC | ACC_ABSTRACT);
+        base.add_interface("fx/MidIfaceA");
+        base.add_interface("fx/MidIfaceB");
+
+        // ConcreteTest extends BaseContractTest: overrides paramTest(int) with @ParameterizedTest at line 75
+        // and defines non-test overload paramTest()V (different descriptor, must not override (I)V).
+        let mut concrete = ClassBuilder::new("fx/ConcreteContractTest");
+        concrete.super_class(Some("fx/BaseContractTest"));
+        add_method_with_line(
+            &mut concrete,
+            ACC_PUBLIC,
+            "paramTest",
+            "(I)V",
+            Some("Lorg/junit/jupiter/params/ParameterizedTest;"),
+            Some(vec![0xb1]),
+            Some(75),
+        );
+        add_method_with_line(
+            &mut concrete,
+            ACC_PUBLIC,
+            "paramTest",
+            "()V",
+            None,
+            Some(vec![0xb1]),
+            Some(80),
+        );
+        add_method_with_line(
+            &mut concrete,
+            ACC_PUBLIC,
+            "abstractNotDefault",
+            "()V",
+            None,
+            Some(vec![0xb1]),
+            Some(85),
+        );
+
+        let mut idx = ClassIndex::default();
+        idx.insert_bytes("", grand.build());
+        idx.insert_bytes("", mid_a.build());
+        idx.insert_bytes("", mid_b.build());
+        idx.insert_bytes("", base.build());
+        idx.insert_bytes("", concrete.build());
+
+        let table = ClassFactsTable::build(&idx);
+        let names: BTreeSet<String> = idx.class_names().cloned().collect();
+        let classes = enumerate_test_classes(&table, &names, "m");
+        assert_eq!(classes.len(), 1);
+        let c = &classes[0];
+        assert_eq!(c.class_name, "fx.ConcreteContractTest");
+        assert_eq!(c.framework, "junit5");
+        assert_eq!(
+            c.test_methods,
+            vec!["factoryTest", "paramTest", "repeatedTest", "templateTest"]
+        );
+        assert_eq!(c.method_lines.get("paramTest"), Some(&75));
+        assert_eq!(c.method_lines.get("templateTest"), Some(&35));
+        assert_eq!(c.method_lines.get("repeatedTest"), Some(&40));
+        assert_eq!(c.method_lines.get("factoryTest"), Some(&50));
+        assert!(
+            c.profile.risk.timers_clocks >= 1,
+            "inherited interface default test risk must be profiled: {:?}",
+            c.profile.risk
+        );
     }
 }

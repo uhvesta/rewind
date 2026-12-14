@@ -349,9 +349,10 @@ class RewindExtendedAuditorsTest {
             .build()
         assertTrue(System.getProperties() === beforeProps, "System.getProperties() must remain clean in test runner")
 
+        val expectedReaderPrefix = "${RewindPlugin.sanitizeTaskPathForFile(":readerJavaExec")}-pid"
         assertTrue(taskIoDir.listFiles().orEmpty().any {
-            it.isFile && it.name.startsWith("readerJavaExec-pid") && it.extension == "json"
-        }, "Expected per-process JavaExec manifest in $taskIoDir")
+            it.isFile && it.name.startsWith(expectedReaderPrefix) && it.extension == "json"
+        }, "Expected per-process JavaExec manifest starting with $expectedReaderPrefix in $taskIoDir")
 
         val reportFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
         assertTrue(reportFile.isFile, "Expected hermeticity-report.json")

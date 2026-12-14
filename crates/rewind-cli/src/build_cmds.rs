@@ -25,7 +25,7 @@ use rewind_core::input_fuzz::{
     NormalizerMutationKind, VerifyNormalizersConfig, VerifyNormalizersReport,
 };
 use rewind_core::verify_cache::{
-    audit_relocatability, verify_build_cache, AuditRelocatabilityConfig,
+    audit_relocatability, relativize_output_paths, verify_build_cache, AuditRelocatabilityConfig,
     AuditRelocatabilityReport, CacheRelocationVerdict, OutputArtifactDiff, VerifyCacheConfig,
     VerifyCacheReport,
 };
@@ -1294,10 +1294,15 @@ pub fn handle_verify_cache(args: &VerifyCacheArgs) -> Result<i32> {
         eprintln!("{msg}");
         return Ok(2);
     }
+    let output_paths = if args.dir.is_dir() && !args.output_path.is_empty() {
+        relativize_output_paths(&args.dir, &args.output_path)?
+    } else {
+        args.output_path.clone()
+    };
     let cfg = VerifyCacheConfig {
         project_dir: args.dir.clone(),
         tasks: default_tasks(&args.tasks),
-        output_paths: args.output_path.clone(),
+        output_paths,
         gradle_args: args.gradle_arg.clone(),
         max_diff_entries: args.max_entries,
     };
@@ -1465,19 +1470,70 @@ fn write_verify_inputs_output(
     if let Some(ref note) = report.vm_isolation_note {
         o.line(format_args!("vm_isolation_note: {note}"))?;
     }
+    if report.inconclusive {
+        o.line(format_args!("inconclusive: true"))?;
+    }
     o.line(format_args!("summary: {}", report.summary))?;
     o.finish(next)
 }
 
+fn split_verify_inputs_task_and_flags(
+    raw_tokens: &[String],
+    extra_gradle_args: &[String],
+) -> (String, Vec<String>) {
+    let mut task_tokens = Vec::new();
+    let mut gradle_args = extra_gradle_args.to_vec();
+    let mut i = 0usize;
+    while i < raw_tokens.len() {
+        let tok = &raw_tokens[i];
+        if tok == "--" {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            tok.as_str(),
+            "-x" | "--exclude-task" | "-I" | "--init-script" | "-p" | "--project-dir"
+        ) {
+            gradle_args.push(tok.clone());
+            if let Some(next) = raw_tokens.get(i + 1) {
+                gradle_args.push(next.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if tok.starts_with('-') {
+            gradle_args.push(tok.clone());
+        } else {
+            task_tokens.push(tok.clone());
+        }
+        i += 1;
+    }
+    (task_tokens.join(" ").trim().to_string(), gradle_args)
+}
+
+/// 0 = passed, 1 = failed, 2 = inconclusive (execution suppressed or task did not run actions).
+fn verify_inputs_exit_code(report: &VerifyInputsReport) -> i32 {
+    if report.passed {
+        0
+    } else if report.inconclusive {
+        2
+    } else {
+        1
+    }
+}
+
 /// CLI handler for `rewind verify-inputs`.
 pub fn handle_verify_inputs(args: &VerifyInputsArgs) -> Result<i32> {
-    let task = args.task.join(" ").trim().to_string();
+    let (task, gradle_args) =
+        split_verify_inputs_task_and_flags(&args.task, &args.gradle_arg);
     let cfg = VerifyInputsConfig {
         project_dir: args.dir.clone(),
         task,
         fingerprints_path: args.fingerprints.clone(),
         sandbox_mode: args.sandbox.into(),
-        gradle_args: args.gradle_arg.clone(),
+        gradle_args,
         extra_allowed_paths: args.allow.clone(),
         use_vm: args.vm,
         vm_offline: args.vm_offline,
@@ -1488,7 +1544,7 @@ pub fn handle_verify_inputs(args: &VerifyInputsArgs) -> Result<i32> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write_verify_inputs_output(&report, &next, args.json, &mut out)?;
-    Ok(if report.passed { 0 } else { 1 })
+    Ok(verify_inputs_exit_code(&report))
 }
 
 // ---------------------------------------------------------------------------
@@ -3211,6 +3267,7 @@ mod tests {
             symlinked_inputs: Vec::new(),
             symlinked_scaffolding: Vec::new(),
             passed: true,
+            inconclusive: false,
             exit_code: 0,
             missing_inputs: Vec::new(),
             suggested_fixes: Vec::new(),
@@ -3557,5 +3614,120 @@ mod tests {
         let text = String::from_utf8(text_buf).unwrap();
         assert!(text.contains("verdict=inconclusive relocatable=false"));
         assert!(text.contains("reason: no FROM-CACHE hit"));
+    }
+
+    #[test]
+    fn handle_verify_cache_rejects_escaping_output_path_and_splits_verify_inputs_flags() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Vc {
+            #[command(flatten)]
+            args: VerifyCacheArgs,
+        }
+        let proj = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let dir = proj.path().to_string_lossy().into_owned();
+
+        let bad_rel = Vc::try_parse_from([
+            "verify-cache",
+            "--dir",
+            &dir,
+            "--output-path",
+            "../outside.jar",
+        ])
+        .unwrap();
+        assert!(handle_verify_cache(&bad_rel.args).is_err());
+
+        let bad_abs = Vc::try_parse_from([
+            "verify-cache",
+            "--dir",
+            &dir,
+            "--output-path",
+            &outside.path().join("x.jar").to_string_lossy(),
+        ])
+        .unwrap();
+        assert!(handle_verify_cache(&bad_abs.args).is_err());
+
+        let (task, flags) = split_verify_inputs_task_and_flags(
+            &[
+                ":compileJava".to_string(),
+                "--dry-run".to_string(),
+                "-x".to_string(),
+                ":compileJava".to_string(),
+            ],
+            &["--info".to_string()],
+        );
+        assert_eq!(task, ":compileJava");
+        assert_eq!(
+            flags,
+            vec!["--info", "--dry-run", "-x", ":compileJava"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handle_verify_inputs_returns_exit_2_on_dry_run_and_up_to_date() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+
+        #[derive(Parser)]
+        struct Vi {
+            #[command(flatten)]
+            args: VerifyInputsArgs,
+        }
+
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("src/main/resources")).unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(proj.path().join("settings.gradle"), "").unwrap();
+        fs::write(proj.path().join("src/main/resources/a.txt"), "ok\n").unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/cache-fingerprints.json"),
+            r#"{"tasks":[{"taskPath":":custom","inputFiles":["src/main/resources/a.txt"]}]}"#,
+        )
+        .unwrap();
+        let gradlew = proj.path().join("gradlew");
+        fs::write(
+            &gradlew,
+            "#!/bin/sh\necho '> Task :custom UP-TO-DATE'\necho BUILD SUCCESSFUL\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir = proj.path().to_string_lossy().into_owned();
+        let up_to_date = Vi::try_parse_from([
+            "verify-inputs",
+            "--dir",
+            &dir,
+            "--sandbox",
+            "symlink",
+            "--",
+            ":custom",
+        ])
+        .unwrap();
+        assert_eq!(handle_verify_inputs(&up_to_date.args).unwrap(), 2);
+
+        let dry_run = Vi::try_parse_from([
+            "verify-inputs",
+            "--dir",
+            &dir,
+            "--sandbox",
+            "symlink",
+            "--",
+            ":custom",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert_eq!(handle_verify_inputs(&dry_run.args).unwrap(), 2);
+
+        // When gradlew prints positive execution evidence (`> Task :custom`), exit code is 0.
+        fs::write(
+            &gradlew,
+            "#!/bin/sh\necho '> Task :custom'\necho BUILD SUCCESSFUL\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(handle_verify_inputs(&up_to_date.args).unwrap(), 0);
     }
 }

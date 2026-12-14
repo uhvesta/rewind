@@ -39,6 +39,7 @@
 #define REWIND_TRACE_FLAG_MORE 0x01u
 #define REWIND_TRACE_FLAG_TRUNCATED 0x02u
 #define REWIND_TRACE_FLAG_COMMITTED 0x04u
+#define REWIND_TRACE_FLAG_IN_PROGRESS 0x08u
 
 typedef struct RewindTraceRingHeader {
     uint8_t magic[8];                   /* offset 0:  "RWTR0001" */

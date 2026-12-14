@@ -26,11 +26,14 @@ import org.gradle.tooling.events.OperationCompletionListener
 import org.gradle.tooling.events.task.TaskFailureResult
 import org.gradle.tooling.events.task.TaskFinishEvent
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 
 /**
@@ -783,11 +786,19 @@ abstract class RewindPlugin @Inject constructor(
                 settings.autoSeed
             if (!active) return@whenEvaluated
 
+            val seedConfigured = explicitSeed != null ||
+                requestedTaskOrder ||
+                (settings.autoSeed && swapTaskPairRaw == null && forceTaskOrderRaw == null)
             val activeSeed = explicitSeed ?: when {
                 swapTaskPairRaw != null || forceTaskOrderRaw != null || requestedTaskOrder -> 0L
                 settings.autoSeed -> RewindTaskSupport.nextRandom63BitSeed()
                 else -> 0L
             }
+            val strictOrderingProp = parseBooleanProperty(project, "rewind.strictTaskOrder")
+            val isolatedProjects = isIsolatedProjectsEnabled(project)
+            val plannedPathsRef = AtomicReference<List<String>>(emptyList())
+            val plannedPredsJsonRef = AtomicReference<String>("")
+
             val isNewRegistration = project.gradle.sharedServices.registrations
                 .findByName(RewindIsolatedOrderGateService.SERVICE_NAME) == null
             val gateProvider = RewindIsolatedOrderGateService.registerService(
@@ -796,13 +807,65 @@ abstract class RewindPlugin @Inject constructor(
                 controlFile = taskOrderControlFile?.let(::File),
                 forceTaskOrder = forceTaskOrderRaw,
                 swapTaskPair = swapTaskPairRaw,
-                logSeedOnFailure = settings.autoSeed
+                logSeedOnFailure = settings.autoSeed,
+                seedConfigured = seedConfigured,
+                strictOrdering = strictOrderingProp,
+                plannedTaskPaths = if (!isolatedProjects) {
+                    project.providers.provider { plannedPathsRef.get() }
+                } else {
+                    null
+                },
+                plannedPredecessorsJson = if (!isolatedProjects) {
+                    project.providers.provider { plannedPredsJsonRef.get() }
+                } else {
+                    null
+                }
             )
             if (isNewRegistration) {
                 listenerRegistry.onTaskCompletion(gateProvider)
-                if (!isIsolatedProjectsEnabled(project)) {
+                if (!isolatedProjects) {
                     project.gradle.taskGraph.whenReady {
-                        gateProvider.get().registerPlannedTasks(allTasks.map { it.path })
+                        val all = allTasks
+                        val byPath = all.associateBy { it.path }
+                        val fullPredecessors = HashMap<String, MutableSet<String>>(all.size)
+                        for (t in all) {
+                            fullPredecessors[t.path] = linkedSetOf()
+                        }
+                        val finalizedByByTask = LinkedHashMap<String, List<String>>()
+                        for (t in all) {
+                            val preds = fullPredecessors.getValue(t.path)
+                            val graphDeps = runCatching { getDependencies(t) }.getOrDefault(emptySet())
+                            for (d in graphDeps) {
+                                if (d.path != t.path && d.path in byPath) {
+                                    preds.add(d.path)
+                                }
+                            }
+                            preds.addAll(RewindTaskOrderService.collectTaskPredecessorPaths(t, byPath))
+                            val finals = runCatching { t.finalizedBy.getDependencies(t) }.getOrDefault(emptySet())
+                            val finalPaths = finals.mapNotNull { f ->
+                                if (f.path != t.path && f.path in byPath) f.path else null
+                            }
+                            if (finalPaths.isNotEmpty()) {
+                                finalizedByByTask[t.path] = finalPaths
+                            }
+                        }
+                        RewindTaskOrderService.addFinalizedByPredecessors(fullPredecessors, finalizedByByTask)
+
+                        val orderablePaths = all
+                            .filter { t -> !shouldSkipTaskForOrdering(t.name) && !isRewindOwnTaskName(t.name) }
+                            .map { it.path }
+                        val orderableSet = orderablePaths.toHashSet()
+                        val collapsedPredecessors = collapsePredecessorsOverSkipped(
+                            orderablePaths = orderablePaths,
+                            orderableSet = orderableSet,
+                            fullPredecessors = fullPredecessors
+                        )
+
+                        plannedPathsRef.set(orderablePaths)
+                        plannedPredsJsonRef.set(
+                            RewindJson.write(collapsedPredecessors.mapValues { it.value.sorted() })
+                        )
+                        gateProvider.get().registerPlannedTasks(orderablePaths, collapsedPredecessors)
                     }
                 }
             }
@@ -1049,7 +1112,7 @@ abstract class RewindPlugin @Inject constructor(
             defaultAssembleAvailable.set(defaultAssembleAvailableProvider)
             defaultClassesAvailable.set(defaultClassesAvailableProvider)
             cleanTaskAvailable.set(cleanTaskAvailableProvider)
-            inputFile.set(localOrGradleProperty(rootProject, "rewind.inputFile"))
+            inputFile.set(localOrGradleProperty(rootProject, "rewind.inputFile")?.trim()?.takeIf { it.isNotEmpty() })
             mutation.set(
                 localOrGradleProperty(rootProject, "rewind.mutation")?.trim()?.takeIf { it.isNotEmpty() } ?: "delete"
             )
@@ -2068,9 +2131,52 @@ abstract class RewindPlugin @Inject constructor(
             runCatching { project.isolated.rootProject.projectDirectory }
                 .getOrElse { project.rootProject.layout.projectDirectory }
 
+        private val TASK_PATH_HEX_DIGITS = "0123456789abcdef".toCharArray()
+        private val TASK_PATH_UNSAFE_CHARS = Regex("[^A-Za-z0-9_.-]")
+
         internal fun sanitizeTaskPathForFile(taskPath: String): String {
-            val trimmed = taskPath.removePrefix(":").replace(':', '_').replace('/', '_').replace('\\', '_')
-            return if (trimmed.isEmpty()) "root" else trimmed
+            val prefix = taskPath.removePrefix(":")
+                .replace(TASK_PATH_UNSAFE_CHARS, "_")
+                .ifEmpty { "root" }
+                .take(120)
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(taskPath.toByteArray(StandardCharsets.UTF_8))
+            val hex = CharArray(12)
+            for (i in 0 until 6) {
+                val b = digest[i].toInt() and 0xFF
+                hex[i * 2] = TASK_PATH_HEX_DIGITS[b ushr 4]
+                hex[i * 2 + 1] = TASK_PATH_HEX_DIGITS[b and 0x0F]
+            }
+            return "${prefix}_${String(hex)}"
+        }
+
+        private fun collapsePredecessorsOverSkipped(
+            orderablePaths: List<String>,
+            orderableSet: Set<String>,
+            fullPredecessors: Map<String, Set<String>>
+        ): Map<String, Set<String>> {
+            val out = LinkedHashMap<String, Set<String>>(orderablePaths.size)
+            for (taskPath in orderablePaths) {
+                val direct = LinkedHashSet<String>()
+                val visited = HashSet<String>()
+                val stack = ArrayDeque<String>()
+                for (p in fullPredecessors[taskPath].orEmpty()) {
+                    stack.addLast(p)
+                }
+                while (stack.isNotEmpty()) {
+                    val cur = stack.removeLast()
+                    if (cur == taskPath || !visited.add(cur)) continue
+                    if (cur in orderableSet) {
+                        direct.add(cur)
+                    } else {
+                        for (gp in fullPredecessors[cur].orEmpty()) {
+                            stack.addLast(gp)
+                        }
+                    }
+                }
+                out[taskPath] = direct
+            }
+            return out
         }
 
         private fun extractBundledResourceIfStale(resourcePath: String, target: File) {
@@ -2518,7 +2624,7 @@ private class PortIsolationAction : org.gradle.api.Action<Task> {
     override fun execute(task: Task) = installWorkerSetup(task as Test)
 }
 
-private fun pidManifestFilesFor(canonical: File): List<File> {
+internal fun pidManifestFilesFor(canonical: File): List<File> {
     val parent = canonical.parentFile ?: return emptyList()
     if (!parent.isDirectory) return emptyList()
     val prefix = "${canonical.nameWithoutExtension}-pid"
@@ -2530,7 +2636,7 @@ private fun pidManifestFilesFor(canonical: File): List<File> {
     }.orEmpty().sortedBy { it.name }
 }
 
-private class RewindClearTaskIoManifestsAction(
+internal class RewindClearTaskIoManifestsAction(
     private val manifestFile: File
 ) : org.gradle.api.Action<Task> {
     override fun execute(task: Task) {
@@ -2541,7 +2647,7 @@ private class RewindClearTaskIoManifestsAction(
     }
 }
 
-private class RewindMergeTaskIoManifestsAction(
+internal class RewindMergeTaskIoManifestsAction(
     private val manifestFile: File,
     private val taskPath: String
 ) : org.gradle.api.Action<Task> {
@@ -2551,12 +2657,17 @@ private class RewindMergeTaskIoManifestsAction(
         val readFiles = java.util.TreeSet<String>()
         val readEnv = java.util.TreeSet<String>()
         val readSysProps = java.util.TreeSet<String>()
+        var matchedAny = false
         for (file in pidFiles) {
             val parsed = runCatching { RewindJson.parse(file.readText()) }.getOrNull() as? Map<*, *> ?: continue
+            val embeddedTaskPath = RewindJson.asString(parsed["taskPath"])
+            if (embeddedTaskPath != taskPath) continue
+            matchedAny = true
             readFiles.addAll(RewindJson.asStringList(parsed["readFiles"]))
             readEnv.addAll(RewindJson.asStringList(parsed["readEnv"]))
             readSysProps.addAll(RewindJson.asStringList(parsed["readSysProps"]))
         }
+        if (!matchedAny) return
         val merged = linkedMapOf<String, Any?>(
             "taskPath" to taskPath,
             "readFiles" to readFiles.toList(),

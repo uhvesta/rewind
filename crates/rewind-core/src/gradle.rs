@@ -7956,6 +7956,8 @@ exit 0
         assert_eq!(parse_task_order_text(txt), vec![":gen", ":use"]);
         assert_eq!(parse_task_order_cleaned_stale_outputs("# rewind task order seed=1\n:a\n"), None);
         assert_eq!(parse_task_order_cleaned_stale_outputs("# rewind cleanedStaleOutputs=x\n"), None);
+        assert!(parse_task_order_text("").is_empty());
+        assert!(parse_task_order_text("# rewind task order seed=1\n   \n# comment\n").is_empty());
     }
 
     #[cfg(unix)]

@@ -1771,6 +1771,26 @@ public final class RewindHooks {
         return sched != null ? sched.holdsMonitor(obj) : Thread.holdsLock(obj);
     }
 
+    private static final Object UNMANAGED_BLOCKER_SENTINEL = new Object();
+
+    public static Object lockSupportGetBlocker(Thread t) {
+        if (t == null) {
+            return LockSupport.getBlocker(null);
+        }
+        if (!RewindScheduler.isActive()) {
+            return LockSupport.getBlocker(t);
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return LockSupport.getBlocker(t);
+        }
+        Object blocker = sched.getManagedParkBlockerOrSentinel(t, UNMANAGED_BLOCKER_SENTINEL);
+        if (blocker != UNMANAGED_BLOCKER_SENTINEL) {
+            return blocker;
+        }
+        return LockSupport.getBlocker(t);
+    }
+
     public static void park(String sourceFile, int line) {
         if (!RewindScheduler.isActive()) {
             LockSupport.park();
@@ -1778,7 +1798,9 @@ public final class RewindHooks {
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
-            sched.park(-1L, false, fileLoc(sourceFile, line));
+            sched.park(null, -1L, false, fileLoc(sourceFile, line));
+        } else {
+            LockSupport.park();
         }
     }
 
@@ -1789,7 +1811,9 @@ public final class RewindHooks {
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
-            sched.park(-1L, false, fileLoc(sourceFile, line));
+            sched.park(blocker, -1L, false, fileLoc(sourceFile, line));
+        } else {
+            LockSupport.park(blocker);
         }
     }
 
@@ -1800,7 +1824,9 @@ public final class RewindHooks {
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
-            sched.park(Math.max(0L, nanos), false, fileLoc(sourceFile, line));
+            sched.park(null, Math.max(0L, nanos), false, fileLoc(sourceFile, line));
+        } else {
+            LockSupport.parkNanos(nanos);
         }
     }
 
@@ -1811,7 +1837,9 @@ public final class RewindHooks {
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
-            sched.park(Math.max(0L, nanos), false, fileLoc(sourceFile, line));
+            sched.park(blocker, Math.max(0L, nanos), false, fileLoc(sourceFile, line));
+        } else {
+            LockSupport.parkNanos(blocker, nanos);
         }
     }
 
@@ -1822,7 +1850,9 @@ public final class RewindHooks {
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
-            sched.park(deadline, true, fileLoc(sourceFile, line));
+            sched.park(null, deadline, true, fileLoc(sourceFile, line));
+        } else {
+            LockSupport.parkUntil(deadline);
         }
     }
 
@@ -1833,7 +1863,9 @@ public final class RewindHooks {
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
-            sched.park(deadline, true, fileLoc(sourceFile, line));
+            sched.park(blocker, deadline, true, fileLoc(sourceFile, line));
+        } else {
+            LockSupport.parkUntil(blocker, deadline);
         }
     }
 

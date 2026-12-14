@@ -215,25 +215,27 @@ class StaticUndoSoundnessRtTest {
         assertFalse(RewindStaticUndoLog.rollbackEpoch());
     }
 
-    // (e) Allow-listed immutable / stateless-by-contract types keep the loader reusable.
+    // (e) Allow-listed immutable / stateless-by-contract types keep the loader reusable,
+    // while mutable loggers (JVM-05) retire the shared loader.
     @Test
     void allowListedStaticsStayReusable() {
         int sPattern = RewindStaticUndoLog.registerStaticField(
                 PREFIX + "ImmutableHolder", "pattern", "Ljava/util/regex/Pattern;");
-        int sLog = RewindStaticUndoLog.registerStaticField(
-                PREFIX + "ImmutableHolder", "log", "Ljava/util/logging/Logger;");
-        RewindStaticUndoLog.registerStaticField(PREFIX + "ImmutableHolder", "slf4j", "Lorg/slf4j/Logger;");
         Pattern p = ImmutableHolder.pattern;
-        Logger l = ImmutableHolder.log;
         RewindStaticUndoLog.beginEpoch();
         RewindStaticUndoLog.onBeforePutStatic(ImmutableHolder.class, sPattern);
         ImmutableHolder.pattern = Pattern.compile("b");
-        RewindStaticUndoLog.onBeforePutStatic(ImmutableHolder.class, sLog);
-        ImmutableHolder.log = Logger.getLogger("rewind.static.undo.other");
         assertTrue(RewindStaticUndoLog.rollbackEpoch());
         assertSame(p, ImmutableHolder.pattern);
-        assertSame(l, ImmutableHolder.log);
         assertNull(RewindStaticUndoLog.getRetireReason());
+
+        // Mutable loggers must retire the shared loader (JVM-05).
+        RewindStaticUndoLog.resetForTest();
+        RewindStaticUndoLog.registerStaticField(
+                PREFIX + "ImmutableHolder", "log", "Ljava/util/logging/Logger;");
+        RewindStaticUndoLog.beginEpoch();
+        assertFalse(RewindStaticUndoLog.rollbackEpoch());
+        assertNotNull(RewindStaticUndoLog.getRetireReason());
     }
 
     // Descriptor classification, including the unknown-type default.

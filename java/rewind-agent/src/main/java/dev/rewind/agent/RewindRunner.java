@@ -604,16 +604,16 @@ public final class RewindRunner {
                 }
                 String op = strVal(req.get("op"));
                 if ("ping".equalsIgnoreCase(op)) {
-                    rpcOut.print("{\"op\":\"pong\",\"ok\":true,\"agentProtocolVersion\":1}\n");
+                    rpcOut.print("{\"op\":\"pong\",\"ok\":true,\"agentProtocolVersion\":2,\"supportsRequestId\":true}\n");
                     rpcOut.flush();
                 } else if ("shutdown".equalsIgnoreCase(op)) {
                     rpcOut.print("{\"op\":\"shutdown\",\"ok\":true}\n");
                     rpcOut.flush();
                     return 0;
                 } else if ("run".equalsIgnoreCase(op)) {
-                    executeWarmRun(req, rpcOut, rpcErr, cliTrackC);
+                    executeWarmRun(req, rpcIn, rpcOut, rpcErr, cliTrackC);
                 } else {
-                    writeRpcError(rpcOut, "Unsupported warm worker op: " + op);
+                    writeRpcError(rpcOut, "Unsupported warm worker op: " + op, strVal(req.get("requestId")));
                 }
             }
             return 0;
@@ -626,9 +626,11 @@ public final class RewindRunner {
     @SuppressWarnings("unchecked")
     private static void executeWarmRun(
             Map<String, Object> req,
+            InputStream rpcIn,
             PrintStream rpcOut,
             PrintStream rpcErr,
             TrackCCliDefaults cliTrackC) {
+        String requestId = strVal(req.get("requestId"));
         Properties savedProps = new Properties();
         savedProps.putAll(System.getProperties());
         TimeZone savedTz = TimeZone.getDefault();
@@ -654,6 +656,8 @@ public final class RewindRunner {
         boolean startSessionAttempted = false;
 
         try {
+            // JVM-08: keep RPC stdin isolated from user code and setup errors; restored in finally.
+            System.setIn(isolatedEmptyInputStream());
             Object cfgObj = req.get("config");
             if (cfgObj instanceof Map<?, ?>) {
                 configMap = (Map<String, Object>) cfgObj;
@@ -1069,6 +1073,12 @@ public final class RewindRunner {
             Properties curProps = System.getProperties();
             curProps.clear();
             curProps.putAll(savedProps);
+            try {
+                if (System.in != rpcIn) {
+                    System.setIn(rpcIn);
+                }
+            } catch (Throwable ignored) {
+            }
             System.setOut(rpcOut);
             System.setErr(rpcErr);
             globalsRetireReason = savedGlobals.restore();
@@ -1083,6 +1093,10 @@ public final class RewindRunner {
                     tail.append(",\"retireReason\":");
                     EventLog.appendJsonString(tail, retire);
                 }
+                if (requestId != null) {
+                    tail.append(",\"requestId\":");
+                    EventLog.appendJsonString(tail, requestId);
+                }
                 String workerJson = RewindScheduler.formatWorkerResultJson(result).trim();
                 rpcOut.print("{\"op\":\"result\",\"ok\":true,\"result\":");
                 rpcOut.print(workerJson);
@@ -1090,7 +1104,10 @@ public final class RewindRunner {
                 rpcOut.print("}\n");
                 rpcOut.flush();
             } else {
-                writeRpcError(rpcOut, internalError != null ? internalError : "Warm run failed without result");
+                writeRpcError(
+                        rpcOut,
+                        internalError != null ? internalError : "Warm run failed without result",
+                        requestId);
             }
         } finally {
             activeWarmRunStartNs = 0L;
@@ -1258,10 +1275,48 @@ public final class RewindRunner {
         }
     }
 
+    private static InputStream isolatedEmptyInputStream() {
+        return new InputStream() {
+            @Override
+            public int read() {
+                return -1;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (b == null) {
+                    throw new NullPointerException();
+                }
+                if (off < 0 || len < 0 || len > b.length - off) {
+                    throw new IndexOutOfBoundsException();
+                }
+                return len == 0 ? 0 : -1;
+            }
+
+            @Override
+            public int available() {
+                return 0;
+            }
+
+            @Override
+            public void close() {
+                // Keep underlying RPC stdin open across runs.
+            }
+        };
+    }
+
     private static void writeRpcError(PrintStream rpcOut, String message) {
+        writeRpcError(rpcOut, message, null);
+    }
+
+    private static void writeRpcError(PrintStream rpcOut, String message, String requestId) {
         StringBuilder sb = new StringBuilder(128);
         sb.append("{\"op\":\"result\",\"ok\":false,\"error\":");
         EventLog.appendJsonString(sb, message != null ? message : "unknown error");
+        if (requestId != null) {
+            sb.append(",\"requestId\":");
+            EventLog.appendJsonString(sb, requestId);
+        }
         sb.append("}\n");
         rpcOut.print(sb.toString());
         rpcOut.flush();

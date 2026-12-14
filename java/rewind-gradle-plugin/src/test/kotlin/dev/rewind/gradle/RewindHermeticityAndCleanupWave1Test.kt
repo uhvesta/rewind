@@ -214,4 +214,53 @@ class RewindHermeticityAndCleanupWave1Test {
         service.close()
         assertEquals("parallel_workers", RewindJson.asObject(RewindJson.parse(report.readText()))["ioTraceSkippedReason"])
     }
+
+    @Test fun injectiveTaskPathEncodingAndPidMergeTaskPathVerification() {
+        val slugColon = RewindPlugin.sanitizeTaskPathForFile(":app:test")
+        val slugUnderscore = RewindPlugin.sanitizeTaskPathForFile(":app_test")
+        assertNotEquals(slugColon, slugUnderscore)
+        assertNotEquals(RewindPlugin.sanitizeTaskPathForFile(":"), RewindPlugin.sanitizeTaskPathForFile(":root"))
+        assertNotEquals(RewindPlugin.sanitizeTaskPathForFile(":a/b"), RewindPlugin.sanitizeTaskPathForFile(":a:b"))
+        assertTrue(Regex("^app_test_[0-9a-f]{12}$").matches(slugColon), "Unexpected slug: $slugColon")
+        assertTrue(Regex("^app_test_[0-9a-f]{12}$").matches(slugUnderscore), "Unexpected slug: $slugUnderscore")
+
+        val taskIoDir = temp.resolve("task-io-collision").apply { mkdirs() }
+        val colonManifest = File(taskIoDir, "$slugColon.json")
+        val underManifest = File(taskIoDir, "$slugUnderscore.json")
+        val colonPid1 = File(taskIoDir, "$slugColon-pid100.json").apply {
+            writeText("""{"taskPath":":app:test","readFiles":["/p/colon.txt"],"readEnv":["ENV_COLON"],"readSysProps":["prop.colon"]}""")
+        }
+        // Plant a spoofed PID file matching colon's prefix whose embedded taskPath belongs to :app_test
+        val colonMismatchedPid = File(taskIoDir, "$slugColon-pid101.json").apply {
+            writeText("""{"taskPath":":app_test","readFiles":["/p/spoofed.txt"],"readEnv":["ENV_SPOOF"],"readSysProps":["prop.spoof"]}""")
+        }
+        val underPid = File(taskIoDir, "$slugUnderscore-pid200.json").apply {
+            writeText("""{"taskPath":":app_test","readFiles":["/p/under.txt"],"readEnv":["ENV_UNDER"],"readSysProps":["prop.under"]}""")
+        }
+
+        val dummyTask = project.tasks.register("dummyIo").get()
+        RewindMergeTaskIoManifestsAction(colonManifest, ":app:test").execute(dummyTask)
+        assertTrue(colonManifest.isFile)
+        val mergedObj = RewindJson.asObject(RewindJson.parse(colonManifest.readText()))
+        assertEquals(":app:test", RewindJson.asString(mergedObj["taskPath"]))
+        assertEquals(listOf("/p/colon.txt"), RewindJson.asStringList(mergedObj["readFiles"]))
+        assertEquals(listOf("ENV_COLON"), RewindJson.asStringList(mergedObj["readEnv"]))
+        assertEquals(listOf("prop.colon"), RewindJson.asStringList(mergedObj["readSysProps"]))
+
+        // Clearing :app:test manifests must NOT touch :app_test manifests
+        RewindClearTaskIoManifestsAction(colonManifest).execute(dummyTask)
+        assertFalse(colonManifest.exists())
+        assertFalse(colonPid1.exists())
+        assertFalse(colonMismatchedPid.exists())
+        assertTrue(underPid.isFile, "Clearing :app:test must preserve :app_test PID file")
+        assertFalse(underManifest.exists())
+
+        // Merging when only mismatched PID files exist must not write an empty/forged manifest
+        val spoofOnlyManifest = File(taskIoDir, "$slugUnderscore.json")
+        File(taskIoDir, "$slugUnderscore-pid201.json").apply {
+            writeText("""{"taskPath":":other:test","readFiles":["/p/other.txt"]}""")
+        }
+        RewindMergeTaskIoManifestsAction(spoofOnlyManifest, ":nonexistent:task").execute(dummyTask)
+        assertFalse(spoofOnlyManifest.exists())
+    }
 }

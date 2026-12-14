@@ -1,7 +1,10 @@
 //! Virtual-clock time-bomb binary search and epoch preset probing.
 
+use crate::evidence::FailureFingerprint;
 use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
-use crate::schema::{ClockEpoch, RunRecord, RunStatus};
+use crate::schema::{
+    classify_outcome, ClockEpoch, OutcomeBreakdown, OutcomeClass, RunRecord, RunStatus,
+};
 use crate::sleep_sweep::EnvOverlayAdapter;
 use crate::store::RunStore;
 use anyhow::{bail, Context, Result};
@@ -125,6 +128,17 @@ pub struct PresetProbeResult {
     pub passed: bool,
 }
 
+/// Outcome verdict of a virtual-clock bisection run.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BisectVerdict {
+    #[default]
+    Inconclusive,
+    TransitionFound,
+    AllPassed,
+    AllFailed,
+}
+
 /// Summary report returned by [`execute_bisect_time`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,6 +155,12 @@ pub struct BisectTimeReport {
     pub first_fail_run_id: Option<String>,
     pub probes_executed: usize,
     pub preset_results: Vec<PresetProbeResult>,
+    #[serde(default)]
+    pub verdict: BisectVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inconclusive_reason: Option<String>,
+    #[serde(default)]
+    pub outcome_breakdown: OutcomeBreakdown,
 }
 
 fn probe_at_epoch(
@@ -180,6 +200,46 @@ fn cleanup_run(store: &RunStore, run_id: &str) {
     let _ = store.delete_run(run_id);
 }
 
+/// Execute a probe and classify its outcome via [`classify_outcome`]. If the outcome is not a
+/// valid target run (`HarnessError`, `InstrumentationAbort`, `EnvironmentFailure`,
+/// `TargetNotReached`, or `StepBudgetExhausted`), retry once before accepting the invalid result.
+fn probe_with_retry<F>(
+    store: &RunStore,
+    outcome_breakdown: &mut OutcomeBreakdown,
+    probes_executed: &mut usize,
+    mut run_probe: F,
+) -> Result<(RunRecord, OutcomeClass)>
+where
+    F: FnMut() -> Result<RunRecord>,
+{
+    let rec = run_probe()?;
+    *probes_executed += 1;
+    let class = classify_outcome(&rec);
+    outcome_breakdown.add_outcome(class);
+    if class.is_valid_run() {
+        return Ok((rec, class));
+    }
+
+    let first_id = rec.run_id.clone();
+    let retry_rec = run_probe()?;
+    *probes_executed += 1;
+    let retry_class = classify_outcome(&retry_rec);
+    outcome_breakdown.add_outcome(retry_class);
+    cleanup_run(store, &first_id);
+    if !retry_class.is_valid_run() {
+        cleanup_run(store, &retry_rec.run_id);
+    }
+    Ok((retry_rec, retry_class))
+}
+
+fn matches_failure_signature(reference: Option<&FailureFingerprint>, rec: &RunRecord) -> bool {
+    match (reference, FailureFingerprint::of(rec)) {
+        (Some(want), Some(got)) => want.matches_ignoring_lines(&got),
+        (None, _) => true,
+        (Some(_), None) => false,
+    }
+}
+
 /// Binary-search `[cfg.from_epoch_ms, cfg.to_epoch_ms]` to pinpoint a virtual-clock transition
 /// within `cfg.tolerance_ms.max(1)`, retaining `first_fail_run_id` and cleaning up passing runs.
 pub fn execute_bisect_time(
@@ -199,6 +259,7 @@ pub fn execute_bisect_time(
     let tol = cfg.tolerance_ms.max(1);
     let mut probes_executed = 0usize;
     let mut preset_results = Vec::new();
+    let mut outcome_breakdown = OutcomeBreakdown::default();
 
     if cfg.probe_presets {
         let presets: Vec<ClockEpoch> = if cfg.presets.is_empty() {
@@ -213,9 +274,13 @@ pub fn execute_bisect_time(
         };
         for preset in presets {
             let epoch_ms = clock_epoch_preset_ms(preset);
-            let rec = probe_at_epoch(store, adapter, template_req, epoch_ms, Some(preset))?;
-            probes_executed += 1;
-            let passed = rec.status.is_pass();
+            let (rec, class) = probe_with_retry(
+                store,
+                &mut outcome_breakdown,
+                &mut probes_executed,
+                || probe_at_epoch(store, adapter, template_req, epoch_ms, Some(preset)),
+            )?;
+            let passed = class == OutcomeClass::TargetPass;
             if passed {
                 cleanup_run(store, &rec.run_id);
             }
@@ -230,17 +295,46 @@ pub fn execute_bisect_time(
         }
     }
 
-    let from_rec = probe_at_epoch(store, adapter, template_req, cfg.from_epoch_ms, None)?;
-    probes_executed += 1;
+    let (from_rec, from_class) = probe_with_retry(
+        store,
+        &mut outcome_breakdown,
+        &mut probes_executed,
+        || probe_at_epoch(store, adapter, template_req, cfg.from_epoch_ms, None),
+    )?;
     let from_status = from_rec.status;
 
+    if !from_class.is_valid_run() {
+        return Ok(BisectTimeReport {
+            from_epoch_ms: cfg.from_epoch_ms,
+            to_epoch_ms: cfg.to_epoch_ms,
+            from_status,
+            to_status: from_status,
+            transition_found: false,
+            last_pass_epoch_ms: None,
+            last_pass_utc: None,
+            first_fail_epoch_ms: None,
+            first_fail_utc: None,
+            first_fail_run_id: None,
+            probes_executed,
+            preset_results,
+            verdict: BisectVerdict::Inconclusive,
+            inconclusive_reason: Some(format!(
+                "endpoint probe at {} ({}ms) ended with {}",
+                format_epoch_utc(cfg.from_epoch_ms),
+                cfg.from_epoch_ms,
+                from_class
+            )),
+            outcome_breakdown,
+        });
+    }
+
     if cfg.from_epoch_ms == cfg.to_epoch_ms {
-        let passed = from_status.is_pass();
-        let first_fail_run_id = if passed {
+        let passed = from_class == OutcomeClass::TargetPass;
+        let (verdict, first_fail_run_id) = if passed {
             cleanup_run(store, &from_rec.run_id);
-            None
+            (BisectVerdict::AllPassed, None)
         } else {
-            Some(from_rec.run_id)
+            (BisectVerdict::AllFailed, Some(from_rec.run_id))
         };
         return Ok(BisectTimeReport {
             from_epoch_ms: cfg.from_epoch_ms,
@@ -255,18 +349,54 @@ pub fn execute_bisect_time(
             first_fail_run_id,
             probes_executed,
             preset_results,
+            verdict,
+            inconclusive_reason: None,
+            outcome_breakdown,
         });
     }
 
-    let to_rec = probe_at_epoch(store, adapter, template_req, cfg.to_epoch_ms, None)?;
-    probes_executed += 1;
+    let (to_rec, to_class) = probe_with_retry(
+        store,
+        &mut outcome_breakdown,
+        &mut probes_executed,
+        || probe_at_epoch(store, adapter, template_req, cfg.to_epoch_ms, None),
+    )?;
     let to_status = to_rec.status;
 
-    let from_pass = from_status.is_pass();
-    let to_pass = to_status.is_pass();
+    if !to_class.is_valid_run() {
+        let from_pass = from_class == OutcomeClass::TargetPass;
+        let first_fail_run_id = if from_pass {
+            cleanup_run(store, &from_rec.run_id);
+            None
+        } else {
+            Some(from_rec.run_id)
+        };
+        return Ok(BisectTimeReport {
+            from_epoch_ms: cfg.from_epoch_ms,
+            to_epoch_ms: cfg.to_epoch_ms,
+            from_status,
+            to_status,
+            transition_found: false,
+            last_pass_epoch_ms: from_pass.then_some(cfg.from_epoch_ms),
+            last_pass_utc: from_pass.then(|| format_epoch_utc(cfg.from_epoch_ms)),
+            first_fail_epoch_ms: (!from_pass).then_some(cfg.from_epoch_ms),
+            first_fail_utc: (!from_pass).then(|| format_epoch_utc(cfg.from_epoch_ms)),
+            first_fail_run_id,
+            probes_executed,
+            preset_results,
+            verdict: BisectVerdict::Inconclusive,
+            inconclusive_reason: Some(format!(
+                "endpoint probe at {} ({}ms) ended with {}",
+                format_epoch_utc(cfg.to_epoch_ms),
+                cfg.to_epoch_ms,
+                to_class
+            )),
+            outcome_breakdown,
+        });
+    }
 
-    if from_pass == to_pass {
-        if from_pass {
+    if from_class == to_class {
+        if from_class == OutcomeClass::TargetPass {
             cleanup_run(store, &from_rec.run_id);
             cleanup_run(store, &to_rec.run_id);
             return Ok(BisectTimeReport {
@@ -282,8 +412,13 @@ pub fn execute_bisect_time(
                 first_fail_run_id: None,
                 probes_executed,
                 preset_results,
+                verdict: BisectVerdict::AllPassed,
+                inconclusive_reason: None,
+                outcome_breakdown,
             });
         } else {
+            let from_fp = FailureFingerprint::of(&from_rec);
+            let same_sig = matches_failure_signature(from_fp.as_ref(), &to_rec);
             cleanup_run(store, &to_rec.run_id);
             return Ok(BisectTimeReport {
                 from_epoch_ms: cfg.from_epoch_ms,
@@ -298,6 +433,15 @@ pub fn execute_bisect_time(
                 first_fail_run_id: Some(from_rec.run_id),
                 probes_executed,
                 preset_results,
+                verdict: if same_sig {
+                    BisectVerdict::AllFailed
+                } else {
+                    BisectVerdict::Inconclusive
+                },
+                inconclusive_reason: (!same_sig).then(|| {
+                    "both endpoint probes failed with different failure signatures".to_string()
+                }),
+                outcome_breakdown,
             });
         }
     }
@@ -305,8 +449,9 @@ pub fn execute_bisect_time(
     let mut lo = cfg.from_epoch_ms;
     let mut hi = cfg.to_epoch_ms;
 
-    if from_pass && !to_pass {
+    if from_class == OutcomeClass::TargetPass && to_class == OutcomeClass::TargetFailure {
         cleanup_run(store, &from_rec.run_id);
+        let ref_fp = FailureFingerprint::of(&to_rec);
         let mut fail_run_id = to_rec.run_id;
 
         while hi.saturating_sub(lo) > tol {
@@ -314,15 +459,54 @@ pub fn execute_bisect_time(
             if mid == lo || mid == hi {
                 break;
             }
-            let mid_rec = probe_at_epoch(store, adapter, template_req, mid, None)?;
-            probes_executed += 1;
-            if mid_rec.status.is_pass() {
+            let (mid_rec, mid_class) = probe_with_retry(
+                store,
+                &mut outcome_breakdown,
+                &mut probes_executed,
+                || probe_at_epoch(store, adapter, template_req, mid, None),
+            )?;
+            if mid_class == OutcomeClass::TargetPass {
                 cleanup_run(store, &mid_rec.run_id);
                 lo = mid;
-            } else {
+            } else if mid_class == OutcomeClass::TargetFailure
+                && matches_failure_signature(ref_fp.as_ref(), &mid_rec)
+            {
                 cleanup_run(store, &fail_run_id);
                 fail_run_id = mid_rec.run_id;
                 hi = mid;
+            } else {
+                if mid_class == OutcomeClass::TargetFailure {
+                    cleanup_run(store, &mid_rec.run_id);
+                }
+                let reason = if mid_class == OutcomeClass::TargetFailure {
+                    format!(
+                        "probe at {} ({mid}ms) failed with a different failure signature than the target failure",
+                        format_epoch_utc(mid)
+                    )
+                } else {
+                    format!(
+                        "probe at {} ({mid}ms) ended with {} instead of a valid target outcome",
+                        format_epoch_utc(mid),
+                        mid_class
+                    )
+                };
+                return Ok(BisectTimeReport {
+                    from_epoch_ms: cfg.from_epoch_ms,
+                    to_epoch_ms: cfg.to_epoch_ms,
+                    from_status,
+                    to_status,
+                    transition_found: false,
+                    last_pass_epoch_ms: Some(lo),
+                    last_pass_utc: Some(format_epoch_utc(lo)),
+                    first_fail_epoch_ms: Some(hi),
+                    first_fail_utc: Some(format_epoch_utc(hi)),
+                    first_fail_run_id: Some(fail_run_id),
+                    probes_executed,
+                    preset_results,
+                    verdict: BisectVerdict::Inconclusive,
+                    inconclusive_reason: Some(reason),
+                    outcome_breakdown,
+                });
             }
         }
 
@@ -339,26 +523,69 @@ pub fn execute_bisect_time(
             first_fail_run_id: Some(fail_run_id),
             probes_executed,
             preset_results,
+            verdict: BisectVerdict::TransitionFound,
+            inconclusive_reason: None,
+            outcome_breakdown,
         });
     }
 
     // Reverse transition: `from` fails and `to` passes.
     cleanup_run(store, &to_rec.run_id);
+    let ref_fp = FailureFingerprint::of(&from_rec);
     let mut fail_run_id = from_rec.run_id;
     while hi.saturating_sub(lo) > tol {
         let mid = lo + (hi - lo) / 2;
         if mid == lo || mid == hi {
             break;
         }
-        let mid_rec = probe_at_epoch(store, adapter, template_req, mid, None)?;
-        probes_executed += 1;
-        if mid_rec.status.is_pass() {
+        let (mid_rec, mid_class) = probe_with_retry(
+            store,
+            &mut outcome_breakdown,
+            &mut probes_executed,
+            || probe_at_epoch(store, adapter, template_req, mid, None),
+        )?;
+        if mid_class == OutcomeClass::TargetPass {
             cleanup_run(store, &mid_rec.run_id);
             hi = mid;
-        } else {
+        } else if mid_class == OutcomeClass::TargetFailure
+            && matches_failure_signature(ref_fp.as_ref(), &mid_rec)
+        {
             cleanup_run(store, &fail_run_id);
             fail_run_id = mid_rec.run_id;
             lo = mid;
+        } else {
+            if mid_class == OutcomeClass::TargetFailure {
+                cleanup_run(store, &mid_rec.run_id);
+            }
+            let reason = if mid_class == OutcomeClass::TargetFailure {
+                format!(
+                    "probe at {} ({mid}ms) failed with a different failure signature than the target failure",
+                    format_epoch_utc(mid)
+                )
+            } else {
+                format!(
+                    "probe at {} ({mid}ms) ended with {} instead of a valid target outcome",
+                    format_epoch_utc(mid),
+                    mid_class
+                )
+            };
+            return Ok(BisectTimeReport {
+                from_epoch_ms: cfg.from_epoch_ms,
+                to_epoch_ms: cfg.to_epoch_ms,
+                from_status,
+                to_status,
+                transition_found: false,
+                last_pass_epoch_ms: Some(hi),
+                last_pass_utc: Some(format_epoch_utc(hi)),
+                first_fail_epoch_ms: Some(lo),
+                first_fail_utc: Some(format_epoch_utc(lo)),
+                first_fail_run_id: Some(fail_run_id),
+                probes_executed,
+                preset_results,
+                verdict: BisectVerdict::Inconclusive,
+                inconclusive_reason: Some(reason),
+                outcome_breakdown,
+            });
         }
     }
 
@@ -375,6 +602,9 @@ pub fn execute_bisect_time(
         first_fail_run_id: Some(fail_run_id),
         probes_executed,
         preset_results,
+        verdict: BisectVerdict::TransitionFound,
+        inconclusive_reason: None,
+        outcome_breakdown,
     })
 }
 
@@ -451,13 +681,34 @@ pub fn execute_queue_delay_bisect(
 
     let tol = cfg.tolerance_ms.max(1);
     let mut probes_executed = 0usize;
+    let mut outcome_breakdown = OutcomeBreakdown::default();
 
-    let min_rec = probe_at_queue_delay(store, adapter, template_req, cfg.min_delay_ms)?;
-    probes_executed += 1;
+    let (min_rec, min_class) = probe_with_retry(
+        store,
+        &mut outcome_breakdown,
+        &mut probes_executed,
+        || probe_at_queue_delay(store, adapter, template_req, cfg.min_delay_ms),
+    )?;
     let min_status = min_rec.status;
 
+    if !min_class.is_valid_run() {
+        return Ok(QueueDelayBisectReport {
+            min_delay_ms: cfg.min_delay_ms,
+            max_delay_ms: cfg.max_delay_ms,
+            min_status,
+            max_status: min_status,
+            transition_found: false,
+            last_pass_delay_ms: None,
+            first_fail_delay_ms: None,
+            smallest_flip_delay_ms: None,
+            first_fail_run_id: None,
+            flip_run_id: None,
+            probes_executed,
+        });
+    }
+
     if cfg.min_delay_ms == cfg.max_delay_ms {
-        let passed = min_status.is_pass();
+        let passed = min_class == OutcomeClass::TargetPass;
         let first_fail_run_id = if passed {
             cleanup_run(store, &min_rec.run_id);
             None
@@ -479,15 +730,39 @@ pub fn execute_queue_delay_bisect(
         });
     }
 
-    let max_rec = probe_at_queue_delay(store, adapter, template_req, cfg.max_delay_ms)?;
-    probes_executed += 1;
+    let (max_rec, max_class) = probe_with_retry(
+        store,
+        &mut outcome_breakdown,
+        &mut probes_executed,
+        || probe_at_queue_delay(store, adapter, template_req, cfg.max_delay_ms),
+    )?;
     let max_status = max_rec.status;
 
-    let min_pass = min_status.is_pass();
-    let max_pass = max_status.is_pass();
+    if !max_class.is_valid_run() {
+        let min_pass = min_class == OutcomeClass::TargetPass;
+        let first_fail_run_id = if min_pass {
+            cleanup_run(store, &min_rec.run_id);
+            None
+        } else {
+            Some(min_rec.run_id)
+        };
+        return Ok(QueueDelayBisectReport {
+            min_delay_ms: cfg.min_delay_ms,
+            max_delay_ms: cfg.max_delay_ms,
+            min_status,
+            max_status,
+            transition_found: false,
+            last_pass_delay_ms: min_pass.then_some(cfg.min_delay_ms),
+            first_fail_delay_ms: (!min_pass).then_some(cfg.min_delay_ms),
+            smallest_flip_delay_ms: None,
+            first_fail_run_id,
+            flip_run_id: None,
+            probes_executed,
+        });
+    }
 
-    if min_pass == max_pass {
-        if min_pass {
+    if min_class == max_class {
+        if min_class == OutcomeClass::TargetPass {
             cleanup_run(store, &min_rec.run_id);
             cleanup_run(store, &max_rec.run_id);
             return Ok(QueueDelayBisectReport {
@@ -524,8 +799,9 @@ pub fn execute_queue_delay_bisect(
     let mut lo = cfg.min_delay_ms;
     let mut hi = cfg.max_delay_ms;
 
-    if min_pass && !max_pass {
+    if min_class == OutcomeClass::TargetPass && max_class == OutcomeClass::TargetFailure {
         cleanup_run(store, &min_rec.run_id);
+        let ref_fp = FailureFingerprint::of(&max_rec);
         let mut fail_run_id = max_rec.run_id;
 
         while hi.saturating_sub(lo) > tol {
@@ -533,15 +809,38 @@ pub fn execute_queue_delay_bisect(
             if mid == lo || mid == hi {
                 break;
             }
-            let mid_rec = probe_at_queue_delay(store, adapter, template_req, mid)?;
-            probes_executed += 1;
-            if mid_rec.status.is_pass() {
+            let (mid_rec, mid_class) = probe_with_retry(
+                store,
+                &mut outcome_breakdown,
+                &mut probes_executed,
+                || probe_at_queue_delay(store, adapter, template_req, mid),
+            )?;
+            if mid_class == OutcomeClass::TargetPass {
                 cleanup_run(store, &mid_rec.run_id);
                 lo = mid;
-            } else {
+            } else if mid_class == OutcomeClass::TargetFailure
+                && matches_failure_signature(ref_fp.as_ref(), &mid_rec)
+            {
                 cleanup_run(store, &fail_run_id);
                 fail_run_id = mid_rec.run_id;
                 hi = mid;
+            } else {
+                if mid_class == OutcomeClass::TargetFailure {
+                    cleanup_run(store, &mid_rec.run_id);
+                }
+                return Ok(QueueDelayBisectReport {
+                    min_delay_ms: cfg.min_delay_ms,
+                    max_delay_ms: cfg.max_delay_ms,
+                    min_status,
+                    max_status,
+                    transition_found: false,
+                    last_pass_delay_ms: Some(lo),
+                    first_fail_delay_ms: Some(hi),
+                    smallest_flip_delay_ms: None,
+                    first_fail_run_id: Some(fail_run_id),
+                    flip_run_id: None,
+                    probes_executed,
+                });
             }
         }
 
@@ -561,6 +860,7 @@ pub fn execute_queue_delay_bisect(
     }
 
     // Reverse transition: `min_delay_ms` fails and `max_delay_ms` passes.
+    let ref_fp = FailureFingerprint::of(&min_rec);
     let mut fail_run_id = min_rec.run_id;
     let mut pass_run_id = max_rec.run_id;
     while hi.saturating_sub(lo) > tol {
@@ -568,16 +868,39 @@ pub fn execute_queue_delay_bisect(
         if mid == lo || mid == hi {
             break;
         }
-        let mid_rec = probe_at_queue_delay(store, adapter, template_req, mid)?;
-        probes_executed += 1;
-        if mid_rec.status.is_pass() {
+        let (mid_rec, mid_class) = probe_with_retry(
+            store,
+            &mut outcome_breakdown,
+            &mut probes_executed,
+            || probe_at_queue_delay(store, adapter, template_req, mid),
+        )?;
+        if mid_class == OutcomeClass::TargetPass {
             cleanup_run(store, &pass_run_id);
             pass_run_id = mid_rec.run_id;
             hi = mid;
-        } else {
+        } else if mid_class == OutcomeClass::TargetFailure
+            && matches_failure_signature(ref_fp.as_ref(), &mid_rec)
+        {
             cleanup_run(store, &fail_run_id);
             fail_run_id = mid_rec.run_id;
             lo = mid;
+        } else {
+            if mid_class == OutcomeClass::TargetFailure {
+                cleanup_run(store, &mid_rec.run_id);
+            }
+            return Ok(QueueDelayBisectReport {
+                min_delay_ms: cfg.min_delay_ms,
+                max_delay_ms: cfg.max_delay_ms,
+                min_status,
+                max_status,
+                transition_found: false,
+                last_pass_delay_ms: Some(hi),
+                first_fail_delay_ms: Some(lo),
+                smallest_flip_delay_ms: None,
+                first_fail_run_id: Some(fail_run_id),
+                flip_run_id: None,
+                probes_executed,
+            });
         }
     }
 
@@ -865,5 +1188,253 @@ fi
         assert!(store
             .resolve_run(report.first_fail_run_id.as_ref().unwrap())
             .is_ok());
+    }
+
+    struct NonTargetProbeMockAdapter {
+        mode: &'static str,
+    }
+
+    impl WorkerAdapter for NonTargetProbeMockAdapter {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            _run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let script = format!(
+                r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+epoch_ms="${{REWIND_CLOCK_EPOCH_MS:-0}}"
+delay_ms="${{REWIND_QUEUE_DELAY_MAX_MS:-0}}"
+mode="{mode}"
+
+cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"epoch=$epoch_ms delay=$delay_ms"}}
+EOF
+
+if [ "$mode" = "epoch_mid_harness_error" ]; then
+  if [ "$epoch_ms" -le 100 ]; then
+    echo '{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}' > "$run_dir/.worker_result.json"
+    exit 0
+  elif [ "$epoch_ms" -ge 900 ]; then
+    echo '{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"bomb at '"$epoch_ms"'","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    exit 1
+  else
+    echo '{{"status":"harness_error","exitCode":1,"steps":0,"virtualTimeNs":0,"failure":{{"kind":"agent_error","message":"agent attach failed","step":0,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    exit 1
+  fi
+elif [ "$mode" = "epoch_target_not_reached_pass" ]; then
+  if [ "$epoch_ms" -le 100 ]; then
+    echo '{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}' > "$run_dir/.worker_result.json"
+    exit 0
+  elif [ "$epoch_ms" -ge 900 ]; then
+    echo '{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"bomb at '"$epoch_ms"'","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    exit 1
+  else
+    echo '{{"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"targetReached":false,"failure":null}}' > "$run_dir/.worker_result.json"
+    exit 0
+  fi
+elif [ "$mode" = "epoch_mid_different_signature" ]; then
+  if [ "$epoch_ms" -le 100 ]; then
+    echo '{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}' > "$run_dir/.worker_result.json"
+    exit 0
+  elif [ "$epoch_ms" -ge 900 ]; then
+    echo '{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"AssertionError: bomb at '"$epoch_ms"'","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    exit 1
+  else
+    echo '{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{{"kind":"exception","message":"NullPointerException: unrelated at '"$epoch_ms"'","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    exit 1
+  fi
+else
+  if [ "$delay_ms" -le 100 ]; then
+    echo '{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}' > "$run_dir/.worker_result.json"
+    exit 0
+  elif [ "$delay_ms" -ge 900 ]; then
+    echo '{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"timeout at '"$delay_ms"'","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    exit 1
+  else
+    echo '{{"status":"error","exitCode":1,"steps":1,"virtualTimeNs":0,"unmanagedThreadsObserved":1,"failure":{{"kind":"unmanaged_thread","message":"unmanaged","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+    exit 1
+  fi
+fi
+"#,
+                mode = self.mode
+            );
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
+    #[test]
+    fn bisect_time_does_not_overwrite_or_delete_failing_run_on_harness_error_or_target_not_reached() {
+        // 1. Midpoint HarnessError retries once, then returns Inconclusive without deleting/overwriting first_fail_run_id.
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let cfg = BisectTimeConfig {
+            from_epoch_ms: 0,
+            to_epoch_ms: 1000,
+            tolerance_ms: 1,
+            probe_presets: false,
+            presets: Vec::new(),
+        };
+        let report = execute_bisect_time(
+            &store,
+            &NonTargetProbeMockAdapter {
+                mode: "epoch_mid_harness_error",
+            },
+            &base_req(),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(report.verdict, BisectVerdict::Inconclusive);
+        assert!(!report.transition_found);
+        assert!(report.inconclusive_reason.is_some());
+        assert_eq!(report.outcome_breakdown.target_pass, 1);
+        assert_eq!(report.outcome_breakdown.target_failure, 1);
+        assert_eq!(report.outcome_breakdown.harness_error, 2);
+        let retained_id = report.first_fail_run_id.as_ref().expect("genuine failing run retained");
+        let (retained_rec, _) = store.read_run_record(retained_id).unwrap();
+        assert_eq!(classify_outcome(&retained_rec), OutcomeClass::TargetFailure);
+
+        // 2. TargetNotReached with status=pass must NOT move passing bound (lo stays 0).
+        let dir2 = tempdir().unwrap();
+        let store2 = RunStore::new(dir2.path().to_path_buf());
+        let report2 = execute_bisect_time(
+            &store2,
+            &NonTargetProbeMockAdapter {
+                mode: "epoch_target_not_reached_pass",
+            },
+            &base_req(),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(report2.verdict, BisectVerdict::Inconclusive);
+        assert!(!report2.transition_found);
+        assert_eq!(report2.last_pass_epoch_ms, Some(0));
+        assert_eq!(report2.outcome_breakdown.target_not_reached, 2);
+        let retained2 = store2
+            .read_run_record(report2.first_fail_run_id.as_ref().unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(classify_outcome(&retained2), OutcomeClass::TargetFailure);
+
+        // 3. Different failure signature at mid must NOT overwrite/delete genuine failing run.
+        let dir3 = tempdir().unwrap();
+        let store3 = RunStore::new(dir3.path().to_path_buf());
+        let report3 = execute_bisect_time(
+            &store3,
+            &NonTargetProbeMockAdapter {
+                mode: "epoch_mid_different_signature",
+            },
+            &base_req(),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(report3.verdict, BisectVerdict::Inconclusive);
+        assert!(!report3.transition_found);
+        assert_eq!(report3.first_fail_epoch_ms, Some(1000));
+        let retained3 = store3
+            .read_run_record(report3.first_fail_run_id.as_ref().unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(classify_outcome(&retained3), OutcomeClass::TargetFailure);
+    }
+
+    #[test]
+    fn queue_delay_bisect_preserves_genuine_failure_on_instrumentation_abort_and_retries_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let cfg = QueueDelayBisectConfig {
+            min_delay_ms: 0,
+            max_delay_ms: 1000,
+            tolerance_ms: 1,
+        };
+        let report = execute_queue_delay_bisect(
+            &store,
+            &NonTargetProbeMockAdapter {
+                mode: "delay_mid_instrumentation_abort",
+            },
+            &base_req(),
+            &cfg,
+        )
+        .unwrap();
+        assert!(!report.transition_found);
+        assert_eq!(report.first_fail_delay_ms, Some(1000));
+        assert_eq!(report.last_pass_delay_ms, Some(0));
+        let retained = store
+            .read_run_record(report.first_fail_run_id.as_ref().unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(classify_outcome(&retained), OutcomeClass::TargetFailure);
+
+        // Verify transient invalid probe recovers when retry succeeds.
+        struct TransientMidAdapter {
+            mid_calls: AtomicUsize,
+        }
+        impl WorkerAdapter for TransientMidAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let delay = req.perturbations.queue_delay_max_ms.unwrap_or(0);
+                let is_transient = delay > 0 && delay < 10 && self.mid_calls.fetch_add(1, Ordering::SeqCst) == 0;
+                let script = if is_transient {
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+echo '{"status":"error","exitCode":1,"steps":0,"virtualTimeNs":0,"failure":{"kind":"bind_exception","message":"Address already in use","step":0,"thread":"T0","location":null,"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+exit 1
+"#.to_string()
+                } else {
+                    format!(
+                        r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+echo '{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}' > "$run_dir/events.jsonl"
+if [ "{delay}" -ge 5 ]; then
+  echo '{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"delay fail","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+  exit 1
+else
+  echo '{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}' > "$run_dir/.worker_result.json"
+  exit 0
+fi
+"#
+                    )
+                };
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+        let dir2 = tempdir().unwrap();
+        let store2 = RunStore::new(dir2.path().to_path_buf());
+        let ok_report = execute_queue_delay_bisect(
+            &store2,
+            &TransientMidAdapter {
+                mid_calls: AtomicUsize::new(0),
+            },
+            &base_req(),
+            &QueueDelayBisectConfig {
+                min_delay_ms: 0,
+                max_delay_ms: 10,
+                tolerance_ms: 1,
+            },
+        )
+        .unwrap();
+        assert!(ok_report.transition_found);
+        assert_eq!(ok_report.first_fail_delay_ms, Some(5));
     }
 }

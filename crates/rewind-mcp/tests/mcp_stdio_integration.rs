@@ -177,6 +177,7 @@ def test_counter_fixed() -> None:
     assert!(py_example.is_dir());
 
     let mut cmd = Command::new(&mcp_bin);
+    cmd.current_dir(workspace_root());
     cmd.env("REWIND_PY_BIN", &rewindpy);
     if let Some(ref py) = maybe_venv {
         cmd.env("REWIND_VENV", py);
@@ -1553,6 +1554,7 @@ fn synth_value(schema: &Value) -> Value {
             let min = schema["minimum"].as_u64().unwrap_or(0).max(1);
             json!(schema["maximum"].as_u64().map_or(min, |max| min.min(max)))
         }
+        Some("object") => json!({}),
         other => panic!("unsupported schema type {other:?}: {schema}"),
     }
 }
@@ -1603,14 +1605,13 @@ fn mcp_stdio_every_forwarded_option_exists_in_cli_help() {
         "rewind_events",
         "rewind_where",
         "rewind_ls",
-        "rewind_gradle_check_build",
         "rewind_gradle_diagnose",
         "rewind_why_no_repro",
     ];
     // Properties the server consumes itself (cwd, deadline, positionals, build mode).
     let server_side = [
         "working_dir", "timeout_s", "target", "tests", "task", "tasks", "run_id", "capsule",
-        "build", "targeted", "passing_order", "failing_order", "task_order_seed", "output_files",
+        "build",
     ];
     let wd = tmp.path().to_string_lossy().into_owned();
     let store_str = store_dir.to_string_lossy().into_owned();
@@ -1637,10 +1638,29 @@ fn mcp_stdio_every_forwarded_option_exists_in_cli_help() {
         ("rewind_fork".into(), json!({"run_id": "abcd1111", "store": store_str}), vec![], vec!["runtime"]),
         ("rewind_fork".into(), json!({"run_id": "abcd2222", "store": store_str, "runtime": "python"}),
             vec![], vec!["runtime"]),
+        ("rewind_gradle_check_build".into(), json!({
+            "no_init_script": false,
+            "snapshot": {
+                "mode": "turbo",
+                "criu_vm": "x",
+                "threshold_steps": 100,
+                "jdk_vendor": "temurin",
+                "jdk_version": 21
+            }
+        }), vec![], vec!["no_init_script", "snapshot"]),
+        ("rewind_gradle_check_build".into(), json!({"no_init_script": true}),
+            vec!["init_script"], vec!["snapshot"]),
         ("rewind_prove".into(), json!({"mode": "schedule", "build": false}), vec!["verify"],
-            vec!["seeds", "gradle_args"]),
+            vec!["seeds", "gradle_args", "targeted", "passing_order", "failing_order", "task_order_seed", "output_files"]),
         ("rewind_prove".into(), json!({"mode": "schedule", "build": false}), vec![],
-            vec!["seeds", "gradle_args", "mode"]),
+            vec!["seeds", "gradle_args", "mode", "targeted", "passing_order", "failing_order", "task_order_seed", "output_files"]),
+        ("rewind_prove".into(), json!({"mode": "build", "build": true}), vec![
+            "verify", "run_id", "mode", "runtime", "store", "cp", "junit", "python",
+            "gradle_task", "preempt_on", "fault_spec", "queue_delay_max_ms", "jobs",
+            "deciding_step", "unmanaged", "executor_descriptors", "no_warm_pool",
+            "agent_jar", "jvm_args", "jdk_vendor", "jdk_version", "venv", "runner",
+            "expected_signature", "signature_file",
+        ], vec!["mode"]),
         ("rewind_repro".into(), json!({}), vec!["capsule"], vec![]),
         ("rewind_repro".into(), json!({"last": false}), vec!["project_dir"], vec![]),
     ];
@@ -1794,4 +1814,106 @@ fn mcp_stdio_relative_working_dir_and_store_resolve_once() {
     assert_eq!(resp["error"]["code"], -32602, "{resp}");
     let msg = resp["error"]["message"].as_str().unwrap();
     assert!(msg.contains("working_dir 'nope'") && msg.contains("does not exist"), "{msg}");
+}
+
+/// RT-11: `rewind_gradle_check_build` and `rewind_prove(mode="build")` run via supervised `rewind`
+/// subprocesses, so cancellation and `timeout_s` cleanly tree-kill `./gradlew` and its descendants.
+#[cfg(unix)]
+#[test]
+fn mcp_stdio_cancel_and_timeout_kill_check_build_and_prove_build_trees() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mcp_bin = mcp_bin();
+    let rewind_bin = ensure_sibling_rewind(&mcp_bin);
+    let tmp = tempdir().unwrap();
+    let pidfile = tmp.path().join("gradlew.pid");
+    let gradlew = tmp.path().join("gradlew");
+    std::fs::write(
+        &gradlew,
+        r#"#!/bin/sh
+perl -e 'setpgrp(0,0); exec "sleep", "60"' &
+echo $! > "$PIDFILE.tmp"
+mv "$PIDFILE.tmp" "$PIDFILE"
+wait
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let wd = tmp.path().to_string_lossy().into_owned();
+    let mut s = McpSession::start(
+        &[
+            ("REWIND_BIN", rewind_bin.as_path()),
+            ("PIDFILE", pidfile.as_path()),
+            ("REWIND_MCP_KILL_GRACE_MS", Path::new("200")),
+        ],
+        None,
+    );
+
+    // 1. Cancel `rewind_gradle_check_build` mid-run -> kills `./gradlew` grandchild tree.
+    s.send_line(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 71,
+            "method": "tools/call",
+            "params": {
+                "name": "rewind_gradle_check_build",
+                "arguments": {
+                    "working_dir": wd,
+                    "project_dir": ".",
+                    "tasks": [":check"],
+                    "seeds": 2
+                }
+            }
+        })
+        .to_string(),
+    );
+    let gpid1 = wait_for_pid(&pidfile);
+    s.send_line(
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 71, "reason": "user"}
+        })
+        .to_string(),
+    );
+    let resp1 = s.recv();
+    assert_eq!(resp1["id"], 71, "{resp1}");
+    let body1 = tool_error_body(&resp1);
+    assert_eq!(body1["error"]["kind"], "cancelled", "{body1}");
+    assert_eq!(body1["error"]["command"][1], "check-build", "{body1}");
+    wait_dead(gpid1);
+    let _ = std::fs::remove_file(&pidfile);
+
+    // 2. Timeout `rewind_prove` build mode -> kills `./gradlew` grandchild tree cleanly.
+    s.send_line(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 72,
+            "method": "tools/call",
+            "params": {
+                "name": "rewind_prove",
+                "arguments": {
+                    "mode": "build",
+                    "working_dir": wd,
+                    "tasks": [":produce", ":consume"],
+                    "passing_order": [":produce", ":consume"],
+                    "failing_order": [":consume", ":produce"],
+                    "timeout_s": 2
+                }
+            }
+        })
+        .to_string(),
+    );
+    let gpid2 = wait_for_pid(&pidfile);
+    let resp2 = s.recv();
+    assert_eq!(resp2["id"], 72, "{resp2}");
+    let body2 = tool_error_body(&resp2);
+    assert_eq!(body2["error"]["kind"], "timeout", "{body2}");
+    assert_eq!(body2["error"]["command"][1], "prove-build", "{body2}");
+    wait_dead(gpid2);
+
+    // 3. Server remains responsive afterwards.
+    let ping = s.request("ping", json!({}));
+    assert_eq!(ping["result"], json!({}));
 }

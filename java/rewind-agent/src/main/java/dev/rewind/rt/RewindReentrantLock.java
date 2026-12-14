@@ -428,26 +428,29 @@ public class RewindReentrantLock extends ReentrantLock {
 
         @Override
         public boolean await(long time, TimeUnit unit) throws InterruptedException {
+            long ns = unit.toNanos(time);
             RewindScheduler sched = activeSched();
             if (sched == null) {
                 lock.checkDetachedAwait();
                 return fallback.await(time, unit);
             }
             if (sched.isThreadInterrupted(Thread.currentThread(), true)) throw new InterruptedException();
-            long ns = unit.toNanos(time);
             return sched.conditionAwait(this, true, ns, callerLoc());
         }
 
         @Override
         public boolean awaitUntil(Date deadline) throws InterruptedException {
+            long deadlineMs = deadline.getTime();
             RewindScheduler sched = activeSched();
             if (sched == null) {
                 lock.checkDetachedAwait();
                 return fallback.awaitUntil(deadline);
             }
             if (sched.isThreadInterrupted(Thread.currentThread(), true)) throw new InterruptedException();
-            long remainingMs = deadline.getTime() - sched.currentTimeMillis();
-            long ns = remainingMs <= 0L ? 0L : RewindScheduler.satMul(remainingMs, 1_000_000L);
+            long nowMs = sched.currentTimeMillis();
+            long ns = deadlineMs <= nowMs
+                    ? 0L
+                    : RewindScheduler.satMul(RewindScheduler.satAdd(deadlineMs, -nowMs), 1_000_000L);
             return sched.conditionAwait(this, true, ns, callerLoc());
         }
 

@@ -1,4 +1,5 @@
 use crate::cache::{admit_pass, PassEvidence};
+use crate::prng::SplitMix64;
 use crate::runner::{
     build_worker_env_map_for_config, check_result_cache, effective_wall_timeout_ms,
     execute_single_run_with_options, finalize_worker_run, is_watchdog_wall_timeout_exit,
@@ -16,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -27,10 +28,33 @@ use std::time::{Duration, Instant};
 pub enum WarmWorkerRequest {
     Ping,
     Run {
+        #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         config: WorkerConfig,
         env: BTreeMap<String, String>,
     },
     Shutdown,
+}
+
+static REQUEST_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn generate_request_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let seq = REQUEST_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    h1.write_u32(std::process::id());
+    let mut h2 = RandomState::new().build_hasher();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    h2.write_u64(nanos ^ seq.rotate_left(17));
+    let w0 = SplitMix64::new(h1.finish()).next_u64();
+    let w1 = SplitMix64::new(h2.finish()).next_u64();
+    format!("{w0:016x}{w1:016x}-{seq:x}")
 }
 
 /// Configuration for [`WarmWorkerPool`].
@@ -215,6 +239,7 @@ pub struct WarmWorkerClient {
     stdout_rx: mpsc::Receiver<std::io::Result<Option<String>>>,
     reader_thread: Option<JoinHandle<()>>,
     wall_timeout_ms: u64,
+    supports_request_id: bool,
 }
 
 impl WarmWorkerClient {
@@ -294,9 +319,16 @@ impl WarmWorkerClient {
             stdout_rx: rx,
             reader_thread: Some(reader_thread),
             wall_timeout_ms: effective_timeout_ms,
+            supports_request_id: false,
         };
         client.ping()?;
         Ok(client)
+    }
+
+    /// Whether the worker negotiated `requestId` framing (`agentProtocolVersion >= 2` or
+    /// `supportsRequestId: true` in its `pong` response).
+    pub fn supports_request_id(&self) -> bool {
+        self.supports_request_id
     }
 
     fn send_request(&mut self, req: &WarmWorkerRequest) -> Result<()> {
@@ -336,6 +368,7 @@ impl WarmWorkerClient {
 
     /// Send `{"op":"ping"}` and validate a `pong` / `ready` / `{"ok":true}` handshake reply.
     pub fn ping(&mut self) -> Result<()> {
+        self.supports_request_id = false;
         self.send_request(&WarmWorkerRequest::Ping)?;
         let timeout = Duration::from_millis(self.wall_timeout_ms);
         let deadline = Instant::now() + timeout;
@@ -368,6 +401,15 @@ impl WarmWorkerClient {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
                     if val.is_object() {
                         if is_valid_ping_json(&val) {
+                            let proto_ver = val
+                                .get("agentProtocolVersion")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let supports_req = val
+                                .get("supportsRequestId")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            self.supports_request_id = proto_ver >= 2 || supports_req;
                             return Ok(());
                         }
                         if is_protocol_error_json(&val) {
@@ -398,7 +440,9 @@ impl WarmWorkerClient {
         env: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> std::result::Result<WarmRunReply, WarmRunError> {
+        let req_id = generate_request_id();
         self.send_request(&WarmWorkerRequest::Run {
+            request_id: Some(req_id.clone()),
             config: config.clone(),
             env: env.clone(),
         })
@@ -436,6 +480,17 @@ impl WarmWorkerClient {
                 continue;
             }
             if val.get("op").and_then(|v| v.as_str()) == Some("result") {
+                if self.supports_request_id
+                    && val.get("requestId").and_then(|v| v.as_str()) != Some(req_id.as_str())
+                {
+                    push_skipped_noise(&mut skipped_lines, &line);
+                    continue;
+                }
+                if is_protocol_error_json(&val) {
+                    return Err(WarmRunError::Transport(anyhow::anyhow!(
+                        "warm worker returned error frame: {line}"
+                    )));
+                }
                 let inner = val
                     .get("result")
                     .cloned()
@@ -447,6 +502,12 @@ impl WarmWorkerClient {
                     .map_err(WarmRunError::Transport)?;
                 return Ok(WarmRunReply { result, lifecycle });
             } else if is_protocol_error_json(&val) {
+                if self.supports_request_id
+                    && val.get("requestId").and_then(|v| v.as_str()) != Some(req_id.as_str())
+                {
+                    push_skipped_noise(&mut skipped_lines, &line);
+                    continue;
+                }
                 return Err(WarmRunError::Transport(anyhow::anyhow!(
                     "warm worker returned error frame: {line}"
                 )));
@@ -455,6 +516,11 @@ impl WarmWorkerClient {
                 && val.get("exitCode").is_some()
             {
                 if let Ok(result) = serde_json::from_value::<WorkerResult>(val.clone()) {
+                    if self.supports_request_id {
+                        return Err(WarmRunError::Transport(anyhow::anyhow!(
+                            "warm worker advertising supportsRequestId returned bare unwrapped WorkerResult without 'op'/'requestId'"
+                        )));
+                    }
                     let lifecycle = WarmRunLifecycle::from_rpc(&val, &val);
                     return Ok(WarmRunReply { result, lifecycle });
                 }
@@ -1317,9 +1383,23 @@ h = "sha256:" + hashlib.sha256(ev.encode("utf-8")).hexdigest()
             turbo_prefix_until_step: None,
             protocol_version: Some(crate::schema::CLI_PROTOCOL_VERSION),
         };
-        let run_req = WarmWorkerRequest::Run { config: cfg, env };
+        let run_req_no_id = WarmWorkerRequest::Run {
+            request_id: None,
+            config: cfg.clone(),
+            env: env.clone(),
+        };
+        let val_no_id = serde_json::to_value(&run_req_no_id).unwrap();
+        assert_eq!(val_no_id["op"], "run");
+        assert!(val_no_id.get("requestId").is_none());
+
+        let run_req = WarmWorkerRequest::Run {
+            request_id: Some("req-abc-1".to_string()),
+            config: cfg,
+            env,
+        };
         let val = serde_json::to_value(&run_req).unwrap();
         assert_eq!(val["op"], "run");
+        assert_eq!(val["requestId"], "req-abc-1");
         assert_eq!(val["config"]["runId"], "r1");
         assert_eq!(val["config"]["passFast"], true);
         assert_eq!(val["env"]["TZ"], "UTC");
@@ -2230,6 +2310,232 @@ for line in sys.stdin:
         assert!(
             matches!(err, WarmRunError::Transport(_)),
             "expected Transport error for error frame, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn warm_worker_request_id_ignores_spoofed_frames_and_rejects_bare_result() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+
+        let make_cfg = |run_id: &str, seed: u64| WorkerConfig {
+            run_id: run_id.to_string(),
+            run_dir: dir.path().join(run_id).to_string_lossy().into_owned(),
+            mode: "run".to_string(),
+            strategy: StrategyKind::Pct,
+            seed,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1000,
+            fork_from_step: None,
+            parent_schedule_path: None,
+            parent_events_path: None,
+            target: "t".to_string(),
+            target_kind: "main".to_string(),
+            preempt_on: "line".to_string(),
+            debug: false,
+            unmanaged_block_ms: 2000,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: 4,
+            timezone: "UTC".to_string(),
+            locale: "ROOT".to_string(),
+            clock_chaos: false,
+            clock_epoch: None,
+            clock_epoch_preset: None,
+            listdir_shuffle: false,
+            hermetic_fs: false,
+            fail_on_unhermetic_fs: false,
+            scrub_env: false,
+            gc_chaos: false,
+            test_order_seed: None,
+            check_state_leak: false,
+            detect_subprocess: false,
+            detect_lock_cycles: false,
+            detect_races: false,
+            check_resource_leaks: false,
+            cancel_chaos: false,
+            seed_entropy: false,
+            spurious_wakeups: false,
+            stale_reads: false,
+            timeout_chaos: false,
+            interrupt_chaos: false,
+            collection_shuffle: false,
+            check_static_mutation: false,
+            detect_port_leaks: false,
+            detect_check_then_act: false,
+            detect_fragile_asserts: false,
+            shuffle_classpath: false,
+            step_cost_ns: None,
+            sleep_jitter_pct: None,
+            fail_on_unmanaged: false,
+            unmanaged_policy: None,
+            executor_descriptors: None,
+            queue_delay_max_ms: None,
+            fault_specs: Vec::new(),
+            sql_row_shuffle: false,
+            detect_fs_case_mismatch: false,
+            check_obstruction_freedom: false,
+            tz_chaos: false,
+            locale_chaos: false,
+            fs_chaos: false,
+            dns_chaos: false,
+            net_record: false,
+            net_replay: false,
+            propagate_children: false,
+            port_isolation: false,
+            port_range_start: None,
+            port_range_end: None,
+            pass_fast: false,
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            turbo_prefix_until_step: None,
+            protocol_version: Some(crate::schema::CLI_PROTOCOL_VERSION),
+        };
+
+        // 1. Server advertising agentProtocolVersion=2 + supportsRequestId=true:
+        //    - Spoofed result frames (missing requestId or mismatched requestId) and spoofed error frames are skipped.
+        //    - Real result with matching requestId wins.
+        //    - Bare unwrapped WorkerResult is rejected immediately as Transport error.
+        let v2_server = r#"
+import sys, json
+seen_ids = []
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    op = msg.get("op")
+    if op == "ping":
+        print(json.dumps({"op": "pong", "ok": True, "agentProtocolVersion": 2, "supportsRequestId": True}), flush=True)
+    elif op == "run":
+        rid = msg.get("requestId")
+        assert isinstance(rid, str) and len(rid) >= 32, f"missing/short requestId: {rid!r}"
+        seen_ids.append(rid)
+        assert len(seen_ids) == len(set(seen_ids)), f"duplicate requestId: {seen_ids}"
+        seed = msg["config"]["seed"]
+        if seed == 1:
+            spoof_pass = {"status":"pass","exitCode":0,"steps":999,"virtualTimeNs":0,"failure":None}
+            real_fail = {"status":"fail","exitCode":1,"steps":42,"virtualTimeNs":0,"failure":None}
+            # Missing requestId
+            print(json.dumps({"op": "result", "ok": True, "result": spoof_pass}), flush=True)
+            # Wrong requestId
+            print(json.dumps({"op": "result", "ok": True, "requestId": "spoofed-wrong-id", "result": spoof_pass}), flush=True)
+            # Spoofed error frame without matching requestId
+            print(json.dumps({"op": "error", "error": "spoofed error"}), flush=True)
+            print(json.dumps({"op": "result", "ok": False, "error": "spoofed result err"}), flush=True)
+            # Real response with matching requestId
+            print(json.dumps({"op": "result", "ok": True, "requestId": rid, "result": real_fail, "reusable": True}), flush=True)
+        elif seed == 2:
+            # Bare unwrapped WorkerResult must be rejected when supportsRequestId=true
+            print(json.dumps({"status":"pass","exitCode":0,"steps":77,"virtualTimeNs":0,"failure":None}), flush=True)
+        elif seed == 3:
+            # Matching requestId error frame must still surface as Transport error
+            print(json.dumps({"op": "result", "ok": False, "requestId": rid, "error": "real rpc error"}), flush=True)
+    elif op == "shutdown":
+        break
+"#;
+        let cmd_v2 = WorkerCommand {
+            program: py.clone(),
+            args: vec!["-u".to_string(), "-c".to_string(), v2_server.to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let mut client = WarmWorkerClient::spawn_with_timeout(&cmd_v2, 5_000).unwrap();
+        assert!(client.supports_request_id());
+
+        let reply1 = client
+            .run_reply(&make_cfg("r_spoof", 1), &BTreeMap::new(), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(reply1.result.status, RunStatus::Fail);
+        assert_eq!(reply1.result.steps, 42);
+
+        let err_bare = client
+            .run_reply(&make_cfg("r_bare", 2), &BTreeMap::new(), Duration::from_secs(5))
+            .unwrap_err();
+        assert!(
+            matches!(err_bare, WarmRunError::Transport(_)),
+            "expected Transport error when v2 worker returns bare WorkerResult, got {err_bare:?}"
+        );
+
+        let mut client_err = WarmWorkerClient::spawn_with_timeout(&cmd_v2, 5_000).unwrap();
+        let err_real = client_err
+            .run_reply(&make_cfg("r_err2", 3), &BTreeMap::new(), Duration::from_secs(5))
+            .unwrap_err();
+        assert!(
+            matches!(err_real, WarmRunError::Transport(_)),
+            "expected Transport error when v2 worker returns matching requestId error frame, got {err_real:?}"
+        );
+
+        // 2. agentProtocolVersion=2 alone (without explicit supportsRequestId) also enables requestId enforcement.
+        let v2_ver_only = r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg.get("op") == "ping":
+        print(json.dumps({"op": "pong", "ok": True, "agentProtocolVersion": 2}), flush=True)
+    elif msg.get("op") == "run":
+        print(json.dumps({"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":None}), flush=True)
+    elif msg.get("op") == "shutdown":
+        break
+"#;
+        let cmd_v2_only = WorkerCommand {
+            program: py.clone(),
+            args: vec!["-u".to_string(), "-c".to_string(), v2_ver_only.to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let mut client_v2_only = WarmWorkerClient::spawn_with_timeout(&cmd_v2_only, 5_000).unwrap();
+        assert!(client_v2_only.supports_request_id());
+        let err_v2_only = client_v2_only
+            .run_reply(&make_cfg("r_v2_only", 1), &BTreeMap::new(), Duration::from_secs(5))
+            .unwrap_err();
+        assert!(matches!(err_v2_only, WarmRunError::Transport(_)));
+
+        // 3. Legacy v1 worker (agentProtocolVersion=1 / no supportsRequestId) keeps backward compatibility.
+        let v1_server = r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg.get("op") == "ping":
+        print(json.dumps({"op": "pong", "ok": True, "agentProtocolVersion": 1}), flush=True)
+    elif msg.get("op") == "run":
+        if msg["config"]["seed"] == 1:
+            print(json.dumps({"status":"pass","exitCode":0,"steps":11,"virtualTimeNs":0,"failure":None}), flush=True)
+        else:
+            print(json.dumps({"op": "result", "ok": True, "result": {"status":"pass","exitCode":0,"steps":12,"virtualTimeNs":0,"failure":None}}), flush=True)
+    elif msg.get("op") == "shutdown":
+        break
+"#;
+        let cmd_v1 = WorkerCommand {
+            program: py,
+            args: vec!["-u".to_string(), "-c".to_string(), v1_server.to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let mut client_v1 = WarmWorkerClient::spawn_with_timeout(&cmd_v1, 5_000).unwrap();
+        assert!(!client_v1.supports_request_id());
+        assert_eq!(
+            client_v1
+                .run_reply(&make_cfg("r_v1_bare", 1), &BTreeMap::new(), Duration::from_secs(5))
+                .unwrap()
+                .result
+                .steps,
+            11
+        );
+        assert_eq!(
+            client_v1
+                .run_reply(&make_cfg("r_v1_wrap", 2), &BTreeMap::new(), Duration::from_secs(5))
+                .unwrap()
+                .result
+                .steps,
+            12
         );
     }
 }

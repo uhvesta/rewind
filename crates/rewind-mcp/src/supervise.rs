@@ -145,6 +145,13 @@ fn drain(sinks: &[&Arc<Mutex<Sink>>]) {
 /// Spawn `cmd` (stdin closed, output captured) and wait for it under the
 /// calling thread's cancel token.
 pub fn run(mut cmd: Command) -> Result<Finished, RunError> {
+    if let Some(stop) = current_stop() {
+        return Err(RunError::Stopped {
+            stop,
+            stdout: Vec::new(),
+            stderr_tail: Vec::new(),
+        });
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -167,7 +174,10 @@ pub fn run(mut cmd: Command) -> Result<Finished, RunError> {
                 });
             }
             Ok(None) => {}
-            Err(e) => return Err(RunError::Spawn(e)),
+            Err(e) => {
+                kill_tree(&mut child);
+                return Err(RunError::Spawn(e));
+            }
         }
         if let Some(stop) = token.as_ref().and_then(CancelToken::stopped) {
             kill_tree(&mut child);

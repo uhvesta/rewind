@@ -8,6 +8,7 @@ import java.lang.reflect.Modifier;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -37,6 +38,10 @@ public final class RewindStaticUndoLog {
     /**
      * Reference types whose instances are immutable, or stateless by contract, so restoring the static
      * binding restores everything a later run can observe through the field. Descriptor form.
+     *
+     * <p>JVM-05: Keep only genuinely final immutable JDK value types; mutable or non-final/extensible types
+     * (loggers, BigInteger, BigDecimal, Charset, ZoneId, DateTimeFormatter, MethodHandle/VarHandle,
+     * FieldUpdaters, etc.) must retire the shared loader instead of leaking state across runs.
      */
     private static final Set<String> IMMUTABLE_REFERENCE_DESCRIPTORS = new HashSet<>(Arrays.asList(
             "Ljava/lang/String;",
@@ -48,9 +53,8 @@ public final class RewindStaticUndoLog {
             "Ljava/lang/Long;",
             "Ljava/lang/Float;",
             "Ljava/lang/Double;",
+            "Ljava/lang/Void;",
             "Ljava/lang/Class;",
-            "Ljava/math/BigInteger;",
-            "Ljava/math/BigDecimal;",
             "Ljava/time/Instant;",
             "Ljava/time/Duration;",
             "Ljava/time/Period;",
@@ -60,29 +64,18 @@ public final class RewindStaticUndoLog {
             "Ljava/time/OffsetDateTime;",
             "Ljava/time/OffsetTime;",
             "Ljava/time/ZonedDateTime;",
-            "Ljava/time/ZoneId;",
             "Ljava/time/ZoneOffset;",
             "Ljava/time/Year;",
             "Ljava/time/YearMonth;",
             "Ljava/time/MonthDay;",
             "Ljava/time/DayOfWeek;",
             "Ljava/time/Month;",
-            "Ljava/time/format/DateTimeFormatter;",
             "Ljava/util/UUID;",
             "Ljava/util/Locale;",
-            "Ljava/nio/charset/Charset;",
-            "Ljava/util/regex/Pattern;",
-            "Ljava/lang/invoke/MethodHandle;",
-            "Ljava/lang/invoke/VarHandle;",
-            "Ljava/lang/invoke/MethodHandles$Lookup;",
-            "Ljava/util/concurrent/atomic/AtomicIntegerFieldUpdater;",
-            "Ljava/util/concurrent/atomic/AtomicLongFieldUpdater;",
-            "Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;",
-            "Lorg/slf4j/Logger;",
-            "Ljava/util/logging/Logger;",
-            "Ljava/lang/System$Logger;",
-            "Lorg/apache/logging/log4j/Logger;",
-            "Lorg/apache/commons/logging/Log;"));
+            "Ljava/util/regex/Pattern;"));
+
+    private static final ThreadLocal<IdentityHashMap<Class<?>, Integer>> ACTIVE_CLINITS =
+            new ThreadLocal<>();
 
     private static volatile SlotEntry[] slots = new SlotEntry[256];
     private static int slotCount = 0;
@@ -214,7 +207,9 @@ public final class RewindStaticUndoLog {
      */
     public static void classifyStaticField(String ownerInternalName, String fieldName, String descriptor) {
         String desc = (descriptor != null && !descriptor.isEmpty()) ? descriptor : "Ljava/lang/Object;";
-        if (isSyntheticEnumValuesArray(fieldName, desc)) {
+        if (isSyntheticEnumValuesArray(fieldName, desc)
+                || isSyntheticSwitchMapArray(fieldName, desc)
+                || isJacocoDataArray(fieldName, desc)) {
             return;
         }
         if (isKnownImmutableDescriptor(desc)) {
@@ -231,8 +226,18 @@ public final class RewindStaticUndoLog {
                 && descriptor.startsWith("[L");
     }
 
+    private static boolean isSyntheticSwitchMapArray(String fieldName, String descriptor) {
+        return fieldName != null
+                && (fieldName.startsWith("$SwitchMap$") || fieldName.startsWith("$SWITCH_TABLE$"))
+                && "[I".equals(descriptor);
+    }
+
+    private static boolean isJacocoDataArray(String fieldName, String descriptor) {
+        return "$jacocoData".equals(fieldName) && "[Z".equals(descriptor);
+    }
+
     /** Primitives and allow-listed immutable reference types only; every array is mutable. */
-    static boolean isKnownImmutableDescriptor(String descriptor) {
+    public static boolean isKnownImmutableDescriptor(String descriptor) {
         if (descriptor == null || descriptor.isEmpty()) {
             return false;
         }
@@ -242,8 +247,57 @@ public final class RewindStaticUndoLog {
         return IMMUTABLE_REFERENCE_DESCRIPTORS.contains(descriptor);
     }
 
+    /** Marks {@code owner}'s {@code <clinit>} active on the current thread so helper PUTSTATIC writes skip undo logging. */
+    public static void enterClinit(Class<?> owner) {
+        if (owner == null) {
+            return;
+        }
+        IdentityHashMap<Class<?>, Integer> map = ACTIVE_CLINITS.get();
+        if (map == null) {
+            map = new IdentityHashMap<>(4);
+            ACTIVE_CLINITS.set(map);
+        }
+        Integer prev = map.get(owner);
+        map.put(owner, prev == null ? Integer.valueOf(1) : Integer.valueOf(prev.intValue() + 1));
+    }
+
+    /** Balances {@link #enterClinit(Class)} on normal or exceptional {@code <clinit>} completion. */
+    public static void exitClinit(Class<?> owner) {
+        if (owner == null) {
+            return;
+        }
+        IdentityHashMap<Class<?>, Integer> map = ACTIVE_CLINITS.get();
+        if (map == null) {
+            return;
+        }
+        Integer cur = map.get(owner);
+        if (cur != null) {
+            int next = cur.intValue() - 1;
+            if (next <= 0) {
+                map.remove(owner);
+            } else {
+                map.put(owner, Integer.valueOf(next));
+            }
+        }
+        if (map.isEmpty()) {
+            ACTIVE_CLINITS.remove();
+        }
+    }
+
+    private static boolean isInClinit(Class<?> owner) {
+        if (owner == null) {
+            return false;
+        }
+        IdentityHashMap<Class<?>, Integer> map = ACTIVE_CLINITS.get();
+        if (map == null) {
+            return false;
+        }
+        Integer depth = map.get(owner);
+        return depth != null && depth.intValue() > 0;
+    }
+
     public static void onBeforePutStatic(Class<?> ownerClass, int slotId) {
-        if (!ACTIVE || slotId < 0) {
+        if (!ACTIVE || slotId < 0 || isInClinit(ownerClass)) {
             return;
         }
         SlotEntry[] arr = slots;
@@ -595,6 +649,7 @@ public final class RewindStaticUndoLog {
             dirtySlots = new UndoRecord[128];
             SLOT_BY_KEY.clear();
             UNSAFE_CLASSES.clear();
+            ACTIVE_CLINITS.remove();
         }
     }
 }

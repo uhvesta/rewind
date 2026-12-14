@@ -1,10 +1,12 @@
 package dev.rewind.gradle
 
 import org.gradle.api.Action
+import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.logging.Logging
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.services.BuildService
@@ -53,10 +55,14 @@ abstract class RewindIsolatedOrderGateService :
         val controlFilePath: Property<String>
         val outputFile: RegularFileProperty
         val defaultSeed: Property<Long>
+        val seedConfigured: Property<Boolean>
         val gateTimeoutMs: Property<Long>
         val swapTaskPair: Property<String>
         val forceTaskOrder: Property<String>
+        val strictOrdering: Property<Boolean>
         val logSeedOnFailure: Property<Boolean>
+        val plannedTaskPaths: ListProperty<String>
+        val plannedPredecessorsJson: Property<String>
     }
 
     private val lock = ReentrantLock()
@@ -67,14 +73,28 @@ abstract class RewindIsolatedOrderGateService :
     private var cachedSpec: ActiveTaskOrderSpec? = null
 
     private val plannedTasks = HashSet<String>()
+    private val plannedPredecessors = HashMap<String, Set<String>>()
+    private var plannedLoadedFromParams = false
     private val completedTasks = HashSet<String>()
     private val runningTasks = HashSet<String>()
     private val waitingByRank = TreeMap<Int, String>()
     private val executedOrder = ArrayList<String>()
     private val executedOutcomes = LinkedHashMap<String, String>()
+    private val orderViolations = ArrayList<String>()
+    private val orderViolationKeys = HashSet<String>()
     private val anyFailed = AtomicBoolean(false)
     private val seedLoggedOnFailure = AtomicBoolean(false)
+    private val seedNotEnforcedLogged = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
+
+    @Volatile
+    private var orderEnforced = true
+
+    @Volatile
+    private var seedOrderNotEnforcedReason: String? = null
+
+    @Volatile
+    private var computedSeededOrder: List<String> = emptyList()
 
     /**
      * Returns the lazily loaded [ActiveTaskOrderSpec] from the control file, falling back to
@@ -120,11 +140,139 @@ abstract class RewindIsolatedOrderGateService :
      * do not block waiting on unscheduled predecessors.
      */
     fun registerPlannedTasks(taskPaths: Collection<String>) {
+        registerPlannedTasks(taskPaths, emptyMap())
+    }
+
+    /**
+     * Records scheduled task paths and their dependency predecessors so seeded ordering
+     * respects task graph edges.
+     */
+    fun registerPlannedTasks(
+        taskPaths: Collection<String>,
+        predecessors: Map<String, Set<String>>
+    ) {
         lock.withLock {
+            plannedLoadedFromParams = true
             plannedTasks.clear()
             plannedTasks.addAll(taskPaths)
+            plannedPredecessors.clear()
+            for ((k, v) in predecessors) {
+                plannedPredecessors[k] = v.toSet()
+            }
+            seedOrderNotEnforcedReason = null
+            computedSeededOrder = emptyList()
             condition.signalAll()
         }
+    }
+
+    private fun ensurePlannedLoadedLocked() {
+        if (plannedLoadedFromParams) return
+        plannedLoadedFromParams = true
+        if (plannedTasks.isNotEmpty()) return
+        val paramPaths = parameters.plannedTaskPaths.getOrElse(emptyList())
+        if (paramPaths.isEmpty()) return
+        plannedTasks.addAll(paramPaths)
+        val predsJson = parameters.plannedPredecessorsJson.orNull?.takeIf { it.isNotBlank() } ?: return
+        runCatching {
+            val obj = RewindJson.asObject(RewindJson.parse(predsJson))
+            for ((taskPath, rawList) in obj) {
+                val preds = RewindJson.asStringList(rawList).toSet()
+                if (preds.isNotEmpty()) {
+                    plannedPredecessors[taskPath] = preds
+                }
+            }
+        }
+    }
+
+    private fun isSeedOnlyRequested(spec: ActiveTaskOrderSpec): Boolean {
+        if (spec.orderedTasks.isNotEmpty() || spec.swapTaskPair != null) return false
+        val paramConfigured = parameters.seedConfigured.orNull
+        if (paramConfigured != null) {
+            return paramConfigured || spec.seed != 0L
+        }
+        return spec.seed != 0L || parameters.logSeedOnFailure.getOrElse(false)
+    }
+
+    /**
+     * Resolves the effective task order for [spec] against registered planned tasks and dependencies.
+     * When only a seed is configured without an explicit order or swap pair, computes a
+     * deterministic seeded topological order over registered planned tasks; if none are available,
+     * logs and records that seed ordering was not enforced.
+     */
+    fun effectiveOrderedTasks(spec: ActiveTaskOrderSpec = activeSpec()): List<String> {
+        if (spec.orderedTasks.isNotEmpty()) {
+            return spec.orderedTasks
+        }
+        spec.swapTaskPair?.let { return listOf(it.first, it.second) }
+
+        val seedOnly = isSeedOnlyRequested(spec)
+        return lock.withLock {
+            ensurePlannedLoadedLocked()
+            if (!seedOnly) {
+                return@withLock emptyList()
+            }
+            if (plannedTasks.isEmpty()) {
+                seedOrderNotEnforcedReason = "no_planned_tasks_registered"
+                orderEnforced = false
+                computedSeededOrder = emptyList()
+                if (seedNotEnforcedLogged.compareAndSet(false, true)) {
+                    Logging.getLogger(RewindIsolatedOrderGateService::class.java).warn(
+                        "[rewind] Seeded task ordering (seed=${spec.seed}) was NOT enforced: " +
+                            "no planned tasks were registered."
+                    )
+                }
+                return@withLock emptyList()
+            }
+            val cached = computedSeededOrder
+            if (cached.isNotEmpty() && seedOrderNotEnforcedReason == null) {
+                return@withLock cached
+            }
+            val seeded = computeSeededOrder(spec.seed, plannedTasks, plannedPredecessors)
+            seedOrderNotEnforcedReason = null
+            computedSeededOrder = seeded
+            seeded
+        }
+    }
+
+    private fun recordViolationLocked(taskPath: String, reason: String) {
+        orderEnforced = false
+        if (orderViolationKeys.add(taskPath)) {
+            orderViolations.add("$taskPath: $reason")
+        }
+    }
+
+    /**
+     * Records an ordering-enforcement violation detected for [taskPath].
+     */
+    fun recordEnforcementViolation(taskPath: String, reason: String) {
+        lock.withLock {
+            recordViolationLocked(taskPath, reason)
+        }
+    }
+
+    /**
+     * Returns `true` when strict explicit ordering (`orderedTasks`/`forceTaskOrder` or `swapTaskPair`,
+     * or `-Prewind.strictTaskOrder=true`) is active and an enforcement failure should fail the task.
+     */
+    fun shouldFailOnOrderViolation(): Boolean {
+        val explicitStrict = parameters.strictOrdering.orNull
+        if (explicitStrict != null) {
+            return explicitStrict
+        }
+        val spec = activeSpec()
+        return spec.orderedTasks.isNotEmpty() || spec.swapTaskPair != null
+    }
+
+    fun isOrderEnforced(): Boolean = lock.withLock {
+        orderEnforced && seedOrderNotEnforcedReason == null && orderViolations.isEmpty()
+    }
+
+    fun recordedViolations(): List<String> = lock.withLock {
+        orderViolations.toList()
+    }
+
+    fun isSeedOrderNotEnforced(): Boolean = lock.withLock {
+        seedOrderNotEnforcedReason != null
     }
 
     /**
@@ -146,6 +294,7 @@ abstract class RewindIsolatedOrderGateService :
         val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
 
         lock.withLock {
+            ensurePlannedLoadedLocked()
             fun pendingPredecessors(): List<String> {
                 val hasPlan = plannedTasks.isNotEmpty()
                 val missing = ArrayList<String>()
@@ -168,9 +317,11 @@ abstract class RewindIsolatedOrderGateService :
                     }
                     val remainingNs = deadlineNs - System.nanoTime()
                     if (remainingNs <= 0L) {
+                        val msg = "timeout after ${timeoutMs}ms waiting for predecessors $pending"
                         Logging.getLogger(RewindIsolatedOrderGateService::class.java).warn(
                             "[rewind] Isolated order gate timed out after ${timeoutMs}ms waiting for $taskPath predecessors: $pending"
                         )
+                        recordViolationLocked(taskPath, msg)
                         return false
                     }
                     waitingByRank[idx] = taskPath
@@ -179,14 +330,22 @@ abstract class RewindIsolatedOrderGateService :
                         if (!hasPlan && runningTasks.isEmpty() && waitingByRank.isNotEmpty()) {
                             val graceNs = minOf(remainingNs, IDLE_FRONTIER_GRACE_NS)
                             condition.awaitNanos(graceNs)
+                            val missingAfterGrace = pendingPredecessors()
                             if (!anyFailed.get() &&
                                 !closed.get() &&
                                 plannedTasks.isEmpty() &&
                                 runningTasks.isEmpty() &&
                                 waitingByRank.isNotEmpty() &&
                                 waitingByRank.firstKey() == idx &&
-                                pendingPredecessors().isNotEmpty()
+                                missingAfterGrace.isNotEmpty()
                             ) {
+                                Logging.getLogger(RewindIsolatedOrderGateService::class.java).warn(
+                                    "[rewind] Isolated order gate idle-frontier released $taskPath before predecessors completed: $missingAfterGrace"
+                                )
+                                recordViolationLocked(
+                                    taskPath,
+                                    "idle_frontier_release waiting for predecessors $missingAfterGrace"
+                                )
                                 return false
                             }
                         } else {
@@ -194,10 +353,24 @@ abstract class RewindIsolatedOrderGateService :
                         }
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
+                        recordViolationLocked(
+                            taskPath,
+                            "interrupted waiting for predecessors ${pendingPredecessors()}"
+                        )
                         return false
                     }
                 }
-                return pendingPredecessors().isEmpty() && !anyFailed.get()
+                val pending = pendingPredecessors()
+                val ok = pending.isEmpty() && !anyFailed.get()
+                if (!ok) {
+                    val reason = if (anyFailed.get()) {
+                        "aborted_due_to_failed_predecessor (pending=$pending)"
+                    } else {
+                        "service_closed waiting for predecessors $pending"
+                    }
+                    recordViolationLocked(taskPath, reason)
+                }
+                return ok
             } finally {
                 waitingByRank.remove(idx, taskPath)
                 runningTasks.add(taskPath)
@@ -237,10 +410,18 @@ abstract class RewindIsolatedOrderGateService :
         val failed = event.result is TaskFailureResult
         if (failed && seedLoggedOnFailure.compareAndSet(false, true)) {
             if (parameters.logSeedOnFailure.getOrElse(false)) {
-                val seedVal = activeSpec().seed
-                Logging.getLogger(RewindIsolatedOrderGateService::class.java).lifecycle(
-                    "[rewind] Task order seed: $seedVal (reproduce with -Prewind.taskOrderSeed=$seedVal)"
-                )
+                val spec = activeSpec()
+                val seedVal = spec.seed
+                effectiveOrderedTasks(spec)
+                if (isSeedOrderNotEnforced()) {
+                    Logging.getLogger(RewindIsolatedOrderGateService::class.java).lifecycle(
+                        "[rewind] Task order seed: $seedVal (seed ordering was NOT enforced: no planned tasks available)"
+                    )
+                } else {
+                    Logging.getLogger(RewindIsolatedOrderGateService::class.java).lifecycle(
+                        "[rewind] Task order seed: $seedVal (reproduce with -Prewind.taskOrderSeed=$seedVal)"
+                    )
+                }
             }
         }
         markCompleted(taskPath, outcome, failed)
@@ -254,6 +435,8 @@ abstract class RewindIsolatedOrderGateService :
     }
 
     override fun close() {
+        val spec = activeSpec()
+        effectiveOrderedTasks(spec)
         if (!closed.compareAndSet(false, true)) {
             return
         }
@@ -263,7 +446,6 @@ abstract class RewindIsolatedOrderGateService :
 
         val out = parameters.outputFile.orNull?.asFile ?: return
         out.parentFile?.mkdirs()
-        val spec = activeSpec()
         val lines = ArrayList<String>()
         lines.add("# rewind task order seed=${spec.seed}")
         val swapVal = parameters.swapTaskPair.orNull?.trim()?.takeIf { it.isNotEmpty() }
@@ -276,14 +458,44 @@ abstract class RewindIsolatedOrderGateService :
         if (forceVal != null) {
             lines.add("# rewind forceTaskOrder=$forceVal")
         }
-        lock.withLock {
-            for (taskPath in executedOrder) {
-                val outcome = executedOutcomes[taskPath] ?: "Executed"
-                lines.add("$taskPath\t$outcome")
+        val (enforced, notEnforcedReason, seededOrder, violations, executedSnapshot, outcomesSnapshot) = lock.withLock {
+            Tuple6(
+                orderEnforced && seedOrderNotEnforcedReason == null && orderViolations.isEmpty(),
+                seedOrderNotEnforcedReason,
+                computedSeededOrder.toList(),
+                orderViolations.toList(),
+                executedOrder.toList(),
+                HashMap(executedOutcomes)
+            )
+        }
+        if (seededOrder.isNotEmpty()) {
+            lines.add("# rewind seededTaskOrder=${seededOrder.joinToString(",")}")
+        }
+        if (notEnforcedReason != null) {
+            lines.add("# rewind seedOrderNotEnforced=$notEnforcedReason")
+        }
+        lines.add("# rewind taskOrderEnforced=$enforced")
+        if (violations.isNotEmpty()) {
+            lines.add("# rewind orderViolations=${violations.size}")
+            for (v in violations) {
+                lines.add("# rewind orderViolation=$v")
             }
+        }
+        for (taskPath in executedSnapshot) {
+            val outcome = outcomesSnapshot[taskPath] ?: "Executed"
+            lines.add("$taskPath\t$outcome")
         }
         out.writeText(lines.joinToString("\n", postfix = "\n"))
     }
+
+    private data class Tuple6<A, B, C, D, E, F>(
+        val first: A,
+        val second: B,
+        val third: C,
+        val fourth: D,
+        val fifth: E,
+        val sixth: F
+    )
 
     companion object {
         const val SERVICE_NAME = "rewindIsolatedOrderGate"
@@ -473,15 +685,86 @@ abstract class RewindIsolatedOrderGateService :
         }
 
         /**
-         * Returns the effective task sequence enforced by [spec], deriving a two-element sequence
-         * from [ActiveTaskOrderSpec.swapTaskPair] when [ActiveTaskOrderSpec.orderedTasks] is empty.
+         * Computes a deterministic dependency-respecting topological order over [plannedTasks]
+         * using [computeSeededPriority] as the tie-breaking priority key.
          */
-        fun effectiveOrderedTasks(spec: ActiveTaskOrderSpec): List<String> {
+        fun computeSeededOrder(
+            seed: Long,
+            plannedTasks: Collection<String>,
+            predecessors: Map<String, Set<String>> = emptyMap()
+        ): List<String> {
+            val tasks = plannedTasks.distinct().sorted()
+            if (tasks.isEmpty()) return emptyList()
+            val taskSet = tasks.toHashSet()
+            val priorities = HashMap<String, Long>(tasks.size)
+            for (t in tasks) {
+                priorities[t] = computeSeededPriority(seed, t)
+            }
+            val inDegree = HashMap<String, Int>(tasks.size)
+            val dependents = HashMap<String, MutableList<String>>(tasks.size)
+            val effectivePreds = HashMap<String, MutableSet<String>>(tasks.size)
+            for (t in tasks) {
+                dependents[t] = ArrayList()
+                effectivePreds[t] = LinkedHashSet()
+            }
+            for (t in tasks) {
+                for (pred in predecessors[t].orEmpty()) {
+                    if (pred != t && pred in taskSet && effectivePreds.getValue(t).add(pred)) {
+                        dependents.getValue(pred).add(t)
+                    }
+                }
+            }
+            for (t in tasks) {
+                inDegree[t] = effectivePreds.getValue(t).size
+            }
+            val comparator = Comparator<String> { a, b ->
+                val cmp = java.lang.Long.compareUnsigned(priorities.getValue(a), priorities.getValue(b))
+                if (cmp != 0) cmp else a.compareTo(b)
+            }
+            val ready = java.util.PriorityQueue(comparator)
+            for (t in tasks) {
+                if (inDegree.getValue(t) == 0) {
+                    ready.add(t)
+                }
+            }
+            val ordered = ArrayList<String>(tasks.size)
+            while (ready.isNotEmpty()) {
+                val cur = ready.poll()
+                ordered.add(cur)
+                for (dep in dependents.getValue(cur)) {
+                    val next = inDegree.getValue(dep) - 1
+                    inDegree[dep] = next
+                    if (next == 0) {
+                        ready.add(dep)
+                    }
+                }
+            }
+            if (ordered.size < tasks.size) {
+                val seen = ordered.toHashSet()
+                tasks.filter { it !in seen }.sortedWith(comparator).forEach { ordered.add(it) }
+            }
+            return ordered
+        }
+
+        /**
+         * Returns the effective task sequence enforced by [spec], deriving a two-element sequence
+         * from [ActiveTaskOrderSpec.swapTaskPair] when [ActiveTaskOrderSpec.orderedTasks] is empty,
+         * or a deterministic dependency-respecting seeded order over [plannedTasks] when only a seed
+         * is configured.
+         */
+        fun effectiveOrderedTasks(
+            spec: ActiveTaskOrderSpec,
+            plannedTasks: Collection<String> = emptyList(),
+            predecessors: Map<String, Set<String>> = emptyMap()
+        ): List<String> {
             if (spec.orderedTasks.isNotEmpty()) {
                 return spec.orderedTasks
             }
-            val pair = spec.swapTaskPair ?: return emptyList()
-            return listOf(pair.first, pair.second)
+            val pair = spec.swapTaskPair
+            if (pair != null) {
+                return listOf(pair.first, pair.second)
+            }
+            return computeSeededOrder(spec.seed, plannedTasks, predecessors)
         }
 
         /**
@@ -497,7 +780,11 @@ abstract class RewindIsolatedOrderGateService :
             gateTimeoutMs: Long = DEFAULT_TIMEOUT_MS,
             forceTaskOrder: String? = null,
             swapTaskPair: String? = null,
-            logSeedOnFailure: Boolean = false
+            logSeedOnFailure: Boolean = false,
+            seedConfigured: Boolean = (seed != 0L),
+            strictOrdering: Boolean? = null,
+            plannedTaskPaths: Provider<List<String>>? = null,
+            plannedPredecessorsJson: Provider<String>? = null
         ): Provider<RewindIsolatedOrderGateService> {
             val rootDirFile = if (project.path == ":") {
                 project.layout.projectDirectory.asFile
@@ -516,13 +803,23 @@ abstract class RewindIsolatedOrderGateService :
                 parameters.controlFilePath.set(resolvedControlFile.absolutePath)
                 parameters.outputFile.set(resolvedOutputFile)
                 parameters.defaultSeed.set(seed)
+                parameters.seedConfigured.set(seedConfigured)
                 parameters.gateTimeoutMs.set(gateTimeoutMs)
                 parameters.logSeedOnFailure.set(logSeedOnFailure)
+                if (strictOrdering != null) {
+                    parameters.strictOrdering.set(strictOrdering)
+                }
                 if (!forceTaskOrder.isNullOrBlank()) {
                     parameters.forceTaskOrder.set(forceTaskOrder)
                 }
                 if (!swapTaskPair.isNullOrBlank()) {
                     parameters.swapTaskPair.set(swapTaskPair)
+                }
+                if (plannedTaskPaths != null) {
+                    parameters.plannedTaskPaths.set(plannedTaskPaths)
+                }
+                if (plannedPredecessorsJson != null) {
+                    parameters.plannedPredecessorsJson.set(plannedPredecessorsJson)
                 }
             }
         }
@@ -555,7 +852,20 @@ class RewindIsolatedOrderGateEnterAction(
     private val taskPath: String
 ) : Action<Task> {
     override fun execute(task: Task) {
-        serviceProvider.get().awaitTurn(taskPath)
+        val service = serviceProvider.get()
+        val enforced = service.awaitTurn(taskPath)
+        if (!enforced) {
+            service.recordEnforcementViolation(
+                taskPath,
+                "awaitTurn returned false for $taskPath"
+            )
+            if (service.shouldFailOnOrderViolation()) {
+                throw GradleException(
+                    "[rewind] Strict task ordering could not be enforced before $taskPath: " +
+                        "required predecessors did not complete cleanly."
+                )
+            }
+        }
     }
 }
 

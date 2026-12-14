@@ -252,6 +252,12 @@ pub(crate) fn is_project_dir(root: &Path, dir: &Path) -> bool {
             .any(|script| dir.join(script).is_file())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProjectCopyMode {
+    CleanBuild,
+    PreserveIncrementalState,
+}
+
 pub(crate) fn should_skip_copy_entry(root: &Path, path: &Path, is_dir: bool) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     (is_dir
@@ -263,6 +269,25 @@ pub(crate) fn should_skip_copy_entry(root: &Path, path: &Path, is_dir: bool) -> 
         || name.starts_with(".rewind")
 }
 
+fn should_skip_copy_entry_for_mode(
+    root: &Path,
+    path: &Path,
+    is_dir: bool,
+    mode: ProjectCopyMode,
+) -> bool {
+    match mode {
+        ProjectCopyMode::CleanBuild => should_skip_copy_entry(root, path, is_dir),
+        ProjectCopyMode::PreserveIncrementalState => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.as_ref() == ".git"
+                || name.starts_with(".rewind")
+                || (!is_dir && name.ends_with(".lock"))
+                || (is_dir && matches!(name.as_ref(), "node_modules" | ".venv"))
+                || (name.starts_with("bazel-") && path.parent() == Some(root))
+        }
+    }
+}
+
 /// Recursively copy a project directory for isolated build execution.
 ///
 /// Preserves `.git` for git-aware build plugins while skipping project outputs
@@ -270,6 +295,19 @@ pub(crate) fn should_skip_copy_entry(root: &Path, path: &Path, is_dir: bool) -> 
 /// `.gradle`, and `.rewind*` entries, and preserves file permissions (including the
 /// executable bit on `gradlew`).
 pub fn copy_project_for_build(src: &Path, dst: &Path) -> Result<()> {
+    copy_project_with_mode(src, dst, ProjectCopyMode::CleanBuild)
+}
+
+/// Recursively copy a project directory while preserving `build/`, subproject `build/`,
+/// `target/`, and `.gradle/` incremental compilation state.
+///
+/// Excludes `.git`, `.rewind`, `.rewind-rt`, `node_modules`, `.venv`, root `bazel-*`
+/// entries, symlinks escaping the project root, and transient daemon lock files (`*.lock`).
+pub fn copy_project_preserving_incremental_state(src: &Path, dst: &Path) -> Result<()> {
+    copy_project_with_mode(src, dst, ProjectCopyMode::PreserveIncrementalState)
+}
+
+fn copy_project_with_mode(src: &Path, dst: &Path, mode: ProjectCopyMode) -> Result<()> {
     if !src.is_dir() {
         bail!("project_dir '{}' is not a directory", src.display());
     }
@@ -277,10 +315,16 @@ pub fn copy_project_for_build(src: &Path, dst: &Path) -> Result<()> {
         .with_context(|| format!("failed to create destination '{}'", dst.display()))?;
 
     let root = src.canonicalize()?;
-    copy_dir_filtered(&root, dst, &dst.canonicalize()?, &root)
+    copy_dir_filtered(&root, dst, &dst.canonicalize()?, &root, mode)
 }
 
-fn copy_dir_filtered(src_dir: &Path, dst_dir: &Path, dst_root: &Path, root: &Path) -> Result<()> {
+fn copy_dir_filtered(
+    src_dir: &Path,
+    dst_dir: &Path,
+    dst_root: &Path,
+    root: &Path,
+    mode: ProjectCopyMode,
+) -> Result<()> {
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(src_dir)
         .with_context(|| format!("failed to read directory '{}'", src_dir.display()))?
         .collect::<std::io::Result<Vec<_>>>()
@@ -296,15 +340,31 @@ fn copy_dir_filtered(src_dir: &Path, dst_dir: &Path, dst_root: &Path, root: &Pat
             .file_type()
             .with_context(|| format!("failed to stat '{}'", src_path.display()))?;
 
-        if src_path == dst_root || should_skip_copy_entry(root, &src_path, file_type.is_dir()) {
+        if src_path == dst_root
+            || should_skip_copy_entry_for_mode(root, &src_path, file_type.is_dir(), mode)
+        {
             continue;
         }
         if file_type.is_dir() {
             fs::create_dir_all(&dst_path)
                 .with_context(|| format!("failed to create directory '{}'", dst_path.display()))?;
-            copy_dir_filtered(&src_path, &dst_path, dst_root, root)?;
+            copy_dir_filtered(&src_path, &dst_path, dst_root, root, mode)?;
         } else if file_type.is_symlink() {
-            copy_symlink_entry(&src_path, &dst_path, root)?;
+            match mode {
+                ProjectCopyMode::CleanBuild => {
+                    copy_symlink_entry(&src_path, &dst_path, root, mode)?;
+                }
+                ProjectCopyMode::PreserveIncrementalState => {
+                    // Exclude symlinks that escape the project root or cannot be resolved.
+                    let Ok(resolved) = src_path.canonicalize() else {
+                        continue;
+                    };
+                    if !resolved.starts_with(root) {
+                        continue;
+                    }
+                    copy_symlink_entry(&src_path, &dst_path, root, mode)?;
+                }
+            }
         } else if file_type.is_file() {
             copy_regular_file_preserving_mode(&src_path, &dst_path, &name)?;
         }
@@ -337,13 +397,20 @@ fn copy_regular_file_preserving_mode(src: &Path, dst: &Path, file_name: &str) ->
     Ok(())
 }
 
-fn copy_symlink_entry(src: &Path, dst: &Path, root: &Path) -> Result<()> {
+fn copy_symlink_entry(
+    src: &Path,
+    dst: &Path,
+    root: &Path,
+    mode: ProjectCopyMode,
+) -> Result<()> {
     let resolved = src
         .canonicalize()
         .with_context(|| format!("cannot resolve symlink '{}'", src.display()))?;
     if !resolved.starts_with(root) {
         bail!("symlink '{}' escapes workspace", src.display());
     }
+    #[cfg(unix)]
+    let _ = mode;
     #[cfg(unix)]
     let target = fs::read_link(src)
         .with_context(|| format!("failed to read symlink '{}'", src.display()))?;
@@ -370,7 +437,7 @@ fn copy_symlink_entry(src: &Path, dst: &Path, root: &Path) -> Result<()> {
             if src.starts_with(&resolved) {
                 bail!("recursive directory link '{}'", src.display());
             }
-            copy_dir_filtered(&resolved, dst, dst, root)?;
+            copy_dir_filtered(&resolved, dst, dst, root, mode)?;
         } else if src.is_file() {
             fs::copy(src, dst)?;
         }
@@ -488,6 +555,145 @@ fn normalize_rel_path(raw: &str) -> String {
         .to_string()
 }
 
+fn validate_normal_rel_path(raw: &str, path: &Path) -> Result<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => {
+                if part.is_empty() {
+                    bail!("output path '{}' contains an empty component", raw);
+                }
+                clean.push(part);
+            }
+            Component::CurDir => {
+                if !clean.as_os_str().is_empty() {
+                    bail!(
+                        "output path '{}' must contain only normal relative path components",
+                        raw
+                    );
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "output path '{}' must be relative to project_dir without '..' traversal",
+                    raw
+                );
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        bail!("output path '{}' must not be empty", raw);
+    }
+    Ok(clean)
+}
+
+fn canonicalize_with_nonexistent_tail(path: &Path) -> Result<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut tail = Vec::new();
+    loop {
+        if existing.exists() {
+            let mut out = fs::canonicalize(&existing).with_context(|| {
+                format!("failed to canonicalize path '{}'", existing.display())
+            })?;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return Ok(out);
+        }
+        if fs::symlink_metadata(&existing).is_ok() {
+            bail!(
+                "path '{}' traverses a dangling symlink '{}'",
+                path.display(),
+                existing.display()
+            );
+        }
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            bail!("cannot resolve ancestor for path '{}'", path.display());
+        };
+        tail.push(name);
+        if !existing.pop() {
+            bail!("cannot resolve ancestor for path '{}'", path.display());
+        }
+    }
+}
+
+/// Relativize an explicit `--output-path` against `project_dir`, canonicalizing both
+/// and rejecting paths outside `project_dir` or containing `..` traversal.
+pub fn relativize_output_path(project_dir: &Path, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("output path must not be empty");
+    }
+    let raw_path = Path::new(trimmed);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!(
+            "output path '{}' must not contain '..' traversal",
+            raw
+        );
+    }
+    let canon_project = fs::canonicalize(project_dir).with_context(|| {
+        format!(
+            "failed to canonicalize project_dir '{}'",
+            project_dir.display()
+        )
+    })?;
+
+    if raw_path.is_absolute() {
+        let canon_candidate = canonicalize_with_nonexistent_tail(raw_path)?;
+        let Ok(rel) = canon_candidate.strip_prefix(&canon_project) else {
+            bail!(
+                "output path '{}' is outside project_dir '{}'",
+                raw,
+                project_dir.display()
+            );
+        };
+        let clean = validate_normal_rel_path(raw, rel)?;
+        return Ok(normalize_rel_path(&clean.to_string_lossy()));
+    }
+
+    let normalized_slash = trimmed.replace('\\', "/");
+    let slash_path = Path::new(&normalized_slash);
+    let clean = validate_normal_rel_path(raw, slash_path)?;
+    let canon_joined = canonicalize_with_nonexistent_tail(&canon_project.join(&clean))?;
+    if !canon_joined.starts_with(&canon_project) || canon_joined == canon_project {
+        bail!(
+            "output path '{}' resolves outside project_dir '{}'",
+            raw,
+            project_dir.display()
+        );
+    }
+    Ok(normalize_rel_path(&clean.to_string_lossy()))
+}
+
+/// Relativize all explicit `--output-path` values against `project_dir`.
+pub fn relativize_output_paths(project_dir: &Path, output_paths: &[String]) -> Result<Vec<String>> {
+    output_paths
+        .iter()
+        .map(|p| relativize_output_path(project_dir, p))
+        .collect()
+}
+
+fn resolve_strictly_inside_clone(
+    clone_dir: &Path,
+    canon_clone: &Path,
+    rel: &str,
+) -> Result<PathBuf> {
+    let slash_rel = rel.trim().replace('\\', "/");
+    let clean = validate_normal_rel_path(rel, Path::new(&slash_rel))?;
+    let canon_target = canonicalize_with_nonexistent_tail(&canon_clone.join(&clean))?;
+    if !canon_target.starts_with(canon_clone) || canon_target == canon_clone {
+        bail!(
+            "output path '{}' resolves outside workspace '{}'",
+            rel,
+            clone_dir.display()
+        );
+    }
+    Ok(clone_dir.join(&clean))
+}
+
 fn is_build_output_rel_path(rel: &Path) -> bool {
     let comps: Vec<String> = rel
         .components()
@@ -547,10 +753,20 @@ pub(crate) fn collect_output_paths(
     let mut paths = BTreeSet::new();
     if !explicit.is_empty() {
         for raw in explicit {
-            let norm = normalize_rel_path(raw);
-            if !norm.is_empty() {
-                paths.insert(norm);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("output path must not be empty");
             }
+            let raw_path = Path::new(trimmed);
+            if raw_path.is_absolute() {
+                bail!(
+                    "explicit output path '{}' must be relative to workspace",
+                    raw
+                );
+            }
+            let slash_rel = trimmed.replace('\\', "/");
+            let clean = validate_normal_rel_path(raw, Path::new(&slash_rel))?;
+            paths.insert(normalize_rel_path(&clean.to_string_lossy()));
         }
     } else {
         scan_build_outputs(dir_a, &mut paths)?;
@@ -603,6 +819,8 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
     max_diff_entries: usize,
 ) -> Result<OutputComparisonSummary> {
     let rel_paths = collect_output_paths(dir_a, dir_b, explicit_outputs)?;
+    let canon_a = fs::canonicalize(dir_a).unwrap_or_else(|_| dir_a.to_path_buf());
+    let canon_b = fs::canonicalize(dir_b).unwrap_or_else(|_| dir_b.to_path_buf());
     let max_entries = if max_diff_entries == 0 {
         default_max_diff_entries()
     } else {
@@ -614,8 +832,8 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
     let mut all_identical = true;
 
     for rel in rel_paths {
-        let path_a = dir_a.join(&rel);
-        let path_b = dir_b.join(&rel);
+        let path_a = resolve_strictly_inside_clone(dir_a, &canon_a, &rel)?;
+        let path_b = resolve_strictly_inside_clone(dir_b, &canon_b, &rel)?;
         match (path_a.exists(), path_b.exists()) {
             (true, true) => {
                 let mut report = diff_artifacts(&path_a, &path_b, max_entries)?;
@@ -933,6 +1151,7 @@ where
             cfg.project_dir.display()
         );
     }
+    let explicit_outputs = relativize_output_paths(&cfg.project_dir, &cfg.output_paths)?;
 
     let temp = TempDirGuard::new("verify-cache")?;
     let cache_dir = temp.path().join("local-build-cache");
@@ -1085,7 +1304,7 @@ where
         &dir_b_clean,
         &[&dir_a],
         &[],
-        &cfg.output_paths,
+        &explicit_outputs,
         cfg.max_diff_entries,
     )?;
     let (mismatched, timestamps) = cmp.relocation_counts();
@@ -1398,17 +1617,24 @@ fn report_from_vm_matrix(
 pub fn audit_relocatability(cfg: &AuditRelocatabilityConfig) -> Result<AuditRelocatabilityReport> {
     if cfg.vm_matrix {
         validate_tasks(&cfg.tasks)?;
+        if !cfg.project_dir.is_dir() {
+            bail!(
+                "project_dir '{}' is not a directory",
+                cfg.project_dir.display()
+            );
+        }
+        let explicit_outputs = relativize_output_paths(&cfg.project_dir, &cfg.output_paths)?;
         let matrix = crate::build_snapshot::audit_relocatability_vm_matrix(
             &cfg.project_dir,
             &cfg.tasks,
-            &cfg.output_paths,
+            &explicit_outputs,
             &cfg.gradle_args,
             &[],
             cfg.criu_vm.as_deref(),
             &crate::jdk_toolchain::default_toolchains_root(),
             cfg.max_diff_entries,
         )?;
-        return Ok(report_from_vm_matrix(matrix, cfg.output_paths.is_empty()));
+        return Ok(report_from_vm_matrix(matrix, explicit_outputs.is_empty()));
     }
     audit_relocatability_with_runner(cfg, run_gradlew_command)
 }
@@ -1429,18 +1655,19 @@ where
             cfg.project_dir.display()
         );
     }
+    let explicit_outputs = relativize_output_paths(&cfg.project_dir, &cfg.output_paths)?;
 
     if cfg.vm_matrix {
         let matrix = crate::build_snapshot::audit_relocatability_vm_matrix_with_runner(
             &cfg.project_dir,
             &cfg.tasks,
-            &cfg.output_paths,
+            &explicit_outputs,
             &cfg.gradle_args,
             &[],
             cfg.max_diff_entries,
             |_cell, inv| runner(inv),
         )?;
-        return Ok(report_from_vm_matrix(matrix, cfg.output_paths.is_empty()));
+        return Ok(report_from_vm_matrix(matrix, explicit_outputs.is_empty()));
     }
 
     let temp = TempDirGuard::new("audit-reloc")?;
@@ -1485,20 +1712,20 @@ where
         );
     }
 
-    let cmp = compare_build_outputs(&dir_a, &dir_b, &cfg.output_paths, cfg.max_diff_entries)?;
+    let cmp = compare_build_outputs(&dir_a, &dir_b, &explicit_outputs, cfg.max_diff_entries)?;
     let (mismatched, timestamps) = cmp.relocation_counts();
     let compared_outputs = cmp.diffs.len();
     let differing: Vec<OutputArtifactDiff> =
         cmp.diffs.into_iter().filter(|d| !d.identical).collect();
     let (verdict, verdict_reason, summary) = if compared_outputs == 0 {
-        let searched = if cfg.output_paths.is_empty() {
+        let searched = if explicit_outputs.is_empty() {
             format!(
                 "searched every `build/` directory under '{}' and '{}'",
                 dir_a.display(),
                 dir_b.display()
             )
         } else {
-            format!("--output-path {}", cfg.output_paths.join(", "))
+            format!("--output-path {}", explicit_outputs.join(", "))
         };
         let reason = format!("no build outputs were found to compare ({searched})");
         (
@@ -2314,7 +2541,8 @@ mod tests {
             assert!(copy_symlink_entry(
                 &src.path().join("bad"),
                 &dst.path().join("bad"),
-                src.path()
+                src.path(),
+                ProjectCopyMode::CleanBuild
             )
             .is_err());
             fs::remove_file(src.path().join("bad")).unwrap();
@@ -2905,5 +3133,159 @@ mod tests {
         assert!(reason.contains(":codegen"), "{reason}");
         assert!(report.summary.contains(":codegen"), "{}", report.summary);
         assert!(report.summary.contains("NOT relocatable"), "{}", report.summary);
+    }
+
+    #[test]
+    fn copy_project_preserving_incremental_state_keeps_build_and_gradle_and_excludes_locks_git_rewind() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        create_sample_project(src.path());
+
+        // Add subproject build/, .rewind-rt/, gradle.lockfile, and daemon *.lock files.
+        fs::create_dir_all(src.path().join("sub/build/classes/java/main")).unwrap();
+        fs::write(src.path().join("sub/build.gradle.kts"), "// sub\n").unwrap();
+        fs::write(src.path().join("sub/build/classes/java/main/Sub.class"), b"sub").unwrap();
+        fs::create_dir_all(src.path().join(".rewind-rt/runs")).unwrap();
+        fs::write(src.path().join(".rewind-rt/runs/run.json"), "{}").unwrap();
+        fs::write(src.path().join("gradle.lockfile"), "dep=1\n").unwrap();
+        fs::write(src.path().join(".gradle/8.0/fileHashes.lock"), "locked").unwrap();
+        fs::write(src.path().join(".gradle/8.0/executionHistory.bin"), b"history").unwrap();
+
+        #[cfg(unix)]
+        let outside = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let secret = outside.path().join("secret.txt");
+            fs::write(&secret, "secret").unwrap();
+            symlink(&secret, src.path().join("escape_link")).unwrap();
+            symlink(&secret, src.path().join(".gradle/escape_cache_link")).unwrap();
+            symlink(
+                src.path().join("settings.gradle"),
+                src.path().join("internal_link"),
+            )
+            .unwrap();
+        }
+
+        copy_project_preserving_incremental_state(src.path(), dst.path()).unwrap();
+
+        // Incremental state preserved.
+        assert!(dst.path().join("build/stale/old.jar").is_file());
+        assert!(dst
+            .path()
+            .join("sub/build/classes/java/main/Sub.class")
+            .is_file());
+        assert!(dst.path().join("target/debug/bin").is_file());
+        assert!(dst.path().join(".gradle/8.0/executionHistory.bin").is_file());
+        assert!(dst.path().join("gradle.lockfile").is_file());
+
+        // Excluded entries.
+        assert!(!dst.path().join(".git").exists());
+        assert!(!dst.path().join(".rewind").exists());
+        assert!(!dst.path().join(".rewind-rt").exists());
+        assert!(!dst.path().join(".gradle/8.0/fileHashes.lock").exists());
+        assert!(dst.path().join(".gradle/8.0/lock").is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(fs::symlink_metadata(dst.path().join("escape_link")).is_err());
+            assert!(fs::symlink_metadata(dst.path().join(".gradle/escape_cache_link")).is_err());
+            assert!(dst.path().join("internal_link").exists());
+            let mode = fs::metadata(dst.path().join("gradlew"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o100, 0, "gradlew must remain executable");
+        }
+    }
+
+    #[test]
+    fn verify_build_cache_relativizes_in_project_output_paths_and_rejects_escapes() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("external.jar"), b"identical-external").unwrap();
+
+        // Reject paths outside project_dir and `..` traversal before running any build.
+        for bad in [
+            outside
+                .path()
+                .join("external.jar")
+                .to_string_lossy()
+                .into_owned(),
+            "../outside.jar".to_string(),
+            "build/../../outside.jar".to_string(),
+            ".".to_string(),
+            "".to_string(),
+        ] {
+            let cfg = VerifyCacheConfig {
+                project_dir: proj.path().to_path_buf(),
+                tasks: vec!["jar".to_string()],
+                output_paths: vec![bad.clone()],
+                gradle_args: Vec::new(),
+                max_diff_entries: 16,
+            };
+            let err = verify_build_cache_with_runner(&cfg, |_| {
+                panic!("runner must not execute for invalid output_path '{bad}'")
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("outside")
+                    || err.to_string().contains("traversal")
+                    || err.to_string().contains("empty"),
+                "unexpected error for '{bad}': {err}"
+            );
+        }
+
+        // Absolute in-project output path (not yet present on disk) must be relativized
+        // so dirB and dirB_clean compare their own clones instead of the same file.
+        let abs_out = proj.path().join("build/libs/app.jar");
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["jar".to_string()],
+            output_paths: vec![abs_out.to_string_lossy().into_owned()],
+            gradle_args: Vec::new(),
+            max_diff_entries: 16,
+        };
+        let mut call = 0usize;
+        let jar_from_a = build_test_stored_zip(&[("a.txt", b"from-dir-a", 0, 0, 33)]);
+        let jar_clean_b = build_test_stored_zip(&[("a.txt", b"clean-dir-b-content", 0, 0, 33)]);
+        let report = verify_build_cache_with_runner(&cfg, |inv| {
+            call += 1;
+            let jar = inv.work_dir.join("build/libs/app.jar");
+            fs::create_dir_all(jar.parent().unwrap())?;
+            if call == 1 {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-jar"), &jar_from_a)?;
+                fs::write(&jar, &jar_from_a)?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else if call == 2 {
+                // Restored from dirA cache with different content from clean build.
+                fs::write(&jar, &jar_from_a)?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar FROM-CACHE\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                fs::write(&jar, &jar_clean_b)?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+
+        assert!(!report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotReproducible);
+        assert_eq!(report.compared_outputs, 1);
+        assert_eq!(report.diffs[0].relative_path, "build/libs/app.jar");
     }
 }

@@ -8,7 +8,7 @@
 //! the real JVM executor lives in `rewind-cli`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::bytecode::TestClassInfo;
 use super::{
@@ -940,7 +940,8 @@ struct Hunt<'a> {
     verification_runs: usize,
     candidates: Vec<FlakeCandidate>,
     unconfirmed: Vec<UnconfirmedLead>,
-    seen: BTreeSet<(String, FlakeCategory)>,
+    confirmed_seen: BTreeSet<(String, String, FlakeCategory)>,
+    attempted_leads: BTreeSet<(String, String, FlakeCategory, String, u64)>,
     order_context: BTreeMap<String, Vec<String>>,
 }
 
@@ -1013,6 +1014,21 @@ impl Hunt<'_> {
         }
     }
 
+    fn is_confirmed(&self, module: &str, test_id: &str, category: FlakeCategory) -> bool {
+        self.confirmed_seen
+            .contains(&(module.to_string(), test_id.to_string(), category))
+    }
+
+    fn is_attempted(&self, spec: &ProbeSpec, test_id: &str, category: FlakeCategory) -> bool {
+        self.attempted_leads.contains(&(
+            spec.module.clone(),
+            test_id.to_string(),
+            category,
+            spec.variant.clone(),
+            spec.seed,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn mark_unconfirmed(
         &mut self,
@@ -1024,7 +1040,13 @@ impl Hunt<'_> {
         reason: String,
         category: FlakeCategory,
     ) {
-        self.seen.insert((test_id.to_string(), category));
+        self.attempted_leads.insert((
+            spec.module.clone(),
+            test_id.to_string(),
+            category,
+            spec.variant.clone(),
+            spec.seed,
+        ));
         self.unconfirmed.push(UnconfirmedLead {
             test_id: test_id.to_string(),
             arm: arm_name(arm).to_string(),
@@ -1140,8 +1162,9 @@ impl Hunt<'_> {
             module: Some(fail_spec.module.clone()),
         };
         let decision = evaluate_quarantine_gate(&candidate, &self.evidence);
-        self.seen.insert((test_id.to_string(), category));
         if decision.admitted {
+            self.confirmed_seen
+                .insert((fail_spec.module.clone(), test_id.to_string(), category));
             self.candidates.push(candidate);
             true
         } else {
@@ -1219,7 +1242,9 @@ impl Hunt<'_> {
             }
             if failing.is_empty() {
                 let key = class.clone();
-                if !self.seen.contains(&(key.clone(), category)) {
+                if !self.is_confirmed(&spec.module, &key, category)
+                    && !self.is_attempted(spec, &key, category)
+                {
                     let pass_spec = self.unperturbed(&spec.module, spec.targets.clone());
                     let pass = self
                         .class_index(&class)
@@ -1233,7 +1258,10 @@ impl Hunt<'_> {
         }
         let mut admitted = false;
         for t in failing.into_iter().take(self.cfg.max_tests_per_lead) {
-            if self.seen.contains(&(t.clone(), category)) || self.out_of_time() {
+            if self.is_confirmed(&spec.module, &t, category)
+                || self.is_attempted(spec, &t, category)
+                || self.out_of_time()
+            {
                 continue;
             }
             // Method-level attribution under the same perturbation (same seed first).
@@ -1244,6 +1272,9 @@ impl Hunt<'_> {
                 for s in seeds {
                     let mut ms = spec.with_targets(vec![t.clone()]);
                     ms.seed = s;
+                    if self.is_attempted(&ms, &t, category) {
+                        continue;
+                    }
                     let mo = self.verify_one(&ms);
                     if mo.is_failure() && !mo.is_step_cost_budget_timeout(&ms) {
                         fail_pair = Some((ms, mo));
@@ -1315,7 +1346,7 @@ impl Hunt<'_> {
             } else {
                 FlakeCategory::OrderDependentVictim
             };
-            if self.seen.contains(&(key.clone(), cat)) {
+            if self.is_confirmed(&spec.module, &key, cat) || self.is_attempted(spec, &key, cat) {
                 return false;
             }
             if spec.targets.iter().map(|t| class_of(t)).collect::<BTreeSet<_>>().len() == 1 {
@@ -1348,7 +1379,7 @@ impl Hunt<'_> {
                 FlakeCategory::NonIdempotent,
             ]
             .iter()
-            .any(|c| self.seen.contains(&(v.clone(), *c)))
+            .any(|c| self.is_confirmed(&spec.module, &v, *c) || self.is_attempted(spec, &v, *c))
             {
                 continue;
             }
@@ -1511,7 +1542,8 @@ pub fn run_hunt(
         verification_runs: 0,
         candidates: Vec::new(),
         unconfirmed: Vec::new(),
-        seen: BTreeSet::new(),
+        confirmed_seen: BTreeSet::new(),
+        attempted_leads: BTreeSet::new(),
         order_context: BTreeMap::new(),
     };
     let mut execution = HuntExecution {
@@ -1733,7 +1765,7 @@ pub fn run_hunt(
             specs.truncate(cfg.budget - execution.probe_executions);
         }
         let unit_seeds: Vec<u64> = specs.iter().map(|s| s.seed).collect();
-        let mut lead: Option<(ProbeSpec, ProbeOutcome)> = None;
+        let mut leads: VecDeque<(ProbeSpec, ProbeOutcome)> = VecDeque::new();
         let mut cost = 0.0;
         let mut ran = 0usize;
         let mut sequences: Vec<Vec<String>> = Vec::new();
@@ -1755,11 +1787,11 @@ pub fn run_hunt(
                 if o.is_pass() {
                     sequences.push(o.test_results.iter().map(|r| r.test_id.clone()).collect());
                 }
-                if lead.is_none() && o.is_failure() && !budget_timeout {
-                    lead = Some((s.clone(), o));
+                if o.is_failure() && !budget_timeout {
+                    leads.push_back((s.clone(), o));
                 }
             }
-            if lead.is_some() || hunt.out_of_time() {
+            if !leads.is_empty() || hunt.out_of_time() {
                 break;
             }
         }
@@ -1767,13 +1799,13 @@ pub fn run_hunt(
         // A unit that stopped at a lead resumes with its remaining specs (next in its arm's
         // queue): other variants can expose other tests or categories. Order units are not
         // resumed: their lead is followed up by the pair search in `investigate_order`.
-        if lead.is_some() && arm != ProbeArm::TuscanOrder && ran < remaining_specs {
+        if !leads.is_empty() && arm != ProbeArm::TuscanOrder && ran < remaining_specs {
             let mut rest = unit.clone();
             rest.skip += ran;
             queues.entry(arm).or_default().push(rest);
         }
         if unit.kind == UnitKind::OrderWithin
-            && lead.is_none()
+            && leads.is_empty()
             && sequences.len() >= 2
             && !sequences[0].is_empty()
             && sequences.iter().all(|q| *q == sequences[0])
@@ -1784,22 +1816,24 @@ pub fn run_hunt(
                 reason: "order not varied: every test_order_seed ran the tests in the same order (@FixMethodOrder or a custom runner); only the twice-in-one-JVM and cross-class probes reordered it".to_string(),
             });
         }
-        let found = match lead {
-            Some((s, o)) => {
-                if arm == ProbeArm::TuscanOrder {
-                    hunt.investigate_order(arm, &s, &o)
-                } else {
-                    hunt.investigate_perturbation(arm, &s, &o, &unit_seeds)
-                }
+        let mut found = false;
+        while let Some((s, o)) = leads.pop_front() {
+            if hunt.out_of_time() {
+                break;
             }
-            None => false,
-        };
-        if found {
-            execution
-                .probes
-                .entry(arm_name(arm).to_string())
-                .or_default()
-                .hits += 1;
+            let hit = if arm == ProbeArm::TuscanOrder {
+                hunt.investigate_order(arm, &s, &o)
+            } else {
+                hunt.investigate_perturbation(arm, &s, &o, &unit_seeds)
+            };
+            if hit {
+                found = true;
+                execution
+                    .probes
+                    .entry(arm_name(arm).to_string())
+                    .or_default()
+                    .hits += 1;
+            }
         }
         bandit.record_outcome(arm, found, if ran > 0 { cost / ran as f64 } else { cost });
     }
@@ -1850,6 +1884,7 @@ mod tests {
     struct Fake {
         clock: u64,
         cost: u64,
+        parallelism: usize,
         n: usize,
         methods: BTreeMap<String, Vec<String>>,
         rule: Rule,
@@ -1862,6 +1897,7 @@ mod tests {
             Fake {
                 clock: 0,
                 cost: 100,
+                parallelism: 1,
                 n: 0,
                 methods: classes
                     .iter()
@@ -1871,6 +1907,11 @@ mod tests {
                 seen: BTreeMap::new(),
                 log: Vec::new(),
             }
+        }
+
+        fn with_parallelism(mut self, parallelism: usize) -> Self {
+            self.parallelism = parallelism.max(1);
+            self
         }
 
         fn expand(&self, spec: &ProbeSpec) -> Vec<String> {
@@ -1952,6 +1993,10 @@ mod tests {
 
         fn elapsed_ms(&self) -> u64 {
             self.clock
+        }
+
+        fn parallelism(&self) -> usize {
+            self.parallelism
         }
     }
 
@@ -2275,10 +2320,13 @@ mod tests {
         );
         let r = run_hunt(&classes, &cfg_with(&[ProbeArm::NonDexShuffle]), &mut fake);
         assert!(r.candidates.is_empty());
-        assert_eq!(r.unconfirmed.len(), 1);
-        assert_eq!(r.unconfirmed[0].test_id, "p.Hashy#b");
-        assert!(r.unconfirmed[0].reason.starts_with("not reproducible"), "{}", r.unconfirmed[0].reason);
-        assert!(r.unconfirmed[0].other_run_id.is_some());
+        assert_eq!(r.unconfirmed.len(), 3);
+        for (i, u) in r.unconfirmed.iter().enumerate() {
+            assert_eq!(u.test_id, "p.Hashy#b");
+            assert_eq!(u.variant, format!("collection_shuffle seed={}", 7 + i));
+            assert!(u.reason.starts_with("not reproducible"), "{}", u.reason);
+            assert!(u.other_run_id.is_some());
+        }
         assert_eq!(verdict_of(&r), HuntVerdict::NoFlakesFoundWithinBudget);
         assert_eq!(HuntVerdict::NoFlakesFoundWithinBudget.exit_code(), 0);
     }
@@ -2476,5 +2524,194 @@ mod tests {
             .collect();
         let specs_20 = unit_specs(&unit, &classes_20, &green_20, &cfg);
         assert_eq!(specs_20.len(), 16);
+    }
+
+    #[test]
+    fn uh01_parallel_chunk_retains_and_investigates_all_actionable_leads() {
+        // Chunk size = 4: in the first ClockDeadlineMargin chunk [Midnight, LeapDay, Y2038, Dst],
+        // BOTH Midnight (failing p.Multi#t_midnight) AND Y2038 (failing p.Multi#t_y2038) fail.
+        // Neither may be dropped when `rest.skip += ran` advances past the chunk.
+        let classes = vec![class(
+            "p.Multi",
+            &["t_midnight", "t_y2038"],
+            RiskVector {
+                timers_clocks: 1,
+                ..RiskVector::default()
+            },
+        )];
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|s: &ProbeSpec, order: &[String], _: usize| {
+                let mut failed = Vec::new();
+                if s.perturbations.clock_epoch == Some(ClockEpoch::Midnight)
+                    && order.iter().any(|t| t == "p.Multi#t_midnight")
+                {
+                    failed.push("p.Multi#t_midnight".to_string());
+                }
+                if s.perturbations.clock_epoch == Some(ClockEpoch::Y2038)
+                    && order.iter().any(|t| t == "p.Multi#t_y2038")
+                {
+                    failed.push("p.Multi#t_y2038".to_string());
+                }
+                if failed.is_empty() {
+                    FakeResult::Pass
+                } else {
+                    FakeResult::Fail(failed)
+                }
+            }),
+        )
+        .with_parallelism(4);
+        let cfg = HuntConfig {
+            seeds_per_probe: 4,
+            ..cfg_with(&[ProbeArm::ClockDeadlineMargin])
+        };
+        let r = run_hunt(&classes, &cfg, &mut fake);
+        let ids: BTreeSet<&str> = r.candidates.iter().map(|c| c.test_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            BTreeSet::from(["p.Multi#t_midnight", "p.Multi#t_y2038"]),
+            "{:?}",
+            r.unconfirmed
+        );
+        assert_eq!(r.execution.probes["clock_deadline_margin"].hits, 2);
+    }
+
+    #[test]
+    fn uh01_parallel_tuscan_order_chunk_retains_multiple_victims() {
+        let static_risk = RiskVector {
+            static_writes: 1,
+            static_reads: 1,
+            ..RiskVector::default()
+        };
+        let classes = vec![
+            class("p.A", &["m"], static_risk.clone()),
+            class("p.B", &["m"], static_risk.clone()),
+            class("p.C", &["m"], static_risk.clone()),
+            class("p.D", &["m"], static_risk),
+        ];
+        // A fails when immediately preceded by D (or anywhere after D); C fails after B.
+        // With 4 classes in 1 parallel Tuscan chunk, different rows expose p.A#m and p.C#m.
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|_: &ProbeSpec, order: &[String], _: usize| {
+                let mut seen_d = false;
+                let mut seen_b = false;
+                let mut failed = Vec::new();
+                for t in order {
+                    match t.as_str() {
+                        "p.D#m" => seen_d = true,
+                        "p.A#m" if seen_d => failed.push(t.clone()),
+                        "p.B#m" => seen_b = true,
+                        "p.C#m" if seen_b => failed.push(t.clone()),
+                        _ => {}
+                    }
+                }
+                if failed.is_empty() {
+                    FakeResult::Pass
+                } else {
+                    FakeResult::Fail(failed)
+                }
+            }),
+        )
+        .with_parallelism(4);
+        let r = run_hunt(&classes, &cfg_with(&[ProbeArm::TuscanOrder]), &mut fake);
+        let ids: BTreeSet<&str> = r.candidates.iter().map(|c| c.test_id.as_str()).collect();
+        assert_eq!(ids, BTreeSet::from(["p.A#m", "p.C#m"]), "{:?}", r.unconfirmed);
+    }
+
+    #[test]
+    fn uh02_unconfirmed_lead_does_not_suppress_distinct_seed_variant_or_module() {
+        // 1) Distinct seeds: seed 7 fails non-reproducibly (nth == 0 only); seed 8 fails reproducibly.
+        let classes_seed = vec![class("p.Seeded", &["t"], rng_risk())];
+        let mut fake_seed = Fake::new(
+            &classes_seed,
+            Box::new(|s: &ProbeSpec, order: &[String], nth: usize| {
+                if !s.perturbations.collection_shuffle || !order.iter().any(|t| t == "p.Seeded#t")
+                {
+                    return FakeResult::Pass;
+                }
+                if (s.seed == 7 && nth == 0) || s.seed == 8 {
+                    FakeResult::Fail(vec!["p.Seeded#t".to_string()])
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        )
+        .with_parallelism(3);
+        let r_seed = run_hunt(&classes_seed, &cfg_with(&[ProbeArm::NonDexShuffle]), &mut fake_seed);
+        assert_eq!(r_seed.unconfirmed.len(), 1);
+        assert_eq!(r_seed.candidates.len(), 1, "{:?}", r_seed.unconfirmed);
+        assert_eq!(r_seed.candidates[0].test_id, "p.Seeded#t");
+        assert_eq!(r_seed.candidates[0].seed, Some(8));
+
+        // 2) Distinct perturbation variants in same category (TimezoneDependent):
+        // Pacific/Kiritimati fails non-reproducibly, while Asia/Kolkata fails reproducibly.
+        let classes_var = vec![class(
+            "p.Var",
+            &["t"],
+            RiskVector {
+                timers_clocks: 1,
+                ..RiskVector::default()
+            },
+        )];
+        let mut fake_var = Fake::new(
+            &classes_var,
+            Box::new(|s: &ProbeSpec, order: &[String], nth: usize| {
+                if !order.iter().any(|t| t == "p.Var#t") {
+                    return FakeResult::Pass;
+                }
+                if (s.timezone.as_deref() == Some("Pacific/Kiritimati") && nth == 0)
+                    || s.timezone.as_deref() == Some("Asia/Kolkata")
+                {
+                    FakeResult::Fail(vec!["p.Var#t".to_string()])
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        );
+        let r_var = run_hunt(
+            &classes_var,
+            &cfg_with(&[ProbeArm::ClockDeadlineMargin]),
+            &mut fake_var,
+        );
+        assert_eq!(r_var.unconfirmed.len(), 1);
+        assert_eq!(r_var.candidates.len(), 1, "{:?}", r_var.unconfirmed);
+        assert_eq!(
+            r_var.candidates[0].variant.as_deref(),
+            Some("timezone=Asia/Kolkata")
+        );
+
+        // 3) Distinct modules with the same test_id: m1 unconfirmed (or confirmed) must never
+        // suppress m2's p.Shared#t.
+        let mut m1 = class("p.Shared", &["t"], rng_risk());
+        m1.module = "m1".to_string();
+        let mut m2 = class("p.Shared", &["t"], rng_risk());
+        m2.module = "m2".to_string();
+        let classes_mod = vec![m1, m2];
+        let mut fake_mod = Fake::new(
+            &classes_mod,
+            Box::new(|s: &ProbeSpec, order: &[String], nth: usize| {
+                if !s.perturbations.collection_shuffle || !order.iter().any(|t| t == "p.Shared#t")
+                {
+                    return FakeResult::Pass;
+                }
+                if (s.module == "m1" && nth == 0) || s.module == "m2" {
+                    FakeResult::Fail(vec!["p.Shared#t".to_string()])
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        );
+        let r_mod = run_hunt(
+            &classes_mod,
+            &HuntConfig {
+                seeds_per_probe: 1,
+                ..cfg_with(&[ProbeArm::NonDexShuffle])
+            },
+            &mut fake_mod,
+        );
+        assert_eq!(r_mod.unconfirmed.len(), 1);
+        assert_eq!(r_mod.candidates.len(), 1, "{:?}", r_mod.unconfirmed);
+        assert_eq!(r_mod.candidates[0].module.as_deref(), Some("m2"));
     }
 }

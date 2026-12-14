@@ -288,6 +288,38 @@ pub fn find_single_adjacent_swap(
     Some((idx, a.clone(), b.clone()))
 }
 
+fn normalize_build_excerpt_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("BUILD FAILED in ") {
+        return Some("BUILD FAILED".to_string());
+    }
+    if trimmed.starts_with("BUILD SUCCESSFUL in ") {
+        return Some("BUILD SUCCESSFUL".to_string());
+    }
+    Some(trimmed.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Normalize a failing Gradle error excerpt and compare failure identity across two evaluations.
+/// Both runs must fail (`!passed`) with non-empty normalized excerpts that match.
+pub(crate) fn build_failure_identity_matches(a: &TaskOrderEval, b: &TaskOrderEval) -> bool {
+    if a.passed || b.passed {
+        return false;
+    }
+    let norm = |excerpt: &str| -> String {
+        excerpt
+            .lines()
+            .filter_map(normalize_build_excerpt_line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let na = norm(&a.excerpt);
+    let nb = norm(&b.excerpt);
+    !na.is_empty() && na == nb
+}
+
 /// Bisect a passing vs failing task ordering into the exact critical adjacent pair `(a, b)`
 /// and apply `ddmin` subset reduction over unrelated tasks to confirm the minimal conflict.
 pub fn bisect_task_order_with_eval<F>(
@@ -306,13 +338,13 @@ where
         bail!("max_runs must be >= 1");
     }
 
-    let (norm_pass, norm_fail) = normalize_order_pair(passing_order, failing_order);
-    let (states, swaps) = build_inversion_interpolation(&norm_pass, &norm_fail);
-    let m = swaps.len();
+    let (mut norm_pass, mut norm_fail) = normalize_order_pair(passing_order, failing_order);
+    let (mut states, mut swaps) = build_inversion_interpolation(&norm_pass, &norm_fail);
+    let mut m = swaps.len();
 
     let mut runner = CachedEvaluator::new(eval, max_runs);
 
-    let Some(base_eval) = runner.run(&states[0])? else {
+    let Some(mut base_eval) = runner.run(&states[0])? else {
         return Ok(BisectTasksReport {
             status: "budget_exhausted".to_string(),
             passing_order: norm_pass,
@@ -334,29 +366,12 @@ where
         });
     };
 
-    if !base_eval.passed {
-        return Ok(BisectTasksReport {
-            status: "passing_order_failed".to_string(),
-            passing_order: norm_pass,
-            failing_order: norm_fail,
-            interpolation_steps: m,
-            transition_index: None,
-            minimal_subset: Vec::new(),
-            critical_pass_order: Vec::new(),
-            critical_fail_order: Vec::new(),
-            critical_pair: None,
-            runs_executed: runner.runs_executed,
-            cache_hits: runner.cache_hits,
-            truncated_by_budget: false,
-            failure_excerpt: non_empty_string(&base_eval.excerpt),
-            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
-            diagnosis: "Supposed passing_order failed; cannot bisect a pass-to-fail transition."
-                .to_string(),
-            snapshot_stats: None,
-        });
-    }
-
     if m == 0 {
+        let diagnosis = if base_eval.passed {
+            "Passing and failing task orders have zero inversions.".to_string()
+        } else {
+            "Passing and failing task orders normalized to the identical order; two distinct orders are required to bisect or establish a deterministic build failure.".to_string()
+        };
         return Ok(BisectTasksReport {
             status: "no_conflict".to_string(),
             passing_order: norm_pass,
@@ -370,14 +385,16 @@ where
             runs_executed: runner.runs_executed,
             cache_hits: runner.cache_hits,
             truncated_by_budget: false,
-            failure_excerpt: None,
+            failure_excerpt: (!base_eval.passed)
+                .then(|| non_empty_string(&base_eval.excerpt))
+                .flatten(),
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
-            diagnosis: "Passing and failing task orders have zero inversions.".to_string(),
+            diagnosis,
             snapshot_stats: None,
         });
     }
 
-    let Some(end_eval) = runner.run(&states[m])? else {
+    let Some(mut end_eval) = runner.run(&states[m])? else {
         return Ok(BisectTasksReport {
             status: "budget_exhausted".to_string(),
             passing_order: norm_pass,
@@ -391,14 +408,56 @@ where
             runs_executed: runner.runs_executed,
             cache_hits: runner.cache_hits,
             truncated_by_budget: true,
-            failure_excerpt: None,
+            failure_excerpt: (!base_eval.passed)
+                .then(|| non_empty_string(&base_eval.excerpt))
+                .flatten(),
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
             diagnosis: "Evaluation budget exhausted before failing order could run.".to_string(),
             snapshot_stats: None,
         });
     };
 
-    if is_equivalent_pass(&end_eval, &base_eval) {
+    if !base_eval.passed && end_eval.passed {
+        // The caller supplied the failing order as passing_order and vice versa; flip direction
+        // and bisect the genuine pass-to-fail transition rather than misclassifying as deterministic.
+        std::mem::swap(&mut norm_pass, &mut norm_fail);
+        std::mem::swap(&mut base_eval, &mut end_eval);
+        let rebuilt = build_inversion_interpolation(&norm_pass, &norm_fail);
+        states = rebuilt.0;
+        swaps = rebuilt.1;
+        m = swaps.len();
+    } else if !base_eval.passed && !end_eval.passed {
+        let same_failure = build_failure_identity_matches(&base_eval, &end_eval);
+        let status = if same_failure {
+            "both_orders_failed"
+        } else {
+            "different_failures"
+        };
+        let diagnosis = if same_failure {
+            "Both distinct task orders failed with matching failure identity; build failure may be task-order independent."
+        } else {
+            "Both distinct task orders failed, but with different failure identities; cannot bisect a pass-to-fail transition or conclude a deterministic build failure."
+        };
+        return Ok(BisectTasksReport {
+            status: status.to_string(),
+            passing_order: norm_pass,
+            failing_order: norm_fail,
+            interpolation_steps: m,
+            transition_index: None,
+            minimal_subset: Vec::new(),
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
+            critical_pair: None,
+            runs_executed: runner.runs_executed,
+            cache_hits: runner.cache_hits,
+            truncated_by_budget: false,
+            failure_excerpt: non_empty_string(&base_eval.excerpt)
+                .or_else(|| non_empty_string(&end_eval.excerpt)),
+            lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+            diagnosis: diagnosis.to_string(),
+            snapshot_stats: None,
+        });
+    } else if is_equivalent_pass(&end_eval, &base_eval) {
         return Ok(BisectTasksReport {
             status: "failing_order_passed".to_string(),
             passing_order: norm_pass,
@@ -1019,7 +1078,10 @@ fn has_max_workers_arg(gradle_args: &[String]) -> bool {
         .any(|a| a == "--max-workers" || a.starts_with("--max-workers="))
 }
 
-fn clean_gradle_build_dirs_inner(dir: &Path, removed: &mut usize) -> Result<()> {
+fn clean_gradle_build_dirs_inner(dir: &Path, is_root: bool, removed: &mut usize) -> Result<()> {
+    let can_clean_build_here = is_root
+        || dir.file_name() == Some(OsStr::new("buildSrc"))
+        || is_real_gradle_project_dir(dir);
     let entries = fs::read_dir(dir).with_context(|| {
         format!(
             "failed to read directory '{}' while cleaning build dirs",
@@ -1041,32 +1103,39 @@ fn clean_gradle_build_dirs_inner(dir: &Path, removed: &mut usize) -> Result<()> 
         }
         let name = entry.file_name();
         if name == OsStr::new("build") {
-            let path = entry.path();
-            fs::remove_dir_all(&path)
-                .with_context(|| format!("failed to clean build dir '{}'", path.display()))?;
-            *removed += 1;
+            if can_clean_build_here {
+                let path = entry.path();
+                fs::remove_dir_all(&path)
+                    .with_context(|| format!("failed to clean build dir '{}'", path.display()))?;
+                *removed += 1;
+                continue;
+            }
+            // Non-Gradle directories named `build` are left untouched; descend only if needed.
+            clean_gradle_build_dirs_inner(&entry.path(), false, removed)?;
             continue;
         }
         if matches!(
             name.to_str(),
-            Some(".git" | ".gradle" | ".rewind" | ".rewind-rt" | "node_modules" | "target")
+            Some(".git" | ".gradle" | ".rewind" | ".rewind-rt" | "node_modules" | "target" | "src")
         ) {
             continue;
         }
-        clean_gradle_build_dirs_inner(&entry.path(), removed)?;
+        clean_gradle_build_dirs_inner(&entry.path(), false, removed)?;
     }
     Ok(())
 }
 
-/// Recursively remove `<project_dir>/build`, `buildSrc/build`, and all subproject `**/build`
-/// directories (skipping `.git`, `.gradle`, `.rewind`, `.rewind-rt`, `node_modules`, `target`,
-/// and directory symlinks) so stale outputs from a prior task order can never leak into the next run.
+/// Recursively remove `<project_dir>/build`, `buildSrc/build`, and Gradle subproject `**/build`
+/// directories (only when `<dir>` is root, `buildSrc`, or directly contains a Gradle build/settings
+/// file, and skipping `src`, `.git`, `.gradle`, `.rewind`, `.rewind-rt`, `node_modules`, `target`,
+/// and directory symlinks) so stale outputs from a prior task order cannot leak into the next run
+/// while source packages named `build` are never touched.
 pub(crate) fn clean_all_gradle_build_dirs(project_dir: &Path) -> Result<usize> {
     if !project_dir.is_dir() {
         return Ok(0);
     }
     let mut removed = 0usize;
-    clean_gradle_build_dirs_inner(project_dir, &mut removed)?;
+    clean_gradle_build_dirs_inner(project_dir, true, &mut removed)?;
     Ok(removed)
 }
 
@@ -1104,6 +1173,35 @@ pub fn execute_gradle_with_task_control_options(
         opts,
         &InitScriptLookupRoots::from_env(),
     )
+    .map(|(eval, _)| eval)
+}
+
+/// [`execute_gradle_with_task_control_options`] also returning the effective Configuration Cache
+/// mode (`Some(true)` if CC ran, `Some(false)` if CC was disabled or fell back to `--no-configuration-cache`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_gradle_with_task_control_options_with_cc(
+    project_dir: &Path,
+    gradlew: &Path,
+    tasks: &[String],
+    gradle_args: &[String],
+    output_files: &[String],
+    explicit_order: Option<&[String]>,
+    task_order_seed: Option<u64>,
+    swap_pair: Option<(&str, &str)>,
+    opts: TaskControlOptions,
+) -> Result<(TaskOrderEval, Option<bool>)> {
+    execute_gradle_with_task_control_roots(
+        project_dir,
+        gradlew,
+        tasks,
+        gradle_args,
+        output_files,
+        explicit_order,
+        task_order_seed,
+        swap_pair,
+        opts,
+        &InitScriptLookupRoots::from_env(),
+    )
 }
 
 /// [`execute_gradle_with_task_control_options`] with explicit init-script lookup roots.
@@ -1119,7 +1217,7 @@ fn execute_gradle_with_task_control_roots(
     swap_pair: Option<(&str, &str)>,
     opts: TaskControlOptions,
     roots: &InitScriptLookupRoots,
-) -> Result<TaskOrderEval> {
+) -> Result<(TaskOrderEval, Option<bool>)> {
     // Same plugin provisioning as check-build: a real Gradle project that does not apply
     // dev.rewind.jvm gets the rewind init script, or -Prewind.taskOrder would be ignored.
     let injected_init = auto_rewind_init_script_with(project_dir, gradle_args, roots);
@@ -1141,6 +1239,7 @@ fn execute_gradle_with_task_control_roots(
     let is_real_gradle_project = is_real_gradle_project_dir(project_dir);
     let has_no_cc_flag = gradle_args.iter().any(|a| a == "--no-configuration-cache");
     let use_cc_mode = !has_no_cc_flag
+        && opts.configuration_cache != Some(false)
         && explicit_non_empty.is_some()
         && swap_pair.is_none()
         && (opts.configuration_cache == Some(true)
@@ -1229,16 +1328,19 @@ fn execute_gradle_with_task_control_roots(
         })
     };
 
-    let mut output = run_once(use_cc_mode, use_no_daemon, false)?;
+    let force_no_cc_initial = opts.configuration_cache == Some(false);
+    let mut effective_cc_mode = use_cc_mode;
+    let mut output = run_once(use_cc_mode, use_no_daemon, force_no_cc_initial)?;
     if !output.status.success()
         && !use_no_daemon
         && looks_like_daemon_crash(&output.stdout, &output.stderr)
     {
-        output = run_once(use_cc_mode, true, false)?;
+        output = run_once(use_cc_mode, true, force_no_cc_initial)?;
     } else if !output.status.success()
         && use_cc_mode
         && looks_like_config_cache_incompatibility(&output.stdout, &output.stderr)
     {
+        effective_cc_mode = false;
         output = run_once(false, use_no_daemon, true)?;
     }
 
@@ -1253,11 +1355,14 @@ fn execute_gradle_with_task_control_roots(
         String::new()
     };
 
-    Ok(TaskOrderEval {
-        passed,
-        output_hashes,
-        excerpt,
-    })
+    Ok((
+        TaskOrderEval {
+            passed,
+            output_hashes,
+            excerpt,
+        },
+        Some(effective_cc_mode),
+    ))
 }
 
 /// `build/reports/rewind/task-order.txt`, written by the rewind plugin for every ordered run.
@@ -1274,11 +1379,16 @@ pub struct OrderNotEnforced {
 
 impl std::fmt::Display for OrderNotEnforced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let executed_display = if self.executed.is_empty() {
+            "<none>".to_string()
+        } else {
+            self.executed.join(" ")
+        };
         write!(
             f,
             "order_not_enforced: requested task order {} but Gradle executed {} (build/reports/rewind/task-order.txt; build {}). The result says nothing about the requested order, so it is inconclusive. Re-run with `--gradle-arg=--no-configuration-cache` or check the rewind plugin's order gate.",
             self.requested.join(" "),
-            self.executed.join(" "),
+            executed_display,
             if self.passed { "passed" } else { "failed" }
         )
     }
@@ -1307,8 +1417,11 @@ impl std::fmt::Display for OrderNotVerified {
 
 impl std::error::Error for OrderNotVerified {}
 
-/// Compare the executed order (`task-order.txt`) with `requested`, both restricted to the
-/// requested tasks that actually ran (a failed build stops early).
+/// Compare the executed order (`task-order.txt`) with `requested`:
+/// - For a passing build (`passed == true`), require ALL requested tasks to appear in
+///   `executed_tasks` in the exact requested order (reject empty/partial logs).
+/// - For a failing build (`passed == false`), require a non-empty valid prefix of the requested
+///   order matching up to the failure point (reject empty/header-only logs and skipped tasks).
 fn verify_executed_task_order(project_dir: &Path, requested: &[String], passed: bool) -> Result<()> {
     let Ok(raw) = fs::read_to_string(project_dir.join(TASK_ORDER_REPORT_REL)) else {
         return Err(OrderNotVerified {
@@ -1322,12 +1435,14 @@ fn verify_executed_task_order(project_dir: &Path, requested: &[String], passed: 
         .into_iter()
         .filter(|t| requested_set.contains(t.as_str()))
         .collect();
-    let executed_set: BTreeSet<&str> = executed.iter().map(String::as_str).collect();
-    let expected: Vec<&String> = requested
-        .iter()
-        .filter(|t| executed_set.contains(t.as_str()))
-        .collect();
-    if executed.iter().eq(expected.iter().copied()) {
+    let valid = if requested.is_empty() {
+        true
+    } else if passed {
+        executed == requested
+    } else {
+        !executed.is_empty() && requested.starts_with(&executed)
+    };
+    if valid {
         Ok(())
     } else {
         Err(OrderNotEnforced {
@@ -1381,6 +1496,26 @@ pub fn execute_gradle_task_order(
         Some(order),
         None,
         None,
+    )
+}
+
+/// [`execute_gradle_task_order`] also returning the effective Configuration Cache mode.
+pub(crate) fn execute_gradle_task_order_with_cc(
+    project_dir: &Path,
+    gradlew: &Path,
+    cfg: &BisectTasksConfig,
+    order: &[String],
+) -> Result<(TaskOrderEval, Option<bool>)> {
+    execute_gradle_with_task_control_options_with_cc(
+        project_dir,
+        gradlew,
+        &cfg.tasks,
+        &cfg.gradle_args,
+        &cfg.output_files,
+        Some(order),
+        None,
+        None,
+        TaskControlOptions::default(),
     )
 }
 
@@ -2858,9 +2993,10 @@ exit 0
             configuration_cache: Some(false),
             ..Default::default()
         };
+        // `execute_gradle_with_task_control_roots` returns the eval plus effective CC mode.
         let run = |gradle_args: &[String]| -> Vec<String> {
             let _ = fs::remove_file(proj.join("args.log"));
-            let eval = execute_gradle_with_task_control_roots(
+            let (eval, _) = execute_gradle_with_task_control_roots(
                 &proj, &gradlew, &order, gradle_args, &[], Some(&order), None, None, opts, &roots,
             )
             .unwrap();
@@ -2906,9 +3042,17 @@ exit 0
         assert_eq!(not_enforced.executed, s(&[":b", ":a"]));
         assert!(err.to_string().starts_with("order_not_enforced:"), "{err}");
         assert!(err.to_string().contains(":a :b") && err.to_string().contains(":b :a"));
-        // A run that stopped after the first requested task (e.g. it failed there) is still in order.
+        // Partial log on a passing build must be rejected as OrderNotEnforced (RT-07).
         fs::write(proj.join("forced-order"), ":a").unwrap();
-        assert!(run(&[]).contains(&"-Prewind.taskOrder=:a,:b".to_string()));
+        let err = run_err();
+        let partial_pass = err.downcast_ref::<OrderNotEnforced>().expect("partial pass rejected");
+        assert!(partial_pass.passed);
+        assert_eq!(partial_pass.executed, s(&[":a"]));
+        // Empty / header-only log on a passing build must also be rejected (RT-07).
+        fs::write(proj.join("forced-order"), "").unwrap();
+        let err = run_err();
+        let empty_pass = err.downcast_ref::<OrderNotEnforced>().expect("empty pass rejected");
+        assert!(empty_pass.executed.is_empty());
         fs::remove_file(proj.join("forced-order")).unwrap();
 
         // No task-order.txt on a real Gradle project: not verified.
@@ -2925,6 +3069,62 @@ exit 0
     }
 
     #[test]
+    fn verify_executed_task_order_enforces_passed_vs_failed_prefix_rules() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        fs::create_dir_all(proj.join("build/reports/rewind")).unwrap();
+        let report_path = proj.join("build/reports/rewind/task-order.txt");
+        let requested = s(&[":a", ":b", ":c"]);
+
+        // Passing build requires ALL requested tasks in order.
+        fs::write(&report_path, ":a\tSUCCESS\n:b\tSUCCESS\n:c\tSUCCESS\n").unwrap();
+        verify_executed_task_order(proj, &requested, true).unwrap();
+
+        // Partial log on passing build -> rejected.
+        fs::write(&report_path, ":a\tSUCCESS\n:b\tSUCCESS\n").unwrap();
+        assert!(verify_executed_task_order(proj, &requested, true)
+            .unwrap_err()
+            .downcast_ref::<OrderNotEnforced>()
+            .is_some());
+
+        // Header-only or empty log on passing AND failing build -> rejected.
+        fs::write(&report_path, "# rewind task order seed=1\n\n").unwrap();
+        assert!(verify_executed_task_order(proj, &requested, true)
+            .unwrap_err()
+            .downcast_ref::<OrderNotEnforced>()
+            .is_some());
+        assert!(verify_executed_task_order(proj, &requested, false)
+            .unwrap_err()
+            .downcast_ref::<OrderNotEnforced>()
+            .is_some());
+
+        // Failing build accepts non-empty valid prefix up to failure point.
+        fs::write(&report_path, "# rewind task order seed=1\n:a\tSUCCESS\n:b\tFAILED\n").unwrap();
+        verify_executed_task_order(proj, &requested, false).unwrap();
+        fs::write(&report_path, ":a\tFAILED\n").unwrap();
+        verify_executed_task_order(proj, &requested, false).unwrap();
+
+        // Failing build rejects non-prefix (skipped :a, or skipped :b, or wrong order).
+        fs::write(&report_path, ":b\tFAILED\n").unwrap();
+        assert!(verify_executed_task_order(proj, &requested, false)
+            .unwrap_err()
+            .downcast_ref::<OrderNotEnforced>()
+            .is_some());
+        fs::write(&report_path, ":a\tSUCCESS\n:c\tFAILED\n").unwrap();
+        assert!(verify_executed_task_order(proj, &requested, false)
+            .unwrap_err()
+            .downcast_ref::<OrderNotEnforced>()
+            .is_some());
+        fs::write(&report_path, ":b\tSUCCESS\n:a\tFAILED\n").unwrap();
+        assert!(verify_executed_task_order(proj, &requested, false)
+            .unwrap_err()
+            .downcast_ref::<OrderNotEnforced>()
+            .is_some());
+    }
+
+    #[test]
     fn clean_all_gradle_build_dirs_removes_root_buildsrc_and_subproject_builds_only() {
         use tempfile::tempdir;
 
@@ -2937,9 +3137,27 @@ exit 0
         fs::create_dir_all(proj.join("buildSrc/src/main/kotlin")).unwrap();
         fs::write(proj.join("buildSrc/src/main/kotlin/Plugin.kt"), "class P").unwrap();
         fs::create_dir_all(proj.join("sub-a/build")).unwrap();
+        fs::write(proj.join("sub-a/build.gradle.kts"), "// sub-a").unwrap();
         fs::write(proj.join("sub-a/build/gen.txt"), "stale").unwrap();
         fs::create_dir_all(proj.join("nested/sub-b/build/classes")).unwrap();
+        fs::write(proj.join("nested/sub-b/build.gradle"), "// sub-b").unwrap();
         fs::write(proj.join("nested/sub-b/build/classes/App.class"), "stale").unwrap();
+
+        // Source packages named `build` and non-Gradle directories named `build` must NEVER be deleted.
+        fs::create_dir_all(proj.join("src/main/java/com/example/build")).unwrap();
+        fs::write(
+            proj.join("src/main/java/com/example/build/BuildConfig.java"),
+            "package com.example.build; public class BuildConfig {}",
+        )
+        .unwrap();
+        fs::create_dir_all(proj.join("sub-a/src/main/java/com/example/build")).unwrap();
+        fs::write(
+            proj.join("sub-a/src/main/java/com/example/build/BuildConfig.java"),
+            "package com.example.build; public class BuildConfig {}",
+        )
+        .unwrap();
+        fs::create_dir_all(proj.join("fixtures/non_gradle/build")).unwrap();
+        fs::write(proj.join("fixtures/non_gradle/build/keep.txt"), "keep-non-gradle").unwrap();
 
         // Protected directories and source trees must never be touched.
         fs::create_dir_all(proj.join(".gradle/build")).unwrap();
@@ -2980,6 +3198,9 @@ exit 0
         assert!(!proj.join("nested/sub-b/build").exists());
 
         assert!(proj.join("buildSrc/src/main/kotlin/Plugin.kt").is_file());
+        assert!(proj.join("src/main/java/com/example/build/BuildConfig.java").is_file());
+        assert!(proj.join("sub-a/src/main/java/com/example/build/BuildConfig.java").is_file());
+        assert!(proj.join("fixtures/non_gradle/build/keep.txt").is_file());
         assert!(proj.join(".gradle/build/cache.bin").is_file());
         assert!(proj.join(".git/build/ref").is_file());
         assert!(proj.join(".rewind/build/order.bin").is_file());
@@ -3018,8 +3239,10 @@ exit 0
         fs::create_dir_all(proj.join("buildSrc/build")).unwrap();
         fs::write(proj.join("buildSrc/build/stale.jar"), "buildsrc-stale").unwrap();
         fs::create_dir_all(proj.join("sub-a/build")).unwrap();
+        fs::write(proj.join("sub-a/build.gradle.kts"), "// sub-a").unwrap();
         fs::write(proj.join("sub-a/build/stale.txt"), "sub-a-stale").unwrap();
         fs::create_dir_all(proj.join("nested/sub-b/build")).unwrap();
+        fs::write(proj.join("nested/sub-b/build.gradle.kts"), "// sub-b").unwrap();
         fs::write(proj.join("nested/sub-b/build/stale.txt"), "sub-b-stale").unwrap();
 
         let script = r#"#!/usr/bin/env bash
@@ -3089,5 +3312,80 @@ exit 0
                 "expected --configuration-cache in CC mode: {line}"
             );
         }
+    }
+
+    #[test]
+    fn bisect_task_order_reverses_when_passing_fails_and_failing_passes() {
+        let supposed_pass = s(&[":b", ":a", ":c"]);
+        let supposed_fail = s(&[":c", ":a", ":b"]);
+        let mut evaluated = Vec::new();
+
+        let report = bisect_task_order_with_eval(&supposed_pass, &supposed_fail, 20, |order| {
+            evaluated.push(order.to_vec());
+            let a_idx = order.iter().position(|t| t == ":a");
+            let b_idx = order.iter().position(|t| t == ":b");
+            let passed = matches!((a_idx, b_idx), (Some(ai), Some(bi)) if ai < bi)
+                || a_idx.is_none()
+                || b_idx.is_none();
+            Ok(TaskOrderEval {
+                passed,
+                output_hashes: BTreeMap::new(),
+                excerpt: if passed {
+                    String::new()
+                } else {
+                    "Execution failed for task ':b'".to_string()
+                },
+            })
+        })
+        .unwrap();
+
+        assert!(
+            evaluated.contains(&supposed_pass) && evaluated.contains(&supposed_fail),
+            "both passing_order and failing_order must be evaluated before classifying: {evaluated:?}"
+        );
+        assert_eq!(report.status, "found_critical_pair");
+        let pair = report.critical_pair.expect("expected swapped critical pair");
+        assert_eq!(pair.producer_before_in_pass, ":a");
+        assert_eq!(pair.consumer_after_in_pass, ":b");
+        assert_eq!(report.critical_pass_order, s(&[":a", ":b"]));
+        assert_eq!(report.critical_fail_order, s(&[":b", ":a"]));
+    }
+
+    #[test]
+    fn bisect_task_order_distinguishes_matching_vs_different_failures_when_both_fail() {
+        let ord1 = s(&[":a", ":b"]);
+        let ord2 = s(&[":b", ":a"]);
+
+        let different = bisect_task_order_with_eval(&ord1, &ord2, 10, |order| {
+            let first = order.first().map(String::as_str).unwrap_or("");
+            Ok(TaskOrderEval {
+                passed: false,
+                output_hashes: BTreeMap::new(),
+                excerpt: format!("Execution failed for task '{first}'"),
+            })
+        })
+        .unwrap();
+        assert_eq!(different.status, "different_failures");
+
+        let identical_orders = bisect_task_order_with_eval(&ord1, &ord1, 10, |_| {
+            Ok(TaskOrderEval {
+                passed: false,
+                output_hashes: BTreeMap::new(),
+                excerpt: "Execution failed for task ':a'".to_string(),
+            })
+        })
+        .unwrap();
+        assert_eq!(identical_orders.status, "no_conflict");
+
+        let same_failure = bisect_task_order_with_eval(&ord1, &ord2, 10, |order| {
+            let tag = if order[0] == ":a" { "1s" } else { "4s" };
+            Ok(TaskOrderEval {
+                passed: false,
+                output_hashes: BTreeMap::new(),
+                excerpt: format!("Execution failed for task ':compileJava'\nBUILD FAILED in {tag}"),
+            })
+        })
+        .unwrap();
+        assert_eq!(same_failure.status, "both_orders_failed");
     }
 }

@@ -792,7 +792,7 @@ pub fn handle_repro(args: &ReproArgs) -> Result<i32> {
         }
         // F-TRUST-05: replayed through the local Bazel, never through the JVM pipeline.
         v2::PreparedCapsule::BazelReplay(cap) => {
-            return bazel::run_bazel_replay(args, &capsule_path, &cap);
+            return bazel::run_bazel_replay(args, &capsule_path, &cap, expected_sig);
         }
         v2::PreparedCapsule::PythonReplay(plan) => {
             return v2::run_python_v2_repro(args, &capsule_path, &plan, expected_sig);

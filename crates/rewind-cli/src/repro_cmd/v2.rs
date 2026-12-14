@@ -1051,6 +1051,141 @@ impl Drop for TempDirCleanup {
     }
 }
 
+fn find_py_ext_end(s: &str) -> Option<usize> {
+    let mut search_from = 0;
+    while let Some(rel) = s[search_from..].find(".py") {
+        let end = search_from + rel + 3;
+        let next_ch = s[end..].chars().next();
+        if next_ch.is_none_or(|c| matches!(c, ':' | ',' | '"' | '\'' | ')' | ' ' | '\t')) {
+            return Some(end);
+        }
+        search_from = end;
+    }
+    None
+}
+
+fn extract_python_frame_parts(s: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
+    let py_end = find_py_ext_end(s)?;
+    let before_ext = &s[..py_end];
+    let file_basename = before_ext
+        .rsplit(['/', '\\', '"', '\'', ' ', '\t'])
+        .next()
+        .filter(|b| b.ends_with(".py") && b.len() > 3)?;
+    let rest = s[py_end..].trim();
+    if rest.is_empty() {
+        return Some((file_basename, None, None));
+    }
+
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        let mut parts = after_colon.splitn(2, ':');
+        let first = parts.next().unwrap_or_default().trim();
+        let second = parts.next().map(str::trim).filter(|v| !v.is_empty());
+        if !first.is_empty() && first.chars().all(|c| c.is_ascii_digit()) {
+            return Some((file_basename, Some(first), second));
+        }
+        return Some((file_basename, None, (!first.is_empty()).then_some(first)));
+    }
+
+    if let Some(line_pos) = rest.find("line ") {
+        let after_line = rest[line_pos + 5..].trim_start();
+        let digits_len = after_line
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let line = (digits_len > 0).then_some(&after_line[..digits_len]);
+        let func = after_line[digits_len..]
+            .find(" in ")
+            .map(|in_pos| after_line[digits_len + in_pos + 4..].trim())
+            .filter(|f| !f.is_empty());
+        return Some((file_basename, line, func));
+    }
+
+    let mut tokens = rest.split_whitespace();
+    let first = tokens.next();
+    let second = tokens.next();
+    match first {
+        Some(tok) if tok.chars().all(|c| c.is_ascii_digit()) => {
+            Some((file_basename, Some(tok), second))
+        }
+        Some(tok) => Some((file_basename, None, Some(tok))),
+        None => Some((file_basename, None, None)),
+    }
+}
+
+fn contains_py_line_number(haystack: &str, line: &str) -> bool {
+    if line.is_empty() {
+        return true;
+    }
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(line) {
+        let start = offset + rel;
+        let end = start + line.len();
+        let prev_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| matches!(c, ':' | ' ' | '\t' | '\n'));
+        let next_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn contains_py_func_name(haystack: &str, func: &str) -> bool {
+    if func.is_empty() {
+        return true;
+    }
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(func) {
+        let start = offset + rel;
+        let end = start + func.len();
+        let prev_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident(c) && c != '/');
+        let rest = &haystack[end..];
+        let next_ok = rest
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident(c))
+            && !rest.starts_with(".py");
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn stack_needle_matches_text(needle: &str, haystack: &str) -> bool {
+    if haystack.contains(needle) {
+        return true;
+    }
+    let needle_slash = needle.replace('\\', "/");
+    let haystack_slash = haystack.replace('\\', "/");
+    if haystack_slash.contains(&needle_slash) {
+        return true;
+    }
+    let needle_space = needle_slash.replace(':', " ");
+    let haystack_space = haystack_slash.replace(':', " ");
+    if haystack_space.contains(&needle_space) {
+        return true;
+    }
+    if let Some((file_base, line_opt, func_opt)) = extract_python_frame_parts(&needle_slash) {
+        let file_ok = haystack_slash.contains(file_base);
+        let func_ok = func_opt.is_none_or(|f| contains_py_func_name(&haystack_slash, f));
+        let line_ok = line_opt.is_none_or(|l| contains_py_line_number(&haystack_slash, l));
+        return file_ok && func_ok && line_ok;
+    }
+    false
+}
+
 fn matches_expected_signature_text(sig: &ExpectedSignature, text: &str) -> bool {
     if sig.is_empty() {
         return false;
@@ -1068,7 +1203,7 @@ fn matches_expected_signature_text(sig: &ExpectedSignature, text: &str) -> bool 
     }
     for item in &sig.stack_contains {
         let needle = item.trim().to_ascii_lowercase();
-        if !needle.is_empty() && !lower.contains(&needle) {
+        if !needle.is_empty() && !stack_needle_matches_text(&needle, &lower) {
             return false;
         }
     }
@@ -1101,38 +1236,491 @@ fn matches_expected_signature_text(sig: &ExpectedSignature, text: &str) -> bool 
     true
 }
 
-fn extract_pytest_failure(target: &str, stdout: &str, stderr: &str) -> UninstrumentedTestFailure {
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct PyJunitTestCase {
+    classname: String,
+    name: String,
+    skipped: bool,
+    exc_type: Option<String>,
+    message: Option<String>,
+    body: Option<String>,
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[1..semi];
+            let decoded = match entity {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &rest[amp + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_xml_text_with_cdata(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find("<![CDATA[") {
+        out.push_str(&unescape_xml_entities(&rest[..start]));
+        let after = &rest[start + 9..];
+        if let Some(end) = after.find("]]>") {
+            out.push_str(&after[..end]);
+            rest = &after[end + 3..];
+        } else {
+            out.push_str(after);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(&unescape_xml_entities(rest));
+    out
+}
+
+fn find_xml_tag_close(xml: &str, lt: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = lt + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_xml_attributes(attr_str: &str) -> BTreeMap<String, String> {
+    let mut attrs = BTreeMap::new();
+    let bytes = attr_str.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = &attr_str[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let q = bytes[i];
+        if q != b'"' && q != b'\'' {
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != q {
+            i += 1;
+        }
+        let val = unescape_xml_entities(&attr_str[val_start..i]);
+        if !name.is_empty() {
+            attrs.insert(name.to_string(), val);
+        }
+        if i < bytes.len() {
+            i += 1;
+        }
+    }
+    attrs
+}
+
+fn find_closing_xml_tag(xml: &str, start: usize, tag_name: &str) -> Option<(usize, usize)> {
+    let mut pos = start;
+    let needle = format!("</{tag_name}");
+    while pos < xml.len() {
+        if xml[pos..].starts_with("<![CDATA[") {
+            if let Some(end) = xml[pos + 9..].find("]]>") {
+                pos = pos + 9 + end + 3;
+                continue;
+            }
+            return None;
+        }
+        if let Some(rel) = xml[pos..].find(&needle) {
+            let abs = pos + rel;
+            let after = &xml[abs + needle.len()..];
+            if let Some(gt_rel) = after.find('>') {
+                if after[..gt_rel].trim().is_empty() {
+                    return Some((abs, abs + needle.len() + gt_rel + 1));
+                }
+            }
+            pos = abs + needle.len();
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_py_junit_xml_cases(xml: &str) -> Vec<PyJunitTestCase> {
+    let mut cases = Vec::new();
+    let mut current_tc: Option<PyJunitTestCase> = None;
+    let mut pos = 0;
+
+    while pos < xml.len() {
+        let Some(rel_lt) = xml[pos..].find('<') else {
+            break;
+        };
+        let lt = pos + rel_lt;
+        if xml[lt..].starts_with("<![CDATA[") {
+            if let Some(end) = xml[lt + 9..].find("]]>") {
+                pos = lt + 9 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if xml[lt..].starts_with("<!--") {
+            if let Some(end) = xml[lt + 4..].find("-->") {
+                pos = lt + 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if xml[lt..].starts_with("<?") {
+            if let Some(end) = xml[lt + 2..].find("?>") {
+                pos = lt + 2 + end + 2;
+                continue;
+            }
+            break;
+        }
+        let Some(gt) = find_xml_tag_close(xml, lt) else {
+            break;
+        };
+        let tag_inner = xml[lt + 1..gt].trim();
+        pos = gt + 1;
+        if tag_inner.is_empty() {
+            continue;
+        }
+        if let Some(closing_name) = tag_inner.strip_prefix('/') {
+            if closing_name.trim() == "testcase" {
+                if let Some(tc) = current_tc.take() {
+                    cases.push(tc);
+                }
+            }
+            continue;
+        }
+
+        let self_closing = tag_inner.ends_with('/');
+        let clean = tag_inner.strip_suffix('/').unwrap_or(tag_inner).trim();
+        let (tag_name, attr_part) = match clean.find(|c: char| c.is_ascii_whitespace()) {
+            Some(ws) => (&clean[..ws], &clean[ws..]),
+            None => (clean, ""),
+        };
+
+        match tag_name {
+            "testcase" => {
+                let attrs = parse_xml_attributes(attr_part);
+                let tc = PyJunitTestCase {
+                    classname: attrs.get("classname").cloned().unwrap_or_default(),
+                    name: attrs.get("name").cloned().unwrap_or_default(),
+                    skipped: false,
+                    exc_type: None,
+                    message: None,
+                    body: None,
+                };
+                if self_closing {
+                    cases.push(tc);
+                } else {
+                    current_tc = Some(tc);
+                }
+            }
+            "skipped" => {
+                if let Some(ref mut tc) = current_tc {
+                    tc.skipped = true;
+                }
+                if !self_closing {
+                    if let Some((_, end_close)) = find_closing_xml_tag(xml, pos, "skipped") {
+                        pos = end_close;
+                    }
+                }
+            }
+            "failure" | "error" => {
+                let attrs = parse_xml_attributes(attr_part);
+                let exc_type = attrs
+                    .get("type")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let message = attrs
+                    .get("message")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let body = if self_closing {
+                    None
+                } else if let Some((close_start, close_end)) =
+                    find_closing_xml_tag(xml, pos, tag_name)
+                {
+                    let raw_body = &xml[pos..close_start];
+                    pos = close_end;
+                    let decoded = decode_xml_text_with_cdata(raw_body);
+                    (!decoded.trim().is_empty()).then_some(decoded)
+                } else {
+                    None
+                };
+                if let Some(ref mut tc) = current_tc {
+                    if tc.exc_type.is_none() && tc.message.is_none() && tc.body.is_none() {
+                        tc.exc_type = exc_type;
+                        tc.message = message;
+                        tc.body = body;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(tc) = current_tc.take() {
+        cases.push(tc);
+    }
+    cases
+}
+
+fn normalize_py_nodeid(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    s
+}
+
+fn pytest_nodeid_matches_target(candidate: &str, target: &str) -> bool {
+    let cand = normalize_py_nodeid(candidate);
+    let tgt = normalize_py_nodeid(target);
+    if cand.is_empty() || tgt.is_empty() {
+        return false;
+    }
+    if cand == tgt {
+        return true;
+    }
+    if !tgt.contains('[') {
+        if let Some((base, _)) = cand.split_once('[') {
+            return base == tgt;
+        }
+    }
+    false
+}
+
+fn junit_target_matches_case(classname: &str, name: &str, target: &str) -> Option<String> {
+    let norm = normalize_py_nodeid(target);
+    let parts = rewindpy_cli::project::split_nodeid_outside_brackets(&norm);
+    let file_part = parts.first()?.trim();
+    if file_part.is_empty() {
+        return None;
+    }
+    let mod_base = file_part
+        .strip_suffix("/__init__.py")
+        .or_else(|| file_part.strip_suffix(".py"))
+        .unwrap_or(file_part);
+    let mod_dot = mod_base.replace('/', ".");
+
+    if parts.len() == 1 {
+        if classname == mod_dot
+            || classname.starts_with(&format!("{mod_dot}."))
+            || classname.ends_with(&format!(".{mod_dot}"))
+        {
+            let rest = classname
+                .strip_prefix(&format!("{mod_dot}."))
+                .unwrap_or("");
+            return Some(if rest.is_empty() {
+                format!("{file_part}::{name}")
+            } else {
+                format!("{file_part}::{}::{name}", rest.replace('.', "::"))
+            });
+        }
+        return None;
+    }
+
+    let class_parts = &parts[1..parts.len() - 1];
+    let fn_spec = parts.last()?;
+    let target_cls = if class_parts.is_empty() {
+        mod_dot.clone()
+    } else {
+        format!("{mod_dot}.{}", class_parts.join("."))
+    };
+
+    let class_matches = if classname == target_cls {
+        true
+    } else if class_parts.is_empty() {
+        classname.ends_with(&format!(".{target_cls}"))
+            || target_cls.ends_with(&format!(".{classname}"))
+    } else {
+        let cls_suffix = class_parts.join(".");
+        classname.ends_with(&format!(".{target_cls}"))
+            || (classname.ends_with(&format!(".{cls_suffix}"))
+                && target_cls.ends_with(&format!(".{classname}")))
+    };
+    if !class_matches {
+        return None;
+    }
+
+    let name_matches = if fn_spec.contains('[') {
+        name == *fn_spec
+    } else {
+        name == *fn_spec || name.starts_with(&format!("{fn_spec}["))
+    };
+    if !name_matches {
+        return None;
+    }
+
+    Some(if class_parts.is_empty() {
+        format!("{file_part}::{name}")
+    } else {
+        format!("{file_part}::{}::{name}", class_parts.join("::"))
+    })
+}
+
+fn resolve_pytest_junit_node_id(
+    work_dir: &Path,
+    targets: &[&str],
+    classname: &str,
+    name: &str,
+) -> String {
+    let cls = classname.trim();
+    let tc_name = name.trim();
+    if tc_name.contains("::") {
+        return normalize_py_nodeid(tc_name);
+    }
+    for &t in targets {
+        if let Some(matched) = junit_target_matches_case(cls, tc_name, t) {
+            return matched;
+        }
+    }
+    if tc_name.is_empty() {
+        return String::new();
+    }
+    if cls.is_empty() {
+        if tc_name.contains(".py") || tc_name.contains("::") {
+            return normalize_py_nodeid(tc_name);
+        }
+        return String::new();
+    }
+
+    let segs: Vec<&str> = cls.split('.').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return String::new();
+    }
+    for i in (1..=segs.len()).rev() {
+        let rel = segs[..i].join("/");
+        let py_rel = format!("{rel}.py");
+        if work_dir.join(&py_rel).is_file() {
+            return if i == segs.len() {
+                format!("{py_rel}::{tc_name}")
+            } else {
+                format!("{py_rel}::{}::{tc_name}", segs[i..].join("::"))
+            };
+        }
+        let init_rel = format!("{rel}/__init__.py");
+        if work_dir.join(&init_rel).is_file() {
+            return if i == segs.len() {
+                format!("{init_rel}::{tc_name}")
+            } else {
+                format!("{init_rel}::{}::{tc_name}", segs[i..].join("::"))
+            };
+        }
+    }
+
+    if let Some(class_idx) = segs
+        .iter()
+        .position(|s| s.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+    {
+        if class_idx > 0 {
+            let py_rel = format!("{}.py", segs[..class_idx].join("/"));
+            return format!("{py_rel}::{}::{tc_name}", segs[class_idx..].join("::"));
+        }
+    }
+    format!("{}.py::{tc_name}", segs.join("/"))
+}
+
+fn parse_exc_and_message_line(text: &str) -> (Option<String>, Option<String>) {
+    let body = text.trim();
+    if body.is_empty() {
+        return (None, None);
+    }
+    if let Some((exc, msg)) = body.split_once(':') {
+        let exc = exc.trim();
+        if !exc.is_empty() && !exc.contains(char::is_whitespace) {
+            let m = msg.trim();
+            return (
+                Some(exc.to_string()),
+                (!m.is_empty()).then(|| m.to_string()),
+            );
+        }
+    }
+    (None, Some(body.to_string()))
+}
+
+fn extract_pytest_failure_from_text(
+    test_id: &str,
+    primary: &str,
+    secondary: &str,
+) -> UninstrumentedTestFailure {
     let mut failure_class = None;
     let mut message = None;
-    for line in stdout.lines().chain(stderr.lines()) {
+    for line in primary.lines().chain(secondary.lines()) {
         let trimmed = line.trim();
         let after_e = trimmed.strip_prefix("E   ").map(str::trim);
         let candidate = after_e.or_else(|| {
             trimmed
                 .strip_prefix("FAILED ")
+                .or_else(|| trimmed.strip_prefix("ERROR "))
                 .and_then(|rest| rest.split_once(" - "))
                 .map(|(_, rhs)| rhs.trim())
         });
         if let Some(body) = candidate {
-            if let Some((exc, msg)) = body.split_once(':') {
-                let exc = exc.trim();
-                if !exc.is_empty() && !exc.contains(char::is_whitespace) {
-                    failure_class = Some(exc.to_string());
-                    let m = msg.trim();
-                    if !m.is_empty() {
-                        message = Some(m.to_string());
-                    }
-                    break;
-                }
-            } else if !body.is_empty() {
-                message = Some(body.to_string());
+            let (exc, msg) = parse_exc_and_message_line(body);
+            if exc.is_some() || msg.is_some() {
+                failure_class = exc;
+                message = msg;
                 break;
             }
         }
     }
-    let stack_excerpt = stdout
+    let stack_excerpt = primary
         .lines()
-        .chain(stderr.lines())
+        .chain(secondary.lines())
         .rev()
         .take(16)
         .collect::<Vec<_>>()
@@ -1141,11 +1729,203 @@ fn extract_pytest_failure(target: &str, stdout: &str, stderr: &str) -> Uninstrum
         .collect::<Vec<_>>()
         .join("\n");
     UninstrumentedTestFailure {
-        test_id: target.to_string(),
+        test_id: test_id.to_string(),
         failure_class,
         message,
         stack_excerpt,
     }
+}
+
+fn extract_pytest_failure_details(
+    exc_type: Option<&str>,
+    msg_attr: Option<&str>,
+    body: Option<&str>,
+) -> (Option<String>, Option<String>, String) {
+    let mut failure_class = exc_type
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut message = None;
+
+    if let Some(raw_msg) = msg_attr.map(str::trim).filter(|s| !s.is_empty()) {
+        let (parsed_exc, parsed_msg) = parse_exc_and_message_line(raw_msg);
+        if failure_class.is_none() {
+            failure_class = parsed_exc;
+        }
+        message = parsed_msg.or_else(|| Some(raw_msg.to_string()));
+    }
+
+    if let Some(b) = body {
+        let from_body = extract_pytest_failure_from_text("", b, "");
+        if failure_class.is_none() {
+            failure_class = from_body.failure_class;
+        }
+        if message.is_none() {
+            message = from_body.message;
+        }
+        return (failure_class, message, from_body.stack_excerpt);
+    }
+
+    let synthetic_excerpt = match (failure_class.as_deref(), message.as_deref()) {
+        (Some(c), Some(m)) => format!("{c}: {m}"),
+        (Some(c), None) => c.to_string(),
+        (None, Some(m)) => m.to_string(),
+        (None, None) => String::new(),
+    };
+    (failure_class, message, synthetic_excerpt)
+}
+
+fn is_valid_pytest_line_nodeid(raw: &str, targets: &[&str]) -> bool {
+    let norm = normalize_py_nodeid(raw);
+    if norm.is_empty() {
+        return false;
+    }
+    norm.contains("::")
+        || norm.ends_with(".py")
+        || targets.iter().any(|t| normalize_py_nodeid(t) == norm)
+}
+
+fn parse_pytest_stdout_node_attribution(
+    stdout: &str,
+    stderr: &str,
+    targets: &[&str],
+    expect_failure: bool,
+) -> (Vec<String>, Vec<UninstrumentedTestFailure>) {
+    let mut passed_tests = Vec::new();
+    let mut failed_tests: Vec<UninstrumentedTestFailure> = Vec::new();
+
+    for line in stdout.lines().chain(stderr.lines()) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("FAILED ")
+            .or_else(|| trimmed.strip_prefix("ERROR "))
+        {
+            let (raw_node, details_opt) = match rest.split_once(" - ") {
+                Some((n, d)) => (n.trim(), Some(d.trim())),
+                None => (rest.trim(), None),
+            };
+            if is_valid_pytest_line_nodeid(raw_node, targets) {
+                let node_id = normalize_py_nodeid(raw_node);
+                if !failed_tests.iter().any(|f| f.test_id == node_id) {
+                    let (failure_class, message) = details_opt
+                        .map(parse_exc_and_message_line)
+                        .unwrap_or((None, None));
+                    failed_tests.push(UninstrumentedTestFailure {
+                        test_id: node_id,
+                        failure_class,
+                        message,
+                        stack_excerpt: String::new(),
+                    });
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("PASSED ") {
+            let raw_node = rest.split_whitespace().next().unwrap_or("");
+            if is_valid_pytest_line_nodeid(raw_node, targets) {
+                let node_id = normalize_py_nodeid(raw_node);
+                if !passed_tests.contains(&node_id) {
+                    passed_tests.push(node_id);
+                }
+            }
+        }
+    }
+
+    if failed_tests.len() == 1 && failed_tests[0].stack_excerpt.is_empty() {
+        let body_info = extract_pytest_failure_from_text(&failed_tests[0].test_id, stdout, stderr);
+        if failed_tests[0].failure_class.is_none() {
+            failed_tests[0].failure_class = body_info.failure_class;
+        }
+        if failed_tests[0].message.is_none() {
+            failed_tests[0].message = body_info.message;
+        }
+        failed_tests[0].stack_excerpt = body_info.stack_excerpt;
+    }
+
+    if expect_failure && failed_tests.is_empty() {
+        // Never blindly attribute an unidentifiable failure to `&plan.target`.
+        failed_tests.push(extract_pytest_failure_from_text("", stdout, stderr));
+    }
+
+    (passed_tests, failed_tests)
+}
+
+fn python_victim_failure<'a>(
+    run: &'a UninstrumentedRunResult,
+    victim: &str,
+) -> Option<&'a UninstrumentedTestFailure> {
+    run.failed_tests
+        .iter()
+        .find(|f| pytest_nodeid_matches_target(&f.test_id, victim))
+        .or_else(|| {
+            // Only fall back to an unattributed failure when the run launched the victim alone.
+            (run.order.len() == 1
+                && pytest_nodeid_matches_target(&run.order[0], victim)
+                && run.failed_tests.len() == 1
+                && run.failed_tests[0].test_id.trim().is_empty())
+            .then(|| &run.failed_tests[0])
+        })
+}
+
+fn python_failure_text(f: &UninstrumentedTestFailure) -> String {
+    let mut parts = Vec::new();
+    if let Some(c) = f.failure_class.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(c);
+    }
+    if let Some(m) = f.message.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(m);
+    }
+    if !f.stack_excerpt.trim().is_empty() {
+        parts.push(f.stack_excerpt.as_str());
+    }
+    parts.join("\n")
+}
+
+fn python_failure_fingerprint(f: &UninstrumentedTestFailure) -> String {
+    let class = f.failure_class.as_deref().unwrap_or("failure");
+    match f.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => format!("{class}: {m}"),
+        None => class.to_string(),
+    }
+}
+
+fn classify_python_victim_outcome(
+    run: &UninstrumentedRunResult,
+    victim: &str,
+    sig: Option<&ExpectedSignature>,
+) -> VictimOutcome {
+    if run.timed_out {
+        return VictimOutcome::TimedOut;
+    }
+    if run.launch_error.is_some() || run.runner_started == Some(false) {
+        return VictimOutcome::LaunchError;
+    }
+    if run.runner_started.is_none() {
+        return VictimOutcome::Unknown;
+    }
+    if let Some(f) = python_victim_failure(run, victim) {
+        let Some(sig) = sig.filter(|s| !s.is_empty()) else {
+            return VictimOutcome::FailedMatching;
+        };
+        let mut matched = matches_expected_signature_text(sig, &python_failure_text(f));
+        if !matched && f.stack_excerpt.trim().is_empty() && run.failed_tests.len() == 1 {
+            matched = matches_expected_signature_text(
+                sig,
+                &format!("{}\n{}", run.stdout, run.stderr),
+            );
+        }
+        return if matched {
+            VictimOutcome::FailedMatching
+        } else {
+            VictimOutcome::FailedUnmatched
+        };
+    }
+    if run
+        .passed_tests
+        .iter()
+        .any(|t| pytest_nodeid_matches_target(t, victim))
+    {
+        return VictimOutcome::Passed;
+    }
+    VictimOutcome::NotEntered
 }
 
 fn run_python_pytest_uninstrumented(
@@ -1161,6 +1941,7 @@ fn run_python_pytest_uninstrumented(
     let _cleanup = TempDirCleanup(tmp_dir.clone());
     let stdout_path = tmp_dir.join("stdout.log");
     let stderr_path = tmp_dir.join("stderr.log");
+    let junit_path = tmp_dir.join("junit.xml");
 
     let mut pp: Vec<PathBuf> = plan.pythonpath_entries.clone();
     if let Some(existing) = env::var_os("PYTHONPATH") {
@@ -1202,7 +1983,10 @@ fn run_python_pytest_uninstrumented(
             }
         }
     }
-    cmd.args(["-m", "pytest", "-q", "--"]).args(targets);
+    cmd.args(["-m", "pytest", "-q"])
+        .arg(format!("--junitxml={}", junit_path.display()))
+        .arg("--")
+        .args(targets);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
 
@@ -1228,20 +2012,6 @@ fn run_python_pytest_uninstrumented(
     let stderr = read(&stderr_path);
     let order: Vec<String> = targets.iter().map(|s| (*s).to_string()).collect();
 
-    if passed {
-        return Ok(UninstrumentedRunResult {
-            passed: true,
-            exit_code,
-            stdout,
-            stderr,
-            duration_ms,
-            order,
-            runner_started: Some(true),
-            tests_executed: Some(targets.len()),
-            passed_tests: vec![plan.target.clone()],
-            ..Default::default()
-        });
-    }
     if timed_out {
         return Ok(UninstrumentedRunResult {
             passed: false,
@@ -1255,12 +2025,14 @@ fn run_python_pytest_uninstrumented(
             ..Default::default()
         });
     }
+
     // pytest exit code 1 = test failure(s); codes 2..=5 or missing pytest module are launch/collection errors.
     let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-    let is_test_fail = exit_code == Some(1)
+    let is_test_fail = !passed
+        && exit_code == Some(1)
         && !combined_lower.contains("no module named pytest")
         && !combined_lower.contains("no module named 'pytest'");
-    if !is_test_fail {
+    if !passed && !is_test_fail {
         let launch_err = stderr
             .lines()
             .chain(stdout.lines())
@@ -1281,7 +2053,84 @@ fn run_python_pytest_uninstrumented(
         });
     }
 
-    let failure = extract_pytest_failure(&plan.target, &stdout, &stderr);
+    let junit_cases = if junit_path.is_file() {
+        parse_py_junit_xml_cases(&read(&junit_path))
+    } else {
+        Vec::new()
+    };
+
+    if !junit_cases.is_empty() {
+        let mut passed_tests = Vec::new();
+        let mut failed_tests = Vec::new();
+        for tc in junit_cases {
+            let node_id =
+                resolve_pytest_junit_node_id(&plan.work_dir, targets, &tc.classname, &tc.name);
+            let has_failure =
+                tc.exc_type.is_some() || tc.message.is_some() || tc.body.is_some();
+            if has_failure {
+                let (failure_class, message, stack_excerpt) = extract_pytest_failure_details(
+                    tc.exc_type.as_deref(),
+                    tc.message.as_deref(),
+                    tc.body.as_deref(),
+                );
+                failed_tests.push(UninstrumentedTestFailure {
+                    test_id: node_id,
+                    failure_class,
+                    message,
+                    stack_excerpt,
+                });
+            } else if !tc.skipped && !node_id.is_empty() && !passed_tests.contains(&node_id) {
+                passed_tests.push(node_id);
+            }
+        }
+        if is_test_fail && failed_tests.is_empty() {
+            let (extra_passed, extra_failed) =
+                parse_pytest_stdout_node_attribution(&stdout, &stderr, targets, true);
+            for p in extra_passed {
+                if !passed_tests.contains(&p) {
+                    passed_tests.push(p);
+                }
+            }
+            failed_tests = extra_failed;
+        }
+        let tests_executed = Some(passed_tests.len() + failed_tests.len());
+        return Ok(UninstrumentedRunResult {
+            passed,
+            exit_code,
+            stdout,
+            stderr,
+            duration_ms,
+            order,
+            runner_started: Some(true),
+            tests_executed,
+            passed_tests,
+            failed_tests,
+            ..Default::default()
+        });
+    }
+
+    if passed {
+        return Ok(UninstrumentedRunResult {
+            passed: true,
+            exit_code,
+            stdout,
+            stderr,
+            duration_ms,
+            order: order.clone(),
+            runner_started: Some(true),
+            tests_executed: Some(targets.len()),
+            passed_tests: order,
+            ..Default::default()
+        });
+    }
+
+    let (passed_tests, failed_tests) =
+        parse_pytest_stdout_node_attribution(&stdout, &stderr, targets, true);
+    let tests_executed = Some(if passed_tests.is_empty() && failed_tests.is_empty() {
+        targets.len()
+    } else {
+        passed_tests.len() + failed_tests.len()
+    });
     Ok(UninstrumentedRunResult {
         passed: false,
         exit_code,
@@ -1290,8 +2139,9 @@ fn run_python_pytest_uninstrumented(
         duration_ms,
         order,
         runner_started: Some(true),
-        tests_executed: Some(targets.len()),
-        failed_tests: vec![failure],
+        tests_executed,
+        passed_tests,
+        failed_tests,
         ..Default::default()
     })
 }
@@ -1517,12 +2367,73 @@ fn build_python_culprit_ranges(
     out
 }
 
+fn finish_python_repro_report(
+    report: &ReproReport,
+    json_mode: bool,
+    out: &mut impl std::io::Write,
+) -> Result<i32> {
+    super::emit_repro_output(report, json_mode, out)?;
+    Ok(super::repro_verdict_exit_code(&report.verdict))
+}
+
+fn finalize_python_stage5_verdict(
+    proof: &CausalProof,
+    guided_saw_pass: bool,
+    guided_passed_runs: usize,
+    effective_sig: Option<&ExpectedSignature>,
+    failing_run_id: &str,
+) -> (ReproVerdict, String, bool) {
+    let mut verdict = map_proof_to_repro_verdict(proof);
+    let mut detail = proof.explanation.clone();
+    if verdict == ReproVerdict::DeterministicFailure {
+        if guided_saw_pass {
+            let reason = format!(
+                "Stage 5 returned ProvenDeterministic on {failing_run_id}, but Stage 4 already observed {guided_passed_runs} passing run(s) under schedule/perturbation variation; downgrading from deterministic_failure to flake_suspected ({})",
+                proof.explanation
+            );
+            detail = reason.clone();
+            verdict = ReproVerdict::FlakeSuspected { reason };
+        } else if effective_sig.is_some() && proof.signature_matched != Some(true) {
+            let reason = format!(
+                "Stage 5 returned ProvenDeterministic on {failing_run_id}, but signature match against the capsule's expected signature was not confirmed; downgrading from deterministic_failure to flake_suspected ({})",
+                proof.explanation
+            );
+            detail = reason.clone();
+            verdict = ReproVerdict::FlakeSuspected { reason };
+        } else if !proof.verification.fail_replayed_identical {
+            let reason = format!(
+                "Stage 5 returned ProvenDeterministic on {failing_run_id}, but cold replay verification was not confirmed identical; downgrading from deterministic_failure to flake_suspected ({})",
+                proof.explanation
+            );
+            detail = reason.clone();
+            verdict = ReproVerdict::FlakeSuspected { reason };
+        }
+    }
+    let allow_proven = proof.verdict.is_proven()
+        && !matches!(verdict, ReproVerdict::FlakeSuspected { .. })
+        && proof.signature_matched != Some(false)
+        && (effective_sig.is_none() || proof.signature_matched == Some(true));
+    (verdict, detail, allow_proven)
+}
+
 /// Reproduce an imported Python/pytest `capsule-v2.bin` anchor end-to-end.
 pub fn run_python_v2_repro(
     args: &ReproArgs,
     capsule_path: &Path,
     plan: &PythonReproPlan,
     cli_expected_sig: Option<ExpectedSignature>,
+) -> Result<i32> {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    run_python_v2_repro_to(args, capsule_path, plan, cli_expected_sig, &mut out)
+}
+
+pub(crate) fn run_python_v2_repro_to(
+    args: &ReproArgs,
+    capsule_path: &Path,
+    plan: &PythonReproPlan,
+    cli_expected_sig: Option<ExpectedSignature>,
+    out: &mut impl std::io::Write,
 ) -> Result<i32> {
     let effective_sig = cli_expected_sig
         .filter(|s| !s.is_empty())
@@ -1621,37 +2532,36 @@ pub fn run_python_v2_repro(
         unmatched_failures: 0,
     };
 
-    let finish = |report: &ReproReport| -> Result<i32> {
-        super::emit_repro_output(report, args.json, &mut std::io::stdout().lock())?;
-        Ok(super::repro_verdict_exit_code(&report.verdict))
-    };
+    let finish = |report: &ReproReport, out: &mut _| finish_python_repro_report(report, args.json, out);
 
     // Stage 2: Uninstrumented isolated baseline (up to 2 runs).
     const BASELINE_RUNS: usize = 2;
     let mut iso_pass = 0usize;
-    let mut iso_fail = 0usize;
     let mut iso_matched_fail = 0usize;
     let mut iso_unmatched_fail = 0usize;
+    let mut iso_timeouts = 0usize;
     let mut iso_launch_errors = 0usize;
+    let mut iso_not_entered = 0usize;
+    let mut iso_outcomes = Vec::with_capacity(BASELINE_RUNS);
+    let mut victim_fingerprints: BTreeSet<String> = BTreeSet::new();
 
     for _ in 0..BASELINE_RUNS {
         let res = run_python_pytest_uninstrumented(plan, &[plan.target.as_str()])?;
-        if res.passed {
-            iso_pass += 1;
-        } else if res.timed_out || res.launch_error.is_some() {
-            iso_launch_errors += 1;
-        } else {
-            iso_fail += 1;
-            let combined = format!("{}\n{}", res.stdout, res.stderr);
-            let matched = effective_sig
-                .as_ref()
-                .is_none_or(|sig| matches_expected_signature_text(sig, &combined));
-            if matched {
+        let outcome = classify_python_victim_outcome(&res, &plan.target, effective_sig.as_ref());
+        match outcome {
+            VictimOutcome::Passed => iso_pass += 1,
+            VictimOutcome::FailedMatching => {
                 iso_matched_fail += 1;
-            } else {
-                iso_unmatched_fail += 1;
+                if let Some(f) = python_victim_failure(&res, &plan.target) {
+                    victim_fingerprints.insert(python_failure_fingerprint(f));
+                }
             }
+            VictimOutcome::FailedUnmatched => iso_unmatched_fail += 1,
+            VictimOutcome::TimedOut => iso_timeouts += 1,
+            VictimOutcome::LaunchError | VictimOutcome::Unknown => iso_launch_errors += 1,
+            VictimOutcome::NotEntered => iso_not_entered += 1,
         }
+        iso_outcomes.push(outcome);
         report.uninstrumented_runs.push(res);
     }
 
@@ -1660,58 +2570,54 @@ pub fn run_python_v2_repro(
         report.unmatched_failures += iso_unmatched_fail;
     }
 
-    if iso_pass == 0 && iso_fail == 0 && iso_launch_errors > 0 {
+    let iso_fail = iso_matched_fail + iso_unmatched_fail;
+    if iso_pass == 0 && iso_fail == 0 && (iso_launch_errors + iso_timeouts + iso_not_entered > 0) {
+        let mut ids = Vec::new();
+        if iso_launch_errors > 0 {
+            ids.push("rerun_launch_error".to_string());
+        }
+        if iso_timeouts > 0 {
+            ids.push("rerun_timeout".to_string());
+        }
+        if iso_not_entered > 0 {
+            ids.push("victim_not_entered".to_string());
+        }
         let first_err = report
             .uninstrumented_runs
             .iter()
-            .find_map(|r| {
-                if r.timed_out {
-                    Some(format!("pytest timed out after {}ms", r.duration_ms))
-                } else {
-                    r.launch_error.clone()
-                }
+            .zip(&iso_outcomes)
+            .find_map(|(r, o)| match o {
+                VictimOutcome::TimedOut => Some(format!("pytest timed out after {}ms", r.duration_ms)),
+                VictimOutcome::NotEntered => Some(format!(
+                    "pytest started but {} did not run (tests executed: {})",
+                    plan.target,
+                    r.tests_executed.unwrap_or(0)
+                )),
+                _ => r.launch_error.clone(),
             })
             .unwrap_or_else(|| "pytest launch failed".to_string());
         report.stages.push(ReproStageRecord {
             stage: 2,
             name: "baseline_isolated".to_string(),
             status: "launch_error".to_string(),
-            detail: format!("{iso_launch_errors}/{BASELINE_RUNS} baseline runs failed to launch: {first_err}"),
+            detail: format!(
+                "{}/{BASELINE_RUNS} baseline runs never entered {}: {first_err}",
+                iso_launch_errors + iso_timeouts + iso_not_entered,
+                plan.target
+            ),
         });
         report.verdict = ReproVerdict::Infrastructure {
-            signature_ids: vec!["rerun_launch_error".to_string()],
+            signature_ids: ids,
             summary: first_err,
         };
         report.next_commands = vec![format!(
             "{cd_prefix}rewind why-failed --dir {}",
             shell_quote_arg(&args.dir.to_string_lossy())
         )];
-        return finish(&report);
+        return finish(&report, out);
     }
 
-    if iso_fail == BASELINE_RUNS && iso_pass == 0 {
-        if iso_matched_fail == BASELINE_RUNS {
-            report.stages.push(ReproStageRecord {
-                stage: 2,
-                name: "baseline_isolated".to_string(),
-                status: "deterministic_failure".to_string(),
-                detail: format!(
-                    "failed {iso_matched_fail}/{BASELINE_RUNS} uninstrumented pytest runs for {}",
-                    plan.target
-                ),
-            });
-            report.verdict = ReproVerdict::DeterministicFailure;
-            report.culprit_ranges = build_python_culprit_ranges(plan, None, false);
-            report.next_commands = vec![
-                format!(
-                    "rewind why-failed --dir {}",
-                    shell_quote_arg(&args.dir.to_string_lossy())
-                ),
-                format!("{cd_prefix}rewind check --seeds 200 -- {quoted_target}"),
-            ];
-            return finish(&report);
-        }
-
+    if iso_matched_fail == 0 && iso_pass == 0 && iso_unmatched_fail > 0 {
         let reason = format!(
             "Capsule failure not reproduced: {iso_unmatched_fail}/{BASELINE_RUNS} uninstrumented rerun(s) failed {} with a different failure than the expected signature ({})",
             plan.target,
@@ -1732,21 +2638,37 @@ pub fn run_python_v2_repro(
             format!("{cd_prefix}rewind why-no-repro --target {quoted_target}"),
             format!("{cd_prefix}rewind check --seeds 200 -- {quoted_target}"),
         ];
-        return finish(&report);
+        return finish(&report, out);
     }
 
+    let all_matching_consistent = iso_matched_fail == BASELINE_RUNS
+        && (effective_sig.is_some() || victim_fingerprints.len() <= 1);
+    let all_uninstrumented_failed = iso_matched_fail == BASELINE_RUNS && iso_pass == 0;
+    let partial_uninstrumented_failure = iso_matched_fail > 0 && iso_matched_fail < BASELINE_RUNS;
+    let stage2_status = if all_matching_consistent && all_uninstrumented_failed {
+        "all_failed"
+    } else if all_uninstrumented_failed {
+        "differing_failures"
+    } else if iso_pass == BASELINE_RUNS {
+        "all_passed"
+    } else if partial_uninstrumented_failure {
+        "intermittent"
+    } else {
+        "not_reproduced"
+    };
+    let stage2_detail = if all_matching_consistent && all_uninstrumented_failed {
+        format!(
+            "failed {iso_matched_fail}/{BASELINE_RUNS} uninstrumented pytest runs for {}; continuing to Stage 4 instrumented schedule/perturbation exploration before ruling out flakiness",
+            plan.target
+        )
+    } else {
+        format!("{iso_matched_fail}/{BASELINE_RUNS} matching failure(s), {iso_pass} pass(es)")
+    };
     report.stages.push(ReproStageRecord {
         stage: 2,
         name: "baseline_isolated".to_string(),
-        status: if iso_pass == BASELINE_RUNS {
-            "all_passed"
-        } else {
-            "intermittent"
-        }
-        .to_string(),
-        detail: format!(
-            "{iso_matched_fail}/{BASELINE_RUNS} matching failure(s), {iso_pass} pass(es)"
-        ),
+        status: stage2_status.to_string(),
+        detail: stage2_detail,
     });
 
     // Stage 3: Order probe using recorded workerPrefixTests (when isolated passed at least once).
@@ -1754,7 +2676,7 @@ pub fn run_python_v2_repro(
         .worker_prefix_tests
         .iter()
         .map(|s| s.trim())
-        .filter(|s| *s != plan.target && validate_target(s).is_ok())
+        .filter(|s| !pytest_nodeid_matches_target(s, &plan.target) && validate_target(s).is_ok())
         .map(str::to_string)
         .collect();
     let safe_prefix = if safe_prefix.len() > 64 {
@@ -1776,35 +2698,30 @@ pub fn run_python_v2_repro(
 
         for idx in 0..ORDER_RUNS {
             let res = run_python_pytest_uninstrumented(plan, &order_refs)?;
-            let outcome = if res.passed {
-                order_pass += 1;
-                VictimOutcome::Passed
-            } else if res.timed_out {
+            let outcome =
+                classify_python_victim_outcome(&res, &plan.target, effective_sig.as_ref());
+            match outcome {
+                VictimOutcome::Passed => order_pass += 1,
+                VictimOutcome::FailedMatching => order_matched_fail += 1,
+                VictimOutcome::FailedUnmatched => order_unmatched_fail += 1,
                 VictimOutcome::TimedOut
-            } else if res.launch_error.is_some() {
-                VictimOutcome::LaunchError
-            } else {
-                let combined = format!("{}\n{}", res.stdout, res.stderr);
-                let matched = effective_sig
-                    .as_ref()
-                    .is_none_or(|sig| matches_expected_signature_text(sig, &combined));
-                if matched {
-                    order_matched_fail += 1;
-                    VictimOutcome::FailedMatching
-                } else {
-                    order_unmatched_fail += 1;
-                    VictimOutcome::FailedUnmatched
-                }
-            };
+                | VictimOutcome::LaunchError
+                | VictimOutcome::Unknown
+                | VictimOutcome::NotEntered => {}
+            }
+            let victim_entered = !matches!(
+                outcome,
+                VictimOutcome::TimedOut
+                    | VictimOutcome::LaunchError
+                    | VictimOutcome::Unknown
+                    | VictimOutcome::NotEntered
+            );
             probe_runs.push(OrderProbeRun {
                 order: order_vec.clone(),
                 run_id: format!("order-{}", idx + 1),
                 purpose: "prefix".to_string(),
                 victim_outcome: outcome,
-                victim_entered: !matches!(
-                    outcome,
-                    VictimOutcome::TimedOut | VictimOutcome::LaunchError | VictimOutcome::Unknown
-                ),
+                victim_entered,
             });
         }
 
@@ -1859,7 +2776,7 @@ pub fn run_python_v2_repro(
                 format!("{cd_prefix}rewind bisect-order --victim {quoted_target} -- {order_args}"),
                 format!("{cd_prefix}rewind check --seeds 200 -- {quoted_target}"),
             ];
-            return finish(&report);
+            return finish(&report, out);
         }
 
         report.stages.push(ReproStageRecord {
@@ -1884,6 +2801,22 @@ pub fn run_python_v2_repro(
                 "skipped because isolated baseline did not pass".to_string()
             },
         });
+    }
+
+    if args.seeds == 0 {
+        let reason = "Instrumented Python exploration was skipped (--seeds 0); run with --seeds >= 1 before ruling out flakiness.".to_string();
+        report.stages.push(ReproStageRecord {
+            stage: 4,
+            name: "guided_search".to_string(),
+            status: "skipped".to_string(),
+            detail: reason.clone(),
+        });
+        report.verdict = ReproVerdict::Inconclusive { reason };
+        report.culprit_ranges = build_python_culprit_ranges(plan, None, false);
+        report.next_commands = vec![format!(
+            "{cd_prefix}rewind check --seeds 200{store_flag_str} -- {quoted_target}"
+        )];
+        return finish(&report, out);
     }
 
     // Stage 4: Seeded Rewind Python schedule sweep.
@@ -1967,11 +2900,12 @@ pub fn run_python_v2_repro(
         no_warm_pool: false,
     };
 
-    let seeds = args.seeds.max(1);
+    let seeds = args.seeds;
     let batch = execute_check_batch(&store, &worker, &template_req, seeds, args.jobs, 1)?;
     let breakdown = batch.outcome_breakdown();
     let total_schedules = batch.records.len();
     let passed = breakdown.target_pass;
+    let guided_saw_pass = passed > 0;
     let failed = batch.failed_runs.len();
 
     let mut matching_run_ids = Vec::new();
@@ -2014,10 +2948,23 @@ pub fn run_python_v2_repro(
                 guided_outcome.outcome_breakdown.valid_runs()
             ),
         });
-        report.verdict = if iso_fail > 0 || order_suspected {
+        report.verdict = if iso_matched_fail > 0 && guided_saw_pass {
+            ReproVerdict::FlakeSuspected {
+                reason: format!(
+                    "Uninstrumented reruns failed with a matching failure {iso_matched_fail}/{BASELINE_RUNS} times, while instrumented schedule/perturbation variation produced {passed} passing run(s) across {seeds} schedule(s) without reproducing the failure."
+                ),
+            }
+        } else if partial_uninstrumented_failure || order_suspected {
             ReproVerdict::FlakeSuspected {
                 reason: format!(
                     "Uninstrumented/prefix runs observed failure(s), but {seeds} instrumented Python schedule(s) did not reproduce the failure."
+                ),
+            }
+        } else if all_uninstrumented_failed {
+            ReproVerdict::Inconclusive {
+                reason: format!(
+                    "Uninstrumented reruns failed with a matching failure {iso_matched_fail}/{BASELINE_RUNS} times, but Stage 4 executed {total_schedules} schedule(s) with 0 passing and 0 failing target runs (valid={}), so determinism vs. flakiness could not be confirmed.",
+                    guided_outcome.outcome_breakdown.valid_runs()
                 ),
             }
         } else {
@@ -2036,7 +2983,7 @@ pub fn run_python_v2_repro(
                 seeds.max(200)
             ),
         ];
-        return finish(&report);
+        return finish(&report, out);
     }
 
     let Some(failing_run_id) = matching_run_ids.first().cloned() else {
@@ -2055,7 +3002,18 @@ pub fn run_python_v2_repro(
             status: "incidental_only".to_string(),
             detail: reason.clone(),
         });
-        report.verdict = ReproVerdict::FlakeSuspected { reason };
+        report.verdict = if (iso_matched_fail > 0 && guided_saw_pass)
+            || partial_uninstrumented_failure
+            || order_suspected
+        {
+            ReproVerdict::FlakeSuspected {
+                reason: format!(
+                    "Uninstrumented reruns failed with a matching failure {iso_matched_fail}/{BASELINE_RUNS} times while Stage 4 observed {passed} passing schedule(s) without reproducing the capsule failure; {reason}"
+                ),
+            }
+        } else {
+            ReproVerdict::Inconclusive { reason }
+        };
         report.guided_outcome = Some(guided_outcome);
         report.culprit_ranges = build_python_culprit_ranges(plan, None, false);
         report.next_commands = incidental_run_ids
@@ -2071,7 +3029,7 @@ pub fn run_python_v2_repro(
                 seeds.max(200)
             )))
             .collect();
-        return finish(&report);
+        return finish(&report, out);
     };
 
     report.stages.push(ReproStageRecord {
@@ -2105,15 +3063,18 @@ pub fn run_python_v2_repro(
         ..Default::default()
     };
     let proof = prove_auto(&store, &worker, &failing_run_id, &prove_cfg)?;
-    let verdict = map_proof_to_repro_verdict(&proof);
-    let allow_proven = proof.verdict.is_proven()
-        && proof.signature_matched != Some(false)
-        && (effective_sig.is_none() || proof.signature_matched == Some(true));
+    let (verdict, stage5_detail, allow_proven) = finalize_python_stage5_verdict(
+        &proof,
+        guided_saw_pass,
+        passed,
+        effective_sig.as_ref(),
+        &failing_run_id,
+    );
     report.stages.push(ReproStageRecord {
         stage: 5,
         name: "causal_proof".to_string(),
         status: proof.verdict.as_str().to_string(),
-        detail: proof.explanation.clone(),
+        detail: stage5_detail,
     });
     report.verdict = verdict;
     report.culprit_ranges = build_python_culprit_ranges(plan, Some(&proof), allow_proven);
@@ -2133,7 +3094,7 @@ pub fn run_python_v2_repro(
         ),
     ];
     report.proof = Some(proof);
-    finish(&report)
+    finish(&report, out)
 }
 
 /// Minimal POSIX-ish word splitter for `next:` strings (single/double quotes, backslash).
@@ -2219,6 +3180,7 @@ mod tests {
         ClockRngEntry, ClockRngKind, EntropyHeader, FailureAnchor, WireDirection, WireFrame,
         WireProtocol,
     };
+    use serde_json::Value;
     use std::fs;
     use tempfile::tempdir;
 
@@ -3066,5 +4028,641 @@ mod tests {
         assert!(ctx.resolved_site_anchors.is_empty());
         assert!(ctx.allowlisted_sys_props.is_empty());
         assert!(ctx.allowlisted_env_vars.is_empty());
+    }
+
+    fn make_python_repro_plan(
+        work_dir: &Path,
+        python_exe: &Path,
+        target: &str,
+        prefix_tests: Vec<&str>,
+        exc_class: &str,
+        msg: &str,
+    ) -> PythonReproPlan {
+        let (file_part, func_part) = target.split_once("::").unwrap_or((target, ""));
+        let stack_frame = if func_part.is_empty() {
+            format!("{file_part}:12")
+        } else {
+            format!("{file_part}:12:{func_part}")
+        };
+        let cap = CapsuleV2 {
+            failure_anchor: FailureAnchor {
+                target_id: target.to_string(),
+                exception_class: exc_class.to_string(),
+                message: msg.to_string(),
+                stack_frames: vec![stack_frame],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let capsule_signature = extract_expected_signature_from_capsule(&synthesize_capsule_v1(
+            &cap,
+            target,
+            None,
+            String::new(),
+        ));
+        PythonReproPlan {
+            capsule: cap,
+            target: target.to_string(),
+            work_dir: work_dir.to_path_buf(),
+            python_exe: python_exe.to_path_buf(),
+            venv_dir: None,
+            python_version: "3.12.0".to_string(),
+            has_rewindpy: false,
+            pythonpath_entries: Vec::new(),
+            worker_prefix_tests: prefix_tests.into_iter().map(str::to_string).collect(),
+            capsule_signature,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rt02_junitxml_and_stdout_attribution_isolate_predecessor_failures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::write(proj.join("tests/test_order.py"), "def test_pred(): pass\ndef test_victim(): pass\n").unwrap();
+
+        let fake_py = tmp.path().join("fake_py.sh");
+        let argv_log = tmp.path().join("argv.log");
+        // Mode switch via FAKE_MODE env:
+        // - junit_pred_fail_victim_pass: writes JUnit XML with pred failed & victim passed
+        // - junit_pred_fail_victim_skipped: writes JUnit XML with pred failed & victim skipped
+        // - stdout_pred_fail_only: no junitxml created, writes FAILED pred line on stdout
+        // - unattributed_fail: no junitxml and no FAILED <nodeid> line
+        fs::write(
+            &fake_py,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" >> "{log}"
+printf -- '---\n' >> "{log}"
+junit=""
+for a in "$@"; do
+  case "$a" in
+    --junitxml=*) junit="${{a#--junitxml=}}" ;;
+  esac
+done
+case "$FAKE_MODE" in
+  junit_pred_fail_victim_pass)
+    cat > "$junit" <<'XML'
+<testsuite tests="2" failures="1">
+  <testcase classname="tests.test_order" name="test_pred" time="0.01">
+    <failure message="AssertionError: expected 2">E   AssertionError: expected 2</failure>
+  </testcase>
+  <testcase classname="tests.test_order" name="test_victim" time="0.01"/>
+</testsuite>
+XML
+    exit 1
+    ;;
+  junit_pred_fail_victim_skipped)
+    cat > "$junit" <<'XML'
+<testsuite tests="2" failures="1" skipped="1">
+  <testcase classname="tests.test_order" name="test_pred" time="0.01">
+    <failure message="AssertionError: expected 2">E   AssertionError: expected 2</failure>
+  </testcase>
+  <testcase classname="tests.test_order" name="test_victim" time="0.00">
+    <skipped/>
+  </testcase>
+</testsuite>
+XML
+    exit 1
+    ;;
+  stdout_pred_fail_only)
+    echo "FAILED tests/test_order.py::test_pred - AssertionError: expected 2"
+    exit 1
+    ;;
+  unattributed_fail)
+    echo "E   AssertionError: expected 2"
+    exit 1
+    ;;
+esac
+exit 0
+"#,
+                log = argv_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let plan = make_python_repro_plan(
+            &proj,
+            &fake_py,
+            "tests/test_order.py::test_victim",
+            vec!["tests/test_order.py::test_pred"],
+            "AssertionError",
+            "expected 2",
+        );
+        let sig = plan.capsule_signature.as_ref();
+
+        // 1. Predecessor failed with the SAME AssertionError while victim passed via --junitxml.
+        let prev = env::var_os("FAKE_MODE");
+        env::set_var("FAKE_MODE", "junit_pred_fail_victim_pass");
+        let res = run_python_pytest_uninstrumented(
+            &plan,
+            &[
+                "tests/test_order.py::test_pred",
+                "tests/test_order.py::test_victim",
+            ],
+        )
+        .unwrap();
+        assert_eq!(res.failed_tests.len(), 1);
+        assert_eq!(res.failed_tests[0].test_id, "tests/test_order.py::test_pred");
+        assert_eq!(res.passed_tests, vec!["tests/test_order.py::test_victim"]);
+        assert_eq!(
+            classify_python_victim_outcome(&res, &plan.target, sig),
+            VictimOutcome::Passed
+        );
+        let argv_text = fs::read_to_string(&argv_log).unwrap();
+        assert!(argv_text.contains("--junitxml="), "{argv_text}");
+
+        // 2. Predecessor failed and victim was skipped -> NotEntered.
+        env::set_var("FAKE_MODE", "junit_pred_fail_victim_skipped");
+        let res_skip = run_python_pytest_uninstrumented(
+            &plan,
+            &[
+                "tests/test_order.py::test_pred",
+                "tests/test_order.py::test_victim",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            res_skip.failed_tests[0].test_id,
+            "tests/test_order.py::test_pred"
+        );
+        assert!(res_skip.passed_tests.is_empty());
+        assert_eq!(
+            classify_python_victim_outcome(&res_skip, &plan.target, sig),
+            VictimOutcome::NotEntered
+        );
+
+        // 3. Fallback strict stdout FAILED <nodeid> line without JUnit XML.
+        env::set_var("FAKE_MODE", "stdout_pred_fail_only");
+        let res_stdout = run_python_pytest_uninstrumented(
+            &plan,
+            &[
+                "tests/test_order.py::test_pred",
+                "tests/test_order.py::test_victim",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            res_stdout.failed_tests[0].test_id,
+            "tests/test_order.py::test_pred"
+        );
+        assert_eq!(
+            classify_python_victim_outcome(&res_stdout, &plan.target, sig),
+            VictimOutcome::NotEntered
+        );
+
+        // 4. Unattributed failure NEVER blindly assigns `&plan.target`; multi-test run -> NotEntered.
+        env::set_var("FAKE_MODE", "unattributed_fail");
+        let res_unattr = run_python_pytest_uninstrumented(
+            &plan,
+            &[
+                "tests/test_order.py::test_pred",
+                "tests/test_order.py::test_victim",
+            ],
+        )
+        .unwrap();
+        assert_eq!(res_unattr.failed_tests.len(), 1);
+        assert_eq!(res_unattr.failed_tests[0].test_id, "");
+        assert_eq!(
+            classify_python_victim_outcome(&res_unattr, &plan.target, sig),
+            VictimOutcome::NotEntered
+        );
+
+        match prev {
+            Some(v) => env::set_var("FAKE_MODE", v),
+            None => env::remove_var("FAKE_MODE"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rt02_order_probe_requires_victim_failure_not_predecessor_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::write(proj.join("tests/test_order.py"), "").unwrap();
+        let store_dir = tmp.path().join("store");
+
+        let fake_py = tmp.path().join("fake_py.sh");
+        // Isolated pytest [victim] passes; multi-test order probe [pred, victim] fails pred (with
+        // matching AssertionError) while victim passes! rewindpy.worker always passes.
+        fs::write(
+            &fake_py,
+            r#"#!/bin/sh
+if [ "$2" = "pytest" ]; then
+  junit=""
+  count=0
+  has_pred=0
+  for a in "$@"; do
+    case "$a" in
+      --junitxml=*) junit="${a#--junitxml=}" ;;
+      *test_pred*) has_pred=1 ;;
+    esac
+  done
+  if [ "$has_pred" = "1" ]; then
+    cat > "$junit" <<'XML'
+<testsuite tests="2" failures="1">
+  <testcase classname="tests.test_order" name="test_pred" time="0.01">
+    <failure type="AssertionError" message="expected 2">E   AssertionError: expected 2</failure>
+  </testcase>
+  <testcase classname="tests.test_order" name="test_victim" time="0.01"/>
+</testsuite>
+XML
+    echo "FAILED tests/test_order.py::test_pred - AssertionError: expected 2"
+    exit 1
+  else
+    cat > "$junit" <<'XML'
+<testsuite tests="1" failures="0">
+  <testcase classname="tests.test_order" name="test_victim" time="0.01"/>
+</testsuite>
+XML
+    exit 0
+  fi
+fi
+
+# rewindpy.worker -> valid pass
+exec /usr/bin/python3 -c '
+import json, os
+with open(os.environ["REWIND_CONFIG"]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as f:
+    f.write(json.dumps({"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}) + "\n")
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
+    json.dump({"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":1000,"targetReached":True,"validCompletion":True,"replayable":True,"failure":None}, f)
+'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cap_path = proj.join("cap.bin");
+        fs::write(&cap_path, b"dummy").unwrap();
+        let plan = make_python_repro_plan(
+            &proj,
+            &fake_py,
+            "tests/test_order.py::test_victim",
+            vec!["tests/test_order.py::test_pred"],
+            "AssertionError",
+            "expected 2",
+        );
+
+        let mut a = args(&proj, None);
+        a.seeds = 2;
+        a.store = Some(store_dir);
+        a.json = true;
+
+        let mut out = Vec::new();
+        let _code = run_python_v2_repro_to(&a, &cap_path, &plan, None, &mut out).unwrap();
+        let rep: Value = serde_json::from_slice(&out).unwrap();
+        assert_ne!(
+            rep["verdict"]["verdict"], "flake_proven",
+            "predecessor-only failure must never prove order dependence for victim: {rep}"
+        );
+        assert_eq!(rep["orderProbe"]["orderDependent"], false, "{rep}");
+        assert_eq!(rep["orderProbe"]["shuffledFailures"], 0, "{rep}");
+        assert_eq!(rep["orderProbe"]["shuffledPasses"], 2, "{rep}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rt08_all_failing_baseline_continues_to_instrumented_exploration_and_proves_flake() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::write(proj.join("tests/test_race.py"), "").unwrap();
+        let store_dir = tmp.path().join("store");
+
+        let fake_py = tmp.path().join("fake_py.sh");
+        // Isolated uninstrumented pytest fails 2/2 times with AssertionError: race lost!
+        // Instrumented worker fails on seed 0 (or unless forcedStep=3 & forcedTid=1), passes on seeds >= 1!
+        fs::write(
+            &fake_py,
+            r#"#!/bin/sh
+if [ "$2" = "pytest" ]; then
+  junit=""
+  for a in "$@"; do
+    case "$a" in
+      --junitxml=*) junit="${a#--junitxml=}" ;;
+    esac
+  done
+  cat > "$junit" <<'XML'
+<testsuite tests="1" failures="1">
+  <testcase classname="tests.test_race" name="test_race" time="0.01">
+    <failure type="AssertionError" message="race lost">tests/test_race.py:12: in test_race
+E   AssertionError: race lost</failure>
+  </testcase>
+</testsuite>
+XML
+  echo "FAILED tests/test_race.py::test_race - AssertionError: race lost"
+  exit 1
+fi
+
+exec /usr/bin/python3 -c '
+import json, os
+with open(os.environ["REWIND_CONFIG"]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+mode = cfg["mode"]
+seed = int(cfg.get("seed", 0))
+forced_step = cfg.get("forcedStep")
+forced_tid = cfg.get("forcedTid")
+
+def emit(events):
+    with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+        for ev in events:
+            out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+
+def write_sched(tids):
+    data = bytearray(b"RWND")
+    data += (1).to_bytes(2, "little")
+    data += (0).to_bytes(2, "little")
+    data += seed.to_bytes(8, "little")
+    for tid in tids:
+        data.append(tid & 0x7F)
+        data.append(0)
+    with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+        f.write(data)
+
+if mode == "replay":
+    with open(cfg["parentEventsPath"], "r") as pf:
+        lines = [json.loads(line) for line in pf if line.strip()]
+    has_fail = any(ev.get("detail") == "wrong" for ev in lines)
+    emit(lines)
+    status = "fail" if has_fail else "pass"
+    res = {
+        "status": status,
+        "exitCode": 1 if has_fail else 0,
+        "steps": len(lines) - 1,
+        "virtualTimeNs": 4000,
+        "targetReached": True,
+        "validCompletion": True,
+        "replayable": True,
+        "failure": {"kind": "assertion", "message": "AssertionError: race lost", "step": 4,
+                    "location": {"file": "tests/test_race.py", "line": 12, "function": "test_race"}} if has_fail else None,
+    }
+else:
+    if mode == "fork":
+        chose_t1 = (forced_step == 3 and forced_tid == 1)
+    else:
+        chose_t1 = (seed != 0)
+    passed = chose_t1
+    events = [
+        {"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": f"seed={seed}"},
+        {"step": 1, "t": 1000, "tid": "T0", "kind": "THREAD_CREATE", "op": "thread.start", "loc": "tests/test_race.py:5", "res": "T1", "detail": ""},
+        {"step": 2, "t": 2000, "tid": "T0", "kind": "STEP", "op": "prep", "loc": "tests/test_race.py:8", "res": "", "detail": ""},
+    ]
+    if chose_t1:
+        events.append({"step": 3, "t": 3000, "tid": "T1", "kind": "MEM_WRITE", "op": "write", "loc": "tests/test_race.py:21", "res": "shared_x", "detail": "ok"})
+        events.append({"step": 4, "t": 4000, "tid": "T0", "kind": "MEM_READ", "op": "read", "loc": "tests/test_race.py:12", "res": "shared_x", "detail": "ok"})
+        write_sched([0, 0, 1, 0])
+    else:
+        events.append({"step": 3, "t": 3000, "tid": "T0", "kind": "MEM_READ", "op": "read", "loc": "tests/test_race.py:12", "res": "shared_x", "detail": "wrong"})
+        events.append({"step": 4, "t": 4000, "tid": "T1", "kind": "MEM_WRITE", "op": "write", "loc": "tests/test_race.py:21", "res": "shared_x", "detail": "wrong"})
+        write_sched([0, 0, 0, 1])
+    emit(events)
+    if cfg.get("recordBranchPoints") or not passed:
+        bp = {"step": 3, "chosenTid": 1 if chose_t1 else 0, "alternatives": [0 if chose_t1 else 1],
+              "loc": "tests/test_race.py:8", "op": "prep"}
+        with open(os.path.join(run_dir, "branch_points.json"), "w") as out:
+            json.dump({"schemaVersion": "rewind-branch-points/v1", "runId": cfg.get("runId"),
+                       "totalBranchPoints": 1, "truncated": False, "branchPoints": [bp]}, out)
+    res = {
+        "status": "pass" if passed else "fail",
+        "exitCode": 0 if passed else 1,
+        "steps": 4,
+        "virtualTimeNs": 4000,
+        "targetReached": True,
+        "validCompletion": True,
+        "replayable": True,
+        "failure": None if passed else {"kind": "assertion", "message": "AssertionError: race lost", "step": 4,
+                                        "location": {"file": "tests/test_race.py", "line": 12, "function": "test_race"}},
+    }
+
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cap_path = proj.join("cap.bin");
+        fs::write(&cap_path, b"dummy").unwrap();
+        let plan = make_python_repro_plan(
+            &proj,
+            &fake_py,
+            "tests/test_race.py::test_race",
+            Vec::new(),
+            "AssertionError",
+            "race lost",
+        );
+
+        let mut a = args(&proj, None);
+        a.seeds = 4;
+        a.store = Some(store_dir);
+        a.json = true;
+
+        let mut out = Vec::new();
+        let _code = run_python_v2_repro_to(&a, &cap_path, &plan, None, &mut out).unwrap();
+        let rep: Value = serde_json::from_slice(&out).unwrap();
+        // Stage 2 must NOT short-circuit to deterministic_failure!
+        let stage2 = rep["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "baseline_isolated")
+            .unwrap();
+        assert_eq!(stage2["status"], "all_failed", "{rep}");
+        assert!(rep["guidedOutcome"].is_object(), "{rep}");
+        assert_eq!(rep["guidedOutcome"]["passed"], 3, "{rep}");
+        assert_eq!(rep["guidedOutcome"]["failed"], 1, "{rep}");
+        assert_eq!(rep["verdict"]["verdict"], "flake_proven", "{rep}");
+        assert_eq!(rep["verdict"]["kind"], "schedule", "{rep}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rt08_all_failing_baseline_with_zero_valid_instrumented_runs_is_inconclusive() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::write(proj.join("tests/test_race.py"), "").unwrap();
+        let store_dir = tmp.path().join("store");
+
+        let fake_py = tmp.path().join("fake_py.sh");
+        fs::write(
+            &fake_py,
+            r#"#!/bin/sh
+if [ "$2" = "pytest" ]; then
+  junit=""
+  for a in "$@"; do
+    case "$a" in
+      --junitxml=*) junit="${a#--junitxml=}" ;;
+    esac
+  done
+  cat > "$junit" <<'XML'
+<testsuite tests="1" failures="1">
+  <testcase classname="tests.test_race" name="test_race" time="0.01">
+    <failure type="AssertionError" message="race lost">tests/test_race.py:12: in test_race
+E   AssertionError: race lost</failure>
+  </testcase>
+</testsuite>
+XML
+  exit 1
+fi
+# Worker fails harness/setup (targetReached=false) -> validRuns=0
+exec /usr/bin/python3 -c '
+import json, os
+with open(os.environ["REWIND_CONFIG"]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump({"status":"harness_error","exitCode":2,"steps":0,"virtualTimeNs":0,"targetReached":False,"failure":None}, out)
+'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cap_path = proj.join("cap.bin");
+        fs::write(&cap_path, b"dummy").unwrap();
+        let plan = make_python_repro_plan(
+            &proj,
+            &fake_py,
+            "tests/test_race.py::test_race",
+            Vec::new(),
+            "AssertionError",
+            "race lost",
+        );
+
+        let mut a = args(&proj, None);
+        a.seeds = 3;
+        a.store = Some(store_dir);
+        a.json = true;
+
+        let mut out = Vec::new();
+        let _code = run_python_v2_repro_to(&a, &cap_path, &plan, None, &mut out).unwrap();
+        let rep: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rep["verdict"]["verdict"], "inconclusive", "{rep}");
+        let stage2 = rep["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "baseline_isolated")
+            .unwrap();
+        assert_eq!(stage2["status"], "all_failed", "{rep}");
+        assert!(
+            rep["guidedOutcome"].is_object(),
+            "Stage 4 must actually execute when baseline is all_failed: {rep}"
+        );
+        assert_eq!(rep["guidedOutcome"]["outcomeBreakdown"]["targetPass"], 0, "{rep}");
+        assert_eq!(rep["guidedOutcome"]["outcomeBreakdown"]["targetFailure"], 0, "{rep}");
+        assert_eq!(rep["guidedOutcome"]["outcomeBreakdown"]["harnessError"], 1, "{rep}");
+    }
+
+    #[test]
+    fn rt08_stage5_verdict_guards_prevent_unsound_deterministic_failure() {
+        use rewind_core::prove::{ProofVerification, PROOF_SCHEMA_VERSION};
+        let mut proof = CausalProof {
+            schema_version: PROOF_SCHEMA_VERSION.to_string(),
+            verdict: ProofVerdict::ProvenDeterministic,
+            cause_kind: "deterministic_bug".to_string(),
+            common_prefix_steps: 2,
+            minimal_diff_size: 0,
+            pivot: None,
+            flipped_order: None,
+            minimal_events_diff: Vec::new(),
+            pass_twin: None,
+            fail_twin: None,
+            necessity_proven: true,
+            sufficiency_proven: true,
+            verification: ProofVerification {
+                pass_replayed_identical: false,
+                fail_replayed_identical: true,
+                prefix_identical: true,
+            },
+            explanation: "0 preemptions".to_string(),
+            original_run_id: Some("r1".into()),
+            target: Some("tests/a.py::test_x".into()),
+            seed: Some(0),
+            factor: None,
+            build_evidence: None,
+            probes_executed: 2,
+            outcome_breakdown: Default::default(),
+            snapshot_stats: None,
+            replay_target: None,
+            replay_config: None,
+            signature_matched: Some(true),
+        };
+        let sig = ExpectedSignature {
+            exception_type: Some("AssertionError".into()),
+            ..Default::default()
+        };
+
+        // 1. Passing run seen in Stage 4 downgrades ProvenDeterministic -> FlakeSuspected.
+        let (v, _, allow) = finalize_python_stage5_verdict(&proof, true, 1, Some(&sig), "r1");
+        assert!(matches!(v, ReproVerdict::FlakeSuspected { .. }), "{v:?}");
+        assert!(!allow);
+
+        // 2. Signature not confirmed when expected_sig is present -> FlakeSuspected.
+        proof.signature_matched = None;
+        let (v, _, allow) = finalize_python_stage5_verdict(&proof, false, 0, Some(&sig), "r1");
+        assert!(matches!(v, ReproVerdict::FlakeSuspected { .. }), "{v:?}");
+        assert!(!allow);
+
+        // 3. Replay verification false -> FlakeSuspected.
+        proof.signature_matched = Some(true);
+        proof.verification.fail_replayed_identical = false;
+        let (v, _, allow) = finalize_python_stage5_verdict(&proof, false, 0, Some(&sig), "r1");
+        assert!(matches!(v, ReproVerdict::FlakeSuspected { .. }), "{v:?}");
+        assert!(!allow);
+
+        // 4. All safeguards satisfied -> DeterministicFailure allowed.
+        proof.verification.fail_replayed_identical = true;
+        let (v, _, allow) = finalize_python_stage5_verdict(&proof, false, 0, Some(&sig), "r1");
+        assert_eq!(v, ReproVerdict::DeterministicFailure);
+        assert!(allow);
+    }
+
+    #[test]
+    fn rt02_python_signature_stack_frame_matching() {
+        let sig = ExpectedSignature {
+            exception_type: Some("AssertionError".into()),
+            stack_contains: vec!["test_race.py:12:test_race".into()],
+            assertion_contains: vec!["race lost".into()],
+            ..Default::default()
+        };
+        assert!(matches_expected_signature_text(
+            &sig,
+            "tests/test_race.py:12: in test_race\nE   AssertionError: race lost"
+        ));
+        assert!(matches_expected_signature_text(
+            &sig,
+            "File \"/app/tests/test_race.py\", line 12, in test_race\nAssertionError: race lost"
+        ));
+        // Wrong line number, wrong file, or wrong function must be rejected.
+        assert!(!matches_expected_signature_text(
+            &sig,
+            "tests/test_race.py:120: in test_race\nE   AssertionError: race lost"
+        ));
+        assert!(!matches_expected_signature_text(
+            &sig,
+            "tests/other.py:12: in test_race\nE   AssertionError: race lost"
+        ));
+        assert!(!matches_expected_signature_text(
+            &sig,
+            "tests/test_race.py:12: in test_other\nE   AssertionError: race lost"
+        ));
     }
 }
