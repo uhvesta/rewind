@@ -2946,6 +2946,7 @@ exit 0
                 tasks: vec![":a".into(), ":b".into()],
                 pass_order: vec![":a".into(), ":b".into()],
                 fail_order: vec![":b".into(), ":a".into()],
+                swapped_pair: (":a".into(), ":b".into()),
                 pass_output_hashes: BTreeMap::from([(
                     "build/out.txt".to_string(),
                     "sha256:aaa".to_string(),

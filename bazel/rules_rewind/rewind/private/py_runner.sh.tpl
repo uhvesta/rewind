@@ -229,6 +229,80 @@ unescape_manifest_field() {
   printf '%s' "$out"
 }
 
+populate_dir_from_src_bash() {
+  local dst_dir="$1" src_dir="$2" depth="${3:-0}"
+  if (( depth > 32 )); then
+    return 0
+  fi
+  local -a entries=()
+  local entry name child_dst
+  while IFS= read -r -d '' entry; do
+    entries+=("$entry")
+  done < <(
+    shopt -s dotglob nullglob
+    for entry in "$src_dir"/*; do
+      printf '%s\0' "$entry"
+    done
+  )
+  if (( ${#entries[@]} == 0 )); then
+    return 0
+  fi
+  for entry in "${entries[@]}"; do
+    name="${entry##*/}"
+    child_dst="$dst_dir/$name"
+    if [[ -e "$child_dst" || -L "$child_dst" ]]; then
+      if [[ -d "$child_dst" && ! -L "$child_dst" && -d "$entry" && ! -L "$entry" ]]; then
+        populate_dir_from_src_bash "$child_dst" "$entry" $(( depth + 1 ))
+      fi
+    else
+      ln -s "$entry" "$child_dst"
+    fi
+  done
+}
+
+materialize_symlink_dir_bash() {
+  local cur="$1"
+  [[ -d "$cur" ]] || return 1
+  local raw_target link_target tmp_dir entry
+  raw_target="$(readlink "$cur")" || return 1
+  if [[ "$raw_target" == /* ]]; then
+    link_target="$raw_target"
+  else
+    link_target="$(dirname "$cur")/$raw_target"
+  fi
+  tmp_dir="$(mktemp -d "$(dirname "$cur")/.rewind-dir.XXXXXX")" || return 1
+  if ! (
+    shopt -s dotglob nullglob
+    for entry in "$link_target"/*; do
+      ln -s "$entry" "$tmp_dir/${entry##*/}" || exit 1
+    done
+  ); then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  if ! rm -f "$cur" || ! mv "$tmp_dir" "$cur"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  return 0
+}
+
+ensure_local_dir_bash() {
+  local cur="$MANIFEST_RUNFILES_ROOT"
+  local part
+  for part in "$@"; do
+    cur="$cur/$part"
+    if [[ -L "$cur" ]]; then
+      materialize_symlink_dir_bash "$cur" || return 1
+    elif [[ -e "$cur" ]]; then
+      [[ -d "$cur" ]] || return 1
+    else
+      mkdir "$cur" || return 1
+    fi
+  done
+  return 0
+}
+
 materialize_manifest_runfiles() {
   local manifest="$1"
   local py_helper="${2:-}"
@@ -238,12 +312,13 @@ materialize_manifest_runfiles() {
 
   if [[ -n "$py_helper" ]]; then
     local py_ok
-    py_ok="$("$py_helper" -c 'import os,sys; print("OK")' 2>/dev/null || true)"
+    py_ok="$("$py_helper" -c 'import os,shutil,sys,tempfile; print("OK")' 2>/dev/null || true)"
     if [[ "$py_ok" == "OK" ]]; then
       "$py_helper" - "$manifest" "$MANIFEST_RUNFILES_ROOT" "$CALLER_PWD" <<'PYEOF'
 import os
-import posixpath
+import shutil
 import sys
+import tempfile
 
 manifest_path, root, caller_pwd = sys.argv[1], sys.argv[2], sys.argv[3]
 
@@ -271,7 +346,77 @@ def unesc(s: str) -> str:
             i += 1
     return "".join(out)
 
-created_dirs = set()
+def resolve_src(val: str) -> str:
+    return val if os.path.isabs(val) else os.path.abspath(os.path.join(caller_pwd, val))
+
+def populate_dir_from_src(dst_dir: str, src_dir: str, seen_dirs: set) -> None:
+    try:
+        st = os.stat(src_dir)
+    except OSError:
+        return
+    key_id = (st.st_dev, st.st_ino)
+    if key_id in seen_dirs:
+        return
+    seen_dirs.add(key_id)
+    try:
+        names = os.listdir(src_dir)
+    except OSError:
+        seen_dirs.remove(key_id)
+        return
+    for name in names:
+        child_src = os.path.join(src_dir, name)
+        child_dst = os.path.join(dst_dir, name)
+        if os.path.lexists(child_dst):
+            if os.path.isdir(child_dst) and not os.path.islink(child_dst) and os.path.isdir(child_src):
+                populate_dir_from_src(child_dst, child_src, seen_dirs)
+        else:
+            os.symlink(child_src, child_dst)
+    seen_dirs.remove(key_id)
+
+def materialize_symlink_dir(cur: str) -> bool:
+    if not os.path.isdir(cur):
+        return False
+    raw_target = os.readlink(cur)
+    link_target = (
+        raw_target
+        if os.path.isabs(raw_target)
+        else os.path.abspath(os.path.join(os.path.dirname(cur), raw_target))
+    )
+    try:
+        entries = os.listdir(link_target)
+    except OSError:
+        return False
+    tmp_dir = tempfile.mkdtemp(dir=os.path.dirname(cur), prefix=".rewind-dir.")
+    try:
+        for name in entries:
+            os.symlink(os.path.join(link_target, name), os.path.join(tmp_dir, name))
+        os.unlink(cur)
+        os.rename(tmp_dir, cur)
+    except OSError:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return False
+    return True
+
+def ensure_local_dir(rel_parts: list, real_dirs: set) -> bool:
+    cur = root
+    for part in rel_parts:
+        cur = os.path.join(cur, part)
+        if cur in real_dirs:
+            continue
+        if os.path.islink(cur):
+            if not materialize_symlink_dir(cur):
+                return False
+            real_dirs.add(cur)
+        elif os.path.lexists(cur):
+            if not os.path.isdir(cur):
+                return False
+            real_dirs.add(cur)
+        else:
+            os.mkdir(cur)
+            real_dirs.add(cur)
+    return True
+
+real_dirs = set()
 with open(manifest_path, "r", encoding="utf-8", errors="surrogateescape") as fh:
     for raw in fh:
         line = raw.rstrip("\r\n")
@@ -295,24 +440,27 @@ with open(manifest_path, "r", encoding="utf-8", errors="surrogateescape") as fh:
         parts = [p for p in key.split("/") if p and p != "."]
         if not parts or any(p == ".." for p in parts):
             continue
+        if len(parts) > 1 and not ensure_local_dir(parts[:-1], real_dirs):
+            continue
         dst = os.path.join(root, *parts)
-        parent = os.path.dirname(dst)
-        if parent not in created_dirs:
-            os.makedirs(parent, exist_ok=True)
-            created_dirs.add(parent)
         if os.path.lexists(dst):
+            if val and os.path.isdir(dst) and not os.path.islink(dst):
+                src = resolve_src(val)
+                if os.path.isdir(src):
+                    populate_dir_from_src(dst, src, set())
             continue
         if not val:
             open(dst, "ab").close()
         else:
-            src = val if os.path.isabs(val) else os.path.abspath(os.path.join(caller_pwd, val))
+            src = resolve_src(val)
             os.symlink(src, dst)
 PYEOF
       return 0
     fi
   fi
 
-  local line rest key val parent dst src last_parent=""
+  local line rest key val rem seg bad_key dst src part n
+  local -a parts=()
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     [[ -z "$line" ]] && continue
@@ -326,24 +474,59 @@ PYEOF
       key="${line%% *}"
       val="${line#* }"
     fi
-    [[ -z "$key" || "$key" == /* || "/$key/" == *"/../"* ]] && continue
-    dst="$MANIFEST_RUNFILES_ROOT/$key"
-    parent="$(dirname "$dst")"
-    if [[ "$parent" != "$last_parent" ]]; then
-      mkdir -p "$parent"
-      last_parent="$parent"
-    fi
-    if [[ ! -e "$dst" && ! -L "$dst" ]]; then
-      if [[ -z "$val" ]]; then
-        : > "$dst"
+    [[ -z "$key" || "$key" == /* ]] && continue
+    rem="$key"
+    bad_key=false
+    parts=()
+    while [[ -n "$rem" ]]; do
+      if [[ "$rem" == */* ]]; then
+        seg="${rem%%/*}"
+        rem="${rem#*/}"
       else
+        seg="$rem"
+        rem=""
+      fi
+      if [[ -z "$seg" || "$seg" == "." ]]; then
+        continue
+      elif [[ "$seg" == ".." ]]; then
+        bad_key=true
+        break
+      fi
+      parts+=("$seg")
+    done
+    n=${#parts[@]}
+    if [[ "$bad_key" == "true" ]] || (( n == 0 )); then
+      continue
+    fi
+    if (( n > 1 )); then
+      ensure_local_dir_bash "${parts[@]:0:n-1}" || continue
+    fi
+    dst="$MANIFEST_RUNFILES_ROOT"
+    for part in "${parts[@]}"; do
+      dst="$dst/$part"
+    done
+    if [[ -e "$dst" || -L "$dst" ]]; then
+      if [[ -n "$val" && -d "$dst" && ! -L "$dst" ]]; then
         if [[ "$val" != /* ]]; then
           src="$CALLER_PWD/$val"
         else
           src="$val"
         fi
-        ln -s "$src" "$dst"
+        if [[ -d "$src" ]]; then
+          populate_dir_from_src_bash "$dst" "$src" 0
+        fi
       fi
+      continue
+    fi
+    if [[ -z "$val" ]]; then
+      : > "$dst"
+    else
+      if [[ "$val" != /* ]]; then
+        src="$CALLER_PWD/$val"
+      else
+        src="$val"
+      fi
+      ln -s "$src" "$dst"
     fi
   done < "$manifest"
 }

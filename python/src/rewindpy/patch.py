@@ -546,7 +546,8 @@ def _patched_orig_Thread_start(self: Any) -> None:
         if getattr(self, "_rewind_managed", None) is not None:
             self._rewind_managed = None
         raise
-    self._rewind_managed = mt
+    if getattr(self, "_rewind_managed", None) is None:
+        self._rewind_managed = mt
 
 
 def _patched_orig_Thread_join(self: Any, timeout: float | None = None) -> None:
@@ -3469,6 +3470,16 @@ def _patched_socket_connect_ex(self: Any, address: Any) -> int:
 
 
 def _patched_socket_close(self: Any) -> Any:
+    io_refs = getattr(self, "_io_refs", 0)
+    has_open_io_refs = (
+        isinstance(io_refs, int) and not isinstance(io_refs, bool) and io_refs > 0
+    )
+    try:
+        self._closed = True
+    except AttributeError:
+        pass
+    if has_open_io_refs:
+        return None
     sota_cfg = get_sota_config() if is_sota_enabled() else None
     if sota_cfg is not None and sota_cfg.net_replay:
         try:

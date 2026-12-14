@@ -420,7 +420,6 @@ fn select_launch_for_task<'a>(
         .test_launches
         .iter()
         .find(|l| l.task_path == task_path)
-        .or_else(|| capsule.test_launches.first())
 }
 
 /// Reconstruct the exact JVM test launch plan from `capsule.test_launches` and `capsule.test_runs`.
@@ -428,11 +427,21 @@ fn select_launch_for_task<'a>(
 /// Preserves the recorded test execution order up to and including the failing test on the
 /// failing fork, and strips redacted `sha256:` `-D` JVM arguments and system properties.
 pub fn build_launch_plan(capsule: &CapsuleV1, capsule_path: &Path) -> Result<ReproLaunchPlan> {
+    match build_launch_plan_inner(capsule, capsule_path) {
+        Ok(plan) => Ok(plan),
+        Err(reason) => bail!("{reason}"),
+    }
+}
+
+fn build_launch_plan_inner(
+    capsule: &CapsuleV1,
+    capsule_path: &Path,
+) -> std::result::Result<ReproLaunchPlan, String> {
     if capsule.test_launches.is_empty() {
-        bail!(
+        return Err(format!(
             "capsule '{}' has no testLaunches to reconstruct a test command",
             capsule_path.display()
-        );
+        ));
     }
 
     let mut ordered_runs: Vec<&CapsuleTestRun> = capsule.test_runs.iter().collect();
@@ -450,11 +459,58 @@ pub fn build_launch_plan(capsule: &CapsuleV1, capsule_path: &Path) -> Result<Rep
             || f.method_name.is_some()
     });
 
-    let task_path = failing_run
-        .map(|r| r.task_path.clone())
-        .or_else(|| fallback_failure.map(|f| f.task_path.clone()))
-        .or_else(|| capsule.test_launches.first().map(|l| l.task_path.clone()))
-        .unwrap_or_else(|| ":test".to_string());
+    let known_failing_task = failing_run
+        .map(|r| r.task_path.as_str())
+        .or_else(|| fallback_failure.map(|f| f.task_path.as_str()))
+        .or_else(|| {
+            capsule
+                .failures
+                .iter()
+                .find(|f| !f.task_path.trim().is_empty())
+                .map(|f| f.task_path.as_str())
+        })
+        .or_else(|| {
+            capsule
+                .tasks
+                .iter()
+                .find(|t| is_failure_outcome(&t.outcome) && !t.task_path.trim().is_empty())
+                .map(|t| t.task_path.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (task_path, launch) = match known_failing_task {
+        Some(failing_task) => {
+            let launch = select_launch_for_task(capsule, failing_task).ok_or_else(|| {
+                let available: Vec<&str> = capsule
+                    .test_launches
+                    .iter()
+                    .map(|l| l.task_path.as_str())
+                    .collect();
+                format!(
+                    "capsule '{}' has no testLaunch matching failing task '{}' (available: [{}])",
+                    capsule_path.display(),
+                    failing_task,
+                    available.join(", ")
+                )
+            })?;
+            (failing_task.to_string(), launch)
+        }
+        None => {
+            let launch = capsule.test_launches.first().ok_or_else(|| {
+                format!(
+                    "capsule '{}' has no testLaunches to reconstruct a test command",
+                    capsule_path.display()
+                )
+            })?;
+            let tp = if launch.task_path.trim().is_empty() {
+                ":test".to_string()
+            } else {
+                launch.task_path.clone()
+            };
+            (tp, launch)
+        }
+    };
 
     let failing_class = failing_run
         .and_then(|r| r.class_name.clone())
@@ -493,9 +549,6 @@ pub fn build_launch_plan(capsule: &CapsuleV1, capsule_path: &Path) -> Result<Rep
     if test_order.is_empty() && target != task_path {
         test_order.push(target.clone());
     }
-
-    let launch = select_launch_for_task(capsule, &task_path)
-        .expect("checked test_launches non-empty above");
 
     let mut jvm_args = Vec::with_capacity(launch.jvm_args.len());
     let mut redacted_args_filtered = 0usize;
@@ -2706,14 +2759,54 @@ pub fn execute_repro_with_local_env(
         });
     }
 
+    let plan = match build_launch_plan_inner(capsule, &cfg.capsule_path) {
+        Ok(plan) => plan,
+        Err(reason) => {
+            stages.push(ReproStageRecord {
+                stage: 1,
+                name: "capsule_signature_classify".to_string(),
+                status: "inconclusive".to_string(),
+                detail: reason.clone(),
+            });
+            let verdict = ReproVerdict::Inconclusive { reason };
+            let next_commands = build_next_commands(
+                &verdict,
+                &target,
+                &cfg.project_dir,
+                None,
+                None,
+                &signatures,
+                &[],
+            );
+            return Ok(ReproReport {
+                schema_version: REPRO_SCHEMA_VERSION.to_string(),
+                verdict,
+                target,
+                capsule_path: cfg.capsule_path.clone(),
+                env_mismatches,
+                signatures,
+                launch_plan: None,
+                stages,
+                uninstrumented_runs: Vec::new(),
+                order_probe: None,
+                guided_outcome: None,
+                proof: None,
+                failing_run_id: None,
+                culprit_ranges: Vec::new(),
+                next_commands,
+                expected_signature: effective_signature,
+                signature_matched_runs: 0,
+                unmatched_failures: 0,
+            });
+        }
+    };
+
     stages.push(ReproStageRecord {
         stage: 1,
         name: "capsule_signature_classify".to_string(),
         status: "ok".to_string(),
         detail: format!("Matched {} non-infra signature(s)", signatures.len()),
     });
-
-    let plan = build_launch_plan(capsule, &cfg.capsule_path)?;
     let sig = effective_signature.as_ref().filter(|s| !s.is_empty());
     let victim = plan.target.clone();
     let mut report = ReproReport {
@@ -5649,6 +5742,102 @@ mod tests {
                 );
             }
             other => panic!("expected FlakeSuspected downgrade, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_launch_plan_and_repro_reject_unmatched_failing_task_launch() {
+        let dir = tempdir().unwrap();
+        let (mut base_cap, cap_path) = sample_capsule(dir.path());
+        // Only `:unitTest` has launch metadata.
+        base_cap.test_launches = vec![CapsuleTestLaunch {
+            task_path: ":unitTest".to_string(),
+            jdk_version: Some("17".to_string()),
+            jdk_home: Some("/jdk/17".to_string()),
+            executable: Some("/jdk/17/bin/java".to_string()),
+            jvm_args: vec![],
+            classpath: base_cap.test_launches[0].classpath.clone(),
+            system_properties: BTreeMap::new(),
+            env_vars: BTreeMap::new(),
+            working_dir: Some(dir.path().display().to_string()),
+            max_parallel_forks: Some(1),
+            fork_every: Some(0),
+        }];
+        base_cap.test_runs.clear();
+        base_cap.failures.clear();
+        base_cap.tasks.clear();
+
+        assert!(select_launch_for_task(&base_cap, ":integrationTest").is_none());
+        assert!(select_launch_for_task(&base_cap, ":unitTest").is_some());
+
+        // Case A: failing test run in `:integrationTest`, passing run in `:unitTest`.
+        let mut cap_a = base_cap.clone();
+        cap_a.test_runs = vec![
+            CapsuleTestRun {
+                task_path: ":unitTest".to_string(),
+                class_name: Some("com.example.UnitTest".to_string()),
+                method_name: "ok".to_string(),
+                outcome: "PASSED".to_string(),
+                order: 0,
+                ..Default::default()
+            },
+            CapsuleTestRun {
+                task_path: ":integrationTest".to_string(),
+                class_name: Some("com.example.IntegrationTest".to_string()),
+                method_name: "fails".to_string(),
+                outcome: "FAILED".to_string(),
+                order: 1,
+                ..Default::default()
+            },
+        ];
+
+        // Case B: failure recorded in `capsule.failures` under `:integrationTest` with empty test_runs.
+        let mut cap_b = base_cap.clone();
+        cap_b.failures = vec![CapsuleFailure {
+            task_path: ":integrationTest".to_string(),
+            kind: "test_failure".to_string(),
+            summary: Some("Boom".to_string()),
+            class_name: Some("com.example.IntegrationTest".to_string()),
+            method_name: Some("fails".to_string()),
+            fork: None,
+            exception_chain: vec![],
+        }];
+
+        // Case C: only `capsule.tasks` records `:integrationTest` FAILED.
+        let mut cap_c = base_cap;
+        cap_c.tasks = vec![CapsuleTaskRecord {
+            order: 0,
+            task_path: ":integrationTest".to_string(),
+            start_ms: 0,
+            duration_ms: 10,
+            outcome: "FAILED".to_string(),
+            failure_summary: Some("failed".to_string()),
+            exception_chain: vec![],
+        }];
+
+        let cfg = repro_cfg(dir.path(), cap_path.clone());
+        let exec = ScriptedExecutor::new(|order| victim_pass_run(order));
+
+        for cap in [cap_a, cap_b, cap_c] {
+            let err = build_launch_plan(&cap, &cap_path).unwrap_err().to_string();
+            assert!(
+                err.contains(":integrationTest"),
+                "expected missing launch error for :integrationTest, got: {err}"
+            );
+
+            let report =
+                execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec)
+                    .unwrap();
+            assert!(report.launch_plan.is_none());
+            match &report.verdict {
+                ReproVerdict::Inconclusive { reason } => {
+                    assert!(
+                        reason.contains(":integrationTest"),
+                        "unexpected inconclusive reason: {reason}"
+                    );
+                }
+                other => panic!("expected Inconclusive verdict, got {other:?}"),
+            }
         }
     }
 }

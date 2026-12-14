@@ -489,6 +489,31 @@ abstract class RewindIsolatedOrderGateService :
     }
 
     /**
+     * Pre-execution validation invoked by [RewindValidateTaskOrderTask] strictly before any
+     * participating task's `doFirst` (including late-registered `doFirst` actions) can run.
+     */
+    fun validatePreExecution() {
+        val spec = activeSpec()
+        effectiveOrderedTasks(spec)
+        if (!shouldFailOnOrderViolation()) return
+        val resolutionErr = orderResolutionFailure()
+        val rejected = rejectedOrderFailure()
+        val detail = when {
+            resolutionErr != null -> "$resolutionErr (${recordedViolations().joinToString("; ")})"
+            rejected.isNotEmpty() ->
+                "rejected forced-order constraint(s): ${rejected.joinToString("; ")}"
+            isSeedOrderNotEnforced() ->
+                "no planned-task execution list is available to enforce seeded task order."
+            else -> null
+        }
+        if (detail != null) {
+            throw GradleException(
+                "[rewind] Strict task ordering could not be enforced: $detail"
+            )
+        }
+    }
+
+    /**
      * Blocks until all planned predecessors of [taskPath] in the active order have completed,
      * a task failure occurs, the service closes, or [Params.gateTimeoutMs] elapses.
      *
@@ -678,7 +703,10 @@ abstract class RewindIsolatedOrderGateService :
     override fun onFinish(event: FinishEvent) {
         if (event !is TaskFinishEvent) return
         val taskPath = event.descriptor.taskPath
-        if (taskPath.substringAfterLast(':') == RewindStaleOutputCleaner.CLEAN_TASK_NAME) {
+        val leafName = taskPath.substringAfterLast(':')
+        if (leafName == RewindStaleOutputCleaner.CLEAN_TASK_NAME ||
+            leafName == RewindOrderGateValidator.VALIDATE_TASK_NAME
+        ) {
             return
         }
         val result = event.result
@@ -787,6 +815,37 @@ abstract class RewindIsolatedOrderGateService :
         val expectedOrder = explicitOrder.ifEmpty { seededOrder }
         val violations = ArrayList(recordedViolations)
         var enforced = recordedEnforced
+        var effectiveNotEnforcedReason = notEnforcedReason
+        val isFromControl = synchronized(specLock) {
+            specFromControlFile && spec == cachedSpec
+        }
+        if (!isFromControl && (spec.orderedTasks.isNotEmpty() || spec.swapTaskPair != null)) {
+            val requestedTokens = if (spec.orderedTasks.isNotEmpty()) {
+                spec.orderedTasks
+            } else {
+                listOfNotNull(spec.swapTaskPair?.first, spec.swapTaskPair?.second)
+            }
+            val missingEndpoints = if (plannedSnapshot.isNotEmpty()) {
+                RewindTaskOrderService.resolveConfiguredOrder(
+                    orderedTokens = spec.orderedTasks,
+                    swapPair = spec.swapTaskPair,
+                    plannedTasks = plannedSnapshot,
+                    fromControlFile = false
+                ).unresolvedTokens
+            } else {
+                val executedSet = executedSnapshot.toHashSet()
+                requestedTokens.filter { tok ->
+                    RewindTaskOrderService.resolveTaskPath(tok, executedSet) == null
+                }
+            }
+            if (missingEndpoints.isNotEmpty()) {
+                enforced = false
+                effectiveNotEnforcedReason = effectiveNotEnforcedReason ?: "unresolved_order_tokens"
+                violations.add(
+                    "orderEndpoints: requested task order endpoint(s) not present in scheduled graph: ${missingEndpoints.joinToString(", ")}"
+                )
+            }
+        }
         if (effectiveCleanUnperformed != null) {
             enforced = false
             violations.add("cleanStaleOutputs: unperformed ($effectiveCleanUnperformed)")
@@ -835,8 +894,8 @@ abstract class RewindIsolatedOrderGateService :
         } else if (explicitOrder.isNotEmpty() && resolutionErr == null && (spec.orderedTasks.isNotEmpty() || spec.swapTaskPair != null)) {
             lines.add("# rewind resolvedTaskOrder=${explicitOrder.joinToString(",")}")
         }
-        if (notEnforcedReason != null) {
-            lines.add("# rewind seedOrderNotEnforced=$notEnforcedReason")
+        if (effectiveNotEnforcedReason != null) {
+            lines.add("# rewind seedOrderNotEnforced=$effectiveNotEnforcedReason")
         } else if (!enforced && resolutionErr != null) {
             lines.add("# rewind seedOrderNotEnforced=$resolutionErr")
         } else if (!enforced && rejectedSnapshot.isNotEmpty()) {
@@ -1335,7 +1394,11 @@ abstract class RewindIsolatedOrderGateService :
                 runCatching { project.isolated.rootProject.projectDirectory.asFile }
                     .getOrElse { project.rootDir }
             }
-            val resolvedControlFile = controlFile ?: File(rootDirFile, ".rewind/active-task-order.bin")
+            val resolvedControlFile = when {
+                controlFile == null -> File(rootDirFile, ".rewind/active-task-order.bin")
+                controlFile.isAbsolute -> controlFile
+                else -> File(rootDirFile, controlFile.path)
+            }
             val isolatedProjects = RewindPlugin.isIsolatedProjectsEnabled(project)
             val isNewRegistration = project.gradle.sharedServices.registrations.findByName(SERVICE_NAME) == null
 
@@ -1411,6 +1474,7 @@ abstract class RewindIsolatedOrderGateService :
             project: Project,
             serviceProvider: Provider<RewindIsolatedOrderGateService>,
             cleanerServiceProvider: Provider<RewindStaleOutputCleanerService>? = null,
+            validateTaskProvider: Provider<out Task>? = null,
             taskFilter: (Task) -> Boolean = { true }
         ) {
             project.tasks.configureEach {
@@ -1418,6 +1482,9 @@ abstract class RewindIsolatedOrderGateService :
                 usesService(serviceProvider)
                 if (cleanerServiceProvider != null) {
                     usesService(cleanerServiceProvider)
+                }
+                if (validateTaskProvider != null) {
+                    dependsOn(validateTaskProvider)
                 }
                 val taskPath = path
                 doFirst(RewindIsolatedOrderGateEnterAction(serviceProvider, taskPath, cleanerServiceProvider))

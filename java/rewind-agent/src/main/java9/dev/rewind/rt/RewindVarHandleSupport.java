@@ -86,6 +86,181 @@ final class RewindVarHandleSupport {
         }
     }
 
+    /** Whether {@code accessMode} and {@code methodType} are compatible with {@code vh} for invoker dispatch. */
+    static boolean isInvokerTypeCompatible(Object vh, Object accessMode, Object methodType, boolean exact) {
+        if (!(vh instanceof VarHandle) || !(accessMode instanceof VarHandle.AccessMode)
+                || !(methodType instanceof MethodType)) {
+            return false;
+        }
+        VarHandle h = (VarHandle) vh;
+        VarHandle.AccessMode mode = (VarHandle.AccessMode) accessMode;
+        MethodType expectedType = (MethodType) methodType;
+        try {
+            if (!h.isAccessModeSupported(mode)) {
+                return false;
+            }
+            MethodType amt = h.accessModeType(mode);
+            if (exact || hasInvokeExactBehavior(h)) {
+                return amt.equals(expectedType);
+            }
+            h.toMethodHandle(mode).asType(expectedType);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * Whether a {@code VarHandle.compareAndExchange*} witness matches {@code expected} under JVM semantics:
+     * reference identity for reference variables, raw-bit equality for {@code float}/{@code double}, and
+     * underlying primitive equality for integral/{@code boolean}/{@code char} variables.
+     */
+    static boolean varHandleExchangeSucceeded(Object vh, Object witness, Object expected) {
+        if (!(vh instanceof VarHandle)) {
+            return witness == expected;
+        }
+        Class<?> varType = ((VarHandle) vh).varType();
+        if (!varType.isPrimitive()) {
+            return witness == expected;
+        }
+        if (witness == null || expected == null) {
+            return false;
+        }
+        if (varType == float.class) {
+            Float wf = toFloatFromWitness(witness);
+            Float ef = toFloat(expected);
+            return wf != null && ef != null
+                    && Float.floatToRawIntBits(wf.floatValue()) == Float.floatToRawIntBits(ef.floatValue());
+        }
+        if (varType == double.class) {
+            Double wd = toDouble(witness);
+            Double ed = toDouble(expected);
+            return wd != null && ed != null
+                    && Double.doubleToRawLongBits(wd.doubleValue()) == Double.doubleToRawLongBits(ed.doubleValue());
+        }
+        if (varType == boolean.class) {
+            return witness instanceof Boolean && expected instanceof Boolean
+                    && ((Boolean) witness).booleanValue() == ((Boolean) expected).booleanValue();
+        }
+        if (varType == char.class) {
+            Character wc = toCharFromWitness(witness);
+            return wc != null && expected instanceof Character
+                    && wc.charValue() == ((Character) expected).charValue();
+        }
+        if (varType == byte.class) {
+            return witness instanceof Number && expected instanceof Byte
+                    && ((Number) witness).byteValue() == ((Byte) expected).byteValue();
+        }
+        if (varType == short.class) {
+            return witness instanceof Number
+                    && (expected instanceof Short || expected instanceof Byte)
+                    && ((Number) witness).shortValue() == ((Number) expected).shortValue();
+        }
+        if (varType == int.class) {
+            Integer ei = toInt(expected);
+            if (ei == null) {
+                return false;
+            }
+            if (witness instanceof Integer || witness instanceof Long || witness instanceof Double) {
+                return ((Number) witness).intValue() == ei.intValue();
+            }
+            if (witness instanceof Float) {
+                float wf = ((Float) witness).floatValue();
+                float ef = (float) ei.intValue();
+                return wf == ef && ((int) wf) == ei.intValue();
+            }
+            return false;
+        }
+        if (varType == long.class) {
+            Long el = toLong(expected);
+            if (el == null) {
+                return false;
+            }
+            if (witness instanceof Long) {
+                return ((Long) witness).longValue() == el.longValue();
+            }
+            if (witness instanceof Float) {
+                float wf = ((Float) witness).floatValue();
+                float ef = (float) el.longValue();
+                return wf == ef && ((long) wf) == el.longValue();
+            }
+            if (witness instanceof Double) {
+                double wd = ((Double) witness).doubleValue();
+                double ed = (double) el.longValue();
+                return wd == ed && ((long) wd) == el.longValue();
+            }
+            return false;
+        }
+        return witness.equals(expected);
+    }
+
+    private static Character toCharFromWitness(Object v) {
+        if (v instanceof Character) {
+            return (Character) v;
+        }
+        if (v instanceof Integer || v instanceof Long || v instanceof Float || v instanceof Double) {
+            return Character.valueOf((char) ((Number) v).intValue());
+        }
+        return null;
+    }
+
+    private static Float toFloatFromWitness(Object v) {
+        if (v instanceof Float) {
+            return (Float) v;
+        }
+        if (v instanceof Double) {
+            return Float.valueOf(((Double) v).floatValue());
+        }
+        return toFloat(v);
+    }
+
+    private static Integer toInt(Object v) {
+        if (v instanceof Integer || v instanceof Short || v instanceof Byte) {
+            return Integer.valueOf(((Number) v).intValue());
+        }
+        if (v instanceof Character) {
+            return Integer.valueOf(((Character) v).charValue());
+        }
+        return null;
+    }
+
+    private static Long toLong(Object v) {
+        if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) {
+            return Long.valueOf(((Number) v).longValue());
+        }
+        if (v instanceof Character) {
+            return Long.valueOf(((Character) v).charValue());
+        }
+        return null;
+    }
+
+    private static Float toFloat(Object v) {
+        if (v instanceof Float) {
+            return (Float) v;
+        }
+        if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) {
+            return Float.valueOf(((Number) v).floatValue());
+        }
+        if (v instanceof Character) {
+            return Float.valueOf((float) ((Character) v).charValue());
+        }
+        return null;
+    }
+
+    private static Double toDouble(Object v) {
+        if (v instanceof Double) {
+            return (Double) v;
+        }
+        if (v instanceof Float || v instanceof Long || v instanceof Integer
+                || v instanceof Short || v instanceof Byte) {
+            return Double.valueOf(((Number) v).doubleValue());
+        }
+        if (v instanceof Character) {
+            return Double.valueOf((double) ((Character) v).charValue());
+        }
+        return null;
+    }
+
     /**
      * Whether the weak CAS {@code name} with {@code args} (coordinates, expected, new; boxed) at a call site of type
      * {@code descriptor} would complete without throwing: access mode supported, call-site type accepted (exact

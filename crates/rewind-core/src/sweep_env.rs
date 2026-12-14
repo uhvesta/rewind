@@ -962,4 +962,110 @@ exit 0
         assert_eq!(posix_locale_language_and_country("_TR"), ("", "TR"));
         assert_eq!(posix_locale_language_and_country("ja"), ("ja", ""));
     }
+
+    #[test]
+    fn sweep_env_preserves_explicit_tz_and_lang_overrides_under_scrub_env() {
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+
+        let _env_lock = crate::runner::tests::lock_clear_no_cache();
+        let prev_canary = std::env::var_os("REWIND_M06_CANARY");
+        std::env::set_var("REWIND_M06_CANARY", "parent_secret");
+        struct ResetCanary(Option<std::ffi::OsString>);
+        impl Drop for ResetCanary {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("REWIND_M06_CANARY", v),
+                    None => std::env::remove_var("REWIND_M06_CANARY"),
+                }
+            }
+        }
+        let _canary_guard = ResetCanary(prev_canary);
+
+        struct CaptureSweepAdapter {
+            seen: Mutex<Vec<(String, String, String, String)>>,
+            log_path: PathBuf,
+        }
+        impl WorkerAdapter for CaptureSweepAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let _ = self;
+                let script = format!(
+                    r#"
+run_dir="$1"
+log_file="$2"
+echo '{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}' > "$run_dir/events.jsonl"
+printf '%s|%s|%s|%s\n' "${{TZ:-__UNSET__}}" "${{LANG:-__UNSET__}}" "${{LC_ALL:-__UNSET__}}" "${{REWIND_M06_CANARY:-__UNSET__}}" >> "$log_file"
+echo '{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}' > "$run_dir/.worker_result.json"
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script,
+                        "sh".to_string(),
+                        run_dir.display().to_string(),
+                        self.log_path.display().to_string(),
+                    ],
+                    // Mirror real JvmWorker default adapter env (`("TZ", "UTC")` & `("LC_ALL", "C")`)
+                    env: vec![
+                        ("TZ".to_string(), "UTC".to_string()),
+                        ("LC_ALL".to_string(), "C".to_string()),
+                    ],
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let log_path = dir.path().join("observed_env.log");
+        let adapter = CaptureSweepAdapter {
+            seen: Mutex::new(Vec::new()),
+            log_path: log_path.clone(),
+        };
+        let mut req = base_req();
+        req.perturbations.scrub_env = true;
+
+        let report = execute_sweep_env(&store, &adapter, &req, None, true).unwrap();
+        assert_eq!(report.factors_tested.len(), 9);
+        drop(adapter.seen);
+
+        let lines: Vec<String> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        // 1 baseline + 9 factor probes = 10 invocations, all scrubbed of parent REWIND_M06_CANARY.
+        assert_eq!(lines.len(), 10, "observed lines: {lines:?}");
+        for line in &lines {
+            assert!(
+                line.ends_with("|__UNSET__"),
+                "scrub_env must strip non-essential parent vars: {line}"
+            );
+        }
+        assert!(
+            lines.iter().any(|l| l.starts_with("America/New_York|")),
+            "expected explicit Timezone sweep factor America/New_York to win over scrubbed default: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("Asia/Tokyo|")),
+            "expected explicit Timezone sweep factor Asia/Tokyo: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("|tr_TR.UTF-8|tr_TR.UTF-8|")),
+            "expected explicit Locale sweep factor tr_TR.UTF-8 for LANG and LC_ALL: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("|de_DE.UTF-8|de_DE.UTF-8|")),
+            "expected explicit Locale sweep factor de_DE.UTF-8 for LANG and LC_ALL: {lines:?}"
+        );
+    }
 }

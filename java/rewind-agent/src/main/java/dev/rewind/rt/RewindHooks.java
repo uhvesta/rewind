@@ -1129,37 +1129,36 @@ public final class RewindHooks {
             boolean establishHb, String sourceFile, int line) {
         String opName = (methodName != null && !methodName.isEmpty()) ? methodName : "set";
         Object keyTarget = target != null ? target : vh;
-        onVarHandleAccess("java/lang/invoke/VarHandle", opName, sourceFile, line);
+        if ((STALE_READS_ACTIVE || (establishHb && RewindScheduler.isDetectRacesActive()))
+                && RewindScheduler.isActive() && keyTarget != null) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                String fieldId = "vh#" + identityHashCode(vh);
+                sched.recordWeakWrite(
+                        keyTarget, fieldId, oldVal, boxedVal,
+                        establishHb, fileLoc(sourceFile, line));
+            }
+        }
         onAtomicTarget(keyTarget, "java/lang/invoke/VarHandle", opName, sourceFile, line);
-        if ((!STALE_READS_ACTIVE && !(establishHb && RewindScheduler.isDetectRacesActive()))
-                || !RewindScheduler.isActive() || keyTarget == null) {
-            return;
-        }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched != null) {
-            String fieldId = "vh#" + identityHashCode(vh);
-            sched.recordWeakWrite(
-                    keyTarget, fieldId, oldVal, boxedVal,
-                    establishHb, fileLoc(sourceFile, line));
-        }
+        onVarHandleAccess("java/lang/invoke/VarHandle", opName, sourceFile, line);
     }
 
     public static Object varHandleMaybeStaleObject(
             Object vh, Object target, Object actualVal, boolean establishHb, String sourceFile, int line) {
         String opName = establishHb ? "getVolatile" : "get";
         Object keyTarget = target != null ? target : vh;
-        onVarHandleAccess("java/lang/invoke/VarHandle", opName, sourceFile, line);
+        Object res = actualVal;
+        if ((STALE_READS_ACTIVE || (establishHb && RewindScheduler.isDetectRacesActive()))
+                && RewindScheduler.isActive() && keyTarget != null) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                String fieldId = "vh#" + identityHashCode(vh);
+                res = sched.maybeStaleWeakRead(keyTarget, fieldId, actualVal, establishHb, fileLoc(sourceFile, line));
+            }
+        }
         onAtomicTarget(keyTarget, "java/lang/invoke/VarHandle", opName, sourceFile, line);
-        if ((!STALE_READS_ACTIVE && !(establishHb && RewindScheduler.isDetectRacesActive()))
-                || !RewindScheduler.isActive() || keyTarget == null) {
-            return actualVal;
-        }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched == null) {
-            return actualVal;
-        }
-        String fieldId = "vh#" + identityHashCode(vh);
-        return sched.maybeStaleWeakRead(keyTarget, fieldId, actualVal, establishHb, fileLoc(sourceFile, line));
+        onVarHandleAccess("java/lang/invoke/VarHandle", opName, sourceFile, line);
+        return res;
     }
 
     public static int varHandleMaybeStaleInt(

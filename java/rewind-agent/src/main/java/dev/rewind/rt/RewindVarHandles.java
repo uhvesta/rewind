@@ -382,10 +382,29 @@ public final class RewindVarHandles {
                 || !RewindVarHandleSupport.isAccessModeSupported(vh, accessMode)) {
             return;
         }
+        retireIfStaticHandle(vh, "varhandle_to_methodhandle");
+    }
+
+    /**
+     * Conservatively requests loader retirement when invoking a mutating {@code MethodHandle} returned by
+     * {@code MethodHandles.varHandleInvoker} or {@code MethodHandles.varHandleExactInvoker} on a static {@code VarHandle}.
+     */
+    public static void onVarHandleInvoker(Object vh, Object accessMode, Object methodType, boolean exact) {
+        if (!RewindStaticUndoLog.ACTIVE || vh == null || accessMode == null) {
+            return;
+        }
+        if (!RewindVarHandleSupport.isMutatingAccessMode(accessMode)
+                || !RewindVarHandleSupport.isInvokerTypeCompatible(vh, accessMode, methodType, exact)) {
+            return;
+        }
+        retireIfStaticHandle(vh, "varhandle_invoker");
+    }
+
+    private static void retireIfStaticHandle(Object vh, String reasonPrefix) {
         Location loc = lookup(vh);
         if (loc == null) {
             if (RewindVarHandleSupport.coordinateCount(vh) == 0) {
-                RewindStaticUndoLog.requireRetire("varhandle_to_methodhandle_unknown_static:" + describe(vh));
+                RewindStaticUndoLog.requireRetire(reasonPrefix + "_unknown_static:" + describe(vh));
             }
             return;
         }
@@ -396,7 +415,12 @@ public final class RewindVarHandles {
         if (owner == null || owner.isEmpty() || isStaticUndoSkippedOwner(owner)) {
             return;
         }
-        RewindStaticUndoLog.requireRetire("varhandle_to_methodhandle:" + owner + "." + loc.fieldName);
+        RewindStaticUndoLog.requireRetire(reasonPrefix + ":" + owner + "." + loc.fieldName);
+    }
+
+    /** Whether a {@code VarHandle.compareAndExchange*} witness matches {@code expected} under JVM semantics. */
+    public static boolean varHandleExchangeSucceeded(Object vh, Object witness, Object expected) {
+        return RewindVarHandleSupport.varHandleExchangeSucceeded(vh, witness, expected);
     }
 
     /** Bitwise JVM {@code compareAndExchange} witness match for {@code float}. */
@@ -510,7 +534,6 @@ public final class RewindVarHandles {
                 }
             }
         }
-        RewindHooks.onVarHandleAccess(VARHANDLE_OWNER, opName, sourceFile, line);
         RewindHooks.onAtomicTarget(checkTarget, VARHANDLE_OWNER, opName, sourceFile, line);
     }
 
@@ -518,24 +541,22 @@ public final class RewindVarHandles {
             Object vh, Object c0, Object c1, Object actualVal, boolean establishHb, String sourceFile, int line) {
         String opName = establishHb ? "getVolatile" : "get";
         Object checkTarget = c0 != null ? c0 : vh;
-        RewindHooks.onVarHandleAccess(VARHANDLE_OWNER, opName, sourceFile, line);
-        RewindHooks.onAtomicTarget(checkTarget, VARHANDLE_OWNER, opName, sourceFile, line);
-        if ((!RewindHooks.STALE_READS_ACTIVE
-                && !(establishHb && (RewindScheduler.isDetectRacesActive()
+        Object res = actualVal;
+        if ((RewindHooks.STALE_READS_ACTIVE
+                || (establishHb && (RewindScheduler.isDetectRacesActive()
                         || RewindScheduler.isDetectCheckThenActActive())))
-                || !RewindScheduler.isActive() || vh == null) {
-            return actualVal;
+                && RewindScheduler.isActive() && vh != null) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                Resolved r = resolve(vh, c0, c1, sourceFile, line);
+                if (r.target != null) {
+                    res = sched.maybeStaleWeakRead(r.target, r.fieldId, r.descriptor, actualVal, establishHb,
+                            RewindHooks.fileLoc(sourceFile, line), r.stale);
+                }
+            }
         }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched == null) {
-            return actualVal;
-        }
-        Resolved r = resolve(vh, c0, c1, sourceFile, line);
-        if (r.target == null) {
-            return actualVal;
-        }
-        return sched.maybeStaleWeakRead(r.target, r.fieldId, r.descriptor, actualVal, establishHb,
-                RewindHooks.fileLoc(sourceFile, line), r.stale);
+        RewindHooks.onAtomicTarget(checkTarget, VARHANDLE_OWNER, opName, sourceFile, line);
+        return res;
     }
 
     public static int varHandleMaybeStaleInt(

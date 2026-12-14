@@ -1453,7 +1453,9 @@ pub(crate) fn bisect_tasks_exit_code(report: &BisectTasksReport) -> i32 {
         "budget_exhausted"
         | "inconclusive"
         | "different_failures"
-        | "failing_order_passed" => 2,
+        | "failing_order_passed"
+        | "passing_order_failed"
+        | "baseline_failed" => 2,
         "no_conflict" => {
             if report.truncated_by_budget
                 || report.failure_excerpt.is_some()
@@ -3085,6 +3087,8 @@ mod tests {
             "inconclusive",
             "different_failures",
             "failing_order_passed",
+            "passing_order_failed",
+            "baseline_failed",
             "unexpected_status",
         ] {
             let mut rep = base.clone();
@@ -3099,5 +3103,44 @@ mod tests {
         let mut no_conflict_failed = base;
         no_conflict_failed.failure_excerpt = Some("FAILED".into());
         assert_eq!(bisect_tasks_exit_code(&no_conflict_failed), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handle_bisect_tasks_returns_nonzero_when_identical_orders_fail_silently() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+
+        #[derive(Parser)]
+        struct Bt {
+            #[command(flatten)]
+            args: BisectTasksArgs,
+        }
+
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle"), "rootProject.name = 'demo'\n").unwrap();
+        let gradlew = proj.path().join("gradlew");
+        fs::write(
+            &gradlew,
+            "#!/bin/sh\nmkdir -p build/reports/rewind\nprintf ':a\\n:b\\n' > build/reports/rewind/task-order.txt\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir = proj.path().to_string_lossy().into_owned();
+        let parsed = Bt::try_parse_from([
+            "bisect-tasks",
+            "--dir",
+            &dir,
+            "--passing-order",
+            ":a,:b",
+            "--failing-order",
+            ":a,:b",
+            "--json",
+        ])
+        .unwrap();
+
+        let exit_code = handle_bisect_tasks(&parsed.args).unwrap();
+        assert_eq!(exit_code, 2, "identical silent baseline failure must exit non-zero");
     }
 }

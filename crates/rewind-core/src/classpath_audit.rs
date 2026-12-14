@@ -499,13 +499,22 @@ fn scan_entry(
     let mut classes = Vec::new();
     let mut resources = Vec::new();
     if meta.is_dir() {
+        let walk_root = if fs::symlink_metadata(entry).is_ok_and(|m| m.file_type().is_symlink()) {
+            fs::canonicalize(entry).map_err(|e| unreadable(&e))?
+        } else {
+            entry.to_path_buf()
+        };
         let mut files: Vec<(String, PathBuf)> = Vec::new();
-        for item in WalkDir::new(entry).follow_links(false) {
+        for item in WalkDir::new(&walk_root).follow_links(false) {
             let item = item.map_err(|e| unreadable(&format!("failed walking directory: {e}")))?;
-            if !item.file_type().is_file() {
+            let file_type = item.file_type();
+            let is_file = file_type.is_file()
+                || (file_type.is_symlink()
+                    && fs::metadata(item.path()).is_ok_and(|m| m.is_file()));
+            if !is_file {
                 continue;
             }
-            let Ok(rel) = item.path().strip_prefix(entry) else {
+            let Ok(rel) = item.path().strip_prefix(&walk_root) else {
                 continue;
             };
             let norm = rel.to_string_lossy().replace('\\', "/");
@@ -4261,5 +4270,91 @@ mod tests {
             report.resolutions[0].entries_without_member,
             vec![jar_v1.to_string_lossy()]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m_stat_10_scans_symlinked_class_files_without_following_dir_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let target_dir = dir.path().join("targets");
+        let classes_dir = dir.path().join("classes");
+        let pkg_dir = classes_dir.join("com/acme");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&pkg_dir).unwrap();
+
+        let foo_old = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "oldMethod",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let foo_new = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "newMethod",
+                descriptor: "()V",
+            }],
+            false,
+        );
+
+        let real_foo = target_dir.join("FooTarget.class");
+        fs::write(&real_foo, &foo_old).unwrap();
+
+        // Symlinked `.class` file inside the classpath directory, plus a dir symlink cycle
+        // (`classes/cycle -> classes`) and a broken `.class` symlink.
+        symlink(&real_foo, pkg_dir.join("Foo.class")).unwrap();
+        symlink(&classes_dir, classes_dir.join("cycle")).unwrap();
+        symlink(target_dir.join("does-not-exist.class"), pkg_dir.join("Broken.class")).unwrap();
+
+        // Also place a conflicting version in a second classpath JAR to verify resolution & duplicates.
+        let second_jar = dir.path().join("second.jar");
+        fs::write(
+            &second_jar,
+            build_stored_jar(&[("com/acme/Foo.class", &foo_new)]),
+        )
+        .unwrap();
+
+        let report = audit_classpath(
+            &[classes_dir.clone(), second_jar.clone()],
+            &["com.acme.Foo#newMethod()V".to_string()],
+        )
+        .unwrap();
+        assert!(report.entry_problems.is_empty(), "{:?}", report.entry_problems);
+        assert_eq!(report.resolutions.len(), 1);
+        assert!(report.resolutions[0].class_found);
+        assert_eq!(report.resolutions[0].winner_has_member, Some(false));
+        assert_eq!(
+            report.resolutions[0].entries_with_member,
+            vec![second_jar.to_string_lossy()]
+        );
+        assert_eq!(
+            report.resolutions[0].entries_without_member,
+            vec![classes_dir.to_string_lossy()]
+        );
+        assert_eq!(report.duplicates.len(), 1);
+        assert_eq!(report.duplicates[0].resource_path, "com/acme/Foo.class");
+
+        // Passing a symlinked directory itself as a classpath entry also finds symlinked `.class` files.
+        let linked_cp_dir = dir.path().join("linked-classes");
+        symlink(&classes_dir, &linked_cp_dir).unwrap();
+        let linked_report = audit_classpath(
+            &[linked_cp_dir],
+            &["com.acme.Foo#oldMethod()V".to_string()],
+        )
+        .unwrap();
+        assert!(linked_report.entry_problems.is_empty(), "{:?}", linked_report.entry_problems);
+        assert_eq!(linked_report.resolutions[0].winner_has_member, Some(true));
     }
 }

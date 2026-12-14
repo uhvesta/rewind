@@ -5494,7 +5494,7 @@ where
     )?;
 
     match report.status.as_str() {
-        "both_orders_failed" | "passing_order_failed" => {
+        "both_orders_failed" | "passing_order_failed" | "baseline_failed" => {
             if report.passing_order == report.failing_order {
                 let proof = build_inconclusive_proof(
                     "no_conflict",
@@ -7291,11 +7291,16 @@ impl VerifyKind {
 fn verification_kind(proof: &CausalProof) -> std::result::Result<VerifyKind, String> {
     let infer = || {
         if let Some(evidence) = &proof.build_evidence {
-            return Ok(if evidence.pass_order.is_empty() {
-                VerifyKind::BuildDeterministic
-            } else {
-                VerifyKind::BuildCausal
-            });
+            return Ok(
+                if evidence.pass_order.is_empty()
+                    && evidence.swapped_pair.0.is_empty()
+                    && evidence.swapped_pair.1.is_empty()
+                {
+                    VerifyKind::BuildDeterministic
+                } else {
+                    VerifyKind::BuildCausal
+                },
+            );
         }
         if proof.pivot.is_some() {
             return Ok(VerifyKind::Schedule);
@@ -9684,11 +9689,57 @@ fn build_stored_fail_eval(evidence: &BuildCausalEvidence) -> Option<TaskOrderEva
         })
 }
 
+fn validate_build_causal_evidence(
+    evidence: &BuildCausalEvidence,
+) -> std::result::Result<(), String> {
+    if evidence.swapped_pair.0.trim().is_empty() || evidence.swapped_pair.1.trim().is_empty() {
+        return Err(
+            "Build verification is inconclusive: buildEvidence.swappedPair is missing or empty."
+                .to_string(),
+        );
+    }
+    match find_single_adjacent_swap(&evidence.pass_order, &evidence.fail_order) {
+        Some((_, ref task_a, ref task_b))
+            if (task_a.as_str(), task_b.as_str())
+                == (
+                    evidence.swapped_pair.0.as_str(),
+                    evidence.swapped_pair.1.as_str(),
+                ) =>
+        {
+            Ok(())
+        }
+        Some((_, task_a, task_b)) => Err(format!(
+            "Build verification is inconclusive: buildEvidence passOrder [{}] and failOrder [{}] swap ({}, {}), which does not match swappedPair ({}, {}).",
+            evidence.pass_order.join(", "),
+            evidence.fail_order.join(", "),
+            task_a,
+            task_b,
+            evidence.swapped_pair.0,
+            evidence.swapped_pair.1,
+        )),
+        None => Err(format!(
+            "Build verification is inconclusive: buildEvidence passOrder [{}] and failOrder [{}] do not differ by a single adjacent swap matching swappedPair ({}, {}).",
+            evidence.pass_order.join(", "),
+            evidence.fail_order.join(", "),
+            evidence.swapped_pair.0,
+            evidence.swapped_pair.1,
+        )),
+    }
+}
+
 fn verify_build_causal_proof(
     proof: &CausalProof,
     evidence: &BuildCausalEvidence,
     build_eval_opt: Option<&mut dyn FnMut(&[String]) -> Result<TaskOrderEval>>,
 ) -> Result<CausalProof> {
+    if let Err(reason) = validate_build_causal_evidence(evidence) {
+        return Ok(build_verify_inconclusive(
+            proof,
+            "inconsistent_build_evidence",
+            reason,
+            0,
+        ));
+    }
     let output_files: Vec<String> = evidence
         .pass_output_hashes
         .keys()
@@ -16720,5 +16771,121 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
             "{}",
             verified.explanation
         );
+    }
+
+    #[test]
+    fn verify_build_causal_proof_rejects_identical_and_mismatched_order_evidence() {
+        use std::sync::atomic::AtomicUsize;
+        let base_evidence = BuildCausalEvidence {
+            project_dir: ".".to_string(),
+            tasks: vec![":a".to_string(), ":b".to_string()],
+            swapped_pair: (":a".to_string(), ":b".to_string()),
+            pass_order: vec![":a".to_string(), ":b".to_string()],
+            fail_order: vec![":b".to_string(), ":a".to_string()],
+            second_fail_order: Vec::new(),
+            pass_output_hashes: BTreeMap::new(),
+            fail_output_hashes: BTreeMap::new(),
+            divergent_output_paths: Vec::new(),
+            kotlin_fix: String::new(),
+            groovy_fix: String::new(),
+            inputs_fix: String::new(),
+            failure_excerpt: None,
+            configuration_cache_enabled: None,
+            ..Default::default()
+        };
+        let make_proof = |verdict: ProofVerdict, evidence: BuildCausalEvidence| CausalProof {
+            schema_version: PROOF_SCHEMA_VERSION.to_string(),
+            verdict,
+            cause_kind: "task_order_conflict".to_string(),
+            common_prefix_steps: 0,
+            minimal_diff_size: 1,
+            pivot: None,
+            flipped_order: None,
+            minimal_events_diff: Vec::new(),
+            pass_twin: None,
+            fail_twin: None,
+            necessity_proven: true,
+            sufficiency_proven: true,
+            verification: ProofVerification::default(),
+            explanation: "critical swap :a <-> :b".to_string(),
+            original_run_id: None,
+            target: Some(":a,:b".to_string()),
+            seed: None,
+            factor: None,
+            build_evidence: Some(evidence),
+            probes_executed: 2,
+            outcome_breakdown: OutcomeBreakdown::default(),
+            snapshot_stats: None,
+            replay_target: None,
+            replay_config: None,
+            signature_matched: None,
+        };
+
+        // Case A: identical passOrder and failOrder must NOT run witnesses or return FIXED.
+        let mut identical = base_evidence.clone();
+        identical.fail_order = identical.pass_order.clone();
+        // Case B: passOrder/failOrder differ at an adjacent swap, but NOT matching swappedPair.
+        let mut mismatched_pair = base_evidence.clone();
+        mismatched_pair.pass_order = vec![":a".to_string(), ":b".to_string(), ":c".to_string()];
+        mismatched_pair.fail_order = vec![":a".to_string(), ":c".to_string(), ":b".to_string()];
+        // Case C: non-adjacent / multi-step permutation.
+        let mut non_adjacent = base_evidence.clone();
+        non_adjacent.pass_order = vec![":a".to_string(), ":c".to_string(), ":b".to_string()];
+        non_adjacent.fail_order = vec![":b".to_string(), ":a".to_string(), ":c".to_string()];
+        // Case D: empty swappedPair.
+        let mut empty_pair = base_evidence.clone();
+        empty_pair.swapped_pair = (String::new(), String::new());
+        // Case E: wiped passOrder on FIXED proof while swappedPair is present.
+        let mut wiped_pass = base_evidence.clone();
+        wiped_pass.pass_order.clear();
+
+        for (verdict, bad) in [
+            (ProofVerdict::ProvenBuildCausal, identical.clone()),
+            (ProofVerdict::Fixed, identical),
+            (ProofVerdict::ProvenBuildCausal, mismatched_pair),
+            (ProofVerdict::ProvenBuildCausal, non_adjacent),
+            (ProofVerdict::ProvenBuildCausal, empty_pair),
+            (ProofVerdict::Fixed, wiped_pass),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_ref = Arc::clone(&calls);
+            let mut witness_eval = move |_order: &[String]| {
+                calls_ref.fetch_add(1, Ordering::Relaxed);
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            };
+            let out =
+                verify_proof(None, None, &make_proof(verdict, bad), Some(&mut witness_eval))
+                    .unwrap();
+            assert_eq!(out.verdict, ProofVerdict::Inconclusive);
+            assert_eq!(out.cause_kind, "inconsistent_build_evidence");
+            assert_eq!(out.probes_executed, 0);
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
+
+        // Valid adjacent swap matching swappedPair runs both witnesses and returns FIXED when passing.
+        let valid_calls = Arc::new(AtomicUsize::new(0));
+        let valid_calls_ref = Arc::clone(&valid_calls);
+        let mut valid_eval = move |_order: &[String]| {
+            valid_calls_ref.fetch_add(1, Ordering::Relaxed);
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: BTreeMap::new(),
+                excerpt: String::new(),
+            })
+        };
+        let fixed = verify_proof(
+            None,
+            None,
+            &make_proof(ProofVerdict::ProvenBuildCausal, base_evidence),
+            Some(&mut valid_eval),
+        )
+        .unwrap();
+        assert_eq!(fixed.verdict, ProofVerdict::Fixed);
+        assert_eq!(fixed.probes_executed, 2);
+        assert_eq!(valid_calls.load(Ordering::Relaxed), 2);
     }
 }

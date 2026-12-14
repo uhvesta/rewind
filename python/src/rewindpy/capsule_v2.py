@@ -84,6 +84,26 @@ class WireDirection(IntEnum):
     OUTBOUND = 2
 
 
+def _validate_site_id(value: Any, *, field_name: str = "site_id") -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an unsigned 32-bit integer, got {value!r}")
+    if value < 0 or value > _MASK32:
+        raise ValueError(f"{field_name} out of 32-bit unsigned range (0..{_MASK32}): {value}")
+    return value
+
+
+def _validate_site_table(site_table: Any) -> dict[int, str]:
+    if not isinstance(site_table, dict):
+        raise ValueError(f"site_table must be a dict, got {type(site_table).__name__}")
+    out: dict[int, str] = {}
+    for raw_sid, symbol in site_table.items():
+        sid = _validate_site_id(raw_sid, field_name="site_table key")
+        if sid in out:
+            raise ValueError(f"duplicate site_id {sid} in site_table")
+        out[sid] = str(symbol)
+    return out
+
+
 @dataclass
 class SyncRingEntry:
     thread_id: int = 0
@@ -91,6 +111,9 @@ class SyncRingEntry:
     op_kind: SyncOpKind = SyncOpKind.LOCK
     resource_id: int = 0
     site_id: int = 0
+
+    def __post_init__(self) -> None:
+        self.site_id = _validate_site_id(self.site_id, field_name="SyncRingEntry.site_id")
 
 
 @dataclass
@@ -111,6 +134,9 @@ class ClockRngEntry:
     site_id: int = 0
     value_u64: int = 0
     value_i64: int = 0
+
+    def __post_init__(self) -> None:
+        self.site_id = _validate_site_id(self.site_id, field_name="ClockRngEntry.site_id")
 
 
 @dataclass
@@ -525,6 +551,8 @@ def _decode_slab6(sr: _BinaryReader) -> dict[int, str]:
     for _ in range(count):
         site_id = sr.read_u32()
         symbol = sr.read_string()
+        if site_id in out:
+            raise ValueError(f"duplicate site_id {site_id} in site_table slab")
         out[site_id] = symbol
     return out
 
@@ -574,6 +602,11 @@ class CapsuleV2:
             self.wire_frames_truncated = True
         else:
             self.wire_frames_truncated = bool(self.wire_frames_truncated)
+        for entry in self.sync_ring:
+            _validate_site_id(entry.site_id, field_name="SyncRingEntry.site_id")
+        for c_entry in self.clock_rng_entries:
+            _validate_site_id(c_entry.site_id, field_name="ClockRngEntry.site_id")
+        self.site_table = _validate_site_table(self.site_table)
 
     def resolve_site(self, site_id: int) -> str | None:
         return self.site_table.get(site_id)
@@ -601,7 +634,7 @@ class CapsuleV2:
                     entry.lamport_clock & _MASK64,
                     int(SyncOpKind(entry.op_kind)),
                     entry.resource_id & _MASK64,
-                    entry.site_id & _MASK32,
+                    _validate_site_id(entry.site_id, field_name="SyncRingEntry.site_id"),
                 )
             )
         _write_slab(out, 1, s1)
@@ -630,7 +663,7 @@ class CapsuleV2:
                     c_entry.seq & _MASK64,
                     c_entry.thread_id & _MASK64,
                     int(ClockRngKind(c_entry.kind)),
-                    c_entry.site_id & _MASK32,
+                    _validate_site_id(c_entry.site_id, field_name="ClockRngEntry.site_id"),
                     c_entry.value_u64 & _MASK64,
                     int(c_entry.value_i64),
                 )
@@ -678,12 +711,11 @@ class CapsuleV2:
 
         # Slab 6 (optional): SiteTable
         if self.site_table:
+            validated_sites = _validate_site_table(self.site_table)
             s6 = bytearray()
-            _write_u32(s6, len(self.site_table))
-            for site_id, symbol in sorted(
-                self.site_table.items(), key=lambda kv: int(kv[0]) & _MASK32
-            ):
-                s6.extend(_U32_STRUCT.pack(int(site_id) & _MASK32))
+            _write_u32(s6, len(validated_sites))
+            for site_id, symbol in sorted(validated_sites.items(), key=lambda kv: kv[0]):
+                s6.extend(_U32_STRUCT.pack(site_id))
                 _write_str(s6, symbol)
             _write_slab(out, SLAB_TAG_SITE_TABLE, s6)
 
@@ -866,7 +898,7 @@ class CapsuleV2:
                     "lamportClock": int(e.lamport_clock) & _MASK64,
                     "opKind": SyncOpKind(e.op_kind).name.lower(),
                     "resourceId": int(e.resource_id) & _MASK64,
-                    "siteId": int(e.site_id) & _MASK32,
+                    "siteId": _validate_site_id(e.site_id, field_name="SyncRingEntry.site_id"),
                 }
                 for e in self.sync_ring
             ],
@@ -887,7 +919,7 @@ class CapsuleV2:
                     "seq": int(c.seq) & _MASK64,
                     "threadId": int(c.thread_id) & _MASK64,
                     "kind": ClockRngKind(c.kind).name.lower(),
-                    "siteId": int(c.site_id) & _MASK32,
+                    "siteId": _validate_site_id(c.site_id, field_name="ClockRngEntry.site_id"),
                     "valueU64": int(c.value_u64) & _MASK64,
                     "valueI64": int(c.value_i64),
                 }
@@ -946,11 +978,10 @@ class CapsuleV2:
             },
         }
         if self.site_table:
+            validated_sites = _validate_site_table(self.site_table)
             payload["siteTable"] = {
-                str(int(sid) & _MASK32): escape_surrogate_str(sym)
-                for sid, sym in sorted(
-                    self.site_table.items(), key=lambda kv: int(kv[0]) & _MASK32
-                )
+                str(sid): escape_surrogate_str(sym)
+                for sid, sym in sorted(validated_sites.items(), key=lambda kv: kv[0])
             }
         if self.wire_frames_truncated or self.wire_frames_dropped > 0:
             payload["wireFramesTruncated"] = True
@@ -966,7 +997,7 @@ class CapsuleV2:
                 lamport_clock=int(e["lamportClock"]),
                 op_kind=SyncOpKind[str(e["opKind"]).upper()],
                 resource_id=int(e["resourceId"]),
-                site_id=int(e["siteId"]),
+                site_id=_validate_site_id(e["siteId"], field_name="syncRing.siteId"),
             )
             for e in data.get("syncRing", [])
         ]
@@ -988,7 +1019,7 @@ class CapsuleV2:
                 seq=int(c["seq"]),
                 thread_id=int(c["threadId"]),
                 kind=ClockRngKind[str(c["kind"]).upper()],
-                site_id=int(c["siteId"]),
+                site_id=_validate_site_id(c["siteId"], field_name="clockRngEntries.siteId"),
                 value_u64=int(c["valueU64"]),
                 value_i64=int(c["valueI64"]),
             )
@@ -1049,10 +1080,23 @@ class CapsuleV2:
             frozen_before_teardown=bool(fa_raw.get("frozenBeforeTeardown", False)),
             sampled_threads=sampled_threads,
         )
-        site_table = {
-            int(k): unescape_surrogate_str(str(v))
-            for k, v in dict(data.get("siteTable", {})).items()
-        }
+        raw_site_table = data.get("siteTable", {})
+        if not isinstance(raw_site_table, dict):
+            raise ValueError(f"siteTable must be a dict, got {type(raw_site_table).__name__}")
+        site_table: dict[int, str] = {}
+        for k, v in raw_site_table.items():
+            if isinstance(k, bool):
+                raise ValueError(f"siteTable key must be an unsigned 32-bit integer, got {k!r}")
+            if isinstance(k, int):
+                raw_sid = k
+            elif isinstance(k, str):
+                raw_sid = int(k, 10)
+            else:
+                raise ValueError(f"siteTable key must be an unsigned 32-bit integer, got {k!r}")
+            sid = _validate_site_id(raw_sid, field_name="siteTable key")
+            if sid in site_table:
+                raise ValueError(f"duplicate site_id {sid} in siteTable")
+            site_table[sid] = unescape_surrogate_str(str(v))
         raw_dropped = (
             data["wireFramesDropped"]
             if "wireFramesDropped" in data
@@ -1440,6 +1484,7 @@ class CapsuleV2Recorder:
         site_id: int = 0,
         thread_id: int | None = None,
     ) -> None:
+        valid_site_id = _validate_site_id(site_id, field_name="site_id")
         with self._lock:
             if self._frozen:
                 return
@@ -1453,7 +1498,7 @@ class CapsuleV2Recorder:
                     lamport_clock=self._lamport_clock,
                     op_kind=SyncOpKind(op_kind),
                     resource_id=int(resource_id) & _MASK64,
-                    site_id=int(site_id) & _MASK32,
+                    site_id=valid_site_id,
                 )
             )
 
@@ -1465,6 +1510,7 @@ class CapsuleV2Recorder:
         site_id: int = 0,
         thread_id: int | None = None,
     ) -> None:
+        valid_site_id = _validate_site_id(site_id, field_name="site_id")
         with self._lock:
             if self._frozen:
                 return
@@ -1477,7 +1523,7 @@ class CapsuleV2Recorder:
                     seq=self._clock_rng_seq,
                     thread_id=tid,
                     kind=ClockRngKind(kind),
-                    site_id=int(site_id) & _MASK32,
+                    site_id=valid_site_id,
                     value_u64=int(value_u64) & _MASK64,
                     value_i64=int(value_i64),
                 )
@@ -1611,6 +1657,8 @@ class CapsuleV2Recorder:
     ) -> CapsuleV2:
         cur_tid = _orig.orig_get_ident()
         with self._lock:
+            entry_epoch = self._freeze_epoch
+            pre_wait_snapshot: dict[str, Any] | None = None
             while self._frozen and self._frozen_capsule is None:
                 if self._freezing_tid == cur_tid:
                     # Re-entrant freeze from inside _sample_live_threads() (e.g. Thread.is_alive hook).
@@ -1632,7 +1680,34 @@ class CapsuleV2Recorder:
                         frozen_before_teardown=frozen_before_teardown,
                         sampled_threads=[],
                     )
+                if self._freeze_epoch != entry_epoch:
+                    break
+                if pre_wait_snapshot is None:
+                    pre_wait_snapshot = {
+                        "sync_ring": list(self._sync_ring),
+                        "clock_rng_entries": list(self._clock_rng_entries),
+                        "wire_frames": list(self._wire_frames),
+                        "wire_frames_dropped": self._wire_frames_dropped,
+                        "env_vars": dict(self._env_vars),
+                        "sys_props": dict(self._sys_props),
+                        "workspace_files_read": list(self._workspace_files_read),
+                        "worker_prefix_tests": list(self._worker_prefix_tests),
+                        "entropy_snapshot": self._snapshot_entropy_header_locked(),
+                        "rootpath": self._rootpath,
+                    }
                 self._freeze_cond.wait()
+
+            if self._freeze_epoch != entry_epoch:
+                assert pre_wait_snapshot is not None
+                return self._assemble_capsule_from_snapshot(
+                    **pre_wait_snapshot,
+                    target_id=target_id,
+                    exception_class=exception_class,
+                    message=message,
+                    stack_frames=stack_frames,
+                    frozen_before_teardown=frozen_before_teardown,
+                    sampled_threads=[],
+                )
 
             if self._frozen and self._frozen_capsule is not None:
                 return self._frozen_capsule
@@ -1640,7 +1715,7 @@ class CapsuleV2Recorder:
             # Freeze and copy recorder-owned state under lock before sampling live threads.
             self._frozen = True
             self._freezing_tid = cur_tid
-            freeze_epoch = self._freeze_epoch
+            freeze_epoch = entry_epoch
             sync_ring = list(self._sync_ring)
             clock_rng_entries = list(self._clock_rng_entries)
             wire_frames = list(self._wire_frames)
@@ -1694,14 +1769,17 @@ class CapsuleV2Recorder:
     def flush_frozen(self, output_path: str | Path | None = None) -> Path | None:
         cur_tid = _orig.orig_get_ident()
         with self._lock:
+            entry_epoch = self._freeze_epoch
             while (
                 self._frozen
                 and self._frozen_capsule is None
                 and self._freezing_tid is not None
                 and self._freezing_tid != cur_tid
             ):
+                if self._freeze_epoch != entry_epoch:
+                    return None
                 self._freeze_cond.wait()
-            if not self._frozen or self._frozen_capsule is None:
+            if self._freeze_epoch != entry_epoch or not self._frozen or self._frozen_capsule is None:
                 return None
             dest = Path(output_path) if output_path is not None else self._output_path
             if dest is None:

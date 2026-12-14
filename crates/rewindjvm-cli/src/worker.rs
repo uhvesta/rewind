@@ -249,28 +249,7 @@ pub fn classpath_args_for_jdk(
 }
 
 pub(crate) fn recorded_classpath(arg: &str) -> Option<String> {
-    let path = Path::new(arg.strip_prefix('@')?);
-    if !path.file_name()?.to_str()?.starts_with("rewind-") {
-        return None;
-    }
-    let content = std::fs::read_to_string(path).ok()?;
-    let mut chars = content
-        .strip_prefix("-cp \"")?
-        .strip_suffix("\"\n")?
-        .chars();
-    let mut cp = String::new();
-    while let Some(c) = chars.next() {
-        cp.push(if c == '\\' {
-            match chars.next()? {
-                'n' => '\n',
-                'r' => '\r',
-                other => other,
-            }
-        } else {
-            c
-        });
-    }
-    Some(cp)
+    rewind_core::runner::parse_rewind_cp_argfile_token(arg)
 }
 
 /// Parse a JVM version string (such as `"1.8.0_412"`, `"17.0.5"`, `"21"`, `"21-ea"`, or `"25.0.1"`)

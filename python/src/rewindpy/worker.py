@@ -26,6 +26,7 @@ from .protocol import (
     HarnessConfigError,
     WorkerConfig,
     WorkerResult,
+    invalidate_probe_outcome,
     read_worker_config,
     write_worker_result,
 )
@@ -53,11 +54,11 @@ except ImportError:
         return 0
 
 
-def _call_lifecycle_hook(inst: Any, attr_name: str, test_method: Any) -> None:
-    """Invoke a pytest-style setup_method/teardown_method hook with or without test_method."""
-    hook = getattr(inst, attr_name, None)
+def _invoke_lifecycle_hook_raw(container: Any, attr_name: str, test_obj: Any) -> Any:
+    """Invoke a pytest-style setup/teardown hook with or without test_obj and return its raw result."""
+    hook = getattr(container, attr_name, None)
     if not callable(hook):
-        return
+        return None
     try:
         params = inspect.signature(hook).parameters.values()
         accepts_positional = any(
@@ -71,10 +72,120 @@ def _call_lifecycle_hook(inst: Any, attr_name: str, test_method: Any) -> None:
         )
     except (TypeError, ValueError):
         accepts_positional = False
-    if accepts_positional:
-        hook(test_method)
-    else:
-        hook()
+    return hook(test_obj) if accepts_positional else hook()
+
+
+async def _await_value(awaitable: Any) -> Any:
+    return await awaitable
+
+
+def _drive_lifecycle_return_sync(ret: Any) -> None:
+    """Drive coroutine/awaitable/generator/asyncgen returns from setup/teardown hooks synchronously."""
+    import asyncio
+
+    while ret is not None:
+        if inspect.iscoroutine(ret):
+            ret = asyncio.run(ret)
+            continue
+        if inspect.isawaitable(ret):
+            ret = asyncio.run(_await_value(ret))
+            continue
+        if inspect.isgenerator(ret):
+            gen = ret
+            ret = None
+            try:
+                while True:
+                    yielded = next(gen)
+                    if (
+                        inspect.isawaitable(yielded)
+                        or inspect.isgenerator(yielded)
+                        or inspect.isasyncgen(yielded)
+                    ):
+                        _drive_lifecycle_return_sync(yielded)
+            except StopIteration as stop:
+                ret = stop.value
+            finally:
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+            continue
+        if inspect.isasyncgen(ret):
+            agen = ret
+            ret = None
+
+            async def _drain_agen() -> None:
+                try:
+                    async for item in agen:
+                        if (
+                            inspect.isawaitable(item)
+                            or inspect.isgenerator(item)
+                            or inspect.isasyncgen(item)
+                        ):
+                            await _drive_lifecycle_return_async(item)
+                finally:
+                    await agen.aclose()
+
+            asyncio.run(_drain_agen())
+            continue
+        break
+
+
+async def _drive_lifecycle_return_async(ret: Any) -> None:
+    """Drive coroutine/awaitable/generator/asyncgen returns from setup/teardown hooks asynchronously."""
+    while ret is not None:
+        if inspect.isawaitable(ret):
+            ret = await ret
+            continue
+        if inspect.isgenerator(ret):
+            gen = ret
+            ret = None
+            try:
+                while True:
+                    yielded = next(gen)
+                    if (
+                        inspect.isawaitable(yielded)
+                        or inspect.isgenerator(yielded)
+                        or inspect.isasyncgen(yielded)
+                    ):
+                        await _drive_lifecycle_return_async(yielded)
+            except StopIteration as stop:
+                ret = stop.value
+            finally:
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+            continue
+        if inspect.isasyncgen(ret):
+            agen = ret
+            ret = None
+            try:
+                async for item in agen:
+                    if (
+                        inspect.isawaitable(item)
+                        or inspect.isgenerator(item)
+                        or inspect.isasyncgen(item)
+                    ):
+                        await _drive_lifecycle_return_async(item)
+            finally:
+                await agen.aclose()
+            continue
+        break
+
+
+def _call_lifecycle_hook(inst: Any, attr_name: str, test_method: Any) -> None:
+    """Invoke a pytest-style setup/teardown hook and drive any coroutine/generator return."""
+    ret = _invoke_lifecycle_hook_raw(inst, attr_name, test_method)
+    if ret is not None:
+        _drive_lifecycle_return_sync(ret)
+
+
+async def _call_lifecycle_hook_async(inst: Any, attr_name: str, test_method: Any) -> None:
+    """Invoke a pytest-style setup/teardown hook inside an active event loop and await/drive returns."""
+    ret = _invoke_lifecycle_hook_raw(inst, attr_name, test_method)
+    if ret is not None:
+        await _drive_lifecycle_return_async(ret)
 
 
 def _resolve_importable_module_name(file_path: Path, project_root: Path | None = None) -> tuple[str, Path]:
@@ -1860,6 +1971,74 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
     return run_script, include_paths
 
 
+def _wrap_without_pytest_callable(
+    fn: Any,
+    *,
+    lifecycle_container: Any,
+    setup_attr: str,
+    teardown_attr: str,
+    target: str,
+) -> Callable[[], Any] | None:
+    """Wrap a zero-arg pytest-style function or bound method with setup/teardown lifecycle hooks."""
+    if isinstance(fn, type):
+        return None
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None
+    if sig.parameters:
+        return None
+
+    if inspect.iscoroutinefunction(fn):
+        # RewindSession.run drives the returned coroutine with asyncio.run.
+        @functools.wraps(fn)
+        async def run_async_target() -> Any:
+            await _call_lifecycle_hook_async(lifecycle_container, setup_attr, fn)
+            mark_active_target_reached(target)
+            try:
+                return await fn()
+            except Exception:
+                _log_target_failure(target)
+                raise
+            finally:
+                await _call_lifecycle_hook_async(lifecycle_container, teardown_attr, fn)
+
+        return run_async_target
+
+    is_gen_fn = inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn)
+
+    @functools.wraps(fn)
+    def run_sync_target() -> Any:
+        _call_lifecycle_hook(lifecycle_container, setup_attr, fn)
+        if not is_gen_fn:
+            mark_active_target_reached(target)
+        try:
+            ret = fn()
+            if inspect.iscoroutine(ret):
+                import asyncio
+
+                ret = asyncio.run(ret)
+            unconsumed = classify_unconsumed_target_return(ret, allow_coroutine=False)
+            if unconsumed is not None:
+                if inspect.iscoroutine(ret) or inspect.isgenerator(ret):
+                    try:
+                        ret.close()
+                    except Exception:
+                        pass
+                mark_active_target_not_reached(
+                    f"{target} (not run: un-consumed {unconsumed})"
+                )
+                return _UnconsumedTargetReturn(unconsumed)
+            return ret
+        except Exception:
+            _log_target_failure(target)
+            raise
+        finally:
+            _call_lifecycle_hook(lifecycle_container, teardown_attr, fn)
+
+    return run_sync_target
+
+
 def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any], list[Path]]:
     parts = _split_nodeid(target)
     file_path = (project_root / parts[0]).resolve()
@@ -1870,93 +2049,88 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
             obj: Any = mod
             if len(parts) == 2:
                 fn = getattr(obj, parts[1])
-                if inspect.iscoroutinefunction(fn) and not inspect.signature(fn).parameters:
-                    # RewindSession.run drives the returned coroutine with asyncio.run.
-                    @functools.wraps(fn)
-                    async def run_async_fn() -> Any:
-                        mark_active_target_reached(target)
-                        try:
-                            return await fn()
-                        except Exception:
-                            _log_target_failure(target)
-                            raise
-
-                    return run_async_fn, include_paths
-                if not isinstance(fn, type) and not inspect.iscoroutinefunction(fn):
-                    sig = inspect.signature(fn)
-                    if len(sig.parameters) == 0:
-                        is_gen_fn = inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn)
-
-                        @functools.wraps(fn)
-                        def run_fn() -> Any:
-                            if not is_gen_fn:
-                                mark_active_target_reached(target)
-                            try:
-                                ret = fn()
-                                unconsumed = classify_unconsumed_target_return(ret, allow_coroutine=True)
-                                if unconsumed is not None:
-                                    mark_active_target_not_reached(
-                                        f"{target} (not run: un-consumed {unconsumed})"
-                                    )
-                                return ret
-                            except Exception:
-                                _log_target_failure(target)
-                                raise
-
-                        return run_fn, include_paths
+                wrapped = _wrap_without_pytest_callable(
+                    fn,
+                    lifecycle_container=mod,
+                    setup_attr="setup_function",
+                    teardown_attr="teardown_function",
+                    target=target,
+                )
+                if wrapped is not None:
+                    return wrapped, include_paths
             elif len(parts) == 3:
                 cls = getattr(obj, parts[1])
                 if not (isinstance(cls, type) and issubclass(cls, unittest.TestCase)):
                     inst = cls()
                     method = getattr(inst, parts[2])
-                    if inspect.iscoroutinefunction(method) and not inspect.signature(method).parameters:
-                        async def run_async_method() -> Any:
-                            _call_lifecycle_hook(inst, "setup_method", method)
-                            mark_active_target_reached(target)
-                            try:
-                                return await method()
-                            except Exception:
-                                _log_target_failure(target)
-                                raise
-                            finally:
-                                _call_lifecycle_hook(inst, "teardown_method", method)
-
-                        return run_async_method, include_paths
-                    if not inspect.iscoroutinefunction(method):
-                        sig = inspect.signature(method)
-                        if len(sig.parameters) == 0:
-                            is_gen_fn = inspect.isgeneratorfunction(method) or inspect.isasyncgenfunction(method)
-
-                            def run_method() -> Any:
-                                _call_lifecycle_hook(inst, "setup_method", method)
-                                if not is_gen_fn:
-                                    mark_active_target_reached(target)
-                                try:
-                                    ret = method()
-                                    if inspect.iscoroutine(ret):
-                                        import asyncio
-
-                                        ret = asyncio.run(ret)
-                                    unconsumed = classify_unconsumed_target_return(ret, allow_coroutine=False)
-                                    if unconsumed is not None:
-                                        if inspect.iscoroutine(ret) or inspect.isgenerator(ret):
-                                            try:
-                                                ret.close()
-                                            except Exception:
-                                                pass
-                                        mark_active_target_not_reached(
-                                            f"{target} (not run: un-consumed {unconsumed})"
-                                        )
-                                        return _UnconsumedTargetReturn(unconsumed)
-                                    return ret
-                                except Exception:
-                                    _log_target_failure(target)
-                                    raise
-                                finally:
-                                    _call_lifecycle_hook(inst, "teardown_method", method)
-
-                            return run_method, include_paths
+                    wrapped = _wrap_without_pytest_callable(
+                        method,
+                        lifecycle_container=inst,
+                        setup_attr="setup_method",
+                        teardown_attr="teardown_method",
+                        target=target,
+                    )
+                    if wrapped is not None:
+                        return wrapped, include_paths
         except ImportError:
+            pass
+    elif len(parts) == 1 and file_path.is_file():
+        try:
+            mod = _load_module_from_path(file_path, project_root)
+            if unittest.TestLoader().loadTestsFromModule(mod).countTestCases() == 0:
+                items: list[Callable[[], Any]] = []
+                saw_unrunnable = False
+                for attr_name, attr_val in vars(mod).items():
+                    if getattr(attr_val, "__module__", None) != mod.__name__:
+                        continue
+                    if attr_name.startswith("test_") and callable(attr_val) and not isinstance(attr_val, type):
+                        wrapped = _wrap_without_pytest_callable(
+                            attr_val,
+                            lifecycle_container=mod,
+                            setup_attr="setup_function",
+                            teardown_attr="teardown_function",
+                            target=f"{parts[0]}::{attr_name}",
+                        )
+                        if wrapped is None:
+                            saw_unrunnable = True
+                        else:
+                            items.append(wrapped)
+                    elif (
+                        attr_name.startswith("Test")
+                        and isinstance(attr_val, type)
+                        and not issubclass(attr_val, unittest.TestCase)
+                    ):
+                        inst = attr_val()
+                        for m_name, m_val in vars(attr_val).items():
+                            if m_name.startswith("test_") and callable(m_val):
+                                bound = getattr(inst, m_name)
+                                wrapped = _wrap_without_pytest_callable(
+                                    bound,
+                                    lifecycle_container=inst,
+                                    setup_attr="setup_method",
+                                    teardown_attr="teardown_method",
+                                    target=f"{parts[0]}::{attr_name}::{m_name}",
+                                )
+                                if wrapped is None:
+                                    saw_unrunnable = True
+                                else:
+                                    items.append(wrapped)
+                if items and not saw_unrunnable:
+                    def run_module_items() -> Any:
+                        import asyncio
+
+                        last_ret: Any = None
+                        for item_fn in items:
+                            if inspect.iscoroutinefunction(item_fn):
+                                last_ret = asyncio.run(item_fn())
+                            else:
+                                last_ret = item_fn()
+                            if isinstance(last_ret, _UnconsumedTargetReturn):
+                                return last_ret
+                        return last_ret
+
+                    return run_module_items, include_paths
+        except (ImportError, TypeError):
             pass
 
     return lambda: _run_unittest_target(target, project_root), include_paths
@@ -2183,8 +2357,45 @@ def build_session_from_config(
     )
 
 
+def _peek_probe_outcome(config_path: str | Path) -> tuple[Path, int] | None:
+    """Best-effort extraction of (probeOutcomePath, probeOutcomeSlot) from config JSON or env."""
+    raw_path: Any = None
+    raw_slot: Any = None
+    try:
+        raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            raw_path = raw.get("probeOutcomePath")
+            raw_slot = raw.get("probeOutcomeSlot")
+    except Exception:
+        pass
+    if raw_path is None:
+        raw_path = os.environ.get("REWIND_PROBE_OUTCOME_PATH")
+    po_str = str(raw_path).strip() if raw_path is not None else ""
+    if not po_str:
+        return None
+    try:
+        po_slot = 0 if raw_slot is None or (isinstance(raw_slot, str) and not raw_slot.strip()) else int(raw_slot)
+    except (TypeError, ValueError):
+        return None
+    if po_slot < 0:
+        return None
+    return Path(po_str), po_slot
+
+
+def _invalidate_cfg_probe_outcome(cfg: WorkerConfig) -> None:
+    po_path = getattr(cfg, "probe_outcome_path", None)
+    if po_path is not None and str(po_path).strip():
+        try:
+            po_slot = int(getattr(cfg, "probe_outcome_slot", 0))
+        except (TypeError, ValueError):
+            po_slot = -1
+        if po_slot >= 0:
+            invalidate_probe_outcome(po_path, slot_index=po_slot)
+
+
 def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> WorkerResult:
     """Execute a WorkerConfig under RewindSession and return its WorkerResult."""
+    _invalidate_cfg_probe_outcome(cfg)
     try:
         _validate_protocol_version(cfg)
         ensure_supported_python()
@@ -2272,6 +2483,12 @@ def main(argv: list[str] | None = None) -> int:
         _validate_protocol_version()
         cfg = read_worker_config(config_path)
     except Exception as exc:
+        po_info = _peek_probe_outcome(config_path)
+        if po_info is not None:
+            try:
+                invalidate_probe_outcome(po_info[0], slot_index=po_info[1])
+            except Exception:
+                pass
         run_dir = _peek_run_dir(config_path)
         _write_harness_error(run_dir, str(exc), write_result=True)
         sys.stderr.write(f"rewindpy.worker: {exc}\n")

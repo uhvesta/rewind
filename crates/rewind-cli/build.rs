@@ -62,7 +62,15 @@ fn resolve_jar(manifest_dir: &Path, spec: &EmbeddedJarSpec) -> Option<PathBuf> {
     None
 }
 
+fn skip_jvm_embed() -> bool {
+    env::var("REWIND_SKIP_JVM_EMBED")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
 fn main() {
+    println!("cargo:rerun-if-env-changed=REWIND_SKIP_JVM_EMBED");
+    let skip_embed = skip_jvm_embed();
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let mut generated = String::new();
@@ -72,22 +80,25 @@ fn main() {
         println!("cargo:rerun-if-changed={}", spec.embedded_rel);
         println!("cargo:rerun-if-changed={}", spec.workspace_rel);
 
-        if let Some(jar_path) = resolve_jar(&manifest_dir, spec) {
-            let out_jar = out_dir.join(spec.out_filename);
-            fs::copy(&jar_path, &out_jar).unwrap_or_else(|err| {
-                panic!(
-                    "failed to copy embedded jar from {} to {}: {err}",
-                    jar_path.display(),
-                    out_jar.display()
-                )
-            });
-            generated.push_str(&format!(
-                "pub const {}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{}\"));\n",
-                spec.const_name, spec.out_filename
-            ));
-        } else {
-            generated.push_str(&format!("pub const {}: &[u8] = &[];\n", spec.const_name));
+        let out_jar = out_dir.join(spec.out_filename);
+        if !skip_embed {
+            if let Some(jar_path) = resolve_jar(&manifest_dir, spec) {
+                fs::copy(&jar_path, &out_jar).unwrap_or_else(|err| {
+                    panic!(
+                        "failed to copy embedded jar from {} to {}: {err}",
+                        jar_path.display(),
+                        out_jar.display()
+                    )
+                });
+                generated.push_str(&format!(
+                    "pub const {}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{}\"));\n",
+                    spec.const_name, spec.out_filename
+                ));
+                continue;
+            }
         }
+        let _ = fs::remove_file(&out_jar);
+        generated.push_str(&format!("pub const {}: &[u8] = &[];\n", spec.const_name));
     }
 
     let out_rs = out_dir.join("embedded_gradle_jars.rs");

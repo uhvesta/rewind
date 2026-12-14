@@ -2057,8 +2057,13 @@ def load_net_replay_frames(source: Any) -> list[Any]:
     raise TypeError(f"Unsupported replay frame source: {type(source).__name__}")
 
 
+def _has_open_io_refs(sock: Any) -> bool:
+    io_refs = getattr(sock, "_io_refs", 0)
+    return isinstance(io_refs, int) and not isinstance(io_refs, bool) and io_refs > 0
+
+
 def _is_socket_closed(sock: Any) -> bool:
-    if getattr(sock, "_closed", False):
+    if getattr(sock, "_closed", False) and not _has_open_io_refs(sock):
         return True
     fileno_fn = getattr(sock, "fileno", None)
     if callable(fileno_fn):
@@ -2258,7 +2263,9 @@ class WireFrameNetController:
             return cid
 
     def release_recorded_socket(self, sock: Any) -> None:
-        """Drop socket->conn_id mapping on close so recycled id(sock) values get fresh ordinals."""
+        """Drop socket->conn_id mapping on final close so recycled id(sock) values get fresh ordinals."""
+        if _has_open_io_refs(sock):
+            return
         sock_key = id(sock)
         with self._lock:
             self._conn_id_by_sock.pop(sock_key, None)
@@ -2750,6 +2757,8 @@ class WireFrameNetController:
 
     def close_virtual_socket(self, sock: Any) -> None:
         """Clean up virtual replay socket state, mark closed, and validate pending outbound bytes."""
+        if _has_open_io_refs(sock):
+            return
         sock_key = id(sock)
         pending = b""
         unwinding = _is_unwinding_exception()

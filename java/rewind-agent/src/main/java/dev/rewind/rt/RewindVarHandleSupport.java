@@ -33,4 +33,14 @@ final class RewindVarHandleSupport {
     static boolean isAccessModeSupported(Object vh, Object accessMode) {
         return false;
     }
+
+    /** Whether {@code accessMode} and {@code methodType} are compatible with {@code vh} for invoker dispatch. */
+    static boolean isInvokerTypeCompatible(Object vh, Object accessMode, Object methodType, boolean exact) {
+        return false;
+    }
+
+    /** Whether a {@code VarHandle.compareAndExchange*} witness matches {@code expected} under JVM semantics. */
+    static boolean varHandleExchangeSucceeded(Object vh, Object witness, Object expected) {
+        return witness == expected;
+    }
 }

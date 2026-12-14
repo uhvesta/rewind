@@ -217,11 +217,14 @@ pub struct BuildPrefixSnapshot {
 fn collect_subproject_build_dirs(
     root: &Path,
     dir: &Path,
+    require_gradle_marker: bool,
     out: &mut Vec<(String, PathBuf)>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let can_clean_build_here = !require_gradle_marker
+        || crate::bisect_tasks::can_clean_gradle_build_dir(dir, dir == root);
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -230,33 +233,37 @@ fn collect_subproject_build_dirs(
             continue;
         }
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if matches!(
-            name_str.as_ref(),
-            ".git" | ".gradle" | ".rewind" | ".rewind-rt" | "node_modules" | "target"
-        ) {
+        if crate::bisect_tasks::is_skipped_build_traversal_dir(&name) {
             continue;
         }
         let path = entry.path();
-        if name_str == "build" {
+        if name == std::ffi::OsStr::new("build") {
             if dir == root {
+                if crate::bisect_tasks::is_protected_build_dir(&path) {
+                    collect_subproject_build_dirs(root, &path, require_gradle_marker, out);
+                }
                 continue;
             }
-            if let Ok(rel) = path.strip_prefix(root) {
-                let rel_unix = rel.to_string_lossy().replace('\\', "/");
-                if !rel_unix.is_empty() {
-                    out.push((rel_unix, path));
+            if can_clean_build_here && !crate::bisect_tasks::is_protected_build_dir(&path) {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let rel_unix = rel.to_string_lossy().replace('\\', "/");
+                    if !rel_unix.is_empty() {
+                        out.push((rel_unix, path));
+                    }
                 }
+                continue;
             }
+            collect_subproject_build_dirs(root, &path, require_gradle_marker, out);
             continue;
         }
-        collect_subproject_build_dirs(root, &path, out);
+        collect_subproject_build_dirs(root, &path, require_gradle_marker, out);
     }
 }
 
 fn discover_subproject_build_dirs(project_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
-    collect_subproject_build_dirs(project_dir, project_dir, &mut out);
+    let require_gradle_marker = crate::bisect_tasks::is_real_gradle_project_dir(project_dir);
+    collect_subproject_build_dirs(project_dir, project_dir, require_gradle_marker, &mut out);
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -387,8 +394,10 @@ impl BuildPrefixSnapshotCache {
         let build_snap_dir = slot_dir.join("build");
         let mut total_ms = 0u64;
         if build_dir.is_dir() {
-            let outcome = clone_dir_cow(build_dir, &build_snap_dir)?;
-            total_ms += outcome.duration_ms;
+            if !crate::bisect_tasks::is_protected_build_dir(build_dir) {
+                let outcome = clone_dir_cow(build_dir, &build_snap_dir)?;
+                total_ms += outcome.duration_ms;
+            }
         } else {
             fs::create_dir_all(&build_snap_dir)?;
         }
@@ -456,8 +465,13 @@ impl BuildPrefixSnapshotCache {
         target_project_dir: &Path,
     ) -> Result<CowCloneOutcome> {
         let target_build = target_project_dir.join("build");
-        let build_outcome = clone_dir_cow(&snap.build_snapshot_dir, &target_build)?;
-        let mut total_ms = build_outcome.duration_ms;
+        let mut total_ms = 0u64;
+        let mut strategy = CowBuildStrategy::StandardCopy;
+        if snap.build_snapshot_dir.is_dir() && !crate::bisect_tasks::is_protected_build_dir(&target_build) {
+            let build_outcome = clone_dir_cow(&snap.build_snapshot_dir, &target_build)?;
+            total_ms += build_outcome.duration_ms;
+            strategy = build_outcome.strategy;
+        }
 
         if let Some(gradle_snap) = &snap.gradle_snapshot_dir {
             if gradle_snap.is_dir() {
@@ -468,20 +482,30 @@ impl BuildPrefixSnapshotCache {
         }
 
         for (rel_path, existing_sub_build) in discover_subproject_build_dirs(target_project_dir) {
-            if !snap.subproject_build_snapshots.contains_key(&rel_path) {
+            if !snap.subproject_build_snapshots.contains_key(&rel_path)
+                && !crate::bisect_tasks::is_protected_build_dir(&existing_sub_build)
+            {
                 remove_existing_path(&existing_sub_build)?;
             }
         }
         for (rel_path, snap_dir) in &snap.subproject_build_snapshots {
             if snap_dir.is_dir() {
+                let in_skipped_dir = rel_path.split('/').any(|comp| {
+                    crate::bisect_tasks::is_skipped_build_traversal_dir(std::ffi::OsStr::new(comp))
+                });
+                if in_skipped_dir {
+                    continue;
+                }
                 let target_sub_build = target_project_dir.join(rel_path);
-                let sub_outcome = clone_dir_cow(snap_dir, &target_sub_build)?;
-                total_ms += sub_outcome.duration_ms;
+                if !crate::bisect_tasks::is_protected_build_dir(&target_sub_build) {
+                    let sub_outcome = clone_dir_cow(snap_dir, &target_sub_build)?;
+                    total_ms += sub_outcome.duration_ms;
+                }
             }
         }
 
         Ok(CowCloneOutcome {
-            strategy: build_outcome.strategy,
+            strategy,
             duration_ms: total_ms,
         })
     }
@@ -592,6 +616,41 @@ pub fn build_gradle_snapshot_args(
     }
 }
 
+fn try_consume_run(remaining: &mut Option<&mut usize>) -> bool {
+    match remaining {
+        Some(rem) => {
+            if **rem == 0 {
+                false
+            } else {
+                **rem -= 1;
+                true
+            }
+        }
+        None => true,
+    }
+}
+
+/// Evaluate `req.order` using [`BuildPrefixSnapshotCache`] acceleration while charging `remaining_runs`
+/// once per actual Gradle invocation (`Ok(None)` when the budget is exhausted).
+pub fn evaluate_task_order_with_snapshot_cache_budgeted<F>(
+    cache: &mut BuildPrefixSnapshotCache,
+    stats: &mut BuildSnapshotStats,
+    req: &AcceleratedEvalRequest<'_>,
+    remaining_runs: &mut usize,
+    runner: F,
+) -> Result<Option<TaskOrderEval>>
+where
+    F: FnMut(&[String], bool) -> Result<TaskOrderEval>,
+{
+    evaluate_task_order_with_snapshot_cache_inner(
+        cache,
+        stats,
+        req,
+        Some(remaining_runs),
+        runner,
+    )
+}
+
 /// Evaluate `req.order` using [`BuildPrefixSnapshotCache`] acceleration.
 ///
 /// `runner(tasks_to_run, reset_clean_before_run)` executes either the full task
@@ -601,14 +660,31 @@ pub fn evaluate_task_order_with_snapshot_cache<F>(
     cache: &mut BuildPrefixSnapshotCache,
     stats: &mut BuildSnapshotStats,
     req: &AcceleratedEvalRequest<'_>,
-    mut runner: F,
+    runner: F,
 ) -> Result<TaskOrderEval>
 where
     F: FnMut(&[String], bool) -> Result<TaskOrderEval>,
 {
+    evaluate_task_order_with_snapshot_cache_inner(cache, stats, req, None, runner)
+        .map(|opt| opt.expect("unbudgeted snapshot evaluation always yields an outcome"))
+}
+
+fn evaluate_task_order_with_snapshot_cache_inner<F>(
+    cache: &mut BuildPrefixSnapshotCache,
+    stats: &mut BuildSnapshotStats,
+    req: &AcceleratedEvalRequest<'_>,
+    mut remaining_runs: Option<&mut usize>,
+    mut runner: F,
+) -> Result<Option<TaskOrderEval>>
+where
+    F: FnMut(&[String], bool) -> Result<TaskOrderEval>,
+{
     if req.snapshot.mode == SnapshotMode::None {
+        if !try_consume_run(&mut remaining_runs) {
+            return Ok(None);
+        }
         stats.full_runs += 1;
-        return runner(req.order, true);
+        return runner(req.order, true).map(Some);
     }
 
     // Splitting into prefix + suffix costs two `--no-daemon` Gradle cold starts, so
@@ -623,8 +699,14 @@ where
         if k == req.order.len() && cached_eval.is_none() {
             // A captured snapshot of the whole order with no recorded evaluation is no evidence
             // of pass or fail: run the order cold (clean build dir, full task list).
+            if !try_consume_run(&mut remaining_runs) {
+                return Ok(None);
+            }
             stats.full_runs += 1;
-            return runner(req.order, true);
+            return runner(req.order, true).map(Some);
+        }
+        if k < req.order.len() && !try_consume_run(&mut remaining_runs) {
+            return Ok(None);
         }
         let outcome = cache.restore_prefix_snapshot(&snap, req.project_dir)?;
         stats.prefix_hits += 1;
@@ -641,24 +723,28 @@ where
                     .map(|e| e.output_hashes.clone())
                     .unwrap_or_default()
             };
-            return Ok(TaskOrderEval {
+            return Ok(Some(TaskOrderEval {
                 passed: cached_eval.as_ref().is_some_and(|e| e.passed),
                 output_hashes,
                 excerpt: String::new(),
-            });
+            }));
         }
 
-        return runner(&req.order[k..], false);
+        return runner(&req.order[k..], false).map(Some);
     }
 
-    if req.order.len() >= 2 {
+    let can_afford_split = remaining_runs.as_ref().is_none_or(|rem| **rem >= 2);
+    if req.order.len() >= 2 && can_afford_split {
         let k = (req.order.len() / 2).max(1);
         if k >= min_prefix_len {
+            if !try_consume_run(&mut remaining_runs) {
+                return Ok(None);
+            }
             let prefix = &req.order[0..k];
             stats.full_runs += 1;
             let prefix_eval = runner(prefix, true)?;
             if !prefix_eval.passed {
-                return Ok(prefix_eval);
+                return Ok(Some(prefix_eval));
             }
 
             let build_dir = req.project_dir.join("build");
@@ -673,12 +759,18 @@ where
             stats.cow_clones += 1;
             stats.total_clone_ms += snap.created_duration_ms;
 
-            return runner(&req.order[k..], false);
+            if !try_consume_run(&mut remaining_runs) {
+                return Ok(None);
+            }
+            return runner(&req.order[k..], false).map(Some);
         }
     }
 
+    if !try_consume_run(&mut remaining_runs) {
+        return Ok(None);
+    }
     stats.full_runs += 1;
-    runner(req.order, true)
+    runner(req.order, true).map(Some)
 }
 
 // ---------------------------------------------------------------------------
@@ -3211,5 +3303,95 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&sibling_keep).unwrap(), "keep-sibling");
         assert_eq!(fs::read_to_string(src.join("out.txt")).unwrap(), "keep-src");
+    }
+
+    #[test]
+    fn prefix_snapshot_preserves_source_and_protected_build_dirs() {
+        let proj = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+
+        // Real Gradle project with root build/, subproject sub-a/build/, source dir src/pkg/build/,
+        // subproject source dir sub-a/src/pkg/build/, and a non-Gradle fixtures/non_gradle/build/.
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "").unwrap();
+        fs::create_dir_all(proj.path().join("build")).unwrap();
+        fs::write(proj.path().join("build/root.marker"), "root-v1").unwrap();
+
+        fs::create_dir_all(proj.path().join("sub-a/build/libs")).unwrap();
+        fs::write(proj.path().join("sub-a/build.gradle.kts"), "").unwrap();
+        fs::write(proj.path().join("sub-a/build/libs/a.jar"), "a-v1").unwrap();
+
+        fs::create_dir_all(proj.path().join("src/pkg/build")).unwrap();
+        fs::write(proj.path().join("src/pkg/build/New.java"), "class New {}").unwrap();
+        fs::create_dir_all(proj.path().join("sub-a/src/pkg/build")).unwrap();
+        fs::write(proj.path().join("sub-a/src/pkg/build/SubNew.java"), "class SubNew {}").unwrap();
+        fs::create_dir_all(proj.path().join("fixtures/non_gradle/build")).unwrap();
+        fs::write(proj.path().join("fixtures/non_gradle/build/keep.txt"), "keep-me").unwrap();
+
+        let snap = cache
+            .capture_prefix_snapshot(&[":a".to_string()], &proj.path().join("build"), None)
+            .unwrap();
+        assert_eq!(
+            snap.subproject_build_snapshots.keys().cloned().collect::<Vec<_>>(),
+            vec!["sub-a/build".to_string()]
+        );
+
+        // Mutate tracked build outputs, create new source/non-Gradle files and a stale Gradle subproject build.
+        fs::write(proj.path().join("build/root.marker"), "dirty").unwrap();
+        fs::write(proj.path().join("sub-a/build/libs/a.jar"), "dirty").unwrap();
+        fs::write(proj.path().join("src/pkg/build/After.java"), "class After {}").unwrap();
+        fs::write(proj.path().join("fixtures/non_gradle/build/after.txt"), "keep-after").unwrap();
+        fs::create_dir_all(proj.path().join("sub-b/build")).unwrap();
+        fs::write(proj.path().join("sub-b/build.gradle.kts"), "").unwrap();
+        fs::write(proj.path().join("sub-b/build/stale.txt"), "stale").unwrap();
+        fs::create_dir_all(proj.path().join("fixtures/other/build")).unwrap();
+        fs::write(proj.path().join("fixtures/other/build/keep2.txt"), "keep2").unwrap();
+
+        cache.restore_prefix_snapshot(&snap, proj.path()).unwrap();
+
+        assert_eq!(fs::read_to_string(proj.path().join("build/root.marker")).unwrap(), "root-v1");
+        assert_eq!(fs::read_to_string(proj.path().join("sub-a/build/libs/a.jar")).unwrap(), "a-v1");
+        assert!(!proj.path().join("sub-b/build").exists());
+        assert_eq!(fs::read_to_string(proj.path().join("src/pkg/build/New.java")).unwrap(), "class New {}");
+        assert_eq!(fs::read_to_string(proj.path().join("src/pkg/build/After.java")).unwrap(), "class After {}");
+        assert_eq!(fs::read_to_string(proj.path().join("sub-a/src/pkg/build/SubNew.java")).unwrap(), "class SubNew {}");
+        assert_eq!(fs::read_to_string(proj.path().join("fixtures/non_gradle/build/keep.txt")).unwrap(), "keep-me");
+        assert_eq!(fs::read_to_string(proj.path().join("fixtures/non_gradle/build/after.txt")).unwrap(), "keep-after");
+        assert_eq!(fs::read_to_string(proj.path().join("fixtures/other/build/keep2.txt")).unwrap(), "keep2");
+
+        // Included build / protected build directory containing build.gradle.kts & src/ must not be wiped on restore.
+        let inc_proj = tempdir().unwrap();
+        let inc_cache_dir = tempdir().unwrap();
+        let mut inc_cache = BuildPrefixSnapshotCache::new(inc_cache_dir.path().to_path_buf());
+        fs::write(inc_proj.path().join("settings.gradle.kts"), "includeBuild(\"build\")\n").unwrap();
+        fs::create_dir_all(inc_proj.path().join("build/src")).unwrap();
+        fs::write(inc_proj.path().join("build/build.gradle.kts"), "plugins {}\n").unwrap();
+        fs::write(inc_proj.path().join("build/src/Helper.java"), "class Helper {}").unwrap();
+        fs::create_dir_all(inc_proj.path().join("sub-m/build/src")).unwrap();
+        fs::write(inc_proj.path().join("sub-m/build.gradle.kts"), "").unwrap();
+        fs::write(inc_proj.path().join("sub-m/build/src/SubHelper.java"), "class SubHelper {}").unwrap();
+
+        let inc_snap = inc_cache
+            .capture_prefix_snapshot(&[":a".to_string()], &inc_proj.path().join("build"), None)
+            .unwrap();
+        assert!(inc_snap.subproject_build_snapshots.is_empty());
+
+        fs::write(inc_proj.path().join("build/src/Helper.java"), "class HelperV2 {}").unwrap();
+        fs::write(inc_proj.path().join("sub-m/build/src/SubHelper.java"), "class SubHelperV2 {}").unwrap();
+        inc_cache.restore_prefix_snapshot(&inc_snap, inc_proj.path()).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(inc_proj.path().join("build/build.gradle.kts")).unwrap(),
+            "plugins {}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(inc_proj.path().join("build/src/Helper.java")).unwrap(),
+            "class HelperV2 {}"
+        );
+        assert_eq!(
+            fs::read_to_string(inc_proj.path().join("sub-m/build/src/SubHelper.java")).unwrap(),
+            "class SubHelperV2 {}"
+        );
     }
 }

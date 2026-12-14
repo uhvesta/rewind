@@ -424,12 +424,14 @@ verify_rewind_home_layout
 verify_bin_destinations
 
 # 1. JVM jars first: the Rust build scripts (crates/rewind-cli/build.rs,
-#    crates/rewindjvm-cli/build.rs) embed whatever jars exist at cargo build time.
+#    crates/rewindjvm-cli/build.rs) embed whatever jars exist at cargo build time
+#    unless REWIND_SKIP_JVM_EMBED=1 is set (used for Python-only installs).
 AGENT_JAR="$SRC_DIR/java/rewind-agent/build/libs/rewind-agent-all.jar"
 GRADLE_PLUGIN_JAR="$SRC_DIR/java/rewind-gradle-plugin/build/libs/rewind-gradle-plugin-0.1.0.jar"
 DIAGNOSE_PLUGIN_JAR="$SRC_DIR/java/rewind-diagnose-plugin/build/libs/rewind-diagnose-plugin-0.1.0.jar"
 HAVE_JAVA=false
-if command -v java >/dev/null 2>&1; then
+if command -v java >/dev/null 2>&1 && command -v javac >/dev/null 2>&1 \
+   && java -version >/dev/null 2>&1 && javac -version >/dev/null 2>&1; then
   HAVE_JAVA=true
   echo "Building JVM agent jar, Gradle plugin and diagnose plugin..."
   (cd "$SRC_DIR/java" && ./gradlew --no-daemon --max-workers="$GRADLE_MAX_WORKERS" --console=plain -q \
@@ -441,7 +443,7 @@ if command -v java >/dev/null 2>&1; then
     fi
   done
 else
-  warn "java not found on PATH: the JVM agent, Gradle plugin and init scripts are NOT installed and the binaries embed no jars (Python-only install)."
+  warn "working JDK (java/javac) not found on PATH: the JVM agent, Gradle plugin and init scripts are NOT installed and the binaries embed no jars (Python-only install)."
 fi
 
 # 2. All three binaries from the same checkout, with the locked dependency graph.
@@ -552,6 +554,12 @@ CARGO_TMP_BASE="${TMPDIR:-/tmp}"
 CARGO_TMP_BASE="${CARGO_TMP_BASE%/}"
 [[ -z "$CARGO_TMP_BASE" ]] && CARGO_TMP_BASE="/tmp"
 CARGO_JSON_TMP="$(mktemp "$CARGO_TMP_BASE/rewind-cargo-build.XXXXXX")"
+
+if [[ "$HAVE_JAVA" == "true" ]]; then
+  unset REWIND_SKIP_JVM_EMBED
+else
+  export REWIND_SKIP_JVM_EMBED=1
+fi
 
 # shellcheck disable=SC2086 # word splitting of the flag lists is intended
 cargo build --locked ${CARGO_PROFILE_FLAG:+$CARGO_PROFILE_FLAG} \
@@ -777,7 +785,7 @@ if [[ "$HAVE_JAVA" == "true" ]]; then
                  $REWIND_HOME/gradle/rewind-diagnose-init.gradle.kts
                  $REWIND_HOME/gradle/rewind-profile-init.gradle.kts"
 else
-  JVM_SUMMARY="  JVM/Gradle:    NOT installed (java was not on PATH)"
+  JVM_SUMMARY="  JVM/Gradle:    NOT installed (no working JDK on PATH)"
 fi
 
 cat <<EOF

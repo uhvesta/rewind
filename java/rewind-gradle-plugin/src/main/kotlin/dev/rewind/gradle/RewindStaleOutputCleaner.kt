@@ -456,15 +456,21 @@ internal object RewindStaleOutputCleaner {
                 protectedPaths.addAll(allEntryPaths)
                 continue
             }
+            val declaredDirLexSet = HashSet<Path>()
+            val declaredDirCanonSet = HashSet<Path>()
             for (rawDirPath in entry.outputDirPaths) {
                 val dirLex = validateSafeOutputDirLexical(rawDirPath, approved, protectedLex, protectedCanon)
                 if (dirLex != null) {
                     safeDeclaredOutputDirs.add(dirLex to approved)
+                    declaredDirLexSet.add(dirLex)
+                    canonicalPath(dirLex.toFile())?.let { declaredDirCanonSet.add(it) }
                 }
             }
             for (rawOutputPath in allEntryPaths) {
                 cleanSingleOutput(
                     rawOutputPath = rawOutputPath,
+                    declaredDirLexSet = declaredDirLexSet,
+                    declaredDirCanonSet = declaredDirCanonSet,
                     approved = approved,
                     protectedLex = protectedLex,
                     protectedCanon = protectedCanon,
@@ -645,6 +651,8 @@ internal object RewindStaleOutputCleaner {
 
     private fun cleanSingleOutput(
         rawOutputPath: String,
+        declaredDirLexSet: Set<Path>,
+        declaredDirCanonSet: Set<Path>,
         approved: ApprovedBuildDir,
         protectedLex: Path,
         protectedCanon: Path,
@@ -724,9 +732,18 @@ internal object RewindStaleOutputCleaner {
             absent.add(rawOutputPath)
             return
         }
+        val isDeclaredOutputDir = outputLex in declaredDirLexSet || outputCanon in declaredDirCanonSet
+        if (Files.isDirectory(outputLex, LinkOption.NOFOLLOW_LINKS) && !isDeclaredOutputDir) {
+            protectedPaths.add(rawOutputPath)
+            return
+        }
         if (!seenTargets.add(outputCanon)) return
         try {
-            val deleted = deleteWithoutFollowingLinks(outputLex, approved.buildLex)
+            val deleted = deleteWithoutFollowingLinks(
+                path = outputLex,
+                trustedRoot = approved.buildLex,
+                allowRecursiveDirectory = isDeclaredOutputDir
+            )
             if (deleted && !Files.exists(outputLex, LinkOption.NOFOLLOW_LINKS)) {
                 removed.add(rawOutputPath)
                 deletedLexPaths.add(outputLex)
@@ -862,10 +879,15 @@ internal object RewindStaleOutputCleaner {
     }
 
     /**
-     * Deletes [path] (recursively for a directory) without following symbolic links; false if absent
-     * or rejected by [trustedRoot] intermediate-component validation.
+     * Deletes [path] (recursively for a directory when [allowRecursiveDirectory] is true) without
+     * following symbolic links; false if absent, rejected by [trustedRoot] intermediate-component
+     * validation, or if [path] is a directory while [allowRecursiveDirectory] is false.
      */
-    internal fun deleteWithoutFollowingLinks(path: Path, trustedRoot: Path? = null): Boolean {
+    internal fun deleteWithoutFollowingLinks(
+        path: Path,
+        trustedRoot: Path? = null,
+        allowRecursiveDirectory: Boolean = true
+    ): Boolean {
         if (trustedRoot != null && unsafeIntermediatePathReason(path, trustedRoot) != null) {
             return false
         }
@@ -873,6 +895,9 @@ internal object RewindStaleOutputCleaner {
         if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
             Files.delete(path)
             return true
+        }
+        if (!allowRecursiveDirectory) {
+            return false
         }
         // walkFileTree without FOLLOW_LINKS reports symlinks through visitFile, so only the link is removed.
         Files.walkFileTree(

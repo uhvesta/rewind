@@ -855,7 +855,7 @@ abstract class RewindPlugin @Inject constructor(
             val gateProvider = RewindIsolatedOrderGateService.registerService(
                 project = project,
                 seed = activeSeed,
-                controlFile = taskOrderControlFile?.let(::File),
+                controlFile = resolveControlFile(project, taskOrderControlFile),
                 forceTaskOrder = forceTaskOrderRaw,
                 swapTaskPair = swapTaskPairRaw,
                 logSeedOnFailure = settings.autoSeed,
@@ -879,6 +879,12 @@ abstract class RewindPlugin @Inject constructor(
                 taskOrderControlRequested = taskOrderControlEnabled,
                 listenerRegistry = listenerRegistry
             )
+            val validateHostProject = if (isolatedProjects) project else project.rootProject
+            val validateTaskProvider = RewindOrderGateValidator.ensureValidateTask(
+                hostProject = validateHostProject,
+                isolatedOrderGateServiceProvider = gateProvider,
+                cleanTaskProvider = cleanTaskProvider
+            )
             if (isNewRegistration && !isolatedProjects) {
                 attachIsolatedOrderGateGraphCollector(
                     project = project,
@@ -897,7 +903,13 @@ abstract class RewindPlugin @Inject constructor(
                     }
                 }
                 for (gateProj in selectProjectsToOrder(root)) {
-                    attachIsolatedOrderGateOnce(gateProj, gateProvider, cleanerProvider, cliExcludedTasks)
+                    attachIsolatedOrderGateOnce(
+                        project = gateProj,
+                        gateProvider = gateProvider,
+                        cleanerProvider = cleanerProvider,
+                        cliExcludedTasks = cliExcludedTasks,
+                        validateTaskProvider = validateTaskProvider
+                    )
                 }
                 if (isNewRegistration) {
                     project.gradle.projectsEvaluated {
@@ -908,7 +920,13 @@ abstract class RewindPlugin @Inject constructor(
                             }
                         }
                         for (gateProj in eligibleProjects) {
-                            attachIsolatedOrderGateOnce(gateProj, gateProvider, cleanerProvider, cliExcludedTasks)
+                            attachIsolatedOrderGateOnce(
+                                project = gateProj,
+                                gateProvider = gateProvider,
+                                cleanerProvider = cleanerProvider,
+                                cliExcludedTasks = cliExcludedTasks,
+                                validateTaskProvider = validateTaskProvider
+                            )
                         }
                     }
                 }
@@ -916,33 +934,42 @@ abstract class RewindPlugin @Inject constructor(
                 if (cleanerProvider != null && cleanTaskProvider != null) {
                     attachCleanerOnce(project, cleanerProvider, cleanTaskProvider)
                 }
-                attachIsolatedOrderGateOnce(project, gateProvider, cleanerProvider, cliExcludedTasks)
+                attachIsolatedOrderGateOnce(
+                    project = project,
+                    gateProvider = gateProvider,
+                    cleanerProvider = cleanerProvider,
+                    cliExcludedTasks = cliExcludedTasks,
+                    validateTaskProvider = validateTaskProvider
+                )
             }
-            if (isolatedProjects && project.path == ":" && requestedTaskOrder) {
+            if (project.path == ":" && requestedTaskOrder) {
                 project.tasks.named("rewindTaskOrder").configure {
-                    val rewindTaskOrderPath = path
-                    usesService(gateProvider)
-                    doLast {
-                        val service = gateProvider.get()
-                        val ordered = service.effectiveOrderedTasks()
-                        val resolutionErr = service.orderResolutionFailure()
-                        if (resolutionErr != null) {
-                            service.recordEnforcementViolation(rewindTaskOrderPath, resolutionErr)
-                            if (service.shouldFailOnOrderViolation()) {
-                                throw org.gradle.api.GradleException(
-                                    "[rewind] Strict task ordering could not be enforced for $rewindTaskOrderPath: $resolutionErr"
+                    dependsOn(validateTaskProvider)
+                    if (isolatedProjects) {
+                        val rewindTaskOrderPath = path
+                        usesService(gateProvider)
+                        doLast {
+                            val service = gateProvider.get()
+                            val ordered = service.effectiveOrderedTasks()
+                            val resolutionErr = service.orderResolutionFailure()
+                            if (resolutionErr != null) {
+                                service.recordEnforcementViolation(rewindTaskOrderPath, resolutionErr)
+                                if (service.shouldFailOnOrderViolation()) {
+                                    throw org.gradle.api.GradleException(
+                                        "[rewind] Strict task ordering could not be enforced for $rewindTaskOrderPath: $resolutionErr"
+                                    )
+                                }
+                            } else if (ordered.isEmpty() && service.isSeedOrderNotEnforced()) {
+                                service.recordEnforcementViolation(
+                                    rewindTaskOrderPath,
+                                    "seeded task order (seed=${service.activeSpec().seed}) could not be enforced: no_planned_tasks_registered"
                                 )
-                            }
-                        } else if (ordered.isEmpty() && service.isSeedOrderNotEnforced()) {
-                            service.recordEnforcementViolation(
-                                rewindTaskOrderPath,
-                                "seeded task order (seed=${service.activeSpec().seed}) could not be enforced: no_planned_tasks_registered"
-                            )
-                            if (service.shouldFailOnOrderViolation()) {
-                                throw org.gradle.api.GradleException(
-                                    "[rewind] Strict task ordering could not be enforced for $rewindTaskOrderPath: " +
-                                        "no planned-task execution list is available to enforce seeded task order."
-                                )
+                                if (service.shouldFailOnOrderViolation()) {
+                                    throw org.gradle.api.GradleException(
+                                        "[rewind] Strict task ordering could not be enforced for $rewindTaskOrderPath: " +
+                                            "no planned-task execution list is available to enforce seeded task order."
+                                    )
+                                }
                             }
                         }
                     }
@@ -1440,6 +1467,7 @@ abstract class RewindPlugin @Inject constructor(
                         null
                     }
                     val projectsToOrder = selectProjectsToOrder(rootProject)
+                    var cleanTaskProvider: org.gradle.api.tasks.TaskProvider<out Task>? = null
                     val cleanerProvider = if (cleanToken != null) {
                         RewindStaleOutputCleaner.install(
                             rootProject = rootProject,
@@ -1449,6 +1477,7 @@ abstract class RewindPlugin @Inject constructor(
                             strictClean = strictCleanProp
                         ).also { provider ->
                             val cleanTask = RewindStaleOutputCleaner.ensureCleanTask(rootProject, provider)
+                            cleanTaskProvider = cleanTask
                             for (proj in projectsToOrder) {
                                 attachCleanerOnce(proj, provider, cleanTask)
                             }
@@ -1459,7 +1488,7 @@ abstract class RewindPlugin @Inject constructor(
                     val gateProvider = RewindIsolatedOrderGateService.registerService(
                         project = rootProject,
                         seed = 0L,
-                        controlFile = taskOrderControlFile?.let(::File),
+                        controlFile = resolveControlFile(rootProject, taskOrderControlFile),
                         forceTaskOrder = forceTaskOrderRaw,
                         swapTaskPair = swapTaskPairRaw,
                         logSeedOnFailure = true,
@@ -1474,6 +1503,11 @@ abstract class RewindPlugin @Inject constructor(
                         taskOrderControlRequested = taskOrderControlEnabled,
                         listenerRegistry = listenerRegistry
                     )
+                    val validateTaskProvider = RewindOrderGateValidator.ensureValidateTask(
+                        hostProject = rootProject,
+                        isolatedOrderGateServiceProvider = gateProvider,
+                        cleanTaskProvider = cleanTaskProvider
+                    )
                     val cliExcludedTasks = rootProject.gradle.startParameter.excludedTaskNames.toSet()
                     attachIsolatedOrderGateGraphCollector(
                         project = rootProject,
@@ -1485,7 +1519,13 @@ abstract class RewindPlugin @Inject constructor(
                     )
                     val requestedNames = rootProject.gradle.startParameter.taskNames.toSet()
                     for (proj in projectsToOrder) {
-                        attachIsolatedOrderGateOnce(proj, gateProvider, cleanerProvider, cliExcludedTasks)
+                        attachIsolatedOrderGateOnce(
+                            project = proj,
+                            gateProvider = gateProvider,
+                            cleanerProvider = cleanerProvider,
+                            cliExcludedTasks = cliExcludedTasks,
+                            validateTaskProvider = validateTaskProvider
+                        )
                         if (!settings.preserveCache) {
                             proj.tasks.configureEach {
                                 if (!shouldSkipTaskForOrdering(name) &&
@@ -1583,8 +1623,9 @@ abstract class RewindPlugin @Inject constructor(
                         parameters.plannedOrderComputed.set(rootProject.providers.provider { plannedOrderComputedRef.get() })
                         parameters.unresolvedOrderTokens.set(rootProject.providers.provider { unresolvedOrderTokensRef.get() })
                         parameters.rejectedOrderConstraints.set(rootProject.providers.provider { rejectedOrderConstraintsRef.get() })
-                        if (taskOrderControlFile != null) {
-                            parameters.controlFilePath.set(taskOrderControlFile)
+                        val resolvedNonIsoControlPath = resolveControlFile(rootProject, taskOrderControlFile)?.absolutePath
+                        if (resolvedNonIsoControlPath != null) {
+                            parameters.controlFilePath.set(resolvedNonIsoControlPath)
                         }
                         if (cleanStaleOutputsToken != null) {
                             parameters.cleanedStaleOutputsToken.set(cleanStaleOutputsToken)
@@ -1593,6 +1634,7 @@ abstract class RewindPlugin @Inject constructor(
                     }
                     listenerRegistry.onTaskCompletion(serviceProvider)
 
+                    var cleanTaskProvider: org.gradle.api.tasks.TaskProvider<out Task>? = null
                     val cleanerProvider = if (cleanStaleOutputsToken != null) {
                         RewindStaleOutputCleaner.install(
                             rootProject = rootProject,
@@ -1602,6 +1644,7 @@ abstract class RewindPlugin @Inject constructor(
                             strictClean = strictCleanProp
                         ).also { provider ->
                             val cleanTask = RewindStaleOutputCleaner.ensureCleanTask(rootProject, provider)
+                            cleanTaskProvider = cleanTask
                             for (proj in selectProjectsToOrder(rootProject)) {
                                 attachCleanerOnce(proj, provider, cleanTask)
                             }
@@ -1669,6 +1712,16 @@ abstract class RewindPlugin @Inject constructor(
                         )
                     }
                     if (attachGateActions) {
+                        val validateTaskProvider = RewindOrderGateValidator.ensureValidateTask(
+                            hostProject = rootProject,
+                            taskOrderServiceProvider = serviceProvider,
+                            cleanTaskProvider = cleanTaskProvider
+                        )
+                        if (requestedTaskOrder) {
+                            rewindTaskOrderTask.configure {
+                                dependsOn(validateTaskProvider)
+                            }
+                        }
                         for (proj in selectProjectsToOrder(rootProject)) {
                             proj.tasks.configureEach(
                                 object : org.gradle.api.Action<Task> {
@@ -1681,6 +1734,7 @@ abstract class RewindPlugin @Inject constructor(
                                         }
                                         val tp = task.path
                                         task.usesService(serviceProvider)
+                                        task.dependsOn(validateTaskProvider)
                                         if (cleanerProvider != null) {
                                             task.usesService(cleanerProvider)
                                         }
@@ -1758,17 +1812,18 @@ abstract class RewindPlugin @Inject constructor(
     ): DeterministicOrderResult {
         val cliExcludedTasks = rootProject.gradle.startParameter.excludedTaskNames.toSet()
         val projectsToOrder = selectProjectsToOrder(rootProject)
-        // Only the tasks this invocation will schedule: the closure of the requested tasks (plus the
-        // forceTaskOrder/swapTaskPair tokens) over taskDependencies + finalizedBy, sorted by path.
-        // Realizing and resolving every task of the build made Gradle require credentials of
-        // unrequested publish repositories and defeated configuration avoidance (F-BUILD-05).
+        // Only the tasks this invocation will schedule: the closure of the requested tasks over
+        // taskDependencies + finalizedBy, sorted by path. Never pull unscheduled forceTaskOrder or
+        // swapTaskPair endpoints into the closure, so missing/unscheduled endpoints are caught instead
+        // of masked (M-GBN-02), and unrelated publish repositories stay unrealized (F-BUILD-05).
         // Intermediate skipped tasks (e.g. javadoc) stay in the set so transitive edges are preserved.
         val allTasks = RewindRequestedTaskClosure.compute(
             rootProject,
             projectsToOrder,
-            forceTaskOrder + listOfNotNull(swapTaskPair?.first, swapTaskPair?.second)
+            emptyList()
         ) { t ->
             t.name == RewindStaleOutputCleaner.CLEAN_TASK_NAME ||
+                t.name == RewindOrderGateValidator.VALIDATE_TASK_NAME ||
                 isTaskExcludedByCli(t.name, t.path, cliExcludedTasks)
         }
 
@@ -1889,17 +1944,9 @@ abstract class RewindPlugin @Inject constructor(
             )
         }
 
-        // Enforce pairwise ordering along the topological order so independent tasks actually
-        // respect the seed/counterfactual order even when intermediate tasks are not scheduled.
-        val rawToOrder = (if (targetTasks.size <= 200) {
-            targetTasks
-        } else {
-            targetTasks.filter { t ->
-                t.path in explicitOverridePaths ||
-                    t is Test || t.name == "check" || t.name.startsWith("verify") ||
-                    t.path in requestedNames || t.name in requestedNames
-            }
-        }).filterNot { t -> isTaskExcludedByCli(t.name, t.path, cliExcludedTasks) }
+        // Retain the complete topological order across all target tasks (even >200 tasks);
+        // synthesizeSafeMustRunAfterPairs switches to O(N) adjacent mustRunAfter edges above 200 tasks.
+        val rawToOrder = targetTasks.filterNot { t -> isTaskExcludedByCli(t.name, t.path, cliExcludedTasks) }
 
         var orderedPaths = rawToOrder.map { it.path }
         val rejectedConstraints = ArrayList<String>()
@@ -2223,7 +2270,8 @@ abstract class RewindPlugin @Inject constructor(
             "rewindStateMatrix",
             "rewindCheckIncrementalCleanup",
             "rewindAuditWarmLeaks",
-            RewindStaleOutputCleaner.CLEAN_TASK_NAME
+            RewindStaleOutputCleaner.CLEAN_TASK_NAME,
+            RewindOrderGateValidator.VALIDATE_TASK_NAME
         )
 
         private val EXCLUDED_ORDER_TASK_NAMES = setOf(
@@ -2233,7 +2281,9 @@ abstract class RewindPlugin @Inject constructor(
             "rewindTaskOrder", "rewindCheckBuild", "rewindAuditBuild", "rewindDiffArtifacts",
             "rewindExplainCache", "rewindAuditCodegen",
             "rewindStateMatrix", "rewindCheckIncrementalCleanup", "rewindAuditWarmLeaks",
-            "rewindCheck", "rewindReplay", "rewindFork", RewindStaleOutputCleaner.CLEAN_TASK_NAME
+            "rewindCheck", "rewindReplay", "rewindFork",
+            RewindStaleOutputCleaner.CLEAN_TASK_NAME,
+            RewindOrderGateValidator.VALIDATE_TASK_NAME
         )
         private val EXCLUDED_ORDER_TASK_GROUPS = setOf("help", "build setup", "IDE")
         private val INTERNAL_BUILD_ORDER_TASK_NAMES = setOf(
@@ -2367,7 +2417,8 @@ abstract class RewindPlugin @Inject constructor(
             project: Project,
             gateProvider: Provider<RewindIsolatedOrderGateService>,
             cleanerProvider: Provider<RewindStaleOutputCleanerService>?,
-            cliExcludedTasks: Set<String>
+            cliExcludedTasks: Set<String>,
+            validateTaskProvider: Provider<out Task>? = null
         ) {
             val seen = attachedIsolatedGateProjectsByGradle.computeIfAbsent(project.gradle) {
                 Collections.synchronizedSet(HashSet())
@@ -2376,7 +2427,8 @@ abstract class RewindPlugin @Inject constructor(
                 RewindIsolatedOrderGateService.configureProjectIsolated(
                     project = project,
                     serviceProvider = gateProvider,
-                    cleanerServiceProvider = cleanerProvider
+                    cleanerServiceProvider = cleanerProvider,
+                    validateTaskProvider = validateTaskProvider
                 ) { task ->
                     !shouldSkipTaskForOrdering(task.name) &&
                         !isTaskExcludedByCli(task.name, task.path, cliExcludedTasks) &&
@@ -2549,6 +2601,16 @@ abstract class RewindPlugin @Inject constructor(
                 extractBundledResourceIfDigestMismatch(resourcePath, expectedDigest, fallback)
                 fallback.takeIf { it.isFile && it.length() > 0L }
             }.getOrNull()
+        }
+
+        internal fun resolveControlFile(project: Project, rawPath: String?): File? {
+            val trimmed = rawPath?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val candidate = File(trimmed)
+            return if (candidate.isAbsolute) {
+                candidate
+            } else {
+                File(safeRootProjectDirectory(project).asFile, trimmed)
+            }
         }
 
         internal fun safeRootProjectDirectory(project: Project): Directory =

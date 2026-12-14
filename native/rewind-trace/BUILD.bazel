@@ -1,4 +1,4 @@
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 load("//bazel/toolchains/cc:glibc_dso.bzl", "glibc_dso")
 
 package(default_visibility = ["//visibility:public"])
@@ -49,4 +49,20 @@ alias(
 glibc_dso(
     name = "rewind_trace",
     src = ":rewind_trace_raw",
+)
+
+cc_library(
+    name = "rewind_trace_textual",
+    textual_hdrs = ["rewind_trace.c"],
+    strip_include_prefix = ".",
+    deps = [":rewind_trace_ring"],
+)
+
+cc_test(
+    name = "rewind_trace_test",
+    size = "small",
+    srcs = ["rewind_trace_test.c"],
+    copts = _COMMON_COPTS + ["-Werror"],
+    tags = ["manual"],
+    deps = [":rewind_trace_textual"],
 )

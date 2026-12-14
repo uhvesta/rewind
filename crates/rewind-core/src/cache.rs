@@ -90,6 +90,9 @@ pub struct CacheKeyInput<'a> {
     /// Adapter-supplied digest of the launch (program, args, env overrides, cwd, worker build);
     /// see `WorkerAdapter::launch_fingerprint`.
     pub launch_fingerprint: &'a str,
+    /// Deterministic digest of the effective inherited parent environment seen by the worker
+    /// (all non-overwritten inherited vars when `scrub_env` is off, or preserved essentials when on).
+    pub inherited_env_digest: &'a str,
 }
 
 fn feed_bytes(hasher: &mut Sha256, bytes: &[u8]) {
@@ -168,6 +171,7 @@ pub fn compute_cache_key(input: &CacheKeyInput<'_>) -> String {
         &serde_json::to_string(input.snapshot).unwrap_or_default(),
     );
     feed_str(&mut hasher, input.launch_fingerprint);
+    feed_str(&mut hasher, input.inherited_env_digest);
 
     hex::encode(hasher.finalize())
 }
@@ -327,6 +331,7 @@ pub(crate) fn admit_pass(
         .put_object(&schedule)
         .map_err(|_| "object_write_failed")?;
     let scrubber = crate::bazel_wrap::SecretScrubber::from_ambient_env();
+    let expanded_command = crate::runner::expand_rewind_argfiles_in_command(&record.command);
     let entry = CachedPassResult {
         format_version: CACHE_FORMAT_VERSION,
         cache_key,
@@ -344,7 +349,7 @@ pub(crate) fn admit_pass(
         causal_boundary_reached: record.causal_boundary_reached,
         valid_completion: record.valid_completion,
         source_run_id: Some(record.run_id.clone()),
-        command: scrubber.scrub_argv(&record.command),
+        command: scrubber.scrub_argv(&expanded_command),
         cached_at_utc: chrono::Utc::now().to_rfc3339(),
         schedule_object,
         events_object,
@@ -438,7 +443,7 @@ impl ResultCache {
     pub fn get(&self, key: &str) -> Option<CachedPassResult> {
         let path = self.entry_path(key);
         let raw = fs::read_to_string(path).ok()?;
-        let parsed: CachedPassResult = serde_json::from_str(&raw).ok()?;
+        let mut parsed: CachedPassResult = serde_json::from_str(&raw).ok()?;
         if parsed.format_version != CACHE_FORMAT_VERSION
             || parsed.cache_key != key
             || parsed.event_hash.trim().is_empty()
@@ -448,6 +453,20 @@ impl ResultCache {
             })
         {
             return None;
+        }
+        if parsed
+            .command
+            .iter()
+            .any(|arg| crate::runner::is_rewind_argfile_token(arg))
+        {
+            let expanded = crate::runner::expand_rewind_argfiles_in_command(&parsed.command);
+            if expanded
+                .iter()
+                .any(|arg| crate::runner::is_rewind_argfile_token(arg))
+            {
+                return None;
+            }
+            parsed.command = expanded;
         }
         Some(parsed)
     }
@@ -516,7 +535,8 @@ impl ResultCache {
 
         let scrubber = crate::bazel_wrap::SecretScrubber::from_ambient_env();
         let mut sanitized = entry.clone();
-        sanitized.command = scrubber.scrub_argv(&entry.command);
+        let expanded_command = crate::runner::expand_rewind_argfiles_in_command(&entry.command);
+        sanitized.command = scrubber.scrub_argv(&expanded_command);
         let json = serde_json::to_vec_pretty(&sanitized)
             .context("failed to serialize cached pass result")?;
 
@@ -607,6 +627,7 @@ mod tests {
             netns: false,
             snapshot: &DEFAULT_SNAPSHOT,
             launch_fingerprint: "",
+            inherited_env_digest: "",
         }
     }
 
@@ -835,6 +856,7 @@ mod tests {
             ("port_range_end", Box::new(|k: &mut CacheKeyInput<'_>| k.port_range_end = Some(20_127))),
             ("netns", Box::new(|k: &mut CacheKeyInput<'_>| k.netns = true)),
             ("launch_fingerprint", Box::new(|k: &mut CacheKeyInput<'_>| k.launch_fingerprint = "env:FOO=1")),
+            ("inherited_env_digest", Box::new(|k: &mut CacheKeyInput<'_>| k.inherited_env_digest = "sha256:abcd")),
         ];
         for (label, mutate) in policy_variants {
             let mut k = base_in.clone();
@@ -1249,5 +1271,150 @@ mod tests {
         admit_pass(&cache, "scrub_admit_key".to_string(), &ev).unwrap();
         let admitted = cache.get("scrub_admit_key").unwrap();
         assert_eq!(admitted.command, loaded.command);
+    }
+
+    #[test]
+    fn put_and_admit_pass_expand_argfiles_and_get_rejects_missing_argfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ResultCache::new(dir.path().join("cache"));
+        let argfile = dir.path().join("rewind-77-1-cafe1234.args");
+        let cp = "/opt/a.jar:/opt/dir with spaces/b.jar";
+        fs::write(&argfile, format!("-cp \"{cp}\"\n")).unwrap();
+
+        let raw_command = vec![
+            "/jdk/bin/java".to_string(),
+            format!("@{}", argfile.display()),
+            "dev.rewind.agent.RewindRunner".to_string(),
+        ];
+
+        // 1. `ResultCache::put` persists `-cp <cp>` rather than `@rewind-*.args`.
+        let entry = CachedPassResult {
+            format_version: CACHE_FORMAT_VERSION,
+            cache_key: "expand_put_key".to_string(),
+            event_hash: "sha256:deadbeef".to_string(),
+            event_count: 1,
+            steps: 1,
+            virtual_time_ns: 10,
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            conflict_sites: Vec::new(),
+            target_reached: Some(true),
+            target_name: Some("FooTest#bar".to_string()),
+            target_entry: Some(true),
+            assertion_entry: Some(true),
+            causal_boundary_reached: Some(true),
+            valid_completion: Some(true),
+            source_run_id: Some("run-1".to_string()),
+            command: raw_command.clone(),
+            cached_at_utc: "2026-12-13T00:00:00Z".to_string(),
+            schedule_object: "b".repeat(64),
+            events_object: None,
+        };
+        cache.put(&entry).unwrap();
+        let disk_json = fs::read_to_string(cache.entry_path("expand_put_key")).unwrap();
+        assert!(disk_json.contains(cp), "{disk_json}");
+        assert!(!disk_json.contains("rewind-77-1-cafe1234.args"), "{disk_json}");
+        let loaded = cache.get("expand_put_key").unwrap();
+        assert_eq!(
+            loaded.command,
+            vec![
+                "/jdk/bin/java".to_string(),
+                "-cp".to_string(),
+                cp.to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ]
+        );
+
+        // 2. `admit_pass` also expands argfiles even before deleting the source run dir.
+        let run_dir = dir.path().join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let events = vec![make_event(EventKind::RunStart)];
+        let events_bytes = b"{\"step\":0}\n";
+        fs::write(run_dir.join("events.jsonl"), events_bytes).unwrap();
+        fs::write(run_dir.join("schedule.bin"), b"sched").unwrap();
+        let record = RunRecord {
+            format_version: 1,
+            run_id: "run-argfile".to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21".to_string(),
+            target: "FooTest#bar".to_string(),
+            command: raw_command,
+            inputs_hash: "sha256:in".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 2,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 1,
+            virtual_time_ns: 10,
+            event_count: 1,
+            event_hash: crate::events::compute_event_hash(events_bytes),
+            failure: None,
+            started_at_utc: "2026-12-13T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "sync".to_string(),
+            virtual_cpus: 2,
+            timezone: "UTC".to_string(),
+            locale: "ROOT".to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: Some("FooTest#bar".to_string()),
+            target_entry: Some(true),
+            assertion_entry: Some(true),
+            causal_boundary_reached: Some(true),
+            valid_completion: Some(true),
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        };
+        admit_pass(
+            &cache,
+            "expand_admit_key".to_string(),
+            &PassEvidence {
+                record: &record,
+                run_dir: &run_dir,
+                events: Some(&events),
+                worker_had_unmanaged: false,
+                worker_had_external_io: false,
+                instrumentation_complete: true,
+                fault_specs_empty: true,
+                pass_fast: false,
+                first_concurrent_step: None,
+                last_concurrent_step: None,
+                conflict_sites: &[],
+            },
+        )
+        .unwrap();
+        let _ = fs::remove_file(&argfile);
+        let admitted = cache.get("expand_admit_key").unwrap();
+        assert_eq!(admitted.command, loaded.command);
+
+        // 3. A legacy cache entry on disk referencing a deleted `@rewind-*.args` misses cleanly.
+        let mut stale_legacy = entry.clone();
+        stale_legacy.cache_key = "stale_argfile_key".to_string();
+        stale_legacy.command = vec![
+            "/jdk/bin/java".to_string(),
+            format!("@{}", dir.path().join("rewind-deleted-1-0.args").display()),
+            "dev.rewind.agent.RewindRunner".to_string(),
+        ];
+        fs::write(
+            cache.entry_path("stale_argfile_key"),
+            serde_json::to_vec_pretty(&stale_legacy).unwrap(),
+        )
+        .unwrap();
+        assert!(cache.get("stale_argfile_key").is_none());
     }
 }

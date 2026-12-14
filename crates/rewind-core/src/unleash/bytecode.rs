@@ -320,9 +320,65 @@ const HASH_ORDER_TYPES: &[&str] = &[
 ];
 
 const COLLECTION_MUTATORS: &[&str] = &[
-    "add", "addAll", "put", "putAll", "putIfAbsent", "remove", "removeAll", "removeIf",
-    "retainAll", "clear", "set", "offer", "push", "poll", "pop", "compute", "computeIfAbsent",
-    "computeIfPresent", "merge", "replace", "replaceAll", "addFirst", "addLast",
+    // Collection / List / Set
+    "add",
+    "addAll",
+    "clear",
+    "remove",
+    "removeAll",
+    "removeIf",
+    "retainAll",
+    "set",
+    "sort",
+    "replaceAll",
+    // Collections static algorithms (addAll, replaceAll already above)
+    "reverse",
+    "swap",
+    "shuffle",
+    "rotate",
+    "fill",
+    "copy",
+    // Queue / Deque / SequencedCollection / BlockingQueue / BlockingDeque
+    "offer",
+    "offerFirst",
+    "offerLast",
+    "poll",
+    "pollFirst",
+    "pollLast",
+    "push",
+    "pop",
+    "addFirst",
+    "addLast",
+    "removeFirst",
+    "removeLast",
+    "removeFirstOccurrence",
+    "removeLastOccurrence",
+    "put",
+    "putFirst",
+    "putLast",
+    "take",
+    "takeFirst",
+    "takeLast",
+    "drainTo",
+    // Map / NavigableMap / SequencedMap
+    "putAll",
+    "putIfAbsent",
+    "compute",
+    "computeIfAbsent",
+    "computeIfPresent",
+    "merge",
+    "replace",
+    "pollFirstEntry",
+    "pollLastEntry",
+    // Legacy Vector / Stack / Properties
+    "addElement",
+    "insertElementAt",
+    "removeElement",
+    "removeElementAt",
+    "removeAllElements",
+    "setElementAt",
+    "setSize",
+    "setProperty",
 ];
 
 fn is_collection_descriptor(desc: &str) -> bool {
@@ -386,6 +442,19 @@ fn classify_member(risk: &mut RiskVector, opcode: u8, owner: &str, name: &str, d
         ("java/lang/String", "toUpperCase" | "toLowerCase") => desc == "()Ljava/lang/String;",
         ("java/lang/String", "format") => desc.starts_with("(Ljava/lang/String;"),
         ("java/time/ZoneId", "systemDefault") => true,
+        (
+            "java/time/Clock",
+            "millis"
+            | "instant"
+            | "systemUTC"
+            | "systemDefaultZone"
+            | "system"
+            | "tickMillis"
+            | "tickSeconds",
+        ) => true,
+        (o, "millis" | "instant") if o.starts_with("java/time/Clock$") => true,
+        ("java/time/InstantSource", "millis" | "instant" | "system") => true,
+        (o, "millis" | "instant") if o.starts_with("java/time/InstantSource$") => true,
         ("java/time/format/DateTimeFormatter", "ofPattern") => {
             desc == "(Ljava/lang/String;)Ljava/time/format/DateTimeFormatter;"
         }
@@ -981,6 +1050,8 @@ fn dotted(internal: &str) -> String {
     internal.replace('/', ".")
 }
 
+/// Resolves a static field reference following JVMS §5.4.3.2 recursive DFS:
+/// class -> direct superinterfaces recursively in declaration order -> superclass.
 fn resolve_static_field<'a>(
     owner: &'a str,
     name: &str,
@@ -989,10 +1060,39 @@ fn resolve_static_field<'a>(
     interfaces_of: &'a BTreeMap<String, Vec<String>>,
     index_fields: &'a BTreeMap<(String, String, String), FieldFacts>,
 ) -> (&'a str, Option<&'a FieldFacts>) {
-    let mut visited_classes = BTreeSet::new();
+    fn resolve_in_interfaces<'a>(
+        roots: &'a [String],
+        name: &str,
+        desc: &str,
+        interfaces_of: &'a BTreeMap<String, Vec<String>>,
+        index_fields: &'a BTreeMap<(String, String, String), FieldFacts>,
+        visited: &mut BTreeSet<&'a str>,
+    ) -> Option<(&'a str, &'a FieldFacts)> {
+        let mut stack: Vec<&'a str> = roots.iter().rev().map(String::as_str).collect();
+        while let Some(iface) = stack.pop() {
+            if !visited.insert(iface) {
+                continue;
+            }
+            if let Some(ff) =
+                index_fields.get(&(iface.to_string(), name.to_string(), desc.to_string()))
+            {
+                return Some((iface, ff));
+            }
+            if let Some(parents) = interfaces_of.get(iface) {
+                for p in parents.iter().rev() {
+                    if !visited.contains(p.as_str()) {
+                        stack.push(p.as_str());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
     let mut cur = Some(owner);
     while let Some(cls) = cur {
-        if !visited_classes.insert(cls) {
+        if !visited.insert(cls) {
             break;
         }
         if let Some(ff) =
@@ -1000,27 +1100,16 @@ fn resolve_static_field<'a>(
         {
             return (cls, Some(ff));
         }
-        let mut iface_visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
         if let Some(ifaces) = interfaces_of.get(cls) {
-            for iface in ifaces {
-                if iface_visited.insert(iface.as_str()) {
-                    queue.push_back(iface.as_str());
-                }
-            }
-        }
-        while let Some(iface) = queue.pop_front() {
-            if let Some(ff) =
-                index_fields.get(&(iface.to_string(), name.to_string(), desc.to_string()))
-            {
+            if let Some((iface, ff)) = resolve_in_interfaces(
+                ifaces,
+                name,
+                desc,
+                interfaces_of,
+                index_fields,
+                &mut visited,
+            ) {
                 return (iface, Some(ff));
-            }
-            if let Some(parents) = interfaces_of.get(iface) {
-                for p in parents {
-                    if iface_visited.insert(p.as_str()) {
-                        queue.push_back(p.as_str());
-                    }
-                }
             }
         }
         cur = super_of.get(cls).and_then(|s| s.as_deref());
@@ -1824,20 +1913,48 @@ fn analyze_array_mutations_in_method(
                     && owner.starts_with("java/util/")
                     && COLLECTION_MUTATORS.contains(&name)
                 {
-                    let target_collection = if ins.opcode == 0xb8 {
-                        (owner == "java/util/Collections"
-                            && matches!(name, "addAll" | "replaceAll"))
-                        .then(|| args.first())
-                        .flatten()
+                    if ins.opcode == 0xb8 {
+                        if owner == "java/util/Collections"
+                            && matches!(
+                                name,
+                                "addAll"
+                                    | "replaceAll"
+                                    | "sort"
+                                    | "reverse"
+                                    | "swap"
+                                    | "shuffle"
+                                    | "rotate"
+                                    | "fill"
+                                    | "copy"
+                            )
+                        {
+                            if let Some(target) = args.first() {
+                                if !target.collection_keys.is_empty() {
+                                    coll_mut_obs
+                                        .entry(idx)
+                                        .or_default()
+                                        .extend(target.collection_keys.iter().cloned());
+                                }
+                            }
+                        }
                     } else {
-                        recv.as_ref()
-                    };
-                    if let Some(target) = target_collection {
-                        if !target.collection_keys.is_empty() {
-                            coll_mut_obs
-                                .entry(idx)
-                                .or_default()
-                                .extend(target.collection_keys.iter().cloned());
+                        if let Some(target) = recv.as_ref() {
+                            if !target.collection_keys.is_empty() {
+                                coll_mut_obs
+                                    .entry(idx)
+                                    .or_default()
+                                    .extend(target.collection_keys.iter().cloned());
+                            }
+                        }
+                        if name == "drainTo" {
+                            if let Some(dest) = args.first() {
+                                if !dest.collection_keys.is_empty() {
+                                    coll_mut_obs
+                                        .entry(idx)
+                                        .or_default()
+                                        .extend(dest.collection_keys.iter().cloned());
+                                }
+                            }
                         }
                     }
                 }
@@ -1865,6 +1982,7 @@ fn analyze_array_mutations_in_method(
                                 | "subMap"
                                 | "descendingSet"
                                 | "descendingMap"
+                                | "reversed"
                         ) {
                             recv.as_ref()
                                 .map(|r| r.collection_keys.clone())
@@ -1874,7 +1992,7 @@ fn analyze_array_mutations_in_method(
                         }
                     } else if ins.opcode == 0xb8
                         && owner == "java/util/Collections"
-                        && name.starts_with("synchronized")
+                        && (name.starts_with("synchronized") || name.starts_with("checked"))
                     {
                         args.first()
                             .map(|a| a.collection_keys.clone())
@@ -2556,9 +2674,19 @@ pub fn conventional_main_class_roots(module_dir: &Path) -> Vec<PathBuf> {
 
 fn dir_has_class_files(dir: &Path) -> bool {
     WalkDir::new(dir)
+        .follow_links(true)
         .into_iter()
         .filter_map(|e| e.ok())
-        .any(|e| e.file_type().is_file() && e.path().extension().and_then(|x| x.to_str()) == Some("class"))
+        .any(|e| {
+            let ft = e.file_type();
+            let is_file = ft.is_file()
+                || (ft.is_symlink() && fs::metadata(e.path()).is_ok_and(|m| m.is_file()));
+            is_file
+                && e.path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("class"))
+        })
 }
 
 #[cfg(test)]
@@ -3920,5 +4048,342 @@ mod tests {
         assert!(t3.profile.static_written_keys.contains("fx.CollHolder.DEST"));
         assert!(t3.profile.static_written_keys.contains("fx.CollHolder.MAP_DEST"));
         assert!(!t3.profile.static_written_keys.contains("fx.CollHolder.SOURCE"));
+    }
+
+    #[test]
+    fn m_stat_06_resolve_static_field_uses_jvms_5432_dfs() {
+        // I1Parent declares mutable `static int X`; I1 extends I1Parent.
+        let mut i1p = ClassBuilder::new("fx/DfsI1Parent");
+        i1p.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        i1p.add_field(ACC_PUBLIC | ACC_STATIC, "X", "I");
+
+        let mut i1 = ClassBuilder::new("fx/DfsI1");
+        i1.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        i1.add_interface("fx/DfsI1Parent");
+
+        // I2 declares `static final int X` (must lose to DFS I1Parent!).
+        let mut i2 = ClassBuilder::new("fx/DfsI2");
+        i2.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        i2.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "X", "I");
+
+        // Base declares `static final int X` (must lose to interfaces!).
+        let mut base = ClassBuilder::new("fx/DfsBase");
+        base.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "X", "I");
+
+        let mut sub = ClassBuilder::new("fx/DfsSub");
+        sub.super_class(Some("fx/DfsBase"));
+        sub.add_interface("fx/DfsI1");
+        sub.add_interface("fx/DfsI2");
+
+        let mut writer = ClassBuilder::new("fx/DfsWriterTest");
+        let f_w = writer.add_fieldref("fx/DfsSub", "X", "I");
+        let mut w_code = vec![0x04]; // iconst_1
+        w_code.extend_from_slice(&op_u16(0xb3, f_w)); // putstatic DfsSub.X
+        w_code.push(0xb1);
+        add_annotated_test_method(
+            &mut writer,
+            "writesViaSub",
+            "Lorg/junit/jupiter/api/Test;",
+            w_code,
+        );
+
+        let mut reader = ClassBuilder::new("fx/DfsReaderTest");
+        let f_r = reader.add_fieldref("fx/DfsI1Parent", "X", "I");
+        let mut r_code = Vec::new();
+        r_code.extend_from_slice(&op_u16(0xb2, f_r));
+        r_code.push(0x57);
+        r_code.push(0xb1);
+        add_annotated_test_method(
+            &mut reader,
+            "readsFromI1Parent",
+            "Lorg/junit/jupiter/api/Test;",
+            r_code,
+        );
+
+        let mut idx = ClassIndex::default();
+        idx.insert_bytes("", i1p.build());
+        idx.insert_bytes("", i1.build());
+        idx.insert_bytes("", i2.build());
+        idx.insert_bytes("", base.build());
+        idx.insert_bytes("", sub.build());
+        idx.insert_bytes("", writer.build());
+        idx.insert_bytes("", reader.build());
+
+        let table = ClassFactsTable::build(&idx);
+        let names: BTreeSet<String> = idx.class_names().cloned().collect();
+        let classes = enumerate_test_classes(&table, &names, "m");
+        let by_name: BTreeMap<&str, &TestClassInfo> =
+            classes.iter().map(|c| (c.class_name.as_str(), c)).collect();
+
+        let w = by_name["fx.DfsWriterTest"];
+        let r = by_name["fx.DfsReaderTest"];
+        assert_eq!(
+            w.profile.static_written_keys,
+            BTreeSet::from(["fx.DfsI1Parent.X".to_string()]),
+            "JVMS §5.4.3.2 recursive DFS must resolve Sub.X to I1Parent.X: {:?}",
+            w.profile.static_written_keys
+        );
+        assert_eq!(
+            r.profile.static_read_keys,
+            BTreeSet::from(["fx.DfsI1Parent.X".to_string()])
+        );
+        let prune = prune_pure_tests(&[w.profile.clone(), r.profile.clone()]);
+        assert!(prune.pruned_pure_tests.is_empty());
+        assert!(prune.pollution_edges.iter().any(|e| {
+            e.writer_test == "fx.DfsWriterTest"
+                && e.reader_test == "fx.DfsReaderTest"
+                && e.resource_key == "fx.DfsI1Parent.X"
+        }));
+    }
+
+    #[test]
+    fn m_stat_07_collections_algorithms_list_sort_and_deque_mutators() {
+        let mut holder = ClassBuilder::new("fx/M7Holder");
+        holder.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "L_SORT", "Ljava/util/List;");
+        holder.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "L_REV", "Ljava/util/List;");
+        holder.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "L_DEST", "Ljava/util/List;");
+        holder.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "L_SRC", "Ljava/util/List;");
+        holder.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "L_LISTSORT", "Ljava/util/List;");
+        holder.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "DQ1", "Ljava/util/Deque;");
+        holder.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "DQ2", "Ljava/util/Deque;");
+        holder.add_field(
+            ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+            "BQ",
+            "Ljava/util/concurrent/BlockingQueue;",
+        );
+
+        // 1. Collections static algorithms: sort, reverse, swap, shuffle, rotate, fill, copy(L_DEST, L_SRC)
+        let mut t_colls = ClassBuilder::new("fx/M7CollectionsTest");
+        let f_lsort = t_colls.add_fieldref("fx/M7Holder", "L_SORT", "Ljava/util/List;");
+        let f_lrev = t_colls.add_fieldref("fx/M7Holder", "L_REV", "Ljava/util/List;");
+        let f_ldest = t_colls.add_fieldref("fx/M7Holder", "L_DEST", "Ljava/util/List;");
+        let f_lsrc = t_colls.add_fieldref("fx/M7Holder", "L_SRC", "Ljava/util/List;");
+        let m_csort =
+            t_colls.add_methodref("java/util/Collections", "sort", "(Ljava/util/List;)V");
+        let m_crev =
+            t_colls.add_methodref("java/util/Collections", "reverse", "(Ljava/util/List;)V");
+        let m_cswap =
+            t_colls.add_methodref("java/util/Collections", "swap", "(Ljava/util/List;II)V");
+        let m_cshuf =
+            t_colls.add_methodref("java/util/Collections", "shuffle", "(Ljava/util/List;)V");
+        let m_crot =
+            t_colls.add_methodref("java/util/Collections", "rotate", "(Ljava/util/List;I)V");
+        let m_cfill = t_colls.add_methodref(
+            "java/util/Collections",
+            "fill",
+            "(Ljava/util/List;Ljava/lang/Object;)V",
+        );
+        let m_ccopy = t_colls.add_methodref(
+            "java/util/Collections",
+            "copy",
+            "(Ljava/util/List;Ljava/util/List;)V",
+        );
+        let mut c1 = Vec::new();
+        c1.extend_from_slice(&op_u16(0xb2, f_lsort));
+        c1.extend_from_slice(&op_u16(0xb8, m_csort));
+        c1.extend_from_slice(&op_u16(0xb2, f_lrev));
+        c1.extend_from_slice(&op_u16(0xb8, m_crev));
+        c1.extend_from_slice(&op_u16(0xb2, f_lrev));
+        c1.extend_from_slice(&[0x03, 0x04]); // iconst_0; iconst_1
+        c1.extend_from_slice(&op_u16(0xb8, m_cswap));
+        c1.extend_from_slice(&op_u16(0xb2, f_lrev));
+        c1.extend_from_slice(&op_u16(0xb8, m_cshuf));
+        c1.extend_from_slice(&op_u16(0xb2, f_lrev));
+        c1.push(0x04); // iconst_1
+        c1.extend_from_slice(&op_u16(0xb8, m_crot));
+        c1.extend_from_slice(&op_u16(0xb2, f_lrev));
+        c1.push(0x01); // aconst_null
+        c1.extend_from_slice(&op_u16(0xb8, m_cfill));
+        c1.extend_from_slice(&op_u16(0xb2, f_ldest));
+        c1.extend_from_slice(&op_u16(0xb2, f_lsrc));
+        c1.extend_from_slice(&op_u16(0xb8, m_ccopy));
+        c1.push(0xb1);
+        add_annotated_test_method(
+            &mut t_colls,
+            "mutatesCollectionsAlgos",
+            "Lorg/junit/jupiter/api/Test;",
+            c1,
+        );
+
+        // 2. List.sort, Deque methods (removeFirst/removeLast/pollFirst/pollLast/offerFirst/offerLast),
+        //    and BlockingQueue.drainTo(L_DEST).
+        let mut t_inst = ClassBuilder::new("fx/M7InstanceMutatorsTest");
+        let f_il = t_inst.add_fieldref("fx/M7Holder", "L_LISTSORT", "Ljava/util/List;");
+        let f_dq1 = t_inst.add_fieldref("fx/M7Holder", "DQ1", "Ljava/util/Deque;");
+        let f_dq2 = t_inst.add_fieldref("fx/M7Holder", "DQ2", "Ljava/util/Deque;");
+        let f_bq = t_inst.add_fieldref(
+            "fx/M7Holder",
+            "BQ",
+            "Ljava/util/concurrent/BlockingQueue;",
+        );
+        let f_idest = t_inst.add_fieldref("fx/M7Holder", "L_DEST", "Ljava/util/List;");
+        let m_lsort =
+            t_inst.add_interface_methodref("java/util/List", "sort", "(Ljava/util/Comparator;)V");
+        let m_rm_first =
+            t_inst.add_interface_methodref("java/util/Deque", "removeFirst", "()Ljava/lang/Object;");
+        let m_poll_last =
+            t_inst.add_interface_methodref("java/util/Deque", "pollLast", "()Ljava/lang/Object;");
+        let m_off_first = t_inst.add_interface_methodref(
+            "java/util/Deque",
+            "offerFirst",
+            "(Ljava/lang/Object;)Z",
+        );
+        let m_drain = t_inst.add_interface_methodref(
+            "java/util/concurrent/BlockingQueue",
+            "drainTo",
+            "(Ljava/util/Collection;)I",
+        );
+        let mut c2 = Vec::new();
+        c2.extend_from_slice(&op_u16(0xb2, f_il));
+        c2.push(0x01); // aconst_null
+        c2.extend_from_slice(&op_u16(0xb9, m_lsort));
+        c2.extend_from_slice(&[2, 0]);
+        c2.extend_from_slice(&op_u16(0xb2, f_dq1));
+        c2.extend_from_slice(&op_u16(0xb9, m_rm_first));
+        c2.extend_from_slice(&[1, 0, 0x57]); // pop
+        c2.extend_from_slice(&op_u16(0xb2, f_dq1));
+        c2.extend_from_slice(&op_u16(0xb9, m_poll_last));
+        c2.extend_from_slice(&[1, 0, 0x57]);
+        c2.extend_from_slice(&op_u16(0xb2, f_dq2));
+        c2.push(0x01);
+        c2.extend_from_slice(&op_u16(0xb9, m_off_first));
+        c2.extend_from_slice(&[2, 0, 0x57]);
+        c2.extend_from_slice(&op_u16(0xb2, f_bq));
+        c2.extend_from_slice(&op_u16(0xb2, f_idest));
+        c2.extend_from_slice(&op_u16(0xb9, m_drain));
+        c2.extend_from_slice(&[2, 0, 0x57, 0xb1]);
+        add_annotated_test_method(
+            &mut t_inst,
+            "mutatesListAndDequeAndDrain",
+            "Lorg/junit/jupiter/api/Test;",
+            c2,
+        );
+
+        let mut idx = ClassIndex::default();
+        idx.insert_bytes("", holder.build());
+        idx.insert_bytes("", t_colls.build());
+        idx.insert_bytes("", t_inst.build());
+
+        let table = ClassFactsTable::build(&idx);
+        let names: BTreeSet<String> = idx.class_names().cloned().collect();
+        let classes = enumerate_test_classes(&table, &names, "m");
+        let by_name: BTreeMap<&str, &TestClassInfo> =
+            classes.iter().map(|c| (c.class_name.as_str(), c)).collect();
+
+        let tc = by_name["fx.M7CollectionsTest"];
+        for k in [
+            "fx.M7Holder.L_SORT",
+            "fx.M7Holder.L_REV",
+            "fx.M7Holder.L_DEST",
+        ] {
+            assert!(
+                tc.profile.static_written_keys.contains(k),
+                "Collections.* mutator must record write to {k}: {:?}",
+                tc.profile.static_written_keys
+            );
+        }
+        assert!(
+            !tc.profile.static_written_keys.contains("fx.M7Holder.L_SRC"),
+            "Collections.copy(dest, src) must NOT mark src as written: {:?}",
+            tc.profile.static_written_keys
+        );
+        assert!(tc.profile.static_read_keys.contains("fx.M7Holder.L_SRC"));
+
+        let ti = by_name["fx.M7InstanceMutatorsTest"];
+        for k in [
+            "fx.M7Holder.L_LISTSORT",
+            "fx.M7Holder.DQ1",
+            "fx.M7Holder.DQ2",
+            "fx.M7Holder.BQ",
+            "fx.M7Holder.L_DEST",
+        ] {
+            assert!(
+                ti.profile.static_written_keys.contains(k),
+                "instance/drainTo mutator must record write to {k}: {:?}",
+                ti.profile.static_written_keys
+            );
+        }
+
+        let prune = prune_pure_tests(&[tc.profile.clone(), ti.profile.clone()]);
+        assert!(prune.pruned_pure_tests.is_empty());
+    }
+
+    #[test]
+    fn m_stat_08_java_time_clock_and_instant_source_increment_timers_clocks() {
+        let mut b_clock = ClassBuilder::new("fx/ClockRiskTest");
+        let m_sys_utc = b_clock.add_methodref("java/time/Clock", "systemUTC", "()Ljava/time/Clock;");
+        let m_sys_def = b_clock.add_methodref(
+            "java/time/Clock",
+            "systemDefaultZone",
+            "()Ljava/time/Clock;",
+        );
+        let m_millis = b_clock.add_methodref("java/time/Clock", "millis", "()J");
+        let m_instant =
+            b_clock.add_methodref("java/time/Clock", "instant", "()Ljava/time/Instant;");
+        let mut c1 = Vec::new();
+        c1.extend_from_slice(&op_u16(0xb8, m_sys_utc));
+        c1.extend_from_slice(&op_u16(0xb6, m_millis));
+        c1.push(0x58); // pop2
+        c1.extend_from_slice(&op_u16(0xb8, m_sys_def));
+        c1.extend_from_slice(&op_u16(0xb6, m_instant));
+        c1.push(0x57); // pop
+        c1.push(0xb1);
+        add_annotated_test_method(&mut b_clock, "usesClock", "Lorg/junit/jupiter/api/Test;", c1);
+
+        let mut b_src = ClassBuilder::new("fx/InstantSourceRiskTest");
+        let m_is_sys = b_src.add_methodref(
+            "java/time/InstantSource",
+            "system",
+            "()Ljava/time/InstantSource;",
+        );
+        let m_is_inst = b_src.add_interface_methodref(
+            "java/time/InstantSource",
+            "instant",
+            "()Ljava/time/Instant;",
+        );
+        let m_is_ms =
+            b_src.add_interface_methodref("java/time/InstantSource", "millis", "()J");
+        let mut c2 = Vec::new();
+        c2.extend_from_slice(&op_u16(0xb8, m_is_sys));
+        c2.push(0x59); // dup
+        c2.extend_from_slice(&op_u16(0xb9, m_is_inst));
+        c2.extend_from_slice(&[1, 0, 0x57]); // pop
+        c2.extend_from_slice(&op_u16(0xb9, m_is_ms));
+        c2.extend_from_slice(&[1, 0, 0x58, 0xb1]); // pop2; return
+        add_annotated_test_method(
+            &mut b_src,
+            "usesInstantSource",
+            "Lorg/junit/jupiter/api/Test;",
+            c2,
+        );
+
+        let mut idx = ClassIndex::default();
+        idx.insert_bytes("", b_clock.build());
+        idx.insert_bytes("", b_src.build());
+
+        let table = ClassFactsTable::build(&idx);
+        let names: BTreeSet<String> = idx.class_names().cloned().collect();
+        let classes = enumerate_test_classes(&table, &names, "m");
+        let by_name: BTreeMap<&str, &TestClassInfo> =
+            classes.iter().map(|c| (c.class_name.as_str(), c)).collect();
+
+        let tc = by_name["fx.ClockRiskTest"];
+        let ts = by_name["fx.InstantSourceRiskTest"];
+        assert!(
+            tc.profile.risk.timers_clocks >= 4,
+            "expected timers_clocks from Clock.*, got {:?}",
+            tc.profile.risk
+        );
+        assert!(
+            ts.profile.risk.timers_clocks >= 3,
+            "expected timers_clocks from InstantSource.*, got {:?}",
+            ts.profile.risk
+        );
+        let prune = prune_pure_tests(&[tc.profile.clone(), ts.profile.clone()]);
+        assert!(
+            prune.pruned_pure_tests.is_empty(),
+            "Clock/InstantSource tests must not be pruned as pure: {:?}",
+            prune
+        );
     }
 }

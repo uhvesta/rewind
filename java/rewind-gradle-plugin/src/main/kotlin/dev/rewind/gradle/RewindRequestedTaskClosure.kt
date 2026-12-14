@@ -17,15 +17,20 @@ import java.util.regex.Pattern
 internal object RewindRequestedTaskClosure {
 
     /**
-     * Returns the tasks reachable from [extraTokens] plus the requested task names (or the default
-     * project's `defaultTasks` when none were given), restricted to [allowedProjects] of this build,
-     * sorted by path. Tasks excluded with `-x` are neither roots nor traversed. Names that cannot be
-     * resolved are skipped (Gradle itself reports them); nothing falls back to realizing every task.
+     * Returns the tasks reachable from the requested task names (or the default project's
+     * `defaultTasks` when none were given) plus any explicitly requested [extraTokens], restricted to
+     * [allowedProjects] of this build and sorted by path. Tasks excluded with `-x` are neither roots
+     * nor traversed. Names that cannot be resolved are skipped (Gradle itself reports them); nothing
+     * falls back to realizing every task.
+     *
+     * Callers computing the scheduled closure for ordering constraints (`forceTaskOrder` /
+     * `swapTaskPair`) must NOT pass those constraint endpoints as [extraTokens], because unscheduled
+     * endpoints must not be pulled into the scheduled task set.
      */
     fun compute(
         rootProject: Project,
         allowedProjects: Collection<Project>,
-        extraTokens: Collection<String>,
+        extraTokens: Collection<String> = emptyList(),
         isExcluded: (Task) -> Boolean
     ): List<Task> {
         val defaultProject = findDefaultProject(rootProject)

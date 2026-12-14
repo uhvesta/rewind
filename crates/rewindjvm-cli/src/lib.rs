@@ -797,7 +797,7 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
             } else {
                 rec_jvm_args.push(arg.clone());
             }
-        } else if arg.starts_with('@') && arg.ends_with(".args") && arg.contains("rewind-") {
+        } else if rewind_core::runner::is_rewind_argfile_token(arg) {
             rec_cp = worker::recorded_classpath(arg);
         } else if arg == "-cp" || arg == "-classpath" {
             if let Some(cp_val) = iter.next() {
@@ -2177,5 +2177,46 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
         assert!(replay_utc_cmd.args.contains(&"-Duser.language=en".to_string()));
         assert!(replay_utc_cmd.args.contains(&"-Duser.country=US".to_string()));
         assert!(replay_utc_cmd.env.iter().any(|(k, v)| k == "TZ" && v == "UTC"));
+    }
+
+    #[test]
+    fn parse_recorded_command_recovers_durable_cp_and_ignores_missing_rewind_argfile() {
+        let root = crate::agent::tests::TestTempDir::new("recorded-cp-argfile");
+        let long_entries: Vec<PathBuf> = (0..35)
+            .map(|i| root.path().join(format!("dep-{i}.jar")))
+            .collect();
+        let long_cp = std::env::join_paths(&long_entries)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let expanded = rewind_core::runner::expand_rewind_argfiles_in_command(&[
+            "java".to_string(),
+            "-javaagent:/opt/agent.jar".to_string(),
+            worker::classpath_args(&long_cp, root.path()).unwrap()[0].clone(),
+            "dev.rewind.agent.RewindRunner".to_string(),
+        ]);
+        assert_eq!(
+            expanded,
+            vec![
+                "java".to_string(),
+                "-javaagent:/opt/agent.jar".to_string(),
+                "-cp".to_string(),
+                long_cp.clone(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ]
+        );
+        let parsed = parse_recorded_command(&expanded);
+        assert_eq!(parsed.classpath.as_deref(), Some(long_cp.as_str()));
+
+        // Missing legacy `@rewind-*.args` file must not leak into `jvm_args` as a bogus flag.
+        let missing_arg = format!("@{}", root.path().join("rewind-999-0-dead.args").display());
+        let parsed_stale = parse_recorded_command(&[
+            "java".to_string(),
+            missing_arg.clone(),
+            "dev.rewind.agent.RewindRunner".to_string(),
+        ]);
+        assert!(parsed_stale.classpath.is_none());
+        assert!(!parsed_stale.jvm_args.contains(&missing_arg));
     }
 }

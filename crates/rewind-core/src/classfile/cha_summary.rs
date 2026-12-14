@@ -14,7 +14,7 @@ use super::zip_scan::{scan_classpath, ClasspathScanResult};
 /// Magic header for `.rewind/class-summary-v1.bin`.
 pub const SUMMARY_MAGIC: &[u8; 8] = b"RWCSUM01";
 /// Binary format version for `.rewind/class-summary-v1.bin`.
-pub const SUMMARY_VERSION: u32 = 5;
+pub const SUMMARY_VERSION: u32 = 6;
 
 pub const FLAG_READS_SHARED: u16 = 0x0001;
 pub const FLAG_WRITES_SHARED: u16 = 0x0002;
@@ -364,19 +364,22 @@ impl ClassHierarchy {
         // Fall back to interface default methods along the type and its superclasses,
         // applying the maximally specific superinterface rule (JVMS §5.4.3.3).
         let mut iface_visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        for cls in class_chain {
-            if let Some(ifaces) = self.interfaces_of.get(&cls) {
-                for iface in ifaces {
-                    if iface_visited.insert(iface.clone()) {
-                        queue.push_back(iface.clone());
+        let mut iface_stack: Vec<String> = Vec::new();
+        for cls in class_chain.iter().rev() {
+            if let Some(ifaces) = self.interfaces_of.get(cls) {
+                for iface in ifaces.iter().rev() {
+                    if !iface_visited.contains(iface) {
+                        iface_stack.push(iface.clone());
                     }
                 }
             }
         }
 
         let mut iface_candidates = Vec::new();
-        while let Some(iface) = queue.pop_front() {
+        while let Some(iface) = iface_stack.pop() {
+            if !iface_visited.insert(iface.clone()) {
+                continue;
+            }
             let candidate = MethodId {
                 class_name: iface.clone(),
                 method_name: name.to_owned(),
@@ -386,9 +389,9 @@ impl ClassHierarchy {
                 iface_candidates.push(candidate);
             }
             if let Some(parents) = self.interfaces_of.get(&iface) {
-                for parent in parents {
-                    if iface_visited.insert(parent.clone()) {
-                        queue.push_back(parent.clone());
+                for parent in parents.iter().rev() {
+                    if !iface_visited.contains(parent) {
+                        iface_stack.push(parent.clone());
                     }
                 }
             }
@@ -1325,63 +1328,71 @@ fn is_ref_return_type(desc: &str) -> bool {
     ret.starts_with('L') || ret.starts_with('[')
 }
 
-fn resolve_declared_field(
-    hierarchy: &ClassHierarchy,
+/// Resolves a field reference following JVMS §5.4.3.2 recursive DFS:
+/// 1. the class/interface `C` itself,
+/// 2. `C`'s direct superinterfaces recursively in declaration order,
+/// 3. `C`'s superclass `S` recursively.
+fn resolve_declared_field<'a>(
+    hierarchy: &'a ClassHierarchy,
     declared_fields: &BTreeMap<FieldId, u16>,
-    owner: &str,
+    owner: &'a str,
     name: &str,
     desc: &str,
-    is_static: bool,
 ) -> FieldId {
-    let mut visited = BTreeSet::new();
-    let mut cur = Some(owner.to_owned());
-    let mut chain = Vec::new();
+    fn resolve_in_interfaces<'a>(
+        hierarchy: &'a ClassHierarchy,
+        declared_fields: &BTreeMap<FieldId, u16>,
+        roots: &'a [String],
+        name: &str,
+        desc: &str,
+        visited: &mut BTreeSet<&'a str>,
+    ) -> Option<FieldId> {
+        let mut stack: Vec<&'a str> = roots.iter().rev().map(String::as_str).collect();
+        while let Some(iface) = stack.pop() {
+            if !visited.insert(iface) {
+                continue;
+            }
+            let fid = FieldId {
+                owner: iface.to_owned(),
+                name: name.to_owned(),
+                descriptor: desc.to_owned(),
+            };
+            if declared_fields.contains_key(&fid) {
+                return Some(fid);
+            }
+            if let Some(parents) = hierarchy.interfaces_of.get(iface) {
+                for parent in parents.iter().rev() {
+                    if !visited.contains(parent.as_str()) {
+                        stack.push(parent.as_str());
+                    }
+                }
+            }
+        }
+        None
+    }
 
+    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
+    let mut cur: Option<&'a str> = Some(owner);
     while let Some(ty) = cur {
-        if !visited.insert(ty.clone()) {
+        if !visited.insert(ty) {
             break;
         }
         let fid = FieldId {
-            owner: ty.clone(),
+            owner: ty.to_owned(),
             name: name.to_owned(),
             descriptor: desc.to_owned(),
         };
         if declared_fields.contains_key(&fid) {
             return fid;
         }
-        chain.push(ty.clone());
-        cur = hierarchy.super_of.get(&ty).and_then(|s| s.clone());
-    }
-
-    if is_static {
-        let mut iface_visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        for cls in chain {
-            if let Some(ifaces) = hierarchy.interfaces_of.get(&cls) {
-                for iface in ifaces {
-                    if iface_visited.insert(iface.clone()) {
-                        queue.push_back(iface.clone());
-                    }
-                }
+        if let Some(ifaces) = hierarchy.interfaces_of.get(ty) {
+            if let Some(found) =
+                resolve_in_interfaces(hierarchy, declared_fields, ifaces, name, desc, &mut visited)
+            {
+                return found;
             }
         }
-        while let Some(iface) = queue.pop_front() {
-            let fid = FieldId {
-                owner: iface.clone(),
-                name: name.to_owned(),
-                descriptor: desc.to_owned(),
-            };
-            if declared_fields.contains_key(&fid) {
-                return fid;
-            }
-            if let Some(parents) = hierarchy.interfaces_of.get(&iface) {
-                for p in parents {
-                    if iface_visited.insert(p.clone()) {
-                        queue.push_back(p.clone());
-                    }
-                }
-            }
-        }
+        cur = hierarchy.super_of.get(ty).and_then(|s| s.as_deref());
     }
 
     FieldId {
@@ -3247,7 +3258,6 @@ fn simulate_method_body(
                         mref.owner.as_ref(),
                         mref.name.as_ref(),
                         mref.descriptor.as_ref(),
-                        is_static_op,
                     );
                     if is_static_op {
                         record_clinit_callees(
@@ -3275,7 +3285,6 @@ fn simulate_method_body(
                         mref.owner.as_ref(),
                         mref.name.as_ref(),
                         mref.descriptor.as_ref(),
-                        is_static_op,
                     );
                     if is_static_op {
                         record_clinit_callees(
@@ -3403,6 +3412,14 @@ fn simulate_method_body(
                                     &already_initialized,
                                     &mut all_callees_set,
                                 );
+                            }
+                        } else if instr.opcode == OP_INVOKESPECIAL && name != "<init>" {
+                            for mid in
+                                hierarchy.lookup_method_on_type(owner, name, desc, concrete_methods)
+                            {
+                                if let Some(&target_idx) = method_index.get(&mid) {
+                                    resolved_targets.push(target_idx);
+                                }
                             }
                         } else if instr.opcode == OP_INVOKESTATIC {
                             record_clinit_callees(
@@ -3724,6 +3741,18 @@ fn simulate_method_body(
                                     &target.impl_descriptor,
                                 ) {
                                     resolved_targets.push(target_idx);
+                                } else if target.impl_ref_kind == 7 && target.impl_name != "<init>"
+                                {
+                                    for mid in hierarchy.lookup_method_on_type(
+                                        &target.impl_owner,
+                                        &target.impl_name,
+                                        &target.impl_descriptor,
+                                        concrete_methods,
+                                    ) {
+                                        if let Some(&target_idx) = method_index.get(&mid) {
+                                            resolved_targets.push(target_idx);
+                                        }
+                                    }
                                 }
                                 let has_native_target = resolved_targets
                                     .iter()
@@ -4497,7 +4526,6 @@ fn simulate_method_body(
                             mref.owner.as_ref(),
                             mref.name.as_ref(),
                             mref.descriptor.as_ref(),
-                            false,
                         ));
                     }
                 } else {
@@ -11984,6 +12012,202 @@ mod tests {
         assert!(
             is_pure_method_flags(make_thr_m.flags),
             "exact `new Throwable()` cannot override fillInStackTrace and stays pure"
+        );
+    }
+
+    #[test]
+    fn m_stat_01_06_jvms_5432_field_resolution_dfs_interfaces_before_superclass() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        assert!(
+            SUMMARY_VERSION >= 6,
+            "SUMMARY_VERSION must be bumped to >= 6 to invalidate v5 summaries"
+        );
+
+        // 1. Iface1Parent declares `static final int VAL` and has `<clinit>` calling System.nanoTime()
+        //    -> FLAG_HAS_ENV_OR_CLOCK. It also declares a pure default method `defaultOp()V`.
+        let mut iface1_parent = ClassBuilder::new("pkg/Iface1Parent");
+        iface1_parent.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        iface1_parent.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "VAL", "I");
+        iface1_parent.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "IFACE_ONLY", "I");
+        let ip_nano = iface1_parent.add_methodref("java/lang/System", "nanoTime", "()J");
+        let ip_val = iface1_parent.add_fieldref("pkg/Iface1Parent", "VAL", "I");
+        let ip_only = iface1_parent.add_fieldref("pkg/Iface1Parent", "IFACE_ONLY", "I");
+        let mut ip_clinit = Vec::new();
+        emit_u16_op(&mut ip_clinit, OP_INVOKESTATIC, ip_nano);
+        ip_clinit.push(OP_POP2);
+        ip_clinit.push(OP_ICONST_1);
+        emit_u16_op(&mut ip_clinit, OP_PUTSTATIC, ip_val);
+        ip_clinit.push(OP_ICONST_1);
+        emit_u16_op(&mut ip_clinit, OP_PUTSTATIC, ip_only);
+        ip_clinit.push(OP_RETURN);
+        iface1_parent.add_method(ACC_STATIC, "<clinit>", "()V", Some(ip_clinit));
+        iface1_parent.add_method(ACC_PUBLIC, "defaultOp", "()V", Some(vec![OP_RETURN]));
+
+        // 2. Iface1 extends Iface1Parent without redeclaring `VAL` or `IFACE_ONLY`.
+        let mut iface1 = ClassBuilder::new("pkg/Iface1");
+        iface1
+            .access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT)
+            .add_interface("pkg/Iface1Parent");
+
+        // 3. Iface2 declares `static int VAL` (non-final!) and has `<clinit>` synchronizing on Iface2.class
+        //    -> FLAG_HAS_SYNC. Must NOT be picked over Iface1Parent in DFS (though BFS would pick Iface2!).
+        let mut iface2 = ClassBuilder::new("pkg/Iface2");
+        iface2.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        iface2.add_field(ACC_PUBLIC | ACC_STATIC, "VAL", "I");
+        let i2_cls = iface2.add_class("pkg/Iface2");
+        let mut i2_clinit = vec![OP_LDC_W];
+        i2_clinit.extend_from_slice(&i2_cls.to_be_bytes());
+        i2_clinit.push(OP_DUP);
+        i2_clinit.push(OP_MONITORENTER);
+        i2_clinit.push(OP_MONITOREXIT);
+        i2_clinit.push(OP_RETURN);
+        iface2.add_method(ACC_STATIC, "<clinit>", "()V", Some(i2_clinit));
+
+        // 4. SuperBase declares `static int VAL` and `static int IFACE_ONLY` (mutable) and `<clinit>`
+        //    with monitor sync -> FLAG_HAS_SYNC.
+        let mut super_base = ClassBuilder::new("pkg/SuperBase");
+        super_base.access_flags(ACC_PUBLIC);
+        super_base.add_field(ACC_PUBLIC | ACC_STATIC, "VAL", "I");
+        super_base.add_field(ACC_PUBLIC | ACC_STATIC, "IFACE_ONLY", "I");
+        super_base.add_field(ACC_PUBLIC | ACC_STATIC, "BASE_ONLY", "I");
+        let sb_cls = super_base.add_class("pkg/SuperBase");
+        let mut sb_clinit = vec![OP_LDC_W];
+        sb_clinit.extend_from_slice(&sb_cls.to_be_bytes());
+        sb_clinit.push(OP_DUP);
+        sb_clinit.push(OP_MONITORENTER);
+        sb_clinit.push(OP_MONITOREXIT);
+        sb_clinit.push(OP_RETURN);
+        super_base.add_method(ACC_STATIC, "<clinit>", "()V", Some(sb_clinit));
+
+        // 5. SubImpl extends SuperBase implements [Iface1, Iface2].
+        let mut sub_impl = ClassBuilder::new("pkg/SubImpl");
+        sub_impl
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("pkg/SuperBase"))
+            .add_interface("pkg/Iface1")
+            .add_interface("pkg/Iface2");
+        let si_super_init = sub_impl.add_methodref("pkg/SuperBase", "<init>", "()V");
+        let mut si_init = vec![OP_ALOAD_0];
+        emit_u16_op(&mut si_init, OP_INVOKESPECIAL, si_super_init);
+        si_init.push(OP_RETURN);
+        sub_impl.add_method(ACC_PUBLIC, "<init>", "()V", Some(si_init));
+        let si_iface_default = sub_impl.add_interface_methodref("pkg/Iface1", "defaultOp", "()V");
+        let mut si_call_default = vec![OP_ALOAD_0];
+        emit_u16_op(&mut si_call_default, OP_INVOKESPECIAL, si_iface_default);
+        si_call_default.push(OP_RETURN);
+        sub_impl.add_method(
+            ACC_PUBLIC,
+            "callInheritedDefault",
+            "()V",
+            Some(si_call_default),
+        );
+
+        // 6. Caller reads SubImpl.VAL, SubImpl.IFACE_ONLY, and SubImpl.BASE_ONLY.
+        let mut caller = ClassBuilder::new("pkg/FieldOrderCaller");
+        caller.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let c_val = caller.add_fieldref("pkg/SubImpl", "VAL", "I");
+        let c_iface_only = caller.add_fieldref("pkg/SubImpl", "IFACE_ONLY", "I");
+        let c_base_only = caller.add_fieldref("pkg/SubImpl", "BASE_ONLY", "I");
+
+        let mut code_val = Vec::new();
+        emit_u16_op(&mut code_val, OP_GETSTATIC, c_val);
+        code_val.push(OP_IRETURN);
+        caller.add_method(ACC_PUBLIC | ACC_STATIC, "readVal", "()I", Some(code_val));
+
+        let mut code_iface = Vec::new();
+        emit_u16_op(&mut code_iface, OP_GETSTATIC, c_iface_only);
+        code_iface.push(OP_IRETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "readIfaceOnly",
+            "()I",
+            Some(code_iface),
+        );
+
+        let mut code_base = Vec::new();
+        emit_u16_op(&mut code_base, OP_GETSTATIC, c_base_only);
+        code_base.push(OP_IRETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "readBaseOnly",
+            "()I",
+            Some(code_base),
+        );
+
+        let b_iface1_parent = iface1_parent.build();
+        let b_iface1 = iface1.build();
+        let b_iface2 = iface2.build();
+        let b_super_base = super_base.build();
+        let b_sub_impl = sub_impl.build();
+        let b_caller = caller.build();
+        let views = vec![
+            parse_class(&b_iface1_parent).unwrap(),
+            parse_class(&b_iface1).unwrap(),
+            parse_class(&b_iface2).unwrap(),
+            parse_class(&b_super_base).unwrap(),
+            parse_class(&b_sub_impl).unwrap(),
+            parse_class(&b_caller).unwrap(),
+        ];
+
+        // Direct unit assertion on resolve_declared_field order:
+        let hierarchy = build_hierarchy(&views);
+        let mut declared = BTreeMap::new();
+        for cv in &views {
+            for f in &cv.fields {
+                declared.insert(
+                    FieldId {
+                        owner: cv.this_class.as_ref().to_owned(),
+                        name: f.name.as_ref().to_owned(),
+                        descriptor: f.descriptor.as_ref().to_owned(),
+                    },
+                    f.access_flags,
+                );
+            }
+        }
+        assert_eq!(
+            resolve_declared_field(&hierarchy, &declared, "pkg/SubImpl", "VAL", "I").owner,
+            "pkg/Iface1Parent",
+            "DFS must resolve VAL to Iface1Parent before Iface2 (BFS) and SuperBase"
+        );
+        assert_eq!(
+            resolve_declared_field(&hierarchy, &declared, "pkg/SubImpl", "IFACE_ONLY", "I").owner,
+            "pkg/Iface1Parent",
+            "direct superinterfaces must resolve before superclass"
+        );
+        assert_eq!(
+            resolve_declared_field(&hierarchy, &declared, "pkg/SubImpl", "BASE_ONLY", "I").owner,
+            "pkg/SuperBase",
+            "superclass field must still resolve when absent from interfaces"
+        );
+
+        let summary = compute_classpath_summary(&views, [101u8; 32]).unwrap();
+        let read_val = find_method(&summary, "pkg/FieldOrderCaller", "readVal");
+        assert_ne!(
+            read_val.flags & FLAG_HAS_ENV_OR_CLOCK,
+            0,
+            "readVal must resolve VAL to Iface1Parent and inherit its <clinit> nanoTime"
+        );
+        assert_eq!(
+            read_val.flags & FLAG_READS_SHARED,
+            0,
+            "Iface1Parent.VAL is effectively final static, unlike Iface2.VAL / SuperBase.VAL"
+        );
+        let read_iface = find_method(&summary, "pkg/FieldOrderCaller", "readIfaceOnly");
+        assert_eq!(
+            read_iface.flags & FLAG_READS_SHARED,
+            0,
+            "IFACE_ONLY must resolve to effectively-final Iface1Parent.IFACE_ONLY before SuperBase"
+        );
+        let read_base = find_method(&summary, "pkg/FieldOrderCaller", "readBaseOnly");
+        assert_ne!(read_base.flags & FLAG_READS_SHARED, 0);
+        assert_ne!(read_base.flags & FLAG_HAS_SYNC, 0);
+
+        let call_def = find_method(&summary, "pkg/SubImpl", "callInheritedDefault");
+        assert!(
+            is_pure_method_flags(call_def.flags),
+            "INVOKESPECIAL Iface1.defaultOp() must resolve inherited Iface1Parent.defaultOp() cleanly: {:?}",
+            call_def
         );
     }
 }

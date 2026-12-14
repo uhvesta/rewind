@@ -1,5 +1,5 @@
 use crate::build_snapshot::{
-    build_gradle_snapshot_args, evaluate_task_order_with_snapshot_cache,
+    build_gradle_snapshot_args, evaluate_task_order_with_snapshot_cache_budgeted,
     AcceleratedEvalRequest, BuildPrefixSnapshotCache, BuildSnapshotStats,
 };
 use crate::gradle::{
@@ -130,7 +130,7 @@ struct CachedEvaluator<F> {
 
 impl<F> CachedEvaluator<F>
 where
-    F: FnMut(&[String]) -> Result<TaskOrderEval>,
+    F: FnMut(&[String], &mut usize) -> Result<Option<TaskOrderEval>>,
 {
     fn new(eval: F, max_runs: usize) -> Self {
         Self {
@@ -148,11 +148,14 @@ where
             self.cache_hits += 1;
             return Ok(Some(cached.clone()));
         }
-        if self.runs_executed >= self.max_runs {
+        let mut remaining = self.max_runs.saturating_sub(self.runs_executed);
+        let before_remaining = remaining;
+        let outcome = (self.eval)(order, &mut remaining)?;
+        let spent = before_remaining.saturating_sub(remaining);
+        self.runs_executed += spent;
+        let Some(outcome) = outcome else {
             return Ok(None);
-        }
-        self.runs_executed += 1;
-        let outcome = (self.eval)(order)?;
+        };
         self.cache.insert(key, outcome.clone());
         Ok(Some(outcome))
     }
@@ -403,7 +406,7 @@ fn prepare_bisection_baselines<F>(
     failing_order: &[String],
 ) -> Result<BaselinePreparation>
 where
-    F: FnMut(&[String]) -> Result<TaskOrderEval>,
+    F: FnMut(&[String], &mut usize) -> Result<Option<TaskOrderEval>>,
 {
     let (mut norm_pass, mut norm_fail) = normalize_order_pair(passing_order, failing_order);
     let mut interp = build_inversion_interpolation(&norm_pass, &norm_fail);
@@ -432,11 +435,28 @@ where
     };
 
     if m == 0 {
-        let diagnosis = if base_eval.passed {
-            "Passing and failing task orders have zero inversions.".to_string()
-        } else {
-            "Passing and failing task orders normalized to the identical order; two distinct orders are required to bisect or establish a deterministic build failure.".to_string()
-        };
+        if !base_eval.passed {
+            return Ok(BaselinePreparation::EarlyReport(BisectTasksReport {
+                status: "baseline_failed".to_string(),
+                passing_order: norm_pass,
+                failing_order: norm_fail,
+                interpolation_steps: 0,
+                transition_index: None,
+                minimal_subset: Vec::new(),
+                critical_pass_order: Vec::new(),
+                critical_fail_order: Vec::new(),
+                critical_pair: None,
+                runs_executed: runner.runs_executed,
+                cache_hits: runner.cache_hits,
+                truncated_by_budget: false,
+                failure_excerpt: non_empty_string(&base_eval.excerpt).or_else(|| {
+                    Some("Baseline identical-order evaluation failed with no output.".to_string())
+                }),
+                lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+                diagnosis: "Passing and failing task orders normalized to the identical order, and that baseline order failed; two distinct orders are required to bisect or establish a deterministic build failure.".to_string(),
+                snapshot_stats: None,
+            }));
+        }
         return Ok(BaselinePreparation::EarlyReport(BisectTasksReport {
             status: "no_conflict".to_string(),
             passing_order: norm_pass,
@@ -450,11 +470,9 @@ where
             runs_executed: runner.runs_executed,
             cache_hits: runner.cache_hits,
             truncated_by_budget: false,
-            failure_excerpt: (!base_eval.passed)
-                .then(|| non_empty_string(&base_eval.excerpt))
-                .flatten(),
+            failure_excerpt: None,
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
-            diagnosis,
+            diagnosis: "Passing and failing task orders have zero inversions.".to_string(),
             snapshot_stats: None,
         }));
     }
@@ -557,10 +575,33 @@ pub fn bisect_task_order_with_eval<F>(
     passing_order: &[String],
     failing_order: &[String],
     max_runs: usize,
-    eval: F,
+    mut eval: F,
 ) -> Result<BisectTasksReport>
 where
     F: FnMut(&[String]) -> Result<TaskOrderEval>,
+{
+    bisect_task_order_with_budgeted_eval(
+        passing_order,
+        failing_order,
+        max_runs,
+        |order, remaining| {
+            if *remaining == 0 {
+                return Ok(None);
+            }
+            *remaining -= 1;
+            eval(order).map(Some)
+        },
+    )
+}
+
+pub(crate) fn bisect_task_order_with_budgeted_eval<F>(
+    passing_order: &[String],
+    failing_order: &[String],
+    max_runs: usize,
+    eval: F,
+) -> Result<BisectTasksReport>
+where
+    F: FnMut(&[String], &mut usize) -> Result<Option<TaskOrderEval>>,
 {
     if passing_order.is_empty() || failing_order.is_empty() {
         bail!("both passing_order and failing_order must be non-empty");
@@ -583,7 +624,7 @@ fn bisect_ready_baselines<F>(
     max_runs: usize,
 ) -> Result<BisectTasksReport>
 where
-    F: FnMut(&[String]) -> Result<TaskOrderEval>,
+    F: FnMut(&[String], &mut usize) -> Result<Option<TaskOrderEval>>,
 {
     let PreparedBaselines {
         norm_pass,
@@ -1483,18 +1524,34 @@ fn has_nested_gradle_project_marker(dir: &Path) -> bool {
     false
 }
 
+/// Returns true when a directory name should never be traversed when searching for Gradle
+/// build output directories (`src`, `.git`, `.gradle`, `.rewind`, `.rewind-rt`, `node_modules`,
+/// `target`).
+pub(crate) fn is_skipped_build_traversal_dir(name: &OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(".git" | ".gradle" | ".rewind" | ".rewind-rt" | "node_modules" | "target" | "src")
+    )
+}
+
+/// Returns true when `dir` is allowed to have a direct `build/` output directory cleaned or
+/// snapshotted (root project, `buildSrc`, or a directory with Gradle build/settings scripts).
+pub(crate) fn can_clean_gradle_build_dir(dir: &Path, is_root: bool) -> bool {
+    is_root
+        || dir.file_name() == Some(OsStr::new("buildSrc"))
+        || is_real_gradle_project_dir(dir)
+}
+
 /// Returns true when a `build/` directory itself looks like a Gradle included build or contains
 /// source code (`settings.gradle[.kts]`, `build.gradle[.kts]`, `src/`, or direct subprojects).
-fn is_protected_build_dir(build_dir: &Path) -> bool {
+pub(crate) fn is_protected_build_dir(build_dir: &Path) -> bool {
     is_real_gradle_project_dir(build_dir)
         || build_dir.join("src").exists()
         || has_nested_gradle_project_marker(build_dir)
 }
 
 fn clean_gradle_build_dirs_inner(dir: &Path, is_root: bool, removed: &mut usize) -> Result<()> {
-    let can_clean_build_here = is_root
-        || dir.file_name() == Some(OsStr::new("buildSrc"))
-        || is_real_gradle_project_dir(dir);
+    let can_clean_build_here = can_clean_gradle_build_dir(dir, is_root);
     let entries = fs::read_dir(dir).with_context(|| {
         format!(
             "failed to read directory '{}' while cleaning build dirs",
@@ -1528,10 +1585,7 @@ fn clean_gradle_build_dirs_inner(dir: &Path, is_root: bool, removed: &mut usize)
             clean_gradle_build_dirs_inner(&path, false, removed)?;
             continue;
         }
-        if matches!(
-            name.to_str(),
-            Some(".git" | ".gradle" | ".rewind" | ".rewind-rt" | "node_modules" | "target" | "src")
-        ) {
+        if is_skipped_build_traversal_dir(&name) {
             continue;
         }
         clean_gradle_build_dirs_inner(&entry.path(), false, removed)?;
@@ -2173,11 +2227,11 @@ where
     F: FnMut(&[String], bool) -> Result<TaskOrderEval>,
 {
     let mut stats = BuildSnapshotStats::default();
-    let mut report = bisect_task_order_with_eval(
+    let mut report = bisect_task_order_with_budgeted_eval(
         passing_order,
         failing_order,
         cfg.max_runs.max(1),
-        |order| {
+        |order, remaining| {
             let req = AcceleratedEvalRequest {
                 project_dir,
                 tasks: &cfg.tasks,
@@ -2186,10 +2240,11 @@ where
                 order,
                 snapshot: &cfg.snapshot,
             };
-            evaluate_task_order_with_snapshot_cache(
+            evaluate_task_order_with_snapshot_cache_budgeted(
                 cache,
                 &mut stats,
                 &req,
+                remaining,
                 |tasks_to_run, reset_clean_before_run| eval(tasks_to_run, reset_clean_before_run),
             )
         },
@@ -2530,7 +2585,7 @@ pub fn bisect_task_order_with_overlap_prefilter<F>(
     failing_order: &[String],
     overlap_pairs: &[(String, String)],
     max_runs: usize,
-    eval: F,
+    mut eval: F,
 ) -> Result<BisectTasksReport>
 where
     F: FnMut(&[String]) -> Result<TaskOrderEval>,
@@ -2542,7 +2597,16 @@ where
         bail!("max_runs must be >= 1");
     }
 
-    let mut runner = CachedEvaluator::new(eval, max_runs);
+    let mut runner = CachedEvaluator::new(
+        |order: &[String], remaining: &mut usize| -> Result<Option<TaskOrderEval>> {
+            if *remaining == 0 {
+                return Ok(None);
+            }
+            *remaining -= 1;
+            eval(order).map(Some)
+        },
+        max_runs,
+    );
     let ready = match prepare_bisection_baselines(&mut runner, passing_order, failing_order)? {
         BaselinePreparation::EarlyReport(report) => return Ok(report),
         BaselinePreparation::Ready(ready) => ready,
@@ -2676,8 +2740,29 @@ pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
                     (p, f, Some(check_report.diagnosis))
                 }
                 (p_opt, f_opt) => {
+                    let (status, failure_excerpt) = match check_report.status {
+                        crate::gradle::CheckBuildStatus::AllFailed => (
+                            "baseline_failed".to_string(),
+                            check_report
+                                .first_failure
+                                .as_ref()
+                                .and_then(|f| non_empty_string(&f.error_excerpt))
+                                .or_else(|| {
+                                    Some("All check-build runs failed with no passing order.".to_string())
+                                }),
+                        ),
+                        crate::gradle::CheckBuildStatus::HarnessError
+                        | crate::gradle::CheckBuildStatus::NotVerified => (
+                            "inconclusive".to_string(),
+                            check_report
+                                .first_failure
+                                .as_ref()
+                                .and_then(|f| non_empty_string(&f.error_excerpt)),
+                        ),
+                        _ => ("no_conflict".to_string(), None),
+                    };
                     return Ok(BisectTasksReport {
-                        status: "no_conflict".to_string(),
+                        status,
                         passing_order: p_opt.unwrap_or_default(),
                         failing_order: f_opt.unwrap_or_default(),
                         interpolation_steps: 0,
@@ -2689,7 +2774,7 @@ pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
                         runs_executed: 0,
                         cache_hits: 0,
                         truncated_by_budget: false,
-                        failure_excerpt: None,
+                        failure_excerpt,
                         lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
                         diagnosis: check_report.diagnosis,
                         snapshot_stats: None,
@@ -3949,7 +4034,11 @@ exit 0
             })
         })
         .unwrap();
-        assert_eq!(identical_orders.status, "no_conflict");
+        assert_eq!(identical_orders.status, "baseline_failed");
+        assert_eq!(
+            identical_orders.failure_excerpt.as_deref(),
+            Some("Execution failed for task ':a'")
+        );
 
         let same_failure = bisect_task_order_with_eval(&ord1, &ord2, 10, |order| {
             let tag = if order[0] == ":a" { "1s" } else { "4s" };
@@ -4543,5 +4632,101 @@ with open("build/reports/rewind/task-order.txt", "w") as out:
             elapsed >= std::time::Duration::from_millis(100),
             "ProjectTaskOrderLockGuard must wait for interprocess flock (elapsed={elapsed:?})"
         );
+    }
+
+    #[test]
+    fn bisect_task_order_reports_baseline_failed_for_identical_silent_failure() {
+        let passing = s(&[":a", ":b"]);
+        let failing = s(&[":a", ":b"]);
+
+        let report = bisect_task_order_with_eval(&passing, &failing, 10, |_order| {
+            Ok(TaskOrderEval {
+                passed: false,
+                output_hashes: BTreeMap::new(),
+                excerpt: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert_eq!(report.status, "baseline_failed");
+        assert!(
+            report.failure_excerpt.as_deref().is_some_and(|e| !e.is_empty()),
+            "silent failure must populate failure_excerpt: {report:?}"
+        );
+        assert!(
+            report.diagnosis.contains("identical order") && report.diagnosis.contains("baseline order failed"),
+            "unexpected diagnosis: {}",
+            report.diagnosis
+        );
+    }
+
+    #[test]
+    fn snapshot_bisect_charges_budget_per_actual_gradle_invocation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let proj = tempfile::tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "").unwrap();
+        fs::create_dir_all(proj.path().join("build")).unwrap();
+        let passing = s(&[":p1", ":sub-a:gen", ":sub-b:use"]);
+        let failing = s(&[":p1", ":sub-b:use", ":sub-a:gen"]);
+        let mut cfg = BisectTasksConfig {
+            project_dir: proj.path().display().to_string(),
+            tasks: passing.clone(),
+            passing_order: Some(passing.clone()),
+            failing_order: Some(failing.clone()),
+            snapshot: crate::snapshot::SnapshotRunConfig {
+                mode: crate::snapshot::SnapshotMode::Turbo,
+                threshold_steps: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        for max_runs in [1usize, 2, 3] {
+            cfg.max_runs = max_runs;
+            let eval_calls = Arc::new(AtomicUsize::new(0));
+            let eval_calls_ref = Arc::clone(&eval_calls);
+            let mut eval_fn = |order: &[String], _clean: bool| {
+                eval_calls_ref.fetch_add(1, Ordering::Relaxed);
+                let g = order.iter().position(|t| t == ":sub-a:gen");
+                let u = order.iter().position(|t| t == ":sub-b:use");
+                let passed = match (g, u) {
+                    (Some(gi), Some(ui)) => gi < ui,
+                    _ => true,
+                };
+                Ok(TaskOrderEval {
+                    passed,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if passed {
+                        String::new()
+                    } else {
+                        "conflict".to_string()
+                    },
+                })
+            };
+
+            let report = run_bisect_tasks_with_eval_and_snapshots(
+                proj.path(),
+                &passing,
+                &failing,
+                &cfg,
+                &mut eval_fn,
+            )
+            .unwrap();
+
+            let actual = eval_calls.load(Ordering::Relaxed);
+            assert!(
+                actual <= max_runs,
+                "max_runs={max_runs}: executed {actual} Gradle invocations, exceeding budget (report={report:?})"
+            );
+            assert_eq!(report.runs_executed, actual);
+            if max_runs == 1 {
+                assert_eq!(actual, 1);
+                assert!(report.truncated_by_budget);
+                assert_eq!(report.status, "budget_exhausted");
+            }
+        }
     }
 }

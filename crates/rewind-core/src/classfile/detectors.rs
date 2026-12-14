@@ -833,10 +833,40 @@ impl<'a> ProgramIndex<'a> {
             .is_some_and(|cv| cv.super_class.as_deref() == Some("java/lang/Enum"))
     }
 
-    /// Resolves `(owner, name, descriptor)` across `owner`, its superinterfaces, and its
-    /// superclasses per JVMS §5.4.3.2, matching exact descriptor so shadowed/overloaded bytecode
-    /// fields with distinct descriptors never collide.
+    /// Resolves `(owner, name, descriptor)` across `owner`, its superinterfaces (recursive DFS),
+    /// and its superclasses per JVMS §5.4.3.2, matching exact descriptor so shadowed/overloaded
+    /// bytecode fields with distinct descriptors never collide.
     fn resolve_field_flags(&self, owner: &str, name: &str, desc: &str) -> Option<(String, u16)> {
+        fn resolve_in_interfaces<'a>(
+            prog: &'a ProgramIndex<'_>,
+            roots: &[impl AsRef<str>],
+            name: &str,
+            desc: &str,
+            visited: &mut HashSet<String>,
+        ) -> Option<(String, u16)> {
+            let mut stack: Vec<String> = roots.iter().rev().map(|i| s(i).to_string()).collect();
+            while let Some(iface) = stack.pop() {
+                if !visited.insert(iface.clone()) {
+                    continue;
+                }
+                if let Some(&flags) =
+                    prog.field_flags
+                        .get(&(iface.clone(), name.to_string(), desc.to_string()))
+                {
+                    return Some((iface, flags));
+                }
+                if let Some(icv) = prog.class_map.get(&iface) {
+                    for sup_iface in icv.interfaces.iter().rev() {
+                        let sup_name = s(sup_iface);
+                        if !visited.contains(sup_name) {
+                            stack.push(sup_name.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        }
+
         let mut cur = owner.to_string();
         let mut seen = HashSet::new();
         while seen.insert(cur.clone()) {
@@ -847,24 +877,10 @@ impl<'a> ProgramIndex<'a> {
                 return Some((cur, flags));
             }
             if let Some(cv) = self.class_map.get(&cur) {
-                let mut iface_queue: VecDeque<String> =
-                    cv.interfaces.iter().map(|i| s(i).to_string()).collect();
-                let mut iface_seen = HashSet::new();
-                while let Some(iface) = iface_queue.pop_front() {
-                    if !iface_seen.insert(iface.clone()) {
-                        continue;
-                    }
-                    if let Some(&flags) =
-                        self.field_flags
-                            .get(&(iface.clone(), name.to_string(), desc.to_string()))
-                    {
-                        return Some((iface, flags));
-                    }
-                    if let Some(icv) = self.class_map.get(&iface) {
-                        for sup_iface in &icv.interfaces {
-                            iface_queue.push_back(s(sup_iface).to_string());
-                        }
-                    }
+                if let Some(found) =
+                    resolve_in_interfaces(self, &cv.interfaces, name, desc, &mut seen)
+                {
+                    return Some(found);
                 }
                 if let Some(sup) = cv.super_class.as_deref() {
                     cur = sup.to_string();
@@ -995,18 +1011,40 @@ struct BlockState {
     stack: Vec<AbsVal>,
     locals: BTreeMap<u16, AbsVal>,
     held_locks: Vec<LockId>,
-    may_held_locks: Vec<LockId>,
+    /// May-held locks paired with reentrant hold multiplicity (`>= 1`).
+    may_held_locks: Vec<(LockId, u16)>,
     /// Conditional lock acquisitions not yet resolved by a success/fail branch check:
     /// maps `lock -> (call_bci, was_already_may_held)`.
     speculative_try_locks: BTreeMap<LockId, (u32, bool)>,
 }
 
 const MAX_MAY_HELD_LOCKS: usize = 16;
+const MAX_MAY_LOCK_MULTIPLICITY: u16 = 16;
 
-fn push_may_lock(may_held: &mut Vec<LockId>, lock: &LockId) {
-    if !may_held.contains(lock) && may_held.len() < MAX_MAY_HELD_LOCKS {
-        may_held.push(lock.clone());
+fn push_may_lock(may_held: &mut Vec<(LockId, u16)>, lock: &LockId) {
+    if let Some((_, count)) = may_held.iter_mut().find(|(l, _)| l == lock) {
+        *count = (*count).saturating_add(1).min(MAX_MAY_LOCK_MULTIPLICITY);
+    } else if may_held.len() < MAX_MAY_HELD_LOCKS {
+        may_held.push((lock.clone(), 1));
     }
+}
+
+fn pop_may_lock(may_held: &mut Vec<(LockId, u16)>, lock: &LockId) {
+    if let Some(pos) = may_held.iter().rposition(|(l, _)| l == lock) {
+        if may_held[pos].1 > 1 {
+            may_held[pos].1 -= 1;
+        } else {
+            may_held.remove(pos);
+        }
+    }
+}
+
+fn may_held_contains(may_held: &[(LockId, u16)], lock: &LockId) -> bool {
+    may_held.iter().any(|(l, c)| l == lock && *c > 0)
+}
+
+fn may_held_ids(may_held: &[(LockId, u16)]) -> Vec<LockId> {
+    may_held.iter().map(|(l, _)| l.clone()).collect()
 }
 
 fn eval_single_try_lock_branch(op: u8, v: &AbsVal) -> (BranchLockAction, BranchLockAction) {
@@ -1118,14 +1156,16 @@ fn eval_icmp_try_lock_branch(op: u8, v1: &AbsVal, v2: &AbsVal) -> (BranchLockAct
 fn apply_branch_lock_action(st: &mut BlockState, action: &BranchLockAction) {
     match action {
         BranchLockAction::Acquire { lock, call_bci } => {
-            if st
+            if let Some(&(_, was_may_held)) = st
                 .speculative_try_locks
                 .get(lock)
-                .is_some_and(|&(cb, _)| cb == *call_bci)
+                .filter(|&&(cb, _)| cb == *call_bci)
             {
                 st.speculative_try_locks.remove(lock);
                 st.held_locks.push(lock.clone());
-                push_may_lock(&mut st.may_held_locks, lock);
+                if was_may_held {
+                    push_may_lock(&mut st.may_held_locks, lock);
+                }
             }
         }
         BranchLockAction::Fail { lock, call_bci } => {
@@ -1136,9 +1176,7 @@ fn apply_branch_lock_action(st: &mut BlockState, action: &BranchLockAction) {
             {
                 let (_, was_may_held) = st.speculative_try_locks.remove(lock).unwrap();
                 if !was_may_held {
-                    if let Some(pos) = st.may_held_locks.iter().rposition(|l| l == lock) {
-                        st.may_held_locks.remove(pos);
-                    }
+                    pop_may_lock(&mut st.may_held_locks, lock);
                 }
             }
         }
@@ -1234,11 +1272,17 @@ impl BlockState {
             changed = true;
         }
 
-        // May-lock merge: union across incoming paths (capped) so LAOG sees locks held on any path.
-        for lock in &other.may_held_locks {
-            if !self.may_held_locks.contains(lock) && self.may_held_locks.len() < MAX_MAY_HELD_LOCKS
+        // May-lock merge: union across incoming paths (capped), taking max hold count so
+        // reentrant acquisitions along any incoming path remain protected on partial unlock.
+        for (lock, other_count) in &other.may_held_locks {
+            if let Some((_, self_count)) = self.may_held_locks.iter_mut().find(|(l, _)| l == lock)
             {
-                self.may_held_locks.push(lock.clone());
+                if *other_count > *self_count {
+                    *self_count = *other_count;
+                    changed = true;
+                }
+            } else if self.may_held_locks.len() < MAX_MAY_HELD_LOCKS {
+                self.may_held_locks.push((lock.clone(), *other_count));
                 changed = true;
             }
         }
@@ -1829,11 +1873,12 @@ fn analyze_method_for_detectors<'a>(
 
     if !blocks.is_empty() {
         let mut block_in: Vec<Option<BlockState>> = vec![None; blocks.len()];
+        let init_may_locks = init_locks.iter().map(|l| (l.clone(), 1)).collect();
         block_in[0] = Some(BlockState {
             stack: Vec::new(),
             locals: init_locals,
-            held_locks: init_locks.clone(),
-            may_held_locks: init_locks,
+            held_locks: init_locks,
+            may_held_locks: init_may_locks,
             speculative_try_locks: BTreeMap::new(),
         });
 
@@ -2336,6 +2381,7 @@ fn analyze_method_for_detectors<'a>(
 
                         let mut ret_try_lock: Option<TryLockOrigin> = None;
                         if let Some((owner, name, desc)) = &target {
+                            let may_held_before = may_held_ids(&st.may_held_locks);
                             calls.push(CallEvent {
                                 bci,
                                 line: code.line_for_bci(bci),
@@ -2344,7 +2390,7 @@ fn analyze_method_for_detectors<'a>(
                                 descriptor: desc.clone(),
                                 opcode: op,
                                 receiver_origin: recv_origin.clone(),
-                                held_locks: st.may_held_locks.clone(),
+                                held_locks: may_held_before.clone(),
                             });
 
                             if prog.is_lock_acquire(owner, name) {
@@ -2356,21 +2402,23 @@ fn analyze_method_for_detectors<'a>(
                                     && recorded_acquires.insert((
                                         bci,
                                         lock.clone(),
-                                        st.may_held_locks.clone(),
+                                        may_held_before.clone(),
                                     ))
                                 {
                                     lock_acquires.push(LockAcquireEvent {
                                         bci,
                                         line: code.line_for_bci(bci),
                                         lock: lock.clone(),
-                                        held_before: st.may_held_locks.clone(),
+                                        held_before: may_held_before,
                                     });
                                 }
                                 if prog.is_conditional_lock_acquire(owner, name, desc) {
-                                    let was_may_held = st.may_held_locks.contains(&lock);
+                                    let was_may_held = may_held_contains(&st.may_held_locks, &lock);
                                     st.speculative_try_locks
                                         .insert(lock.clone(), (bci, was_may_held));
-                                    push_may_lock(&mut st.may_held_locks, &lock);
+                                    if !was_may_held {
+                                        push_may_lock(&mut st.may_held_locks, &lock);
+                                    }
                                     ret_try_lock = Some(if prog.is_stamped_lock_type(owner) {
                                         TryLockOrigin::Stamp {
                                             lock,
@@ -2403,11 +2451,7 @@ fn analyze_method_for_detectors<'a>(
                                 {
                                     let _ = st.held_locks.pop();
                                 }
-                                if let Some(pos) =
-                                    st.may_held_locks.iter().rposition(|l| l == &lock)
-                                {
-                                    st.may_held_locks.remove(pos);
-                                }
+                                pop_may_lock(&mut st.may_held_locks, &lock);
                             }
                         }
 
@@ -2461,16 +2505,17 @@ fn analyze_method_for_detectors<'a>(
                                 origin_to_lock(&v.origin, bci)
                             })
                             .unwrap_or(LockId::Opaque(bci));
+                        let may_held_before = may_held_ids(&st.may_held_locks);
                         if recorded_acquires.insert((
                             bci,
                             lock.clone(),
-                            st.may_held_locks.clone(),
+                            may_held_before.clone(),
                         )) {
                             lock_acquires.push(LockAcquireEvent {
                                 bci,
                                 line: code.line_for_bci(bci),
                                 lock: lock.clone(),
-                                held_before: st.may_held_locks.clone(),
+                                held_before: may_held_before,
                             });
                         }
                         st.speculative_try_locks.remove(&lock);
@@ -2497,9 +2542,7 @@ fn analyze_method_for_detectors<'a>(
                         {
                             let _ = st.held_locks.pop();
                         }
-                        if let Some(pos) = st.may_held_locks.iter().rposition(|l| l == &lock) {
-                            st.may_held_locks.remove(pos);
-                        }
+                        pop_may_lock(&mut st.may_held_locks, &lock);
                     }
                     OP_MULTIANEWARRAY => {
                         let dims = match insn.operand {
@@ -4384,20 +4427,23 @@ fn resolve_effective_methods(
     }
 
     let mut iface_visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    for cls in class_chain {
-        if let Some(cv) = prog.class_map.get(&cls) {
-            for iface in &cv.interfaces {
+    let mut iface_stack: Vec<String> = Vec::new();
+    for cls in class_chain.iter().rev() {
+        if let Some(cv) = prog.class_map.get(cls) {
+            for iface in cv.interfaces.iter().rev() {
                 let iface_s = s(iface).to_string();
-                if iface_visited.insert(iface_s.clone()) {
-                    queue.push_back(iface_s);
+                if !iface_visited.contains(&iface_s) {
+                    iface_stack.push(iface_s);
                 }
             }
         }
     }
 
     let mut iface_candidates: Vec<(&str, usize)> = Vec::new();
-    while let Some(iface) = queue.pop_front() {
+    while let Some(iface) = iface_stack.pop() {
+        if !iface_visited.insert(iface.clone()) {
+            continue;
+        }
         if let Some(&idx) = method_index.get(&(iface.as_str(), name, desc)) {
             let flags = methods[idx].method.access_flags;
             if (flags & (ACC_ABSTRACT | ACC_STATIC | ACC_PRIVATE)) == 0 {
@@ -4405,10 +4451,10 @@ fn resolve_effective_methods(
             }
         }
         if let Some(cv) = prog.class_map.get(&iface) {
-            for parent in &cv.interfaces {
+            for parent in cv.interfaces.iter().rev() {
                 let p_s = s(parent).to_string();
-                if iface_visited.insert(p_s.clone()) {
-                    queue.push_back(p_s);
+                if !iface_visited.contains(&p_s) {
+                    iface_stack.push(p_s);
                 }
             }
         }
@@ -8420,5 +8466,289 @@ mod tests {
                 "barrier method {suppressed} must NOT trigger MissingVolatileSpinLoop; got {spin_methods:?}"
             );
         }
+    }
+
+    #[test]
+    fn m_stat_06_resolve_field_flags_uses_jvms_5432_dfs_over_interfaces() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        // I1Parent declares `static volatile int counter` (ACC_VOLATILE).
+        let mut i1_parent = ClassBuilder::new("com/example/I1Parent");
+        i1_parent.access_flags(0x0200 | 0x0400 | 0x0001); // ACC_INTERFACE | ACC_ABSTRACT | ACC_PUBLIC
+        i1_parent.add_field(0x0001 | ACC_STATIC | ACC_VOLATILE, "counter", "I");
+
+        // I1 extends I1Parent (no fields).
+        let mut i1 = ClassBuilder::new("com/example/I1");
+        i1.access_flags(0x0200 | 0x0400 | 0x0001);
+        i1.add_interface("com/example/I1Parent");
+
+        // I2 declares `static int counter` (NOT volatile).
+        let mut i2 = ClassBuilder::new("com/example/I2");
+        i2.access_flags(0x0200 | 0x0400 | 0x0001);
+        i2.add_field(0x0001 | ACC_STATIC, "counter", "I");
+
+        // Base declares `static int counter` (NOT volatile).
+        let mut base = ClassBuilder::new("com/example/FieldBase");
+        base.add_field(0x0001 | ACC_STATIC, "counter", "I");
+
+        // Impl extends FieldBase implements [I1, I2] and performs `Impl.counter++` without sync.
+        let mut impl_cls = ClassBuilder::new("com/example/FieldImpl");
+        impl_cls
+            .super_class(Some("com/example/FieldBase"))
+            .add_interface("com/example/I1")
+            .add_interface("com/example/I2");
+        let f_counter = impl_cls.add_fieldref("com/example/FieldImpl", "counter", "I");
+        let mut code = vec![OP_GETSTATIC];
+        code.extend_from_slice(&u16_be(f_counter));
+        code.push(0x04); // iconst_1
+        code.push(OP_IADD);
+        code.push(OP_PUTSTATIC);
+        code.extend_from_slice(&u16_be(f_counter));
+        code.push(OP_RETURN);
+        impl_cls.add_method(0x0001 | ACC_STATIC, "inc", "()V", Some(code));
+
+        let b_i1p = i1_parent.build();
+        let b_i1 = i1.build();
+        let b_i2 = i2.build();
+        let b_base = base.build();
+        let b_impl = impl_cls.build();
+        let cvs = vec![
+            parse_class(&b_i1p).unwrap(),
+            parse_class(&b_i1).unwrap(),
+            parse_class(&b_i2).unwrap(),
+            parse_class(&b_base).unwrap(),
+            parse_class(&b_impl).unwrap(),
+        ];
+
+        let prog = ProgramIndex::build(&cvs);
+        let (decl_owner, flags) = prog
+            .resolve_field_flags("com/example/FieldImpl", "counter", "I")
+            .expect("FieldImpl.counter must resolve");
+        assert_eq!(
+            decl_owner, "com/example/I1Parent",
+            "JVMS §5.4.3.2 recursive DFS must find I1Parent before I2 (BFS) and FieldBase"
+        );
+        assert_ne!(flags & ACC_VOLATILE, 0);
+
+        let findings = run_concurrency_detectors(&cvs).unwrap();
+        assert!(
+            findings.iter().any(|f| {
+                f.kind == ConcurrencyBugKind::NonAtomicVolatileRmw && f.method_name == "inc"
+            }),
+            "resolving volatile I1Parent.counter must detect NonAtomicVolatileRmw: {findings:#?}"
+        );
+    }
+
+    #[test]
+    fn m_stat_04_reentrant_lock_and_monitorexit_preserve_may_held_locks() {
+        let mut b = MiniClassBuilder::new("com/example/ReentrantLocks", "java/lang/Object");
+        b.add_field(0x0002 | ACC_FINAL, "lockA", "Ljava/util/concurrent/locks/Lock;");
+        b.add_field(0x0002 | ACC_FINAL, "lockB", "Ljava/util/concurrent/locks/Lock;");
+        let f_la = b.fieldref("com/example/ReentrantLocks", "lockA", "Ljava/util/concurrent/locks/Lock;");
+        let f_lb = b.fieldref("com/example/ReentrantLocks", "lockB", "Ljava/util/concurrent/locks/Lock;");
+        let m_lock = b.iface_methodref("java/util/concurrent/locks/Lock", "lock", "()V");
+        let m_try = b.iface_methodref("java/util/concurrent/locks/Lock", "tryLock", "()Z");
+        let m_unlock = b.iface_methodref("java/util/concurrent/locks/Lock", "unlock", "()V");
+
+        // 1. reentrantLockUnlockOrder():
+        //    lockA.lock(); lockA.lock(); lockA.unlock(); lockB.lock(); lockB.unlock(); lockA.unlock();
+        let mut c1 = Vec::new();
+        for _ in 0..2 {
+            c1.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+            c1.extend_from_slice(&u16_be(f_la));
+            c1.push(OP_INVOKEINTERFACE);
+            c1.extend_from_slice(&u16_be(m_lock));
+            c1.extend_from_slice(&[1, 0]);
+        }
+        c1.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        c1.extend_from_slice(&u16_be(f_la));
+        c1.push(OP_INVOKEINTERFACE);
+        c1.extend_from_slice(&u16_be(m_unlock));
+        c1.extend_from_slice(&[1, 0]);
+        c1.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        c1.extend_from_slice(&u16_be(f_lb));
+        c1.push(OP_INVOKEINTERFACE);
+        c1.extend_from_slice(&u16_be(m_lock));
+        c1.extend_from_slice(&[1, 0]);
+        c1.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        c1.extend_from_slice(&u16_be(f_lb));
+        c1.push(OP_INVOKEINTERFACE);
+        c1.extend_from_slice(&u16_be(m_unlock));
+        c1.extend_from_slice(&[1, 0]);
+        c1.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        c1.extend_from_slice(&u16_be(f_la));
+        c1.push(OP_INVOKEINTERFACE);
+        c1.extend_from_slice(&u16_be(m_unlock));
+        c1.extend_from_slice(&[1, 0, OP_RETURN]);
+        b.add_method(0x0001, "reentrantLockUnlockOrder", "()V".into(), 4, 1, c1, vec![]);
+
+        // Opposite order B -> A for end-to-end LAOG cycle detection:
+        let mut c_opp = vec![OP_ALOAD_0, OP_GETFIELD];
+        c_opp.extend_from_slice(&u16_be(f_lb));
+        c_opp.push(OP_INVOKEINTERFACE);
+        c_opp.extend_from_slice(&u16_be(m_lock));
+        c_opp.extend_from_slice(&[1, 0, OP_ALOAD_0, OP_GETFIELD]);
+        c_opp.extend_from_slice(&u16_be(f_la));
+        c_opp.push(OP_INVOKEINTERFACE);
+        c_opp.extend_from_slice(&u16_be(m_lock));
+        c_opp.extend_from_slice(&[1, 0, OP_ALOAD_0, OP_GETFIELD]);
+        c_opp.extend_from_slice(&u16_be(f_la));
+        c_opp.push(OP_INVOKEINTERFACE);
+        c_opp.extend_from_slice(&u16_be(m_unlock));
+        c_opp.extend_from_slice(&[1, 0, OP_ALOAD_0, OP_GETFIELD]);
+        c_opp.extend_from_slice(&u16_be(f_lb));
+        c_opp.push(OP_INVOKEINTERFACE);
+        c_opp.extend_from_slice(&u16_be(m_unlock));
+        c_opp.extend_from_slice(&[1, 0, OP_RETURN]);
+        b.add_method(0x0001, "reverseOrderBA", "()V".into(), 4, 1, c_opp, vec![]);
+
+        // 2. synchronized void reentrantMonitorExit():
+        //    monitorenter(this); monitorexit(this); lockB.lock(); lockB.unlock();
+        let mut c_mon = vec![
+            OP_ALOAD_0,
+            OP_MONITORENTER,
+            OP_ALOAD_0,
+            OP_MONITOREXIT,
+            OP_ALOAD_0,
+            OP_GETFIELD,
+        ];
+        c_mon.extend_from_slice(&u16_be(f_lb));
+        c_mon.push(OP_INVOKEINTERFACE);
+        c_mon.extend_from_slice(&u16_be(m_lock));
+        c_mon.extend_from_slice(&[1, 0, OP_ALOAD_0, OP_GETFIELD]);
+        c_mon.extend_from_slice(&u16_be(f_lb));
+        c_mon.push(OP_INVOKEINTERFACE);
+        c_mon.extend_from_slice(&u16_be(m_unlock));
+        c_mon.extend_from_slice(&[1, 0, OP_RETURN]);
+        b.add_method(
+            0x0001 | ACC_SYNCHRONIZED,
+            "reentrantMonitorExit",
+            "()V".into(),
+            4,
+            1,
+            c_mon,
+            vec![],
+        );
+
+        // 3. reentrantTryLockThenUnlock():
+        //    lockA.lock();
+        //    if (lockA.tryLock()) { lockA.unlock(); }
+        //    lockB.lock(); lockB.unlock(); lockA.unlock();
+        //   bci 0:  aload_0; getfield lockA; invokeinterface lock (9 bytes -> bci 9)
+        //   bci 9:  aload_0; getfield lockA; invokeinterface tryLock (9 bytes -> bci 18)
+        //   bci 18: ifeq +12 -> bci 30
+        //   bci 21: aload_0; getfield lockA; invokeinterface unlock (9 bytes -> bci 30)
+        //   bci 30: aload_0; getfield lockB; lock(); lockB.unlock(); lockA.unlock(); return
+        let mut c_try = vec![OP_ALOAD_0, OP_GETFIELD];
+        c_try.extend_from_slice(&u16_be(f_la));
+        c_try.push(OP_INVOKEINTERFACE);
+        c_try.extend_from_slice(&u16_be(m_lock));
+        c_try.extend_from_slice(&[1, 0, OP_ALOAD_0, OP_GETFIELD]);
+        c_try.extend_from_slice(&u16_be(f_la));
+        c_try.push(OP_INVOKEINTERFACE);
+        c_try.extend_from_slice(&u16_be(m_try));
+        c_try.extend_from_slice(&[1, 0, OP_IFEQ]);
+        c_try.extend_from_slice(&12i16.to_be_bytes());
+        c_try.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        c_try.extend_from_slice(&u16_be(f_la));
+        c_try.push(OP_INVOKEINTERFACE);
+        c_try.extend_from_slice(&u16_be(m_unlock));
+        c_try.extend_from_slice(&[1, 0, OP_ALOAD_0, OP_GETFIELD]);
+        c_try.extend_from_slice(&u16_be(f_lb));
+        c_try.push(OP_INVOKEINTERFACE);
+        c_try.extend_from_slice(&u16_be(m_lock));
+        c_try.extend_from_slice(&[1, 0, OP_ALOAD_0, OP_GETFIELD]);
+        c_try.extend_from_slice(&u16_be(f_lb));
+        c_try.push(OP_INVOKEINTERFACE);
+        c_try.extend_from_slice(&u16_be(m_unlock));
+        c_try.extend_from_slice(&[1, 0, OP_ALOAD_0, OP_GETFIELD]);
+        c_try.extend_from_slice(&u16_be(f_la));
+        c_try.push(OP_INVOKEINTERFACE);
+        c_try.extend_from_slice(&u16_be(m_unlock));
+        c_try.extend_from_slice(&[1, 0, OP_RETURN]);
+        b.add_method(0x0001, "reentrantTryLockThenUnlock", "()V".into(), 4, 1, c_try, vec![]);
+
+        // 4. balancedSingleUnlock(): lockA.lock(); lockA.unlock(); lockB.lock(); lockB.unlock();
+        let mut c_bal = vec![OP_ALOAD_0, OP_GETFIELD];
+        c_bal.extend_from_slice(&u16_be(f_la));
+        c_bal.push(OP_INVOKEINTERFACE);
+        c_bal.extend_from_slice(&u16_be(m_lock));
+        c_bal.extend_from_slice(&[1, 0, OP_ALOAD_0, OP_GETFIELD]);
+        c_bal.extend_from_slice(&u16_be(f_la));
+        c_bal.push(OP_INVOKEINTERFACE);
+        c_bal.extend_from_slice(&u16_be(m_unlock));
+        c_bal.extend_from_slice(&[1, 0, OP_ALOAD_0, OP_GETFIELD]);
+        c_bal.extend_from_slice(&u16_be(f_lb));
+        c_bal.push(OP_INVOKEINTERFACE);
+        c_bal.extend_from_slice(&u16_be(m_lock));
+        c_bal.extend_from_slice(&[1, 0, OP_ALOAD_0, OP_GETFIELD]);
+        c_bal.extend_from_slice(&u16_be(f_lb));
+        c_bal.push(OP_INVOKEINTERFACE);
+        c_bal.extend_from_slice(&u16_be(m_unlock));
+        c_bal.extend_from_slice(&[1, 0, OP_RETURN]);
+        b.add_method(0x0001, "balancedSingleUnlock", "()V".into(), 4, 1, c_bal, vec![]);
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let classes = [cv];
+        let prog = ProgramIndex::build(&classes);
+        let lock_a = LockId::Field(
+            "com/example/ReentrantLocks".into(),
+            "lockA".into(),
+            "Ljava/util/concurrent/locks/Lock;".into(),
+        );
+        let lock_b = LockId::Field(
+            "com/example/ReentrantLocks".into(),
+            "lockB".into(),
+            "Ljava/util/concurrent/locks/Lock;".into(),
+        );
+        let this_lock = LockId::This("com/example/ReentrantLocks".into());
+
+        for (mname, expected_outer) in [
+            ("reentrantLockUnlockOrder", &lock_a),
+            ("reentrantMonitorExit", &this_lock),
+            ("reentrantTryLockThenUnlock", &lock_a),
+        ] {
+            let m = classes[0].methods.iter().find(|m| m.name == mname).unwrap();
+            let am = analyze_method_for_detectors(&prog, &classes[0], m, m.code.as_ref().unwrap())
+                .unwrap();
+            let lb_acq = am
+                .lock_acquires
+                .iter()
+                .find(|a| a.lock == lock_b)
+                .unwrap_or_else(|| panic!("{mname} missing lockB acquire"));
+            assert!(
+                lb_acq.held_before.contains(expected_outer),
+                "{mname}: partial unlock/monitorexit must keep {expected_outer:?} in may_held_locks; got {:?}",
+                lb_acq.held_before
+            );
+        }
+
+        let m_bal = classes[0]
+            .methods
+            .iter()
+            .find(|m| m.name == "balancedSingleUnlock")
+            .unwrap();
+        let am_bal =
+            analyze_method_for_detectors(&prog, &classes[0], m_bal, m_bal.code.as_ref().unwrap())
+                .unwrap();
+        let lb_bal = am_bal
+            .lock_acquires
+            .iter()
+            .find(|a| a.lock == lock_b)
+            .unwrap();
+        assert!(
+            lb_bal.held_before.is_empty(),
+            "balanced single unlock must remove lockA when hold count reaches 0: {:?}",
+            lb_bal.held_before
+        );
+
+        let findings = run_concurrency_detectors(&classes).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == ConcurrencyBugKind::LockAcquisitionOrderCycle),
+            "reentrant outer lockA -> lockB vs reverseOrderBA must report LockAcquisitionOrderCycle: {findings:#?}"
+        );
     }
 }

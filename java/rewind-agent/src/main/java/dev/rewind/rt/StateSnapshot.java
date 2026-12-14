@@ -19,7 +19,11 @@ import java.util.TreeMap;
  */
 public final class StateSnapshot {
     public final Map<String, String> sysProps;
+    public final TimeZone timeZone;
     public final String timeZoneId;
+    public final Locale locale;
+    public final Locale formatLocale;
+    public final Locale displayLocale;
     public final String localeTag;
     public final String formatLocaleTag;
     public final String displayLocaleTag;
@@ -28,7 +32,11 @@ public final class StateSnapshot {
 
     private StateSnapshot(
             Map<String, String> sysProps,
+            TimeZone timeZone,
             String timeZoneId,
+            Locale locale,
+            Locale formatLocale,
+            Locale displayLocale,
             String localeTag,
             String formatLocaleTag,
             String displayLocaleTag,
@@ -36,7 +44,11 @@ public final class StateSnapshot {
             Map<Long, String> liveUserThreads
     ) {
         this.sysProps = sysProps;
+        this.timeZone = timeZone;
         this.timeZoneId = timeZoneId;
+        this.locale = locale;
+        this.formatLocale = formatLocale;
+        this.displayLocale = displayLocale;
         this.localeTag = localeTag;
         this.formatLocaleTag = formatLocaleTag;
         this.displayLocaleTag = displayLocaleTag;
@@ -51,10 +63,13 @@ public final class StateSnapshot {
     public static StateSnapshot capture(RewindScheduler sched) {
         // Resolve default TimeZone/Locale before snapshotting System.getProperties(), since
         // TimeZone.getDefault() lazily populates the "user.timezone" system property on first call.
-        String tzId = TimeZone.getDefault().getID();
-        String locTag = Locale.getDefault().toLanguageTag();
+        TimeZone rawTz = TimeZone.getDefault();
+        TimeZone tz = rawTz != null ? (TimeZone) rawTz.clone() : null;
+        String tzId = tz != null ? tz.getID() : null;
+        Locale loc = Locale.getDefault();
         Locale formatLoc = Locale.getDefault(Locale.Category.FORMAT);
         Locale displayLoc = Locale.getDefault(Locale.Category.DISPLAY);
+        String locTag = loc != null ? loc.toLanguageTag() : null;
         String formatLocTag = formatLoc != null ? formatLoc.toLanguageTag() : null;
         String displayLocTag = displayLoc != null ? displayLoc.toLanguageTag() : null;
         String workDir = Paths.get("").toAbsolutePath().normalize().toString();
@@ -80,7 +95,11 @@ public final class StateSnapshot {
 
         return new StateSnapshot(
                 Collections.unmodifiableMap(props),
+                tz,
                 tzId,
+                loc,
+                formatLoc,
+                displayLoc,
                 locTag,
                 formatLocTag,
                 displayLocTag,
@@ -228,17 +247,17 @@ public final class StateSnapshot {
             }
         }
 
-        if (!Objects.equals(this.timeZoneId, after.timeZoneId)) {
-            diffs.add("timezone=" + this.timeZoneId + "->" + after.timeZoneId);
+        if (!timeZonesEqual(this.timeZone, after.timeZone)) {
+            diffs.add(formatTimeZoneDiff(this.timeZone, this.timeZoneId, after.timeZone, after.timeZoneId));
         }
-        if (!Objects.equals(this.localeTag, after.localeTag)) {
-            diffs.add("locale=" + this.localeTag + "->" + after.localeTag);
+        if (!Objects.equals(this.locale, after.locale)) {
+            diffs.add("locale=" + this.locale + "->" + after.locale);
         }
-        if (!Objects.equals(this.formatLocaleTag, after.formatLocaleTag)) {
-            diffs.add("locale.format=" + this.formatLocaleTag + "->" + after.formatLocaleTag);
+        if (!Objects.equals(this.formatLocale, after.formatLocale)) {
+            diffs.add("locale.format=" + this.formatLocale + "->" + after.formatLocale);
         }
-        if (!Objects.equals(this.displayLocaleTag, after.displayLocaleTag)) {
-            diffs.add("locale.display=" + this.displayLocaleTag + "->" + after.displayLocaleTag);
+        if (!Objects.equals(this.displayLocale, after.displayLocale)) {
+            diffs.add("locale.display=" + this.displayLocale + "->" + after.displayLocale);
         }
         if (!Objects.equals(this.cwd, after.cwd)) {
             diffs.add("cwd=" + this.cwd + "->" + after.cwd);
@@ -254,5 +273,25 @@ public final class StateSnapshot {
             return null;
         }
         return String.join("; ", diffs);
+    }
+
+    private static boolean timeZonesEqual(TimeZone a, TimeZone b) {
+        if (a == b) {
+            return true;
+        }
+        if (a == null || b == null) {
+            return false;
+        }
+        return Objects.equals(a.getID(), b.getID()) && a.hasSameRules(b);
+    }
+
+    private static String formatTimeZoneDiff(TimeZone a, String aId, TimeZone b, String bId) {
+        if (!Objects.equals(aId, bId)) {
+            return "timezone=" + aId + "->" + bId;
+        }
+        if (a != null && b != null && a.getRawOffset() != b.getRawOffset()) {
+            return "timezone=" + aId + "(offset=" + a.getRawOffset() + "->" + b.getRawOffset() + ")";
+        }
+        return "timezone=" + aId + "(rules changed)";
     }
 }

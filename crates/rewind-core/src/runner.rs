@@ -955,10 +955,27 @@ pub(crate) fn build_worker_env_map(
     extra_env: &[(String, String)],
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
+    let default_tz = req.timezone.is_empty() || req.timezone == DEFAULT_TIMEZONE;
     let default_locale = req.locale.is_empty() || req.locale == DEFAULT_LOCALE;
 
+    if req.perturbations.scrub_env {
+        let (user, tz, lang) = scrubbed_env_for_seed(req.seed);
+        env.insert("USER".to_string(), user.to_string());
+        env.insert("TZ".to_string(), tz.to_string());
+        env.insert("LANG".to_string(), lang.to_string());
+        if !default_tz {
+            env.insert("TZ".to_string(), req.timezone.clone());
+        }
+        if !default_locale {
+            env.insert("LANG".to_string(), req.locale.clone());
+        }
+    }
+
     for (k, v) in extra_env {
-        if req.perturbations.scrub_env && k == "LC_ALL" && v == "C" && default_locale {
+        if req.perturbations.scrub_env
+            && ((k == "LC_ALL" && v == "C" && default_locale)
+                || (k == "TZ" && v == DEFAULT_TIMEZONE && default_tz))
+        {
             continue;
         }
         env.insert(k.clone(), v.clone());
@@ -981,12 +998,6 @@ pub(crate) fn build_worker_env_map(
         CLI_PROTOCOL_VERSION.to_string(),
     );
 
-    if req.perturbations.scrub_env {
-        let (user, tz, lang) = scrubbed_env_for_seed(req.seed);
-        env.insert("USER".to_string(), user.to_string());
-        env.insert("TZ".to_string(), tz.to_string());
-        env.insert("LANG".to_string(), lang.to_string());
-    }
     if let Some(policy) = req.perturbations.unmanaged_policy {
         env.insert(
             "REWIND_UNMANAGED_POLICY".to_string(),
@@ -1306,6 +1317,55 @@ pub fn maybe_wrap_launch_policy_adapter(
     }
 }
 
+/// Returns `true` when `arg` is an ephemeral `@...rewind-*.args` JVM argfile token.
+pub fn is_rewind_argfile_token(arg: &str) -> bool {
+    let Some(raw_path) = arg.strip_prefix('@') else {
+        return false;
+    };
+    Path::new(raw_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("rewind-") && name.ends_with(".args"))
+}
+
+/// Read an ephemeral `@...rewind-*.args` classpath file and recover its unescaped classpath.
+pub fn parse_rewind_cp_argfile_token(arg: &str) -> Option<String> {
+    if !is_rewind_argfile_token(arg) {
+        return None;
+    }
+    let path = Path::new(arg.strip_prefix('@')?);
+    let content = fs::read_to_string(path).ok()?;
+    let inner = content.strip_prefix("-cp \"")?.strip_suffix("\"\n")?;
+    let mut chars = inner.chars();
+    let mut cp = String::new();
+    while let Some(c) = chars.next() {
+        cp.push(if c == '\\' {
+            match chars.next()? {
+                'n' => '\n',
+                'r' => '\r',
+                other => other,
+            }
+        } else {
+            c
+        });
+    }
+    Some(cp)
+}
+
+/// Expand any readable `@...rewind-*.args` classpath tokens in `command` into durable `["-cp", cp]` pairs.
+pub fn expand_rewind_argfiles_in_command(command: &[String]) -> Vec<String> {
+    let mut expanded = Vec::with_capacity(command.len());
+    for arg in command {
+        if let Some(cp) = parse_rewind_cp_argfile_token(arg) {
+            expanded.push("-cp".to_string());
+            expanded.push(cp);
+        } else {
+            expanded.push(arg.clone());
+        }
+    }
+    expanded
+}
+
 /// Canonical digest of a [`WorkerCommand`] (program, args, env sorted by key, cwd) for
 /// [`WorkerAdapter::launch_fingerprint`] implementations.
 pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String {
@@ -1317,8 +1377,9 @@ pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String
     };
     feed("rewind-launch-v1");
     feed(&cmd.program);
-    feed(&cmd.args.len().to_string());
-    for a in &cmd.args {
+    let expanded_args = expand_rewind_argfiles_in_command(&cmd.args);
+    feed(&expanded_args.len().to_string());
+    for a in &expanded_args {
         feed(a);
     }
     // Later duplicates win, as with `Command::env`.
@@ -2051,6 +2112,85 @@ pub(crate) fn check_result_cache_with_policy(
     )
 }
 
+const SCRUB_ENV_PRESERVED_KEYS: &[&str] = &[
+    "PATH",
+    "JAVA_HOME",
+    "VIRTUAL_ENV",
+    "TMPDIR",
+    "LD_LIBRARY_PATH",
+    #[cfg(windows)]
+    "SystemRoot",
+    #[cfg(windows)]
+    "COMSPEC",
+    #[cfg(windows)]
+    "PATHEXT",
+];
+
+fn is_excluded_inherited_cache_env_key(key: &std::ffi::OsStr) -> bool {
+    let Some(s) = key.to_str() else {
+        return false;
+    };
+    matches!(
+        s,
+        "REWIND_CONFIG"
+            | "REWIND_PARENT_PID"
+            | "REWIND_UNMANAGED_BLOCK_MS"
+            | "REWIND_WALL_TIMEOUT_MS"
+            | "REWIND_CLI_PROTOCOL_VERSION"
+            | "REWIND_NO_CACHE"
+            | "REWIND_KEEP_PROBES"
+    ) || (cfg!(test)
+        && matches!(
+            s,
+            "REWIND_CACHE_TEST_API_SECRET"
+                | "REWIND_IMPORT_TEST_SECRET"
+                | "REWIND_TEST_AMBIENT_API_TOKEN"
+        ))
+}
+
+/// Deterministic digest of the effective inherited parent environment seen by the worker process.
+///
+/// When `req.perturbations.scrub_env` is enabled, hashes only the essential preserved variables
+/// kept after `env_clear()`; otherwise hashes all inherited `std::env::vars_os()` entries except
+/// per-process Rewind control variables overwritten by `apply_worker_env`.
+pub fn effective_inherited_env_digest(req: &RunRequest) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut entries: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    if req.perturbations.scrub_env {
+        for &key in SCRUB_ENV_PRESERVED_KEYS {
+            if let Some(val) = std::env::var_os(key) {
+                entries.insert(
+                    key.as_bytes().to_vec(),
+                    val.as_encoded_bytes().to_vec(),
+                );
+            }
+        }
+    } else {
+        for (k, v) in std::env::vars_os() {
+            if is_excluded_inherited_cache_env_key(&k) {
+                continue;
+            }
+            entries.insert(
+                k.as_encoded_bytes().to_vec(),
+                v.as_encoded_bytes().to_vec(),
+            );
+        }
+    }
+
+    let mut h = Sha256::new();
+    h.update(b"rewind-inherited-env-v1\0");
+    h.update([u8::from(req.perturbations.scrub_env)]);
+    h.update((entries.len() as u64).to_le_bytes());
+    for (k, v) in entries {
+        h.update((k.len() as u64).to_le_bytes());
+        h.update(&k);
+        h.update((v.len() as u64).to_le_bytes());
+        h.update(&v);
+    }
+    format!("sha256:{}", hex::encode(h.finalize()))
+}
+
 pub(crate) fn check_result_cache_with_policy_and_range(
     store: &RunStore,
     req: &RunRequest,
@@ -2074,6 +2214,7 @@ pub(crate) fn check_result_cache_with_policy_and_range(
     }
 
     let (virtual_cpus, timezone, locale) = normalize_run_env_defaults(req);
+    let inherited_env_digest = effective_inherited_env_digest(req);
     let cache = ResultCache::for_store_dir(store.root());
     let cache_key = compute_cache_key(&CacheKeyInput {
         inputs_hash: &req.inputs_hash,
@@ -2113,6 +2254,7 @@ pub(crate) fn check_result_cache_with_policy_and_range(
         netns: req.netns,
         snapshot: &req.snapshot,
         launch_fingerprint,
+        inherited_env_digest: &inherited_env_digest,
     });
 
     let Some(cached) = cache.get(&cache_key) else {
@@ -2155,7 +2297,7 @@ pub(crate) fn check_result_cache_with_policy_and_range(
         runtime: req.runtime,
         runtime_version: req.runtime_version.clone(),
         target: req.target.clone(),
-        command: cached.command.clone(),
+        command: expand_rewind_argfiles_in_command(&cached.command),
         inputs_hash: req.inputs_hash.clone(),
         strategy: req.strategy,
         seed: req.seed,
@@ -2582,6 +2724,7 @@ pub(crate) fn finalize_worker_run(
     worker_result: WorkerResult,
     cache_info: Option<(ResultCache, String)>,
 ) -> Result<SingleRunOutcome> {
+    let full_command = expand_rewind_argfiles_in_command(&full_command);
     let PreparedRun {
         run_id,
         abs_run_dir,
@@ -3276,9 +3419,12 @@ fn execute_single_run_once(
         wrap_worker_command_for_netns(&mut worker_cmd);
     }
 
-    let mut full_command = Vec::with_capacity(1 + worker_cmd.args.len());
-    full_command.push(worker_cmd.program.clone());
-    full_command.extend(worker_cmd.args.iter().cloned());
+    let mut raw_full_command = Vec::with_capacity(1 + worker_cmd.args.len());
+    raw_full_command.push(worker_cmd.program.clone());
+    raw_full_command.extend(worker_cmd.args.iter().cloned());
+    // Expand ephemeral `@rewind-*.args` files before process teardown/cleanup so persisted
+    // run/cache records carry durable `-cp <classpath>` while the spawned JVM still uses `@argfile`.
+    let full_command = expand_rewind_argfiles_in_command(&raw_full_command);
 
     let stdout_file = File::create(prepared.abs_run_dir.join("stdout.log"))?;
     let stderr_file = File::create(prepared.abs_run_dir.join("stderr.log"))?;
@@ -4751,7 +4897,7 @@ pub fn write_junit_xml(path: &Path, target: &str, records: &[RunRecord]) -> Resu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::schema::DEFAULT_TIMEZONE;
     use tempfile::tempdir;
@@ -5397,6 +5543,8 @@ exec sleep 30
     fn scrub_env_strips_parent_vars_preserves_essentials_and_writes_worker_config() {
         use crate::schema::ClockEpoch;
 
+        let _no_cache_guard = lock_clear_no_cache();
+
         struct EnvRestore(Vec<(String, Option<std::ffi::OsString>)>);
         impl EnvRestore {
             fn set(vars: &[(&str, &str)]) -> Self {
@@ -5793,7 +5941,7 @@ EOF
 
     /// Test guard that serializes `REWIND_NO_CACHE` mutations across parallel tests
     /// and restores the prior environment value before releasing the mutex.
-    struct NoCacheEnvGuard {
+    pub(crate) struct NoCacheEnvGuard {
         prev_no_cache: Option<std::ffi::OsString>,
         _env_guard: std::sync::MutexGuard<'static, ()>,
     }
@@ -5807,7 +5955,7 @@ EOF
         }
     }
 
-    fn lock_clear_no_cache() -> NoCacheEnvGuard {
+    pub(crate) fn lock_clear_no_cache() -> NoCacheEnvGuard {
         let env_guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let prev_no_cache = std::env::var_os("REWIND_NO_CACHE");
         std::env::remove_var("REWIND_NO_CACHE");
@@ -10379,5 +10527,171 @@ echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}'
         assert_eq!(loaded.port_range_base, Some(28_064));
         assert_eq!(loaded.port_range_size, Some(32));
         assert!(loaded.no_warm_pool);
+    }
+
+    #[test]
+    fn pass_cache_depends_on_inherited_env_when_unscrubbed_and_ignores_nonessential_when_scrubbed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _no_cache_guard = lock_clear_no_cache();
+
+        struct EnvVarGuard<'a> {
+            saved: Vec<(&'a str, Option<std::ffi::OsString>)>,
+        }
+        impl Drop for EnvVarGuard<'_> {
+            fn drop(&mut self) {
+                for (k, v) in self.saved.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let keys = ["REWIND_M04_ORDINARY_FLAG", "LD_LIBRARY_PATH"];
+        let _restore = EnvVarGuard {
+            saved: keys.iter().map(|&k| (k, std::env::var_os(k))).collect(),
+        };
+        std::env::set_var("REWIND_M04_ORDINARY_FLAG", "v1");
+        std::env::set_var("LD_LIBRARY_PATH", "/lib/v1");
+
+        struct CaptureVarAdapter {
+            calls: AtomicUsize,
+        }
+        impl WorkerAdapter for CaptureVarAdapter {
+            fn build_command(&self, _: &RunRequest, _: &Path, _: &Path) -> Result<WorkerCommand> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+printf '%s' "${REWIND_M04_ORDINARY_FLAG:-__UNSET__}" > "$run_dir/seen.txt"
+printf '%s\n' '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}' > "$run_dir/events.jsonl"
+printf 'RWSCHED' > "$run_dir/schedule.bin"
+printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null,"targetReached":true,"targetEntry":true,"validCompletion":true}' > "$run_dir/.worker_result.json"
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = CaptureVarAdapter {
+            calls: AtomicUsize::new(0),
+        };
+        let mut req = test_req(RunMode::Check, 5);
+        req.no_cache = false;
+
+        let r1 = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!r1.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs::read_to_string(store.root().join(&r1.record.run_id).join("seen.txt")).unwrap(),
+            "v1"
+        );
+
+        let r1_hit = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(r1_hit.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+
+        // Changing an ordinary inherited env var invalidates cache when scrub_env=false.
+        std::env::set_var("REWIND_M04_ORDINARY_FLAG", "v2");
+        let r2 = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!r2.cache_hit, "changing inherited env var must invalidate pass cache");
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            fs::read_to_string(store.root().join(&r2.record.run_id).join("seen.txt")).unwrap(),
+            "v2"
+        );
+
+        // Under scrub_env=true, non-essential inherited env var changes do NOT invalidate cache.
+        req.perturbations.scrub_env = true;
+        let s1 = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!s1.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 3);
+
+        std::env::set_var("REWIND_M04_ORDINARY_FLAG", "v3");
+        let s1_hit = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(s1_hit.cache_hit, "scrub_env must ignore non-preserved env changes in cache key");
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 3);
+
+        // Preserved env var (LD_LIBRARY_PATH) still invalidates cache even with scrub_env=true.
+        std::env::set_var("LD_LIBRARY_PATH", "/lib/v2");
+        let s2 = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!s2.cache_hit, "preserved env var change must invalidate scrubbed cache key");
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn execute_single_run_expands_rewind_argfile_to_durable_cp_in_run_and_cache() {
+        let _no_cache_guard = lock_clear_no_cache();
+
+        struct ArgfileAdapter {
+            cp: String,
+        }
+        impl WorkerAdapter for ArgfileAdapter {
+            fn build_command(
+                &self,
+                _: &RunRequest,
+                run_dir: &Path,
+                _: &Path,
+            ) -> Result<WorkerCommand> {
+                let argfile = run_dir.join("rewind-999-1-abcd000011112222.args");
+                let escaped = self
+                    .cp
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r");
+                fs::write(&argfile, format!("-cp \"{escaped}\"\n")).unwrap();
+                let script = cache_test_script(Some(CACHE_TEST_EVENTS), true, CACHE_TEST_RESULT);
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script,
+                        format!("@{}", argfile.display()),
+                        "dev.rewind.agent.RewindRunner".to_string(),
+                    ],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let cp = "/opt/libs/a.jar:/opt/libs/with space \"quoted\".jar".to_string();
+        let adapter = ArgfileAdapter { cp: cp.clone() };
+        let mut req = test_req(RunMode::Check, 1);
+        req.no_cache = false;
+
+        let out = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!out.cache_hit);
+        assert!(
+            out.record.command.windows(2).any(|w| w == ["-cp", cp.as_str()]),
+            "expected durable -cp <cp> in run record command: {:?}",
+            out.record.command
+        );
+        assert!(
+            out.record.command.iter().all(|a| !is_rewind_argfile_token(a)),
+            "ephemeral @rewind-*.args must not be persisted: {:?}",
+            out.record.command
+        );
+
+        // Delete the source run dir (removing the `.args` file) and confirm cache hit still carries durable `-cp`.
+        let _ = store.delete_run(&out.record.run_id);
+        let hit = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(hit.cache_hit);
+        assert!(
+            hit.record.command.windows(2).any(|w| w == ["-cp", cp.as_str()]),
+            "expected durable -cp <cp> on cache hit: {:?}",
+            hit.record.command
+        );
+        assert!(hit.record.command.iter().all(|a| !is_rewind_argfile_token(a)));
     }
 }

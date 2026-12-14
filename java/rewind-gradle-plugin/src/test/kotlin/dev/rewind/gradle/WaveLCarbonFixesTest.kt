@@ -23,6 +23,7 @@ import java.nio.file.attribute.PosixFilePermission
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class WaveLCarbonFixesTest {
 
@@ -628,21 +629,97 @@ class WaveLCarbonFixesTest {
         val shell = File("/bin/sh")
         assumeTrue(!isWindows && shell.canExecute(), "/bin/sh required")
 
-        // 1. Subprocess exits immediately while a detached grandchild keeps stdout pipe FD open.
-        //    runProcessWithOutputDetailed must time out cleanly, close the stream, preserve partial output,
-        //    and explicitly report incomplete capture.
+        // 1. Subprocess holds stdout pipe open via a detached grandchild after the shell exits.
+        //    Synchronize on stdin (`read ignored`) until the reader thread is blocked inside the
+        //    underlying PipeInputStream/FileInputStream read so ProcessPipeInputStream.processExited()
+        //    cannot drain-and-close the pipe before the reader blocks on slower Linux CI runners.
         val pidFile = File(tempDir, "bg.pid")
-        val proc = ProcessBuilder(
+        val realProc = ProcessBuilder(
             shell.absolutePath,
             "-c",
-            "echo partial-stdout-line; sleep 30 & echo ${'$'}! > \"${'$'}1\"; exit 0",
+            "sleep 30 </dev/null & echo ${'$'}! > \"${'$'}1\"; echo partial-stdout-line; read ignored; exit 0",
             "sh",
             pidFile.absolutePath
         ).start()
+        val sawNewline = AtomicBoolean(false)
+        val blockingReadEntered = CountDownLatch(1)
+        val stdoutReaderThread = AtomicReference<Thread?>(null)
+        val wrappedInStream = object : InputStream() {
+            private val delegate = realProc.inputStream
+
+            private fun markReadAttempt() {
+                if (sawNewline.get()) {
+                    stdoutReaderThread.set(Thread.currentThread())
+                    blockingReadEntered.countDown()
+                }
+            }
+
+            private fun inspectBytes(buf: ByteArray, off: Int, count: Int) {
+                if (count > 0) {
+                    for (i in 0 until count) {
+                        if (buf[off + i] == '\n'.code.toByte()) {
+                            sawNewline.set(true)
+                            break
+                        }
+                    }
+                }
+            }
+
+            override fun read(): Int {
+                markReadAttempt()
+                val b = delegate.read()
+                if (b == '\n'.code) {
+                    sawNewline.set(true)
+                }
+                return b
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                markReadAttempt()
+                val n = delegate.read(b, off, len)
+                inspectBytes(b, off, n)
+                return n
+            }
+
+            override fun available(): Int = delegate.available()
+            override fun close() = delegate.close()
+        }
+        val proc = object : Process() {
+            override fun getOutputStream(): OutputStream = realProc.outputStream
+            override fun getInputStream(): InputStream = wrappedInStream
+            override fun getErrorStream(): InputStream = realProc.errorStream
+            override fun waitFor(): Int {
+                assertTrue(
+                    blockingReadEntered.await(5, TimeUnit.SECONDS),
+                    "Reader thread did not enter blocking post-line read in time"
+                )
+                val reader = stdoutReaderThread.get()!!
+                val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (System.nanoTime() < deadlineNs) {
+                    val inPipeRead = reader.stackTrace.any { frame ->
+                        frame.className == "java.io.FileInputStream" ||
+                            frame.className.contains("PipeInputStream")
+                    }
+                    if (inPipeRead) break
+                    Thread.onSpinWait()
+                }
+                runCatching { realProc.outputStream.close() }
+                return realProc.waitFor()
+            }
+
+            override fun exitValue(): Int = realProc.exitValue()
+            override fun destroy() = realProc.destroy()
+            override fun destroyForcibly(): Process = realProc.destroyForcibly()
+            override fun isAlive(): Boolean = realProc.isAlive
+            override fun toHandle(): ProcessHandle = realProc.toHandle()
+        }
 
         var bgPid: Long? = null
         try {
             val result = RewindTaskSupport.runProcessWithOutputDetailed(proc, readerJoinTimeoutMs = 200L)
+            if (pidFile.isFile) {
+                bgPid = pidFile.readText().trim().toLongOrNull()
+            }
             assertEquals(0, result.exitCode)
             assertTrue(result.stdout.contains("partial-stdout-line"), "Partial stdout lost: '${result.stdout}'")
             assertTrue(result.stdoutIncomplete, "Expected stdoutIncomplete=true")
@@ -652,12 +729,8 @@ class WaveLCarbonFixesTest {
                 result.stderr.contains("incomplete process output capture"),
                 "Expected explicit incomplete capture notice in stderr: '${result.stderr}'"
             )
-
-            if (pidFile.isFile) {
-                bgPid = pidFile.readText().trim().toLongOrNull()
-            }
         } finally {
-            if (proc.isAlive) proc.destroyForcibly()
+            if (realProc.isAlive) realProc.destroyForcibly()
             bgPid?.let { pid ->
                 ProcessHandle.of(pid).ifPresent { if (it.isAlive) it.destroyForcibly() }
             }
@@ -668,6 +741,7 @@ class WaveLCarbonFixesTest {
         val stdoutClosed = AtomicBoolean(false)
         val stderrClosed = AtomicBoolean(false)
         val readEntered = CountDownLatch(1)
+        val waitForCalled = CountDownLatch(1)
         val unblockRead = CountDownLatch(1)
         val blockingProc = object : Process() {
             private val inStream = object : InputStream() {
@@ -696,7 +770,11 @@ class WaveLCarbonFixesTest {
             override fun getOutputStream(): OutputStream = outStream
             override fun getInputStream(): InputStream = inStream
             override fun getErrorStream(): InputStream = errStream
-            override fun waitFor(): Int = 0
+            override fun waitFor(): Int {
+                waitForCalled.countDown()
+                return 0
+            }
+
             override fun exitValue(): Int = 0
             override fun destroy() {}
         }
@@ -715,7 +793,11 @@ class WaveLCarbonFixesTest {
         }, "lgbn05-interrupt-join")
         worker.start()
         assertTrue(readEntered.await(2, TimeUnit.SECONDS))
-        Thread.sleep(30L)
+        assertTrue(waitForCalled.await(2, TimeUnit.SECONDS))
+        val joinDeadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (System.nanoTime() < joinDeadlineNs && worker.state != Thread.State.TIMED_WAITING) {
+            Thread.onSpinWait()
+        }
         worker.interrupt()
         worker.join(3_000L)
         assertFalse(worker.isAlive, "Worker thread must exit promptly when interrupted during reader join")

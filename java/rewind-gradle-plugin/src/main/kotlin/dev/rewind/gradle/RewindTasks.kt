@@ -188,7 +188,7 @@ abstract class RewindCheckTask : DefaultTask() {
         // Without --jobs the CLI starts one worker JVM per CPU; follow Gradle's --max-workers instead.
         jobs.orNull?.takeIf { it > 0 }?.let { baseCmd.addAll(listOf("--jobs", it.toString())) }
         if (debug.get()) baseCmd.add("--debug")
-        if (keepPassing.get()) baseCmd.addAll(listOf("--keep-passing", "1"))
+        baseCmd.addAll(listOf("--keep-passing", if (keepPassing.getOrElse(false)) "1" else "0"))
         if (collectionShuffle.getOrElse(false)) baseCmd.add("--collection-shuffle")
         if (checkStaticMutation.getOrElse(false)) baseCmd.add("--check-static-mutation")
         if (detectPortLeaks.getOrElse(false)) baseCmd.add("--detect-port-leaks")

@@ -49,6 +49,7 @@ from .scheduler import (
     RewindScheduler,
     is_safe_race_key_primitive,
     normalize_subscript_key,
+    resolve_nonprimitive_race_key,
 )
 
 _MONITORING_DISABLE = getattr(getattr(sys, "monitoring", None), "DISABLE", None)
@@ -649,6 +650,9 @@ class RewindMonitor:
         self._real_include_paths = tuple(_orig.safe_realpath(p) for p in self.include_paths)
         self._force_settrace = bool(force_settrace)
         self._use_settrace = False
+        self._prev_sys_trace: Any = None
+        self._prev_threading_trace: Any = None
+        self._has_saved_trace: bool = False
         self._tool_id: int | None = None
         self._local_event_flag: int = 0
         self._ignored_file_cache: dict[str, bool] = {}
@@ -1543,13 +1547,7 @@ class RewindMonitor:
             raw_key = normalize_subscript_key(base_obj, raw_key)
         if _is_race_key_primitive(raw_key):
             return raw_key
-        if isinstance(raw_key, (slice, list, dict, set)):
-            return "*"
-        try:
-            hash(raw_key)
-        except TypeError:
-            return "*"
-        return self.scheduler.alloc_race_obj_id(raw_key, type(raw_key).__name__)
+        return resolve_nonprimitive_race_key(raw_key, self.scheduler.alloc_race_obj_id)
 
     def _race_monitoring_active(self) -> bool:
         return bool(
@@ -1564,6 +1562,8 @@ class RewindMonitor:
             getattr(self.scheduler, "_active_asyncio_tasks", 0) > 1
             or getattr(self.scheduler, "_saw_multiple_asyncio_tasks", False)
         ):
+            return False
+        if getattr(self.scheduler, "_has_unjoined_finished_threads", False):
             return False
         if self.scheduler._next_tid <= 1:
             return True
@@ -2140,6 +2140,7 @@ class RewindMonitor:
                     self.scheduler._next_tid > 1
                     or getattr(self.scheduler, "_active_asyncio_tasks", 0) > 1
                     or getattr(self.scheduler, "_saw_multiple_asyncio_tasks", False)
+                    or getattr(self.scheduler, "_has_unjoined_finished_threads", False)
                 )
             )
         )
@@ -2189,6 +2190,7 @@ class RewindMonitor:
     def on_concurrency_epoch_changed(self, concurrent: bool) -> None:
         previous = self._concurrent_epoch
         multi_threads = self.scheduler.live_thread_count > 1
+        has_unjoined = bool(getattr(self.scheduler, "_has_unjoined_finished_threads", False))
         self._concurrent_epoch = bool(
             multi_threads
             or self.scheduler.gc_chaos
@@ -2197,6 +2199,7 @@ class RewindMonitor:
                 self._race_monitoring_active()
                 and (
                     concurrent
+                    or has_unjoined
                     or getattr(self.scheduler, "_saw_multiple_asyncio_tasks", False)
                 )
             )
@@ -2255,6 +2258,14 @@ class RewindMonitor:
         m.restart_events()
 
     def _start_settrace(self) -> None:
+        if not self._has_saved_trace:
+            self._prev_sys_trace = sys.gettrace()
+            self._prev_threading_trace = (
+                threading.gettrace()
+                if hasattr(threading, "gettrace")
+                else getattr(threading, "_trace_hook", None)
+            )
+            self._has_saved_trace = True
         self._use_settrace = True
         threading.settrace(self._trace_dispatch)
         sys.settrace(self._trace_dispatch)
@@ -2275,12 +2286,17 @@ class RewindMonitor:
             raise
 
     def stop(self) -> None:
-        if self._use_settrace:
+        if self._use_settrace or self._has_saved_trace:
             self._use_settrace = False
+            prev_sys = self._prev_sys_trace
+            prev_threading = self._prev_threading_trace
+            self._prev_sys_trace = None
+            self._prev_threading_trace = None
+            self._has_saved_trace = False
             try:
-                sys.settrace(None)
+                sys.settrace(prev_sys)
             finally:
-                threading.settrace(None)
+                threading.settrace(prev_threading)
 
         if self._tool_id is None:
             return

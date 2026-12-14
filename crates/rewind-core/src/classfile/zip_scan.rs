@@ -655,7 +655,10 @@ fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
     let mut class_files = Vec::new();
     for entry in WalkDir::new(dir_path).follow_links(false) {
         let entry = entry.with_context(|| format!("walking directory '{}'", dir_path.display()))?;
-        if !entry.file_type().is_file() {
+        let ft = entry.file_type();
+        let is_file = ft.is_file()
+            || (ft.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_file()));
+        if !is_file {
             continue;
         }
         let path = entry.path();
@@ -1831,5 +1834,52 @@ mod tests {
             format!("{err:#}").contains("central directory"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scans_symlinked_class_files_and_skips_broken_or_loop_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let classes_dir = dir.path().join("classes");
+        let external_dir = dir.path().join("external");
+        fs::create_dir_all(classes_dir.join("com/example")).unwrap();
+        fs::create_dir_all(&external_dir).unwrap();
+
+        let linked_bytes = make_class_bytes("com/example/Linked", 65);
+        let target_file = external_dir.join("Target.class");
+        fs::write(&target_file, &linked_bytes).unwrap();
+
+        let regular_bytes = make_class_bytes("com/example/Regular", 65);
+        fs::write(classes_dir.join("com/example/Regular.class"), &regular_bytes).unwrap();
+
+        // Symlinked .class file pointing to a valid .class file outside classes_dir.
+        symlink(&target_file, classes_dir.join("com/example/Linked.class")).unwrap();
+        // Broken symlinked .class file should be skipped gracefully.
+        symlink(
+            external_dir.join("Missing.class"),
+            classes_dir.join("com/example/Broken.class"),
+        )
+        .unwrap();
+        // Directory symlink loop must not hang or fail directory traversal.
+        symlink(&classes_dir, classes_dir.join("com/example/loop_dir")).unwrap();
+
+        let res = scan_classpath(&[classes_dir]).unwrap();
+        assert_eq!(res.dir_count, 1);
+        assert_eq!(res.skipped_invalid, 0);
+        assert_eq!(
+            res.classes
+                .iter()
+                .map(|c| c.internal_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["com/example/Linked", "com/example/Regular"]
+        );
+        let linked = res
+            .classes
+            .iter()
+            .find(|c| c.internal_name == "com/example/Linked")
+            .unwrap();
+        assert_eq!(linked.bytes, linked_bytes);
     }
 }

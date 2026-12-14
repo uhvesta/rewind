@@ -2027,9 +2027,12 @@ pub const TRACE_FLAG_MORE: u8 = 0x01;
 pub const TRACE_FLAG_TRUNCATED: u8 = 0x02;
 pub const TRACE_FLAG_COMMITTED: u8 = 0x04;
 pub const TRACE_FLAG_IN_PROGRESS: u8 = 0x08;
+const TRACE_FLAG_KNOWN_MASK: u8 =
+    TRACE_FLAG_MORE | TRACE_FLAG_TRUNCATED | TRACE_FLAG_COMMITTED | TRACE_FLAG_IN_PROGRESS;
 pub const TRACE_OP_CONT: u8 = 7;
 pub const TRACE_HDR_FLAG_INCOMPLETE: u32 = 0x01;
 pub const TRACE_HDR_FLAG_SINK_ERROR: u32 = 0x02;
+const TRACE_NON_UTF8_PREFIX: &str = "<unresolved-non-utf8:";
 
 const _: () = assert!(TRACE_RING_MIN_SLOTS.is_power_of_two());
 const _: () = assert!(TRACE_RING_MAX_SLOTS.is_power_of_two());
@@ -2126,13 +2129,23 @@ struct PendingTraceEvent {
     truncated: bool,
 }
 
+fn decode_trace_path_bytes(bytes: &[u8], header_flags: &mut u32) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(valid) => valid.to_string(),
+        Err(_) => {
+            *header_flags |= TRACE_HDR_FLAG_INCOMPLETE;
+            format!("{TRACE_NON_UTF8_PREFIX}{}>", hex::encode(bytes))
+        }
+    }
+}
+
 impl PendingTraceEvent {
-    fn finalize(self) -> TraceEvent {
+    fn finalize(self, header_flags: &mut u32) -> TraceEvent {
         TraceEvent {
             opcode: self.opcode,
             pid: self.pid,
             event_id: self.event_id,
-            path: String::from_utf8_lossy(&self.path_bytes).into_owned(),
+            path: decode_trace_path_bytes(&self.path_bytes, header_flags),
             truncated: self.truncated,
         }
     }
@@ -2251,15 +2264,30 @@ impl TraceRingReader {
             let slot = &bytes[offset..offset + TRACE_RING_SLOT_SIZE];
             let opcode_raw = slot[0];
             let slot_flags = slot[1];
+            let raw_path_len = u16::from_le_bytes([slot[2], slot[3]]) as usize;
+
+            if (slot_flags & !TRACE_FLAG_KNOWN_MASK) != 0 {
+                bail!("invalid trace slot flags 0x{slot_flags:02x} at offset {offset}");
+            }
+            if raw_path_len > TRACE_RING_SLOT_PATH_CAP {
+                bail!(
+                    "oversized trace slot path_len {raw_path_len} at offset {offset} (max {TRACE_RING_SLOT_PATH_CAP})"
+                );
+            }
+            if (slot_flags & TRACE_FLAG_IN_PROGRESS) != 0 {
+                header.flags |= TRACE_HDR_FLAG_INCOMPLETE;
+                continue;
+            }
             if opcode_raw == 0 || (slot_flags & TRACE_FLAG_COMMITTED) == 0 {
+                if header.slot_count == 0 {
+                    header.flags |= TRACE_HDR_FLAG_INCOMPLETE;
+                }
                 continue;
             }
 
-            let path_len =
-                (u16::from_le_bytes([slot[2], slot[3]]) as usize).min(TRACE_RING_SLOT_PATH_CAP);
             let pid = u32::from_le_bytes([slot[4], slot[5], slot[6], slot[7]]);
             let event_id = u64::from_le_bytes(slot[8..16].try_into().unwrap());
-            let chunk = &slot[16..16 + path_len];
+            let chunk = &slot[16..16 + raw_path_len];
             let has_more = (slot_flags & TRACE_FLAG_MORE) != 0;
             let is_truncated = (slot_flags & TRACE_FLAG_TRUNCATED) != 0;
 
@@ -2274,7 +2302,7 @@ impl TraceRingReader {
                 } else if let Some(mut entry) = pending.remove(&(pid, event_id)) {
                     entry.path_bytes.extend_from_slice(chunk);
                     entry.truncated |= is_truncated;
-                    events.push(entry.finalize());
+                    events.push(entry.finalize(&mut header.flags));
                 } else if header.slot_count == 0 || header.head <= header.slot_count as u64 {
                     header.flags |= TRACE_HDR_FLAG_INCOMPLETE;
                 }
@@ -2282,12 +2310,12 @@ impl TraceRingReader {
             }
 
             let Some(opcode) = TraceOpcode::from_u8(opcode_raw) else {
-                continue;
+                bail!("unknown trace slot opcode {opcode_raw} at offset {offset}");
             };
             if let Some(mut prev) = pending.remove(&(pid, event_id)) {
                 prev.truncated = true;
                 header.flags |= TRACE_HDR_FLAG_INCOMPLETE;
-                events.push(prev.finalize());
+                events.push(prev.finalize(&mut header.flags));
             }
 
             if has_more {
@@ -2302,11 +2330,12 @@ impl TraceRingReader {
                     },
                 );
             } else {
+                let path = decode_trace_path_bytes(chunk, &mut header.flags);
                 events.push(TraceEvent {
                     opcode,
                     pid,
                     event_id,
-                    path: String::from_utf8_lossy(chunk).into_owned(),
+                    path,
                     truncated: is_truncated,
                 });
             }
@@ -2315,7 +2344,7 @@ impl TraceRingReader {
         for (_, mut leftover) in pending {
             leftover.truncated = true;
             header.flags |= TRACE_HDR_FLAG_INCOMPLETE;
-            events.push(leftover.finalize());
+            events.push(leftover.finalize(&mut header.flags));
         }
 
         Ok((header, events))
@@ -2561,7 +2590,7 @@ impl TraceRingReader {
                 decoded_header.slot_count
             );
         }
-        if decoded_header.has_sink_error() || decoded_header.is_incomplete() {
+        if header.has_sink_error() || header.is_incomplete() || decoded_header.has_sink_error() {
             bail!(
                 "SHM trace ring '{normalized}' marked incomplete/sink_error (flags=0x{:x})",
                 decoded_header.flags
@@ -2592,6 +2621,7 @@ impl TraceRingReader {
             let slot = &buf[off..off + TRACE_RING_SLOT_SIZE];
             let opcode_raw = slot[0];
             let slot_flags = slot[1];
+            let raw_path_len = u16::from_le_bytes([slot[2], slot[3]]) as usize;
             if (slot_flags & TRACE_FLAG_IN_PROGRESS) != 0
                 || (slot_flags & TRACE_FLAG_COMMITTED) == 0
                 || opcode_raw == 0
@@ -2600,6 +2630,20 @@ impl TraceRingReader {
                     "SHM trace ring '{normalized}' has incomplete slot reservation at index {idx} (opcode={opcode_raw}, flags=0x{slot_flags:x})"
                 );
             }
+            if (slot_flags & !TRACE_FLAG_KNOWN_MASK) != 0
+                || raw_path_len > TRACE_RING_SLOT_PATH_CAP
+                || (opcode_raw != TRACE_OP_CONT && TraceOpcode::from_u8(opcode_raw).is_none())
+            {
+                bail!(
+                    "SHM trace ring '{normalized}' has invalid slot record at index {idx} (opcode={opcode_raw}, flags=0x{slot_flags:x}, path_len={raw_path_len})"
+                );
+            }
+        }
+        if decoded_header.is_incomplete() {
+            bail!(
+                "SHM trace ring '{normalized}' marked incomplete/sink_error (flags=0x{:x})",
+                decoded_header.flags
+            );
         }
         Ok(events)
     }
@@ -2692,6 +2736,7 @@ fn is_unresolved_trace_marker(path: &str) -> bool {
     path.starts_with("<unresolved-dirfd:")
         || path.starts_with("<unresolved-cwd>/")
         || path == "<unresolved-cwd>"
+        || path.starts_with(TRACE_NON_UTF8_PREFIX)
 }
 
 /// Analyze traced read events against `canonical_project` and `allowlisted_real_paths`,
@@ -2756,7 +2801,35 @@ pub fn analyze_traced_reads(
         let Some(rel) = rel_path else {
             continue;
         };
-        let rel_norm = normalize_slash_path(&rel.to_string_lossy());
+        let is_allowlisted = candidate_aliases.iter().any(|cand| {
+            allow_aliases.iter().any(|(allowed, is_file)| {
+                if *is_file {
+                    cand == allowed
+                } else {
+                    cand == allowed || cand.starts_with(allowed)
+                }
+            })
+        });
+        let Some(rel_str) = rel.to_str() else {
+            if !is_allowlisted {
+                #[cfg(unix)]
+                let marker = {
+                    use std::os::unix::ffi::OsStrExt;
+                    format!(
+                        "{TRACE_NON_UTF8_PREFIX}{}>",
+                        hex::encode(rel.as_os_str().as_bytes())
+                    )
+                };
+                #[cfg(not(unix))]
+                let marker = format!(
+                    "{TRACE_NON_UTF8_PREFIX}{}>",
+                    hex::encode(ev.path.as_bytes())
+                );
+                unresolved_reads.insert(marker);
+            }
+            continue;
+        };
+        let rel_norm = normalize_slash_path(rel_str);
         if rel_norm.is_empty() || rel_norm == "." {
             continue;
         }
@@ -2768,15 +2841,6 @@ pub fn analyze_traced_reads(
             continue;
         }
 
-        let is_allowlisted = candidate_aliases.iter().any(|cand| {
-            allow_aliases.iter().any(|(allowed, is_file)| {
-                if *is_file {
-                    cand == allowed
-                } else {
-                    cand == allowed || cand.starts_with(allowed)
-                }
-            })
-        });
         if !is_allowlisted {
             undeclared.insert(rel_norm);
         }
@@ -5320,5 +5384,233 @@ mod tests {
         fs::write(dir.path().join("rewind-trace.404.bin"), &inc_file).unwrap();
         let err_inc = TraceRingReader::read_file_and_pid_siblings(dir.path()).unwrap_err();
         assert!(err_inc.to_string().contains("incomplete"), "{err_inc}");
+    }
+
+    #[test]
+    fn trace_ring_reader_rejects_and_distinguishes_non_utf8_paths() {
+        // 1. Valid multi-byte UTF-8 character split across a 48-byte slot boundary must reassemble cleanly.
+        let mut split_utf8_path = b"/proj/".to_vec();
+        split_utf8_path.extend_from_slice(&vec![b'a'; 41]); // 6 + 41 = 47 bytes
+        split_utf8_path.extend_from_slice("🦀.txt".as_bytes()); // 4-byte UTF-8 char straddles byte 48!
+        assert_eq!(split_utf8_path.len(), 55);
+
+        let mut split_buf = Vec::new();
+        split_buf.extend_from_slice(&build_trace_header(0, 0, 2, 0, 2));
+        split_buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED | TRACE_FLAG_MORE,
+            10,
+            1,
+            &split_utf8_path[..48],
+        ));
+        split_buf.extend_from_slice(&build_trace_slot(
+            TRACE_OP_CONT,
+            TRACE_FLAG_COMMITTED,
+            10,
+            1,
+            &split_utf8_path[48..],
+        ));
+        let (split_hdr, split_events) = TraceRingReader::decode_bytes(&split_buf).unwrap();
+        assert!(!split_hdr.is_incomplete());
+        assert_eq!(split_events.len(), 1);
+        assert_eq!(split_events[0].path, String::from_utf8(split_utf8_path).unwrap());
+
+        // 2. Distinct invalid UTF-8 filenames (single-slot and multi-slot) must mark trace incomplete
+        //    and never silently collapse to U+FFFD.
+        let mut non_utf8_buf = Vec::new();
+        non_utf8_buf.extend_from_slice(&build_trace_header(0, 0, 4, 0, 4));
+        non_utf8_buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            11,
+            1,
+            b"/proj/file_\xfe.txt",
+        ));
+        non_utf8_buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            11,
+            2,
+            b"/proj/file_\xff.txt",
+        ));
+        let mut long_non_utf8 = vec![b'/'; 1];
+        long_non_utf8.extend_from_slice(b"proj/");
+        long_non_utf8.extend_from_slice(&vec![b'x'; 45]);
+        long_non_utf8.push(0xff);
+        non_utf8_buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Stat as u8,
+            TRACE_FLAG_COMMITTED | TRACE_FLAG_MORE,
+            11,
+            3,
+            &long_non_utf8[..48],
+        ));
+        non_utf8_buf.extend_from_slice(&build_trace_slot(
+            TRACE_OP_CONT,
+            TRACE_FLAG_COMMITTED,
+            11,
+            3,
+            &long_non_utf8[48..],
+        ));
+
+        let (bad_hdr, bad_events) = TraceRingReader::decode_bytes(&non_utf8_buf).unwrap();
+        assert!(bad_hdr.is_incomplete());
+        assert_eq!(bad_events.len(), 3);
+        assert_ne!(bad_events[0].path, bad_events[1].path);
+        assert!(!bad_events[0].path.contains('\u{FFFD}'));
+        assert!(!bad_events[1].path.contains('\u{FFFD}'));
+        assert!(!bad_events[2].path.contains('\u{FFFD}'));
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_file = dir.path().join("non_utf8.rwtr");
+        fs::write(&bad_file, &non_utf8_buf).unwrap();
+        let read_err = TraceRingReader::read_file(&bad_file).unwrap_err();
+        assert!(read_err.to_string().contains("incomplete"), "{read_err}");
+
+        // Even if an allowlist literally has U+FFFD, invalid UTF-8 trace events cannot match it.
+        let fffd_allow = BTreeSet::from([PathBuf::from("/proj/file_\u{FFFD}.txt")]);
+        let analysis = analyze_traced_reads(&bad_events, Path::new("/proj"), &fffd_allow);
+        assert!(analysis.incomplete);
+        assert_eq!(analysis.unresolved_reads.len(), 3);
+        assert!(find_undeclared_traced_reads(&bad_events, Path::new("/proj"), &fffd_allow).is_err());
+
+        // 3. On Unix, canonicalization via a UTF-8 symlink to a non-UTF-8 filename must not collapse via lossy UTF-8.
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::symlink;
+
+            let proj_root = dir.path().join("unix_proj");
+            fs::create_dir_all(&proj_root).unwrap();
+            let raw_target_a = proj_root.join(OsStr::from_bytes(b"secret_\xfe.txt"));
+            let raw_target_b = proj_root.join(OsStr::from_bytes(b"secret_\xff.txt"));
+            if fs::write(&raw_target_a, b"a").is_ok() && fs::write(&raw_target_b, b"b").is_ok() {
+                let link_a = proj_root.join("link_a");
+                let link_b = proj_root.join("link_b");
+                symlink(&raw_target_a, &link_a).unwrap();
+                symlink(&raw_target_b, &link_b).unwrap();
+
+                let evs = vec![
+                    TraceEvent {
+                        opcode: TraceOpcode::Open,
+                        pid: 1,
+                        event_id: 1,
+                        path: link_a.to_string_lossy().into_owned(),
+                        truncated: false,
+                    },
+                    TraceEvent {
+                        opcode: TraceOpcode::Open,
+                        pid: 1,
+                        event_id: 2,
+                        path: link_b.to_string_lossy().into_owned(),
+                        truncated: false,
+                    },
+                ];
+                let res = analyze_traced_reads(&evs, &proj_root, &BTreeSet::new());
+                assert!(res.incomplete);
+                assert_eq!(res.unresolved_reads.len(), 2);
+                assert_ne!(res.unresolved_reads[0], res.unresolved_reads[1]);
+
+                let exact_allow = BTreeSet::from([raw_target_a, raw_target_b]);
+                let ok = find_undeclared_traced_reads(&evs, &proj_root, &exact_allow).unwrap();
+                assert!(ok.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn trace_ring_reader_validates_linear_slot_state_opcodes_and_chunk_lengths() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. IN_PROGRESS slot (both alone and combined with COMMITTED) must mark trace incomplete and fail read_file.
+        for flags in [TRACE_FLAG_IN_PROGRESS, TRACE_FLAG_IN_PROGRESS | TRACE_FLAG_COMMITTED] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&build_trace_header(0, 0, 1, 0, 1));
+            buf.extend_from_slice(&build_trace_slot(
+                TraceOpcode::Open as u8,
+                flags,
+                55,
+                1,
+                b"/proj/inflight.txt",
+            ));
+            let (hdr, events) = TraceRingReader::decode_bytes(&buf).unwrap();
+            assert!(hdr.is_incomplete(), "flags=0x{flags:x} should mark incomplete");
+            assert!(events.is_empty());
+
+            let p = dir.path().join(format!("inprog_{flags}.rwtr"));
+            fs::write(&p, &buf).unwrap();
+            let err = TraceRingReader::read_file(&p).unwrap_err();
+            assert!(err.to_string().contains("incomplete"), "{err}");
+        }
+
+        // 2. Uncommitted (flags = 0) and zero-opcode slots in linear files must mark incomplete and fail read_file.
+        for (tag, op, flags) in [
+            ("uncommitted", TraceOpcode::Open as u8, 0u8),
+            ("zero_opcode", 0u8, TRACE_FLAG_COMMITTED),
+        ] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&build_trace_header(0, 0, 1, 0, 1));
+            buf.extend_from_slice(&build_trace_slot(op, flags, 56, 1, b"/proj/x.txt"));
+            let (hdr, events) = TraceRingReader::decode_bytes(&buf).unwrap();
+            assert!(hdr.is_incomplete(), "{tag} must mark linear trace incomplete");
+            assert!(events.is_empty());
+
+            let p = dir.path().join(format!("{tag}.rwtr"));
+            fs::write(&p, &buf).unwrap();
+            assert!(TraceRingReader::read_file(&p).is_err());
+        }
+
+        // 3. Unknown opcode must be rejected by decode_bytes and read_file.
+        for bad_op in [9u8, 42u8, 255u8] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&build_trace_header(0, 0, 1, 0, 1));
+            buf.extend_from_slice(&build_trace_slot(
+                bad_op,
+                TRACE_FLAG_COMMITTED,
+                57,
+                1,
+                b"/proj/unknown_op.txt",
+            ));
+            let err = TraceRingReader::decode_bytes(&buf).unwrap_err();
+            assert!(err.to_string().contains("unknown trace slot opcode"), "{err}");
+
+            let p = dir.path().join(format!("bad_op_{bad_op}.rwtr"));
+            fs::write(&p, &buf).unwrap();
+            assert!(TraceRingReader::read_file(&p).is_err());
+        }
+
+        // 4. Oversized chunk lengths (> TRACE_RING_SLOT_PATH_CAP = 48) must be rejected instead of clamped.
+        for bad_len in [49u16, 65535u16] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&build_trace_header(0, 0, 1, 0, 1));
+            let mut slot = build_trace_slot(
+                TraceOpcode::Open as u8,
+                TRACE_FLAG_COMMITTED,
+                58,
+                1,
+                b"/proj/oversized.txt",
+            );
+            slot[2..4].copy_from_slice(&bad_len.to_le_bytes());
+            buf.extend_from_slice(&slot);
+            let err = TraceRingReader::decode_bytes(&buf).unwrap_err();
+            assert!(err.to_string().contains("oversized trace slot path_len"), "{err}");
+
+            let p = dir.path().join(format!("oversized_{bad_len}.rwtr"));
+            fs::write(&p, &buf).unwrap();
+            assert!(TraceRingReader::read_file(&p).is_err());
+        }
+
+        // 5. Unknown slot flag bits must be rejected.
+        let mut bad_flags_buf = Vec::new();
+        bad_flags_buf.extend_from_slice(&build_trace_header(0, 0, 1, 0, 1));
+        bad_flags_buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED | 0x80,
+            59,
+            1,
+            b"/proj/bad_flags.txt",
+        ));
+        let err_flags = TraceRingReader::decode_bytes(&bad_flags_buf).unwrap_err();
+        assert!(err_flags.to_string().contains("invalid trace slot flags"), "{err_flags}");
     }
 }

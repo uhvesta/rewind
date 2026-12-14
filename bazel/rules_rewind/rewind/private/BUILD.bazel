@@ -1,3 +1,5 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
@@ -5,3 +7,10 @@ exports_files([
     "py_runner.sh.tpl",
     "rules.bzl",
 ])
+
+sh_test(
+    name = "py_runner_manifest_test",
+    size = "small",
+    srcs = ["test_py_runner_manifest.sh"],
+    data = ["py_runner.sh.tpl"],
+)

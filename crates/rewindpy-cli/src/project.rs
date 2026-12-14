@@ -245,11 +245,15 @@ fn resolve_search_start(start_dir: &Path, target_hint: Option<&str>) -> PathBuf 
     }
     let fp = file_part(trimmed);
     let candidate_str = if Path::new(fp).exists() || start_dir.join(fp).exists() {
-        fp
+        fp.to_string()
     } else {
-        trimmed.split_whitespace().next().unwrap_or(fp)
+        let tokens = split_cli_tokens(trimmed);
+        let tok = extract_target_token(&tokens)
+            .or_else(|| tokens.first().map(String::as_str))
+            .unwrap_or(fp);
+        file_part(tok).to_string()
     };
-    let p = Path::new(candidate_str);
+    let p = Path::new(&candidate_str);
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -1354,61 +1358,119 @@ fn classify_module_name(module: &str) -> String {
     }
 }
 
-pub fn classify_target_kind(
-    runner_mode: RunnerMode,
-    tool_cfg: &RewindPyToolConfig,
-    project_root: &Path,
-    target: &str,
-) -> String {
-    match runner_mode {
-        RunnerMode::Pytest => return "pytest".to_string(),
-        RunnerMode::Unittest => return "unittest".into(),
-        RunnerMode::Script => return "script".to_string(),
-        RunnerMode::Auto => {}
-    }
+fn split_cli_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
 
-    if let Some(ref cfg_runner) = tool_cfg.runner {
-        if matches!(cfg_runner.as_str(), "pytest" | "script" | "unittest") {
-            return cfg_runner.clone();
-        }
-    }
-
-    let trimmed = target.trim();
-    let raw_tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    let tokens: &[&str] = if raw_tokens.len() >= 2
-        && is_python_launcher_token(raw_tokens[0])
-        && unquote_cli_token(raw_tokens[1]).starts_with("-m")
-    {
-        &raw_tokens[1..]
-    } else {
-        &raw_tokens[..]
-    };
-
-    if tokens.len() >= 2
-        && Path::new(unquote_cli_token(tokens[0]))
-            .file_name()
-            .and_then(|s| s.to_str())
-            == Some("manage.py")
-        && unquote_cli_token(tokens[1]) == "test"
-    {
-        return "unittest".to_string();
-    }
-
-    if let Some(first) = tokens.first().copied() {
-        let first = unquote_cli_token(first);
-        if first == "-m" {
-            return tokens
-                .get(1)
-                .map(|m| classify_module_name(m))
-                .unwrap_or_else(|| "script".to_string());
-        }
-        if let Some(module) = first.strip_prefix("-m") {
-            if !module.is_empty() {
-                return classify_module_name(module);
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+                in_token = true;
             }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                } else {
+                    current.push(c);
+                }
+                in_token = true;
+            }
+            None => {
+                if c.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if c == '\'' || c == '"' {
+                    quote = Some(c);
+                    in_token = true;
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                    in_token = true;
+                } else {
+                    current.push(c);
+                    in_token = true;
+                }
+            }
+            _ => unreachable!(),
         }
     }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
 
+fn flag_takes_separate_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-k" | "-m"
+            | "-c"
+            | "-o"
+            | "-W"
+            | "-p"
+            | "-n"
+            | "-t"
+            | "--rootdir"
+            | "--confcutdir"
+            | "--maxfail"
+            | "--tb"
+            | "--junitxml"
+            | "--junit-xml"
+            | "--capture"
+            | "--durations"
+            | "--basetemp"
+            | "--ignore"
+            | "--ignore-glob"
+            | "--deselect"
+            | "--pattern"
+            | "--start-directory"
+            | "--top-level-directory"
+    )
+}
+
+/// Return the primary positional target token from a Python target/argument slice, skipping
+/// option flags and their separate values.
+pub fn extract_target_token(tokens: &[String]) -> Option<&str> {
+    let mut skip_next = false;
+    for tok in tokens {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if trimmed == "--" {
+            continue;
+        }
+        if trimmed.starts_with('-') {
+            if !trimmed.contains('=') && flag_takes_separate_value(trimmed) {
+                skip_next = true;
+            }
+            continue;
+        }
+        return Some(trimmed);
+    }
+    None
+}
+
+fn classify_single_target_token(project_root: &Path, target: &str) -> String {
     let parts = split_nodeid_outside_brackets(target);
     let path_part = parts.first().copied().unwrap_or(target);
     let candidate = project_root.join(path_part);
@@ -1460,6 +1522,91 @@ pub fn classify_target_kind(
     } else {
         "script".to_string()
     }
+}
+
+/// Classify the Python runner mode (`"pytest"`, `"unittest"`, or `"script"`) from raw target CLI
+/// tokens BEFORE joining extra flags into a single command string.
+pub fn classify_target_kind_args(
+    runner_mode: RunnerMode,
+    tool_cfg: &RewindPyToolConfig,
+    project_root: &Path,
+    target_args: &[String],
+) -> String {
+    match runner_mode {
+        RunnerMode::Pytest => return "pytest".to_string(),
+        RunnerMode::Unittest => return "unittest".into(),
+        RunnerMode::Script => return "script".to_string(),
+        RunnerMode::Auto => {}
+    }
+
+    if let Some(ref cfg_runner) = tool_cfg.runner {
+        if matches!(cfg_runner.as_str(), "pytest" | "script" | "unittest") {
+            return cfg_runner.clone();
+        }
+    }
+
+    let tokens: &[String] = if target_args.len() >= 2
+        && is_python_launcher_token(&target_args[0])
+        && unquote_cli_token(&target_args[1]).starts_with("-m")
+    {
+        &target_args[1..]
+    } else {
+        target_args
+    };
+
+    if tokens.len() >= 2
+        && Path::new(unquote_cli_token(&tokens[0]))
+            .file_name()
+            .and_then(|s| s.to_str())
+            == Some("manage.py")
+        && unquote_cli_token(&tokens[1]) == "test"
+    {
+        return "unittest".to_string();
+    }
+
+    if let Some(first) = tokens.first().map(|s| unquote_cli_token(s)) {
+        if first == "-m" {
+            return tokens
+                .get(1)
+                .map(|m| classify_module_name(m))
+                .unwrap_or_else(|| "script".to_string());
+        }
+        if let Some(module) = first.strip_prefix("-m") {
+            if !module.is_empty() {
+                return classify_module_name(module);
+            }
+        }
+    }
+
+    let primary = extract_target_token(tokens)
+        .or_else(|| tokens.first().map(String::as_str))
+        .unwrap_or("");
+    classify_single_target_token(project_root, primary)
+}
+
+pub fn classify_target_kind(
+    runner_mode: RunnerMode,
+    tool_cfg: &RewindPyToolConfig,
+    project_root: &Path,
+    target: &str,
+) -> String {
+    let trimmed = target.trim();
+    if !trimmed.is_empty() {
+        let direct_part = split_nodeid_outside_brackets(trimmed)
+            .into_iter()
+            .next()
+            .unwrap_or(trimmed);
+        if project_root.join(direct_part).exists() {
+            return classify_target_kind_args(
+                runner_mode,
+                tool_cfg,
+                project_root,
+                &[trimmed.to_string()],
+            );
+        }
+    }
+    let tokens = split_cli_tokens(trimmed);
+    classify_target_kind_args(runner_mode, tool_cfg, project_root, &tokens)
 }
 
 #[cfg(test)]
@@ -1936,6 +2083,67 @@ where = ["extra_src"]
         assert_eq!(proj.venv_dir.as_deref(), Some(venv.as_path()));
         assert_eq!(proj.python_version, "3.13.18");
         assert!(proj.has_rewindpy);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classify_target_kind_and_args_extracts_target_token_before_joining_flags() {
+        let root = make_temp_dir("classify-extra-flags");
+        fs::write(root.join("example_test.py"), "def test_smoke():\n    assert True\n").unwrap();
+        fs::write(root.join("script.py"), "print('hi')\n").unwrap();
+        let cfg = RewindPyToolConfig::default();
+
+        assert_eq!(
+            extract_target_token(&["example_test.py".to_string(), "-q".to_string()]).as_deref(),
+            Some("example_test.py")
+        );
+        assert_eq!(
+            extract_target_token(&[
+                "-q".to_string(),
+                "-k".to_string(),
+                "test_smoke".to_string(),
+                "example_test.py".to_string()
+            ])
+            .as_deref(),
+            Some("example_test.py")
+        );
+
+        assert_eq!(
+            classify_target_kind(RunnerMode::Auto, &cfg, &root, "example_test.py -q"),
+            "pytest"
+        );
+        assert_eq!(
+            classify_target_kind(RunnerMode::Auto, &cfg, &root, "-q example_test.py"),
+            "pytest"
+        );
+        assert_eq!(
+            classify_target_kind_args(
+                RunnerMode::Auto,
+                &cfg,
+                &root,
+                &["example_test.py".to_string(), "-q".to_string()]
+            ),
+            "pytest"
+        );
+        assert_eq!(
+            classify_target_kind_args(
+                RunnerMode::Auto,
+                &cfg,
+                &root,
+                &["-q".to_string(), "example_test.py".to_string(), "-k".to_string(), "smoke".to_string()]
+            ),
+            "pytest"
+        );
+        assert_eq!(
+            classify_target_kind_args(
+                RunnerMode::Auto,
+                &cfg,
+                &root,
+                &["-q".to_string(), "script.py".to_string()]
+            ),
+            "script"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

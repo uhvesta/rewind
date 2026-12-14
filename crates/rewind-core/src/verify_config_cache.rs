@@ -385,44 +385,20 @@ pub fn parse_config_cache_report_json(
     let entries = collect_diagnostic_entries(&root);
 
     for entry in entries {
-        let has_problem = entry
-            .get("problem")
-            .is_some_and(|v| !v.is_null() && !flatten_message_value(v).is_empty());
-        let has_error = entry
+        let problem_msg = non_empty_message_field(entry, "problem");
+        let explicit_msg = non_empty_message_field(entry, "message")
+            .or_else(|| non_empty_message_field(entry, "description"));
+        let error_msg = entry
             .get("error")
-            .is_some_and(|v| !v.is_null() && !extract_error_message(v).is_empty());
-        let has_explicit_message = entry
-            .get("message")
-            .is_some_and(|v| !v.is_null() && !flatten_message_value(v).is_empty())
-            || entry
-                .get("description")
-                .is_some_and(|v| !v.is_null() && !flatten_message_value(v).is_empty());
-        let flagged_problem = entry
-            .get("isProblem")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .filter(|v| !v.is_null())
+            .map(extract_error_message)
+            .filter(|s| !s.trim().is_empty());
 
-        if !has_problem && !has_error && !has_explicit_message && !flagged_problem {
+        let Some(message) = problem_msg.or(explicit_msg).or(error_msg) else {
             continue;
-        }
-
-        let location = extract_location_from_diagnostic(entry);
-
-        let message = if has_problem {
-            flatten_message_value(&entry["problem"])
-        } else if has_explicit_message {
-            entry
-                .get("message")
-                .or_else(|| entry.get("description"))
-                .map(flatten_message_value)
-                .unwrap_or_default()
-        } else {
-            extract_error_message(&entry["error"])
         };
 
-        if message.is_empty() {
-            continue;
-        }
+        let location = extract_location_from_diagnostic(entry);
 
         let (kind, mut input_name) = classify_problem_text(&message);
         if input_name.is_none() {
@@ -1640,6 +1616,14 @@ fn parse_task_outcomes(stdout: &str, stderr: &str) -> (Option<usize>, Option<usi
     }
 }
 
+fn non_empty_message_field(entry: &Value, key: &str) -> Option<String> {
+    entry
+        .get(key)
+        .filter(|v| !v.is_null())
+        .map(flatten_message_value)
+        .filter(|s| !s.trim().is_empty())
+}
+
 fn flatten_message_value(val: &Value) -> String {
     match val {
         Value::String(s) => s.trim().to_string(),
@@ -1652,7 +1636,7 @@ fn flatten_message_value(val: &Value) -> String {
         }
         Value::Object(obj) => {
             if let Some(text) = obj.get("text").and_then(Value::as_str) {
-                text.to_string()
+                text.trim().to_string()
             } else if let Some(name) = obj.get("name").and_then(Value::as_str) {
                 format_quoted_token(name)
             } else if let Some(ty) = obj.get("type").and_then(Value::as_str) {
@@ -2938,6 +2922,88 @@ mod tests {
             contradictory_with_problem.summary.contains("contradictory"),
             "{}",
             contradictory_with_problem.summary
+        );
+    }
+
+    #[test]
+    fn m_stat_09_null_or_empty_message_falls_back_to_description_and_error() {
+        let json = r#"{
+          "diagnostics": [
+            {
+              "trace": [{ "kind": "Task", "path": ":app:bad" }],
+              "message": null,
+              "description": "invocation of 'Task.project' at execution time is unsupported."
+            },
+            {
+              "trace": [{ "kind": "BuildLogic", "location": "build.gradle.kts" }],
+              "message": "",
+              "description": [
+                { "text": "read environment variable " },
+                { "name": "CI_KEY" }
+              ]
+            },
+            {
+              "trace": [{ "kind": "BuildLogic", "location": "settings.gradle.kts" }],
+              "message": "   \t\n  ",
+              "description": "read system property 'custom.prop'"
+            },
+            {
+              "trace": [{ "kind": "Task", "path": ":app:objEmpty" }],
+              "message": { "text": "   " },
+              "description": "registration of listener on 'Gradle.buildFinished' is unsupported."
+            },
+            {
+              "trace": [{ "kind": "Task", "path": ":app:errFallback" }],
+              "message": null,
+              "description": "   ",
+              "error": { "summary": "cannot serialize object of type 'org.gradle.api.Project'" }
+            },
+            {
+              "trace": [{ "kind": "Task", "path": ":app:explicitWins" }],
+              "message": "explicit message wins over description",
+              "description": "should not override non-empty message"
+            }
+          ]
+        }"#;
+
+        let findings = parse_config_cache_report_json(json, "report-json").expect("parse JSON");
+        assert_eq!(findings.len(), 6, "{findings:?}");
+
+        assert_eq!(findings[0].location.as_deref(), Some(":app:bad"));
+        assert_eq!(findings[0].kind, ConfigCacheFindingKind::TaskProjectAccess);
+        assert_eq!(
+            findings[0].message,
+            "invocation of 'Task.project' at execution time is unsupported."
+        );
+
+        assert_eq!(findings[1].location.as_deref(), Some("build.gradle.kts"));
+        assert_eq!(findings[1].kind, ConfigCacheFindingKind::UndeclaredEnvVar);
+        assert_eq!(findings[1].input_name.as_deref(), Some("CI_KEY"));
+        assert_eq!(
+            findings[1].message,
+            "read environment variable 'CI_KEY'"
+        );
+
+        assert_eq!(findings[2].location.as_deref(), Some("settings.gradle.kts"));
+        assert_eq!(
+            findings[2].kind,
+            ConfigCacheFindingKind::UndeclaredSystemProperty
+        );
+        assert_eq!(findings[2].input_name.as_deref(), Some("custom.prop"));
+
+        assert_eq!(findings[3].location.as_deref(), Some(":app:objEmpty"));
+        assert_eq!(
+            findings[3].kind,
+            ConfigCacheFindingKind::BuildListenerUnsupported
+        );
+
+        assert_eq!(findings[4].location.as_deref(), Some(":app:errFallback"));
+        assert_eq!(findings[4].kind, ConfigCacheFindingKind::UnserializableObject);
+
+        assert_eq!(findings[5].location.as_deref(), Some(":app:explicitWins"));
+        assert_eq!(
+            findings[5].message,
+            "explicit message wins over description"
         );
     }
 }

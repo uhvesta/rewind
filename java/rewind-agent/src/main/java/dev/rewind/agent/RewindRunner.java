@@ -658,8 +658,11 @@ public final class RewindRunner {
         String requestId = strVal(req.get("requestId"));
         Properties savedProps = new Properties();
         savedProps.putAll(System.getProperties());
-        TimeZone savedTz = TimeZone.getDefault();
+        TimeZone rawSavedTz = TimeZone.getDefault();
+        TimeZone savedTz = rawSavedTz != null ? (TimeZone) rawSavedTz.clone() : null;
         Locale savedLocale = Locale.getDefault();
+        Locale savedFormatLocale = Locale.getDefault(Locale.Category.FORMAT);
+        Locale savedDisplayLocale = Locale.getDefault(Locale.Category.DISPLAY);
         ClassLoader savedTccl = Thread.currentThread().getContextClassLoader();
         WarmGlobals savedGlobals = WarmGlobals.capture();
         String finalizationError = null;
@@ -1152,8 +1155,10 @@ public final class RewindRunner {
                 }
             }
             Thread.currentThread().setContextClassLoader(savedTccl);
-            TimeZone.setDefault(savedTz);
+            TimeZone.setDefault(savedTz != null ? (TimeZone) savedTz.clone() : null);
             Locale.setDefault(savedLocale);
+            Locale.setDefault(Locale.Category.FORMAT, savedFormatLocale);
+            Locale.setDefault(Locale.Category.DISPLAY, savedDisplayLocale);
             savedGlobals.restorePropertiesObject();
             Properties curProps = System.getProperties();
             curProps.clear();

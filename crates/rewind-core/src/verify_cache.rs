@@ -830,7 +830,10 @@ pub(crate) fn collect_output_paths(
 
 impl OutputComparisonSummary {
     fn relocation_counts(&self) -> (usize, usize) {
-        let different = self.diffs.iter().filter(|d| !d.identical);
+        let different = self
+            .diffs
+            .iter()
+            .filter(|d| !d.identical && d.status != "missing_in_both");
         let timestamps = different
             .clone()
             .filter(|d| {
@@ -1437,7 +1440,11 @@ where
         cfg.max_diff_entries,
     )?;
     let (mismatched, timestamps) = cmp.relocation_counts();
-    let compared_outputs = cmp.diffs.len();
+    let compared_outputs = cmp
+        .diffs
+        .iter()
+        .filter(|d| d.status != "missing_in_both")
+        .count();
     let identical_outputs = cmp.diffs.iter().filter(|d| d.identical).count();
     let differing: Vec<OutputArtifactDiff> =
         cmp.diffs.into_iter().filter(|d| !d.identical).collect();
@@ -1446,12 +1453,21 @@ where
             .as_ref()
             .is_some_and(|r| r.kind == ArtifactDiffKind::TimestampOnly)
     };
+    let is_missing_in_both = |d: &OutputArtifactDiff| d.status == "missing_in_both";
     // Outputs absent on one side, or embedding a workspace path, are relocation failures.
+    // Outputs missing in both workspaces indicate an unproduced --output-path (inconclusive).
     let relocation_breaking: Vec<&str> = differing
         .iter()
         .filter(|d| {
-            d.report.is_none() || d.categories.contains(&DiffCategory::EmbeddedAbsolutePath)
+            !is_missing_in_both(d)
+                && (d.report.is_none()
+                    || d.categories.contains(&DiffCategory::EmbeddedAbsolutePath))
         })
+        .map(|d| d.relative_path.as_str())
+        .collect();
+    let missing_in_both_outputs: Vec<&str> = differing
+        .iter()
+        .filter(|d| is_missing_in_both(d))
         .map(|d| d.relative_path.as_str())
         .collect();
     let non_reproducible_outputs: Vec<String> = differing
@@ -1564,13 +1580,6 @@ where
             Some(reason.clone()),
             format!("Build-cache relocatability INCONCLUSIVE: {reason}; nothing was restored from cache ({checked})."),
         )
-    } else if compared_outputs == 0 {
-        let reason = "FROM-CACHE hits were observed but no build outputs were discovered to compare (pass --output-path)".to_string();
-        (
-            CacheRelocationVerdict::Inconclusive,
-            Some(reason.clone()),
-            format!("Build-cache relocatability INCONCLUSIVE: {reason}."),
-        )
     } else if !relocation_breaking.is_empty() {
         let reason = format!(
             "{} output(s) restored from cache are missing or embed an absolute workspace path: {}",
@@ -1592,6 +1601,23 @@ where
             CacheRelocationVerdict::NotReproducible,
             Some(reason.clone()),
             format!("Build-cache key relocated, but outputs are NOT reproducible: {reason} ({checked})."),
+        )
+    } else if !missing_in_both_outputs.is_empty() {
+        let reason = format!(
+            "explicit --output-path output(s) were not produced in either dirB or dirB_clean: {}",
+            missing_in_both_outputs.join(", ")
+        );
+        (
+            CacheRelocationVerdict::Inconclusive,
+            Some(reason.clone()),
+            format!("Build-cache relocatability INCONCLUSIVE: {reason} ({checked})."),
+        )
+    } else if compared_outputs == 0 {
+        let reason = "FROM-CACHE hits were observed but no build outputs were discovered to compare (pass --output-path)".to_string();
+        (
+            CacheRelocationVerdict::Inconclusive,
+            Some(reason.clone()),
+            format!("Build-cache relocatability INCONCLUSIVE: {reason}."),
         )
     } else {
         let ts_note = if timestamps > 0 {
@@ -3271,5 +3297,69 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
             .verdict_reason
             .as_deref()
             .is_some_and(|r| r.contains("no FROM-CACHE hit")));
+    }
+
+    #[test]
+    fn m_stat_05_missing_in_both_explicit_output_path_yields_inconclusive() {
+        // 1. Single explicit --output-path missing in both dirB and dirB_clean -> Inconclusive.
+        let report_only_missing = run_mock_verify_cache(
+            vec!["build/libs/nonexistent.jar".to_string()],
+            true,
+            true,
+            |_, _| Ok(()),
+        );
+        assert!(!report_only_missing.relocatable);
+        assert_eq!(
+            report_only_missing.verdict,
+            CacheRelocationVerdict::Inconclusive
+        );
+        assert_eq!(report_only_missing.compared_outputs, 0);
+        assert_eq!(report_only_missing.diffs.len(), 1);
+        assert_eq!(report_only_missing.diffs[0].status, "missing_in_both");
+        assert!(report_only_missing.summary.contains("INCONCLUSIVE"));
+        assert!(report_only_missing
+            .verdict_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("build/libs/nonexistent.jar")));
+
+        // 2. One identical explicit output + one missing_in_both explicit output -> Inconclusive (not Relocatable).
+        let report_mixed = run_mock_verify_cache(
+            vec![
+                "build/libs/ok.txt".to_string(),
+                "build/libs/missing.jar".to_string(),
+            ],
+            true,
+            true,
+            |_, dir| write_out(dir, "build/libs/ok.txt", b"identical\n"),
+        );
+        assert!(!report_mixed.relocatable);
+        assert_eq!(report_mixed.verdict, CacheRelocationVerdict::Inconclusive);
+        assert_eq!(report_mixed.compared_outputs, 1);
+        assert_eq!(report_mixed.identical_outputs, 1);
+        assert_eq!(report_mixed.diffs.len(), 1);
+        assert_eq!(report_mixed.diffs[0].relative_path, "build/libs/missing.jar");
+        assert_eq!(report_mixed.diffs[0].status, "missing_in_both");
+
+        // 3. One missing_in_first (real relocation failure) + one missing_in_both -> NotRelocatable wins.
+        let report_real_break = run_mock_verify_cache(
+            vec![
+                "build/libs/one_sided.txt".to_string(),
+                "build/libs/missing_both.jar".to_string(),
+            ],
+            true,
+            true,
+            |run, dir| {
+                if run != 2 {
+                    write_out(dir, "build/libs/one_sided.txt", b"only-clean\n")?;
+                }
+                Ok(())
+            },
+        );
+        assert!(!report_real_break.relocatable);
+        assert_eq!(
+            report_real_break.verdict,
+            CacheRelocationVerdict::NotRelocatable
+        );
+        assert_eq!(report_real_break.compared_outputs, 1);
     }
 }

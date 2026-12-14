@@ -561,16 +561,11 @@ impl ConstantPool {
         }
     }
 
-    fn resolve_canonical(&self, index: u16, bootstrap_methods: Option<&[String]>) -> Result<String> {
-        self.resolve_canonical_depth(index, bootstrap_methods, 0)
+    fn resolve_canonical(&self, index: u16) -> Result<String> {
+        self.resolve_canonical_depth(index, 0)
     }
 
-    fn resolve_canonical_depth(
-        &self,
-        index: u16,
-        bootstrap_methods: Option<&[String]>,
-        depth: usize,
-    ) -> Result<String> {
+    fn resolve_canonical_depth(&self, index: u16, depth: usize) -> Result<String> {
         if depth > MAX_CP_RESOLVE_DEPTH {
             bail!("constant pool resolution exceeded max depth at #{index}");
         }
@@ -611,23 +606,17 @@ impl ConstantPool {
                 Ok(format!("NameAndType:{name}:{desc}"))
             }
             CpEntry::MethodHandle(kind, ref_idx) => {
-                let target =
-                    self.resolve_canonical_depth(*ref_idx, bootstrap_methods, depth + 1)?;
+                let target = self.resolve_canonical_depth(*ref_idx, depth + 1)?;
                 Ok(format!("MethodHandle:{kind}:{target}"))
             }
             CpEntry::MethodType(desc_idx) => {
                 let desc = self.resolve_utf8_hash_token(*desc_idx)?;
                 Ok(format!("MethodType:{desc}"))
             }
-            CpEntry::Dynamic(bsm_idx, nat_idx) => {
-                let (name, desc) = self.resolve_name_and_type_hash_tokens(*nat_idx)?;
-                let bsm_tag = format_bsm_tag(*bsm_idx, bootstrap_methods)?;
-                Ok(format!("Dynamic:{bsm_tag}:{name}:{desc}"))
-            }
-            CpEntry::InvokeDynamic(bsm_idx, nat_idx) => {
-                let (name, desc) = self.resolve_name_and_type_hash_tokens(*nat_idx)?;
-                let bsm_tag = format_bsm_tag(*bsm_idx, bootstrap_methods)?;
-                Ok(format!("InvokeDynamic:{bsm_tag}:{name}:{desc}"))
+            CpEntry::Dynamic(bsm_idx, _) | CpEntry::InvokeDynamic(bsm_idx, _) => {
+                bail!(
+                    "bootstrap method index #{bsm_idx} referenced without BootstrapMethods context"
+                )
             }
             CpEntry::Module(name_idx) => {
                 let name = self.resolve_utf8_hash_token(*name_idx)?;
@@ -639,19 +628,6 @@ impl ConstantPool {
             }
         }
     }
-}
-
-fn format_bsm_tag(bsm_idx: u16, bootstrap_methods: Option<&[String]>) -> Result<String> {
-    let Some(bsms) = bootstrap_methods else {
-        bail!("bootstrap method index #{bsm_idx} referenced without BootstrapMethods context");
-    };
-    let Some(resolved) = bsms.get(bsm_idx as usize) else {
-        bail!(
-            "bootstrap method index #{bsm_idx} out of bounds (count={})",
-            bsms.len()
-        );
-    };
-    Ok(format!("[{resolved}]"))
 }
 
 // ---------------------------------------------------------------------------
@@ -786,7 +762,7 @@ fn parse_element_value(
     match tag {
         'B' | 'C' | 'D' | 'F' | 'I' | 'J' | 'S' | 'Z' | 's' => {
             let idx = cursor.read_u16()?;
-            let resolved = cp.resolve_canonical(idx, None)?;
+            let resolved = cp.resolve_canonical(idx)?;
             Ok(format!("{tag}:{resolved}"))
         }
         'e' => {
@@ -1553,7 +1529,7 @@ fn parse_code_instructions(code: &[u8]) -> Result<(Vec<DecodedInsn>, Vec<Option<
 fn canonicalize_code(
     raw: &RawCodeAttr,
     cp: &ConstantPool,
-    bootstrap_methods: &[String],
+    cp_resolver: &mut CanonicalCpResolver<'_>,
 ) -> Result<String> {
     let (insns, bci_to_idx) = parse_code_instructions(&raw.code)?;
 
@@ -1569,16 +1545,16 @@ fn canonicalize_code(
             DecodedInsnKind::OneByte(b) => hasher.update([*b]),
             DecodedInsnKind::TwoBytes(bs) => hasher.update(bs),
             DecodedInsnKind::CpIndex(idx) => {
-                let resolved = cp.resolve_canonical(*idx, Some(bootstrap_methods))?;
+                let (resolved, _) = cp_resolver.resolve_cp(*idx, 0)?;
                 feed_str(&mut hasher, &resolved);
             }
             DecodedInsnKind::CpInvokeTail(idx, tail) => {
-                let resolved = cp.resolve_canonical(*idx, Some(bootstrap_methods))?;
+                let (resolved, _) = cp_resolver.resolve_cp(*idx, 0)?;
                 feed_str(&mut hasher, &resolved);
                 hasher.update(tail);
             }
             DecodedInsnKind::MultiANewArray(idx, dims) => {
-                let resolved = cp.resolve_canonical(*idx, Some(bootstrap_methods))?;
+                let (resolved, _) = cp_resolver.resolve_cp(*idx, 0)?;
                 feed_str(&mut hasher, &resolved);
                 hasher.update([*dims]);
             }
@@ -1903,20 +1879,24 @@ fn parse_class_attributes(
     Ok(attrs)
 }
 
-struct BootstrapMethodResolver<'a> {
+struct CanonicalCpResolver<'a> {
     cp: &'a ConstantPool,
     raw_bsms: &'a [RawBootstrapMethod],
-    memo: Vec<Option<(String, usize)>>,
+    bsm_memo: Vec<Option<(String, usize)>>,
+    dynamic_ids: Vec<Option<usize>>,
+    next_dynamic_id: usize,
     visiting_bsm: Vec<bool>,
     visiting_cp: Vec<bool>,
 }
 
-impl<'a> BootstrapMethodResolver<'a> {
+impl<'a> CanonicalCpResolver<'a> {
     fn new(cp: &'a ConstantPool, raw_bsms: &'a [RawBootstrapMethod]) -> Self {
         Self {
             cp,
             raw_bsms,
-            memo: vec![None; raw_bsms.len()],
+            bsm_memo: vec![None; raw_bsms.len()],
+            dynamic_ids: vec![None; cp.entries.len()],
+            next_dynamic_id: 0,
             visiting_bsm: vec![false; raw_bsms.len()],
             visiting_cp: vec![false; cp.entries.len()],
         }
@@ -1929,7 +1909,7 @@ impl<'a> BootstrapMethodResolver<'a> {
                 self.raw_bsms.len()
             );
         };
-        if let Some((cached, sub_depth)) = &self.memo[bsm_idx] {
+        if let Some((cached, sub_depth)) = &self.bsm_memo[bsm_idx] {
             if depth + *sub_depth > MAX_CP_RESOLVE_DEPTH {
                 bail!("bootstrap method resolution exceeded max depth at #{bsm_idx}");
             }
@@ -1957,7 +1937,7 @@ impl<'a> BootstrapMethodResolver<'a> {
         self.visiting_bsm[bsm_idx] = false;
 
         let (resolved, sub_depth) = result?;
-        self.memo[bsm_idx] = Some((resolved.clone(), sub_depth));
+        self.bsm_memo[bsm_idx] = Some((resolved.clone(), sub_depth));
         Ok((resolved, sub_depth))
     }
 
@@ -1974,9 +1954,22 @@ impl<'a> BootstrapMethodResolver<'a> {
         let result = match self.cp.get(cp_idx)? {
             CpEntry::Dynamic(bsm_idx, nat_idx) => {
                 let (name, desc) = self.cp.resolve_name_and_type_hash_tokens(*nat_idx)?;
+                // Assign a class-wide canonical first-use identity per CONSTANT_Dynamic CP slot
+                // so distinct entries with identical bootstrap specs are never conflated (JVMS 5.4.3.6).
+                let dyn_id = if let Some(id) = self.dynamic_ids[cp_usize] {
+                    id
+                } else {
+                    let id = self.next_dynamic_id;
+                    self.next_dynamic_id += 1;
+                    self.dynamic_ids[cp_usize] = Some(id);
+                    id
+                };
                 let (resolved_bsm, bsm_depth) =
                     self.resolve_bsm(usize::from(*bsm_idx), depth + 1)?;
-                Ok((format!("Dynamic:[{resolved_bsm}]:{name}:{desc}"), 1 + bsm_depth))
+                Ok((
+                    format!("Dynamic#{dyn_id}:[{resolved_bsm}]:{name}:{desc}"),
+                    1 + bsm_depth,
+                ))
             }
             CpEntry::InvokeDynamic(bsm_idx, nat_idx) => {
                 let (name, desc) = self.cp.resolve_name_and_type_hash_tokens(*nat_idx)?;
@@ -1991,23 +1984,19 @@ impl<'a> BootstrapMethodResolver<'a> {
                 let (target, t_depth) = self.resolve_cp(*ref_idx, depth + 1)?;
                 Ok((format!("MethodHandle:{kind}:{target}"), 1 + t_depth))
             }
-            _ => Ok((self.cp.resolve_canonical_depth(cp_idx, None, depth)?, 0)),
+            _ => Ok((self.cp.resolve_canonical_depth(cp_idx, depth)?, 0)),
         };
         self.visiting_cp[cp_usize] = false;
         result
     }
 }
 
-fn resolve_bootstrap_methods(
-    raw_bsms: &[RawBootstrapMethod],
-    cp: &ConstantPool,
-) -> Result<Vec<String>> {
-    let mut resolver = BootstrapMethodResolver::new(cp, raw_bsms);
-    let mut resolved = Vec::with_capacity(raw_bsms.len());
+fn validate_bootstrap_methods(raw_bsms: &[RawBootstrapMethod], cp: &ConstantPool) -> Result<()> {
+    let mut resolver = CanonicalCpResolver::new(cp, raw_bsms);
     for idx in 0..raw_bsms.len() {
-        resolved.push(resolver.resolve_bsm(idx, 0)?.0);
+        resolver.resolve_bsm(idx, 0)?;
     }
-    Ok(resolved)
+    Ok(())
 }
 
 fn parse_method_parameters_attr(
@@ -2115,7 +2104,7 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
                         bail!("invalid ConstantValue attribute length {}", payload.len());
                     }
                     let idx = u16::from_be_bytes([payload[0], payload[1]]);
-                    constant_value = Some(cp.resolve_canonical(idx, None)?);
+                    constant_value = Some(cp.resolve_canonical(idx)?);
                 }
                 "RuntimeVisibleAnnotations" => {
                     parse_annotations_attr(payload, &cp, &mut visible_annotations, None)?;
@@ -2275,7 +2264,7 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
     }
 
     let class_attrs = parse_class_attributes(&mut cursor, &cp)?;
-    let bootstrap_methods = resolve_bootstrap_methods(&class_attrs.raw_bootstrap_methods, &cp)?;
+    validate_bootstrap_methods(&class_attrs.raw_bootstrap_methods, &cp)?;
 
     raw_methods.sort_by(|a, b| {
         a.name
@@ -2285,10 +2274,11 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
             .then_with(|| a.hash_descriptor.cmp(&b.hash_descriptor))
     });
 
+    let mut cp_resolver = CanonicalCpResolver::new(&cp, &class_attrs.raw_bootstrap_methods);
     let mut method_code_hashes = Vec::with_capacity(raw_methods.len());
     for rm in &raw_methods {
         let canonical_code_sha256 = match rm.raw_code {
-            Some(ref raw) => Some(canonicalize_code(raw, &cp, &bootstrap_methods)?),
+            Some(ref raw) => Some(canonicalize_code(raw, &cp, &mut cp_resolver)?),
             None => None,
         };
         method_code_hashes.push(canonical_code_sha256);
@@ -2872,6 +2862,708 @@ fn lowercase_first_ascii(s: &str) -> String {
     }
 }
 
+#[derive(Debug, Default)]
+struct GradleProjectLayout {
+    /// Maps relative `projectDir` components (e.g. `["modules", "api"]`, or `[]` for root)
+    /// to Gradle project path segments (e.g. `["api"]`, or `[]` for root).
+    dir_to_project: BTreeMap<Vec<String>, Vec<String>>,
+    /// Maps Gradle project path segments (e.g. `["api"]`) to relative `projectDir` components.
+    project_to_dir: BTreeMap<Vec<String>, Vec<String>>,
+    /// Known nested/included build project directories (e.g. `["buildSrc"]` or `["build-logic"]`)
+    /// mapped to their Gradle task path prefixes (e.g. `["buildSrc"]`).
+    nested_dir_to_project: BTreeMap<Vec<String>, Vec<String>>,
+    nested_project_to_dir: BTreeMap<Vec<String>, Vec<String>>,
+    from_runtime: bool,
+    has_settings_file: bool,
+}
+
+#[derive(Debug, Default)]
+struct EffectiveClassDirs {
+    dirs: Vec<PathBuf>,
+    unattributed_inc_dirs: Vec<PathBuf>,
+}
+
+fn escape_groovy_single_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn build_ic_project_dirs_init_script(root_out: &Path, nested_out: &Path) -> String {
+    let root_esc = escape_groovy_single_quoted(&root_out.to_string_lossy());
+    let nested_esc = escape_groovy_single_quoted(&nested_out.to_string_lossy());
+    format!(
+        "gradle.settingsEvaluated {{ settings ->\n\
+         \x20   def isRoot = (gradle.parent == null)\n\
+         \x20   def target = new File(isRoot ? '{root_esc}' : '{nested_esc}')\n\
+         \x20   target.parentFile.mkdirs()\n\
+         \x20   def lines = new ArrayList<String>()\n\
+         \x20   def buildPrefix = isRoot ? '' : (':' + settings.rootProject.name)\n\
+         \x20   def visit\n\
+         \x20   visit = {{ desc ->\n\
+         \x20       def projPath = isRoot ? desc.path : (desc.path == ':' ? buildPrefix : buildPrefix + desc.path)\n\
+         \x20       lines.add(projPath + '\\t' + desc.projectDir.canonicalPath)\n\
+         \x20       for (child in desc.children) {{\n\
+         \x20           visit(child)\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   visit(settings.rootProject)\n\
+         \x20   def payload = lines.join('\\n') + '\\n'\n\
+         \x20   if (isRoot) {{\n\
+         \x20       target.setText(payload, 'UTF-8')\n\
+         \x20   }} else {{\n\
+         \x20       target.append(payload, 'UTF-8')\n\
+         \x20   }}\n\
+         }}\n"
+    )
+}
+
+fn parse_gradle_project_path_parts(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed == ":" {
+        return Some(Vec::new());
+    }
+    let body = trimmed.strip_prefix(':').unwrap_or(trimmed);
+    if body.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = body.split(':').map(ToString::to_string).collect();
+    if parts.iter().any(|s| s.is_empty()) {
+        None
+    } else {
+        Some(parts)
+    }
+}
+
+fn path_to_normal_parts(rel: &Path) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(os) => parts.push(os.to_string_lossy().into_owned()),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(parts)
+}
+
+fn normalize_rel_dir_parts(raw: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    for seg in raw.trim().split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other.to_string()),
+        }
+    }
+    Some(parts)
+}
+
+fn parse_runtime_project_dirs_files(
+    clean_root: &Path,
+    root_file: &Path,
+    nested_file: &Path,
+) -> Option<GradleProjectLayout> {
+    let content = fs::read_to_string(root_file).ok()?;
+    let canon_root = fs::canonicalize(clean_root).unwrap_or_else(|_| lexical_absolute(clean_root));
+    let mut layout = GradleProjectLayout {
+        from_runtime: true,
+        has_settings_file: clean_root.join("settings.gradle").is_file()
+            || clean_root.join("settings.gradle.kts").is_file(),
+        ..Default::default()
+    };
+
+    let parse_lines = |layout: &mut GradleProjectLayout, txt: &str, nested: bool| {
+        for line in txt.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            let Some((proj_path, raw_dir)) = line.split_once('\t') else {
+                continue;
+            };
+            let Some(proj_parts) = parse_gradle_project_path_parts(proj_path) else {
+                continue;
+            };
+            let abs_dir = Path::new(raw_dir);
+            let norm_dir =
+                fs::canonicalize(abs_dir).unwrap_or_else(|_| lexical_absolute(abs_dir));
+            let Ok(rel) = norm_dir.strip_prefix(&canon_root) else {
+                continue;
+            };
+            let Some(dir_parts) = path_to_normal_parts(rel) else {
+                continue;
+            };
+            if nested {
+                layout
+                    .nested_dir_to_project
+                    .insert(dir_parts.clone(), proj_parts.clone());
+                layout.nested_project_to_dir.insert(proj_parts, dir_parts);
+            } else {
+                layout
+                    .dir_to_project
+                    .insert(dir_parts.clone(), proj_parts.clone());
+                layout.project_to_dir.insert(proj_parts, dir_parts);
+            }
+        }
+    };
+
+    parse_lines(&mut layout, &content, false);
+    if layout.project_to_dir.is_empty() {
+        return None;
+    }
+    if let Ok(nested_txt) = fs::read_to_string(nested_file) {
+        parse_lines(&mut layout, &nested_txt, true);
+    }
+    Some(layout)
+}
+
+fn strip_gradle_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let quote = bytes[i];
+            let triple =
+                i + 2 < bytes.len() && bytes[i + 1] == quote && bytes[i + 2] == quote;
+            if triple {
+                out.push_str(&src[i..i + 3]);
+                i += 3;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        let ch_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+                        out.push_str(&src[i..i + 1 + ch_len]);
+                        i += 1 + ch_len;
+                    } else if i + 2 < bytes.len()
+                        && bytes[i] == quote
+                        && bytes[i + 1] == quote
+                        && bytes[i + 2] == quote
+                    {
+                        out.push_str(&src[i..i + 3]);
+                        i += 3;
+                        break;
+                    } else {
+                        let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+                        out.push_str(&src[i..i + ch_len]);
+                        i += ch_len;
+                    }
+                }
+            } else {
+                out.push(quote as char);
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        let ch_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+                        out.push_str(&src[i..i + 1 + ch_len]);
+                        i += 1 + ch_len;
+                    } else if bytes[i] == quote {
+                        out.push(quote as char);
+                        i += 1;
+                        break;
+                    } else {
+                        let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+                        out.push_str(&src[i..i + ch_len]);
+                        i += ch_len;
+                    }
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&src[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn skip_horiz_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\r') {
+        i += 1;
+    }
+    i
+}
+
+fn parse_quoted_literal_at(src: &str, pos: usize) -> Option<(String, usize)> {
+    let bytes = src.as_bytes();
+    let quote = *bytes.get(pos)?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = pos + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            match next {
+                b'n' => out.push('\n'),
+                b't' => out.push('\t'),
+                b'r' => out.push('\r'),
+                b'\\' | b'\'' | b'"' | b'$' => out.push(next as char),
+                _ => {
+                    out.push('\\');
+                    let ch = src[i + 1..].chars().next()?;
+                    out.push(ch);
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
+            }
+            i += 2;
+        } else if bytes[i] == quote {
+            return Some((out, i + 1));
+        } else {
+            let ch = src[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn extract_balanced_parens(src: &str, open_paren_pos: usize) -> Option<(&str, usize)> {
+    let bytes = src.as_bytes();
+    if bytes.get(open_paren_pos) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_paren_pos;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            if let Some((_, next)) = parse_quoted_literal_at(src, i) {
+                i = next;
+                continue;
+            }
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&src[open_paren_pos + 1..i], i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_single_static_string_expr(expr: &str) -> Option<String> {
+    let trimmed = expr.trim();
+    let (lit, end) = parse_quoted_literal_at(trimmed, 0)?;
+    if end != trimmed.len() || lit.contains('$') {
+        return None;
+    }
+    Some(lit)
+}
+
+fn split_top_level_comma_args(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            if let Some((_, next)) = parse_quoted_literal_at(inner, i) {
+                i = next;
+                continue;
+            }
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&inner[start..]);
+    out
+}
+
+fn parse_gradle_dir_expr(expr: &str) -> Option<Vec<String>> {
+    let mut s = expr.trim();
+    loop {
+        let stripped = s
+            .strip_suffix(".canonicalFile")
+            .or_else(|| s.strip_suffix(".absoluteFile"))
+            .map(str::trim);
+        match stripped {
+            Some(next) => s = next,
+            None => break,
+        }
+    }
+
+    let raw_rel = if let Some(rest) = s
+        .strip_prefix("file")
+        .filter(|r| r.starts_with(char::is_whitespace) || r.starts_with('('))
+    {
+        let rest = rest.trim_start();
+        let (inner, after) = extract_balanced_parens(rest, 0)?;
+        if !rest[after..].trim().is_empty() {
+            return None;
+        }
+        parse_single_static_string_expr(inner)?
+    } else if let Some(rest) = s
+        .strip_prefix("new File")
+        .or_else(|| s.strip_prefix("File"))
+        .filter(|r| r.starts_with(char::is_whitespace) || r.starts_with('('))
+    {
+        let rest = rest.trim_start();
+        let (inner, after) = extract_balanced_parens(rest, 0)?;
+        if !rest[after..].trim().is_empty() {
+            return None;
+        }
+        let args = split_top_level_comma_args(inner);
+        match args.as_slice() {
+            [single] => parse_single_static_string_expr(single)?,
+            [base, rel]
+                if matches!(
+                    base.trim(),
+                    "rootDir" | "settingsDir" | "rootProject.projectDir" | "projectDir"
+                ) =>
+            {
+                parse_single_static_string_expr(rel)?
+            }
+            _ => return None,
+        }
+    } else if let Some(rest) = s
+        .strip_prefix("layout.settingsDirectory.dir")
+        .or_else(|| s.strip_prefix("layout.rootDirectory.dir"))
+    {
+        let rest = rest.trim_start();
+        let (inner, after) = extract_balanced_parens(rest, 0)?;
+        if rest[after..].trim() != ".asFile" {
+            return None;
+        }
+        parse_single_static_string_expr(inner)?
+    } else if let Some(rest) = s
+        .strip_prefix("rootDir.toPath().resolve")
+        .or_else(|| s.strip_prefix("settingsDir.toPath().resolve"))
+        .or_else(|| s.strip_prefix("rootProject.projectDir.toPath().resolve"))
+    {
+        let rest = rest.trim_start();
+        let (inner, after) = extract_balanced_parens(rest, 0)?;
+        if rest[after..].trim() != ".toFile()" {
+            return None;
+        }
+        parse_single_static_string_expr(inner)?
+    } else {
+        return None;
+    };
+
+    normalize_rel_dir_parts(&raw_rel)
+}
+
+fn extract_include_literals(span: &str) -> (Vec<String>, bool) {
+    let bytes = span.as_bytes();
+    let mut literals = Vec::new();
+    let mut dynamic = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            if let Some((lit, next)) = parse_quoted_literal_at(span, i) {
+                if lit.contains('$') {
+                    dynamic = true;
+                } else {
+                    literals.push(lit);
+                }
+                i = next;
+                continue;
+            }
+            dynamic = true;
+            break;
+        }
+        if bytes[i].is_ascii_whitespace() || matches!(bytes[i], b',' | b'\\' | b'(' | b')') {
+            i += 1;
+            continue;
+        }
+        // Unquoted token inside include(...) suggests variable/expression.
+        dynamic = true;
+        i += 1;
+    }
+    (literals, dynamic)
+}
+
+fn extract_groovy_rhs_expr(src: &str, start: usize) -> (&str, usize) {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            if let Some((_, next)) = parse_quoted_literal_at(src, i) {
+                i = next;
+                continue;
+            }
+        }
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => return (&src[start..i], i + 1),
+            b'\n' if depth == 0 => {
+                let prev = src[start..i].trim_end();
+                if !(prev.ends_with(',') || prev.ends_with('\\') || prev.ends_with('.')) {
+                    return (&src[start..i], i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (&src[start..], bytes.len())
+}
+
+fn extract_groovy_unparen_arg_span(src: &str, start: usize) -> (&str, usize) {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            if let Some((_, next)) = parse_quoted_literal_at(src, i) {
+                i = next;
+                continue;
+            }
+        }
+        match bytes[i] {
+            b';' => return (&src[start..i], i + 1),
+            b'\n' => {
+                let prev = src[start..i].trim_end();
+                if !(prev.ends_with(',') || prev.ends_with('\\')) {
+                    return (&src[start..i], i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (&src[start..], bytes.len())
+}
+
+fn parse_gradle_settings_layout(project_root: &Path) -> GradleProjectLayout {
+    let settings_path = ["settings.gradle", "settings.gradle.kts"]
+        .into_iter()
+        .map(|name| project_root.join(name))
+        .find(|p| p.is_file());
+    let Some(settings_path) = settings_path else {
+        return GradleProjectLayout::default();
+    };
+    let Ok(raw_text) = fs::read_to_string(&settings_path) else {
+        return GradleProjectLayout {
+            has_settings_file: true,
+            ..Default::default()
+        };
+    };
+
+    let stripped = strip_gradle_comments(&raw_text);
+    let bytes = stripped.as_bytes();
+    let mut layout = GradleProjectLayout {
+        has_settings_file: true,
+        ..Default::default()
+    };
+    layout.project_to_dir.insert(Vec::new(), Vec::new());
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            if let Some((_, next)) = parse_quoted_literal_at(&stripped, i) {
+                i = next;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let prev_is_ident = i > 0 && (is_ident_byte(bytes[i - 1]) || bytes[i - 1] == b'.');
+        if !prev_is_ident {
+            if stripped[i..].starts_with("includeBuild") {
+                let after_kw = i + "includeBuild".len();
+                let next_ws = skip_horiz_ws(bytes, after_kw);
+                if next_ws < bytes.len() && (bytes[next_ws] == b'(' || next_ws > after_kw) {
+                    let (span, end_pos) = if bytes[next_ws] == b'(' {
+                        extract_balanced_parens(&stripped, next_ws)
+                            .unwrap_or((&stripped[next_ws..], bytes.len()))
+                    } else {
+                        extract_groovy_unparen_arg_span(&stripped, next_ws)
+                    };
+                    let (lits, _) = extract_include_literals(span);
+                    for lit in lits {
+                        if let Some(dir_parts) = normalize_rel_dir_parts(&lit) {
+                            if let Some(leaf) = dir_parts.last().cloned() {
+                                layout
+                                    .nested_dir_to_project
+                                    .insert(dir_parts.clone(), vec![leaf.clone()]);
+                                layout.nested_project_to_dir.insert(vec![leaf], dir_parts);
+                            }
+                        }
+                    }
+                    i = end_pos;
+                    continue;
+                }
+            } else if stripped[i..].starts_with("include") {
+                let after_kw = i + "include".len();
+                let next_ws = skip_horiz_ws(bytes, after_kw);
+                let boundary_ok = after_kw == bytes.len()
+                    || !is_ident_byte(bytes[after_kw]);
+                if boundary_ok
+                    && next_ws < bytes.len()
+                    && (bytes[next_ws] == b'(' || next_ws > after_kw)
+                {
+                    let (span, end_pos) = if bytes[next_ws] == b'(' {
+                        extract_balanced_parens(&stripped, next_ws)
+                            .unwrap_or((&stripped[next_ws..], bytes.len()))
+                    } else {
+                        extract_groovy_unparen_arg_span(&stripped, next_ws)
+                    };
+                    let (lits, _dyn) = extract_include_literals(span);
+                    for lit in lits {
+                        if let Some(proj_parts) = parse_gradle_project_path_parts(&lit) {
+                            for k in 1..=proj_parts.len() {
+                                let prefix = proj_parts[..k].to_vec();
+                                layout
+                                    .project_to_dir
+                                    .entry(prefix.clone())
+                                    .or_insert(prefix);
+                            }
+                        }
+                    }
+                    i = end_pos;
+                    continue;
+                }
+            } else if let Some(kw_len) = if stripped[i..].starts_with("findProject") {
+                Some("findProject".len())
+            } else if stripped[i..].starts_with("project") {
+                Some("project".len())
+            } else {
+                None
+            } {
+                let after_kw = i + kw_len;
+                let after_ws = skip_ws(bytes, after_kw);
+                if after_ws < bytes.len() && bytes[after_ws] == b'(' {
+                    if let Some((proj_arg, after_paren)) =
+                        extract_balanced_parens(&stripped, after_ws)
+                    {
+                        if let Some(proj_str) = parse_single_static_string_expr(proj_arg) {
+                            if let Some(proj_parts) = parse_gradle_project_path_parts(&proj_str) {
+                                let mut cur = skip_ws(bytes, after_paren);
+                                if bytes.get(cur) == Some(&b'?') {
+                                    cur += 1;
+                                } else if stripped[cur..].starts_with("!!") {
+                                    cur += 2;
+                                }
+                                cur = skip_ws(bytes, cur);
+                                if bytes.get(cur) == Some(&b'.') {
+                                    cur = skip_ws(bytes, cur + 1);
+                                    if stripped[cur..].starts_with("projectDir") {
+                                        let after_pd = cur + "projectDir".len();
+                                        let eq_pos = skip_ws(bytes, after_pd);
+                                        if eq_pos < bytes.len()
+                                            && bytes[eq_pos] == b'='
+                                            && bytes.get(eq_pos + 1) != Some(&b'=')
+                                        {
+                                            let (rhs, end_pos) =
+                                                extract_groovy_rhs_expr(&stripped, eq_pos + 1);
+                                            if let Some(dir_parts) = parse_gradle_dir_expr(rhs) {
+                                                layout.project_to_dir.insert(proj_parts, dir_parts);
+                                            }
+                                            i = end_pos;
+                                            continue;
+                                        }
+                                    } else if stripped[cur..].starts_with("setProjectDir") {
+                                        let after_spd = cur + "setProjectDir".len();
+                                        let lp_pos = skip_ws(bytes, after_spd);
+                                        if lp_pos < bytes.len() && bytes[lp_pos] == b'(' {
+                                            if let Some((arg_inner, end_pos)) =
+                                                extract_balanced_parens(&stripped, lp_pos)
+                                            {
+                                                if let Some(dir_parts) =
+                                                    parse_gradle_dir_expr(arg_inner)
+                                                {
+                                                    layout
+                                                        .project_to_dir
+                                                        .insert(proj_parts, dir_parts);
+                                                }
+                                                i = end_pos;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    for (proj_parts, dir_parts) in &layout.project_to_dir {
+        layout
+            .dir_to_project
+            .insert(dir_parts.clone(), proj_parts.clone());
+    }
+    layout
+}
+
+fn has_gradle_build_script(inc_root: &Path, clean_root: &Path, dir_parts: &[String]) -> bool {
+    for root in [clean_root, inc_root] {
+        let mut dir = root.to_path_buf();
+        for part in dir_parts {
+            dir.push(part);
+        }
+        if dir.join("build.gradle").is_file() || dir.join("build.gradle.kts").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_contains_class_files(dir: &Path) -> bool {
+    WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+        .any(|e| {
+            e.file_type().is_file()
+                && e.path().extension().and_then(|ext| ext.to_str()) == Some("class")
+        })
+}
+
 fn parse_gradle_class_dir_components(rel: &Path) -> Option<(Vec<String>, String, String)> {
     let comps: Vec<String> = rel
         .components()
@@ -2974,27 +3666,60 @@ fn task_matches_gradle_class_dir(
     }
 }
 
-fn class_dir_belongs_to_task_graph(rel_dir: &Path, task_matchers: &[String]) -> bool {
-    let Some((project_parts, lang, source_set)) = parse_gradle_class_dir_components(rel_dir) else {
-        return false;
-    };
-    task_matchers
-        .iter()
-        .any(|t| task_matches_gradle_class_dir(t, &project_parts, &lang, &source_set))
+fn resolve_target_project_is_known(
+    tp: &[&str],
+    layout: &GradleProjectLayout,
+    inc_root: &Path,
+    clean_root: &Path,
+    clean_dirs: &BTreeSet<PathBuf>,
+) -> bool {
+    if tp.is_empty() {
+        return true;
+    }
+    let tp_vec: Vec<String> = tp.iter().map(|s| (*s).to_string()).collect();
+    if layout.from_runtime || layout.has_settings_file {
+        if layout.project_to_dir.contains_key(&tp_vec)
+            || layout.nested_project_to_dir.contains_key(&tp_vec)
+        {
+            return true;
+        }
+        return !layout.from_runtime
+            && tp_vec.as_slice() == ["buildSrc"]
+            && has_gradle_build_script(inc_root, clean_root, &tp_vec);
+    }
+    has_gradle_build_script(inc_root, clean_root, &tp_vec)
+        || clean_dirs.iter().any(|d| {
+            parse_gradle_class_dir_components(d)
+                .is_some_and(|(parts, _, _)| parts == tp_vec)
+        })
+}
+
+fn has_unqualified_matcher_for(task_matchers: &[String], lang: &str, source_set: &str) -> bool {
+    task_matchers.iter().any(|t| {
+        matches!(parse_task_project_and_name(t), Some((None, _)))
+            && task_matches_gradle_class_dir(t, &[], lang, source_set)
+    })
 }
 
 /// Restrict automatic output directory discovery to directories produced by the clean run of
 /// the requested tasks, plus incremental-only directories that belong to the requested task graph
 /// (e.g., when all sources in a targeted source set were deleted so clean ran `NO-SOURCE`).
+///
+/// Maps Gradle project paths to actual filesystem `projectDir`s (from runtime `settingsEvaluated`
+/// metadata or `settings.gradle[.kts]`). Incremental-only directories that cannot be safely
+/// attributed to a known project are surfaced in `unattributed_inc_dirs` so verification returns
+/// `Inconclusive` rather than falsely claiming clean.
 fn discover_effective_class_dirs_for_tasks(
     inc_root: &Path,
     clean_root: &Path,
     requested_tasks: &[String],
     clean_out: &GradleInvocationOutput,
-) -> Vec<PathBuf> {
-    let mut selected: BTreeSet<PathBuf> = discover_compiled_class_dirs(clean_root)
+    runtime_layout: Option<&GradleProjectLayout>,
+) -> EffectiveClassDirs {
+    let clean_dirs: BTreeSet<PathBuf> = discover_compiled_class_dirs(clean_root)
         .into_iter()
         .collect();
+    let mut selected = clean_dirs.clone();
     let clean_task_paths: Vec<String> =
         parse_gradle_task_outcomes(&clean_out.stdout, &clean_out.stderr)
             .into_keys()
@@ -3004,12 +3729,84 @@ fn discover_effective_class_dirs_for_tasks(
     } else {
         &clean_task_paths
     };
+
+    let parsed_layout;
+    let layout: &GradleProjectLayout = match runtime_layout {
+        Some(rt) => rt,
+        None => {
+            let clean_layout = parse_gradle_settings_layout(clean_root);
+            parsed_layout = if clean_layout.has_settings_file {
+                clean_layout
+            } else {
+                parse_gradle_settings_layout(inc_root)
+            };
+            &parsed_layout
+        }
+    };
+
+    let has_unmapped_target_project = task_matchers.iter().any(|t| {
+        matches!(
+            parse_task_project_and_name(t),
+            Some((Some(ref tp), _))
+                if !resolve_target_project_is_known(tp, layout, inc_root, clean_root, &clean_dirs)
+        )
+    });
+
+    let mut unattributed_inc_dirs = Vec::new();
     for inc_dir in discover_compiled_class_dirs(inc_root) {
-        if !selected.contains(&inc_dir) && class_dir_belongs_to_task_graph(&inc_dir, task_matchers) {
-            selected.insert(inc_dir);
+        if selected.contains(&inc_dir) {
+            continue;
+        }
+        let Some((dir_parts, lang, source_set)) = parse_gradle_class_dir_components(&inc_dir) else {
+            continue;
+        };
+
+        let attributed_proj: Option<Vec<String>> = if dir_parts.is_empty() {
+            Some(Vec::new())
+        } else if let Some(proj) = layout.dir_to_project.get(&dir_parts) {
+            Some(proj.clone())
+        } else if let Some(nested_proj) = layout.nested_dir_to_project.get(&dir_parts) {
+            Some(nested_proj.clone())
+        } else if !layout.from_runtime
+            && layout.has_settings_file
+            && dir_parts.as_slice() == ["buildSrc"]
+            && has_gradle_build_script(inc_root, clean_root, &dir_parts)
+            && !has_unmapped_target_project
+        {
+            Some(dir_parts.clone())
+        } else if !layout.from_runtime
+            && !layout.has_settings_file
+            && !has_unmapped_target_project
+            && has_gradle_build_script(inc_root, clean_root, &dir_parts)
+        {
+            Some(dir_parts.clone())
+        } else {
+            None
+        };
+
+        match attributed_proj {
+            Some(proj_parts) => {
+                if task_matchers
+                    .iter()
+                    .any(|t| task_matches_gradle_class_dir(t, &proj_parts, &lang, &source_set))
+                {
+                    selected.insert(inc_dir);
+                }
+            }
+            None => {
+                if has_unqualified_matcher_for(task_matchers, &lang, &source_set) {
+                    selected.insert(inc_dir);
+                } else if dir_contains_class_files(&inc_root.join(&inc_dir)) {
+                    unattributed_inc_dirs.push(inc_dir);
+                }
+            }
         }
     }
-    selected.into_iter().collect()
+
+    EffectiveClassDirs {
+        dirs: selected.into_iter().collect(),
+        unattributed_inc_dirs,
+    }
 }
 
 fn language_hint_for_class_dir(rel_dir: &Path) -> &'static str {
@@ -3682,36 +4479,87 @@ where
     })
     .context("incremental Gradle build invocation failed")?;
 
+    let explicit_mode = !explicit_class_dirs.is_empty();
+
     // Run 2 (Clean): copy project into an isolated TempDirGuard and run with --rerun-tasks --no-build-cache.
     let clean_guard = TempDirGuard::new("verify-ic-clean")?;
-    copy_project_for_build_excluding(&cfg.project_dir, clean_guard.path(), &explicit_class_dirs)?;
+    let mut clean_skip_dirs = explicit_class_dirs.clone();
+    if !explicit_mode {
+        // Also exclude `<projectDir>/build` for subprojects declared in `settings.gradle[.kts]`
+        // even if they rely on root `subprojects { ... }` without a local `build.gradle[.kts]`.
+        let pre_layout = parse_gradle_settings_layout(&cfg.project_dir);
+        for dir_parts in pre_layout.project_to_dir.values() {
+            let mut build_dir = PathBuf::new();
+            for part in dir_parts {
+                build_dir.push(part);
+            }
+            build_dir.push("build");
+            if !clean_skip_dirs.contains(&build_dir) {
+                clean_skip_dirs.push(build_dir);
+            }
+        }
+    }
+    copy_project_for_build_excluding(&cfg.project_dir, clean_guard.path(), &clean_skip_dirs)?;
     clear_explicit_class_dirs_in_clean_guard(clean_guard.path(), &explicit_class_dirs)?;
-    let clean_args = build_ic_gradle_args(
-        &cfg.tasks,
-        &cfg.gradle_args,
-        &["--rerun-tasks", "--no-build-cache"],
-    );
+    let _meta_guard: Option<TempDirGuard>;
+    let runtime_layout_paths: Option<(PathBuf, PathBuf)>;
+    let clean_args = if !explicit_mode {
+        let meta = TempDirGuard::new("verify-ic-meta")?;
+        let root_map = meta.path().join("gradle-project-dirs.txt");
+        let nested_map = meta.path().join("gradle-nested-project-dirs.txt");
+        let init_script = meta.path().join("rewind-ic-project-dirs.init.gradle");
+        fs::write(
+            &init_script,
+            build_ic_project_dirs_init_script(&root_map, &nested_map),
+        )?;
+        let init_str = init_script.to_string_lossy().into_owned();
+        _meta_guard = Some(meta);
+        runtime_layout_paths = Some((root_map, nested_map));
+        build_ic_gradle_args(
+            &cfg.tasks,
+            &cfg.gradle_args,
+            &["--rerun-tasks", "--no-build-cache", "--init-script", &init_str],
+        )
+    } else {
+        _meta_guard = None;
+        runtime_layout_paths = None;
+        build_ic_gradle_args(
+            &cfg.tasks,
+            &cfg.gradle_args,
+            &["--rerun-tasks", "--no-build-cache"],
+        )
+    };
     let clean_out = runner(&GradleInvocation {
         work_dir: clean_guard.path().to_path_buf(),
         args: clean_args,
     })
     .context("clean Gradle build invocation failed")?;
 
-    let explicit_mode = !explicit_class_dirs.is_empty();
-    let effective_dirs: Vec<PathBuf> = if !explicit_mode {
+    let effective = if !explicit_mode {
+        let runtime_layout = runtime_layout_paths
+            .as_ref()
+            .and_then(|(root_map, nested_map)| {
+                parse_runtime_project_dirs_files(clean_guard.path(), root_map, nested_map)
+            });
         discover_effective_class_dirs_for_tasks(
             inc_guard.path(),
             clean_guard.path(),
             &cfg.tasks,
             &clean_out,
+            runtime_layout.as_ref(),
         )
     } else {
         let mut unique = BTreeSet::new();
         for d in &explicit_class_dirs {
             unique.insert(d.clone());
         }
-        unique.into_iter().collect()
+        EffectiveClassDirs {
+            dirs: unique.into_iter().collect(),
+            unattributed_inc_dirs: Vec::new(),
+        }
     };
+    let effective_dirs = effective.dirs;
+    let unattributed_inc_dirs = effective.unattributed_inc_dirs;
 
     let class_dirs_inspected: Vec<String> = effective_dirs
         .iter()
@@ -3797,6 +4645,18 @@ where
                 cmp.class_parse_errors
             ),
         )
+    } else if !unattributed_inc_dirs.is_empty() {
+        let names: Vec<String> = unattributed_inc_dirs
+            .iter()
+            .map(|p| to_posix_path(p))
+            .collect();
+        (
+            IcVerdict::Inconclusive,
+            format!(
+                "incremental-only class dir(s) [{}] could not be attributed to a Gradle project path to verify whether they belong to the requested task graph; pass `--class-dir` explicitly",
+                names.join(", ")
+            ),
+        )
     } else if compared_pairs == 0 {
         (
             IcVerdict::Inconclusive,
@@ -3816,6 +4676,12 @@ where
     let mut rem_set = BTreeSet::new();
     for f in &cmp.findings {
         rem_set.insert(f.remediation.clone());
+    }
+    if verdict == IcVerdict::Inconclusive && !unattributed_inc_dirs.is_empty() {
+        rem_set.insert(
+            "Pass explicit `--class-dir` paths for subprojects with custom `projectDir` / `buildDir` layouts and re-run `rewind build verify ic`."
+                .to_string(),
+        );
     }
     if cmp.truncated {
         rem_set.insert(format!(
@@ -6939,6 +7805,533 @@ mod tests {
                 "build/classes/java/main".to_string(),
                 "build/classes/kotlin/main".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn m_stat_02_distinct_constant_dynamic_entries_with_identical_specs_are_not_conflated() {
+        let encode_bsm_attr = |bsms: &[(u16, Vec<u16>)]| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&(bsms.len() as u16).to_be_bytes());
+            for (mh, args) in bsms {
+                p.extend_from_slice(&mh.to_be_bytes());
+                p.extend_from_slice(&(args.len() as u16).to_be_bytes());
+                for a in args {
+                    p.extend_from_slice(&a.to_be_bytes());
+                }
+            }
+            p
+        };
+
+        // 1. Within one method: `ldc_w #d1; pop; ldc_w #d1; areturn` vs `ldc_w #d1; pop; ldc_w #d2; areturn`
+        //    where `#d1` and `#d2` have identical BootstrapMethods entry and NameAndType.
+        // 2. Across two methods: `m1` uses `#d1` and `m2` uses `#d1` vs `#d2`.
+        // 3. Reordering CP indices and BSM indices preserves canonical identity when semantics match.
+        let build_condy_pair_class =
+            |distinct_second_entry: bool, split_across_methods: bool, reorder_cp_and_bsm: bool| -> Vec<u8> {
+                let mut b = TestClassBuilder::new();
+                if reorder_cp_and_bsm {
+                    let _pad = b.add_utf8("com/acme/CpReorderPadding");
+                }
+                let u_this = b.add_utf8("com/acme/CondyIdentity");
+                let u_sup = b.add_utf8("java/lang/Object");
+                let u_code = b.add_utf8("Code");
+                let u_bsm_attr = b.add_utf8("BootstrapMethods");
+                let u_m1 = b.add_utf8("first");
+                let u_m2 = b.add_utf8("second");
+                let u_md = b.add_utf8("()Ljava/lang/Object;");
+
+                let u_bsm_cls = b.add_utf8("com/acme/Bsm");
+                let cls_bsm = b.add_class(u_bsm_cls);
+                let u_bsm_m = b.add_utf8("alloc");
+                let u_bsm_d = b.add_utf8(
+                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;",
+                );
+                let nat_bsm = b.add_name_and_type(u_bsm_m, u_bsm_d);
+                let mref_bsm = b.add_methodref(cls_bsm, nat_bsm);
+                let mh_bsm = b.add_method_handle(6, mref_bsm);
+
+                let u_dyn_name = b.add_utf8("token");
+                let u_dyn_desc = b.add_utf8("Ljava/lang/Object;");
+                let nat_dyn = b.add_name_and_type(u_dyn_name, u_dyn_desc);
+
+                b.this_class_idx = b.add_class(u_this);
+                b.super_class_idx = b.add_class(u_sup);
+
+                let (bsms, bsm_a, bsm_b) = if reorder_cp_and_bsm {
+                    (
+                        vec![
+                            (mh_bsm, vec![b.add_int(999)]), // unused padding BSM #0
+                            (mh_bsm, vec![]),
+                            (mh_bsm, vec![]),
+                        ],
+                        2u16,
+                        1u16,
+                    )
+                } else {
+                    (vec![(mh_bsm, vec![])], 0u16, 0u16)
+                };
+
+                let (d1, d2) = if reorder_cp_and_bsm {
+                    let second = if distinct_second_entry {
+                        b.add_dynamic(bsm_b, nat_dyn)
+                    } else {
+                        0
+                    };
+                    let _extra = b.add_utf8("extra/padding");
+                    let first = b.add_dynamic(bsm_a, nat_dyn);
+                    (first, if distinct_second_entry { second } else { first })
+                } else {
+                    let first = b.add_dynamic(bsm_a, nat_dyn);
+                    let second = if distinct_second_entry {
+                        b.add_dynamic(bsm_b, nat_dyn)
+                    } else {
+                        first
+                    };
+                    (first, second)
+                };
+
+                if split_across_methods {
+                    let c1 = [0x13, (d1 >> 8) as u8, d1 as u8, 0xb0]; // ldc_w d1, areturn
+                    let c2 = [0x13, (d2 >> 8) as u8, d2 as u8, 0xb0]; // ldc_w d2, areturn
+                    let (n1, n2, k1, k2) = if reorder_cp_and_bsm {
+                        (u_m2, u_m1, c2, c1)
+                    } else {
+                        (u_m1, u_m2, c1, c2)
+                    };
+                    b.methods.push(TestMethod {
+                        access_flags: 0x0009,
+                        name_idx: n1,
+                        desc_idx: u_md,
+                        attrs: vec![(u_code, encode_code_attr(2, 1, &k1, None))],
+                    });
+                    b.methods.push(TestMethod {
+                        access_flags: 0x0009,
+                        name_idx: n2,
+                        desc_idx: u_md,
+                        attrs: vec![(u_code, encode_code_attr(2, 1, &k2, None))],
+                    });
+                } else {
+                    // ldc_w d1; pop; ldc_w d2; areturn
+                    let code = [
+                        0x13,
+                        (d1 >> 8) as u8,
+                        d1 as u8,
+                        0x57,
+                        0x13,
+                        (d2 >> 8) as u8,
+                        d2 as u8,
+                        0xb0,
+                    ];
+                    b.methods.push(TestMethod {
+                        access_flags: 0x0009,
+                        name_idx: u_m1,
+                        desc_idx: u_md,
+                        attrs: vec![(u_code, encode_code_attr(2, 1, &code, None))],
+                    });
+                }
+
+                b.class_attrs.push((u_bsm_attr, encode_bsm_attr(&bsms)));
+                b.build()
+            };
+
+        // Single-method: distinct entries must NOT be conflated.
+        let same_single = fingerprint_class_bytes(&build_condy_pair_class(false, false, false)).unwrap();
+        let diff_single = fingerprint_class_bytes(&build_condy_pair_class(true, false, false)).unwrap();
+        assert_ne!(same_single.bytecode_sha256, diff_single.bytecode_sha256);
+        let diff_rep = compare_class_fingerprints(
+            "CondyIdentity.class",
+            "java",
+            &same_single,
+            &diff_single,
+        )
+        .expect("distinct CONSTANT_Dynamic entries in same method must diverge");
+        assert_eq!(diff_rep.kind, IcDiscrepancyKind::InlineOrBytecodeDrift);
+
+        // Reordered CP & shifted BSMs with same semantics must still match with 0 false positives.
+        let same_single_reordered =
+            fingerprint_class_bytes(&build_condy_pair_class(false, false, true)).unwrap();
+        assert_eq!(
+            same_single.bytecode_sha256,
+            same_single_reordered.bytecode_sha256
+        );
+        assert!(compare_class_fingerprints(
+            "CondyIdentity.class",
+            "java",
+            &same_single_reordered,
+            &same_single
+        )
+        .is_none());
+
+        let diff_single_reordered =
+            fingerprint_class_bytes(&build_condy_pair_class(true, false, true)).unwrap();
+        assert_eq!(
+            diff_single.bytecode_sha256,
+            diff_single_reordered.bytecode_sha256
+        );
+        assert!(compare_class_fingerprints(
+            "CondyIdentity.class",
+            "java",
+            &diff_single_reordered,
+            &diff_single
+        )
+        .is_none());
+
+        // Cross-method: sharing #d1 across m1/m2 vs using #d1 in m1 and #d2 in m2 must diverge.
+        let same_multi = fingerprint_class_bytes(&build_condy_pair_class(false, true, false)).unwrap();
+        let diff_multi = fingerprint_class_bytes(&build_condy_pair_class(true, true, false)).unwrap();
+        assert_eq!(
+            same_multi.methods[0].canonical_code_sha256,
+            diff_multi.methods[0].canonical_code_sha256
+        );
+        assert_ne!(
+            same_multi.methods[1].canonical_code_sha256,
+            diff_multi.methods[1].canonical_code_sha256
+        );
+        assert_ne!(same_multi.bytecode_sha256, diff_multi.bytecode_sha256);
+        assert_eq!(
+            compare_class_fingerprints("CondyIdentity.class", "java", &same_multi, &diff_multi)
+                .expect("distinct CONSTANT_Dynamic entries across methods must diverge")
+                .kind,
+            IcDiscrepancyKind::InlineOrBytecodeDrift
+        );
+        let diff_multi_reordered =
+            fingerprint_class_bytes(&build_condy_pair_class(true, true, true)).unwrap();
+        assert_eq!(
+            diff_multi.bytecode_sha256,
+            diff_multi_reordered.bytecode_sha256
+        );
+
+        // Nested inside BootstrapMethods static args: [d1, d1] vs [d1, d2] must diverge.
+        let build_nested_bsm_arg_class = |distinct_second_arg: bool| -> Vec<u8> {
+            let mut b = TestClassBuilder::new();
+            let u_this = b.add_utf8("com/acme/CondyNested");
+            let u_sup = b.add_utf8("java/lang/Object");
+            let u_code = b.add_utf8("Code");
+            let u_bsm_attr = b.add_utf8("BootstrapMethods");
+            let u_mn = b.add_utf8("call");
+            let u_md = b.add_utf8("()Ljava/lang/Object;");
+            let u_bsm_cls = b.add_utf8("com/acme/Bsm");
+            let cls_bsm = b.add_class(u_bsm_cls);
+            let u_bsm_m = b.add_utf8("boot");
+            let u_bsm_d = b.add_utf8("()Ljava/lang/Object;");
+            let nat = b.add_name_and_type(u_bsm_m, u_bsm_d);
+            let mref = b.add_methodref(cls_bsm, nat);
+            let mh = b.add_method_handle(6, mref);
+
+            b.this_class_idx = b.add_class(u_this);
+            b.super_class_idx = b.add_class(u_sup);
+
+            let d1 = b.add_dynamic(0, nat);
+            let d2 = if distinct_second_arg {
+                b.add_dynamic(0, nat)
+            } else {
+                d1
+            };
+            let indy = b.add_invoke_dynamic(1, nat);
+            let code = [0xba, (indy >> 8) as u8, indy as u8, 0, 0, 0xb0];
+            b.methods.push(TestMethod {
+                access_flags: 0x0009,
+                name_idx: u_mn,
+                desc_idx: u_md,
+                attrs: vec![(u_code, encode_code_attr(2, 1, &code, None))],
+            });
+            b.class_attrs.push((
+                u_bsm_attr,
+                encode_bsm_attr(&[(mh, vec![]), (mh, vec![d1, d2])]),
+            ));
+            b.build()
+        };
+
+        let nested_same = fingerprint_class_bytes(&build_nested_bsm_arg_class(false)).unwrap();
+        let nested_diff = fingerprint_class_bytes(&build_nested_bsm_arg_class(true)).unwrap();
+        assert_ne!(nested_same.bytecode_sha256, nested_diff.bytecode_sha256);
+        assert_eq!(
+            compare_class_fingerprints("CondyNested.class", "java", &nested_same, &nested_diff)
+                .expect("distinct nested CONSTANT_Dynamic static args must diverge")
+                .kind,
+            IcDiscrepancyKind::InlineOrBytecodeDrift
+        );
+    }
+
+    #[test]
+    fn m_stat_03_maps_custom_project_dirs_and_marks_unattributed_inc_dirs_inconclusive() {
+        let main_bytes = build_sample_class(false, 10, 42, "app", "()V", &[], None);
+        let stale_bytes = build_sample_class(false, 10, 99, "stale", "()V", &[], None);
+
+        // 1. Groovy settings.gradle: `project(':api').projectDir = file('modules/api')`
+        //    Clean runs `:app:compileJava` and `:api:compileJava NO-SOURCE`; stale class in
+        //    `modules/api/build/classes/java/main` must be caught as Diverged (not falsely Match).
+        let proj_groovy = tempdir().unwrap();
+        fs::write(
+            proj_groovy.path().join("settings.gradle"),
+            "rootProject.name = 'demo'\n\
+             include ':app', ':api', ':other'\n\
+             project(':api').projectDir = file('modules/api')\n\
+             project(':other').projectDir = file('modules/other')\n",
+        )
+        .unwrap();
+        fs::write(proj_groovy.path().join("build.gradle"), "// root\n").unwrap();
+        fs::create_dir_all(proj_groovy.path().join("app/build/classes/java/main/com/acme")).unwrap();
+        fs::write(proj_groovy.path().join("app/build.gradle"), "// app\n").unwrap();
+        fs::create_dir_all(
+            proj_groovy
+                .path()
+                .join("modules/api/build/classes/java/main/com/acme"),
+        )
+        .unwrap();
+        // Deliberately omit `modules/api/build.gradle` (subprojects {} convention) to also verify
+        // clean_guard never inherits stale build/ classes from mapped subprojects.
+        fs::create_dir_all(
+            proj_groovy
+                .path()
+                .join("modules/other/build/classes/java/main/com/acme"),
+        )
+        .unwrap();
+        fs::write(
+            proj_groovy.path().join("modules/other/build.gradle"),
+            "// other\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_groovy
+                .path()
+                .join("app/build/classes/java/main/com/acme/App.class"),
+            &main_bytes,
+        )
+        .unwrap();
+        fs::write(
+            proj_groovy
+                .path()
+                .join("modules/api/build/classes/java/main/com/acme/StaleApi.class"),
+            &stale_bytes,
+        )
+        .unwrap();
+        fs::write(
+            proj_groovy
+                .path()
+                .join("modules/other/build/classes/java/main/com/acme/Other.class"),
+            &stale_bytes,
+        )
+        .unwrap();
+
+        let cfg_groovy = VerifyIcConfig {
+            project_dir: proj_groovy.path().to_path_buf(),
+            tasks: vec![":app:compileJava".to_string(), ":api:compileJava".to_string()],
+            ..Default::default()
+        };
+        let rep_groovy = verify_incremental_compilation_with(&cfg_groovy, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let p = inv
+                    .work_dir
+                    .join("app/build/classes/java/main/com/acme/App.class");
+                fs::create_dir_all(p.parent().unwrap())?;
+                fs::write(p, &main_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :app:compileJava\n> Task :api:compileJava NO-SOURCE\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_groovy.verdict, IcVerdict::Diverged, "{rep_groovy:?}");
+        assert!(!rep_groovy.clean_matches_incremental);
+        assert_eq!(rep_groovy.total_findings, 1);
+        assert_eq!(
+            rep_groovy.findings[0].kind,
+            IcDiscrepancyKind::StaleExtraInIncremental
+        );
+        assert_eq!(
+            rep_groovy.findings[0].relative_class_path,
+            "modules/api/build/classes/java/main/com/acme/StaleApi.class"
+        );
+        // `:other` (mapped to `modules/other`) was NOT in task graph, so it stays excluded.
+        assert!(!rep_groovy
+            .class_dirs_inspected
+            .iter()
+            .any(|d| d.contains("modules/other")));
+
+        // 2. Kotlin DSL settings.gradle.kts with nested project path `:services:auth` mapped via File(rootDir, ...).
+        let proj_kts = tempdir().unwrap();
+        fs::write(
+            proj_kts.path().join("settings.gradle.kts"),
+            "include(\":services:auth\")\n\
+             project(\":services:auth\").projectDir = File(rootDir, \"backend/auth\")\n",
+        )
+        .unwrap();
+        fs::create_dir_all(
+            proj_kts
+                .path()
+                .join("backend/auth/build/classes/kotlin/main/com/acme"),
+        )
+        .unwrap();
+        fs::write(
+            proj_kts.path().join("backend/auth/build.gradle.kts"),
+            "// auth\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_kts
+                .path()
+                .join("backend/auth/build/classes/kotlin/main/com/acme/AuthStale.class"),
+            &stale_bytes,
+        )
+        .unwrap();
+        let cfg_kts = VerifyIcConfig {
+            project_dir: proj_kts.path().to_path_buf(),
+            tasks: vec![":services:auth:compileKotlin".to_string()],
+            ..Default::default()
+        };
+        let rep_kts = verify_incremental_compilation_with(&cfg_kts, |_| {
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :services:auth:compileKotlin NO-SOURCE\nBUILD SUCCESSFUL\n"
+                    .to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_kts.verdict, IcVerdict::Diverged, "{rep_kts:?}");
+        assert_eq!(
+            rep_kts.findings[0].relative_class_path,
+            "backend/auth/build/classes/kotlin/main/com/acme/AuthStale.class"
+        );
+
+        // 3. Dynamic settings.gradle (unparseable statically) without runtime project map:
+        //    even when `:app` matches clean, unattributed incremental-only `modules/api` must
+        //    yield Inconclusive rather than falsely claiming Match.
+        let proj_dyn = tempdir().unwrap();
+        fs::write(
+            proj_dyn.path().join("settings.gradle"),
+            "['app', 'api'].each { name ->\n\
+               include \":$name\"\n\
+               if (name == 'api') { project(\":$name\").projectDir = file(\"modules/$name\") }\n\
+             }\n",
+        )
+        .unwrap();
+        fs::create_dir_all(proj_dyn.path().join("app/build/classes/java/main/com/acme")).unwrap();
+        fs::write(proj_dyn.path().join("app/build.gradle"), "// app\n").unwrap();
+        fs::create_dir_all(
+            proj_dyn
+                .path()
+                .join("modules/api/build/classes/java/main/com/acme"),
+        )
+        .unwrap();
+        fs::write(proj_dyn.path().join("modules/api/build.gradle"), "// api\n").unwrap();
+        fs::write(
+            proj_dyn
+                .path()
+                .join("app/build/classes/java/main/com/acme/App.class"),
+            &main_bytes,
+        )
+        .unwrap();
+        fs::write(
+            proj_dyn
+                .path()
+                .join("modules/api/build/classes/java/main/com/acme/StaleApi.class"),
+            &stale_bytes,
+        )
+        .unwrap();
+
+        let cfg_dyn = VerifyIcConfig {
+            project_dir: proj_dyn.path().to_path_buf(),
+            tasks: vec![":app:compileJava".to_string(), ":api:compileJava".to_string()],
+            ..Default::default()
+        };
+        let rep_dyn_no_rt = verify_incremental_compilation_with(&cfg_dyn, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let p = inv
+                    .work_dir
+                    .join("app/build/classes/java/main/com/acme/App.class");
+                fs::create_dir_all(p.parent().unwrap())?;
+                fs::write(p, &main_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :app:compileJava\n> Task :api:compileJava NO-SOURCE\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_dyn_no_rt.verdict, IcVerdict::Inconclusive, "{rep_dyn_no_rt:?}");
+        assert!(!rep_dyn_no_rt.clean_matches_incremental);
+        assert!(
+            rep_dyn_no_rt
+                .verdict_reason
+                .contains("modules/api/build/classes/java/main"),
+            "{}",
+            rep_dyn_no_rt.verdict_reason
+        );
+
+        // 4. Same dynamic settings.gradle when Gradle's runtime `--init-script` writes the project map:
+        //    `modules/api` IS attributed to `:api`, so stale class is caught as Diverged, and when
+        //    only `:app:compileJava` runs, `modules/api` is safely excluded -> Match.
+        let simulate_init_script = |inv: &GradleInvocation| {
+            if let Some(pos) = inv.args.iter().position(|a| a == "--init-script") {
+                let script = fs::read_to_string(&inv.args[pos + 1]).unwrap();
+                let marker = "new File(isRoot ? '";
+                let start = script.find(marker).unwrap() + marker.len();
+                let end = script[start..].find('\'').unwrap() + start;
+                let root_out = PathBuf::from(&script[start..end]);
+                fs::create_dir_all(root_out.parent().unwrap()).unwrap();
+                let payload = format!(
+                    ":\t{}\n:app\t{}\n:api\t{}\n",
+                    inv.work_dir.display(),
+                    inv.work_dir.join("app").display(),
+                    inv.work_dir.join("modules/api").display(),
+                );
+                fs::write(root_out, payload).unwrap();
+            }
+        };
+
+        let rep_dyn_rt = verify_incremental_compilation_with(&cfg_dyn, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                simulate_init_script(inv);
+                let p = inv
+                    .work_dir
+                    .join("app/build/classes/java/main/com/acme/App.class");
+                fs::create_dir_all(p.parent().unwrap())?;
+                fs::write(p, &main_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :app:compileJava\n> Task :api:compileJava NO-SOURCE\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_dyn_rt.verdict, IcVerdict::Diverged, "{rep_dyn_rt:?}");
+        assert_eq!(
+            rep_dyn_rt.findings[0].relative_class_path,
+            "modules/api/build/classes/java/main/com/acme/StaleApi.class"
+        );
+
+        let cfg_app_only = VerifyIcConfig {
+            project_dir: proj_dyn.path().to_path_buf(),
+            tasks: vec![":app:compileJava".to_string()],
+            ..Default::default()
+        };
+        let rep_app_only = verify_incremental_compilation_with(&cfg_app_only, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                simulate_init_script(inv);
+                let p = inv
+                    .work_dir
+                    .join("app/build/classes/java/main/com/acme/App.class");
+                fs::create_dir_all(p.parent().unwrap())?;
+                fs::write(p, &main_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :app:compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_app_only.verdict, IcVerdict::Match, "{rep_app_only:?}");
+        assert_eq!(
+            rep_app_only.class_dirs_inspected,
+            vec!["app/build/classes/java/main".to_string()]
         );
     }
 }

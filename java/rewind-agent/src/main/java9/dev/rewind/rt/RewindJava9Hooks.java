@@ -1,6 +1,8 @@
 package dev.rewind.rt;
 
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.lang.ref.Cleaner;
 import java.util.Comparator;
@@ -17,7 +19,43 @@ import java.util.stream.Stream;
  */
 public final class RewindJava9Hooks {
 
+    private static final MethodHandle VARHANDLE_INVOKER_FILTER = resolveVarHandleInvokerFilter();
+
     private RewindJava9Hooks() {
+    }
+
+    private static MethodHandle resolveVarHandleInvokerFilter() {
+        try {
+            return MethodHandles.lookup().findStatic(
+                    RewindJava9Hooks.class,
+                    "filterVarHandleInvokerArg",
+                    MethodType.methodType(
+                            VarHandle.class,
+                            VarHandle.class,
+                            VarHandle.AccessMode.class,
+                            MethodType.class,
+                            boolean.class));
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static VarHandle filterVarHandleInvokerArg(
+            VarHandle vh, VarHandle.AccessMode accessMode, MethodType type, boolean exact) {
+        RewindVarHandles.onVarHandleInvoker(vh, accessMode, type, exact);
+        return vh;
+    }
+
+    private static MethodHandle wrapVarHandleInvoker(
+            MethodHandle mh, VarHandle.AccessMode accessMode, MethodType type, boolean exact) {
+        if (mh == null || VARHANDLE_INVOKER_FILTER == null
+                || !RewindVarHandleSupport.isMutatingAccessMode(accessMode)) {
+            return mh;
+        }
+        MethodHandle filter = MethodHandles.insertArguments(
+                VARHANDLE_INVOKER_FILTER, 1, accessMode, type, Boolean.valueOf(exact));
+        return MethodHandles.filterArguments(mh, 0, filter);
     }
 
     public static SubmissionPublisher<?> newSubmissionPublisher() {
@@ -28,6 +66,16 @@ public final class RewindJava9Hooks {
         MethodHandle mh = vh.toMethodHandle(accessMode);
         RewindVarHandles.onToMethodHandle(vh, accessMode);
         return mh;
+    }
+
+    public static MethodHandle varHandleInvoker(VarHandle.AccessMode accessMode, MethodType type) {
+        MethodHandle mh = MethodHandles.varHandleInvoker(accessMode, type);
+        return wrapVarHandleInvoker(mh, accessMode, type, false);
+    }
+
+    public static MethodHandle varHandleExactInvoker(VarHandle.AccessMode accessMode, MethodType type) {
+        MethodHandle mh = MethodHandles.varHandleExactInvoker(accessMode, type);
+        return wrapVarHandleInvoker(mh, accessMode, type, true);
     }
 
     public static Cleaner cleanerCreate() {

@@ -1003,6 +1003,7 @@ enum CheckoutOutcome {
 /// and sampled fresh-process `eventHash` verification.
 pub struct WarmWorkerPool {
     server_cmd: WorkerCommand,
+    recorded_command: Vec<String>,
     config: WarmWorkerPoolConfig,
     state: Mutex<PoolState>,
     cvar: Condvar,
@@ -1020,8 +1021,13 @@ pub struct WarmWorkerPool {
 impl WarmWorkerPool {
     /// Create a new warm worker pool for `server_cmd` with the given `config`.
     pub fn new(server_cmd: WorkerCommand, config: WarmWorkerPoolConfig) -> Self {
+        let mut raw_cmd = Vec::with_capacity(1 + server_cmd.args.len());
+        raw_cmd.push(server_cmd.program.clone());
+        raw_cmd.extend(server_cmd.args.iter().cloned());
+        let recorded_command = crate::runner::expand_rewind_argfiles_in_command(&raw_cmd);
         Self {
             server_cmd,
+            recorded_command,
             config,
             state: Mutex::new(PoolState {
                 idle: Vec::new(),
@@ -1178,10 +1184,7 @@ impl WarmWorkerPool {
     }
 
     fn server_command_vec(&self) -> Vec<String> {
-        let mut cmd = Vec::with_capacity(1 + self.server_cmd.args.len());
-        cmd.push(self.server_cmd.program.clone());
-        cmd.extend(self.server_cmd.args.iter().cloned());
-        cmd
+        self.recorded_command.clone()
     }
 
     /// Execute a single run via the warm worker pool, checking `ResultCache` first,
@@ -4019,5 +4022,125 @@ run_dir = pathlib.Path(cfg["runDir"])
             crate::schema::OutcomeClass::TargetPass
         );
         assert_eq!(pool.stats().retired_workers, 1);
+    }
+
+    #[test]
+    fn warm_worker_persists_durable_cp_instead_of_ephemeral_argfile() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let _no_cache_guard = crate::runner::tests::lock_clear_no_cache();
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let argfile = dir.path().join("rewind-99-1-deadbeef00001111.args");
+        let cp = "/opt/a.jar:/opt/with space/b.jar";
+        fs::write(&argfile, format!("-cp \"{cp}\"\n")).unwrap();
+
+        let ev_text = "{\"step\":0,\"t\":0,\"tid\":\"T0\",\"kind\":\"RUN_START\",\"op\":\"start\",\"loc\":\"\",\"res\":\"\",\"detail\":\"ok\"}\n";
+        let shared_hash = compute_event_hash(ev_text.as_bytes());
+        let server_script = format!(
+            r#"
+import sys, json, pathlib
+ev = {ev_lit}
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg["op"] == "ping":
+        req_id = msg.get("requestId")
+        resp = {{"op": "pong"}}
+        if req_id is not None:
+            resp["requestId"] = req_id
+        print(json.dumps(resp), flush=True)
+    elif msg["op"] == "run":
+        cfg = msg["config"]
+        run_dir = pathlib.Path(cfg["runDir"])
+        (run_dir / "events.jsonl").write_text(ev, encoding="utf-8")
+        (run_dir / "schedule.bin").write_bytes(b"RWSCHED")
+        print(json.dumps({{
+            "op": "result",
+            "reusable": True,
+            "result": {{
+                "status": "pass",
+                "exitCode": 0,
+                "steps": 1,
+                "virtualTimeNs": 100,
+                "eventCount": 1,
+                "eventHash": "{shared_hash}",
+                "targetReached": True,
+                "targetEntry": True,
+                "validCompletion": True,
+                "failure": None,
+            }}
+        }}), flush=True)
+    elif msg["op"] == "shutdown":
+        break
+"#,
+            ev_lit = serde_json::to_string(ev_text).unwrap(),
+        );
+        let server_cmd = WorkerCommand {
+            program: py,
+            args: vec![
+                "-u".to_string(),
+                "-c".to_string(),
+                server_script,
+                format!("@{}", argfile.display()),
+                "--server".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: None,
+        };
+
+        struct DummyNoFallbackAdapter {
+            server_cmd: WorkerCommand,
+        }
+        impl WorkerAdapter for DummyNoFallbackAdapter {
+            fn build_command(&self, _: &RunRequest, _: &Path, _: &Path) -> Result<WorkerCommand> {
+                unreachable!("warm run must not fall back in this test")
+            }
+            fn build_server_command(&self, _: &RunRequest) -> Result<Option<WorkerCommand>> {
+                Ok(Some(self.server_cmd.clone()))
+            }
+            fn launch_fingerprint(&self, _: &RunRequest) -> String {
+                "warm-argfile-test".to_string()
+            }
+        }
+
+        let adapter = DummyNoFallbackAdapter {
+            server_cmd: server_cmd.clone(),
+        };
+        let pool = WarmWorkerPool::new(
+            server_cmd,
+            WarmWorkerPoolConfig {
+                max_workers: 1,
+                verify_sample_interval: None,
+                verify_non_pass: true,
+                ..WarmWorkerPoolConfig::default()
+            },
+        );
+        assert_eq!(pool.server_command_vec().iter().filter(|a| *a == "-cp").count(), 1);
+        assert!(pool.server_command_vec().windows(2).any(|w| w == ["-cp", cp]));
+
+        let mut req = sample_req(0);
+        req.no_cache = false;
+        let out = pool.execute_run(&store, &adapter, &req, 0).unwrap();
+        assert!(!out.cache_hit);
+        assert_eq!(pool.stats().warm_runs, 1);
+        assert!(out.record.command.windows(2).any(|w| w == ["-cp", cp]));
+        assert!(out
+            .record
+            .command
+            .iter()
+            .all(|a| !crate::runner::is_rewind_argfile_token(a)));
+
+        // Remove the ephemeral `.args` file and the source run directory; cache hit still has `-cp`.
+        let _ = fs::remove_file(&argfile);
+        let _ = store.delete_run(&out.record.run_id);
+        let hit = pool.execute_run(&store, &adapter, &req, 1).unwrap();
+        assert!(hit.cache_hit);
+        assert!(hit.record.command.windows(2).any(|w| w == ["-cp", cp]));
+        assert!(hit
+            .record
+            .command
+            .iter()
+            .all(|a| !crate::runner::is_rewind_argfile_token(a)));
     }
 }

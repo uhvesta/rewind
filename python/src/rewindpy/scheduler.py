@@ -7,6 +7,7 @@ import ctypes
 import fcntl
 import functools
 import gc
+import inspect
 import io
 import json
 import math
@@ -705,6 +706,36 @@ def is_safe_race_key_primitive(val: Any, *, _depth: int = 0) -> bool:
     return False
 
 
+_UNHASHABLE_BUILTIN_TYPES = (slice, list, dict, set, bytearray)
+
+
+def is_statically_hashable_nonprimitive(val: Any, *, _depth: int = 0) -> bool:
+    """Determine hashability via static type inspection without invoking user __hash__."""
+    if is_safe_race_key_primitive(val, _depth=_depth):
+        return True
+    if isinstance(val, _UNHASHABLE_BUILTIN_TYPES):
+        return False
+    val_type = type(val)
+    if val_type is tuple or val_type is frozenset:
+        if _depth >= 8:
+            return True
+        for item in val:
+            if not is_statically_hashable_nonprimitive(item, _depth=_depth + 1):
+                return False
+        return True
+    return inspect.getattr_static(val_type, "__hash__", None) is not None
+
+
+def resolve_nonprimitive_race_key(
+    raw_key: Any,
+    alloc_id_fn: Callable[[Any, str], str],
+) -> Any:
+    """Map a non-primitive subscript key to '*' or a logical identity ID without calling user hash()."""
+    if not is_statically_hashable_nonprimitive(raw_key):
+        return "*"
+    return alloc_id_fn(raw_key, type(raw_key).__name__)
+
+
 def normalize_subscript_key(base_obj: Any, raw_key: Any) -> Any:
     """Normalize valid negative integer indices against built-in list/deque length."""
     if (
@@ -905,8 +936,11 @@ class BarrierState:
     waiters: deque[int] = field(default_factory=deque)
     releasing_waiters: deque[int] = field(default_factory=deque)
     broken_gens: set[int] = field(default_factory=set)
+    draining_gen: int | None = None
+    draining_waiters: set[int] = field(default_factory=set)
     gen_vc: list[int] = field(default_factory=list)
     last_vc: list[int] = field(default_factory=list)
+    gen_last_vc: dict[int, list[int]] = field(default_factory=dict)
 
 
 def _safe_val_eq(a: Any, b: Any) -> bool:
@@ -3172,7 +3206,12 @@ class RewindScheduler:
         self._update_concurrency_epoch()
 
     def _update_concurrency_epoch(self) -> None:
-        concurrent = self.live_thread_count > 1 or self._active_asyncio_tasks > 1
+        race_active = self.detect_races or self.detect_check_then_act
+        concurrent = (
+            self.live_thread_count > 1
+            or self._active_asyncio_tasks > 1
+            or (race_active and self._has_unjoined_finished_threads)
+        )
         if concurrent != self._last_concurrent_epoch:
             self._last_concurrent_epoch = concurrent
             notify = getattr(self._monitor, "on_concurrency_epoch_changed", None)
@@ -3202,6 +3241,9 @@ class RewindScheduler:
             prev_caller_vc = list(caller.vc)
             has_prev_managed = hasattr(thread_obj, "_managed")
             prev_managed = getattr(thread_obj, "_managed", None)
+            has_prev_rewind_managed = hasattr(thread_obj, "_rewind_managed")
+            prev_rewind_managed = getattr(thread_obj, "_rewind_managed", None)
+            is_orig_thread_obj = not hasattr(thread_obj, "_rewind_started")
             creator_actor: tuple[int, int] | None = None
             prev_creator_actor_seq: int | None = None
             prio = (
@@ -3256,6 +3298,8 @@ class RewindScheduler:
                 self._threads_ordered.append(mt)
                 self._threads_ordered.sort(key=lambda x: x.tid)
             thread_obj._managed = mt
+            if is_orig_thread_obj:
+                thread_obj._rewind_managed = mt
             self.live_thread_count += 1
             self._worker_done_events.append(done_event)
             try:
@@ -3293,6 +3337,14 @@ class RewindScheduler:
                         delattr(thread_obj, "_managed")
                     except AttributeError:
                         pass
+                if is_orig_thread_obj:
+                    if has_prev_rewind_managed:
+                        thread_obj._rewind_managed = prev_rewind_managed
+                    else:
+                        try:
+                            delattr(thread_obj, "_rewind_managed")
+                        except AttributeError:
+                            pass
                 raise
 
         self._update_concurrency_epoch()
@@ -3533,6 +3585,8 @@ class RewindScheduler:
     def join_thread(self, mt: ManagedThread, timeout: float | None = None, loc: str = "") -> None:
         did_yield = False
         stale_done_event: Any = None
+        unjoined_cleared = False
+        early_return = False
         with self._sched_lock:
             caller = self._require_caller_locked()
             if mt.session_gen != self._session_gen or self._threads.get(mt.tid) is not mt:
@@ -3546,57 +3600,68 @@ class RewindScheduler:
                     if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
                         self._merge_joined_thread_vc_locked(caller, mt)
                     if mt.tid != 0:
+                        prev_unjoined = self._has_unjoined_finished_threads
                         self._joined_tids.add(mt.tid)
                         self._unjoined_finished_tids.discard(mt.tid)
                         self._has_unjoined_finished_threads = bool(self._unjoined_finished_tids)
+                        if prev_unjoined and not self._has_unjoined_finished_threads:
+                            unjoined_cleared = True
                     caller.join_epoch += 1
                     caller.joined_epochs[mt.tid] = caller.join_epoch
-                    return
-                deadline_ns = self._deadline_ns(timeout)
-                timed_out = False
-                eff_loc = self._turbo_eff_loc_locked(loc, caller.loc)
+                    early_return = True
+                if not early_return:
+                    deadline_ns = self._deadline_ns(timeout)
+                    timed_out = False
+                    eff_loc = self._turbo_eff_loc_locked(loc, caller.loc)
 
-                while mt.state != "finished":
-                    if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
-                        timed_out = True
-                        break
-                    caller.state = "blocked"
-                    caller.blocked_res = f"join:{mt.name}"
-                    caller.deadline_ns = deadline_ns
-                    caller.timed_out = False
-                    if caller.tid not in mt.join_waiters:
-                        mt.join_waiters.append(caller.tid)
-                    eff_loc = self._emit_event_locked(
-                        step=self.current_step,
-                        t=self.virtual_time_ns,
-                        tid=caller.name,
-                        kind="SYNC_BLOCK",
-                        op="thread.join",
-                        loc=eff_loc,
-                        res=mt.name,
-                        detail="",
-                    )
-                    did_yield = True
-                    self._schedule_decision_locked(
-                        caller=caller,
-                        decision_kind=DECISION_YIELD,
-                        op="thread.join",
-                        loc=eff_loc,
-                        res=mt.name,
-                    )
-                    if caller.timed_out:
+                    while mt.state != "finished":
+                        if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
+                            timed_out = True
+                            break
+                        caller.state = "blocked"
+                        caller.blocked_res = f"join:{mt.name}"
+                        caller.deadline_ns = deadline_ns
                         caller.timed_out = False
-                        timed_out = True
-                        break
-                if not timed_out and mt.state == "finished":
-                    if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
-                        self._merge_joined_thread_vc_locked(caller, mt)
-                    if mt.tid != 0:
-                        self._joined_tids.add(mt.tid)
-                        self._unjoined_finished_tids.discard(mt.tid)
-                        self._has_unjoined_finished_threads = bool(self._unjoined_finished_tids)
-                    caller.join_epoch += 1
-                    caller.joined_epochs[mt.tid] = caller.join_epoch
+                        if caller.tid not in mt.join_waiters:
+                            mt.join_waiters.append(caller.tid)
+                        eff_loc = self._emit_event_locked(
+                            step=self.current_step,
+                            t=self.virtual_time_ns,
+                            tid=caller.name,
+                            kind="SYNC_BLOCK",
+                            op="thread.join",
+                            loc=eff_loc,
+                            res=mt.name,
+                            detail="",
+                        )
+                        did_yield = True
+                        self._schedule_decision_locked(
+                            caller=caller,
+                            decision_kind=DECISION_YIELD,
+                            op="thread.join",
+                            loc=eff_loc,
+                            res=mt.name,
+                        )
+                        if caller.timed_out:
+                            caller.timed_out = False
+                            timed_out = True
+                            break
+                    if not timed_out and mt.state == "finished":
+                        if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
+                            self._merge_joined_thread_vc_locked(caller, mt)
+                        if mt.tid != 0:
+                            prev_unjoined = self._has_unjoined_finished_threads
+                            self._joined_tids.add(mt.tid)
+                            self._unjoined_finished_tids.discard(mt.tid)
+                            self._has_unjoined_finished_threads = bool(self._unjoined_finished_tids)
+                            if prev_unjoined and not self._has_unjoined_finished_threads:
+                                unjoined_cleared = True
+                        caller.join_epoch += 1
+                        caller.joined_epochs[mt.tid] = caller.join_epoch
+        if unjoined_cleared:
+            self._update_concurrency_epoch()
+        if early_return:
+            return
         if stale_done_event is not None:
             self.enter_external_wait()
             try:
@@ -7225,15 +7290,7 @@ class RewindScheduler:
                     sub_key = norm_k
                     obj_label = f"{obj_key[1]}[{norm_k!r}]"
             if not is_safe_race_key_primitive(raw_k):
-                if isinstance(raw_k, (slice, list, dict, set)):
-                    safe_k: Any = "*"
-                else:
-                    try:
-                        hash(raw_k)
-                    except TypeError:
-                        safe_k = "*"
-                    else:
-                        safe_k = self.alloc_race_obj_id(raw_k, type(raw_k).__name__)
+                safe_k = resolve_nonprimitive_race_key(raw_k, self.alloc_race_obj_id)
                 obj_key = ("subscr", obj_key[1], safe_k)
                 sub_key = safe_k
                 obj_label = f"{obj_key[1]}[*]" if safe_k == "*" else f"{obj_key[1]}[{safe_k!r}]"
@@ -8769,6 +8826,18 @@ class RewindScheduler:
         if did_yield:
             self.maybe_run_gc_chaos(loc=loc)
 
+    def _wake_barrier_releasing_waiters_locked(self, bst: BarrierState) -> list[int]:
+        woken: list[int] = []
+        while bst.releasing_waiters:
+            wtid = bst.releasing_waiters.popleft()
+            w = self._threads.get(wtid)
+            if w is not None and w.state == "blocked" and w.blocked_res == bst.res_id:
+                w.state = "runnable"
+                w.blocked_res = ""
+                w.deadline_ns = None
+                woken.append(wtid)
+        return woken
+
     def _wake_barrier_waiters_locked(self, bst: BarrierState) -> list[int]:
         woken: list[int] = []
         for q in (bst.waiters, bst.releasing_waiters):
@@ -8781,6 +8850,15 @@ class RewindScheduler:
                     w.deadline_ns = None
                     woken.append(wtid)
         return woken
+
+    def _finish_barrier_drain_locked(self, bst: BarrierState, tid: int, gen: int) -> list[int]:
+        if bst.draining_gen == gen and tid in bst.draining_waiters:
+            bst.draining_waiters.discard(tid)
+            if not bst.draining_waiters:
+                bst.draining_gen = None
+                bst.gen_last_vc.pop(gen, None)
+                return self._wake_barrier_releasing_waiters_locked(bst)
+        return []
 
     def barrier_wait(
         self,
@@ -8801,20 +8879,25 @@ class RewindScheduler:
             eff_timeout = bst.timeout if call_timeout is None else call_timeout
 
             eff_loc = self._turbo_eff_loc_locked(loc, caller.loc)
-            while bst.releasing and not bst.broken:
+            while (bst.releasing or bst.draining_waiters) and not bst.broken:
                 caller.state = "blocked"
                 caller.blocked_res = bst.res_id
                 caller.deadline_ns = None
                 caller.timed_out = False
                 if caller.tid not in bst.releasing_waiters:
                     bst.releasing_waiters.append(caller.tid)
-                self._schedule_decision_locked(
-                    caller=caller,
-                    decision_kind=DECISION_YIELD,
-                    op="barrier.wait",
-                    loc=eff_loc,
-                    res=bst.res_id,
-                )
+                try:
+                    self._schedule_decision_locked(
+                        caller=caller,
+                        decision_kind=DECISION_YIELD,
+                        op="barrier.wait",
+                        loc=eff_loc,
+                        res=bst.res_id,
+                    )
+                except BaseException:
+                    if caller.tid in bst.releasing_waiters:
+                        bst.releasing_waiters.remove(caller.tid)
+                    raise
             if caller.tid in bst.releasing_waiters:
                 bst.releasing_waiters.remove(caller.tid)
 
@@ -8853,7 +8936,7 @@ class RewindScheduler:
                     self._sched_lock.acquire()
                     bst.releasing = False
 
-                if bst.broken or gen in bst.broken_gens:
+                if gen in bst.broken_gens or (bst.generation == gen and bst.broken):
                     bst.count = 0
                     self._wake_barrier_waiters_locked(bst)
                     raise _t.BrokenBarrierError()
@@ -8862,10 +8945,16 @@ class RewindScheduler:
                     bst.count = 0
                     bst.generation += 1
                     if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
-                        bst.last_vc = list(bst.gen_vc)
+                        snap_vc = list(bst.gen_vc)
+                        bst.last_vc = snap_vc
                         bst.gen_vc.clear()
-                        self._merge_vc(caller.vc, bst.last_vc)
+                        self._merge_vc(caller.vc, snap_vc)
                         self._vc_inc(caller.vc, caller.tid)
+                        if bst.waiters:
+                            bst.gen_last_vc[gen] = snap_vc
+                    if bst.waiters:
+                        bst.draining_gen = gen
+                        bst.draining_waiters.update(bst.waiters)
                 woken_tids = self._wake_barrier_waiters_locked(bst)
                 if woken_tids:
                     self._record_wakeup_locked(woken_tids)
@@ -8888,7 +8977,7 @@ class RewindScheduler:
                 )
                 return idx
 
-            while bst.generation == gen and not bst.broken:
+            while bst.generation == gen and not bst.broken and gen not in bst.broken_gens:
                 if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
                     bst.broken = True
                     bst.count = 0
@@ -8912,17 +9001,24 @@ class RewindScheduler:
                     res=bst.res_id,
                     detail=f"gen={gen}",
                 )
-                self._schedule_decision_locked(
-                    caller=caller,
-                    decision_kind=DECISION_YIELD,
-                    op="barrier.wait",
-                    loc=eff_loc,
-                    res=bst.res_id,
-                )
-                if gen in bst.broken_gens or bst.broken:
+                try:
+                    self._schedule_decision_locked(
+                        caller=caller,
+                        decision_kind=DECISION_YIELD,
+                        op="barrier.wait",
+                        loc=eff_loc,
+                        res=bst.res_id,
+                    )
+                except BaseException:
+                    if caller.tid in bst.waiters:
+                        bst.waiters.remove(caller.tid)
+                    self._finish_barrier_drain_locked(bst, caller.tid, gen)
+                    raise
+                if gen in bst.broken_gens or (bst.generation == gen and bst.broken):
                     caller.timed_out = False
                     if caller.tid in bst.waiters:
                         bst.waiters.remove(caller.tid)
+                    self._finish_barrier_drain_locked(bst, caller.tid, gen)
                     raise _t.BrokenBarrierError()
                 if caller.timed_out:
                     caller.timed_out = False
@@ -8935,11 +9031,23 @@ class RewindScheduler:
                         self._sync_barrier_broken_locked(barrier_obj, True)
                         self._wake_barrier_waiters_locked(bst)
                         raise _t.BrokenBarrierError()
-            if bst.broken or gen in bst.broken_gens:
+            if gen in bst.broken_gens or (bst.generation == gen and bst.broken):
+                self._finish_barrier_drain_locked(bst, caller.tid, gen)
                 raise _t.BrokenBarrierError()
-            if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix and bst.last_vc:
-                self._merge_vc(caller.vc, bst.last_vc)
+            drain_vc = bst.gen_last_vc.get(gen, bst.last_vc)
+            if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix and drain_vc:
+                self._merge_vc(caller.vc, drain_vc)
                 self._vc_inc(caller.vc, caller.tid)
+            drain_woken = self._finish_barrier_drain_locked(bst, caller.tid, gen)
+            if drain_woken:
+                self._record_wakeup_locked(drain_woken)
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_UNBLOCK,
+                    op="barrier.release",
+                    loc=eff_loc,
+                    res=bst.res_id,
+                )
             return idx
 
     def barrier_reset(self, barrier_obj: Any, parties: int, action: Callable[[], Any] | None, timeout: float | None) -> None:

@@ -189,11 +189,13 @@ def ensure_supported_python() -> None:
 
 _ACTIVE_SESSION_LOCK = _orig.orig_Lock()
 _ACTIVE_SESSION_STACK: list[RewindSession] = []
+_ENTERING_SESSION: RewindSession | None = None
 
 
 def _reset_sessions_after_fork() -> None:
-    global _ACTIVE_SESSION_LOCK
+    global _ACTIVE_SESSION_LOCK, _ENTERING_SESSION
     _ACTIVE_SESSION_STACK.clear()
+    _ENTERING_SESSION = None
     _ACTIVE_SESSION_LOCK = _orig.orig_Lock()
 
 
@@ -338,8 +340,13 @@ class RewindSession:
         propagate_children: bool = False,
     ) -> None:
         ensure_supported_python()
-        if get_active_scheduler() is not None:
-            raise RuntimeError("Nested RewindSession is not supported")
+        with _ACTIVE_SESSION_LOCK:
+            if (
+                _ACTIVE_SESSION_STACK
+                or _ENTERING_SESSION is not None
+                or get_active_scheduler() is not None
+            ):
+                raise RuntimeError("Nested RewindSession is not supported")
 
         self.run_dir = Path(run_dir)
         with _orig.suspend_blockbuster():
@@ -689,18 +696,29 @@ class RewindSession:
                     restore_session_timezone(had_tz, prev_tz)
 
     def __enter__(self) -> RewindSession:
-        (
-            parent_schedule,
-            parent_events_data,
-            parent_meta_points,
-            schedule_seed,
-            effective_sota_seed,
-            resolved_parent_events_path,
-            sota_needed,
-            eff_net_replay,
-            validated_net_frames,
-        ) = self._resolve_initial_inputs()
+        global _ENTERING_SESSION
+        with _ACTIVE_SESSION_LOCK:
+            if (
+                _ACTIVE_SESSION_STACK
+                or _ENTERING_SESSION is not None
+                or get_active_scheduler() is not None
+            ):
+                raise RuntimeError("Nested RewindSession is not supported")
+            if self.scheduler is not None or self.monitor is not None:
+                raise RuntimeError("RewindSession is already active")
+            _ENTERING_SESSION = self
         try:
+            (
+                parent_schedule,
+                parent_events_data,
+                parent_meta_points,
+                schedule_seed,
+                effective_sota_seed,
+                resolved_parent_events_path,
+                sota_needed,
+                eff_net_replay,
+                validated_net_frames,
+            ) = self._resolve_initial_inputs()
             install_patches(
                 virtual_cpus=self.virtual_cpus,
                 timezone=self.timezone,
@@ -847,9 +865,14 @@ class RewindSession:
                     extra_roots=tuple(self.include_paths),
                 )
         except BaseException:
+            with _ACTIVE_SESSION_LOCK:
+                if _ENTERING_SESSION is self:
+                    _ENTERING_SESSION = None
             self._rollback_enter()
             raise
         with _ACTIVE_SESSION_LOCK:
+            if _ENTERING_SESSION is self:
+                _ENTERING_SESSION = None
             _ACTIVE_SESSION_STACK.append(self)
         return self
 

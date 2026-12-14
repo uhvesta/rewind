@@ -4,7 +4,8 @@ pub mod worker;
 use anyhow::Result;
 use clap::Args;
 use project::{
-    classify_target_kind, discover_project, discover_project_in, PreemptOn, RunnerMode,
+    classify_target_kind, classify_target_kind_args, discover_project, discover_project_in,
+    extract_target_token, PreemptOn, RunnerMode,
 };
 use rewind_cli_common::cli::{CheckArgs, CliStrategy};
 use rewind_cli_common::commands::{CliBackend, ExistingRunContext, ResolvedRunContext};
@@ -227,28 +228,36 @@ impl CliBackend for PythonBackend {
         args: &CheckArgs,
         timeout_virtual_ns: u64,
     ) -> Result<ResolvedRunContext> {
-        let hint = args.target.first().map(|s| s.as_str());
+        let hint = extract_target_token(&args.target)
+            .or_else(|| args.target.first().map(|s| s.as_str()));
         let proj = discover_project(
             self.extra.python.as_deref(),
             self.extra.venv.as_deref(),
             hint,
         )?;
 
-        let target = if args.target.is_empty() {
-            proj.tool_config
+        let (target, target_kind) = if args.target.is_empty() {
+            let target = proj
+                .tool_config
                 .target
                 .clone()
-                .unwrap_or_else(|| ".".to_string())
+                .unwrap_or_else(|| ".".to_string());
+            let target_kind = classify_target_kind(
+                self.extra.runner,
+                &proj.tool_config,
+                &proj.project_root,
+                &target,
+            );
+            (target, target_kind)
         } else {
-            join_target_args(&args.target)
+            let target_kind = classify_target_kind_args(
+                self.extra.runner,
+                &proj.tool_config,
+                &proj.project_root,
+                &args.target,
+            );
+            (join_target_args(&args.target), target_kind)
         };
-
-        let target_kind = classify_target_kind(
-            self.extra.runner,
-            &proj.tool_config,
-            &proj.project_root,
-            &target,
-        );
 
         let preempt_on = resolve_preempt_on(
             self.extra.preempt_on,
@@ -995,6 +1004,52 @@ mod tests {
 
         // Suppress unused mut warning cleanly while also testing record drift baseline.
         rec.timezone = DEFAULT_TIMEZONE.to_string();
+        let _ = std::fs::remove_dir_all(&proj_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_for_check_classifies_target_token_before_joining_extra_flags() {
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use std::os::unix::fs::PermissionsExt;
+
+        let proj_dir = std::env::temp_dir().join(format!(
+            "rewindpy_target_flags_classify_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&proj_dir);
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let test_file = proj_dir.join("example_test.py");
+        std::fs::write(&test_file, "def test_ok():\n    assert True\n").unwrap();
+        let fake_py = proj_dir.join("fake_python.sh");
+        std::fs::write(&fake_py, "#!/bin/sh\necho '3.12.0'\necho '1'\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        let target_str = test_file.to_string_lossy().into_owned();
+        let cli = RewindCli::<PythonCliExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--python",
+            fake_py.to_str().unwrap(),
+            "--",
+            &target_str,
+            "-q",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let backend = PythonBackend { extra: cli.extra };
+        let resolved = backend.resolve_for_check(&check_args, 1_000_000).unwrap();
+        assert_eq!(resolved.target_kind, "pytest");
+        assert_eq!(resolved.target, format!("{target_str} -q"));
+
         let _ = std::fs::remove_dir_all(&proj_dir);
     }
 }
