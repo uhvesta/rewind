@@ -308,8 +308,8 @@ def test_fork_server_preimport_preserves_rng_and_unpatched(
     try:
         fork_server._preimport_target_hints([str(mod_file)], tmp_path)
         assert _orig.orig_random_inst.getstate() == before
-        loaded = sys.modules[mod_name]
-        assert not isinstance(loaded.lock, patch.RewindLock)
+        assert mod_name not in sys.modules
+        assert not patch.is_patched()
     finally:
         sys.modules.pop(mod_name, None)
         sys.path[:] = orig_sys_path

@@ -1033,12 +1033,13 @@ fn push_unique(entries: &mut Vec<PathBuf>, candidate: PathBuf) {
     }
 }
 
-fn is_ignored_python_dir(name: &str) -> bool {
+fn is_ignored_python_dir(dir: &Path) -> bool {
+    let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
     name.starts_with('.')
         || name == "__pycache__"
         || name == "venv"
         || name == "node_modules"
-        || name == "target"
+        || rewind_core::hash::should_skip_python_target_dir(dir)
         || name == "dist"
         || name == "build"
         || name.ends_with(".egg-info")
@@ -1060,7 +1061,7 @@ fn dir_contains_py_or_subpackage(dir: &Path, max_depth: usize) -> bool {
             if name_str.ends_with(".py") {
                 return true;
             }
-        } else if path.is_dir() && !is_ignored_python_dir(&name_str) {
+        } else if path.is_dir() && !is_ignored_python_dir(&path) {
             subdirs.push(path);
         }
     }
@@ -1071,8 +1072,7 @@ fn dir_contains_py_or_subpackage(dir: &Path, max_depth: usize) -> bool {
 
 fn has_pep420_namespace_package(root: &Path) -> bool {
     for sub in sorted_child_dirs(root) {
-        let name = sub.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if is_ignored_python_dir(name) {
+        if is_ignored_python_dir(&sub) {
             continue;
         }
         if !sub.join("__init__.py").is_file() && dir_contains_py_or_subpackage(&sub, 3) {
@@ -1084,8 +1084,7 @@ fn has_pep420_namespace_package(root: &Path) -> bool {
 
 fn has_python_package_or_namespace(root: &Path) -> bool {
     for sub in sorted_child_dirs(root) {
-        let name = sub.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if is_ignored_python_dir(name) {
+        if is_ignored_python_dir(&sub) {
             continue;
         }
         if sub.join("__init__.py").is_file() || dir_contains_py_or_subpackage(&sub, 3) {
@@ -1151,8 +1150,7 @@ fn expand_workspace_glob_step(cur: &Path, segments: &[&str], out: &mut Vec<PathB
     if seg == "**" {
         expand_workspace_glob_step(cur, rest, out);
         for sub in sorted_child_dirs(cur) {
-            let name = sub.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if is_ignored_python_dir(name) {
+            if is_ignored_python_dir(&sub) {
                 continue;
             }
             expand_workspace_glob_step(&sub, segments, out);
@@ -1160,7 +1158,7 @@ fn expand_workspace_glob_step(cur: &Path, segments: &[&str], out: &mut Vec<PathB
     } else if seg.contains(['*', '?']) {
         for sub in sorted_child_dirs(cur) {
             let name = sub.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if is_ignored_python_dir(name) {
+            if is_ignored_python_dir(&sub) {
                 continue;
             }
             if glob_segment_matches(seg, name) {

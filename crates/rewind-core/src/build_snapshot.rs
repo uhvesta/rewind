@@ -408,9 +408,113 @@ fn discover_subproject_build_dirs(project_dir: &Path) -> Result<Vec<(String, Pat
     Ok(out)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SnapshotCacheContext {
+    project_dir: Option<PathBuf>,
+    gradle_args: Vec<String>,
+    snapshot_mode: Option<SnapshotMode>,
+    criu_vm: Option<String>,
+    turbo_prefix_until_step: Option<u64>,
+    jdk_vendor: Option<String>,
+    jdk_version: Option<u16>,
+    relevant_env: Vec<(String, String)>,
+}
+
+fn normalize_snapshot_project_dir(project_dir: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(project_dir) {
+        return canon;
+    }
+    if project_dir.is_absolute() {
+        return lexically_normalize(project_dir);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        return lexically_normalize(&cwd.join(project_dir));
+    }
+    lexically_normalize(project_dir)
+}
+
+fn collect_relevant_snapshot_env() -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| {
+            matches!(
+                k.as_str(),
+                "JAVA_HOME"
+                    | "GRADLE_OPTS"
+                    | "GRADLE_USER_HOME"
+                    | "JAVA_TOOL_OPTIONS"
+                    | "JDK_JAVA_OPTIONS"
+            ) || k.starts_with("ORG_GRADLE_PROJECT_")
+        })
+        .collect();
+    vars.sort();
+    vars
+}
+
+impl SnapshotCacheContext {
+    fn from_request(req: &AcceleratedEvalRequest<'_>) -> Self {
+        Self {
+            project_dir: Some(normalize_snapshot_project_dir(req.project_dir)),
+            gradle_args: req.gradle_args.to_vec(),
+            snapshot_mode: Some(req.snapshot.mode),
+            criu_vm: req.snapshot.criu_vm.clone(),
+            turbo_prefix_until_step: req.snapshot.turbo_prefix_until_step,
+            jdk_vendor: req.snapshot.jdk_vendor.clone(),
+            jdk_version: req.snapshot.jdk_version,
+            relevant_env: collect_relevant_snapshot_env(),
+        }
+    }
+
+    fn from_manual_capture(build_dir: &Path) -> Self {
+        let project_dir = if build_dir.file_name() == Some(std::ffi::OsStr::new("build")) {
+            build_dir.parent().map(|parent| {
+                let dir = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                normalize_snapshot_project_dir(dir)
+            })
+        } else {
+            None
+        };
+        Self {
+            project_dir,
+            gradle_args: Vec::new(),
+            snapshot_mode: None,
+            criu_vm: None,
+            turbo_prefix_until_step: None,
+            jdk_vendor: None,
+            jdk_version: None,
+            relevant_env: collect_relevant_snapshot_env(),
+        }
+    }
+
+    fn matches(&self, req_ctx: &Self) -> bool {
+        let proj_matches = match (&self.project_dir, &req_ctx.project_dir) {
+            (Some(a), Some(b)) => a == b,
+            (None, _) => true,
+            _ => false,
+        };
+        let mode_matches = match (self.snapshot_mode, req_ctx.snapshot_mode) {
+            (Some(a), Some(b)) => a == b,
+            (None, _) => true,
+            _ => false,
+        };
+        proj_matches
+            && mode_matches
+            && self.gradle_args == req_ctx.gradle_args
+            && self.criu_vm == req_ctx.criu_vm
+            && self.turbo_prefix_until_step == req_ctx.turbo_prefix_until_step
+            && self.jdk_vendor == req_ctx.jdk_vendor
+            && self.jdk_version == req_ctx.jdk_version
+            && self.relevant_env == req_ctx.relevant_env
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CachedPrefixEntry {
     snapshot: BuildPrefixSnapshot,
+    context: SnapshotCacheContext,
     cached_eval: Option<TaskOrderEval>,
 }
 
@@ -489,7 +593,7 @@ impl BuildPrefixSnapshotCache {
         order: &[String],
         min_prefix_len: usize,
     ) -> Option<(BuildPrefixSnapshot, usize)> {
-        self.find_longest_entry(order, min_prefix_len)
+        self.find_longest_entry(order, min_prefix_len, None)
             .map(|(entry, k)| (entry.snapshot.clone(), k))
     }
 
@@ -497,10 +601,16 @@ impl BuildPrefixSnapshotCache {
         &self,
         order: &[String],
         min_prefix_len: usize,
+        req_ctx: Option<&SnapshotCacheContext>,
     ) -> Option<(&CachedPrefixEntry, usize)> {
         let min_len = min_prefix_len.max(1);
         let mut best: Option<(&CachedPrefixEntry, usize)> = None;
         for entry in &self.entries {
+            if let Some(ctx) = req_ctx {
+                if !entry.context.matches(ctx) {
+                    continue;
+                }
+            }
             let k = entry.snapshot.prefix_tasks.len();
             if k < min_len || k > order.len() {
                 continue;
@@ -520,6 +630,18 @@ impl BuildPrefixSnapshotCache {
         prefix_tasks: &[String],
         build_dir: &Path,
         gradle_dir: Option<&Path>,
+    ) -> Result<BuildPrefixSnapshot> {
+        let ctx = SnapshotCacheContext::from_manual_capture(build_dir);
+        self.capture_prefix_snapshot_with_context(prefix_tasks, build_dir, gradle_dir, ctx, None)
+    }
+
+    fn capture_prefix_snapshot_with_context(
+        &mut self,
+        prefix_tasks: &[String],
+        build_dir: &Path,
+        gradle_dir: Option<&Path>,
+        context: SnapshotCacheContext,
+        cached_eval: Option<TaskOrderEval>,
     ) -> Result<BuildPrefixSnapshot> {
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -589,15 +711,36 @@ impl BuildPrefixSnapshotCache {
             subproject_build_snapshots,
             created_duration_ms: total_ms,
         };
-        self.insert_entry(snap.clone(), None);
+        self.insert_entry_with_context(snap.clone(), context, cached_eval);
         Ok(snap)
     }
 
+    #[cfg(test)]
     fn insert_entry(&mut self, snapshot: BuildPrefixSnapshot, cached_eval: Option<TaskOrderEval>) {
+        if let Some(existing) = self.entries.iter_mut().find(|e| {
+            e.snapshot.prefix_tasks == snapshot.prefix_tasks
+                && e.snapshot.build_snapshot_dir == snapshot.build_snapshot_dir
+        }) {
+            existing.snapshot = snapshot;
+            if cached_eval.is_some() {
+                existing.cached_eval = cached_eval;
+            }
+            return;
+        }
+        let ctx = SnapshotCacheContext::from_manual_capture(Path::new(""));
+        self.insert_entry_with_context(snapshot, ctx, cached_eval);
+    }
+
+    fn insert_entry_with_context(
+        &mut self,
+        snapshot: BuildPrefixSnapshot,
+        context: SnapshotCacheContext,
+        cached_eval: Option<TaskOrderEval>,
+    ) {
         if let Some(existing) = self
             .entries
             .iter_mut()
-            .find(|e| e.snapshot.prefix_tasks == snapshot.prefix_tasks)
+            .find(|e| e.snapshot.prefix_tasks == snapshot.prefix_tasks && e.context == context)
         {
             existing.snapshot = snapshot;
             if cached_eval.is_some() {
@@ -606,6 +749,7 @@ impl BuildPrefixSnapshotCache {
         } else {
             self.entries.push(CachedPrefixEntry {
                 snapshot,
+                context,
                 cached_eval,
             });
         }
@@ -965,8 +1109,9 @@ where
     // of length >= 3 while still reusing any already-cached prefix snapshot.
     let min_prefix_len = req.snapshot.threshold_steps.unwrap_or(3).max(1) as usize;
     let cache_lookup_min_len = req.snapshot.threshold_steps.unwrap_or(1).max(1) as usize;
+    let req_ctx = SnapshotCacheContext::from_request(req);
 
-    if let Some((entry, k)) = cache.find_longest_entry(req.order, cache_lookup_min_len) {
+    if let Some((entry, k)) = cache.find_longest_entry(req.order, cache_lookup_min_len, Some(&req_ctx)) {
         let snap = entry.snapshot.clone();
         let cached_eval = entry.cached_eval.clone();
         if k == req.order.len() && cached_eval.is_none() {
@@ -1027,8 +1172,13 @@ where
             } else {
                 None
             };
-            let snap = cache.capture_prefix_snapshot(prefix, &build_dir, gradle_opt)?;
-            cache.insert_entry(snap.clone(), Some(prefix_eval));
+            let snap = cache.capture_prefix_snapshot_with_context(
+                prefix,
+                &build_dir,
+                gradle_opt,
+                req_ctx,
+                Some(prefix_eval),
+            )?;
             stats.cow_clones += 1;
             stats.total_clone_ms += snap.created_duration_ms;
 
@@ -1743,7 +1893,8 @@ fn is_write_open_flags(flags_str: &str) -> bool {
 fn has_negative_return(after_paren: &str) -> bool {
     let trimmed = after_paren.trim();
     if let Some(rest) = trimmed.strip_prefix('=') {
-        return rest.trim_start().starts_with("-1");
+        let rest_trim = rest.trim_start();
+        return rest_trim.starts_with("-1") || rest_trim.starts_with('?');
     }
     false
 }
@@ -2036,6 +2187,48 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
     }
 }
 
+fn split_strace_pid_and_body(trimmed: &str) -> (&str, &str) {
+    if let Some(after_bracket) = trimmed.strip_prefix("[pid") {
+        let after_ws = after_bracket.trim_start();
+        if let Some((digits, rest)) = after_ws.split_once(']') {
+            let digits_trim = digits.trim();
+            if !digits_trim.is_empty() && digits_trim.bytes().all(|b| b.is_ascii_digit()) {
+                return (digits_trim, rest.trim_start());
+            }
+        }
+    }
+    let digit_len = trimmed
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digit_len > 0
+        && trimmed
+            .as_bytes()
+            .get(digit_len)
+            .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        return (&trimmed[..digit_len], trimmed[digit_len..].trim_start());
+    }
+    ("", trimmed)
+}
+
+fn strip_optional_strace_timestamp(body: &str) -> &str {
+    let trimmed = body.trim_start();
+    if let Some(ws_idx) = trimmed.find(|c: char| c.is_ascii_whitespace()) {
+        let tok = &trimmed[..ws_idx];
+        if !tok.is_empty()
+            && tok.bytes().any(|b| b.is_ascii_digit())
+            && tok.bytes().any(|b| b == b':' || b == b'.')
+            && tok
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b':' || b == b'.')
+        {
+            return trimmed[ws_idx..].trim_start();
+        }
+    }
+    trimmed
+}
+
 /// Parse `strace` (`openat`, `openat2`, `open`, `rename`, `renameat`, `renameat2`, `unlink`,
 /// `unlinkat`, `statx`, `newfstatat`, `getdents64`, `execve`), `dtruss`, or JSON syscall trace
 /// arrays into [`BuildSyscallEvent`]s.
@@ -2048,8 +2241,13 @@ pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
     }
 
     let mut events = Vec::new();
+    let mut pending: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+
     for line in raw.lines() {
         let line_trim = line.trim();
+        if line_trim.is_empty() {
+            continue;
+        }
         if line_trim.starts_with('{') {
             if let Ok(item) = serde_json::from_str::<Value>(line_trim) {
                 if let Some(mut arr) =
@@ -2060,6 +2258,52 @@ pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
                 }
             }
         }
+
+        let (pid_key, body) = split_strace_pid_and_body(line_trim);
+        let after_ts = strip_optional_strace_timestamp(body);
+
+        if let Some(after_resumed_prefix) = after_ts.strip_prefix("<... ") {
+            if let Some((sc_raw, tail)) = after_resumed_prefix.split_once(" resumed>") {
+                let sc_name = sc_raw.trim();
+                let popped = pending.get_mut(pid_key).and_then(|stack| {
+                    stack
+                        .iter()
+                        .rposition(|(pending_sc, _)| pending_sc == sc_name)
+                        .map(|idx| stack.remove(idx))
+                });
+                if let Some((_, mut joined)) = popped {
+                    joined.push_str(tail);
+                    let joined_trim = joined.trim();
+                    if let Some(next_prefix) = joined_trim.strip_suffix("<unfinished ...>") {
+                        pending
+                            .entry(pid_key.to_string())
+                            .or_default()
+                            .push((sc_name.to_string(), next_prefix.to_string()));
+                    } else if let Some(ev) = parse_trace_line(joined_trim) {
+                        events.push(ev);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(prefix) = line_trim.strip_suffix("<unfinished ...>") {
+            let (_, prefix_raw_body) = split_strace_pid_and_body(prefix.trim());
+            let prefix_body = strip_optional_strace_timestamp(prefix_raw_body);
+            let sc_name = prefix_body
+                .split('(')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("")
+                .to_string();
+            pending
+                .entry(pid_key.to_string())
+                .or_default()
+                .push((sc_name, prefix.to_string()));
+            continue;
+        }
+
         if let Some(ev) = parse_trace_line(line) {
             events.push(ev);
         }
@@ -2350,6 +2594,30 @@ pub fn audit_build_syscalls_from_trace(
     let mut undeclared_reads = Vec::new();
     let mut undeclared_writes = Vec::new();
 
+    let record_undeclared_write = |raw_path: &str,
+                                   op: BuildSyscallOp,
+                                   seen_writes: &mut BTreeSet<(String, BuildSyscallOp)>,
+                                   undeclared_writes: &mut Vec<BuildSyscallFinding>| {
+        if let Some(rel) =
+            resolve_trace_path_in_project(raw_path, &cfg.project_dir, &canonical_project)
+        {
+            if is_gradle_scaffolding_path(&rel) {
+                return;
+            }
+            if !matches_declared_path(&declared_outputs, &rel) && seen_writes.insert((rel.clone(), op))
+            {
+                undeclared_writes.push(BuildSyscallFinding {
+                    kind: "undeclared_write".to_string(),
+                    path: rel.clone(),
+                    op,
+                    suggested_fix: format!(
+                        "Declare output file '{rel}' with @OutputFile (e.g., outputs.file(\"{rel}\"))."
+                    ),
+                });
+            }
+        }
+    };
+
     for ev in &events {
         match ev.op {
             BuildSyscallOp::OpenRead => {
@@ -2375,44 +2643,17 @@ pub fn audit_build_syscalls_from_trace(
                 }
             }
             BuildSyscallOp::OpenWrite | BuildSyscallOp::Unlink => {
-                if let Some(rel) =
-                    resolve_trace_path_in_project(&ev.path, &cfg.project_dir, &canonical_project)
-                {
-                    if is_gradle_scaffolding_path(&rel) {
-                        continue;
-                    }
-                    if !matches_declared_path(&declared_outputs, &rel)
-                        && seen_writes.insert((rel.clone(), ev.op))
-                    {
-                        undeclared_writes.push(BuildSyscallFinding {
-                            kind: "undeclared_write".to_string(),
-                            path: rel.clone(),
-                            op: ev.op,
-                            suggested_fix: format!(
-                                "Declare output file '{rel}' with @OutputFile (e.g., outputs.file(\"{rel}\"))."
-                            ),
-                        });
-                    }
-                }
+                record_undeclared_write(&ev.path, ev.op, &mut seen_writes, &mut undeclared_writes);
             }
             BuildSyscallOp::Rename => {
-                let target_raw = ev.dst_path.as_deref().unwrap_or(&ev.path);
-                if let Some(rel) =
-                    resolve_trace_path_in_project(target_raw, &cfg.project_dir, &canonical_project)
-                {
-                    if !is_gradle_scaffolding_path(&rel)
-                        && !matches_declared_path(&declared_outputs, &rel)
-                        && seen_writes.insert((rel.clone(), ev.op))
-                    {
-                        undeclared_writes.push(BuildSyscallFinding {
-                            kind: "undeclared_write".to_string(),
-                            path: rel.clone(),
-                            op: ev.op,
-                            suggested_fix: format!(
-                                "Declare output file '{rel}' with @OutputFile (e.g., outputs.file(\"{rel}\"))."
-                            ),
-                        });
-                    }
+                record_undeclared_write(&ev.path, ev.op, &mut seen_writes, &mut undeclared_writes);
+                if let Some(dst_raw) = ev.dst_path.as_deref() {
+                    record_undeclared_write(
+                        dst_raw,
+                        ev.op,
+                        &mut seen_writes,
+                        &mut undeclared_writes,
+                    );
                 }
             }
         }
@@ -3340,13 +3581,14 @@ mod tests {
             .suggested_fix
             .contains("@InputFile"));
 
-        assert_eq!(dirty_report.undeclared_writes.len(), 3);
+        assert_eq!(dirty_report.undeclared_writes.len(), 4);
         let write_paths: Vec<&str> = dirty_report
             .undeclared_writes
             .iter()
             .map(|f| f.path.as_str())
             .collect();
         assert!(write_paths.contains(&"build/generated/extra.txt"));
+        assert!(write_paths.contains(&"build/tmp/stage.bin"));
         assert!(write_paths.contains(&"build/dist/renamed.bin"));
         assert!(write_paths.contains(&"build/stale/deleted.txt"));
         assert!(dirty_report
@@ -3388,7 +3630,7 @@ mod tests {
         assert!(!log_report.passed);
         assert_eq!(log_report.tracer_mode, "syscall_log");
         assert_eq!(log_report.undeclared_reads.len(), 1);
-        assert_eq!(log_report.undeclared_writes.len(), 3);
+        assert_eq!(log_report.undeclared_writes.len(), 4);
     }
 
     #[test]
@@ -4067,5 +4309,367 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn u_stat_03_snapshot_cache_separates_entries_by_full_request_context() {
+        let proj_a = tempdir().unwrap();
+        let proj_b = tempdir().unwrap();
+        for p in [proj_a.path(), proj_b.path()] {
+            fs::write(p.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+            fs::write(p.join("build.gradle.kts"), "").unwrap();
+        }
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+        let mut stats = BuildSnapshotStats::default();
+
+        let order_prefix = vec![":p1".to_string(), ":p2".to_string(), ":p3".to_string()];
+        let order_1 = vec![
+            ":p1".to_string(),
+            ":p2".to_string(),
+            ":p3".to_string(),
+            ":s1".to_string(),
+            ":s2".to_string(),
+            ":s3".to_string(),
+        ];
+        let order_2 = vec![
+            ":p1".to_string(),
+            ":p2".to_string(),
+            ":p3".to_string(),
+            ":s3".to_string(),
+            ":s2".to_string(),
+            ":s1".to_string(),
+        ];
+
+        let cfg_alpha = SnapshotRunConfig {
+            mode: SnapshotMode::Vm,
+            threshold_steps: Some(3),
+            jdk_vendor: Some("temurin".to_string()),
+            jdk_version: Some(17),
+            ..Default::default()
+        };
+        let args_alpha = vec!["-Pmode=alpha".to_string(), "--offline".to_string()];
+
+        // 1. Seed cache under proj_a + args_alpha + cfg_alpha.
+        let mut calls: Vec<(Vec<String>, bool)> = Vec::new();
+        let eval_1 = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj_a.path(),
+                tasks: &order_1,
+                gradle_args: &args_alpha,
+                output_files: &[],
+                order: &order_1,
+                snapshot: &cfg_alpha,
+            },
+            |tasks, clean| {
+                calls.push((tasks.to_vec(), clean));
+                fs::create_dir_all(proj_a.path().join("build")).unwrap();
+                fs::write(proj_a.path().join("build/mode.txt"), "alpha").unwrap();
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(eval_1.passed);
+        assert_eq!(stats.prefix_hits, 0);
+        assert_eq!(
+            calls,
+            vec![
+                (vec![":p1".into(), ":p2".into(), ":p3".into()], true),
+                (vec![":s1".into(), ":s2".into(), ":s3".into()], false),
+            ]
+        );
+
+        // 2. Varying Gradle args (`-Pmode=beta`) must NOT hit prefix or exact-prefix cache!
+        let args_beta = vec!["-Pmode=beta".to_string(), "--offline".to_string()];
+        calls.clear();
+        let eval_diff_args = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj_a.path(),
+                tasks: &order_prefix,
+                gradle_args: &args_beta,
+                output_files: &[],
+                order: &order_prefix,
+                snapshot: &cfg_alpha,
+            },
+            |tasks, clean| {
+                calls.push((tasks.to_vec(), clean));
+                Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: "beta failed".to_string(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(!eval_diff_args.passed);
+        assert_eq!(stats.prefix_hits, 0);
+        assert_eq!(calls, vec![(order_prefix.clone(), true)]);
+
+        // 3. Varying project_dir (`proj_b`) must NOT hit cache!
+        calls.clear();
+        let _ = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj_b.path(),
+                tasks: &order_prefix,
+                gradle_args: &args_alpha,
+                output_files: &[],
+                order: &order_prefix,
+                snapshot: &cfg_alpha,
+            },
+            |tasks, clean| {
+                calls.push((tasks.to_vec(), clean));
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.prefix_hits, 0);
+        assert_eq!(calls, vec![(order_prefix.clone(), true)]);
+
+        // 4. Varying JDK version / snapshot mode must NOT hit cache!
+        let cfg_jdk21 = SnapshotRunConfig {
+            jdk_version: Some(21),
+            ..cfg_alpha.clone()
+        };
+        let cfg_turbo = SnapshotRunConfig {
+            mode: SnapshotMode::Turbo,
+            turbo_prefix_until_step: Some(2),
+            ..cfg_alpha.clone()
+        };
+        for incompatible_cfg in [&cfg_jdk21, &cfg_turbo] {
+            calls.clear();
+            let _ = evaluate_task_order_with_snapshot_cache(
+                &mut cache,
+                &mut stats,
+                &AcceleratedEvalRequest {
+                    project_dir: proj_a.path(),
+                    tasks: &order_prefix,
+                    gradle_args: &args_alpha,
+                    output_files: &[],
+                    order: &order_prefix,
+                    snapshot: incompatible_cfg,
+                },
+                |tasks, clean| {
+                    calls.push((tasks.to_vec(), clean));
+                    Ok(TaskOrderEval {
+                        passed: true,
+                        output_hashes: BTreeMap::new(),
+                        excerpt: String::new(),
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(stats.prefix_hits, 0);
+            assert_eq!(calls, vec![(order_prefix.clone(), true)]);
+        }
+
+        // 5. Same context (`proj_a` + `args_alpha` + `cfg_alpha`) with a new suffix DOES hit!
+        fs::remove_dir_all(proj_a.path().join("build")).unwrap();
+        calls.clear();
+        let eval_hit = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj_a.path(),
+                tasks: &order_2,
+                gradle_args: &args_alpha,
+                output_files: &[],
+                order: &order_2,
+                snapshot: &cfg_alpha,
+            },
+            |tasks, clean| {
+                calls.push((tasks.to_vec(), clean));
+                assert!(!clean);
+                assert_eq!(
+                    fs::read_to_string(proj_a.path().join("build/mode.txt")).unwrap(),
+                    "alpha"
+                );
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(eval_hit.passed);
+        assert_eq!(stats.prefix_hits, 1);
+        assert_eq!(
+            calls,
+            vec![(vec![":s3".into(), ":s2".into(), ":s1".into()], false)]
+        );
+
+        // 6. SnapshotCacheContext::matches rejects relevant_env mismatches (e.g. JAVA_HOME / GRADLE_OPTS).
+        let ctx_a = SnapshotCacheContext {
+            project_dir: Some(proj_a.path().to_path_buf()),
+            gradle_args: args_alpha.clone(),
+            snapshot_mode: Some(SnapshotMode::Vm),
+            criu_vm: None,
+            turbo_prefix_until_step: None,
+            jdk_vendor: Some("temurin".to_string()),
+            jdk_version: Some(17),
+            relevant_env: vec![("JAVA_HOME".to_string(), "/jdks/17".to_string())],
+        };
+        let mut ctx_b = ctx_a.clone();
+        ctx_b.relevant_env = vec![("JAVA_HOME".to_string(), "/jdks/21".to_string())];
+        assert!(ctx_a.matches(&ctx_a));
+        assert!(!ctx_a.matches(&ctx_b));
+    }
+
+    #[test]
+    fn u_stat_05_rejoins_multithreaded_strace_unfinished_and_resumed_lines() {
+        let trace = "\
+101 openat(AT_FDCWD, \"/ws/src/HiddenA.java\", O_RDONLY <unfinished ...>
+102 openat(AT_FDCWD, \"/ws/build/dirtyA.bin\", O_WRONLY|O_CREAT|O_TRUNC, <unfinished ...>
+[pid 202] 12:00:01.000100 statx(AT_FDCWD, \"/ws/src/StatInput.txt\", AT_STATX_SYNC_AS_STAT, <unfinished ...>
+303 12:00:01.000200 openat(AT_FDCWD, \"/ws/src/ShouldIgnoreMiss.txt\", O_RDONLY <unfinished ...>
+404 openat(AT_FDCWD, \"/ws/src/Interrupted.txt\", O_RDONLY <unfinished ...>
+102 <... openat resumed> 0644) = 5
+101 <... openat resumed> ) = 4
+[pid 202] 12:00:01.000300 <... statx resumed> STATX_ALL, {stx_mask=0x7ff}) = 0
+303 12:00:01.000400 <... openat resumed> ) = -1 ENOENT (No such file or directory)
+404 openat(AT_FDCWD, \"/ws/src/SignalHandlerRead.txt\", O_RDONLY) = 6
+404 <... openat resumed> ) = ? ERESTARTSYS (To be restarted)
+505 renameat2(AT_FDCWD, \"/ws/build/src.bin\", AT_FDCWD, <unfinished ...>
+606 unlinkat(AT_FDCWD, <unfinished ...>
+606 <... unlinkat resumed> \"/ws/build/removed.bin\", 0) = 0
+505 <... renameat2 resumed> \"/ws/build/dst.bin\", RENAME_NOREPLACE) = 0
+";
+        let events = parse_build_syscall_trace(trace);
+        let paths: Vec<(BuildSyscallOp, &str, Option<&str>)> = events
+            .iter()
+            .map(|e| (e.op, e.path.as_str(), e.dst_path.as_deref()))
+            .collect();
+
+        assert_eq!(
+            paths,
+            vec![
+                (BuildSyscallOp::OpenWrite, "/ws/build/dirtyA.bin", None),
+                (BuildSyscallOp::OpenRead, "/ws/src/HiddenA.java", None),
+                (BuildSyscallOp::OpenRead, "/ws/src/StatInput.txt", None),
+                (BuildSyscallOp::OpenRead, "/ws/src/SignalHandlerRead.txt", None),
+                (BuildSyscallOp::Unlink, "/ws/build/removed.bin", None),
+                (
+                    BuildSyscallOp::Rename,
+                    "/ws/build/src.bin",
+                    Some("/ws/build/dst.bin"),
+                ),
+            ],
+            "parsed events: {events:#?}"
+        );
+
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{"tasks": [{"taskPath": ":app", "inputFiles": ["src/Main.java"], "outputFiles": ["build/declared.out"]}]}"#,
+        )
+        .unwrap();
+        let proj_str = proj.path().display().to_string();
+        let mt_audit_trace = format!(
+            "\
+701 openat(AT_FDCWD, \"{proj_str}/src/Undeclared.java\", O_RDONLY <unfinished ...>
+702 openat(AT_FDCWD, \"{proj_str}/build/declared.out\", O_WRONLY|O_CREAT, 0644) = 3
+703 renameat(AT_FDCWD, \"{proj_str}/build/undeclared_src.dat\", AT_FDCWD, \"{proj_str}/build/declared.out\" <unfinished ...>
+701 <... openat resumed> ) = 4
+703 <... renameat resumed> ) = 0
+"
+        );
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+        let rep = audit_build_syscalls_from_trace(&cfg, &mt_audit_trace, "syscall_log").unwrap();
+        assert!(!rep.passed);
+        assert_eq!(rep.undeclared_reads.len(), 1);
+        assert_eq!(rep.undeclared_reads[0].path, "src/Undeclared.java");
+        assert_eq!(rep.undeclared_writes.len(), 1);
+        assert_eq!(rep.undeclared_writes[0].path, "build/undeclared_src.dat");
+    }
+
+    #[test]
+    fn u_stat_06_rename_validates_both_source_and_destination_as_writes() {
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":pack",
+                    "inputFiles": ["src/keep.dat"],
+                    "outputFiles": ["build/declared/stage.bin", "build/declared/final.bin"]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let p = proj.path().display().to_string();
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":pack".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+
+        // 1. Renaming an undeclared (or input-only!) source into a declared output MUST fail.
+        let trace_undeclared_src = format!(
+            "\
+10 rename(\"{p}/src/keep.dat\", \"{p}/build/declared/final.bin\") = 0
+10 renameat(AT_FDCWD, \"{p}/build/undeclared_tmp.dat\", AT_FDCWD, \"{p}/build/declared/stage.bin\") = 0
+"
+        );
+        let rep_src =
+            audit_build_syscalls_from_trace(&cfg, &trace_undeclared_src, "syscall_log").unwrap();
+        assert!(!rep_src.passed);
+        let src_writes: Vec<&str> = rep_src
+            .undeclared_writes
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(src_writes, vec!["src/keep.dat", "build/undeclared_tmp.dat"]);
+        assert!(rep_src
+            .undeclared_writes
+            .iter()
+            .all(|f| f.op == BuildSyscallOp::Rename));
+
+        // 2. Renaming a declared output to an undeclared destination MUST fail on dst.
+        let trace_undeclared_dst = format!(
+            "10 renameat2(AT_FDCWD, \"{p}/build/declared/stage.bin\", AT_FDCWD, \"{p}/build/undeclared_out.bin\", 0) = 0\n"
+        );
+        let rep_dst =
+            audit_build_syscalls_from_trace(&cfg, &trace_undeclared_dst, "syscall_log").unwrap();
+        assert!(!rep_dst.passed);
+        assert_eq!(rep_dst.undeclared_writes.len(), 1);
+        assert_eq!(rep_dst.undeclared_writes[0].path, "build/undeclared_out.bin");
+        assert_eq!(rep_dst.undeclared_writes[0].op, BuildSyscallOp::Rename);
+
+        // 3. Renaming between two declared outputs passes cleanly.
+        let trace_ok = format!(
+            "10 renameat2(AT_FDCWD, \"{p}/build/declared/stage.bin\", AT_FDCWD, \"{p}/build/declared/final.bin\", 0) = 0\n"
+        );
+        let rep_ok = audit_build_syscalls_from_trace(&cfg, &trace_ok, "syscall_log").unwrap();
+        assert!(rep_ok.passed, "expected pass, got {rep_ok:#?}");
+        assert!(rep_ok.undeclared_writes.is_empty());
     }
 }

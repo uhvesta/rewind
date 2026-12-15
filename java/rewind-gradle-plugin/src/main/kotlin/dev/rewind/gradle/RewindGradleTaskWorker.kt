@@ -30,6 +30,7 @@ import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
@@ -440,41 +441,144 @@ object RewindGradleTaskWorker {
 
     /**
      * Safely clears and recreates declared [outputDirs], refusing to touch blank paths,
-     * filesystem roots, [projectDir] itself, or any ancestor of [projectDir].
+     * filesystem roots, [projectDir] itself, any ancestor of [projectDir], or paths that
+     * traverse symlinks outside [projectDir] / under [projectDir]. If an output dir itself
+     * is a symlink, only the symlink itself is removed (or refused) without deleting its target.
      */
     fun resetOutputDirs(outputDirs: List<String>, projectDir: String?) {
-        val projectPath = projectDir
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?.let { normalizePath(File(it)) }
+        val trimmedProject = projectDir?.trim()?.takeIf { it.isNotEmpty() }
+        val projectFile = trimmedProject?.let { File(it) }
+        val projectRaw = projectFile?.toPath()?.toAbsolutePath()?.normalize()
+        val projectPath = projectFile?.let { normalizePath(it) }
 
         for (rawDir in outputDirs) {
             val trimmed = rawDir.trim()
             if (trimmed.isEmpty()) continue
-            val dir = File(trimmed)
-            val normDir = normalizePath(dir)
+            val rawFile = File(trimmed).let { f ->
+                if (f.isAbsolute || projectFile == null) f else File(projectFile, trimmed)
+            }
+            val rawPath = rawFile.toPath().toAbsolutePath()
+            if (rawPath.nameCount == 0 || rawPath.parent == null) continue
+
+            val (safeRawPath, underProjectRoot) = resolveUnfollowedOutputPath(rawPath, projectRaw, projectPath)
+                ?: continue
+            if (safeRawPath.nameCount == 0 || safeRawPath.parent == null) continue
+            if (projectRaw != null && projectRaw.startsWith(safeRawPath)) {
+                // Refuses raw projectDir itself and any ancestor of raw projectDir
+                continue
+            }
+
+            if (Files.isSymbolicLink(safeRawPath)) {
+                if (projectPath != null) {
+                    val symTargetCanon = normalizePath(safeRawPath.toFile())
+                    if (symTargetCanon.nameCount == 0 || symTargetCanon.parent == null || projectPath.startsWith(symTargetCanon)) {
+                        continue
+                    }
+                }
+                if (underProjectRoot || projectPath == null) {
+                    Files.deleteIfExists(safeRawPath)
+                    if (underProjectRoot) {
+                        Files.createDirectories(safeRawPath)
+                    }
+                }
+                continue
+            }
+
+            val normDir = normalizePath(safeRawPath.toFile())
             if (normDir.nameCount == 0 || normDir.parent == null) continue
             if (projectPath != null && projectPath.startsWith(normDir)) {
                 // Refuses projectDir itself and any ancestor of projectDir
                 continue
             }
-            if (Files.isSymbolicLink(normDir)) {
-                Files.deleteIfExists(normDir)
-                Files.createDirectories(normDir)
-                continue
-            }
-            if (Files.isDirectory(normDir)) {
-                Files.list(normDir).use { children ->
+            if (Files.isDirectory(safeRawPath, LinkOption.NOFOLLOW_LINKS)) {
+                Files.list(safeRawPath).use { children ->
                     children.forEach { child -> deleteRecursivelySafe(child) }
                 }
-            } else if (Files.exists(normDir)) {
-                Files.deleteIfExists(normDir)
-                Files.createDirectories(normDir)
+            } else if (Files.exists(safeRawPath, LinkOption.NOFOLLOW_LINKS)) {
+                Files.deleteIfExists(safeRawPath)
+                Files.createDirectories(safeRawPath)
             } else {
-                Files.createDirectories(normDir)
+                Files.createDirectories(safeRawPath)
             }
         }
     }
+
+    private fun isKnownSystemSymlinkPrefix(path: Path): Boolean {
+        if (!Files.isSymbolicLink(path)) return false
+        val osName = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
+        if (!osName.contains("mac") && !osName.contains("darwin")) return false
+        val rawStr = path.toAbsolutePath().toString()
+        return rawStr == "/var" || rawStr == "/tmp" || rawStr == "/etc"
+    }
+
+    private fun isAllowedAncestorSymlink(path: Path, projectRaw: Path?, projectCanon: Path?): Boolean {
+        if (projectRaw != null && projectRaw.startsWith(path)) return true
+        if (projectCanon != null && projectCanon.startsWith(path)) return true
+        return isKnownSystemSymlinkPrefix(path)
+    }
+
+    private fun resolveUnfollowedOutputPath(
+        rawPath: Path,
+        projectRaw: Path?,
+        projectCanon: Path?
+    ): Pair<Path, Boolean>? {
+        val root = rawPath.root ?: return null
+        val parts = mutableListOf<String>()
+        for (i in 0 until rawPath.nameCount) {
+            val part = rawPath.getName(i).toString()
+            if (part.isNotEmpty() && part != ".") {
+                parts.add(part)
+            }
+        }
+        if (parts.isEmpty()) return null
+
+        var cur = root
+        var underProjectRoot = false
+        for (i in parts.indices) {
+            val part = parts[i]
+            val isLast = (i == parts.lastIndex)
+            if (part == "..") {
+                if (Files.isSymbolicLink(cur) && !isAllowedAncestorSymlink(cur, projectRaw, projectCanon)) {
+                    return null
+                }
+                val parent = cur.parent ?: return null
+                if (underProjectRoot && ((projectRaw != null && cur == projectRaw) ||
+                        (projectCanon != null && normalizePath(cur.toFile()) == projectCanon))) {
+                    underProjectRoot = false
+                }
+                cur = parent
+                continue
+            }
+
+            cur = cur.resolve(part)
+            val matchesRawProject = projectRaw != null && cur == projectRaw
+            val matchesCanonProject = !underProjectRoot && projectCanon != null && normalizePath(cur.toFile()) == projectCanon
+            if (!underProjectRoot && (matchesRawProject || matchesCanonProject)) {
+                if (!matchesRawProject && Files.isSymbolicLink(cur)) {
+                    // External symlink pointing to projectDir itself
+                    return null
+                }
+                underProjectRoot = true
+                if (isLast) {
+                    // Output dir IS the project root
+                    return null
+                }
+                continue
+            }
+
+            if (!isLast && Files.isSymbolicLink(cur)) {
+                if (underProjectRoot || !isAllowedAncestorSymlink(cur, projectRaw, projectCanon)) {
+                    return null
+                }
+            }
+        }
+        return cur to underProjectRoot
+    }
+
+    private fun isSupportedBundleKind(bundleKind: String): Boolean =
+        bundleKind == KIND_JAVA_COMPILE ||
+            bundleKind == KIND_JAVA_EXEC ||
+            bundleKind == KIND_CUSTOM_TASK_ACTION
 
     fun replayBundle(
         bundleFile: File,
@@ -511,6 +615,17 @@ object RewindGradleTaskWorker {
         }
 
         val bundleKind = RewindJson.asString(obj["bundleKind"]).orEmpty()
+        if (!isSupportedBundleKind(bundleKind)) {
+            return ReplayResult(
+                ok = false,
+                status = "error",
+                exitCode = 2,
+                durationMs = elapsedMs(),
+                failureClass = "IllegalArgumentException",
+                failureMessage = "Unsupported bundleKind: '$bundleKind'"
+            )
+        }
+
         val projectDir = RewindJson.asString(obj["projectDir"])
         val outputDirs = RewindJson.asStringList(obj["outputDirs"])
         if (resetOutputs && outputDirs.isNotEmpty()) {
@@ -532,14 +647,7 @@ object RewindGradleTaskWorker {
             KIND_JAVA_COMPILE -> replayJavaCompile(obj, ::elapsedMs)
             KIND_JAVA_EXEC -> replayJavaExec(obj, projectDir, overrideArgs, overrideEnv, fork, ::elapsedMs)
             KIND_CUSTOM_TASK_ACTION -> replayCustomTaskAction(obj, ::elapsedMs)
-            else -> ReplayResult(
-                ok = false,
-                status = "error",
-                exitCode = 2,
-                durationMs = elapsedMs(),
-                failureClass = "IllegalArgumentException",
-                failureMessage = "Unsupported bundleKind: '$bundleKind'"
-            )
+            else -> throw AssertionError("Unreachable bundleKind: $bundleKind")
         }
     }
 
@@ -1315,7 +1423,7 @@ object RewindGradleTaskWorker {
             Files.deleteIfExists(path)
             return
         }
-        if (Files.isDirectory(path)) {
+        if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
             Files.list(path).use { children ->
                 children.forEach { deleteRecursivelySafe(it) }
             }

@@ -88,9 +88,17 @@ static bool trace_file_contains_path(const char *file_path,
 #if defined(__APPLE__)
 #define TEST_CLOSE(fd) rewind_close(fd)
 #define TEST_DUP2(oldfd, newfd) rewind_dup2(oldfd, newfd)
+#define TEST_OPEN(p, flags) rewind_open(p, flags)
+#define TEST_OPENAT(dfd, p, flags) rewind_openat(dfd, p, flags)
+#define TEST_STAT(p, st) rewind_stat(p, st)
+#define TEST_LSTAT(p, st) rewind_lstat(p, st)
 #else
 #define TEST_CLOSE(fd) close(fd)
 #define TEST_DUP2(oldfd, newfd) dup2(oldfd, newfd)
+#define TEST_OPEN(p, flags) open(p, flags)
+#define TEST_OPENAT(dfd, p, flags) openat(dfd, p, flags)
+#define TEST_STAT(p, st) stat(p, st)
+#define TEST_LSTAT(p, st) lstat(p, st)
 #endif
 
 static void reset_trace_state_for_test(void) {
@@ -445,6 +453,218 @@ static void test_shm_acquire_slots_exact_full_ring(void) {
     g_shm_slot_mask = 0u;
 }
 
+static size_t trace_file_count_pair(const char *file_path,
+                                      uint8_t expected_opcode,
+                                      const char *expected_req,
+                                      const char *expected_res) {
+    int fd = rewind_raw_open(file_path, O_RDONLY, 0);
+    CHECK(fd >= 0);
+
+    RewindTraceRingHeader hdr;
+    CHECK(rewind_pread_exact(fd, &hdr, sizeof(hdr), 0));
+    CHECK(memcmp(hdr.magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN) == 0);
+
+    struct stat st;
+    CHECK(fstat(fd, &st) == 0);
+    CHECK((size_t)st.st_size >= sizeof(hdr));
+    size_t total_payload = (size_t)st.st_size - sizeof(hdr);
+    CHECK(total_payload % sizeof(RewindTraceSlot) == 0);
+
+    size_t n_slots = total_payload / sizeof(RewindTraceSlot);
+    size_t matches = 0u;
+
+    char assembled[4096];
+    size_t assembled_len = 0u;
+    uint8_t active_op = 0u;
+    uint32_t active_pid = 0u;
+    uint64_t active_id = 0u;
+    bool in_chain = false;
+
+    for (size_t i = 0; i < n_slots; i++) {
+        RewindTraceSlot slot;
+        CHECK(rewind_pread_exact(fd, &slot, sizeof(slot),
+                                 (off_t)(sizeof(hdr) + i * sizeof(slot))));
+        if ((slot.flags & REWIND_TRACE_FLAG_COMMITTED) == 0 ||
+            (slot.flags & REWIND_TRACE_FLAG_IN_PROGRESS) != 0) {
+            continue;
+        }
+        CHECK(slot.path_len <= REWIND_TRACE_SLOT_PATH_CAP);
+
+        bool has_more = (slot.flags & REWIND_TRACE_FLAG_MORE) != 0;
+        if (slot.opcode == REWIND_TRACE_OP_CONT) {
+            CHECK(in_chain);
+            CHECK(slot.pid == active_pid && slot.event_id == active_id);
+            CHECK(assembled_len + slot.path_len <= sizeof(assembled));
+            memcpy(assembled + assembled_len, slot.path, slot.path_len);
+            assembled_len += slot.path_len;
+        } else {
+            CHECK(!in_chain);
+            active_op = slot.opcode;
+            active_pid = slot.pid;
+            active_id = slot.event_id;
+            assembled_len = slot.path_len;
+            memcpy(assembled, slot.path, slot.path_len);
+            in_chain = true;
+        }
+
+        if (!has_more) {
+            in_chain = false;
+            if (active_op == expected_opcode) {
+                const void *nul = memchr(assembled, '\0', assembled_len);
+                size_t req_len = nul != NULL
+                                     ? (size_t)((const char *)nul - assembled)
+                                     : assembled_len;
+                const char *res_ptr = nul != NULL ? ((const char *)nul + 1) : NULL;
+                size_t res_len = nul != NULL ? (assembled_len - req_len - 1u) : 0u;
+
+                bool req_ok = strlen(expected_req) == req_len &&
+                              memcmp(assembled, expected_req, req_len) == 0;
+                bool res_ok = false;
+                if (expected_res == NULL) {
+                    res_ok = (res_ptr == NULL || res_len == 0u);
+                } else {
+                    res_ok = (res_ptr != NULL &&
+                              strlen(expected_res) == res_len &&
+                              memcmp(res_ptr, expected_res, res_len) == 0);
+                }
+                if (req_ok && res_ok) {
+                    matches++;
+                }
+            }
+        }
+    }
+    CHECK(!in_chain);
+    (void)rewind_raw_close(fd);
+    return matches;
+}
+
+static void test_symlink_resolution_and_dedup_on_repoint(const char *tmp_dir) {
+    /* U-GBN-04: capture access-time resolved path in trace records & dedup key. */
+    reset_trace_state_for_test();
+    char trace_base[4096];
+    int n = snprintf(trace_base, sizeof(trace_base), "%s/sym_trace.rwtr", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(trace_base));
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    char hidden_dir[4608];
+    char hidden_sub[4608];
+    char other_dir[4608];
+    CHECK(snprintf(hidden_dir, sizeof(hidden_dir), "%s/hidden", tmp_dir) > 0);
+    CHECK(snprintf(hidden_sub, sizeof(hidden_sub), "%s/hidden/sub", tmp_dir) > 0);
+    CHECK(snprintf(other_dir, sizeof(other_dir), "%s/other", tmp_dir) > 0);
+    CHECK(mkdir(hidden_dir, 0755) == 0);
+    CHECK(mkdir(hidden_sub, 0755) == 0);
+    CHECK(mkdir(other_dir, 0755) == 0);
+
+    char secret_file[4608];
+    char declared_file[4608];
+    char hidden_trav_target[4608];
+    CHECK(snprintf(secret_file, sizeof(secret_file), "%s/secret.txt", tmp_dir) > 0);
+    CHECK(snprintf(declared_file, sizeof(declared_file), "%s/declared.txt", tmp_dir) > 0);
+    CHECK(snprintf(hidden_trav_target, sizeof(hidden_trav_target), "%s/hidden/data.txt", tmp_dir) > 0);
+
+    int wfd = rewind_raw_open(secret_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(wfd >= 0);
+    CHECK(rewind_raw_close(wfd) == 0);
+    wfd = rewind_raw_open(declared_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(wfd >= 0);
+    CHECK(rewind_raw_close(wfd) == 0);
+    wfd = rewind_raw_open(hidden_trav_target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(wfd >= 0);
+    CHECK(rewind_raw_close(wfd) == 0);
+
+    char canon_tmp[4096];
+    char canon_secret[4096];
+    char canon_declared[4096];
+    char canon_hidden_data[4096];
+    CHECK(realpath(tmp_dir, canon_tmp) != NULL);
+    CHECK(realpath(secret_file, canon_secret) != NULL);
+    CHECK(realpath(declared_file, canon_declared) != NULL);
+    CHECK(realpath(hidden_trav_target, canon_hidden_data) != NULL);
+
+    char link_file[4608];
+    CHECK(snprintf(link_file, sizeof(link_file), "%s/active_link.txt", tmp_dir) > 0);
+    CHECK(symlink(secret_file, link_file) == 0);
+
+    char dir_link[4608];
+    CHECK(snprintf(dir_link, sizeof(dir_link), "%s/other/link", tmp_dir) > 0);
+    CHECK(symlink(hidden_sub, dir_link) == 0);
+
+    CHECK(rewind_trace_sink_ready());
+
+    /* 1. Open through link -> secret.txt, then repoint link -> declared.txt and open again.
+     *    Dedup must hash both requested and resolved target so both distinct accesses are recorded. */
+    int rfd1 = TEST_OPEN(link_file, O_RDONLY);
+    CHECK(rfd1 >= 0);
+    CHECK(rewind_raw_close(rfd1) == 0);
+
+    CHECK(unlink(link_file) == 0);
+    CHECK(symlink(declared_file, link_file) == 0);
+
+    int rfd2 = TEST_OPEN(link_file, O_RDONLY);
+    CHECK(rfd2 >= 0);
+    CHECK(rewind_raw_close(rfd2) == 0);
+
+    /* Identical access repeated must still be deduplicated. */
+    int rfd3 = TEST_OPEN(link_file, O_RDONLY);
+    CHECK(rfd3 >= 0);
+    CHECK(rewind_raw_close(rfd3) == 0);
+
+    /* 2. openat with fd & stat on link/../data.txt through dir_link -> hidden/sub. */
+    int od = rewind_raw_open(tmp_dir, O_RDONLY, 0);
+    CHECK(od >= 0);
+    int at_fd = TEST_OPENAT(od, "other/link/../data.txt", O_RDONLY);
+    CHECK(at_fd >= 0);
+    CHECK(rewind_raw_close(at_fd) == 0);
+    CHECK(rewind_raw_close(od) == 0);
+
+    char trav_path[4608];
+    CHECK(snprintf(trav_path, sizeof(trav_path), "%s/other/link/../data.txt", tmp_dir) > 0);
+    struct stat st;
+    CHECK(TEST_STAT(trav_path, &st) == 0);
+
+    /* 3. lstat must NOT follow the final symlink component (resolved preserves link name under canon_tmp). */
+    char canon_link[4608];
+    CHECK(snprintf(canon_link, sizeof(canon_link), "%s/active_link.txt", canon_tmp) > 0);
+    CHECK(TEST_LSTAT(link_file, &st) == 0);
+
+    /* Verify emitted trace records before cleaning up files. */
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_OPEN, link_file, canon_secret) == 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_OPEN, link_file, canon_declared) == 1u);
+
+    char expected_at_req[4608];
+    CHECK(snprintf(expected_at_req, sizeof(expected_at_req), "%s/other/link/../data.txt", canon_tmp) > 0);
+    /* note: F_GETPATH on od returns canon_tmp (on macOS) or /tmp (on Linux), matching realpath(tmp_dir)/raw tmp_dir */
+    size_t at_canon = trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN, expected_at_req, canon_hidden_data);
+    size_t at_raw = trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN, trav_path, canon_hidden_data);
+    CHECK(at_canon + at_raw == 1u);
+
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_STAT, trav_path, canon_hidden_data) == 1u);
+    const char *expected_lstat_res =
+        (strcmp(link_file, canon_link) == 0) ? NULL : canon_link;
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, link_file, expected_lstat_res) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, link_file, canon_declared) == 0u);
+
+    /* Repoint link_file once more before closing sink? Already verified trace records carry original targets. */
+    int sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    CHECK(TEST_CLOSE(sink_fd) == 0);
+
+    CHECK(unlink(g_trace_file_path) == 0);
+    CHECK(unlink(dir_link) == 0);
+    CHECK(unlink(link_file) == 0);
+    CHECK(unlink(hidden_trav_target) == 0);
+    CHECK(unlink(declared_file) == 0);
+    CHECK(unlink(secret_file) == 0);
+    CHECK(rmdir(hidden_sub) == 0);
+    CHECK(rmdir(hidden_dir) == 0);
+    CHECK(rmdir(other_dir) == 0);
+}
+
 int main(void) {
     char tmp_dir[] = "/tmp/rewind-trace-test.XXXXXX";
     CHECK(mkdtemp(tmp_dir) != NULL);
@@ -534,6 +754,7 @@ int main(void) {
     test_file_sink_invalidation_after_rename_and_unlink(tmp_dir);
     test_ambiguous_close_failure_does_not_adopt_reused_fd(tmp_dir);
     test_shm_acquire_slots_exact_full_ring();
+    test_symlink_resolution_and_dedup_on_repoint(tmp_dir);
 
     rmdir(tmp_dir);
     printf("PASS: rewind_trace_test\n");

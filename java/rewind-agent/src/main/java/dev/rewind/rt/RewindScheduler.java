@@ -1974,6 +1974,14 @@ public final class RewindScheduler {
                     return size() > MAX_RACE_FIELD_ENTRIES;
                 }
             };
+    private final ReferenceQueue<Object> aqsHbQueue = new ReferenceQueue<>();
+    private final Map<FieldKey, HbClocks> aqsHb =
+            new LinkedHashMap<FieldKey, HbClocks>(256, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<FieldKey, HbClocks> eldest) {
+                    return size() > MAX_RACE_FIELD_ENTRIES;
+                }
+            };
 
     private static final int MAX_CTA_ENTRIES = 16_384;
     private static final class MapKey extends WeakReference<Object> {
@@ -4818,6 +4826,33 @@ public final class RewindScheduler {
             boolean isVolatile,
             String loc
     ) {
+        onFieldAccessImpl(target, owner, name, descriptor, ownerCanonical, isWrite, isVolatile, loc, false);
+    }
+
+    public void onFieldAccessDeferred(
+            Object target,
+            String owner,
+            String name,
+            String descriptor,
+            boolean ownerCanonical,
+            boolean isWrite,
+            boolean isVolatile,
+            String loc
+    ) {
+        onFieldAccessImpl(target, owner, name, descriptor, ownerCanonical, isWrite, isVolatile, loc, true);
+    }
+
+    private void onFieldAccessImpl(
+            Object target,
+            String owner,
+            String name,
+            String descriptor,
+            boolean ownerCanonical,
+            boolean isWrite,
+            boolean isVolatile,
+            String loc,
+            boolean deferWriteEffects
+    ) {
         if (FOREIGN_ASYNC_THREADS.get() != 0 && inForeignAsyncWork()) return;
         if (Thread.currentThread() == FAST_SINGLE_THREAD) return;
         if (!isActive()) {
@@ -4856,7 +4891,7 @@ public final class RewindScheduler {
                 }
             }
         }
-        if (!isVolatile && !config.sharedFieldsOnly) {
+        if (!isVolatile && !config.sharedFieldsOnly && !deferWriteEffects) {
             ThreadState meFast = activeThreadState;
             if (meFast != null
                     && meFast.javaThread == Thread.currentThread()
@@ -4885,7 +4920,7 @@ public final class RewindScheduler {
             if (me == null || me.clinitDepth > 0) return;
             checkAbortedLocked();
             boolean turbo = isInTurboPrefixLocked();
-            if (!turbo && config.detectCheckThenAct && nextThreadId > 1 && target != null) {
+            if (!deferWriteEffects && !turbo && config.detectCheckThenAct && nextThreadId > 1 && target != null) {
                 recordFieldCheckThenActLocked(me, target, owner, name, safeDesc, isWrite, loc);
             }
             int action = FIELD_ACCESS_SKIP;
@@ -4924,6 +4959,9 @@ public final class RewindScheduler {
                         false
                 );
             }
+            if (deferWriteEffects) {
+                return;
+            }
             // A2:JMM-01: commit volatile HB and race metadata after the last yield. No other managed thread
             // runs between here and the real access, so the bookkeeping is atomic with what the access observes.
             turbo = isInTurboPrefixLocked();
@@ -4942,6 +4980,60 @@ public final class RewindScheduler {
             }
             if (!turbo && config.detectRaces && nextThreadId > 1 && target != null && !isVolatile) {
                 recordFieldAccessLocked(me, target, owner, name, safeDesc, isWrite, loc);
+            }
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void commitDeferredFieldWrite(
+            Object target,
+            String owner,
+            String name,
+            String descriptor,
+            boolean ownerCanonical,
+            boolean isVolatile,
+            String loc
+    ) {
+        if (FOREIGN_ASYNC_THREADS.get() != 0 && inForeignAsyncWork()) return;
+        if (Thread.currentThread() == FAST_SINGLE_THREAD || !isActive()) {
+            return;
+        }
+        if (!(config.staleReads || config.detectRaces || config.detectCheckThenAct)) {
+            return;
+        }
+        String safeDesc = descriptor != null ? descriptor : "";
+        if (target instanceof Class<?> || target instanceof String || target instanceof LegacyStaticTarget) {
+            StaticTargetResolution resolved = resolveStaticTargetAndOwner(
+                    target, owner, name, safeDesc, ownerCanonical);
+            target = resolved.target;
+            owner = resolved.canonicalOwner;
+        } else {
+            owner = ownerCanonical ? owner : resolveCanonicalFieldOwner(target, owner, name, safeDesc);
+        }
+        schedLock.lock();
+        try {
+            commitPendingLeaseLocked(activeThreadState);
+            ThreadState me = requireManagedThreadLocked(false);
+            if (me == null || me.clinitDepth > 0) return;
+            checkAbortedLocked();
+            boolean turbo = isInTurboPrefixLocked();
+            if (!turbo && config.detectCheckThenAct && nextThreadId > 1 && target != null) {
+                recordFieldCheckThenActLocked(me, target, owner, name, safeDesc, true, loc);
+            }
+            if (isVolatile && nextThreadId > 1 && target != null) {
+                recordVolatileHbLocked(me, target, owner, name, safeDesc, true);
+            }
+            if (!isVolatile && target != null && !volatileHb.isEmpty()) {
+                expungeStaleVolatileHbLocked();
+                String fieldId = (owner != null ? owner : "") + "#" + (name != null ? name : "");
+                HbClocks clocks = volatileHb.get(new FieldKey(target, fieldId, safeDesc, null));
+                if (clocks != null) {
+                    clocks.releaseClock = null;
+                }
+            }
+            if (!turbo && config.detectRaces && nextThreadId > 1 && target != null && !isVolatile) {
+                recordFieldAccessLocked(me, target, owner, name, safeDesc, true, loc);
             }
         } finally {
             schedLock.unlock();
@@ -5200,6 +5292,14 @@ public final class RewindScheduler {
         FieldKey ref;
         while ((ref = (FieldKey) atomicHbQueue.poll()) != null) {
             atomicHb.remove(ref);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void expungeStaleAqsHbLocked() {
+        FieldKey ref;
+        while ((ref = (FieldKey) aqsHbQueue.poll()) != null) {
+            aqsHb.remove(ref);
         }
     }
 
@@ -5528,6 +5628,19 @@ public final class RewindScheduler {
             Object actualVal,
             String loc
     ) {
+        return maybeStaleRead(target, owner, name, descriptor, ownerCanonical, actualVal, loc, null);
+    }
+
+    public Object maybeStaleRead(
+            Object target,
+            String owner,
+            String name,
+            String descriptor,
+            boolean ownerCanonical,
+            Object actualVal,
+            String loc,
+            Class<?> readerType
+    ) {
         if (Thread.currentThread() == FAST_SINGLE_THREAD || !active || target == null
                 || !config.staleReads) {
             return actualVal;
@@ -5544,7 +5657,9 @@ public final class RewindScheduler {
         }
         String safeOwner = canonicalOwner != null ? canonicalOwner : "";
         String safeName = name != null ? name : "";
-        return maybeStaleWeakRead(target, safeOwner + "#" + safeName, safeDesc, actualVal, "", false, loc, true, false);
+        return maybeStaleWeakRead(
+                target, safeOwner + "#" + safeName, safeDesc, actualVal, "", false, loc, true, false,
+                null, readerType);
     }
 
     public Object maybeStaleWeakRead(
@@ -5665,13 +5780,14 @@ public final class RewindScheduler {
             if (history == null || history.isEmpty()) {
                 return actualVal;
             }
+            boolean primitiveLocation = isPrimitiveStaleLocation(safeDesc, target, safeFieldId, readerType);
             WriteRecord first = history.peekFirst();
             Object adaptedFirstPrev = first.hasPreviousValue
                     ? adaptValueForReader(first.previousValue, first.previousByteOrder, safeDesc, readerOrder, readerType)
                     : UNKNOWN_OLD_VALUE;
             boolean initial = first.hasPreviousValue
                     && adaptedFirstPrev != UNKNOWN_OLD_VALUE
-                    && !staleValuesEqual(adaptedFirstPrev, actualVal);
+                    && !staleValuesEqual(adaptedFirstPrev, actualVal, primitiveLocation);
             for (WriteRecord write : history) {
                 if (write.happensBefore(me)) {
                     initial = false;
@@ -5688,7 +5804,8 @@ public final class RewindScheduler {
                 }
                 Object adaptedWritten = adaptValueForReader(
                         write.writtenValue, write.writtenByteOrder, safeDesc, readerOrder, readerType);
-                if (adaptedWritten == UNKNOWN_OLD_VALUE || staleValuesEqual(adaptedWritten, actualVal)) {
+                if (adaptedWritten == UNKNOWN_OLD_VALUE
+                        || staleValuesEqual(adaptedWritten, actualVal, primitiveLocation)) {
                     continue;
                 }
                 for (WriteRecord later : history) {
@@ -5868,11 +5985,29 @@ public final class RewindScheduler {
         return "getOpaque".equals(methodName);
     }
 
-    private static boolean staleValuesEqual(Object a, Object b) {
+    private static boolean isPrimitiveStaleLocation(
+            String safeDesc, Object target, String safeFieldId, Class<?> readerType) {
+        if (safeDesc != null && !safeDesc.isEmpty()) {
+            return "Z".equals(safeDesc) || "B".equals(safeDesc) || "C".equals(safeDesc)
+                    || "S".equals(safeDesc) || "I".equals(safeDesc) || "J".equals(safeDesc)
+                    || "F".equals(safeDesc) || "D".equals(safeDesc);
+        }
+        if (target != null && target.getClass().isArray()
+                && safeFieldId != null && safeFieldId.startsWith("[")) {
+            Class<?> component = target.getClass().getComponentType();
+            return component != null && component.isPrimitive();
+        }
+        if (readerType != null) {
+            return readerType.isPrimitive();
+        }
+        return false;
+    }
+
+    private static boolean staleValuesEqual(Object a, Object b, boolean primitive) {
         if (a == b) {
             return true;
         }
-        if (a == null || b == null) {
+        if (!primitive || a == null || b == null) {
             return false;
         }
         if (a instanceof Float && b instanceof Float) {
@@ -5899,7 +6034,6 @@ public final class RewindScheduler {
         if (a instanceof Character && b instanceof Character) {
             return ((Character) a).charValue() == ((Character) b).charValue();
         }
-        // N-JVM-11: compare non-primitive reference objects strictly by identity under schedLock.
         return false;
     }
 
@@ -6654,6 +6788,44 @@ public final class RewindScheduler {
             applyHbOperationLocked(
                     me, volatileHb, volatileHbQueue, lookup, keyTarget, fieldId, "",
                     doRead, readIsVolatile, doWrite, writeIsVolatile, writeIsPureStore, clearRelease);
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void onAqsRelease(Object sync) {
+        if (!isActive() || !(config.staleReads || config.detectRaces || config.detectCheckThenAct)
+                || sync == null) {
+            return;
+        }
+        schedLock.lock();
+        try {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null || me.clinitDepth > 0) return;
+            expungeStaleAqsHbLocked();
+            FieldKey lookup = new FieldKey(sync, "aqs", "", null);
+            applyHbOperationLocked(
+                    me, aqsHb, aqsHbQueue, lookup, sync, "aqs", "",
+                    false, false, true, false, false, false);
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void onAqsAcquire(Object sync) {
+        if (!isActive() || !(config.staleReads || config.detectRaces || config.detectCheckThenAct)
+                || sync == null) {
+            return;
+        }
+        schedLock.lock();
+        try {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null || me.clinitDepth > 0) return;
+            expungeStaleAqsHbLocked();
+            FieldKey lookup = new FieldKey(sync, "aqs", "", null);
+            applyHbOperationLocked(
+                    me, aqsHb, aqsHbQueue, lookup, sync, "aqs", "",
+                    true, false, false, false, false, false);
         } finally {
             schedLock.unlock();
         }
@@ -8436,13 +8608,6 @@ public final class RewindScheduler {
         markThreadExitedLocked(ts);
         releaseAdoptedMonitorsLocked(monitors.values(), ts);
         releaseAdoptedMonitorsLocked(shadowMonitors.values(), ts);
-        for (VirtualLock lock : locks.values()) {
-            if (lock.owner != ts) continue;
-            lock.owner = null;
-            lock.holdCount = 0;
-            if (lock.transferHb) lock.releaseHb = ts.exitHb;
-            recordWakeupTargetsLocked(wakeLockWaitersLocked(lock));
-        }
         updateFastSingleThreadLocked();
         externalIoCond.signalAll();
         if (!aborted && !finished && activeTid == ts.id) scheduleNextOnExitLocked(ts);
@@ -8463,91 +8628,103 @@ public final class RewindScheduler {
             target.join(timeoutMs, nanos);
             return;
         }
+        boolean fallbackRealJoin = false;
         schedLock.lock();
         try {
             ThreadState me = requireManagedThreadLocked();
-            if (me == null) return;
-            reapDeadAdoptedThreadsLocked();
-            checkAbortedLocked();
-            ThreadState targetState = threadMap.get(target);
-            if (targetState == null) {
-                if (target.isAlive()) {
-                    yieldPointLocked(me, EventKind.STEP, "thread.join.external", loc, "", "", ScheduleCodec.KIND_YIELD);
-                    schedLock.unlock();
-                    try {
-                        target.join(timeoutMs, nanos);
-                    } finally {
-                        schedLock.lock();
-                        lastStepWallNs = System.nanoTime();
-                    }
-                    return;
-                }
-                // Unstarted or terminated unknown thread: in Java join() returns immediately
-                yieldPointLocked(me, EventKind.STEP, "thread.join.unstarted", loc, "", "", ScheduleCodec.KIND_YIELD);
-                return;
-            }
-            boolean timed = (timeoutMs > 0 || nanos > 0);
-            long scaledTimeoutNs = timed
-                    ? scaleDurationNsForSite(satAdd(satMul(timeoutMs, 1_000_000L), nanos), loc)
-                    : 0L;
-            if (timed && scaledTimeoutNs == 0L) {
-                if (!targetState.exited) {
-                    me.tinyPollCount = 0;
-                    yieldPointLocked(me, EventKind.STEP, "thread.join.expired", loc, targetState.tid, "scale=0x", ScheduleCodec.KIND_YIELD);
-                }
+            if (me == null) {
+                fallbackRealJoin = !aborted && !finished;
             } else {
-                long deadline = (timed && scaledTimeoutNs != SCALE_NEVER)
-                        ? satAdd(virtualTimeNs, scaledTimeoutNs)
-                        : Long.MAX_VALUE;
-                long outerDeadline = (timed && scaledTimeoutNs > 0L && scaledTimeoutNs <= 100_000L)
-                        ? Long.MAX_VALUE
-                        : deadline;
-                while (!targetState.exited) {
-                    if (timed && scaledTimeoutNs != SCALE_NEVER && virtualTimeNs >= deadline) {
-                        break;
-                    }
-                    if (Thread.interrupted()) {
-                        consumeInterruptHbLocked(me);
-                        throw new InterruptedException();
-                    }
-                    me.status = ThreadStatus.BLOCKED;
-                    me.waitingForResource = targetState.tid;
-                    if (timed) {
-                        me.hasTimeout = true;
-                        if (scaledTimeoutNs == SCALE_NEVER) {
-                            me.tinyPollCount = 0;
-                            me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
-                        } else {
-                            long rem = Math.max(1L, deadline - virtualTimeNs);
-                            me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, rem, outerDeadline);
-                        }
-                    } else {
-                        me.tinyPollCount = 0;
-                    }
-                    yieldPointLocked(me, EventKind.SYNC_BLOCK, "thread.join", loc, targetState.tid, "", ScheduleCodec.KIND_YIELD);
-                    me.hasTimeout = false;
-                    me.waitingForResource = null;
-                    if (Thread.interrupted()) {
-                        consumeInterruptHbLocked(me);
-                        throw new InterruptedException();
-                    }
-                }
-            }
-            if (targetState.exited) {
-                if (targetState.exitHb != null) {
-                    me.hbClock = vcMerge(me.hbClock, targetState.exitHb);
-                    me.hbClock = vcBump(me.hbClock, me.id);
-                }
-                me.joinedThreadEpochs = vcBump(me.joinedThreadEpochs, targetState.id);
-                if (!targetState.joinCounted) {
-                    targetState.joinCounted = true;
-                    if (unjoinedExitedThreads > 0) {
-                        unjoinedExitedThreads--;
-                    }
-                }
+                joinThreadManagedLocked(me, target, timeoutMs, nanos, loc);
             }
         } finally {
             schedLock.unlock();
+        }
+        if (fallbackRealJoin) {
+            target.join(timeoutMs, nanos);
+        }
+    }
+
+    private void joinThreadManagedLocked(
+            ThreadState me, Thread target, long timeoutMs, int nanos, String loc) throws InterruptedException {
+        reapDeadAdoptedThreadsLocked();
+        checkAbortedLocked();
+        ThreadState targetState = threadMap.get(target);
+        if (targetState == null) {
+            if (target.isAlive()) {
+                yieldPointLocked(me, EventKind.STEP, "thread.join.external", loc, "", "", ScheduleCodec.KIND_YIELD);
+                schedLock.unlock();
+                try {
+                    target.join(timeoutMs, nanos);
+                } finally {
+                    schedLock.lock();
+                    lastStepWallNs = System.nanoTime();
+                }
+                return;
+            }
+            // Unstarted or terminated unknown thread: in Java join() returns immediately
+            yieldPointLocked(me, EventKind.STEP, "thread.join.unstarted", loc, "", "", ScheduleCodec.KIND_YIELD);
+            return;
+        }
+        boolean timed = (timeoutMs > 0 || nanos > 0);
+        long scaledTimeoutNs = timed
+                ? scaleDurationNsForSite(satAdd(satMul(timeoutMs, 1_000_000L), nanos), loc)
+                : 0L;
+        if (timed && scaledTimeoutNs == 0L) {
+            if (!targetState.exited) {
+                me.tinyPollCount = 0;
+                yieldPointLocked(me, EventKind.STEP, "thread.join.expired", loc, targetState.tid, "scale=0x", ScheduleCodec.KIND_YIELD);
+            }
+        } else {
+            long deadline = (timed && scaledTimeoutNs != SCALE_NEVER)
+                    ? satAdd(virtualTimeNs, scaledTimeoutNs)
+                    : Long.MAX_VALUE;
+            long outerDeadline = (timed && scaledTimeoutNs > 0L && scaledTimeoutNs <= 100_000L)
+                    ? Long.MAX_VALUE
+                    : deadline;
+            while (!targetState.exited) {
+                if (timed && scaledTimeoutNs != SCALE_NEVER && virtualTimeNs >= deadline) {
+                    break;
+                }
+                if (Thread.interrupted()) {
+                    consumeInterruptHbLocked(me);
+                    throw new InterruptedException();
+                }
+                me.status = ThreadStatus.BLOCKED;
+                me.waitingForResource = targetState.tid;
+                if (timed) {
+                    me.hasTimeout = true;
+                    if (scaledTimeoutNs == SCALE_NEVER) {
+                        me.tinyPollCount = 0;
+                        me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
+                    } else {
+                        long rem = Math.max(1L, deadline - virtualTimeNs);
+                        me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, rem, outerDeadline);
+                    }
+                } else {
+                    me.tinyPollCount = 0;
+                }
+                yieldPointLocked(me, EventKind.SYNC_BLOCK, "thread.join", loc, targetState.tid, "", ScheduleCodec.KIND_YIELD);
+                me.hasTimeout = false;
+                me.waitingForResource = null;
+                if (Thread.interrupted()) {
+                    consumeInterruptHbLocked(me);
+                    throw new InterruptedException();
+                }
+            }
+        }
+        if (targetState.exited) {
+            if (targetState.exitHb != null) {
+                me.hbClock = vcMerge(me.hbClock, targetState.exitHb);
+                me.hbClock = vcBump(me.hbClock, me.id);
+            }
+            me.joinedThreadEpochs = vcBump(me.joinedThreadEpochs, targetState.id);
+            if (!targetState.joinCounted) {
+                targetState.joinCounted = true;
+                if (unjoinedExitedThreads > 0) {
+                    unjoinedExitedThreads--;
+                }
+            }
         }
     }
 

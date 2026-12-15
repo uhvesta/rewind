@@ -104,8 +104,9 @@ pub fn audit_classpath(
         None
     };
 
-    let (concurrency_findings, analysis_notes) =
+    let (concurrency_findings, mut analysis_notes) =
         detectors::run_concurrency_detectors_with_summary(&classes, Some(&summary))?;
+    analysis_notes.extend(scan.scan_notes.iter().cloned());
 
     let gradle_report = if gradle_mode {
         let mut report =
@@ -124,7 +125,7 @@ pub fn audit_classpath(
         summary_written_to,
         concurrency_findings,
         gradle_report,
-        incomplete: !parse_failures.is_empty() || !analysis_notes.is_empty(),
+        incomplete: !parse_failures.is_empty() || !analysis_notes.is_empty() || scan.incomplete,
         parse_failures,
         analysis_notes,
     })

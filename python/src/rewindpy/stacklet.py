@@ -5,7 +5,9 @@ from __future__ import annotations
 import inspect
 import os
 import sys
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
+import fcntl
 from typing import Any, Callable
 
 from . import _orig
@@ -350,7 +352,7 @@ class StackletPool:
 
         return st
 
-    def can_fork_mid_execution(self) -> bool:
+    def can_fork_mid_execution(self, *, allowed_fds: AbstractSet[int] | None = None) -> bool:
         return (
             os.name == "posix"
             and hasattr(os, "fork")
@@ -358,6 +360,7 @@ class StackletPool:
             and len(_orig.orig_enumerate()) <= 1
             and self._active_os_threads <= 1
             and _single_os_thread()
+            and (allowed_fds is None or not has_extra_open_fds(allowed_fds))
         )
 
     def fork_checkpoint(
@@ -470,18 +473,59 @@ def _single_os_thread(settle_s: float = 0.05) -> bool:
         _orig.orig_sleep(0.001)
 
 
-def can_fork_mid_execution(pool: StackletPool | None = None) -> bool:
-    """Return True only if the process provably has one OS thread and supports fork.
+def list_open_fds() -> set[int] | None:
+    """Return open POSIX file descriptors in this process, or None if unavailable."""
+    fd_dir = (
+        "/proc/self/fd"
+        if os.path.isdir("/proc/self/fd")
+        else ("/dev/fd" if os.path.isdir("/dev/fd") else None)
+    )
+    if fd_dir is None:
+        return None
+    try:
+        names = _orig.orig_listdir(fd_dir)
+    except OSError:
+        return None
+    open_fds: set[int] = set()
+    for name in names:
+        try:
+            fd = int(name)
+        except ValueError:
+            continue
+        try:
+            fcntl.fcntl(fd, fcntl.F_GETFD)
+            open_fds.add(fd)
+        except OSError:
+            pass
+    return open_fds
 
-    Unknown OS thread counts (unsupported platform, probe failure) count as unsafe: the caller then
+
+def has_extra_open_fds(allowed_fds: AbstractSet[int] | None) -> bool:
+    """Return True if non-stdio open FDs exist outside ``allowed_fds`` (or if FD inspection fails)."""
+    open_fds = list_open_fds()
+    if open_fds is None:
+        return True
+    allowed = allowed_fds if allowed_fds is not None else ()
+    return any(fd > 2 and fd not in allowed for fd in open_fds)
+
+
+def can_fork_mid_execution(
+    pool: StackletPool | None = None,
+    *,
+    allowed_fds: AbstractSet[int] | None = None,
+) -> bool:
+    """Return True only if the process provably has one OS thread, no extra user FDs, and supports fork.
+
+    Unknown OS thread counts or unreadable FD tables count as unsafe: the caller then
     falls back to a cold run, which is slower but correct.
     """
     if pool is not None:
-        return pool.can_fork_mid_execution()
+        return pool.can_fork_mid_execution(allowed_fds=allowed_fds)
     return (
         os.name == "posix"
         and hasattr(os, "fork")
         and _orig.orig_active_count() <= 1
         and len(_orig.orig_enumerate()) <= 1
         and _single_os_thread()
+        and (allowed_fds is None or not has_extra_open_fds(allowed_fds))
     )

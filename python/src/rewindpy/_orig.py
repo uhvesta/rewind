@@ -99,6 +99,7 @@ orig_ssl_methods = {
     for name in ("do_handshake", "read", "recv", "recv_into", "write", "send")
 }
 orig_Lock = _raw_thread.allocate_lock
+orig_stdlib_Lock = _threading.Lock
 orig_RLock = _threading.RLock
 orig_Condition = _threading.Condition
 orig_Semaphore = _threading.Semaphore

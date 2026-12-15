@@ -2475,8 +2475,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             bridge.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/reflect/Field", methodName, methodDesc, false);
             bridge.visitVarInsn(Opcodes.ILOAD, deferSlot);
             bridge.visitVarInsn(Opcodes.ALOAD, 0);
+            bridge.visitVarInsn(Opcodes.ALOAD, 1);
+            bridge.visitLdcInsn(sourceFile);
+            bridge.visitLdcInsn(Integer.valueOf(line));
             bridge.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onReflectiveFieldWriteAfter",
-                    "(ZLjava/lang/reflect/Field;)V", false);
+                    "(ZLjava/lang/reflect/Field;Ljava/lang/Object;Ljava/lang/String;I)V", false);
             bridge.visitInsn(Opcodes.RETURN);
             bridge.visitMaxs(0, 0);
             bridge.visitEnd();
@@ -2527,8 +2530,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             bridge.visitVarInsn(Opcodes.ALOAD, 0);
             bridge.visitVarInsn(Opcodes.ALOAD, 1);
             bridge.visitVarInsn(Opcodes.ALOAD, 2);
+            bridge.visitLdcInsn(sourceFile);
+            bridge.visitLdcInsn(Integer.valueOf(line));
             bridge.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onMethodInvokeAfter",
-                    "(ZLjava/lang/Object;Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                    "(ZLjava/lang/Object;Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/String;I)Ljava/lang/Object;",
                     false);
             bridge.visitInsn(Opcodes.ARETURN);
             bridge.visitMaxs(0, 0);
@@ -4231,6 +4236,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                                 "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Method;)Ljava/lang/invoke/MethodHandle;",
                                 false);
                     }
+                    if ("revealDirect".equals(name)
+                            && "(Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandleInfo;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "lookupRevealDirect",
+                                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandleInfo;",
+                                false);
+                    }
                     if ("findVarHandle".equals(name)
                             && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;".equals(desc)) {
                         return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, "lookupFindVarHandle",
@@ -4414,6 +4425,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     if (("byteArrayViewVarHandle".equals(name) || "byteBufferViewVarHandle".equals(name))
                             && "(Ljava/lang/Class;Ljava/nio/ByteOrder;)Ljava/lang/invoke/VarHandle;".equals(desc)) {
                         return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, name, desc, false);
+                    }
+                }
+                if ("java/lang/invoke/LambdaMetafactory".equals(owner)) {
+                    if ("metafactory".equals(name)
+                            && "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "lambdaMetafactory", desc, false);
+                    }
+                    if ("altMetafactory".equals(name)
+                            && "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "lambdaAltMetafactory", desc, false);
                     }
                 }
                 if ("java/lang/Boolean".equals(owner) && "getBoolean".equals(name)
@@ -4611,6 +4632,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         && "getPhase".equals(name) && "()I".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "phaserGetPhase",
                             "(Ljava/util/concurrent/Phaser;)I", false);
+                }
+                if (isSemaphoreQueryOwner(owner)) {
+                    if ("hasQueuedThreads".equals(name) && "()Z".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "semaphoreHasQueuedThreads",
+                                "(Ljava/util/concurrent/Semaphore;)Z", false);
+                    }
+                    if ("getQueueLength".equals(name) && "()I".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "semaphoreGetQueueLength",
+                                "(Ljava/util/concurrent/Semaphore;)I", false);
+                    }
                 }
                 if ("java/io/File".equals(owner)) {
                     String fileHook = fileInstanceHook(name, desc);
@@ -5285,8 +5316,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     loadLocal(methodLocal);
                     loadLocal(targetLocal);
                     loadLocal(argsLocal);
+                    pushFileLineToMv();
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onMethodInvokeAfter",
-                            "(ZLjava/lang/Object;Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                            "(ZLjava/lang/Object;Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/String;I)Ljava/lang/Object;",
                             false);
                     return;
                 }
@@ -5331,8 +5363,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 loadLocal(methodLocal);
                 loadLocal(targetLocal);
                 loadLocal(argsLocal);
+                pushFileLine();
                 super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onMethodInvokeAfter",
-                        "(ZLjava/lang/Object;Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                        "(ZLjava/lang/Object;Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/String;I)Ljava/lang/Object;",
                         false);
                 super.visitLabel(doneLabel);
                 return;
@@ -5539,7 +5572,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     return;
                 }
             }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/util/concurrent/Semaphore".equals(owner)) {
+            if (opcode == Opcodes.INVOKEVIRTUAL && isSemaphoreQueryOwner(owner)) {
                 if ("hasQueuedThreads".equals(name) && "()Z".equals(descriptor)) {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "semaphoreHasQueuedThreads", "(Ljava/util/concurrent/Semaphore;)Z", false);
                     return;
@@ -7038,7 +7071,26 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             false);
                     return true;
                 }
+                if ("revealDirect".equals(name)
+                        && "(Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandleInfo;".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lookupRevealDirect",
+                            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandleInfo;",
+                            false);
+                    return true;
+                }
                 return false;
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/lang/invoke/LambdaMetafactory".equals(owner)) {
+                if ("metafactory".equals(name)
+                        && "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lambdaMetafactory", descriptor, false);
+                    return true;
+                }
+                if ("altMetafactory".equals(name)
+                        && "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lambdaAltMetafactory", descriptor, false);
+                    return true;
+                }
             }
             if (opcode == Opcodes.INVOKESTATIC && "java/lang/invoke/ConstantBootstraps".equals(owner)) {
                 if (("staticFieldVarHandle".equals(name) || "fieldVarHandle".equals(name))
@@ -8279,11 +8331,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                     loadLocal(deferLocal);
                     loadLocal(fieldLocal);
+                    loadLocal(targetLocal);
+                    pushFileLineToMv();
                     mv.visitMethodInsn(
                             Opcodes.INVOKESTATIC,
                             HOOKS,
                             "onReflectiveFieldWriteAfter",
-                            "(ZLjava/lang/reflect/Field;)V",
+                            "(ZLjava/lang/reflect/Field;Ljava/lang/Object;Ljava/lang/String;I)V",
                             false
                     );
                     return true;
@@ -8433,6 +8487,17 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
             }
             return false;
+        }
+
+        private boolean isSemaphoreQueryOwner(String owner) {
+            if ("java/util/concurrent/Semaphore".equals(owner) || REWIND_SEMAPHORE.equals(owner)) {
+                return true;
+            }
+            if (owner == null || owner.isEmpty() || owner.startsWith("[")
+                    || owner.startsWith("java/") || owner.startsWith("javax/")) {
+                return false;
+            }
+            return isAssignableType(loader, owner, "java/util/concurrent/Semaphore");
         }
 
         private static boolean isFieldReflectiveSetMethod(String name, String descriptor) {

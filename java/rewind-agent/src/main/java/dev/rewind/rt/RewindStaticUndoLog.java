@@ -559,7 +559,7 @@ public final class RewindStaticUndoLog {
         try {
             MethodHandle pre = MethodHandles.insertArguments(
                     STATIC_SETTER_WRAP_HOOK, 0, refc, fieldName, descriptor);
-            return MethodHandles.foldArguments(mh, pre);
+            return RewindHooks.registerWrappedMethodHandle(MethodHandles.foldArguments(mh, pre), mh);
         } catch (Throwable ignored) {
             return mh;
         }
@@ -578,7 +578,7 @@ public final class RewindStaticUndoLog {
         try {
             MethodHandle pre = MethodHandles.insertArguments(
                     STATIC_SETTER_NAME_WRAP_HOOK, 0, normOwner, fieldName, descriptor);
-            return MethodHandles.foldArguments(mh, pre);
+            return RewindHooks.registerWrappedMethodHandle(MethodHandles.foldArguments(mh, pre), mh);
         } catch (Throwable ignored) {
             return mh;
         }
@@ -616,7 +616,7 @@ public final class RewindStaticUndoLog {
         }
         try {
             MethodHandle pre = MethodHandles.insertArguments(STATIC_SETTER_FIELD_WRAP_HOOK, 0, field);
-            return MethodHandles.foldArguments(mh, pre);
+            return RewindHooks.registerWrappedMethodHandle(MethodHandles.foldArguments(mh, pre), mh);
         } catch (Throwable ignored) {
             return mh;
         }

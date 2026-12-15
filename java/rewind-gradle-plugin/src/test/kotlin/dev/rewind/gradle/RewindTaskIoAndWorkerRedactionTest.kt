@@ -17,6 +17,7 @@ import java.nio.file.DirectoryStream
 import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 
 class RewindTaskIoAndWorkerRedactionTest {
@@ -486,5 +487,115 @@ class RewindTaskIoAndWorkerRedactionTest {
         assertFalse(ccStoreFlips.getValue("build_cache").outputHashFlipped)
         assertFalse(ccStoreFlips.getValue("daemon").outputHashFlipped)
         assertFalse(ccStoreFlips.getValue("clean_vs_incremental").outputHashFlipped)
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. U-GBN-01 & U-GBN-03 regression tests
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `U-GBN-01 replayBundle validates bundleKind before resetOutputDirs and guards output symlinks`(@TempDir tempDir: File) {
+        val projectDir = File(tempDir, "proj").apply { mkdirs() }
+        val declaredOut = File(projectDir, "build/declared-out").apply { mkdirs() }
+        val outKeep = File(declaredOut, "keep.txt").apply { writeText("must-survive") }
+
+        val badBundle = File(tempDir, "bad-bundle.json")
+        badBundle.writeText(
+            RewindJson.write(
+                mapOf(
+                    "bundleKind" to "evil_unknown_kind",
+                    "projectDir" to projectDir.absolutePath,
+                    "outputDirs" to listOf(declaredOut.absolutePath)
+                )
+            ),
+            StandardCharsets.UTF_8
+        )
+        val badResult = RewindGradleTaskWorker.replayBundle(badBundle)
+        assertFalse(badResult.ok)
+        assertEquals("IllegalArgumentException", badResult.failureClass)
+        assertTrue(outKeep.isFile, "Unsupported bundleKind must fail before resetting outputDirs")
+
+        val outsideTarget = File(tempDir, "outside-target").apply { mkdirs() }
+        val outsideKeep = File(outsideTarget, "victim.txt").apply { writeText("do-not-delete") }
+
+        // 1. Output dir itself is a symlink inside projectDir pointing outside: only unlink symlink.
+        val buildDir = File(projectDir, "build").apply { mkdirs() }
+        val symOut = buildDir.toPath().resolve("sym-out")
+        Files.createSymbolicLink(symOut, outsideTarget.toPath())
+
+        // 2. Output dir traverses through a symlink parent inside projectDir.
+        val outsideParent = File(tempDir, "outside-parent").apply { mkdirs() }
+        val nestedKeep = File(outsideParent, "nested/precious.txt").apply {
+            parentFile.mkdirs()
+            writeText("parent-symlink-victim")
+        }
+        val parentSym = buildDir.toPath().resolve("parent-sym")
+        Files.createSymbolicLink(parentSym, outsideParent.toPath())
+
+        // 3. Output dir is a symlink outside projectDir pointing outside.
+        val externalSym = tempDir.toPath().resolve("ext-sym")
+        Files.createSymbolicLink(externalSym, outsideTarget.toPath())
+
+        RewindGradleTaskWorker.resetOutputDirs(
+            listOf(
+                symOut.toAbsolutePath().toString(),
+                parentSym.resolve("nested").toAbsolutePath().toString(),
+                parentSym.resolve("../outside-target").toAbsolutePath().toString(),
+                externalSym.toAbsolutePath().toString()
+            ),
+            projectDir.absolutePath
+        )
+
+        assertTrue(outsideKeep.isFile, "Target of output symlink must never be deleted: $outsideKeep")
+        assertTrue(nestedKeep.isFile, "Target reached through parent symlink must never be deleted: $nestedKeep")
+        assertFalse(Files.isSymbolicLink(symOut), "In-project symlink output should be replaced, not followed")
+        assertTrue(Files.isDirectory(symOut), "In-project output path should be recreated as an empty real dir")
+        assertTrue(Files.isSymbolicLink(externalSym), "Out-of-project symlink output should be refused untouched")
+    }
+
+    @Test
+    fun `U-GBN-03 tracer does not lexically collapse parent traversal across symlinks`(@TempDir tempDir: File) {
+        withTaskIoTracing(tempDir) { provider ->
+            val rootPath = tempDir.toPath()
+            val declaredData = rootPath.resolve("data")
+            val hiddenDir = Files.createDirectories(rootPath.resolve("hidden"))
+            val hiddenSub = Files.createDirectories(hiddenDir.resolve("sub"))
+            val hiddenData = hiddenDir.resolve("data")
+            Files.write(declaredData, "declared".toByteArray(StandardCharsets.UTF_8))
+            Files.write(hiddenData, "secret".toByteArray(StandardCharsets.UTF_8))
+
+            val symLink = rootPath.resolve("link")
+            Files.createSymbolicLink(symLink, hiddenSub)
+
+            val traversedPath = symLink.resolve("..").resolve("data")
+            provider.newInputStream(provider.getPath(traversedPath.toUri())).use { it.readBytes() }
+            provider.newByteChannel(
+                provider.getPath(traversedPath.toUri()),
+                setOf(StandardOpenOption.READ)
+            ).use { }
+            provider.getPath(traversedPath.toUri()).toRealPath()
+
+            // Also probe a nonexistent file through link/../missing.txt so target resolution fails.
+            val missingTraversed = symLink.resolve("..").resolve("missing.txt")
+            runCatching { provider.checkAccess(provider.getPath(missingTraversed.toUri())) }
+
+            val reads = RewindTaskIoFileSystemProvider.snapshotRecordedReadsForTesting()
+            assertTrue(
+                reads.contains(hiddenData.toRealPath().toString()),
+                "Expected real target hidden/data in recordedReads: $reads"
+            )
+            assertFalse(
+                reads.contains(normalizedPath(declaredData)),
+                "Symlink traversal must NOT collapse lexically to declared data: $reads"
+            )
+            assertFalse(
+                reads.contains(declaredData.toRealPath().toString()),
+                "Symlink traversal must NOT collapse canonically to declared data: $reads"
+            )
+            assertFalse(
+                reads.contains(normalizedPath(rootPath.resolve("missing.txt"))),
+                "Unresolved link/../missing.txt must NOT collapse lexically to missing.txt: $reads"
+            )
+        }
     }
 }

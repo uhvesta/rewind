@@ -244,6 +244,14 @@ pub fn validate_netns_support() -> Result<()> {
 
 pub const LAUNCH_POLICY_FILENAME: &str = "launch_policy.json";
 
+/// Environment variables parsed by HotSpot/JVM for extra options (`-javaagent:`, `-agentpath:`,
+/// `-Xbootclasspath*`, `@argfile`) when inherited (i.e. when `--scrub-env` is not active).
+pub const JVM_TOOL_OPTIONS_ENV_KEYS: &[&str] = &[
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+];
+
 /// Ambient environment variables that alter scheduler/clock/timing behavior inside workers when
 /// inherited (i.e. when `--scrub-env` is not active).
 pub const AMBIENT_EXECUTION_OVERRIDE_KEYS: &[&str] = &[
@@ -1466,6 +1474,66 @@ pub fn expand_rewind_argfiles_in_command(command: &[String]) -> Vec<String> {
     expanded
 }
 
+/// Canonical digest of referenced `-javaagent:` / `-agentpath:` / `-Xbootclasspath*` /
+/// `@argfile` / `-Drewind.classSummaryFile=` files inside `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`,
+/// and `JDK_JAVA_OPTIONS`.
+///
+/// Explicit values in `explicit_env` override inherited environment variables; inherited values are
+/// consulted only when `include_inherited` is `true` (i.e. `--scrub-env` is disabled).
+pub fn jvm_env_options_fingerprint(
+    explicit_env: &[(String, String)],
+    cwd: Option<&Path>,
+    include_inherited: bool,
+) -> (String, bool) {
+    use sha2::{Digest, Sha256};
+
+    let mut active_vars: Vec<(&str, String)> = Vec::new();
+    for &key in JVM_TOOL_OPTIONS_ENV_KEYS {
+        let explicit_val = explicit_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone());
+        let val = explicit_val.or_else(|| include_inherited.then(|| std::env::var(key).ok()).flatten());
+        if let Some(raw) = val {
+            if !raw.trim().is_empty() {
+                active_vars.push((key, raw));
+            }
+        }
+    }
+    if active_vars.is_empty() {
+        return (String::new(), false);
+    }
+
+    let mut h = Sha256::new();
+    h.update(b"rewind-jvm-env-opts-v1\0");
+    let mut uncacheable = false;
+    for (key, raw) in active_vars {
+        h.update(key.as_bytes());
+        h.update(b"\0");
+        h.update(raw.as_bytes());
+        h.update(b"\0");
+        let tokens = crate::hash::parse_java_env_options_tokens(&raw);
+        let mut audit =
+            crate::hash::inspect_jvm_tokens_external_inputs(&tokens, cwd, false, false);
+        uncacheable |= audit.uncacheable;
+        crate::hash::feed_jvm_audit_into_hasher(&mut h, &audit);
+        audit.symlink_entries.sort();
+        audit.symlink_entries.dedup();
+        for (label, target_info) in &audit.symlink_entries {
+            h.update(b"symlink\0");
+            h.update(label.as_bytes());
+            h.update(b"\0");
+            h.update(target_info.as_bytes());
+            h.update(b"\0");
+        }
+    }
+    if uncacheable {
+        h.update(b"uncacheable\0");
+    }
+    (format!("sha256:{}", hex::encode(h.finalize())), uncacheable)
+}
+
 /// Canonical digest of a [`WorkerCommand`] (program, args, env sorted by key, cwd) for
 /// [`WorkerAdapter::launch_fingerprint`] implementations.
 pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String {
@@ -1487,56 +1555,45 @@ pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String
             raw_path.to_path_buf()
         }
     };
-    let mut expanded_args: Vec<(String, Option<PathBuf>)> = Vec::with_capacity(cmd.args.len());
+    let mut expanded_args: Vec<String> = Vec::with_capacity(cmd.args.len());
     for arg in &cmd.args {
         if let Some(raw_path) = arg.strip_prefix('@').filter(|s| !s.is_empty()) {
             let resolved = resolve_against_cwd(Path::new(raw_path));
             if let Some(cp) = parse_rewind_cp_argfile_path(&resolved) {
-                expanded_args.push(("-cp".to_string(), None));
-                expanded_args.push((cp, None));
+                expanded_args.push("-cp".to_string());
+                expanded_args.push(cp);
             } else {
-                expanded_args.push((arg.clone(), Some(resolved)));
+                expanded_args.push(arg.clone());
             }
         } else {
-            expanded_args.push((arg.clone(), None));
+            expanded_args.push(arg.clone());
         }
     }
-    let mut uncacheable = false;
-    let mut has_class_summary_arg = false;
     feed(&expanded_args.len().to_string());
-    for (a, user_argfile) in &expanded_args {
+    for a in &expanded_args {
         feed(a);
-        if let Some(resolved) = user_argfile {
-            match fs::metadata(resolved) {
-                Ok(m) if m.is_file() => match fs::read(resolved) {
-                    Ok(bytes) => {
-                        feed("argfile-sha256");
-                        feed(&crate::hash::sha256_hex(&bytes));
-                    }
-                    Err(_) => feed("argfile-unreadable"),
-                },
-                _ => feed("argfile-missing"),
-            }
-        }
-        if a.starts_with("-javaagent:") {
-            feed_external_file_fingerprint(
-                &mut feed,
-                "javaagent",
-                javaagent_jar_path(a),
-                &resolve_against_cwd,
-                &mut uncacheable,
-            );
-        } else if a.starts_with("-Drewind.classSummaryFile=") {
-            has_class_summary_arg = true;
-            feed_external_file_fingerprint(
-                &mut feed,
-                "class-summary",
-                class_summary_file_path(a),
-                &resolve_against_cwd,
-                &mut uncacheable,
-            );
-        }
     }
+
+    let mut args_audit = crate::hash::inspect_jvm_tokens_external_inputs(
+        &expanded_args,
+        cmd.cwd.as_deref(),
+        true,
+        false,
+    );
+    let mut uncacheable = args_audit.uncacheable;
+    let has_class_summary_arg = args_audit.saw_class_summary_arg;
+    let mut audit_h = Sha256::new();
+    crate::hash::feed_jvm_audit_into_hasher(&mut audit_h, &args_audit);
+    feed("jvm-args-audit");
+    feed(&hex::encode(audit_h.finalize()));
+    args_audit.symlink_entries.sort();
+    args_audit.symlink_entries.dedup();
+    for (label, target_info) in &args_audit.symlink_entries {
+        feed("symlink");
+        feed(label);
+        feed(target_info);
+    }
+
     // Later duplicates win, as with `Command::env`.
     let env: BTreeMap<&str, &str> = cmd
         .env
@@ -1548,6 +1605,13 @@ pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String
         feed(k);
         feed(v);
     }
+    let (cmd_env_opts_fp, cmd_env_opts_uncacheable) =
+        jvm_env_options_fingerprint(&cmd.env, cmd.cwd.as_deref(), false);
+    if !cmd_env_opts_fp.is_empty() {
+        feed("jvm-env-opts");
+        feed(&cmd_env_opts_fp);
+    }
+    uncacheable |= cmd_env_opts_uncacheable;
     if !has_class_summary_arg {
         if let Some(&val) = env.get("REWIND_CLASS_SUMMARY_FILE") {
             let trimmed = val.trim();
@@ -2378,11 +2442,37 @@ pub fn effective_inherited_env_digest(req: &RunRequest) -> String {
     h.update(b"rewind-inherited-env-v1\0");
     h.update([u8::from(req.perturbations.scrub_env)]);
     h.update((entries.len() as u64).to_le_bytes());
-    for (k, v) in entries {
+    for (k, v) in &entries {
         h.update((k.len() as u64).to_le_bytes());
-        h.update(&k);
+        h.update(k);
         h.update((v.len() as u64).to_le_bytes());
-        h.update(&v);
+        h.update(v);
+    }
+    if req.runtime == RuntimeKind::Jvm && !req.perturbations.scrub_env {
+        for &key in JVM_TOOL_OPTIONS_ENV_KEYS {
+            if let Some(val_bytes) = entries.get(key.as_bytes()) {
+                let val = String::from_utf8_lossy(val_bytes);
+                if !val.trim().is_empty() {
+                    h.update(b"jvm_tool_opt_refs\0");
+                    h.update(key.as_bytes());
+                    h.update(b"\0");
+                    let tokens = crate::hash::parse_java_env_options_tokens(&val);
+                    let mut audit = crate::hash::inspect_jvm_tokens_external_inputs(
+                        &tokens, None, false, true,
+                    );
+                    crate::hash::feed_jvm_audit_into_hasher(&mut h, &audit);
+                    audit.symlink_entries.sort();
+                    audit.symlink_entries.dedup();
+                    for (label, target_info) in &audit.symlink_entries {
+                        h.update(b"symlink\0");
+                        h.update(label.as_bytes());
+                        h.update(b"\0");
+                        h.update(target_info.as_bytes());
+                        h.update(b"\0");
+                    }
+                }
+            }
+        }
     }
     format!("sha256:{}", hex::encode(h.finalize()))
 }
@@ -7078,6 +7168,7 @@ EOF
     #[test]
     fn forced_worker_config_serializes_and_bypasses_result_cache() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        let _no_cache_guard = lock_clear_no_cache();
 
         struct CountingPassAdapter {
             calls: AtomicUsize,
@@ -11458,5 +11549,248 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
             }
             let _ = fs::set_permissions(&summary, fs::Permissions::from_mode(0o644));
         }
+    }
+
+    #[test]
+    fn u_rust_02_worker_command_fingerprint_hashes_xbootclasspath_files_and_dirs() {
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("sub");
+        let boot_dir = work_dir.join("boot/classes");
+        let boot_jar = work_dir.join("boot/patch.jar");
+        let boot_pre = work_dir.join("boot/prepend.jar");
+        fs::create_dir_all(&boot_dir).unwrap();
+        fs::write(&boot_jar, b"PK\x03\x04boot-v1").unwrap();
+        fs::write(&boot_pre, b"PK\x03\x04pre-v1").unwrap();
+        fs::write(boot_dir.join("Patch.class"), b"class-v1").unwrap();
+
+        let joined_a = std::env::join_paths(["boot/patch.jar", "boot/classes"])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec![
+                format!("-Xbootclasspath/a:{joined_a}"),
+                "-Xbootclasspath/p:boot/prepend.jar".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: Some(work_dir.clone()),
+        };
+
+        let fp1 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&fp1));
+
+        fs::write(&boot_jar, b"PK\x03\x04boot-v2").unwrap();
+        let fp2 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp1, fp2);
+
+        fs::write(boot_dir.join("Patch.class"), b"class-v2").unwrap();
+        let fp3 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp2, fp3);
+
+        fs::write(&boot_pre, b"PK\x03\x04pre-v2").unwrap();
+        let fp4 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp3, fp4);
+
+        let missing_cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec!["-Xbootclasspath/a:boot/missing.jar".to_string()],
+            env: Vec::new(),
+            cwd: Some(work_dir),
+        };
+        assert!(crate::hash::is_uncacheable_inputs_hash(
+            &worker_command_fingerprint(&missing_cmd, &["jvm"])
+        ));
+    }
+
+    #[test]
+    fn u_rust_03_worker_command_fingerprint_expands_argfiles_for_agents_bootclasspath_and_cycles() {
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("sub");
+        fs::create_dir_all(work_dir.join("agents")).unwrap();
+        fs::create_dir_all(work_dir.join("boot")).unwrap();
+
+        let java_agent = work_dir.join("agents/custom.jar");
+        let native_agent = work_dir.join("agents/native.so");
+        let boot_jar = work_dir.join("boot/extra.jar");
+        fs::write(&java_agent, b"PK\x03\x04agent-v1").unwrap();
+        fs::write(&native_agent, b"ELF-v1").unwrap();
+        fs::write(&boot_jar, b"PK\x03\x04boot-v1").unwrap();
+
+        let inner_args = work_dir.join("inner.args");
+        fs::write(
+            &inner_args,
+            "-javaagent:agents/custom.jar=k=v\n-agentpath:agents/native.so=dbg\n-Xbootclasspath/a:boot/extra.jar\n",
+        )
+        .unwrap();
+        let outer_args = work_dir.join("outer.args");
+        fs::write(&outer_args, "@inner.args\n").unwrap();
+
+        let cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec![
+                "@outer.args".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: Some(work_dir.clone()),
+        };
+
+        let fp1 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&fp1));
+
+        fs::write(&java_agent, b"PK\x03\x04agent-v2").unwrap();
+        let fp2 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp1, fp2);
+
+        fs::write(&native_agent, b"ELF-v2").unwrap();
+        let fp3 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp2, fp3);
+
+        fs::write(&boot_jar, b"PK\x03\x04boot-v2").unwrap();
+        let fp4 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp3, fp4);
+
+        // Missing referenced agent inside argfile marks uncacheable.
+        fs::remove_file(&java_agent).unwrap();
+        assert!(crate::hash::is_uncacheable_inputs_hash(
+            &worker_command_fingerprint(&cmd, &["jvm"])
+        ));
+
+        // Cyclic @argfiles mark uncacheable cleanly without recursing forever.
+        let cyc_a = work_dir.join("cyc_a.args");
+        let cyc_b = work_dir.join("cyc_b.args");
+        fs::write(&cyc_a, "@cyc_b.args\n").unwrap();
+        fs::write(&cyc_b, "@cyc_a.args\n").unwrap();
+        let cyc_cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec!["@cyc_a.args".to_string()],
+            env: Vec::new(),
+            cwd: Some(work_dir),
+        };
+        assert!(crate::hash::is_uncacheable_inputs_hash(
+            &worker_command_fingerprint(&cyc_cmd, &["jvm"])
+        ));
+    }
+
+    #[test]
+    fn u_rust_04_jvm_env_options_invalidate_inherited_digest_and_result_cache_when_unscrubbed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _no_cache_guard = lock_clear_no_cache();
+        struct RestoreEnv<'a> {
+            saved: Vec<(&'a str, Option<std::ffi::OsString>)>,
+        }
+        impl Drop for RestoreEnv<'_> {
+            fn drop(&mut self) {
+                for (k, v) in self.saved.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv {
+            saved: JVM_TOOL_OPTIONS_ENV_KEYS
+                .iter()
+                .map(|&k| (k, std::env::var_os(k)))
+                .collect(),
+        };
+        for &k in JVM_TOOL_OPTIONS_ENV_KEYS {
+            std::env::remove_var(k);
+        }
+
+        let dir = tempdir().unwrap();
+        let tool_agent = dir.path().join("tool-agent.jar");
+        let boot_jar = dir.path().join("env-boot.jar");
+        let env_argfile = dir.path().join("jdk-env.args");
+        let nested_agent = dir.path().join("nested-env-agent.jar");
+        fs::write(&tool_agent, b"PK\x03\x04tool-v1").unwrap();
+        fs::write(&boot_jar, b"PK\x03\x04boot-v1").unwrap();
+        fs::write(&nested_agent, b"PK\x03\x04nested-v1").unwrap();
+        fs::write(&env_argfile, format!("-javaagent:{}\n", nested_agent.display())).unwrap();
+
+        std::env::set_var(
+            "JAVA_TOOL_OPTIONS",
+            format!("-javaagent:{}", tool_agent.display()),
+        );
+        std::env::set_var(
+            "_JAVA_OPTIONS",
+            format!("-Xbootclasspath/a:{}", boot_jar.display()),
+        );
+        std::env::set_var(
+            "JDK_JAVA_OPTIONS",
+            format!("@{}", env_argfile.display()),
+        );
+
+        let mut req = test_req(RunMode::Check, 1);
+        req.runtime = RuntimeKind::Jvm;
+        req.runtime_version = "21.0.5".to_string();
+        req.no_cache = false;
+
+        let d1 = effective_inherited_env_digest(&req);
+        let (efp1, unc1) = jvm_env_options_fingerprint(&[], None, true);
+        assert!(!unc1);
+        assert!(!efp1.is_empty());
+
+        // Mutating tool_agent referenced by JAVA_TOOL_OPTIONS changes both digests.
+        fs::write(&tool_agent, b"PK\x03\x04tool-v2").unwrap();
+        let d2 = effective_inherited_env_digest(&req);
+        let (efp2, _) = jvm_env_options_fingerprint(&[], None, true);
+        assert_ne!(d1, d2);
+        assert_ne!(efp1, efp2);
+
+        // Mutating boot_jar referenced by _JAVA_OPTIONS changes both digests.
+        fs::write(&boot_jar, b"PK\x03\x04boot-v2").unwrap();
+        let d3 = effective_inherited_env_digest(&req);
+        let (efp3, _) = jvm_env_options_fingerprint(&[], None, true);
+        assert_ne!(d2, d3);
+        assert_ne!(efp2, efp3);
+
+        // Mutating nested_agent referenced inside @argfile in JDK_JAVA_OPTIONS changes both digests.
+        fs::write(&nested_agent, b"PK\x03\x04nested-v2").unwrap();
+        let d4 = effective_inherited_env_digest(&req);
+        let (efp4, _) = jvm_env_options_fingerprint(&[], None, true);
+        assert_ne!(d3, d4);
+        assert_ne!(efp3, efp4);
+
+        // When scrub_env is active, inherited JAVA_TOOL_OPTIONS/_JAVA_OPTIONS/JDK_JAVA_OPTIONS are ignored.
+        let mut scrub_req = req.clone();
+        scrub_req.perturbations.scrub_env = true;
+        let ds1 = effective_inherited_env_digest(&scrub_req);
+        let (efp_scrub, unc_scrub) = jvm_env_options_fingerprint(&[], None, false);
+        assert!(efp_scrub.is_empty());
+        assert!(!unc_scrub);
+        fs::write(&tool_agent, b"PK\x03\x04tool-v3").unwrap();
+        assert_eq!(ds1, effective_inherited_env_digest(&scrub_req));
+
+        // End-to-end ResultCache invalidation when JAVA_TOOL_OPTIONS agent changes bytes.
+        struct SimpleJvmAdapter(AtomicUsize);
+        impl WorkerAdapter for SimpleJvmAdapter {
+            fn build_command(
+                &self,
+                _: &RunRequest,
+                _: &Path,
+                _: &Path,
+            ) -> Result<WorkerCommand> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let script = cache_test_script(Some(CACHE_TEST_EVENTS), true, CACHE_TEST_RESULT);
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = SimpleJvmAdapter(AtomicUsize::new(0));
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert!(execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        fs::write(&tool_agent, b"PK\x03\x04tool-v4").unwrap();
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert_eq!(adapter.0.load(Ordering::SeqCst), 2);
     }
 }

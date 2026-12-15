@@ -1,11 +1,11 @@
 use crate::artifact_diff::read_zip_entries_with_data;
+use crate::classfile::zip_scan::collect_directory_files_with_symlinks;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 const CLASSFILE_MAGIC: u32 = 0xCAFE_BABE;
 const DEFAULT_TARGET_JAVA_RELEASE: u16 = 25;
@@ -379,11 +379,13 @@ struct ClasspathScan {
     resource_index: BTreeMap<String, Vec<ScannedCopy>>,
     readable_entries: usize,
     problems: Vec<ClasspathEntryProblem>,
+    notes: Vec<String>,
 }
 
 struct EntryScanData {
     classes: Vec<(String, String, Vec<u8>)>,
     resources: Vec<(String, String, Vec<u8>)>,
+    notes: Vec<String>,
 }
 
 fn is_manifest_path(raw_name: &str) -> bool {
@@ -505,33 +507,15 @@ fn scan_entry(
     };
     let mut classes = Vec::new();
     let mut resources = Vec::new();
+    let mut notes = Vec::new();
     if meta.is_dir() {
-        let walk_root = if fs::symlink_metadata(entry).is_ok_and(|m| m.file_type().is_symlink()) {
-            fs::canonicalize(entry).map_err(|e| unreadable(&e))?
-        } else {
-            entry.to_path_buf()
-        };
-        let mut files: Vec<(String, PathBuf)> = Vec::new();
-        for item in WalkDir::new(&walk_root).follow_links(false) {
-            let item = item.map_err(|e| unreadable(&format!("failed walking directory: {e}")))?;
-            let file_type = item.file_type();
-            let is_file = file_type.is_file()
-                || (file_type.is_symlink()
-                    && fs::metadata(item.path()).is_ok_and(|m| m.is_file()));
-            if !is_file {
-                continue;
-            }
-            let Ok(rel) = item.path().strip_prefix(&walk_root) else {
-                continue;
-            };
-            let norm = rel.to_string_lossy().replace('\\', "/");
+        let (files, dir_notes) = collect_directory_files_with_symlinks(entry)
+            .map_err(|e| unreadable(&format!("failed walking directory: {e:#}")))?;
+        notes.extend(dir_notes);
+        for (norm, full_path) in files {
             if norm.is_empty() || norm.ends_with('/') {
                 continue;
             }
-            files.push((norm, item.path().to_path_buf()));
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (norm, full_path) in files {
             let is_runtime_class =
                 norm.ends_with(".class") && !is_benign_metadata_resource(&norm);
             if !is_runtime_class && should_skip_resource(&norm, include_metadata) {
@@ -597,7 +581,11 @@ fn scan_entry(
                 .map(|(path, (_, sha256, bytes))| (path, sha256, bytes)),
         );
     }
-    Ok(EntryScanData { classes, resources })
+    Ok(EntryScanData {
+        classes,
+        resources,
+        notes,
+    })
 }
 
 fn scan_classpath_with_release(
@@ -609,12 +597,14 @@ fn scan_classpath_with_release(
     let mut resource_index: BTreeMap<String, Vec<ScannedCopy>> = BTreeMap::new();
     let mut readable_entries = 0usize;
     let mut problems = Vec::new();
+    let mut notes = Vec::new();
 
     for (cp_idx, entry) in entries.iter().enumerate() {
         let cp_label = entry.to_string_lossy().into_owned();
         match scan_entry(entry, include_metadata, target_java_release) {
             Ok(data) => {
                 readable_entries += 1;
+                notes.extend(data.notes);
                 for (norm, sha256, bytes) in data.classes {
                     class_index.entry(norm).or_default().push(ScannedCopy {
                         classpath_index: cp_idx,
@@ -646,6 +636,7 @@ fn scan_classpath_with_release(
         resource_index,
         readable_entries,
         problems,
+        notes,
     }
 }
 
@@ -1521,11 +1512,14 @@ pub struct ClasspathAuditReport {
     /// Entries that exist but could not be read or parsed.
     #[serde(default)]
     pub unreadable_entries: usize,
-    /// True when any entry is missing or unreadable: the audit did not see the whole classpath.
+    /// True when any entry is missing or unreadable, or directory scanning encountered an
+    /// unreadable/cyclic symlink: the audit did not see the whole classpath.
     #[serde(default)]
     pub incomplete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entry_problems: Vec<ClasspathEntryProblem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scan_notes: Vec<String>,
     /// Duplicates aggregated per (winner entry, shadowed entry) pair, most severe first.
     #[serde(default)]
     pub duplicate_pairs: Vec<DuplicatePairSummary>,
@@ -2152,8 +2146,9 @@ pub fn audit_classpath_with_release(
         readable_entries: scan.readable_entries,
         missing_entries: count(EntryProblemKind::Missing),
         unreadable_entries: count(EntryProblemKind::Unreadable),
-        incomplete: !scan.problems.is_empty(),
+        incomplete: !scan.problems.is_empty() || !scan.notes.is_empty(),
         entry_problems: scan.problems,
+        scan_notes: scan.notes,
         duplicate_pairs,
         conflicting_duplicates,
         identical_duplicates,
@@ -4490,5 +4485,95 @@ mod tests {
         assert_eq!(reordered.conflicting_duplicates, 0);
         assert!(reordered.duplicates[0].abi_diff.is_none());
         assert_eq!(reordered.compute_verdict(false), ClasspathAuditVerdict::Clean);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn u_stat_02_symlinked_package_directory_wins_classpath_and_cycles_mark_incomplete() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let classes_dir = dir.path().join("classes");
+        let external_pkg = dir.path().join("external_acme");
+        fs::create_dir_all(classes_dir.join("com")).unwrap();
+        fs::create_dir_all(&external_pkg).unwrap();
+
+        let winner_cls = build_minimal_class(
+            "com/acme/Api",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "oldMethod",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let shadowed_cls = build_minimal_class(
+            "com/acme/Api",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "oldMethod",
+                    descriptor: "()V",
+                },
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "newMethod",
+                    descriptor: "()V",
+                },
+            ],
+            false,
+        );
+        fs::write(external_pkg.join("Api.class"), &winner_cls).unwrap();
+        symlink(&external_pkg, classes_dir.join("com/acme")).unwrap();
+
+        let second_jar = dir.path().join("second.jar");
+        fs::write(
+            &second_jar,
+            build_stored_jar(&[("com/acme/Api.class", &shadowed_cls)]),
+        )
+        .unwrap();
+
+        let clean_report = audit_classpath(
+            &[classes_dir.clone(), second_jar.clone()],
+            &["com.acme.Api#newMethod()V".to_string()],
+        )
+        .unwrap();
+        assert!(!clean_report.incomplete, "{:?}", clean_report.scan_notes);
+        assert_eq!(clean_report.conflicting_duplicates, 1);
+        assert_eq!(clean_report.duplicates.len(), 1);
+        assert_eq!(
+            clean_report.duplicates[0].winner.classpath_entry,
+            classes_dir.to_string_lossy()
+        );
+        assert_eq!(clean_report.resolutions[0].winner_has_member, Some(false));
+        assert_eq!(
+            clean_report.compute_verdict(false),
+            ClasspathAuditVerdict::Conflict
+        );
+
+        // Adding a cyclic symlinked package dir marks the audit incomplete and preserves detection.
+        symlink(&classes_dir, external_pkg.join("loop")).unwrap();
+        let cyclic_report = audit_classpath(
+            &[classes_dir.clone(), second_jar],
+            &["com.acme.Api#newMethod()V".to_string()],
+        )
+        .unwrap();
+        assert!(cyclic_report.incomplete);
+        assert!(
+            cyclic_report.scan_notes.iter().any(|n| n.contains("cyclic")),
+            "expected cyclic note, got {:?}",
+            cyclic_report.scan_notes
+        );
+        assert_eq!(
+            cyclic_report.compute_verdict(false),
+            ClasspathAuditVerdict::Incomplete
+        );
+        assert_eq!(cyclic_report.conflicting_duplicates, 1);
     }
 }

@@ -432,27 +432,55 @@ pub(crate) fn resolve_jvm_argfile_token_against_base(arg: &str, base_dir: &Path)
     }
 }
 
-/// Resolve relative `@argfile`, `-javaagent:<jar>[=opts]`, and
-/// `-Drewind.classSummaryFile=<path>` JVM argument tokens against `base_dir` so downstream
-/// hashing and worker launch inspect the exact same files regardless of CLI working directory.
+/// Resolve relative `@argfile`, `-javaagent:<jar>[=opts]`, `-agentpath:<lib>[=opts]`,
+/// `-Xbootclasspath[/a|/p]:<paths>`, and `-Drewind.classSummaryFile=<path>` JVM argument tokens
+/// against `base_dir` so downstream hashing and worker launch inspect the exact same files
+/// regardless of CLI working directory.
 pub(crate) fn resolve_jvm_input_token_against_base(arg: &str, base_dir: &Path) -> String {
     if arg.starts_with('@') {
         return resolve_jvm_argfile_token_against_base(arg, base_dir);
     }
-    if let Some(rest) = arg.strip_prefix("-javaagent:") {
-        let (jar_str, opts_suffix) = match rest.split_once('=') {
-            Some((jar, opts)) => (jar, Some(opts)),
-            None => (rest, None),
-        };
-        if !jar_str.is_empty() {
-            let jar_path = Path::new(jar_str);
-            if jar_path.is_relative() {
-                let abs = lexical_absolutize_against(base_dir, jar_path);
-                return match opts_suffix {
-                    Some(opts) => format!("-javaagent:{}={opts}", abs.display()),
-                    None => format!("-javaagent:{}", abs.display()),
-                };
+    for prefix in ["-javaagent:", "-agentpath:"] {
+        if let Some(rest) = arg.strip_prefix(prefix) {
+            let (path_str, opts_suffix) = match rest.split_once('=') {
+                Some((path, opts)) => (path, Some(opts)),
+                None => (rest, None),
+            };
+            if !path_str.is_empty() {
+                let path = Path::new(path_str);
+                if path.is_relative() {
+                    let abs = lexical_absolutize_against(base_dir, path);
+                    return match opts_suffix {
+                        Some(opts) => format!("{prefix}{}={opts}", abs.display()),
+                        None => format!("{prefix}{}", abs.display()),
+                    };
+                }
             }
+            return arg.to_string();
+        }
+    }
+    for prefix in ["-Xbootclasspath/a:", "-Xbootclasspath/p:", "-Xbootclasspath:"] {
+        if let Some(rest) = arg.strip_prefix(prefix) {
+            let entries: Vec<PathBuf> = env::split_paths(rest)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            if entries.is_empty() || entries.iter().all(|p| !p.is_relative()) {
+                return arg.to_string();
+            }
+            let resolved: Vec<PathBuf> = entries
+                .into_iter()
+                .map(|p| {
+                    if p.is_relative() {
+                        lexical_absolutize_against(base_dir, &p)
+                    } else {
+                        p
+                    }
+                })
+                .collect();
+            if let Ok(joined) = env::join_paths(&resolved) {
+                return format!("{prefix}{}", joined.to_string_lossy());
+            }
+            return arg.to_string();
         }
     }
     if let Some(raw_path) = arg.strip_prefix("-Drewind.classSummaryFile=") {
@@ -2575,6 +2603,49 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
         assert_eq!(
             resolve_jvm_input_token_against_base("-Drewind.classSummaryFile=", &sub),
             "-Drewind.classSummaryFile="
+        );
+    }
+
+    #[test]
+    fn u_rust_02_u_rust_03_resolve_jvm_input_token_resolves_bootclasspath_and_agentpath() {
+        let dir = TestTempDir::new("u-rust-02-03-token");
+        let sub = dir.path().join("subproject");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let joined_rel = env::join_paths(["boot/a.jar", "boot/classes"])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let expected_joined = env::join_paths([sub.join("boot/a.jar"), sub.join("boot/classes")])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            resolve_jvm_input_token_against_base(&format!("-Xbootclasspath/a:{joined_rel}"), &sub),
+            format!("-Xbootclasspath/a:{expected_joined}")
+        );
+        assert_eq!(
+            resolve_jvm_input_token_against_base("-Xbootclasspath/p:boot/p.jar", &sub),
+            format!("-Xbootclasspath/p:{}", sub.join("boot/p.jar").display())
+        );
+        assert_eq!(
+            resolve_jvm_input_token_against_base("-Xbootclasspath:boot/b.jar", &sub),
+            format!("-Xbootclasspath:{}", sub.join("boot/b.jar").display())
+        );
+        assert_eq!(
+            resolve_jvm_input_token_against_base("-Xbootclasspath/a:", &sub),
+            "-Xbootclasspath/a:"
+        );
+        assert_eq!(
+            resolve_jvm_input_token_against_base("-agentpath:native/libagent.so=opt=1", &sub),
+            format!(
+                "-agentpath:{}=opt=1",
+                sub.join("native/libagent.so").display()
+            )
+        );
+        assert_eq!(
+            resolve_jvm_input_token_against_base("-agentpath:=opt", &sub),
+            "-agentpath:=opt"
         );
     }
 }

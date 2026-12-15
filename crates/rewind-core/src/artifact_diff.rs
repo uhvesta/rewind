@@ -1758,30 +1758,57 @@ pub fn find_root_occurrences(path: &Path, root: &str) -> Result<Vec<RootOccurren
     if root.len() < 2 {
         return Ok(out);
     }
-    let files: Vec<(String, std::path::PathBuf)> = if path.is_dir() {
-        let (files, _) = collect_directory_files(path)?;
-        files.into_iter().map(|(rel, (full, _))| (rel, full)).collect()
+    if path.is_dir() {
+        let (entries, _) = collect_directory_entries(path)?;
+        for (rel, item) in entries {
+            match item {
+                DirEntryValue::File { path: full, .. } => {
+                    let bytes = fs::read(&full)
+                        .with_context(|| format!("failed to read '{}'", full.display()))?;
+                    if is_archive_bytes_or_ext(&full, &bytes) {
+                        if let Ok(zip_entries) = read_zip_entries_with_data(&bytes) {
+                            for (info, data) in &zip_entries {
+                                push_root_occurrences(
+                                    &format!("{rel}!/{}", info.name),
+                                    data,
+                                    root,
+                                    &mut out,
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                    push_root_occurrences(&rel, &bytes, root, &mut out);
+                }
+                DirEntryValue::Symlink { target, .. } => {
+                    if target.contains(root) {
+                        out.push(RootOccurrence {
+                            entry: rel,
+                            line: format!("symlink -> {}", target.chars().take(220).collect::<String>()),
+                        });
+                    }
+                }
+                DirEntryValue::Special { .. } => {}
+            }
+            if out.len() >= MAX_ROOT_OCCURRENCES {
+                break;
+            }
+        }
     } else {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        vec![(name, path.to_path_buf())]
-    };
-    for (rel, full) in files {
-        let bytes = fs::read(&full).with_context(|| format!("failed to read '{}'", full.display()))?;
-        if is_archive_bytes_or_ext(&full, &bytes) {
+        let bytes = fs::read(path).with_context(|| format!("failed to read '{}'", path.display()))?;
+        if is_archive_bytes_or_ext(path, &bytes) {
             if let Ok(entries) = read_zip_entries_with_data(&bytes) {
                 for (info, data) in &entries {
-                    push_root_occurrences(&format!("{rel}!/{}", info.name), data, root, &mut out);
+                    push_root_occurrences(&format!("{name}!/{}", info.name), data, root, &mut out);
                 }
-                continue;
+                return Ok(out);
             }
         }
-        push_root_occurrences(&rel, &bytes, root, &mut out);
-        if out.len() >= MAX_ROOT_OCCURRENCES {
-            break;
-        }
+        push_root_occurrences(&name, &bytes, root, &mut out);
     }
     Ok(out)
 }
@@ -2611,11 +2638,89 @@ fn diff_regular_files(
     }
 }
 
-fn collect_directory_files(root: &Path) -> Result<(BTreeMap<String, (std::path::PathBuf, String)>, String)> {
-    let mut files = BTreeMap::new();
+#[derive(Clone, Debug)]
+enum DirEntryValue {
+    File {
+        path: std::path::PathBuf,
+        sha256: String,
+    },
+    Symlink {
+        target: String,
+        sha256: String,
+    },
+    Special {
+        kind: &'static str,
+        sha256: String,
+    },
+}
+
+impl DirEntryValue {
+    fn kind_tag(&self) -> &'static str {
+        match self {
+            Self::File { .. } => "file",
+            Self::Symlink { .. } => "symlink",
+            Self::Special { .. } => "special",
+        }
+    }
+
+    fn sha256(&self) -> &str {
+        match self {
+            Self::File { sha256, .. }
+            | Self::Symlink { sha256, .. }
+            | Self::Special { sha256, .. } => sha256,
+        }
+    }
+}
+
+fn classify_symlink_single_categories(target: &str, is_lambda_pair: bool) -> Vec<DiffCategory> {
+    if is_lambda_pair {
+        return vec![DiffCategory::LambdaNumbering];
+    }
+    let mut cats = BTreeSet::new();
+    let owned = target.to_string();
+    let one = std::slice::from_ref(&owned);
+    if has_absolute_path_token(target) || has_embedded_absolute_path(one) {
+        cats.insert(DiffCategory::EmbeddedAbsolutePath);
+    }
+    if has_embedded_hostname_or_user(one) {
+        cats.insert(DiffCategory::EmbeddedHostnameOrUser);
+    }
+    if cats.is_empty() {
+        cats.insert(DiffCategory::ContentDiff);
+    }
+    let mut out: Vec<DiffCategory> = cats.into_iter().collect();
+    out.sort_by_key(|c| category_severity(*c));
+    out
+}
+
+fn classify_symlink_pair_categories(target_a: &str, target_b: &str) -> Vec<DiffCategory> {
+    let mut cats = BTreeSet::new();
+    for target in [target_a, target_b] {
+        let owned = target.to_string();
+        let one = std::slice::from_ref(&owned);
+        if has_absolute_path_token(target) || has_embedded_absolute_path(one) {
+            cats.insert(DiffCategory::EmbeddedAbsolutePath);
+        }
+        if has_embedded_hostname_or_user(one) {
+            cats.insert(DiffCategory::EmbeddedHostnameOrUser);
+        }
+    }
+    if cats.is_empty() {
+        cats.insert(DiffCategory::ContentDiff);
+    }
+    let mut out: Vec<DiffCategory> = cats.into_iter().collect();
+    out.sort_by_key(|c| category_severity(*c));
+    out
+}
+
+fn collect_directory_entries(
+    root: &Path,
+) -> Result<(BTreeMap<String, DirEntryValue>, String)> {
+    let mut entries = BTreeMap::new();
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry.with_context(|| format!("failed walking '{}'", root.display()))?;
-        if !entry.file_type().is_file() {
+        let ft = entry.file_type();
+        if ft.is_dir() {
             continue;
         }
         let rel = entry
@@ -2623,21 +2728,60 @@ fn collect_directory_files(root: &Path) -> Result<(BTreeMap<String, (std::path::
             .strip_prefix(root)
             .with_context(|| format!("failed stripping prefix '{}'", root.display()))?;
         let rel_posix = rel.to_string_lossy().replace('\\', "/");
-        let bytes = fs::read(entry.path())
-            .with_context(|| format!("failed to read '{}'", entry.path().display()))?;
-        let digest = sha256_prefixed(&bytes);
-        files.insert(rel_posix, (entry.path().to_path_buf(), digest));
+        if rel_posix.is_empty() {
+            continue;
+        }
+        if ft.is_file() {
+            let bytes = fs::read(entry.path())
+                .with_context(|| format!("failed to read '{}'", entry.path().display()))?;
+            let digest = sha256_prefixed(&bytes);
+            entries.insert(
+                rel_posix,
+                DirEntryValue::File {
+                    path: entry.path().to_path_buf(),
+                    sha256: digest,
+                },
+            );
+        } else if ft.is_symlink() {
+            let link_target = fs::read_link(entry.path())
+                .with_context(|| format!("failed to read symlink '{}'", entry.path().display()))?;
+            let target_str = link_target.to_string_lossy().into_owned();
+            let mut tagged = b"symlink\0".to_vec();
+            tagged.extend_from_slice(target_str.as_bytes());
+            let digest = sha256_prefixed(&tagged);
+            entries.insert(
+                rel_posix,
+                DirEntryValue::Symlink {
+                    target: target_str,
+                    sha256: digest,
+                },
+            );
+        } else {
+            let kind = "non-regular entry";
+            let mut tagged = b"special\0".to_vec();
+            tagged.extend_from_slice(kind.as_bytes());
+            let digest = sha256_prefixed(&tagged);
+            entries.insert(
+                rel_posix,
+                DirEntryValue::Special {
+                    kind,
+                    sha256: digest,
+                },
+            );
+        }
     }
 
     let mut tree_hasher = Sha256::new();
-    for (rel, (_, digest)) in &files {
+    for (rel, item) in &entries {
         tree_hasher.update(rel.as_bytes());
         tree_hasher.update(b"\0");
-        tree_hasher.update(digest.as_bytes());
+        tree_hasher.update(item.kind_tag().as_bytes());
+        tree_hasher.update(b"\0");
+        tree_hasher.update(item.sha256().as_bytes());
         tree_hasher.update(b"\n");
     }
     let tree_sha = format!("sha256:{}", hex::encode(tree_hasher.finalize()));
-    Ok((files, tree_sha))
+    Ok((entries, tree_sha))
 }
 
 fn diff_directories(
@@ -2646,8 +2790,8 @@ fn diff_directories(
     max_entries: usize,
     writers: Option<&BTreeMap<String, String>>,
 ) -> Result<ArtifactDiffReport> {
-    let (files_a, sha256_a) = collect_directory_files(path_a)?;
-    let (files_b, sha256_b) = collect_directory_files(path_b)?;
+    let (files_a, sha256_a) = collect_directory_entries(path_a)?;
+    let (files_b, sha256_b) = collect_directory_entries(path_b)?;
 
     let all_paths: BTreeSet<String> = files_a.keys().chain(files_b.keys()).cloned().collect();
 
@@ -2675,19 +2819,42 @@ fn diff_directories(
 
     for rel in all_paths {
         match (files_a.get(&rel), files_b.get(&rel)) {
-            (Some((full_a, ha)), None) => {
+            (Some(item_a), None) => {
                 only_in_a += 1;
-                let bytes_a = fs::read(full_a).unwrap_or_default();
-                let size = bytes_a.len() as u64;
                 let is_lambda_pair = has_lambda_token(&rel)
                     && only_b_lambda_norm.contains(&normalize_lambda_str(&rel));
-                let cats = classify_single_entry_categories(&rel, &bytes_a, is_lambda_pair);
+                let (detail, cats, text_diffs) = match item_a {
+                    DirEntryValue::File { path: full_a, .. } => {
+                        let bytes_a = fs::read(full_a).unwrap_or_default();
+                        let size = bytes_a.len() as u64;
+                        let cats =
+                            classify_single_entry_categories(&rel, &bytes_a, is_lambda_pair);
+                        (
+                            format!("only in A (size={size} bytes)"),
+                            cats,
+                            Vec::new(),
+                        )
+                    }
+                    DirEntryValue::Symlink { target, .. } => {
+                        let cats = classify_symlink_single_categories(target, is_lambda_pair);
+                        (
+                            format!("only in A (symlink -> '{target}')"),
+                            cats,
+                            vec![format!("-{target}")],
+                        )
+                    }
+                    DirEntryValue::Special { kind, .. } => (
+                        format!("only in A ({kind})"),
+                        vec![DiffCategory::ContentDiff],
+                        Vec::new(),
+                    ),
+                };
                 let cat = primary_category(&cats);
                 diffs.push(ArtifactEntryDiff {
                     path: rel,
                     kind: EntryDiffKind::OnlyInA,
-                    detail: format!("only in A (size={size} bytes)"),
-                    sha256_a: Some(ha.clone()),
+                    detail,
+                    sha256_a: Some(item_a.sha256().to_string()),
                     sha256_b: None,
                     timestamp_a: None,
                     timestamp_b: None,
@@ -2695,37 +2862,69 @@ fn diff_directories(
                     index_b: None,
                     category: Some(cat),
                     categories: cats,
-                    text_diffs: Vec::new(),
+                    text_diffs,
                     remediation: Some(remediation_for_category(cat).to_string()),
                     writer_task: None,
                 });
             }
-            (None, Some((full_b, hb))) => {
+            (None, Some(item_b)) => {
                 only_in_b += 1;
-                let bytes_b = fs::read(full_b).unwrap_or_default();
-                let size = bytes_b.len() as u64;
                 let is_lambda_pair = has_lambda_token(&rel)
                     && only_a_lambda_norm.contains(&normalize_lambda_str(&rel));
-                let cats = classify_single_entry_categories(&rel, &bytes_b, is_lambda_pair);
+                let (detail, cats, text_diffs) = match item_b {
+                    DirEntryValue::File { path: full_b, .. } => {
+                        let bytes_b = fs::read(full_b).unwrap_or_default();
+                        let size = bytes_b.len() as u64;
+                        let cats =
+                            classify_single_entry_categories(&rel, &bytes_b, is_lambda_pair);
+                        (
+                            format!("only in B (size={size} bytes)"),
+                            cats,
+                            Vec::new(),
+                        )
+                    }
+                    DirEntryValue::Symlink { target, .. } => {
+                        let cats = classify_symlink_single_categories(target, is_lambda_pair);
+                        (
+                            format!("only in B (symlink -> '{target}')"),
+                            cats,
+                            vec![format!("+{target}")],
+                        )
+                    }
+                    DirEntryValue::Special { kind, .. } => (
+                        format!("only in B ({kind})"),
+                        vec![DiffCategory::ContentDiff],
+                        Vec::new(),
+                    ),
+                };
                 let cat = primary_category(&cats);
                 diffs.push(ArtifactEntryDiff {
                     path: rel,
                     kind: EntryDiffKind::OnlyInB,
-                    detail: format!("only in B (size={size} bytes)"),
+                    detail,
                     sha256_a: None,
-                    sha256_b: Some(hb.clone()),
+                    sha256_b: Some(item_b.sha256().to_string()),
                     timestamp_a: None,
                     timestamp_b: None,
                     index_a: None,
                     index_b: None,
                     category: Some(cat),
                     categories: cats,
-                    text_diffs: Vec::new(),
+                    text_diffs,
                     remediation: Some(remediation_for_category(cat).to_string()),
                     writer_task: None,
                 });
             }
-            (Some((full_a, ha)), Some((full_b, hb))) => {
+            (
+                Some(DirEntryValue::File {
+                    path: full_a,
+                    sha256: ha,
+                }),
+                Some(DirEntryValue::File {
+                    path: full_b,
+                    sha256: hb,
+                }),
+            ) => {
                 if ha == hb {
                     continue;
                 }
@@ -2789,6 +2988,83 @@ fn diff_directories(
                         writer_task: None,
                     });
                 }
+            }
+            (
+                Some(DirEntryValue::Symlink {
+                    target: ta,
+                    sha256: ha,
+                }),
+                Some(DirEntryValue::Symlink {
+                    target: tb,
+                    sha256: hb,
+                }),
+            ) => {
+                if ta == tb {
+                    continue;
+                }
+                content_changed += 1;
+                let cats = classify_symlink_pair_categories(ta, tb);
+                let cat = primary_category(&cats);
+                diffs.push(ArtifactEntryDiff {
+                    path: rel,
+                    kind: EntryDiffKind::ContentChanged,
+                    detail: format!("symlink target differs: '{ta}' vs '{tb}'"),
+                    sha256_a: Some(ha.clone()),
+                    sha256_b: Some(hb.clone()),
+                    timestamp_a: None,
+                    timestamp_b: None,
+                    index_a: None,
+                    index_b: None,
+                    category: Some(cat),
+                    categories: cats,
+                    text_diffs: vec![format!("-{ta}"), format!("+{tb}")],
+                    remediation: Some(remediation_for_category(cat).to_string()),
+                    writer_task: None,
+                });
+            }
+            (Some(item_a), Some(item_b)) => {
+                if item_a.kind_tag() == item_b.kind_tag() && item_a.sha256() == item_b.sha256() {
+                    continue;
+                }
+                content_changed += 1;
+                let (detail, cats, text_diffs) = match (item_a, item_b) {
+                    (DirEntryValue::Symlink { target, .. }, DirEntryValue::File { .. }) => (
+                        format!("entry type differs (first is symlink -> '{target}', second is regular file)"),
+                        classify_symlink_single_categories(target, false),
+                        vec![format!("-{target}")],
+                    ),
+                    (DirEntryValue::File { .. }, DirEntryValue::Symlink { target, .. }) => (
+                        format!("entry type differs (first is regular file, second is symlink -> '{target}')"),
+                        classify_symlink_single_categories(target, false),
+                        vec![format!("+{target}")],
+                    ),
+                    _ => (
+                        format!(
+                            "entry type differs ({} vs {})",
+                            item_a.kind_tag(),
+                            item_b.kind_tag()
+                        ),
+                        vec![DiffCategory::ContentDiff],
+                        Vec::new(),
+                    ),
+                };
+                let cat = primary_category(&cats);
+                diffs.push(ArtifactEntryDiff {
+                    path: rel,
+                    kind: EntryDiffKind::ContentChanged,
+                    detail,
+                    sha256_a: Some(item_a.sha256().to_string()),
+                    sha256_b: Some(item_b.sha256().to_string()),
+                    timestamp_a: None,
+                    timestamp_b: None,
+                    index_a: None,
+                    index_b: None,
+                    category: Some(cat),
+                    categories: cats,
+                    text_diffs,
+                    remediation: Some(remediation_for_category(cat).to_string()),
+                    writer_task: None,
+                });
             }
             (None, None) => unreachable!(),
         }
@@ -3877,5 +4153,66 @@ mod tests {
         assert!(blob.text_diffs.is_empty());
         assert!(blob.categories.contains(&DiffCategory::EmbeddedAbsolutePath));
         assert!(blob.categories.contains(&DiffCategory::EmbeddedHostnameOrUser));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn u_stat_04_diff_directories_includes_nested_symlinks_and_detects_root_paths() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let ws_a = dir.path().join("wsA");
+        let ws_b = dir.path().join("wsB");
+        let out_a = ws_a.join("build/out");
+        let out_b = ws_b.join("build/out");
+        fs::create_dir_all(out_a.join("sub")).unwrap();
+        fs::create_dir_all(out_b.join("sub")).unwrap();
+        fs::write(out_a.join("regular.txt"), b"same\n").unwrap();
+        fs::write(out_b.join("regular.txt"), b"same\n").unwrap();
+
+        // Identical broken relative symlink in both -> identical target, still tracked.
+        symlink("../missing.dat", out_a.join("sub/same_broken")).unwrap();
+        symlink("../missing.dat", out_b.join("sub/same_broken")).unwrap();
+
+        // Broken relocated symlinks embedding different workspace paths -> NOT identical.
+        symlink(ws_a.join("gen/a.txt"), out_a.join("sub/relocated_broken")).unwrap();
+        symlink(ws_b.join("gen/a.txt"), out_b.join("sub/relocated_broken")).unwrap();
+
+        // Symlink vs regular file with same name -> ContentDiff ("entry type differs").
+        symlink("regular.txt", out_a.join("kind_mismatch")).unwrap();
+        fs::write(out_b.join("kind_mismatch"), b"regular.txt").unwrap();
+
+        // Only in A symlink embedding a user path.
+        symlink("/Users/alice/only_a.bin", out_a.join("only_a_link")).unwrap();
+
+        let report = diff_artifacts(&out_a, &out_b, 50).unwrap();
+        assert_eq!(report.kind, ArtifactDiffKind::ContentDiff);
+        assert!(!report.bytes_identical);
+        assert!(report.categories.contains(&DiffCategory::EmbeddedAbsolutePath));
+        assert!(report.entry_diffs.iter().any(|d| {
+            d.path == "sub/relocated_broken"
+                && d.kind == EntryDiffKind::ContentChanged
+                && d.categories.contains(&DiffCategory::EmbeddedAbsolutePath)
+                && d.detail.contains("symlink target differs")
+        }));
+        assert!(report.entry_diffs.iter().any(|d| {
+            d.path == "kind_mismatch"
+                && d.kind == EntryDiffKind::ContentChanged
+                && d.detail.contains("entry type differs")
+        }));
+        assert!(report.entry_diffs.iter().any(|d| {
+            d.path == "only_a_link"
+                && d.kind == EntryDiffKind::OnlyInA
+                && d.categories.contains(&DiffCategory::EmbeddedAbsolutePath)
+        }));
+
+        // find_root_occurrences inspects nested broken symlinks without failing on missing target.
+        let hits = find_root_occurrences(&out_a, &ws_a.to_string_lossy()).unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.entry == "sub/relocated_broken" && h.line.contains("symlink ->")),
+            "expected symlink occurrence for {}, got {hits:#?}",
+            ws_a.display()
+        );
     }
 }

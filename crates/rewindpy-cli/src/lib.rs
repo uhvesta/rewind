@@ -1893,4 +1893,184 @@ EOF
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn u_rust_05_u_rust_06_u_rust_07_python_backend_and_cache_invalidation() {
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_core::runner::{execute_single_run_detailed, RunMode, RunRequest};
+        use rewind_core::schema::{
+            StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_WALL_TIMEOUT_MS,
+        };
+        use rewind_core::snapshot::SnapshotRunConfig;
+        use rewind_core::store::RunStore;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_lock = crate::worker::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_no_cache = std::env::var_os("REWIND_NO_CACHE");
+        let prev_pythonpath = std::env::var_os("PYTHONPATH");
+        std::env::remove_var("REWIND_NO_CACHE");
+        std::env::remove_var("PYTHONPATH");
+        struct RestoreEnv {
+            no_cache: Option<std::ffi::OsString>,
+            pythonpath: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.no_cache {
+                    Some(v) => std::env::set_var("REWIND_NO_CACHE", v),
+                    None => std::env::remove_var("REWIND_NO_CACHE"),
+                }
+                match &self.pythonpath {
+                    Some(v) => std::env::set_var("PYTHONPATH", v),
+                    None => std::env::remove_var("PYTHONPATH"),
+                }
+            }
+        }
+        let _env_guard = RestoreEnv {
+            no_cache: prev_no_cache,
+            pythonpath: prev_pythonpath,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "rewindpy_u_rust_05_06_07_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj_dir = base.join("proj");
+        let venv_dir = proj_dir.join(".venv");
+        let venv_bin = venv_dir.join("bin");
+        std::fs::create_dir_all(proj_dir.join("target")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("tests")).unwrap();
+        std::fs::create_dir_all(&venv_bin).unwrap();
+
+        std::fs::write(proj_dir.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        std::fs::write(proj_dir.join("pytest.toml"), "[pytest]\naddopts = [\"-q\"]\n").unwrap();
+        std::fs::write(proj_dir.join("target/__init__.py"), "VAL = 1\n").unwrap();
+        std::fs::write(proj_dir.join("target/bytecode.pyc"), b"PYC-v1").unwrap();
+        std::fs::write(
+            proj_dir.join("tests/test_app.py"),
+            "import target\ndef test_ok(): assert target.VAL == 1\n",
+        )
+        .unwrap();
+
+        let count_file = base.join("worker_execs.txt");
+        let fake_py = venv_bin.join("python");
+        std::fs::write(
+            &fake_py,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo '3.12.0'
+  echo '0'
+  exit 0
+fi
+echo run >> "{count}"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$REWIND_CONFIG")
+cat > "$run_dir/events.jsonl" <<'EOF'
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+{{"step":1,"t":0,"tid":"T0","kind":"MEM_READ","op":"read","loc":"test_app.py:2","res":"x","detail":""}}
+EOF
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
+cat > "$run_dir/.worker_result.json" <<'EOF'
+{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null,"targetReached":true,"targetEntry":true,"validCompletion":true}}
+EOF
+"#,
+                count = count_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        let cli = RewindCli::<PythonCliExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--",
+            "tests/test_app.py::test_ok",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let backend = PythonBackend { extra: cli.extra };
+        let store = RunStore::new(base.join("runs"));
+
+        let run_once = || {
+            let resolved = backend
+                .resolve_for_check_in(&check_args, 30_000_000_000, &proj_dir)
+                .unwrap();
+            let req = RunRequest {
+                runtime: RuntimeKind::Python,
+                target: resolved.target.clone(),
+                mode: RunMode::Check,
+                strategy: StrategyKind::Pct,
+                seed: 0,
+                depth: 3,
+                max_steps: check_args.max_steps,
+                timeout_virtual_ns: 30_000_000_000,
+                debug: false,
+                inputs_hash: resolved.inputs_hash.clone(),
+                runtime_version: resolved.runtime_version.clone(),
+                unmanaged_block_ms: 2000,
+                target_kind: resolved.target_kind.clone(),
+                preempt_on: resolved.preempt_on.clone(),
+                detect_external_io: false,
+                fail_on_external_io: false,
+                fault_inject: Vec::new(),
+                granularity: "full".to_string(),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                perturbations: resolved.perturbations.clone(),
+                pct_horizon: None,
+                conflict_sites: Vec::new(),
+                first_concurrent_step: None,
+                last_concurrent_step: None,
+                pass_fast: false,
+                no_cache: false,
+                wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+                forced_step: None,
+                forced_tid: None,
+                record_branch_points: false,
+                port_isolation: false,
+                port_range_base: None,
+                port_range_size: None,
+                netns: false,
+                snapshot: SnapshotRunConfig::default(),
+                no_warm_pool: true,
+            };
+            execute_single_run_detailed(&store, resolved.adapter.as_ref(), &req).unwrap()
+        };
+
+        assert!(!run_once().cache_hit);
+        assert!(run_once().cache_hit);
+
+        // U-RUST-05: editing Python package named `target` invalidates cached pass.
+        std::fs::write(proj_dir.join("target/__init__.py"), "VAL = 2\n").unwrap();
+        assert!(!run_once().cache_hit);
+
+        // U-RUST-06: editing sourceless `.pyc` invalidates cached pass.
+        std::fs::write(proj_dir.join("target/bytecode.pyc"), b"PYC-v2").unwrap();
+        assert!(!run_once().cache_hit);
+
+        // U-RUST-07: editing `pytest.toml` or `.pytest.toml` invalidates cached pass.
+        std::fs::write(proj_dir.join("pytest.toml"), "[pytest]\naddopts = [\"-v\"]\n").unwrap();
+        assert!(!run_once().cache_hit);
+        std::fs::write(proj_dir.join(".pytest.toml"), "[pytest]\nxfail_strict = true\n").unwrap();
+        assert!(!run_once().cache_hit);
+
+        let execs = std::fs::read_to_string(&count_file).unwrap();
+        assert_eq!(execs.lines().count(), 5);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

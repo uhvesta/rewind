@@ -14,7 +14,7 @@ use super::zip_scan::{scan_classpath, ClasspathScanResult};
 /// Magic header for `.rewind/class-summary-v1.bin`.
 pub const SUMMARY_MAGIC: &[u8; 8] = b"RWCSUM01";
 /// Binary format version for `.rewind/class-summary-v1.bin`.
-pub const SUMMARY_VERSION: u32 = 6;
+pub const SUMMARY_VERSION: u32 = 7;
 
 pub const FLAG_READS_SHARED: u16 = 0x0001;
 pub const FLAG_WRITES_SHARED: u16 = 0x0002;
@@ -601,6 +601,57 @@ fn is_exact_array_descriptor(desc: &str) -> bool {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum ConstStrSet {
+    #[default]
+    Unset,
+    Exact(BTreeSet<String>),
+    Unknown,
+}
+
+impl ConstStrSet {
+    fn single(val: String) -> Self {
+        let mut set = BTreeSet::new();
+        set.insert(val);
+        Self::Exact(set)
+    }
+
+    fn join(&mut self, other: &Self) -> bool {
+        if self == other || matches!(other, Self::Unset) {
+            return false;
+        }
+        if matches!(self, Self::Unknown) {
+            return false;
+        }
+        if matches!(other, Self::Unknown) {
+            *self = Self::Unknown;
+            return true;
+        }
+        if matches!(self, Self::Unset) {
+            *self = other.clone();
+            return true;
+        }
+        if let (Self::Exact(dst), Self::Exact(src)) = (&mut *self, other) {
+            let old_len = dst.len();
+            dst.extend(src.iter().cloned());
+            let new_len = dst.len();
+            if new_len > MAX_ATYPE_UNION {
+                *self = Self::Unknown;
+                return true;
+            }
+            return new_len != old_len;
+        }
+        false
+    }
+
+    fn exact_non_empty(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::Exact(set) if !set.is_empty() => Some(set),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct AVal {
     param_bits: u64,
     is_this: bool,
@@ -609,6 +660,10 @@ struct AVal {
     alloc_ids: u64,
     return_call_sites: BTreeSet<usize>,
     ty: AType,
+    class_const: ConstStrSet,
+    string_const: ConstStrSet,
+    reflected_field_owner: ConstStrSet,
+    reflected_field_name: ConstStrSet,
 }
 
 impl AVal {
@@ -616,6 +671,10 @@ impl AVal {
         Self {
             may_be_non_fresh: true,
             ty: AType::Unknown,
+            class_const: ConstStrSet::Unknown,
+            string_const: ConstStrSet::Unknown,
+            reflected_field_owner: ConstStrSet::Unknown,
+            reflected_field_name: ConstStrSet::Unknown,
             ..Self::default()
         }
     }
@@ -634,11 +693,19 @@ impl AVal {
                 may_be_fresh: true,
                 alloc_ids: bit,
                 ty,
+                class_const: ConstStrSet::Unknown,
+                string_const: ConstStrSet::Unknown,
+                reflected_field_owner: ConstStrSet::Unknown,
+                reflected_field_name: ConstStrSet::Unknown,
                 ..Self::default()
             },
             None => Self {
                 may_be_non_fresh: true,
                 ty,
+                class_const: ConstStrSet::Unknown,
+                string_const: ConstStrSet::Unknown,
+                reflected_field_owner: ConstStrSet::Unknown,
+                reflected_field_name: ConstStrSet::Unknown,
                 ..Self::default()
             },
         }
@@ -652,6 +719,10 @@ impl AVal {
             return_call_sites,
             may_be_non_fresh: is_external || alloc_bit.is_none(),
             ty,
+            class_const: ConstStrSet::Unknown,
+            string_const: ConstStrSet::Unknown,
+            reflected_field_owner: ConstStrSet::Unknown,
+            reflected_field_name: ConstStrSet::Unknown,
             ..Self::default()
         }
     }
@@ -681,6 +752,10 @@ impl AVal {
         self.return_call_sites
             .extend(other.return_call_sites.iter().copied());
         let ty_changed = self.ty.join(&other.ty);
+        let cls_changed = self.class_const.join(&other.class_const);
+        let str_changed = self.string_const.join(&other.string_const);
+        let rf_owner_changed = self.reflected_field_owner.join(&other.reflected_field_owner);
+        let rf_name_changed = self.reflected_field_name.join(&other.reflected_field_name);
 
         self.param_bits != old_bits
             || self.is_this != old_this
@@ -689,6 +764,10 @@ impl AVal {
             || self.alloc_ids != old_alloc_ids
             || self.return_call_sites.len() != old_sites_len
             || ty_changed
+            || cls_changed
+            || str_changed
+            || rf_owner_changed
+            || rf_name_changed
     }
 }
 
@@ -1400,6 +1479,152 @@ fn resolve_declared_field<'a>(
         name: name.to_owned(),
         descriptor: desc.to_owned(),
     }
+}
+
+#[derive(Default)]
+struct VarHandleIneligibility {
+    classes: BTreeSet<String>,
+    fields: BTreeSet<(String, String)>,
+    field_names: BTreeSet<String>,
+    all_non_final: bool,
+}
+
+fn collect_ancestors_including_self(hierarchy: &ClassHierarchy, start: &str) -> Vec<String> {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(start.to_owned());
+    queue.push_back(start.to_owned());
+    let mut out = Vec::new();
+    while let Some(ty) = queue.pop_front() {
+        out.push(ty.clone());
+        if let Some(Some(sup)) = hierarchy.super_of.get(&ty) {
+            if visited.insert(sup.clone()) {
+                queue.push_back(sup.clone());
+            }
+        }
+        if let Some(ifaces) = hierarchy.interfaces_of.get(&ty) {
+            for iface in ifaces {
+                if visited.insert(iface.clone()) {
+                    queue.push_back(iface.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn has_missing_non_object_super(hierarchy: &ClassHierarchy, start: &str) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(start.to_owned());
+    queue.push_back(start.to_owned());
+    while let Some(ty) = queue.pop_front() {
+        if ty == "java/lang/Object" {
+            continue;
+        }
+        let Some(sup_opt) = hierarchy.super_of.get(&ty) else {
+            return true;
+        };
+        if let Some(sup) = sup_opt {
+            if visited.insert(sup.clone()) {
+                queue.push_back(sup.clone());
+            }
+        }
+        if let Some(ifaces) = hierarchy.interfaces_of.get(&ty) {
+            for iface in ifaces {
+                if visited.insert(iface.clone()) {
+                    queue.push_back(iface.clone());
+                }
+            }
+        }
+    }
+    false
+}
+
+fn resolve_varhandle_target_fields(
+    hierarchy: &ClassHierarchy,
+    declared_fields: &BTreeMap<FieldId, u16>,
+    start_cls: &str,
+    field_name: &str,
+) -> (Vec<(String, String)>, bool) {
+    let ancestors = collect_ancestors_including_self(hierarchy, start_cls);
+    let ancestor_set: BTreeSet<&str> = ancestors.iter().map(String::as_str).collect();
+    let mut matches = Vec::new();
+    for fid in declared_fields.keys() {
+        if fid.name == field_name && ancestor_set.contains(fid.owner.as_str()) {
+            matches.push((fid.owner.clone(), fid.name.clone()));
+        }
+    }
+    let incomplete_hierarchy = has_missing_non_object_super(hierarchy, start_cls);
+    (matches, incomplete_hierarchy)
+}
+
+fn record_varhandle_lookup_target(
+    hierarchy: &ClassHierarchy,
+    declared_fields: &BTreeMap<FieldId, u16>,
+    cls_const: &ConstStrSet,
+    name_const: &ConstStrSet,
+    ineligible: &mut VarHandleIneligibility,
+) {
+    match (cls_const.exact_non_empty(), name_const.exact_non_empty()) {
+        (Some(classes), Some(names)) => {
+            for cls in classes {
+                for name in names {
+                    let (resolved, incomplete_hierarchy) =
+                        resolve_varhandle_target_fields(hierarchy, declared_fields, cls, name);
+                    if !resolved.is_empty() {
+                        ineligible.fields.extend(resolved);
+                    }
+                    if incomplete_hierarchy {
+                        ineligible.field_names.insert(name.clone());
+                    }
+                }
+            }
+        }
+        (Some(classes), None) => {
+            for cls in classes {
+                ineligible
+                    .classes
+                    .extend(collect_ancestors_including_self(hierarchy, cls));
+            }
+        }
+        (None, Some(names)) => {
+            ineligible.field_names.extend(names.iter().cloned());
+        }
+        (None, None) => {
+            ineligible.all_non_final = true;
+        }
+    }
+}
+
+fn varhandle_lookup_arg_positions(owner: &str, name: &str, param_count: usize) -> Option<(Option<usize>, Option<usize>, bool)> {
+    if owner == "java/lang/invoke/MethodHandles$Lookup" {
+        match name {
+            "findVarHandle" | "findStaticVarHandle" | "findSetter" | "findStaticSetter" => {
+                return Some((Some(0), Some(1), false));
+            }
+            "unreflectVarHandle" | "unreflectSetter" => {
+                return Some((Some(0), Some(0), true));
+            }
+            _ => {}
+        }
+    } else if matches!(
+        owner,
+        "java/util/concurrent/atomic/AtomicReferenceFieldUpdater"
+            | "java/util/concurrent/atomic/AtomicIntegerFieldUpdater"
+            | "java/util/concurrent/atomic/AtomicLongFieldUpdater"
+    ) && name == "newUpdater"
+    {
+        let fname_idx = if owner.ends_with("AtomicReferenceFieldUpdater") && param_count >= 3 {
+            Some(2)
+        } else if param_count >= 2 {
+            Some(1)
+        } else {
+            None
+        };
+        return Some((Some(0), fname_idx, false));
+    }
+    None
 }
 
 fn resolve_static_or_special_method_with_owner(
@@ -2601,6 +2826,10 @@ fn initial_frame_state(
         locals[0] = AVal {
             is_this: true,
             ty: AType::from_internal_name(class_name, hierarchy),
+            class_const: ConstStrSet::Unknown,
+            string_const: ConstStrSet::Unknown,
+            reflected_field_owner: ConstStrSet::Unknown,
+            reflected_field_name: ConstStrSet::Unknown,
             ..AVal::default()
         };
         slot = 1;
@@ -3001,7 +3230,7 @@ fn simulate_method_body(
     concrete_methods: &BTreeSet<MethodId>,
     native_method_indices: &BTreeSet<usize>,
     cha_cache: &mut ChaTargetCache,
-    ineligible_non_final_classes: &mut BTreeSet<String>,
+    varhandle_ineligibility: &mut VarHandleIneligibility,
     ineligible_all_fields_classes: &mut BTreeSet<String>,
 ) -> Result<MethodAnalysisIR> {
     let class_name = cv.this_class.as_ref().to_owned();
@@ -3324,27 +3553,21 @@ fn simulate_method_body(
                     let name = mref.name.as_ref();
                     let desc = mref.descriptor.as_ref();
 
-                    if (owner == "java/lang/invoke/MethodHandles$Lookup"
-                        && matches!(
-                            name,
-                            "findVarHandle"
-                                | "findStaticVarHandle"
-                                | "findSetter"
-                                | "findStaticSetter"
-                                | "unreflectSetter"
-                                | "unreflectVarHandle"
-                        ))
-                        || (matches!(
-                            owner,
-                            "java/util/concurrent/atomic/AtomicReferenceFieldUpdater"
-                                | "java/util/concurrent/atomic/AtomicIntegerFieldUpdater"
-                                | "java/util/concurrent/atomic/AtomicLongFieldUpdater"
-                        ) && name == "newUpdater")
-                        || owner == "java/lang/invoke/VarHandle"
+                    if owner == "java/lang/invoke/VarHandle"
                         || (owner.starts_with("java/util/concurrent/atomic/Atomic")
-                            && owner.ends_with("FieldUpdater"))
+                            && owner.ends_with("FieldUpdater")
+                            && name != "newUpdater")
                     {
                         has_varhandle_or_updater_call = true;
+                        for pty in parse_descriptor_param_types(desc) {
+                            if let Some(cls) = pty.strip_prefix('L').and_then(|s| s.strip_suffix(';')) {
+                                if !is_open_world_owner(cls) && cls != "java/lang/Object" {
+                                    varhandle_ineligibility
+                                        .classes
+                                        .extend(collect_ancestors_including_self(hierarchy, cls));
+                                }
+                            }
+                        }
                     }
 
                     if (owner == "java/lang/reflect/Field" && name.starts_with("set"))
@@ -3857,9 +4080,13 @@ fn simulate_method_body(
     }
 
     if has_varhandle_or_updater_call {
-        ineligible_non_final_classes.insert(class_name.clone());
-        ineligible_non_final_classes.extend(ldc_classes.iter().cloned());
-        ineligible_non_final_classes.extend(field_owners.iter().cloned());
+        varhandle_ineligibility.classes.insert(class_name.clone());
+        varhandle_ineligibility
+            .classes
+            .extend(ldc_classes.iter().cloned());
+        varhandle_ineligibility
+            .classes
+            .extend(field_owners.iter().cloned());
     }
     if has_reflective_or_unsafe_write {
         ineligible_all_fields_classes.insert(class_name.clone());
@@ -3933,6 +4160,8 @@ fn simulate_method_body(
     let mut obj_extra_vals: BTreeMap<usize, ArgFlow> = BTreeMap::new();
     let mut builder_unconfined_recv: BTreeMap<usize, bool> = BTreeMap::new();
     let mut builder_charseq_ty: BTreeMap<usize, AType> = BTreeMap::new();
+    let mut vh_lookup_sites: BTreeMap<usize, (ConstStrSet, ConstStrSet)> = BTreeMap::new();
+    let mut direct_vh_target_classes: BTreeSet<String> = BTreeSet::new();
     let mut call_site_visited = vec![false; call_sites.len()];
     let mut call_site_recv_may_be_null = vec![false; call_sites.len()];
     let mut alloc_array_elem_types = vec![AType::Unset; MAX_ALLOC_SITE_BITS];
@@ -4053,11 +4282,17 @@ fn simulate_method_body(
                                 name: "java/lang/String".to_owned(),
                                 exact: true,
                             };
+                            if let Ok(s) = cv.cp.string_const(cp_idx) {
+                                v.string_const = ConstStrSet::single(s.into_owned());
+                            }
                         } else if slot.tag == 7 {
                             v.ty = AType::Class {
                                 name: "java/lang/Class".to_owned(),
                                 exact: true,
                             };
+                            if let Ok(cls) = cv.cp.class_name(cp_idx) {
+                                v.class_const = ConstStrSet::single(cls.into_owned());
+                            }
                         }
                     }
                 }
@@ -4102,6 +4337,10 @@ fn simulate_method_body(
                 let mut loaded = AVal {
                     may_be_non_fresh: !is_tracked_fresh_array,
                     ty: AType::Unset,
+                    class_const: ConstStrSet::Unknown,
+                    string_const: ConstStrSet::Unknown,
+                    reflected_field_owner: ConstStrSet::Unknown,
+                    reflected_field_name: ConstStrSet::Unknown,
                     ..AVal::default()
                 };
                 if arrayref.alloc_ids != 0 {
@@ -4579,6 +4818,64 @@ fn simulate_method_body(
                         None
                     };
 
+                    if let Some((cls_idx_opt, name_idx_opt, is_reflect_field)) =
+                        varhandle_lookup_arg_positions(
+                            mref.owner.as_ref(),
+                            mref.name.as_ref(),
+                            popped_args.len(),
+                        )
+                    {
+                        let (cls_const, name_const) = if is_reflect_field {
+                            let arg_val = cls_idx_opt.and_then(|i| popped_args.get(i));
+                            (
+                                arg_val
+                                    .map(|v| v.reflected_field_owner.clone())
+                                    .unwrap_or(ConstStrSet::Unknown),
+                                arg_val
+                                    .map(|v| v.reflected_field_name.clone())
+                                    .unwrap_or(ConstStrSet::Unknown),
+                            )
+                        } else {
+                            (
+                                cls_idx_opt
+                                    .and_then(|i| popped_args.get(i))
+                                    .map(|v| v.class_const.clone())
+                                    .unwrap_or(ConstStrSet::Unknown),
+                                name_idx_opt
+                                    .and_then(|i| popped_args.get(i))
+                                    .map(|v| v.string_const.clone())
+                                    .unwrap_or(ConstStrSet::Unknown),
+                            )
+                        };
+                        let entry = vh_lookup_sites
+                            .entry(idx)
+                            .or_insert((ConstStrSet::Unset, ConstStrSet::Unset));
+                        entry.0.join(&cls_const);
+                        entry.1.join(&name_const);
+                    } else if mref.owner.as_ref() == "java/lang/invoke/VarHandle"
+                        || (mref.owner.as_ref().starts_with("java/util/concurrent/atomic/Atomic")
+                            && mref.owner.as_ref().ends_with("FieldUpdater")
+                            && mref.name.as_ref() != "newUpdater")
+                    {
+                        for arg_val in &popped_args {
+                            match &arg_val.ty {
+                                AType::Class { name, .. }
+                                    if !is_open_world_owner(name) && !name.starts_with('[') =>
+                                {
+                                    direct_vh_target_classes.insert(name.clone());
+                                }
+                                AType::Union(items) => {
+                                    for (name, _) in items {
+                                        if !is_open_world_owner(name) && !name.starts_with('[') {
+                                            direct_vh_target_classes.insert(name.clone());
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
                     if let Some(&site_idx) = call_sites_by_instr.get(&idx) {
                         call_site_visited[site_idx] = true;
                         if let Some(ref recv) = receiver {
@@ -4946,12 +5243,20 @@ fn simulate_method_body(
                                 } else {
                                     let site = &call_sites[site_idx];
                                     let mut ret_ty = AType::from_descriptor(ret, hierarchy);
+                                    let mut ret_cls_const = ConstStrSet::Unknown;
+                                    let mut ret_str_const = ConstStrSet::Unknown;
+                                    let mut ret_rf_owner = ConstStrSet::Unknown;
+                                    let mut ret_rf_name = ConstStrSet::Unknown;
                                     if mref.owner.as_ref() == "java/util/Objects" {
                                         if mref.name.as_ref() == "requireNonNull"
                                             && !desc.contains("Ljava/util/function/Supplier;")
                                         {
                                             if let Some(arg0) = popped_args.first() {
                                                 ret_ty = arg0.ty.clone();
+                                                ret_cls_const = arg0.class_const.clone();
+                                                ret_str_const = arg0.string_const.clone();
+                                                ret_rf_owner = arg0.reflected_field_owner.clone();
+                                                ret_rf_name = arg0.reflected_field_name.clone();
                                             }
                                         } else if mref.name.as_ref() == "requireNonNullElse" {
                                             if let (Some(a0), Some(a1)) =
@@ -4960,6 +5265,46 @@ fn simulate_method_body(
                                                 let mut joined = a0.ty.clone();
                                                 joined.join(&a1.ty);
                                                 ret_ty = joined;
+                                                ret_cls_const = a0.class_const.clone();
+                                                ret_cls_const.join(&a1.class_const);
+                                                ret_str_const = a0.string_const.clone();
+                                                ret_str_const.join(&a1.string_const);
+                                                ret_rf_owner = a0.reflected_field_owner.clone();
+                                                ret_rf_owner.join(&a1.reflected_field_owner);
+                                                ret_rf_name = a0.reflected_field_name.clone();
+                                                ret_rf_name.join(&a1.reflected_field_name);
+                                            }
+                                        }
+                                    } else if mref.owner.as_ref() == "java/lang/Class" {
+                                        if matches!(
+                                            mref.name.as_ref(),
+                                            "getDeclaredField" | "getField"
+                                        ) && desc == "(Ljava/lang/String;)Ljava/lang/reflect/Field;"
+                                        {
+                                            if let (Some(recv), Some(arg0)) =
+                                                (receiver.as_ref(), popped_args.first())
+                                            {
+                                                ret_rf_owner = recv.class_const.clone();
+                                                ret_rf_name = arg0.string_const.clone();
+                                            }
+                                        } else if mref.name.as_ref() == "forName"
+                                            && matches!(
+                                                desc,
+                                                "(Ljava/lang/String;)Ljava/lang/Class;"
+                                                    | "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;"
+                                            )
+                                        {
+                                            if let Some(arg0) = popped_args.first() {
+                                                if let Some(names) =
+                                                    arg0.string_const.exact_non_empty()
+                                                {
+                                                    let internal_names: BTreeSet<String> = names
+                                                        .iter()
+                                                        .map(|s| s.replace('.', "/"))
+                                                        .collect();
+                                                    ret_cls_const =
+                                                        ConstStrSet::Exact(internal_names);
+                                                }
                                             }
                                         }
                                     }
@@ -4971,6 +5316,10 @@ fn simulate_method_body(
                                             || site.targets.is_empty(),
                                         ret_ty,
                                     );
+                                    res_val.class_const = ret_cls_const;
+                                    res_val.string_const = ret_str_const;
+                                    res_val.reflected_field_owner = ret_rf_owner;
+                                    res_val.reflected_field_name = ret_rf_name;
                                     if site.objects_callback == Some(ObjectsCallbackKind::ToString) {
                                         if let Some(default_str) = popped_args.get(1) {
                                             res_val.param_bits |= default_str.param_bits;
@@ -5578,6 +5927,21 @@ fn simulate_method_body(
         }
     }
 
+    for (_, (cls_const, name_const)) in vh_lookup_sites {
+        record_varhandle_lookup_target(
+            hierarchy,
+            declared_fields,
+            &cls_const,
+            &name_const,
+            varhandle_ineligibility,
+        );
+    }
+    for cls in direct_vh_target_classes {
+        varhandle_ineligibility
+            .classes
+            .extend(collect_ancestors_including_self(hierarchy, &cls));
+    }
+
     // Refine `StringBuilder` / `StringBuffer` call effects now that receiver confinement and
     // `CharSequence` argument types have converged, and mark non-null call sites for exc-sync.
     for site_idx in 0..call_sites.len() {
@@ -5825,7 +6189,7 @@ pub fn compute_classpath_summary(
     let mut declared_fields: BTreeMap<FieldId, u16> = BTreeMap::new();
     let mut method_entries: Vec<(&ClassView<'_>, &MethodView<'_>, MethodId)> = Vec::new();
     let mut concrete_methods = BTreeSet::new();
-    let mut ineligible_non_final_classes = BTreeSet::new();
+    let mut varhandle_ineligibility = VarHandleIneligibility::default();
     let mut ineligible_all_fields_classes = BTreeSet::new();
 
     for cv in classes {
@@ -5840,7 +6204,7 @@ pub fn compute_classpath_summary(
                 || fdesc.contains("Ljava/util/concurrent/atomic/AtomicIntegerFieldUpdater;")
                 || fdesc.contains("Ljava/util/concurrent/atomic/AtomicLongFieldUpdater;")
             {
-                ineligible_non_final_classes.insert(cname.clone());
+                varhandle_ineligibility.classes.insert(cname.clone());
             }
             declared_fields.insert(
                 FieldId {
@@ -5904,7 +6268,7 @@ pub fn compute_classpath_summary(
             &concrete_methods,
             &native_method_indices,
             &mut cha_cache,
-            &mut ineligible_non_final_classes,
+            &mut varhandle_ineligibility,
             &mut ineligible_all_fields_classes,
         )?;
         method_irs.push(ir);
@@ -6263,7 +6627,14 @@ pub fn compute_classpath_summary(
         if ineligible_all_fields_classes.contains(&fid.owner) {
             continue;
         }
-        if (access_flags & ACC_FINAL) == 0 && ineligible_non_final_classes.contains(&fid.owner) {
+        if (access_flags & ACC_FINAL) == 0
+            && (varhandle_ineligibility.all_non_final
+                || varhandle_ineligibility.classes.contains(&fid.owner)
+                || varhandle_ineligibility.field_names.contains(&fid.name)
+                || varhandle_ineligibility
+                    .fields
+                    .contains(&(fid.owner.clone(), fid.name.clone())))
+        {
             continue;
         }
         let stats = field_writes.get(fid);
@@ -12209,5 +12580,316 @@ mod tests {
             "INVOKESPECIAL Iface1.defaultOp() must resolve inherited Iface1Parent.defaultOp() cleanly: {:?}",
             call_def
         );
+    }
+
+    #[test]
+    fn u_stat_01_varhandle_dynamic_and_inherited_targets_not_effectively_final() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        assert!(
+            SUMMARY_VERSION >= 7,
+            "SUMMARY_VERSION must be bumped to >= 7 for U-STAT-01 VarHandle rules"
+        );
+
+        let build_ef_map = |views: &[ClassView<'_>]| -> BTreeMap<(String, String), u8> {
+            let summary = compute_classpath_summary(views, [7u8; 32]).unwrap();
+            summary
+                .effectively_final_fields
+                .iter()
+                .map(|f| ((f.owner.clone(), f.name.clone()), f.ef_flags))
+                .collect()
+        };
+
+        // Shared target hierarchy:
+        // - pkg/VhBase: mutable `baseCounter`, `baseUntouched`, `BASE_STATIC`, `BASE_STATIC_UNTOUCHED`,
+        //               final `baseFinal`
+        // - pkg/VhSub extends pkg/VhBase
+        let mut vh_base = ClassBuilder::new("pkg/VhBase");
+        vh_base.access_flags(ACC_PUBLIC);
+        vh_base
+            .add_field(ACC_PUBLIC, "baseCounter", "I")
+            .add_field(ACC_PUBLIC, "baseUntouched", "I")
+            .add_field(ACC_PUBLIC | ACC_FINAL, "baseFinal", "I")
+            .add_field(ACC_PUBLIC | ACC_STATIC, "BASE_STATIC", "I")
+            .add_field(ACC_PUBLIC | ACC_STATIC, "BASE_STATIC_UNTOUCHED", "I");
+        let base_obj_init = vh_base.add_methodref("java/lang/Object", "<init>", "()V");
+        let base_ctr_ref = vh_base.add_fieldref("pkg/VhBase", "baseCounter", "I");
+        let base_unt_ref = vh_base.add_fieldref("pkg/VhBase", "baseUntouched", "I");
+        let base_fin_ref = vh_base.add_fieldref("pkg/VhBase", "baseFinal", "I");
+        let base_st_ref = vh_base.add_fieldref("pkg/VhBase", "BASE_STATIC", "I");
+        let base_st_unt_ref = vh_base.add_fieldref("pkg/VhBase", "BASE_STATIC_UNTOUCHED", "I");
+
+        let mut base_init = vec![OP_ALOAD_0];
+        emit_u16_op(&mut base_init, OP_INVOKESPECIAL, base_obj_init);
+        for fref in [base_ctr_ref, base_unt_ref, base_fin_ref] {
+            base_init.push(OP_ALOAD_0);
+            base_init.push(OP_ICONST_1);
+            emit_u16_op(&mut base_init, OP_PUTFIELD, fref);
+        }
+        base_init.push(OP_RETURN);
+        vh_base.add_method(ACC_PUBLIC, "<init>", "()V", Some(base_init));
+
+        let mut base_clinit = vec![OP_ICONST_1];
+        emit_u16_op(&mut base_clinit, OP_PUTSTATIC, base_st_ref);
+        base_clinit.push(OP_ICONST_1);
+        emit_u16_op(&mut base_clinit, OP_PUTSTATIC, base_st_unt_ref);
+        base_clinit.push(OP_RETURN);
+        vh_base.add_method(ACC_STATIC, "<clinit>", "()V", Some(base_clinit));
+
+        let mut vh_sub = ClassBuilder::new("pkg/VhSub");
+        vh_sub
+            .access_flags(ACC_PUBLIC)
+            .super_class(Some("pkg/VhBase"));
+
+        // Separate target classes for dynamic Class<?> / name helper tests.
+        let make_holder = |cls_name: &str, f1: &str, f2: &str| {
+            let mut b = ClassBuilder::new(cls_name);
+            b.access_flags(ACC_PUBLIC);
+            b.add_field(ACC_PUBLIC, f1, "I")
+                .add_field(ACC_PUBLIC, f2, "I")
+                .add_field(ACC_PUBLIC | ACC_FINAL, "finalShared", "I");
+            let obj_init = b.add_methodref("java/lang/Object", "<init>", "()V");
+            let r1 = b.add_fieldref(cls_name, f1, "I");
+            let r2 = b.add_fieldref(cls_name, f2, "I");
+            let rf = b.add_fieldref(cls_name, "finalShared", "I");
+            let mut init = vec![OP_ALOAD_0];
+            emit_u16_op(&mut init, OP_INVOKESPECIAL, obj_init);
+            for r in [r1, r2, rf] {
+                init.push(OP_ALOAD_0);
+                init.push(OP_ICONST_1);
+                emit_u16_op(&mut init, OP_PUTFIELD, r);
+            }
+            init.push(OP_RETURN);
+            b.add_method(ACC_PUBLIC, "<init>", "()V", Some(init));
+            b.build()
+        };
+
+        let b_base = vh_base.build();
+        let b_sub = vh_sub.build();
+        let b_ta = make_holder("pkg/TargetA", "sharedName", "otherA");
+        let b_tb = make_holder("pkg/TargetB", "sharedName", "extField");
+
+        // 1. Inherited findVarHandle(VhSub.class, "baseCounter", I) +
+        //    findStaticVarHandle(VhSub.class, "BASE_STATIC", I).
+        let mut inh_caller = ClassBuilder::new("pkg/InhCaller");
+        inh_caller.access_flags(ACC_PUBLIC);
+        let c_sub = inh_caller.add_class("pkg/VhSub");
+        let s_bc = inh_caller.add_string("baseCounter");
+        let s_bs = inh_caller.add_string("BASE_STATIC");
+        let m_find_vh = inh_caller.add_methodref(
+            "java/lang/invoke/MethodHandles$Lookup",
+            "findVarHandle",
+            "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+        );
+        let m_find_svh = inh_caller.add_methodref(
+            "java/lang/invoke/MethodHandles$Lookup",
+            "findStaticVarHandle",
+            "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+        );
+        let mut c_inh = Vec::new();
+        c_inh.push(OP_ACONST_NULL);
+        emit_u16_op(&mut c_inh, OP_LDC_W, c_sub);
+        emit_u16_op(&mut c_inh, OP_LDC_W, s_bc);
+        c_inh.push(OP_ACONST_NULL);
+        emit_u16_op(&mut c_inh, OP_INVOKEVIRTUAL, m_find_vh);
+        c_inh.push(OP_POP);
+        c_inh.push(OP_ACONST_NULL);
+        emit_u16_op(&mut c_inh, OP_LDC_W, c_sub);
+        emit_u16_op(&mut c_inh, OP_LDC_W, s_bs);
+        c_inh.push(OP_ACONST_NULL);
+        emit_u16_op(&mut c_inh, OP_INVOKEVIRTUAL, m_find_svh);
+        c_inh.push(OP_POP);
+        c_inh.push(OP_RETURN);
+        inh_caller.add_method(ACC_PUBLIC | ACC_STATIC, "lookupInherited", "()V", Some(c_inh));
+        let b_inh_caller = inh_caller.build();
+
+        let ef_inh = build_ef_map(&[
+            parse_class(&b_base).unwrap(),
+            parse_class(&b_sub).unwrap(),
+            parse_class(&b_ta).unwrap(),
+            parse_class(&b_inh_caller).unwrap(),
+        ]);
+        assert!(
+            !ef_inh.contains_key(&("pkg/VhBase".into(), "baseCounter".into())),
+            "inherited findVarHandle(VhSub.class, \"baseCounter\") must exclude VhBase.baseCounter"
+        );
+        assert!(
+            !ef_inh.contains_key(&("pkg/VhBase".into(), "BASE_STATIC".into())),
+            "inherited findStaticVarHandle(VhSub.class, \"BASE_STATIC\") must exclude VhBase.BASE_STATIC"
+        );
+        assert!(
+            ef_inh.contains_key(&("pkg/VhBase".into(), "baseUntouched".into())),
+            "unrelated VhBase.baseUntouched should remain effectively final"
+        );
+        assert!(
+            ef_inh.contains_key(&("pkg/VhBase".into(), "BASE_STATIC_UNTOUCHED".into())),
+            "unrelated VhBase.BASE_STATIC_UNTOUCHED should remain effectively final"
+        );
+        assert!(ef_inh.contains_key(&("pkg/VhBase".into(), "baseFinal".into())));
+
+        // 2. Helper taking dynamic Class<?> parameter + constant field name "sharedName".
+        let mut dyn_cls_caller = ClassBuilder::new("pkg/DynClassHelper");
+        dyn_cls_caller.access_flags(ACC_PUBLIC);
+        let s_shared = dyn_cls_caller.add_string("sharedName");
+        let m_dyn_cls_vh = dyn_cls_caller.add_methodref(
+            "java/lang/invoke/MethodHandles$Lookup",
+            "findVarHandle",
+            "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+        );
+        // static VarHandle make(Lookup lkp [0], Class<?> cls [1])
+        let mut c_dyn_cls = vec![OP_ALOAD_0, OP_ALOAD_1];
+        emit_u16_op(&mut c_dyn_cls, OP_LDC_W, s_shared);
+        c_dyn_cls.push(OP_ACONST_NULL);
+        emit_u16_op(&mut c_dyn_cls, OP_INVOKEVIRTUAL, m_dyn_cls_vh);
+        c_dyn_cls.push(OP_ARETURN);
+        dyn_cls_caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "make",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+            Some(c_dyn_cls),
+        );
+        let b_dyn_cls = dyn_cls_caller.build();
+
+        let ef_dyn_cls = build_ef_map(&[
+            parse_class(&b_ta).unwrap(),
+            parse_class(&b_tb).unwrap(),
+            parse_class(&b_dyn_cls).unwrap(),
+        ]);
+        assert!(!ef_dyn_cls.contains_key(&("pkg/TargetA".into(), "sharedName".into())));
+        assert!(!ef_dyn_cls.contains_key(&("pkg/TargetB".into(), "sharedName".into())));
+        assert!(ef_dyn_cls.contains_key(&("pkg/TargetA".into(), "otherA".into())));
+        assert!(ef_dyn_cls.contains_key(&("pkg/TargetB".into(), "finalShared".into())));
+
+        // 3. Helper taking dynamic (Class<?>, String) -> all non-final fields excluded, ACC_FINAL kept.
+        let mut dyn_both = ClassBuilder::new("pkg/DynBothHelper");
+        dyn_both.access_flags(ACC_PUBLIC);
+        let m_db_vh = dyn_both.add_methodref(
+            "java/lang/invoke/MethodHandles$Lookup",
+            "findStaticVarHandle",
+            "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+        );
+        let c_db = vec![
+            OP_ALOAD_0,
+            OP_ALOAD_1,
+            OP_ALOAD_2,
+            OP_ACONST_NULL,
+            OP_INVOKEVIRTUAL,
+            (m_db_vh >> 8) as u8,
+            (m_db_vh & 0xff) as u8,
+            OP_ARETURN,
+        ];
+        dyn_both.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "makeStatic",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/invoke/VarHandle;",
+            Some(c_db),
+        );
+        let b_dyn_both = dyn_both.build();
+
+        let ef_dyn_both = build_ef_map(&[
+            parse_class(&b_ta).unwrap(),
+            parse_class(&b_tb).unwrap(),
+            parse_class(&b_dyn_both).unwrap(),
+        ]);
+        assert!(!ef_dyn_both.contains_key(&("pkg/TargetA".into(), "otherA".into())));
+        assert!(!ef_dyn_both.contains_key(&("pkg/TargetA".into(), "sharedName".into())));
+        assert!(ef_dyn_both.contains_key(&("pkg/TargetB".into(), "finalShared".into())));
+
+        // 4. unreflectVarHandle(Field param) vs TargetA.class.getDeclaredField("sharedName").
+        let mut unref_param = ClassBuilder::new("pkg/UnreflectParam");
+        unref_param.access_flags(ACC_PUBLIC);
+        let m_uvh_param = unref_param.add_methodref(
+            "java/lang/invoke/MethodHandles$Lookup",
+            "unreflectVarHandle",
+            "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;",
+        );
+        let mut c_uvh_param = vec![OP_ALOAD_0, OP_ALOAD_1];
+        emit_u16_op(&mut c_uvh_param, OP_INVOKEVIRTUAL, m_uvh_param);
+        c_uvh_param.push(OP_ARETURN);
+        unref_param.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "wrap",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;",
+            Some(c_uvh_param),
+        );
+        let b_unref_param = unref_param.build();
+
+        let ef_unref_param = build_ef_map(&[
+            parse_class(&b_ta).unwrap(),
+            parse_class(&b_tb).unwrap(),
+            parse_class(&b_unref_param).unwrap(),
+        ]);
+        assert!(!ef_unref_param.contains_key(&("pkg/TargetA".into(), "otherA".into())));
+        assert!(ef_unref_param.contains_key(&("pkg/TargetB".into(), "finalShared".into())));
+
+        let mut unref_lit = ClassBuilder::new("pkg/UnreflectLit");
+        unref_lit.access_flags(ACC_PUBLIC);
+        let c_ta = unref_lit.add_class("pkg/TargetA");
+        let s_ta_shared = unref_lit.add_string("sharedName");
+        let m_get_decl = unref_lit.add_methodref(
+            "java/lang/Class",
+            "getDeclaredField",
+            "(Ljava/lang/String;)Ljava/lang/reflect/Field;",
+        );
+        let m_uvh_lit = unref_lit.add_methodref(
+            "java/lang/invoke/MethodHandles$Lookup",
+            "unreflectVarHandle",
+            "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;",
+        );
+        let mut c_uvh_lit = vec![OP_ALOAD_0];
+        emit_u16_op(&mut c_uvh_lit, OP_LDC_W, c_ta);
+        emit_u16_op(&mut c_uvh_lit, OP_LDC_W, s_ta_shared);
+        emit_u16_op(&mut c_uvh_lit, OP_INVOKEVIRTUAL, m_get_decl);
+        emit_u16_op(&mut c_uvh_lit, OP_INVOKEVIRTUAL, m_uvh_lit);
+        c_uvh_lit.push(OP_ARETURN);
+        unref_lit.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "wrapLit",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/VarHandle;",
+            Some(c_uvh_lit),
+        );
+        let b_unref_lit = unref_lit.build();
+
+        let ef_unref_lit = build_ef_map(&[
+            parse_class(&b_ta).unwrap(),
+            parse_class(&b_tb).unwrap(),
+            parse_class(&b_unref_lit).unwrap(),
+        ]);
+        assert!(!ef_unref_lit.contains_key(&("pkg/TargetA".into(), "sharedName".into())));
+        assert!(ef_unref_lit.contains_key(&("pkg/TargetA".into(), "otherA".into())));
+        assert!(ef_unref_lit.contains_key(&("pkg/TargetB".into(), "sharedName".into())));
+
+        // 5. Missing superclass in hierarchy conservatively falls back to field_name exclusion.
+        let mut ext_sub = ClassBuilder::new("pkg/ExtSub");
+        ext_sub
+            .access_flags(ACC_PUBLIC)
+            .super_class(Some("pkg/UnindexedBase"));
+        let mut ext_caller = ClassBuilder::new("pkg/ExtCaller");
+        ext_caller.access_flags(ACC_PUBLIC);
+        let c_ext = ext_caller.add_class("pkg/ExtSub");
+        let s_ext_f = ext_caller.add_string("extField");
+        let m_ext_vh = ext_caller.add_methodref(
+            "java/lang/invoke/MethodHandles$Lookup",
+            "findVarHandle",
+            "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+        );
+        let mut c_ext_code = vec![OP_ACONST_NULL];
+        emit_u16_op(&mut c_ext_code, OP_LDC_W, c_ext);
+        emit_u16_op(&mut c_ext_code, OP_LDC_W, s_ext_f);
+        c_ext_code.push(OP_ACONST_NULL);
+        emit_u16_op(&mut c_ext_code, OP_INVOKEVIRTUAL, m_ext_vh);
+        c_ext_code.push(OP_POP);
+        c_ext_code.push(OP_RETURN);
+        ext_caller.add_method(ACC_PUBLIC | ACC_STATIC, "run", "()V", Some(c_ext_code));
+        let b_ext_sub = ext_sub.build();
+        let b_ext_caller = ext_caller.build();
+
+        let ef_ext = build_ef_map(&[
+            parse_class(&b_ext_sub).unwrap(),
+            parse_class(&b_tb).unwrap(),
+            parse_class(&b_ext_caller).unwrap(),
+        ]);
+        assert!(!ef_ext.contains_key(&("pkg/TargetB".into(), "extField".into())));
+        assert!(ef_ext.contains_key(&("pkg/TargetB".into(), "sharedName".into())));
     }
 }

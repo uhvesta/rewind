@@ -1,6 +1,7 @@
 //! Task input-allowlist verifier, fingerprint diffing, and annotation advisor.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -136,6 +137,21 @@ fn task_matches(candidate: &str, requested: &str) -> bool {
     norm_cand == norm_req
 }
 
+fn manifest_candidate_paths(project_dir: &Path) -> [PathBuf; 4] {
+    [
+        project_dir.join("build/reports/rewind/cache-fingerprints.json"),
+        project_dir.join("build/reports/rewind/task-fingerprints.json"),
+        project_dir.join("build/reports/rewind/task-io-manifest.json"),
+        project_dir.join(".rewind/task-io-manifest.json"),
+    ]
+}
+
+fn manifest_has_dep_or_output_metadata(tasks: &BTreeMap<String, ParsedTaskFingerprint>) -> bool {
+    tasks
+        .values()
+        .any(|fp| !fp.output_files.is_empty() || !fp.depends_on.is_empty())
+}
+
 fn resolve_manifest_path(project_dir: &Path, explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         if !p.is_file() {
@@ -144,13 +160,7 @@ fn resolve_manifest_path(project_dir: &Path, explicit: Option<&Path>) -> Result<
         return Ok(p.to_path_buf());
     }
 
-    let candidates = [
-        project_dir.join("build/reports/rewind/cache-fingerprints.json"),
-        project_dir.join("build/reports/rewind/task-fingerprints.json"),
-        project_dir.join("build/reports/rewind/task-io-manifest.json"),
-        project_dir.join(".rewind/task-io-manifest.json"),
-    ];
-    for c in candidates {
+    for c in manifest_candidate_paths(project_dir) {
         if c.is_file() {
             return Ok(c);
         }
@@ -243,9 +253,16 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
             continue;
         };
         let input_files = {
-            let mut m = parse_input_files_value(obj.get("inputFiles"));
-            if m.is_empty() {
-                m = parse_input_files_value(obj.get("input_files"));
+            let mut m = BTreeSet::new();
+            for key in ["inputFiles", "input_files", "inputs", "declaredInputs", "declared_inputs"] {
+                let parsed_in = parse_input_files_value(obj.get(key));
+                if !parsed_in.is_empty() {
+                    m.extend(parsed_in);
+                    break;
+                }
+            }
+            for key in ["inputDirs", "input_dirs"] {
+                m.extend(parse_input_files_value(obj.get(key)));
             }
             m
         };
@@ -258,6 +275,9 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
                 "output_dirs",
                 "outputs",
                 "declaredOutputs",
+                "declared_outputs",
+                "outputPaths",
+                "output_paths",
             ] {
                 m.extend(parse_input_files_value(obj.get(key)));
             }
@@ -324,8 +344,76 @@ fn load_declared_inputs_for_task(
     task: &str,
     explicit_manifest: Option<&Path>,
 ) -> Result<TaskManifestContext> {
-    let manifest_path = resolve_manifest_path(project_dir, explicit_manifest)?;
-    let tasks = parse_fingerprints_or_manifest(&manifest_path)?;
+    let (manifest_path, tasks) = if explicit_manifest.is_some() {
+        let p = resolve_manifest_path(project_dir, explicit_manifest)?;
+        let parsed = parse_fingerprints_or_manifest(&p)?;
+        (p, parsed)
+    } else {
+        let existing: Vec<PathBuf> = manifest_candidate_paths(project_dir)
+            .into_iter()
+            .filter(|c| c.is_file())
+            .collect();
+        if existing.is_empty() {
+            bail!(
+                "no cache-fingerprints.json or task-io-manifest.json found in '{}'",
+                project_dir.display()
+            );
+        }
+
+        let mut parsed_candidates = Vec::with_capacity(existing.len());
+        for cand_path in existing {
+            match parse_fingerprints_or_manifest(&cand_path) {
+                Ok(parsed) => parsed_candidates.push((cand_path, parsed)),
+                Err(err) => {
+                    if parsed_candidates.is_empty() && cand_path == manifest_candidate_paths(project_dir)[0] {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        if parsed_candidates.is_empty() {
+            let p = resolve_manifest_path(project_dir, None)?;
+            let parsed = parse_fingerprints_or_manifest(&p)?;
+            (p, parsed)
+        } else {
+            let rich_idx = parsed_candidates.iter().position(|(_, tmap)| {
+                tmap.keys().any(|k| task_matches(k, task))
+                    && manifest_has_dep_or_output_metadata(tmap)
+            });
+            let first_match_idx = parsed_candidates
+                .iter()
+                .position(|(_, tmap)| tmap.keys().any(|k| task_matches(k, task)));
+            let primary_idx = rich_idx.or(first_match_idx).unwrap_or(0);
+
+            let (primary_path, mut primary_tasks) = parsed_candidates.swap_remove(primary_idx);
+            if !manifest_has_dep_or_output_metadata(&primary_tasks) {
+                // Supplement dependency and output metadata from richer sibling manifests
+                // (e.g. task-io-manifest.json) when cache-fingerprints.json lacks it.
+                for (_, sibling_tasks) in parsed_candidates {
+                    if !manifest_has_dep_or_output_metadata(&sibling_tasks) {
+                        continue;
+                    }
+                    for (sib_task, sib_fp) in sibling_tasks {
+                        if let Some((_, existing_fp)) = primary_tasks
+                            .iter_mut()
+                            .find(|(k, _)| task_matches(k, &sib_task))
+                        {
+                            existing_fp.output_files.extend(sib_fp.output_files);
+                            for dep in sib_fp.depends_on {
+                                if !existing_fp.depends_on.iter().any(|d| task_matches(d, &dep)) {
+                                    existing_fp.depends_on.push(dep);
+                                }
+                            }
+                        } else if !sib_fp.output_files.is_empty() || !sib_fp.depends_on.is_empty() {
+                            primary_tasks.insert(sib_task, sib_fp);
+                        }
+                    }
+                }
+            }
+            (primary_path, primary_tasks)
+        }
+    };
+
     let matched = tasks.iter().find(|(k, _)| task_matches(k, task));
     let Some((matched_task_name, task_fp)) = matched else {
         bail!(
@@ -1194,6 +1282,67 @@ fn build_seatbelt_profile(
     profile
 }
 
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let ra = resolve_existing_or_lexical_path(a);
+    let rb = resolve_existing_or_lexical_path(b);
+    a.starts_with(b) || b.starts_with(a) || ra.starts_with(&rb) || rb.starts_with(&ra)
+}
+
+fn resolve_isolated_gradle_home_with(
+    sandbox_dir: &Path,
+    canonical_project: &Path,
+    env_gradle_user_home: Option<&OsStr>,
+    env_home: Option<&OsStr>,
+) -> Result<(PathBuf, bool)> {
+    let candidate = env_gradle_user_home
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env_home.filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(".gradle")));
+
+    if let Some(raw_home) = candidate {
+        let joined = if raw_home.is_relative() {
+            sandbox_dir.join(raw_home)
+        } else {
+            raw_home
+        };
+        if !paths_overlap(&joined, canonical_project) && fs::create_dir_all(&joined).is_ok() {
+            let canon = fs::canonicalize(&joined)
+                .unwrap_or_else(|_| resolve_existing_or_lexical_path(&joined));
+            if !paths_overlap(&canon, canonical_project) {
+                return Ok((canon, false));
+            }
+        }
+    }
+
+    let canon_sandbox = fs::canonicalize(sandbox_dir)
+        .unwrap_or_else(|_| resolve_existing_or_lexical_path(sandbox_dir));
+    let fallback = canon_sandbox.join(".rewind-gradle-home");
+    fs::create_dir_all(&fallback).with_context(|| {
+        format!(
+            "failed to create isolated GRADLE_USER_HOME '{}'",
+            fallback.display()
+        )
+    })?;
+    let canon_fallback = fs::canonicalize(&fallback).unwrap_or(fallback);
+    if paths_overlap(&canon_fallback, canonical_project) {
+        bail!(
+            "isolated GRADLE_USER_HOME '{}' overlaps project directory '{}'",
+            canon_fallback.display(),
+            canonical_project.display()
+        );
+    }
+    Ok((canon_fallback, true))
+}
+
+fn resolve_isolated_gradle_home(
+    sandbox_dir: &Path,
+    canonical_project: &Path,
+) -> Result<(PathBuf, bool)> {
+    let gh = std::env::var_os("GRADLE_USER_HOME");
+    let home = std::env::var_os("HOME");
+    resolve_isolated_gradle_home_with(sandbox_dir, canonical_project, gh.as_deref(), home.as_deref())
+}
+
 fn build_bwrap_args(
     project: &Path,
     work: &Path,
@@ -1201,8 +1350,14 @@ fn build_bwrap_args(
     inputs: &BTreeSet<PathBuf>,
 ) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = Vec::new();
+    let canon_project = resolve_existing_or_lexical_path(project);
+    let canon_gradle_home = resolve_existing_or_lexical_path(gradle_home);
     let overlaps_project = |candidate: &Path| -> bool {
-        project.starts_with(candidate) || candidate.starts_with(project)
+        let resolved = resolve_existing_or_lexical_path(candidate);
+        project.starts_with(candidate)
+            || candidate.starts_with(project)
+            || canon_project.starts_with(&resolved)
+            || resolved.starts_with(&canon_project)
     };
 
     let mut mounted_ro_roots: Vec<PathBuf> = Vec::new();
@@ -1266,20 +1421,53 @@ fn build_bwrap_args(
     for tok in ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"] {
         args.push(tok.into());
     }
-    // Mask the checkout after mounting /tmp, including checkouts under /tmp.
+
+    let gh_is_strict_ancestor = (project.starts_with(gradle_home) && project != gradle_home)
+        || (canon_project.starts_with(&canon_gradle_home) && canon_project != canon_gradle_home);
+    let gh_overlaps = overlaps_project(gradle_home);
+
+    // If GRADLE_USER_HOME is a strict ancestor of the project checkout, bind it BEFORE
+    // masking the project checkout with --tmpfs so the checkout stays masked (and use its
+    // canonical path when symlinked so no separate alias bypasses the tmpfs mask).
+    if gh_is_strict_ancestor {
+        let gh_is_symlink = fs::symlink_metadata(gradle_home)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let bind_gh = if gh_is_symlink {
+            canon_gradle_home.as_path()
+        } else {
+            gradle_home
+        };
+        args.push("--bind".into());
+        args.push(bind_gh.as_os_str().to_os_string());
+        args.push(bind_gh.as_os_str().to_os_string());
+    }
+
+    // Mask the checkout after mounting /tmp and any ancestor GRADLE_USER_HOME.
     args.push("--tmpfs".into());
     args.push(project.as_os_str().to_os_string());
-    // The writable sandbox contains all root and subproject build directories.
-    for dir in [work, gradle_home] {
+    if canon_project != project && canon_project.exists() {
+        args.push("--tmpfs".into());
+        args.push(canon_project.as_os_str().to_os_string());
+    }
+
+    // Bind the writable sandbox work dir, and bind GRADLE_USER_HOME only when it does not
+    // unmask the project checkout.
+    if !overlaps_project(work) {
         args.push("--bind".into());
-        args.push(dir.as_os_str().to_os_string());
-        args.push(dir.as_os_str().to_os_string());
+        args.push(work.as_os_str().to_os_string());
+        args.push(work.as_os_str().to_os_string());
+    }
+    if !gh_overlaps {
+        args.push("--bind".into());
+        args.push(gradle_home.as_os_str().to_os_string());
+        args.push(gradle_home.as_os_str().to_os_string());
     }
     for path in inputs {
         if !(path.is_file() || path.is_dir()) {
             continue;
         }
-        if path.starts_with(work) || path.starts_with(gradle_home) {
+        if path.starts_with(work) || (!gh_overlaps && path.starts_with(gradle_home)) {
             continue;
         }
         if mounted_ro_roots.iter().any(|m| path.starts_with(m)) {
@@ -1363,35 +1551,25 @@ fn is_macos_host_os(host_os: &str) -> bool {
     )
 }
 
-fn resolve_vm_bwrap_gradle_home(
+fn resolve_vm_bwrap_gradle_home_with_env(
     sandbox_dir: &Path,
     canonical_project: &Path,
+    spec_env: &[(String, String)],
 ) -> Result<(PathBuf, bool)> {
-    let candidate = std::env::var_os("GRADLE_USER_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".gradle")));
-
-    if let Some(raw_home) = candidate {
-        let joined = sandbox_dir.join(raw_home);
-        let overlaps_project =
-            joined.starts_with(canonical_project) || canonical_project.starts_with(&joined);
-        if !overlaps_project && fs::create_dir_all(&joined).is_ok() {
-            let canon = fs::canonicalize(&joined).unwrap_or(joined);
-            if !canon.starts_with(canonical_project) {
-                return Ok((canon, false));
-            }
-        }
-    }
-
-    let fallback = sandbox_dir.join(".gradle-home");
-    fs::create_dir_all(&fallback).with_context(|| {
-        format!(
-            "failed to create fallback GRADLE_USER_HOME '{}'",
-            fallback.display()
-        )
-    })?;
-    Ok((fs::canonicalize(&fallback).unwrap_or(fallback), true))
+    let spec_gh = spec_env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "GRADLE_USER_HOME")
+        .map(|(_, v)| std::ffi::OsString::from(v));
+    let proc_gh = std::env::var_os("GRADLE_USER_HOME");
+    let effective_gh = spec_gh.or(proc_gh);
+    let home = std::env::var_os("HOME");
+    resolve_isolated_gradle_home_with(
+        sandbox_dir,
+        canonical_project,
+        effective_gh.as_deref(),
+        home.as_deref(),
+    )
 }
 
 fn wrap_command_spec_with_bwrap(
@@ -1401,7 +1579,7 @@ fn wrap_command_spec_with_bwrap(
     allowlisted_real_paths: &BTreeSet<PathBuf>,
 ) -> Result<SnapshotCommandSpec> {
     let (gradle_home, custom_home) =
-        resolve_vm_bwrap_gradle_home(sandbox_dir, canonical_project)?;
+        resolve_vm_bwrap_gradle_home_with_env(sandbox_dir, canonical_project, &spec.env)?;
     let canonical_sandbox =
         fs::canonicalize(sandbox_dir).unwrap_or_else(|_| sandbox_dir.to_path_buf());
     let mut args: Vec<String> = build_bwrap_args(
@@ -1419,7 +1597,8 @@ fn wrap_command_spec_with_bwrap(
     args.extend(spec.args.iter().cloned());
 
     let mut env = spec.env.clone();
-    if custom_home && !env.iter().any(|(k, _)| k == "GRADLE_USER_HOME") {
+    if custom_home {
+        env.retain(|(k, _)| k != "GRADLE_USER_HOME");
         env.push((
             "GRADLE_USER_HOME".to_string(),
             gradle_home.display().to_string(),
@@ -1523,20 +1702,34 @@ fn run_sandboxed_gradlew(
                 .context("failed to execute gradlew under sandbox-exec")?
         }
         SandboxMode::Bwrap => {
-            let home = std::env::var_os("GRADLE_USER_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".gradle")))
-                .context("bwrap needs GRADLE_USER_HOME or HOME")?;
-            let home = inv.work_dir.join(home);
-            fs::create_dir_all(&home)?;
+            let canonical_sandbox = inv
+                .work_dir
+                .canonicalize()
+                .unwrap_or_else(|_| inv.work_dir.clone());
+            let (gradle_home, redirected) =
+                resolve_isolated_gradle_home(&canonical_sandbox, canonical_project)?;
+            let sandbox_gradlew = canonical_sandbox.join(
+                gradlew
+                    .file_name()
+                    .unwrap_or_else(|| OsStr::new("gradlew")),
+            );
+            let effective_gradlew = if sandbox_gradlew.exists() {
+                sandbox_gradlew
+            } else {
+                gradlew.clone()
+            };
             let mut cmd = bwrap_command(
                 canonical_project,
-                &inv.work_dir,
-                &home.canonicalize()?,
+                &canonical_sandbox,
+                &gradle_home,
                 allowlisted_real_paths,
             );
-            cmd.arg(&gradlew).args(&inv.args).current_dir(&inv.work_dir);
+            if redirected {
+                cmd.env("GRADLE_USER_HOME", &gradle_home);
+            }
+            cmd.arg(&effective_gradlew)
+                .args(&inv.args)
+                .current_dir(&canonical_sandbox);
             cmd.output().context("failed to execute gradlew under bwrap")?
         }
         SandboxMode::Landlock => {
@@ -1545,20 +1738,12 @@ fn run_sandboxed_gradlew(
                 use std::os::unix::process::CommandExt;
                 let probe = probe_landlock_support();
                 if probe.supported {
-                    let home = std::env::var_os("GRADLE_USER_HOME")
-                        .filter(|v| !v.is_empty())
-                        .map(PathBuf::from)
-                        .or_else(|| {
-                            std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".gradle"))
-                        })
-                        .unwrap_or_else(|| inv.work_dir.join(".gradle-home"));
-                    let home = inv.work_dir.join(home);
-                    fs::create_dir_all(&home)?;
-                    let gradle_home = home.canonicalize().unwrap_or(home);
                     let canonical_sandbox = inv
                         .work_dir
                         .canonicalize()
                         .unwrap_or_else(|_| inv.work_dir.clone());
+                    let (gradle_home, redirected) =
+                        resolve_isolated_gradle_home(&canonical_sandbox, canonical_project)?;
                     let plan = LandlockRulesetBuilder::for_task_input_allowlist(
                         probe.abi_version.unwrap_or(1),
                         canonical_project,
@@ -1568,6 +1753,9 @@ fn run_sandboxed_gradlew(
                         &[],
                     );
                     let mut cmd = Command::new(&gradlew);
+                    if redirected {
+                        cmd.env("GRADLE_USER_HOME", &gradle_home);
+                    }
                     cmd.current_dir(&inv.work_dir).args(&inv.args);
                     unsafe {
                         cmd.pre_exec(move || {
@@ -2663,6 +2851,8 @@ pub struct TraceEvent {
     pub pid: u32,
     pub event_id: u64,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
     pub truncated: bool,
 }
 
@@ -2709,13 +2899,30 @@ fn decode_trace_path_bytes(bytes: &[u8], header_flags: &mut u32) -> String {
     }
 }
 
+fn decode_trace_event_paths(bytes: &[u8], header_flags: &mut u32) -> (String, Option<String>) {
+    if let Some(nul_pos) = bytes.iter().position(|&b| b == 0) {
+        let req = decode_trace_path_bytes(&bytes[..nul_pos], header_flags);
+        let res_bytes = &bytes[nul_pos + 1..];
+        let res = if res_bytes.is_empty() {
+            None
+        } else {
+            Some(decode_trace_path_bytes(res_bytes, header_flags))
+        };
+        (req, res)
+    } else {
+        (decode_trace_path_bytes(bytes, header_flags), None)
+    }
+}
+
 impl PendingTraceEvent {
     fn finalize(self, header_flags: &mut u32) -> TraceEvent {
+        let (path, resolved_path) = decode_trace_event_paths(&self.path_bytes, header_flags);
         TraceEvent {
             opcode: self.opcode,
             pid: self.pid,
             event_id: self.event_id,
-            path: decode_trace_path_bytes(&self.path_bytes, header_flags),
+            path,
+            resolved_path,
             truncated: self.truncated,
         }
     }
@@ -2900,12 +3107,13 @@ impl TraceRingReader {
                     },
                 );
             } else {
-                let path = decode_trace_path_bytes(chunk, &mut header.flags);
+                let (path, resolved_path) = decode_trace_event_paths(chunk, &mut header.flags);
                 events.push(TraceEvent {
                     opcode,
                     pid,
                     event_id,
                     path,
+                    resolved_path,
                     truncated: is_truncated,
                 });
             }
@@ -3316,9 +3524,35 @@ fn is_unresolved_trace_marker(path: &str) -> bool {
         || path.starts_with(TRACE_NON_UTF8_PREFIX)
 }
 
+fn recorded_resolved_aliases(path: &Path) -> Vec<PathBuf> {
+    let has_parent = path.components().any(|c| matches!(c, Component::ParentDir));
+    let base = if has_parent {
+        path.to_path_buf()
+    } else {
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            if !matches!(comp, Component::CurDir) {
+                out.push(comp.as_os_str());
+            }
+        }
+        out
+    };
+    let mut aliases = Vec::new();
+    let mut seen = BTreeSet::new();
+    if seen.insert(base.clone()) {
+        aliases.push(base.clone());
+    }
+    if let Some(swapped) = swap_macos_private_prefix(&base) {
+        if seen.insert(swapped.clone()) {
+            aliases.push(swapped);
+        }
+    }
+    aliases
+}
+
 /// Analyze traced read events against `canonical_project` and `allowlisted_real_paths`,
-/// normalizing traversal/symlink paths and flagging truncated (`ev.truncated`) or unresolved
-/// (`<unresolved-dirfd:...>`, `<unresolved-cwd>/...`) read events.
+/// using recorded access-time resolved targets when present (falling back to path
+/// normalization for legacy events) and flagging truncated or unresolved read events.
 pub fn analyze_traced_reads(
     events: &[TraceEvent],
     canonical_project: &Path,
@@ -3347,7 +3581,11 @@ pub fn analyze_traced_reads(
         if !ev.opcode.is_read_access() || ev.path.is_empty() {
             continue;
         }
-        let is_unresolved = is_unresolved_trace_marker(&ev.path);
+        let is_unresolved = is_unresolved_trace_marker(&ev.path)
+            || ev
+                .resolved_path
+                .as_deref()
+                .is_some_and(is_unresolved_trace_marker);
         if ev.truncated {
             truncated_reads.insert(ev.path.clone());
             if is_unresolved {
@@ -3360,14 +3598,24 @@ pub fn analyze_traced_reads(
             continue;
         }
 
-        let raw_path = Path::new(&ev.path);
-        let abs_input = if raw_path.is_relative() {
-            norm_project.join(raw_path)
+        let candidate_aliases = if let Some(ref recorded_resolved) = ev.resolved_path {
+            let res_path = Path::new(recorded_resolved);
+            let abs_res = if res_path.is_relative() {
+                norm_project.join(res_path)
+            } else {
+                res_path.to_path_buf()
+            };
+            recorded_resolved_aliases(&abs_res)
         } else {
-            raw_path.to_path_buf()
+            let raw_path = Path::new(&ev.path);
+            let abs_input = if raw_path.is_relative() {
+                norm_project.join(raw_path)
+            } else {
+                raw_path.to_path_buf()
+            };
+            let resolved_abs = resolve_existing_or_lexical_path(&abs_input);
+            macos_seatbelt_path_aliases(&resolved_abs)
         };
-        let resolved_abs = resolve_existing_or_lexical_path(&abs_input);
-        let candidate_aliases = macos_seatbelt_path_aliases(&resolved_abs);
 
         let rel_path = candidate_aliases.iter().find_map(|cand| {
             project_aliases
@@ -3378,15 +3626,18 @@ pub fn analyze_traced_reads(
         let Some(rel) = rel_path else {
             continue;
         };
-        let is_allowlisted = candidate_aliases.iter().any(|cand| {
-            allow_aliases.iter().any(|(allowed, is_file)| {
-                if *is_file {
-                    cand == allowed
-                } else {
-                    cand == allowed || cand.starts_with(allowed)
-                }
-            })
-        });
+        let has_parent_dir = rel.components().any(|c| matches!(c, Component::ParentDir));
+        let is_allowlisted = !has_parent_dir
+            && candidate_aliases.iter().any(|cand| {
+                !cand.components().any(|c| matches!(c, Component::ParentDir))
+                    && allow_aliases.iter().any(|(allowed, is_file)| {
+                        if *is_file {
+                            cand == allowed
+                        } else {
+                            cand == allowed || cand.starts_with(allowed)
+                        }
+                    })
+            });
         let Some(rel_str) = rel.to_str() else {
             if !is_allowlisted {
                 #[cfg(unix)]
@@ -3410,10 +3661,11 @@ pub fn analyze_traced_reads(
         if rel_norm.is_empty() || rel_norm == "." {
             continue;
         }
-        if rel_norm == "build"
-            || rel_norm.starts_with("build/")
-            || rel_norm == ".gradle"
-            || rel_norm.starts_with(".gradle/")
+        if !has_parent_dir
+            && (rel_norm == "build"
+                || rel_norm.starts_with("build/")
+                || rel_norm == ".gradle"
+                || rel_norm.starts_with(".gradle/"))
         {
             continue;
         }
@@ -3669,8 +3921,13 @@ impl LandlockRulesetBuilder {
         extra_ro_paths: &[PathBuf],
     ) -> LandlockRulesetPlan {
         let mut builder = Self::new(abi_version);
+        let resolved_project = resolve_existing_or_lexical_path(canonical_project);
         let overlaps_project = |candidate: &Path| -> bool {
-            canonical_project.starts_with(candidate) || candidate.starts_with(canonical_project)
+            let resolved_cand = resolve_existing_or_lexical_path(candidate);
+            canonical_project.starts_with(candidate)
+                || candidate.starts_with(canonical_project)
+                || resolved_project.starts_with(&resolved_cand)
+                || resolved_cand.starts_with(&resolved_project)
         };
 
         for sys_dir in [
@@ -3700,12 +3957,14 @@ impl LandlockRulesetBuilder {
             }
         }
 
-        builder.allow_read_write_dir(sandbox_dir);
-        builder.allow_read_write_dir(gradle_home);
+        if !overlaps_project(sandbox_dir) {
+            builder.allow_read_write_dir(sandbox_dir);
+        }
+        if !overlaps_project(gradle_home) {
+            builder.allow_read_write_dir(gradle_home);
+        }
 
-        let project_under_tmp = canonical_project.starts_with(Path::new("/tmp"))
-            || canonical_project.starts_with(Path::new("/var/tmp"));
-        if !project_under_tmp {
+        if !overlaps_project(Path::new("/tmp")) && !overlaps_project(Path::new("/var/tmp")) {
             builder.allow_read_write_dir("/tmp");
             builder.allow_read_write_dir("/var/tmp");
         }
@@ -5102,6 +5361,7 @@ mod tests {
                 pid: 50,
                 event_id: 2,
                 path: "/proj/part1/part2.txt".to_string(),
+                resolved_path: None,
                 truncated: true,
             }
         );
@@ -5112,6 +5372,7 @@ mod tests {
                 pid: 51,
                 event_id: 9,
                 path: "/proj/s.txt".to_string(),
+                resolved_path: None,
                 truncated: false,
             }
         );
@@ -5905,6 +6166,7 @@ mod tests {
             pid: 99,
             event_id: 3,
             path: "<unresolved-cwd>/out.txt".to_string(),
+            resolved_path: None,
             truncated: false,
         }];
         let ok_write = find_undeclared_traced_reads(
@@ -6115,6 +6377,7 @@ mod tests {
                 pid: 1,
                 event_id: 1,
                 path: "/proj/build/../secret_from_build.txt".to_string(),
+                resolved_path: None,
                 truncated: false,
             },
             TraceEvent {
@@ -6122,6 +6385,7 @@ mod tests {
                 pid: 1,
                 event_id: 2,
                 path: "/proj/declared/../secret_from_declared.txt".to_string(),
+                resolved_path: None,
                 truncated: false,
             },
             TraceEvent {
@@ -6129,6 +6393,7 @@ mod tests {
                 pid: 1,
                 event_id: 3,
                 path: "build/../rel_secret.txt".to_string(),
+                resolved_path: None,
                 truncated: false,
             },
             TraceEvent {
@@ -6136,6 +6401,7 @@ mod tests {
                 pid: 1,
                 event_id: 4,
                 path: "/proj/declared/sub/../allowed.txt".to_string(),
+                resolved_path: None,
                 truncated: false,
             },
             TraceEvent {
@@ -6143,6 +6409,7 @@ mod tests {
                 pid: 1,
                 event_id: 5,
                 path: "/proj/../outside_secret.txt".to_string(),
+                resolved_path: None,
                 truncated: false,
             },
             TraceEvent {
@@ -6150,6 +6417,7 @@ mod tests {
                 pid: 1,
                 event_id: 6,
                 path: "/proj/build/real_build_artifact.class".to_string(),
+                resolved_path: None,
                 truncated: false,
             },
         ];
@@ -6181,6 +6449,7 @@ mod tests {
                     .join("declared_dir/../secret.txt")
                     .to_string_lossy()
                     .into_owned(),
+                resolved_path: None,
                 truncated: false,
             },
             TraceEvent {
@@ -6191,6 +6460,7 @@ mod tests {
                     .join("build/missing_dir/../../secret_nonexistent.txt")
                     .to_string_lossy()
                     .into_owned(),
+                resolved_path: None,
                 truncated: false,
             },
             TraceEvent {
@@ -6201,6 +6471,7 @@ mod tests {
                     .join("declared_dir/ok.txt")
                     .to_string_lossy()
                     .into_owned(),
+                resolved_path: None,
                 truncated: false,
             },
         ];
@@ -6221,6 +6492,7 @@ mod tests {
             pid: 3,
             event_id: 1,
             path: "/proj/very_long_output_path".to_string(),
+            resolved_path: None,
             truncated: true,
         }];
         let ok_after_write =
@@ -6233,6 +6505,7 @@ mod tests {
                 pid: 3,
                 event_id: 2,
                 path: format!("/proj/declared/{}", "x".repeat(1000)),
+                resolved_path: None,
                 truncated: true,
             },
             TraceEvent {
@@ -6240,6 +6513,7 @@ mod tests {
                 pid: 3,
                 event_id: 3,
                 path: "/proj/normal_undeclared.txt".to_string(),
+                resolved_path: None,
                 truncated: false,
             },
         ];
@@ -6431,6 +6705,7 @@ mod tests {
                         pid: 1,
                         event_id: 1,
                         path: link_a.to_string_lossy().into_owned(),
+                        resolved_path: None,
                         truncated: false,
                     },
                     TraceEvent {
@@ -6438,6 +6713,7 @@ mod tests {
                         pid: 1,
                         event_id: 2,
                         path: link_b.to_string_lossy().into_owned(),
+                        resolved_path: None,
                         truncated: false,
                     },
                 ];
@@ -6878,5 +7154,452 @@ mod tests {
         assert!(nested_profile.contains("(deny file-write* (subpath \"/tmp/parent/proj\"))"));
         assert!(!nested_profile.contains("(allow file-write* (subpath \"/tmp/parent\"))"));
         assert!(!nested_profile.contains("(allow file-read* (subpath \"/tmp/parent\"))"));
+    }
+
+    #[test]
+    fn u_gbn_02_default_verify_inputs_excludes_producers_across_fingerprints_and_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("build/gen")).unwrap();
+        fs::create_dir_all(root.join("build/reports/rewind")).unwrap();
+        fs::write(root.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(root.join("settings.gradle"), "rootProject.name = 'demo'\n").unwrap();
+        fs::write(root.join("build.gradle"), "// root\n").unwrap();
+        fs::write(root.join("src/in.txt"), "src-input\n").unwrap();
+        fs::write(root.join("build/gen/generated.txt"), "generated-output\n").unwrap();
+
+        // Case A: default cache-fingerprints.json lacks outputFiles/dependsOn, while
+        // task-io-manifest.json in the same reports dir has full producer metadata.
+        // verify_task_inputs_with_runner must prefer/supplement the richer metadata and
+        // exclude both `:producer` (with outputs) and `:sideEffectProducer` (dependsOn only).
+        let minimal_fingerprints = serde_json::json!({
+            "schema": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":producer",
+                    "inputFiles": []
+                },
+                {
+                    "taskPath": ":consumer",
+                    "inputFiles": [
+                        { "path": "src/in.txt" },
+                        { "path": "build/gen/generated.txt" }
+                    ]
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&minimal_fingerprints).unwrap(),
+        )
+        .unwrap();
+
+        let rich_manifest = serde_json::json!({
+            "tasks": [
+                {
+                    "taskPath": ":producer",
+                    "declaredInputs": [],
+                    "declaredOutputs": ["build/gen/generated.txt"],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":sideEffectProducer",
+                    "declaredInputs": [],
+                    "declaredOutputs": [],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":consumer",
+                    "declaredInputs": ["src/in.txt", "build/gen/generated.txt"],
+                    "declaredOutputs": [],
+                    "dependsOn": [":producer", ":sideEffectProducer"]
+                }
+            ]
+        });
+        let manifest_path = root.join("build/reports/rewind/task-io-manifest.json");
+        fs::write(&manifest_path, serde_json::to_string_pretty(&rich_manifest).unwrap()).unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":consumer".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        let mut seen_args: Vec<String> = Vec::new();
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            seen_args = inv.args.clone();
+            assert!(inv.work_dir.join("src/in.txt").is_file());
+            assert!(inv.work_dir.join("build/gen/generated.txt").is_file());
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :consumer\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report.passed);
+        assert!(
+            report.manifest_source.ends_with("task-io-manifest.json"),
+            "Expected richer task-io-manifest.json when cache-fingerprints.json lacks metadata, got {}",
+            report.manifest_source
+        );
+        assert!(report
+            .symlinked_inputs
+            .contains(&"build/gen/generated.txt".to_string()));
+        assert!(
+            seen_args.windows(2).any(|w| w == ["-x", ":producer"]),
+            "Expected -x :producer in {seen_args:?}"
+        );
+        assert!(
+            seen_args
+                .windows(2)
+                .any(|w| w == ["-x", ":sideEffectProducer"]),
+            "Expected -x :sideEffectProducer in {seen_args:?}"
+        );
+
+        // Case B: remove task-io-manifest.json and verify cache-fingerprints.json carrying
+        // outputFiles + dependsOn works directly under default lookup.
+        fs::remove_file(&manifest_path).unwrap();
+        let rich_fingerprints = serde_json::json!({
+            "schema": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":producer",
+                    "inputFiles": [],
+                    "outputFiles": ["build/gen/generated.txt"],
+                    "outputDirs": ["build/gen"],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":sideEffectProducer",
+                    "inputFiles": [],
+                    "outputFiles": [],
+                    "outputDirs": [],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":consumer",
+                    "inputFiles": [
+                        { "path": "src/in.txt" },
+                        { "path": "build/gen/generated.txt" }
+                    ],
+                    "outputFiles": [],
+                    "outputDirs": [],
+                    "dependsOn": [":producer", ":sideEffectProducer"]
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&rich_fingerprints).unwrap(),
+        )
+        .unwrap();
+
+        let mut seen_args_fp: Vec<String> = Vec::new();
+        let report_fp = verify_task_inputs_with_runner(&cfg, |inv| {
+            seen_args_fp = inv.args.clone();
+            assert!(inv.work_dir.join("build/gen/generated.txt").is_file());
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :consumer\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report_fp.passed);
+        assert!(seen_args_fp.windows(2).any(|w| w == ["-x", ":producer"]));
+        assert!(seen_args_fp
+            .windows(2)
+            .any(|w| w == ["-x", ":sideEffectProducer"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn u_gbn_04_recorded_resolved_target_preserves_identity_after_symlink_repoint() {
+        use std::os::unix::fs::symlink;
+
+        // 1. Decode single-slot and multi-slot NUL-separated request\0resolved payloads.
+        let mut ring = Vec::new();
+        ring.extend_from_slice(&build_trace_header(0, 0, 3, 0, 3));
+        ring.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            77,
+            1,
+            b"/proj/link\0/proj/secret.txt",
+        ));
+        let long_req = format!("/proj/dir/{}/link", "a".repeat(32));
+        let long_res = format!("/proj/hidden/{}/secret.txt", "b".repeat(32));
+        let mut long_payload = Vec::new();
+        long_payload.extend_from_slice(long_req.as_bytes());
+        long_payload.push(0);
+        long_payload.extend_from_slice(long_res.as_bytes());
+        let chunks: Vec<&[u8]> = long_payload.chunks(48).collect();
+        assert!(chunks.len() >= 2);
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let op = if idx == 0 {
+                TraceOpcode::Stat as u8
+            } else {
+                TRACE_OP_CONT
+            };
+            let flags = TRACE_FLAG_COMMITTED
+                | if idx + 1 < chunks.len() {
+                    TRACE_FLAG_MORE
+                } else {
+                    0
+                };
+            ring.extend_from_slice(&build_trace_slot(op, flags, 77, 2, chunk));
+        }
+
+        let (_hdr, decoded) = TraceRingReader::decode_bytes(&ring).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].path, "/proj/link");
+        assert_eq!(decoded[0].resolved_path.as_deref(), Some("/proj/secret.txt"));
+        assert_eq!(decoded[1].path, long_req);
+        assert_eq!(decoded[1].resolved_path.as_deref(), Some(long_res.as_str()));
+
+        // 2. Verify symlink repointing after trace capture cannot hide undeclared reads.
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(proj.join("declared")).unwrap();
+        fs::create_dir_all(proj.join("secret")).unwrap();
+        fs::create_dir_all(proj.join("hidden/sub")).unwrap();
+        fs::create_dir_all(proj.join("other")).unwrap();
+
+        let declared_ok = proj.join("declared/ok.txt");
+        let secret_file = proj.join("secret/leak.txt");
+        let hidden_data = proj.join("hidden/data.txt");
+        fs::write(&declared_ok, "ok").unwrap();
+        fs::write(&secret_file, "leak").unwrap();
+        fs::write(&hidden_data, "hidden").unwrap();
+
+        let sym_file = proj.join("active_link");
+        symlink(&secret_file, &sym_file).unwrap();
+        let sym_dir = proj.join("other/sym");
+        symlink(proj.join("hidden/sub"), &sym_dir).unwrap();
+        let sym_declared = proj.join("declared_link");
+        symlink(&declared_ok, &sym_declared).unwrap();
+
+        let canon_secret = fs::canonicalize(&secret_file).unwrap();
+        let canon_hidden_data = fs::canonicalize(&hidden_data).unwrap();
+        let canon_declared_ok = fs::canonicalize(&declared_ok).unwrap();
+
+        let events = vec![
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 10,
+                event_id: 1,
+                path: sym_file.to_string_lossy().into_owned(),
+                resolved_path: Some(canon_secret.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Stat,
+                pid: 10,
+                event_id: 2,
+                path: sym_dir.join("../data.txt").to_string_lossy().into_owned(),
+                resolved_path: Some(canon_hidden_data.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 10,
+                event_id: 3,
+                path: sym_declared.to_string_lossy().into_owned(),
+                resolved_path: Some(canon_declared_ok.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+        ];
+
+        // Mutate/repoint/delete symlinks BEFORE running verification.
+        fs::remove_file(&sym_file).unwrap();
+        symlink(&declared_ok, &sym_file).unwrap();
+        fs::remove_file(&sym_dir).unwrap();
+        fs::remove_file(&sym_declared).unwrap();
+        symlink(&secret_file, &sym_declared).unwrap();
+
+        let allow = BTreeSet::from([proj.join("declared")]);
+        let undeclared = find_undeclared_traced_reads(&events, &proj, &allow).unwrap();
+        assert_eq!(
+            undeclared,
+            vec![
+                "hidden/data.txt".to_string(),
+                "secret/leak.txt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn u_gbn_05_linux_isolation_prevents_gradle_user_home_from_reexposing_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let parent_dir = root.join("workspace");
+        let project = parent_dir.join("repo");
+        let child_gh = project.join(".gradle-nested");
+        let sandbox = root.join("sbx");
+        let sibling_gh = root.join("sibling-gradle-home");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&child_gh).unwrap();
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::create_dir_all(&sibling_gh).unwrap();
+
+        // 1. resolve_isolated_gradle_home_with redirects any overlapping GRADLE_USER_HOME or HOME/.gradle.
+        for overlapping in [&parent_dir, &project, &child_gh] {
+            let (resolved, redirected) = resolve_isolated_gradle_home_with(
+                &sandbox,
+                &project,
+                Some(overlapping.as_os_str()),
+                None,
+            )
+            .unwrap();
+            assert!(redirected, "expected redirect for {}", overlapping.display());
+            assert_eq!(resolved, sandbox.join(".rewind-gradle-home"));
+            assert!(!paths_overlap(&resolved, &project));
+        }
+
+        // Overlapping HOME/.gradle when GRADLE_USER_HOME is unset.
+        let (home_resolved, home_redirected) =
+            resolve_isolated_gradle_home_with(&sandbox, &project, None, Some(project.as_os_str()))
+                .unwrap();
+        assert!(home_redirected);
+        assert_eq!(home_resolved, sandbox.join(".rewind-gradle-home"));
+
+        // Non-overlapping sibling GRADLE_USER_HOME stays unredirected.
+        let (sib_resolved, sib_redirected) = resolve_isolated_gradle_home_with(
+            &sandbox,
+            &project,
+            Some(sibling_gh.as_os_str()),
+            None,
+        )
+        .unwrap();
+        assert!(!sib_redirected);
+        assert_eq!(sib_resolved, sibling_gh);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_parent = root.join("sym-parent");
+            symlink(&parent_dir, &sym_parent).unwrap();
+
+            // Symlink pointing to project ancestor must also redirect.
+            let (sym_resolved, sym_redirected) = resolve_isolated_gradle_home_with(
+                &sandbox,
+                &project,
+                Some(sym_parent.as_os_str()),
+                None,
+            )
+            .unwrap();
+            assert!(sym_redirected);
+            assert_eq!(sym_resolved, sandbox.join(".rewind-gradle-home"));
+
+            // Direct Landlock check against symlinked ancestor gradle_home must refuse RW rule.
+            let sym_ll_plan = LandlockRulesetBuilder::for_task_input_allowlist(
+                3,
+                &project,
+                &sandbox,
+                &sym_parent,
+                &BTreeSet::new(),
+                &[],
+            );
+            assert!(!sym_ll_plan.rules.iter().any(|r| r.path == sym_parent));
+
+            // Direct build_bwrap_args check with symlinked ancestor must bind canonical ancestor
+            // before --tmpfs project and never bind the unmasked symlink alias separately.
+            let sym_bwrap_args: Vec<String> =
+                build_bwrap_args(&project, &sandbox, &sym_parent, &BTreeSet::new())
+                    .into_iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+            let sym_str = sym_parent.display().to_string();
+            assert!(!sym_bwrap_args.contains(&sym_str));
+            let bind_parent_pos = sym_bwrap_args
+                .windows(3)
+                .position(|w| {
+                    w[0] == "--bind"
+                        && w[1] == parent_dir.display().to_string()
+                        && w[2] == parent_dir.display().to_string()
+                })
+                .expect("expected canonical parent bind");
+            let mask_proj_pos = sym_bwrap_args
+                .windows(2)
+                .position(|w| w[0] == "--tmpfs" && w[1] == project.display().to_string())
+                .expect("expected --tmpfs project mask");
+            assert!(bind_parent_pos < mask_proj_pos);
+        }
+
+        // 2. Direct build_bwrap_args checks: ancestor binds BEFORE --tmpfs project; equal/inside refused.
+        let ancestor_args: Vec<String> =
+            build_bwrap_args(&project, &sandbox, &parent_dir, &BTreeSet::new())
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+        let bind_gh_pos = ancestor_args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind"
+                    && w[1] == parent_dir.display().to_string()
+                    && w[2] == parent_dir.display().to_string()
+            })
+            .expect("expected ancestor --bind");
+        let tmpfs_proj_pos = ancestor_args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == project.display().to_string())
+            .expect("expected --tmpfs project");
+        assert!(
+            bind_gh_pos < tmpfs_proj_pos,
+            "ancestor GRADLE_USER_HOME bind must precede --tmpfs project: {ancestor_args:?}"
+        );
+
+        for inner in [&project, &child_gh] {
+            let inner_args: Vec<String> =
+                build_bwrap_args(&project, &sandbox, inner, &BTreeSet::new())
+                    .into_iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+            assert!(
+                !inner_args.windows(2).any(|w| w[0] == "--bind" && w[1] == inner.display().to_string()),
+                "overlapping GRADLE_USER_HOME {} must not be bound in {inner_args:?}",
+                inner.display()
+            );
+        }
+
+        // 3. Direct LandlockRulesetBuilder checks: overlapping gradle_home never gets RW access.
+        for overlapping in [&parent_dir, &project, &child_gh] {
+            let plan = LandlockRulesetBuilder::for_task_input_allowlist(
+                3,
+                &project,
+                &sandbox,
+                overlapping,
+                &BTreeSet::new(),
+                &[],
+            );
+            assert!(
+                !plan.rules.iter().any(|r| r.path == *overlapping || r.path == project),
+                "Landlock must not allow overlapping GRADLE_USER_HOME {}",
+                overlapping.display()
+            );
+        }
+
+        // 4. wrap_command_spec_with_bwrap overwrites overlapping GRADLE_USER_HOME from spec.env.
+        let spec = SnapshotCommandSpec {
+            program: "./gradlew".to_string(),
+            args: vec![":test".to_string()],
+            env: vec![("GRADLE_USER_HOME".to_string(), parent_dir.display().to_string())],
+            cwd: None,
+        };
+        let wrapped = wrap_command_spec_with_bwrap(&spec, &project, &sandbox, &BTreeSet::new()).unwrap();
+        let expected_isolated = sandbox.join(".rewind-gradle-home").display().to_string();
+        assert_eq!(
+            wrapped
+                .env
+                .iter()
+                .filter(|(k, _)| k == "GRADLE_USER_HOME")
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_isolated.as_str()]
+        );
     }
 }

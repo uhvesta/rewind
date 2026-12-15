@@ -200,7 +200,11 @@ public class RewindSemaphore extends Semaphore {
         if (permits < 0) throw new IllegalArgumentException();
         lock.lock();
         try {
-            this.permits += permits;
+            int next = this.permits + permits;
+            if (next < this.permits) {
+                throw new Error("Maximum permit count exceeded");
+            }
+            this.permits = next;
             if (permits > 0) {
                 releaseHb = RewindScheduler.mergeClockArrays(
                         releaseHb, RewindScheduler.snapshotAndBumpHbClock());

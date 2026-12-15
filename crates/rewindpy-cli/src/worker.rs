@@ -800,11 +800,13 @@ fn collect_pythonpath_tree(
                 | "__pycache__"
                 | ".pytest_cache"
                 | ".git"
-                | "target"
         ) {
             continue;
         }
         let path = entry.path();
+        if path.is_dir() && rewind_core::hash::should_skip_python_target_dir(&path) {
+            continue;
+        }
         let rel = path
             .strip_prefix(root)
             .unwrap_or(&path)
@@ -820,6 +822,9 @@ fn collect_pythonpath_tree(
                 .unwrap_or_else(|e| format!("<unreadable:{e}>"));
             if let Ok(meta) = fs::metadata(&path) {
                 if meta.is_dir() {
+                    if rewind_core::hash::should_skip_python_target_dir(&path) {
+                        continue;
+                    }
                     if let Ok(canon) = fs::canonicalize(&path) {
                         if !ancestors.contains(&canon) {
                             symlinks.push((rel, format!("dir:{target}")));
@@ -2042,5 +2047,78 @@ pub(crate) mod tests {
                 "mutating symlinked .so target inside PYTHONPATH dir must invalidate launch_fingerprint"
             );
         }
+    }
+
+    #[test]
+    fn u_rust_05_pythonpath_hashes_target_packages_and_skips_cargo_target() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("pp_target_pkg");
+        let app = ws.path.join("app");
+        let ext_py = ws.path.join("ext_py");
+        let ext_rust = ws.path.join("ext_rust");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(ext_py.join("target")).unwrap();
+        fs::create_dir_all(ext_rust.join("target/debug")).unwrap();
+
+        let target_init = ext_py.join("target/__init__.py");
+        fs::write(&target_init, "T = 1\n").unwrap();
+        fs::write(ext_rust.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        fs::write(ext_rust.join("target/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+        fs::write(ext_rust.join("target/debug/gen.py"), "G = 1\n").unwrap();
+
+        let mut worker = sample_worker(vec![app.clone(), ext_py, ext_rust.clone()]);
+        worker.project_root = app;
+        let req = sample_req();
+
+        let fp1 = worker.launch_fingerprint(&req);
+        fs::write(ext_rust.join("target/debug/gen.py"), "G = 2\n").unwrap();
+        assert_eq!(
+            fp1,
+            worker.launch_fingerprint(&req),
+            "Cargo target/ build dir on PYTHONPATH must stay ignored"
+        );
+
+        fs::write(&target_init, "T = 2\n").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp1, fp2,
+            "mutating Python package named `target` on PYTHONPATH must invalidate launch_fingerprint"
+        );
+    }
+
+    #[test]
+    fn u_rust_06_pythonpath_hashes_sourceless_pyc_outside_pycache() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("pp_sourceless_pyc");
+        let app = ws.path.join("app");
+        let ext = ws.path.join("ext");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(ext.join("pkg/__pycache__")).unwrap();
+
+        let sourceless = ext.join("pkg/compiled.pyc");
+        let cached = ext.join("pkg/__pycache__/ignored.cpython-312.pyc");
+        fs::write(&sourceless, b"PYC-v1").unwrap();
+        fs::write(&cached, b"CACHE-v1").unwrap();
+
+        let mut worker = sample_worker(vec![app.clone(), ext]);
+        worker.project_root = app;
+        let req = sample_req();
+
+        let fp1 = worker.launch_fingerprint(&req);
+        fs::write(&cached, b"CACHE-v2").unwrap();
+        assert_eq!(fp1, worker.launch_fingerprint(&req));
+
+        fs::write(&sourceless, b"PYC-v2").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp1, fp2,
+            "mutating sourceless .pyc outside __pycache__ on PYTHONPATH must invalidate launch_fingerprint"
+        );
     }
 }

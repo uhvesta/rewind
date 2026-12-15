@@ -1339,7 +1339,7 @@ def test_pytest_cli_flags_integration(tmp_path: Path) -> None:
     assert cp2.returncode == 0, cp2.stdout + cp2.stderr
     assert entropy_log.read_text(encoding="utf-8") == ent_1
 
-    evs_cli = _read_events(store_1 / "test_cycle_race_and_entropy-seed-11")
+    evs_cli = _read_events(next(store_1.glob("*test_cycle_race_and_entropy*-seed-11")))
     assert any(ev["op"] == "diag.lock_cycle" for ev in evs_cli)
     assert any(ev["op"] == "diag.data_race" for ev in evs_cli)
 
@@ -1416,5 +1416,5 @@ def test_pytest_cli_flags_integration(tmp_path: Path) -> None:
         text=True,
     )
     assert cp_cancel.returncode == 0, cp_cancel.stdout + cp_cancel.stderr
-    evs_cancel = _read_events(store_cancel / "test_orphan-seed-0")
+    evs_cancel = _read_events(next(store_cancel.glob("*test_orphan*-seed-0")))
     assert any(ev["op"] == "diag.orphan_task" for ev in evs_cancel)

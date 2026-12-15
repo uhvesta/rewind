@@ -217,10 +217,39 @@ public final class RewindIoReactor {
         }
     }
 
+    static final class ChannelWriteLock {
+        volatile Thread owner;
+        int depth;
+        volatile int waiters;
+        final BooleanSupplier unlocked = () -> owner == null;
+
+        synchronized boolean tryAcquire(Thread me) {
+            if (owner == null || owner == me) {
+                owner = me;
+                depth++;
+                return true;
+            }
+            return false;
+        }
+
+        synchronized void release(Thread me) {
+            if (owner == me && --depth <= 0) {
+                owner = null;
+                depth = 0;
+                notifyAll();
+            }
+        }
+
+        synchronized void waiterDelta(int d) {
+            waiters += d;
+        }
+    }
+
     static final class Session {
         final RewindScheduler owner;
         final Map<Socket, Endpoint> endpoints = new IdentityHashMap<>();
         final Map<SocketChannel, Endpoint> channelEndpoints = new IdentityHashMap<>();
+        final Map<SocketChannel, ChannelWriteLock> channelWriteLocks = new IdentityHashMap<>();
         final Map<SocketChannel, Integer> connectingChannels = new IdentityHashMap<>();
         final Map<String, Dir> dirs = new HashMap<>();
         final Map<Integer, Listener> listeners = new HashMap<>();
@@ -297,6 +326,15 @@ public final class RewindIoReactor {
 
         synchronized boolean isConnectPending(SocketChannel ch) {
             return connectingChannels.containsKey(ch);
+        }
+
+        synchronized ChannelWriteLock writeLockFor(SocketChannel ch) {
+            ChannelWriteLock lock = channelWriteLocks.get(ch);
+            if (lock == null) {
+                lock = new ChannelWriteLock();
+                channelWriteLocks.put(ch, lock);
+            }
+            return lock;
         }
 
         synchronized Listener listener(ServerSocket ss, boolean create) {
@@ -1379,7 +1417,7 @@ public final class RewindIoReactor {
     }
 
     public static int readChannel(SocketChannel ch, ByteBuffer dst, String loc) throws IOException {
-        if (dst == null || !dst.hasRemaining()) {
+        if (dst == null || dst.isReadOnly() || !dst.hasRemaining()) {
             return ch.read(dst);
         }
         if (!ch.isBlocking()) {
@@ -1625,17 +1663,17 @@ public final class RewindIoReactor {
 
     public static long readChannel(
             SocketChannel ch, ByteBuffer[] dsts, int offset, int length, String loc) throws IOException {
-        if (!ch.isBlocking()) {
-            if (dsts == null || offset < 0 || length < 0 || offset > dsts.length - length) {
+        if (dsts == null || offset < 0 || length < 0 || offset > dsts.length - length) {
+            return ch.read(dsts, offset, length);
+        }
+        long totalRemaining = 0L;
+        for (int i = offset; i < offset + length; i++) {
+            if (dsts[i] == null || dsts[i].isReadOnly()) {
                 return ch.read(dsts, offset, length);
             }
-            long totalRemaining = 0L;
-            for (int i = offset; i < offset + length; i++) {
-                if (dsts[i] == null) {
-                    return ch.read(dsts, offset, length);
-                }
-                totalRemaining += dsts[i].remaining();
-            }
+            totalRemaining += dsts[i].remaining();
+        }
+        if (!ch.isBlocking()) {
             RewindScheduler sched = activeScheduler();
             int[] oldLimits = null;
             if (totalRemaining > 1L && sched != null && sched.isTcpPartialReadEnabled()) {
@@ -1687,14 +1725,6 @@ public final class RewindIoReactor {
             }
             return n;
         }
-        if (dsts == null || offset < 0 || length < 0 || offset > dsts.length - length) {
-            return ch.read(dsts, offset, length);
-        }
-        for (int i = offset; i < offset + length; i++) {
-            if (dsts[i] == null) {
-                return ch.read(dsts, offset, length);
-            }
-        }
         for (int i = offset; i < offset + length; i++) {
             if (dsts[i].hasRemaining()) {
                 return readChannel(ch, dsts[i], loc);
@@ -1703,15 +1733,87 @@ public final class RewindIoReactor {
         return ch.read(dsts, offset, length);
     }
 
+    private static void acquireWriteLock(
+            RewindScheduler sched, SocketChannel ch, ChannelWriteLock wlock, String loc) throws IOException {
+        if (sched == null || wlock == null) {
+            return;
+        }
+        Thread me = Thread.currentThread();
+        if (!sched.isIoManagedThread()) {
+            acquireWriteLockUnmanaged(ch, wlock, me);
+            return;
+        }
+        while (true) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw closeByInterrupt(ch);
+            }
+            if (wlock.tryAcquire(me)) {
+                return;
+            }
+            wlock.waiterDelta(1);
+            try {
+                sched.awaitIoReadyInterruptible(wlock, wlock.unlocked, 0L, "socket.write.lock", loc);
+            } catch (InterruptedException ie) {
+                throw closeByInterrupt(ch);
+            } finally {
+                wlock.waiterDelta(-1);
+            }
+            if (!sched.isIoManagedThread()) {
+                acquireWriteLockUnmanaged(ch, wlock, me);
+                return;
+            }
+        }
+    }
+
+    private static void acquireWriteLockUnmanaged(
+            SocketChannel ch, ChannelWriteLock wlock, Thread me) throws IOException {
+        synchronized (wlock) {
+            while (wlock.owner != null && wlock.owner != me) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw closeByInterrupt(ch);
+                }
+                try {
+                    wlock.wait();
+                } catch (InterruptedException ie) {
+                    throw closeByInterrupt(ch);
+                }
+            }
+            wlock.owner = me;
+            wlock.depth++;
+        }
+    }
+
+    private static void releaseWriteLock(RewindScheduler sched, ChannelWriteLock wlock) {
+        if (wlock == null) {
+            return;
+        }
+        wlock.release(Thread.currentThread());
+        signal(sched, wlock, wlock.waiters);
+    }
+
     public static int writeChannel(SocketChannel ch, ByteBuffer src, String loc) throws IOException {
         if (src == null || !src.hasRemaining()) {
             return ch.write(src);
         }
+        RewindScheduler sched = activeScheduler();
+        if (sched == null) {
+            return ch.write(src);
+        }
+        Session s = sessionFor(sched);
+        ChannelWriteLock wlock = s.writeLockFor(ch);
+        acquireWriteLock(sched, ch, wlock, loc);
+        try {
+            return writeSingleBufferLocked(sched, s, ch, src, loc);
+        } finally {
+            releaseWriteLock(sched, wlock);
+        }
+    }
+
+    private static int writeSingleBufferLocked(
+            RewindScheduler sched, Session s, SocketChannel ch, ByteBuffer src, String loc) throws IOException {
         if (!ch.isBlocking()) {
             int n = ch.write(src);
-            RewindScheduler sched = activeScheduler();
-            if (sched != null && n > 0) {
-                Session s = sessionFor(sched);
+            if (n > 0) {
                 Endpoint ep = s.endpointByChannel(ch);
                 Dir d = ep != null ? ep.out : null;
                 if (d != null) {
@@ -1722,11 +1824,9 @@ public final class RewindIoReactor {
             }
             return n;
         }
-        RewindScheduler sched = activeScheduler();
-        Session s = sched != null ? sessionFor(sched) : null;
-        if (sched == null || !sched.isIoManagedThread()) {
+        if (!sched.isIoManagedThread()) {
             int n = ch.write(src);
-            if (sched != null && n > 0) {
+            if (n > 0) {
                 Endpoint ep = s.endpointByChannel(ch);
                 Dir d = ep != null ? ep.out : null;
                 if (d != null) {
@@ -1838,47 +1938,58 @@ public final class RewindIoReactor {
 
     public static long writeChannel(
             SocketChannel ch, ByteBuffer[] srcs, int offset, int length, String loc) throws IOException {
-        if (!ch.isBlocking()) {
-            long n = ch.write(srcs, offset, length);
-            RewindScheduler sched = activeScheduler();
-            if (sched != null && n > 0) {
-                Session s = sessionFor(sched);
-                Endpoint ep = s.endpointByChannel(ch);
-                Dir d = ep != null ? ep.out : null;
-                if (d != null) {
-                    d.produced(n);
-                    signal(sched, d, d.waiters);
-                    signalSelectors(sched, s);
-                }
-            }
-            return n;
-        }
         if (srcs == null) {
             throw new NullPointerException();
         }
         if (offset < 0 || length < 0 || offset > srcs.length - length) {
             throw new IndexOutOfBoundsException();
         }
+        boolean anyRemaining = false;
         for (int i = offset; i < offset + length; i++) {
             if (srcs[i] == null) {
                 throw new NullPointerException();
             }
-        }
-        long total = 0L;
-        boolean anyRemaining = false;
-        for (int i = offset; i < offset + length; i++) {
             if (srcs[i].hasRemaining()) {
                 anyRemaining = true;
-                total += writeChannel(ch, srcs[i], loc);
-                if (srcs[i].hasRemaining()) {
-                    break;
-                }
             }
         }
         if (!anyRemaining) {
             return ch.write(srcs, offset, length);
         }
-        return total;
+        RewindScheduler sched = activeScheduler();
+        if (sched == null) {
+            return ch.write(srcs, offset, length);
+        }
+        Session s = sessionFor(sched);
+        ChannelWriteLock wlock = s.writeLockFor(ch);
+        acquireWriteLock(sched, ch, wlock, loc);
+        try {
+            if (!ch.isBlocking() || !sched.isIoManagedThread()) {
+                long n = ch.write(srcs, offset, length);
+                if (n > 0) {
+                    Endpoint ep = s.endpointByChannel(ch);
+                    Dir d = ep != null ? ep.out : null;
+                    if (d != null) {
+                        d.produced(n);
+                        signal(sched, d, d.waiters);
+                        signalSelectors(sched, s);
+                    }
+                }
+                return n;
+            }
+            long total = 0L;
+            for (int i = offset; i < offset + length; i++) {
+                if (srcs[i].hasRemaining()) {
+                    total += writeSingleBufferLocked(sched, s, ch, srcs[i], loc);
+                    if (srcs[i].hasRemaining()) {
+                        break;
+                    }
+                }
+            }
+            return total;
+        } finally {
+            releaseWriteLock(sched, wlock);
+        }
     }
 
     // ------------------------------------------------------------------------------------------

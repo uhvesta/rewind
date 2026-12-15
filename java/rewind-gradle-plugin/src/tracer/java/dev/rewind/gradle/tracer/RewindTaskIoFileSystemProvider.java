@@ -69,7 +69,60 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         }
     }
 
+    private static boolean hasParentSegment(Path path) {
+        for (int i = 0; i < path.getNameCount(); i++) {
+            if ("..".equals(path.getName(i).toString())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasNoFollowLinks(OpenOption... options) {
+        if (options == null) {
+            return false;
+        }
+        for (OpenOption opt : options) {
+            if (opt == LinkOption.NOFOLLOW_LINKS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasNoFollowLinks(Set<? extends OpenOption> options) {
+        return options != null && options.contains(LinkOption.NOFOLLOW_LINKS);
+    }
+
+    private static boolean hasNoFollowLinks(LinkOption... options) {
+        if (options == null) {
+            return false;
+        }
+        for (LinkOption opt : options) {
+            if (opt == LinkOption.NOFOLLOW_LINKS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasNoFollowLinks(CopyOption... options) {
+        if (options == null) {
+            return false;
+        }
+        for (CopyOption opt : options) {
+            if (opt == LinkOption.NOFOLLOW_LINKS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void recordReadPath(Path path) {
+        recordReadPath(path, true);
+    }
+
+    private void recordReadPath(Path path, boolean followLinks) {
         if (path == null) {
             return;
         }
@@ -79,13 +132,35 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         }
         ensureHookRegistered();
         Path unwrapped = unwrap(path);
-        String normalized;
+        Path abs;
         try {
-            normalized = unwrapped.toAbsolutePath().normalize().toString();
+            abs = unwrapped.toAbsolutePath();
         } catch (Throwable t) {
-            normalized = unwrapped.toString();
+            recordedReads.add(unwrapped.toString());
+            return;
         }
-        recordedReads.add(normalized);
+        if (hasParentSegment(abs)) {
+            try {
+                Path real = followLinks
+                    ? abs.toRealPath()
+                    : abs.toRealPath(LinkOption.NOFOLLOW_LINKS);
+                recordedReads.add(real.toString());
+                return;
+            } catch (Throwable ignored) {
+                // Do not lexically normalize '..' across potential symlinks when target resolution fails.
+                recordedReads.add(abs.toString());
+                return;
+            }
+        }
+        recordedReads.add(abs.normalize().toString());
+        if (followLinks) {
+            try {
+                Path real = abs.toRealPath();
+                recordedReads.add(real.toString());
+            } catch (Throwable ignored) {
+                // Target may not exist yet; normalized absolute path was recorded above.
+            }
+        }
     }
 
     private static final Set<String> recordedEnvReads = ConcurrentHashMap.newKeySet();
@@ -314,7 +389,7 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
     @Override
     public InputStream newInputStream(Path path, OpenOption... options) throws IOException {
         if (!isWriteOnly(options)) {
-            recordReadPath(path);
+            recordReadPath(path, !hasNoFollowLinks(options));
         }
         return delegate.newInputStream(unwrap(path), options);
     }
@@ -331,7 +406,7 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         FileAttribute<?>... attrs
     ) throws IOException {
         if (!isWriteOnly(options)) {
-            recordReadPath(path);
+            recordReadPath(path, !hasNoFollowLinks(options));
         }
         return delegate.newFileChannel(unwrap(path), options, attrs);
     }
@@ -344,7 +419,7 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         FileAttribute<?>... attrs
     ) throws IOException {
         if (!isWriteOnly(options)) {
-            recordReadPath(path);
+            recordReadPath(path, !hasNoFollowLinks(options));
         }
         return delegate.newAsynchronousFileChannel(unwrap(path), options, executor, attrs);
     }
@@ -356,7 +431,7 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         FileAttribute<?>... attrs
     ) throws IOException {
         if (!isWriteOnly(options)) {
-            recordReadPath(path);
+            recordReadPath(path, !hasNoFollowLinks(options));
         }
         return delegate.newByteChannel(unwrap(path), options, attrs);
     }
@@ -425,14 +500,14 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
     @Override
     public Path readSymbolicLink(Path link) throws IOException {
         Path target = delegate.readSymbolicLink(unwrap(link));
-        recordReadPath(link);
+        recordReadPath(link, false);
         return wrapPath(target);
     }
 
     @Override
     public void copy(Path source, Path target, CopyOption... options) throws IOException {
         delegate.copy(unwrap(source), unwrap(target), options);
-        recordReadPath(source);
+        recordReadPath(source, !hasNoFollowLinks(options));
     }
 
     @Override
@@ -481,7 +556,7 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         LinkOption... options
     ) throws IOException {
         A attrs = delegate.readAttributes(unwrap(path), type, options);
-        recordReadPath(path);
+        recordReadPath(path, !hasNoFollowLinks(options));
         return attrs;
     }
 
@@ -492,7 +567,7 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         LinkOption... options
     ) throws IOException {
         Map<String, Object> attrs = delegate.readAttributes(unwrap(path), attributes, options);
-        recordReadPath(path);
+        recordReadPath(path, !hasNoFollowLinks(options));
         return attrs;
     }
 
@@ -515,6 +590,10 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
 
         void recordRead(Path p) {
             RewindTaskIoFileSystemProvider.this.recordReadPath(p);
+        }
+
+        void recordRead(Path p, boolean followLinks) {
+            RewindTaskIoFileSystemProvider.this.recordReadPath(p, followLinks);
         }
 
         @Override
@@ -700,9 +779,9 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         public Path toRealPath(LinkOption... options) throws IOException {
             Path real = delegate.toRealPath(options);
             if (fs != null) {
-                fs.recordRead(delegate);
+                fs.recordRead(delegate, false);
                 if (real != null) {
-                    fs.recordRead(real);
+                    fs.recordRead(real, false);
                 }
             }
             return new TracingPath(real, fs);

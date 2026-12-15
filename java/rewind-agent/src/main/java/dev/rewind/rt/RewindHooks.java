@@ -11,7 +11,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.PrintWriter;
+import java.lang.invoke.CallSite;
+import java.lang.invoke.LambdaConversionException;
+import java.lang.invoke.LambdaMetafactory;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandleInfo;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.ref.Reference;
@@ -218,6 +222,51 @@ public final class RewindHooks {
     private static final Object ATOMIC_UPDATER_LOCK = new Object();
     private static final ReferenceQueue<Object> ATOMIC_UPDATER_QUEUE = new ReferenceQueue<>();
     private static final Map<WeakIdentityKey, AtomicFieldInfo> ATOMIC_UPDATERS = new HashMap<>();
+
+    private static final Object WRAPPED_MH_LOCK = new Object();
+    private static final ReferenceQueue<Object> WRAPPED_MH_QUEUE = new ReferenceQueue<>();
+    private static final Map<WeakIdentityKey, MethodHandle> WRAPPED_METHOD_HANDLES = new HashMap<>();
+
+    private static void expungeWrappedMethodHandlesLocked() {
+        Reference<?> ref;
+        while ((ref = WRAPPED_MH_QUEUE.poll()) != null) {
+            WRAPPED_METHOD_HANDLES.remove(ref);
+        }
+    }
+
+    private static MethodHandle unwrapMethodHandleLocked(MethodHandle mh) {
+        MethodHandle curr = mh;
+        for (int i = 0; i < 16 && curr != null; i++) {
+            MethodHandle next = WRAPPED_METHOD_HANDLES.get(new WeakIdentityKey(curr, null));
+            if (next == null || next == curr) {
+                break;
+            }
+            curr = next;
+        }
+        return curr;
+    }
+
+    public static MethodHandle registerWrappedMethodHandle(MethodHandle wrapped, MethodHandle underlying) {
+        if (wrapped == null || underlying == null || wrapped == underlying) {
+            return wrapped;
+        }
+        synchronized (WRAPPED_MH_LOCK) {
+            expungeWrappedMethodHandlesLocked();
+            MethodHandle root = unwrapMethodHandleLocked(underlying);
+            WRAPPED_METHOD_HANDLES.put(new WeakIdentityKey(wrapped, WRAPPED_MH_QUEUE), root);
+        }
+        return wrapped;
+    }
+
+    public static MethodHandle unwrapMethodHandle(MethodHandle mh) {
+        if (mh == null) {
+            return null;
+        }
+        synchronized (WRAPPED_MH_LOCK) {
+            expungeWrappedMethodHandlesLocked();
+            return unwrapMethodHandleLocked(mh);
+        }
+    }
     private static final AtomicLong NEXT_UNREGISTERED_UPDATER_ID = new AtomicLong();
 
     private static volatile boolean authenticatorSetDefaultCalled = false;
@@ -588,9 +637,8 @@ public final class RewindHooks {
     }
 
     public static void onReflectiveFieldWrite(Field field, Object target, String sourceFile, int line) {
-        if (onReflectiveFieldWriteBefore(field, target, sourceFile, line)) {
-            RewindStaticUndoLog.requireRetireForReflectiveField(field);
-        }
+        boolean deferredRetire = onReflectiveFieldWriteBefore(field, target, sourceFile, line);
+        onReflectiveFieldWriteAfter(deferredRetire, field, target, sourceFile, line);
     }
 
     public static boolean onReflectiveFieldWriteBefore(Field field, Object target, String sourceFile, int line) {
@@ -599,26 +647,60 @@ public final class RewindHooks {
         }
         boolean isStatic = Modifier.isStatic(field.getModifiers());
         boolean deferredRetire = isStatic && RewindStaticUndoLog.onBeforeReflectivePutStaticOrDefer(field);
-        String owner = field.getDeclaringClass().getName().replace('.', '/');
-        String name = field.getName();
-        String descriptor = RewindVarHandles.fieldDescriptor(field.getType());
-        invalidateField(owner, name);
-        onFieldAccess(
-                isStatic ? field.getDeclaringClass() : (target != null ? target : field.getDeclaringClass()),
-                owner,
-                name,
-                descriptor,
-                true,
-                true,
-                Modifier.isVolatile(field.getModifiers()),
-                sourceFile,
-                line);
+        if (Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD || !RewindScheduler.isActive()) {
+            return deferredRetire;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && !sched.canFastSkipSingleThreadFieldAccess()) {
+            String owner = field.getDeclaringClass().getName().replace('.', '/');
+            String name = field.getName();
+            String descriptor = RewindVarHandles.fieldDescriptor(field.getType());
+            sched.onFieldAccessDeferred(
+                    isStatic ? field.getDeclaringClass() : (target != null ? target : field.getDeclaringClass()),
+                    owner,
+                    name,
+                    descriptor,
+                    true,
+                    true,
+                    Modifier.isVolatile(field.getModifiers()),
+                    normalizeLoc(owner, sourceFile, line));
+        }
         return deferredRetire;
     }
 
     public static void onReflectiveFieldWriteAfter(boolean deferredRetire, Field field) {
+        onReflectiveFieldWriteAfter(deferredRetire, field, null, "", 0);
+    }
+
+    public static void onReflectiveFieldWriteAfter(
+            boolean deferredRetire, Field field, Object target, String sourceFile, int line) {
         if (deferredRetire) {
             RewindStaticUndoLog.requireRetireForReflectiveField(field);
+        }
+        if (field == null) {
+            return;
+        }
+        String owner = field.getDeclaringClass().getName().replace('.', '/');
+        String name = field.getName();
+        invalidateField(owner, name);
+        boolean isStatic = Modifier.isStatic(field.getModifiers());
+        Object effectiveTarget = isStatic ? field.getDeclaringClass() : target;
+        if (effectiveTarget == null
+                || Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD
+                || !RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            String descriptor = RewindVarHandles.fieldDescriptor(field.getType());
+            sched.commitDeferredFieldWrite(
+                    effectiveTarget,
+                    owner,
+                    name,
+                    descriptor,
+                    true,
+                    Modifier.isVolatile(field.getModifiers()),
+                    normalizeLoc(owner, sourceFile, line));
         }
     }
 
@@ -690,6 +772,43 @@ public final class RewindHooks {
         return RewindVarHandleSupport.afterLookupUnreflect(lookup, method, mh);
     }
 
+    public static MethodHandleInfo lookupRevealDirect(MethodHandles.Lookup lookup, MethodHandle target) {
+        return lookup.revealDirect(unwrapMethodHandle(target));
+    }
+
+    public static CallSite lambdaMetafactory(
+            MethodHandles.Lookup caller,
+            String interfaceMethodName,
+            MethodType factoryType,
+            MethodType samMethodType,
+            MethodHandle implMethod,
+            MethodType instantiatedMethodType) throws LambdaConversionException {
+        return LambdaMetafactory.metafactory(
+                caller,
+                interfaceMethodName,
+                factoryType,
+                samMethodType,
+                unwrapMethodHandle(implMethod),
+                instantiatedMethodType);
+    }
+
+    public static CallSite lambdaAltMetafactory(
+            MethodHandles.Lookup caller,
+            String interfaceMethodName,
+            MethodType factoryType,
+            Object... args) throws LambdaConversionException {
+        if (args != null && args.length >= 2 && args[1] instanceof MethodHandle) {
+            MethodHandle impl = (MethodHandle) args[1];
+            MethodHandle unwrapped = unwrapMethodHandle(impl);
+            if (unwrapped != impl) {
+                Object[] copy = args.clone();
+                copy[1] = unwrapped;
+                return LambdaMetafactory.altMetafactory(caller, interfaceMethodName, factoryType, copy);
+            }
+        }
+        return LambdaMetafactory.altMetafactory(caller, interfaceMethodName, factoryType, args);
+    }
+
     public static void authenticatorSetDefault(Authenticator a) {
         authenticatorSetDefaultCalled = true;
         Authenticator.setDefault(a);
@@ -758,7 +877,7 @@ public final class RewindHooks {
         }
         boolean deferredRetire = onReflectiveFieldWriteBefore(field, target, "", 0);
         Object res = mhBoxed.invokeExact(args);
-        onReflectiveFieldWriteAfter(deferredRetire, field);
+        onReflectiveFieldWriteAfter(deferredRetire, field, target, "", 0);
         return res;
     }
 
@@ -805,7 +924,7 @@ public final class RewindHooks {
         }
         boolean defer = onMethodInvokeBefore(m, target, invokeArgs, "", 0);
         Object res = mhBoxed.invokeExact(args);
-        return onMethodInvokeAfter(defer, res, m, target, invokeArgs);
+        return onMethodInvokeAfter(defer, res, m, target, invokeArgs, "", 0);
     }
 
     @SuppressWarnings("unused")
@@ -864,7 +983,7 @@ public final class RewindHooks {
             if (mh.isVarargsCollector() && n > 0 && origType.parameterType(n - 1).isArray()) {
                 wrapped = wrapped.asVarargsCollector(origType.parameterType(n - 1));
             }
-            return wrapped;
+            return registerWrappedMethodHandle(wrapped, mh);
         } catch (Throwable t) {
             return mh;
         }
@@ -1015,7 +1134,7 @@ public final class RewindHooks {
             if (post != null) {
                 MethodHandle adapted = post.asType(MethodType.methodType(
                         mh.type().returnType(), mh.type().returnType(), Class.class, String.class));
-                return MethodHandles.foldArguments(adapted, mh);
+                return registerWrappedMethodHandle(MethodHandles.foldArguments(adapted, mh), mh);
             }
         }
         if (refc == AtomicReferenceFieldUpdater.class
@@ -1026,13 +1145,42 @@ public final class RewindHooks {
             if (post != null) {
                 MethodHandle adapted = post.asType(MethodType.methodType(
                         mh.type().returnType(), mh.type().returnType(), Class.class, Class.class, String.class));
-                return MethodHandles.foldArguments(adapted, mh);
+                return registerWrappedMethodHandle(MethodHandles.foldArguments(adapted, mh), mh);
             }
         }
         if (refc == Authenticator.class && "setDefault".equals(name)) {
             MethodHandle note = findHookStatic("noteAuthenticatorSetDefaultFilter", MethodType.methodType(void.class));
             if (note != null) {
-                return MethodHandles.foldArguments(mh, note);
+                return registerWrappedMethodHandle(MethodHandles.foldArguments(mh, note), mh);
+            }
+        }
+        if (refc == LambdaMetafactory.class) {
+            if ("metafactory".equals(name)
+                    && type != null
+                    && type.parameterCount() == 6
+                    && type.returnType() == CallSite.class) {
+                MethodHandle target = findHookStatic("lambdaMetafactory", type);
+                if (target != null) {
+                    if (!target.type().equals(mh.type())) {
+                        target = target.asType(mh.type());
+                    }
+                    return registerWrappedMethodHandle(target, mh);
+                }
+            }
+            if ("altMetafactory".equals(name)
+                    && type != null
+                    && type.parameterCount() == 4
+                    && type.returnType() == CallSite.class) {
+                MethodHandle target = findHookStatic("lambdaAltMetafactory", type);
+                if (target != null) {
+                    if (!target.type().equals(mh.type())) {
+                        target = target.asType(mh.type());
+                    }
+                    if (mh.isVarargsCollector() && type.parameterType(3).isArray() && !target.isVarargsCollector()) {
+                        target = target.asVarargsCollector(type.parameterType(3));
+                    }
+                    return registerWrappedMethodHandle(target, mh);
+                }
             }
         }
         return mh;
@@ -1112,11 +1260,13 @@ public final class RewindHooks {
             hookName = "lookupBind";
         } else if ("unreflect".equals(name)) {
             hookName = "lookupUnreflect";
+        } else if ("revealDirect".equals(name)) {
+            hookName = "lookupRevealDirect";
         } else {
             return fallback;
         }
         MethodType hookType = MethodType.methodType(
-                MethodHandle.class,
+                type.returnType(),
                 concatenateLookupParam(type.parameterArray()));
         try {
             MethodHandle target = (callerLookup != null ? callerLookup : MethodHandles.lookup())
@@ -1124,7 +1274,7 @@ public final class RewindHooks {
             if (boundLookup != null) {
                 target = target.bindTo(boundLookup);
             }
-            return target.asType(fallback.type());
+            return registerWrappedMethodHandle(target.asType(fallback.type()), fallback);
         } catch (Throwable t) {
             return fallback;
         }
@@ -1449,6 +1599,21 @@ public final class RewindHooks {
             String sourceFile,
             int line
     ) {
+        return maybeStaleReadObjectWithReaderType(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line, null);
+    }
+
+    private static Object maybeStaleReadObjectWithReaderType(
+            Object target,
+            String owner,
+            String name,
+            String descriptor,
+            boolean ownerCanonical,
+            Object actualVal,
+            String sourceFile,
+            int line,
+            Class<?> readerType
+    ) {
         if (!STALE_READS_ACTIVE || !RewindScheduler.isActive()) return actualVal;
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
@@ -1459,7 +1624,8 @@ public final class RewindHooks {
                     descriptor,
                     ownerCanonical,
                     actualVal,
-                    normalizeLoc(owner, sourceFile, line));
+                    normalizeLoc(owner, sourceFile, line),
+                    readerType);
         }
         return actualVal;
     }
@@ -1478,8 +1644,8 @@ public final class RewindHooks {
     public static boolean maybeStaleReadBoolean(
             Object target, String owner, String name, String descriptor, boolean ownerCanonical,
             boolean actualVal, String sourceFile, int line) {
-        return (Boolean) maybeStaleReadObject(
-                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
+        return (Boolean) maybeStaleReadObjectWithReaderType(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line, boolean.class);
     }
 
     public static byte maybeStaleReadByte(
@@ -1496,8 +1662,8 @@ public final class RewindHooks {
     public static byte maybeStaleReadByte(
             Object target, String owner, String name, String descriptor, boolean ownerCanonical,
             byte actualVal, String sourceFile, int line) {
-        return (Byte) maybeStaleReadObject(
-                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
+        return (Byte) maybeStaleReadObjectWithReaderType(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line, byte.class);
     }
 
     public static char maybeStaleReadChar(
@@ -1514,8 +1680,8 @@ public final class RewindHooks {
     public static char maybeStaleReadChar(
             Object target, String owner, String name, String descriptor, boolean ownerCanonical,
             char actualVal, String sourceFile, int line) {
-        return (Character) maybeStaleReadObject(
-                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
+        return (Character) maybeStaleReadObjectWithReaderType(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line, char.class);
     }
 
     public static short maybeStaleReadShort(
@@ -1532,8 +1698,8 @@ public final class RewindHooks {
     public static short maybeStaleReadShort(
             Object target, String owner, String name, String descriptor, boolean ownerCanonical,
             short actualVal, String sourceFile, int line) {
-        return (Short) maybeStaleReadObject(
-                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
+        return (Short) maybeStaleReadObjectWithReaderType(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line, short.class);
     }
 
     public static int maybeStaleReadInt(
@@ -1550,8 +1716,8 @@ public final class RewindHooks {
     public static int maybeStaleReadInt(
             Object target, String owner, String name, String descriptor, boolean ownerCanonical,
             int actualVal, String sourceFile, int line) {
-        return (Integer) maybeStaleReadObject(
-                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
+        return (Integer) maybeStaleReadObjectWithReaderType(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line, int.class);
     }
 
     public static long maybeStaleReadLong(
@@ -1568,8 +1734,8 @@ public final class RewindHooks {
     public static long maybeStaleReadLong(
             Object target, String owner, String name, String descriptor, boolean ownerCanonical,
             long actualVal, String sourceFile, int line) {
-        return (Long) maybeStaleReadObject(
-                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
+        return (Long) maybeStaleReadObjectWithReaderType(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line, long.class);
     }
 
     public static float maybeStaleReadFloat(
@@ -1586,8 +1752,8 @@ public final class RewindHooks {
     public static float maybeStaleReadFloat(
             Object target, String owner, String name, String descriptor, boolean ownerCanonical,
             float actualVal, String sourceFile, int line) {
-        return (Float) maybeStaleReadObject(
-                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
+        return (Float) maybeStaleReadObjectWithReaderType(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line, float.class);
     }
 
     public static double maybeStaleReadDouble(
@@ -1604,8 +1770,8 @@ public final class RewindHooks {
     public static double maybeStaleReadDouble(
             Object target, String owner, String name, String descriptor, boolean ownerCanonical,
             double actualVal, String sourceFile, int line) {
-        return (Double) maybeStaleReadObject(
-                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line);
+        return (Double) maybeStaleReadObjectWithReaderType(
+                target, owner, name, descriptor, ownerCanonical, actualVal, sourceFile, line, double.class);
     }
 
     public static void onAtomicAccess(String owner, String methodName, String sourceFile, int line) {
@@ -1721,6 +1887,13 @@ public final class RewindHooks {
 
     public static Object varHandleMaybeStaleObject(
             Object vh, Object target, Object actualVal, boolean establishHb, String sourceFile, int line) {
+        return varHandleMaybeStaleObjectWithReaderType(
+                vh, target, actualVal, establishHb, sourceFile, line, null);
+    }
+
+    private static Object varHandleMaybeStaleObjectWithReaderType(
+            Object vh, Object target, Object actualVal, boolean establishHb, String sourceFile, int line,
+            Class<?> readerType) {
         String opName = establishHb ? "getVolatile" : "get";
         Object keyTarget = target != null ? target : vh;
         Object res = actualVal;
@@ -1731,7 +1904,7 @@ public final class RewindHooks {
                 String fieldId = "vh#" + identityHashCode(vh);
                 res = sched.maybeStaleWeakRead(
                         keyTarget, fieldId, "", actualVal, opName,
-                        establishHb, resolveLoc(sourceFile, line), true, !establishHb);
+                        establishHb, resolveLoc(sourceFile, line), true, !establishHb, null, readerType);
             }
         }
         onAtomicTarget(keyTarget, "java/lang/invoke/VarHandle", opName, sourceFile, line);
@@ -1741,19 +1914,22 @@ public final class RewindHooks {
 
     public static int varHandleMaybeStaleInt(
             Object vh, Object target, int actualVal, boolean establishHb, String sourceFile, int line) {
-        Object res = varHandleMaybeStaleObject(vh, target, Integer.valueOf(actualVal), establishHb, sourceFile, line);
+        Object res = varHandleMaybeStaleObjectWithReaderType(
+                vh, target, Integer.valueOf(actualVal), establishHb, sourceFile, line, int.class);
         return res instanceof Integer ? (Integer) res : actualVal;
     }
 
     public static long varHandleMaybeStaleLong(
             Object vh, Object target, long actualVal, boolean establishHb, String sourceFile, int line) {
-        Object res = varHandleMaybeStaleObject(vh, target, Long.valueOf(actualVal), establishHb, sourceFile, line);
+        Object res = varHandleMaybeStaleObjectWithReaderType(
+                vh, target, Long.valueOf(actualVal), establishHb, sourceFile, line, long.class);
         return res instanceof Long ? (Long) res : actualVal;
     }
 
     public static boolean varHandleMaybeStaleBoolean(
             Object vh, Object target, boolean actualVal, boolean establishHb, String sourceFile, int line) {
-        Object res = varHandleMaybeStaleObject(vh, target, Boolean.valueOf(actualVal), establishHb, sourceFile, line);
+        Object res = varHandleMaybeStaleObjectWithReaderType(
+                vh, target, Boolean.valueOf(actualVal), establishHb, sourceFile, line, boolean.class);
         return res instanceof Boolean ? (Boolean) res : actualVal;
     }
 
@@ -2178,6 +2354,8 @@ public final class RewindHooks {
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.joinThread(target, 0L, 0, fileLoc(sourceFile, line));
+        } else {
+            target.join();
         }
     }
 
@@ -2190,6 +2368,8 @@ public final class RewindHooks {
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.joinThread(target, millis, 0, fileLoc(sourceFile, line));
+        } else {
+            target.join(millis);
         }
     }
 
@@ -2202,6 +2382,8 @@ public final class RewindHooks {
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.joinThread(target, millis, nanos, fileLoc(sourceFile, line));
+        } else {
+            target.join(millis, nanos);
         }
     }
 
@@ -2280,6 +2462,8 @@ public final class RewindHooks {
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.joinThread(target, ms, ns, fileLoc(sourceFile, line));
+        } else {
+            unit.timedJoin(target, timeout);
         }
     }
 
@@ -6444,6 +6628,12 @@ public final class RewindHooks {
 
     public static Object onMethodInvokeAfter(
             boolean deferredRetire, Object result, Method method, Object target, Object[] args) {
+        return onMethodInvokeAfter(deferredRetire, result, method, target, args, "", 0);
+    }
+
+    public static Object onMethodInvokeAfter(
+            boolean deferredRetire, Object result, Method method, Object target, Object[] args,
+            String sourceFile, int line) {
         if (method == null) {
             return result;
         }
@@ -6475,11 +6665,13 @@ public final class RewindHooks {
         decl = method.getDeclaringClass();
         String name = method.getName();
         if (decl == Field.class && isFieldReflectiveSetMethod(method) && target instanceof Field) {
-            onReflectiveFieldWriteAfter(deferredRetire, (Field) target);
+            Object fieldTarget = (args != null && args.length >= 1) ? args[0] : null;
+            onReflectiveFieldWriteAfter(deferredRetire, (Field) target, fieldTarget, sourceFile, line);
             return result;
         }
         if (deferredRetire && target instanceof Field) {
-            onReflectiveFieldWriteAfter(true, (Field) target);
+            Object fieldTarget = (args != null && args.length >= 1) ? args[0] : null;
+            onReflectiveFieldWriteAfter(true, (Field) target, fieldTarget, sourceFile, line);
         }
         if ((decl == Field.class || decl == AccessibleObject.class) && "setAccessible".equals(name)) {
             if (method.getParameterCount() == 1 && target instanceof Field
@@ -6612,25 +6804,77 @@ public final class RewindHooks {
     }
 
     public static boolean shouldInterceptMethodInvoke(Method method) {
-        if (method != null && method.getDeclaringClass() == Authenticator.class
-                && "setDefault".equals(method.getName())
-                && method.getParameterCount() == 1) {
+        if (method == null) {
+            return false;
+        }
+        Class<?> decl = method.getDeclaringClass();
+        String name = method.getName();
+        if (decl == Authenticator.class && "setDefault".equals(name) && method.getParameterCount() == 1) {
+            return true;
+        }
+        if (decl == MethodHandles.Lookup.class && "revealDirect".equals(name) && method.getParameterCount() == 1) {
+            return true;
+        }
+        if (decl == LambdaMetafactory.class
+                && (("metafactory".equals(name) && method.getParameterCount() == 6)
+                        || ("altMetafactory".equals(name) && method.getParameterCount() == 4))) {
             return true;
         }
         return RewindScheduler.isActive()
-                && method != null
-                && method.getDeclaringClass() == Executors.class
-                && isInterceptedExecutorsFactory(method.getName(), method.getParameterTypes());
+                && decl == Executors.class
+                && isInterceptedExecutorsFactory(name, method.getParameterTypes());
     }
 
     public static Object methodInvoke(Method method, Object target, Object[] args)
             throws IllegalAccessException, IllegalArgumentException, InvocationTargetException {
-        if (method != null && method.getDeclaringClass() == Authenticator.class
-                && "setDefault".equals(method.getName())
-                && method.getParameterCount() == 1) {
-            Object res = method.invoke(target, args);
-            authenticatorSetDefaultCalled = true;
-            return res;
+        if (method != null) {
+            Class<?> decl = method.getDeclaringClass();
+            String name = method.getName();
+            if (decl == Authenticator.class && "setDefault".equals(name) && method.getParameterCount() == 1) {
+                Object res = method.invoke(target, args);
+                authenticatorSetDefaultCalled = true;
+                return res;
+            }
+            if (decl == MethodHandles.Lookup.class
+                    && "revealDirect".equals(name)
+                    && method.getParameterCount() == 1
+                    && target instanceof MethodHandles.Lookup
+                    && args != null && args.length == 1
+                    && args[0] instanceof MethodHandle) {
+                MethodHandle orig = unwrapMethodHandle((MethodHandle) args[0]);
+                if (orig != args[0]) {
+                    return method.invoke(target, new Object[]{orig});
+                }
+            }
+            if (decl == LambdaMetafactory.class) {
+                if ("metafactory".equals(name)
+                        && method.getParameterCount() == 6
+                        && args != null && args.length == 6
+                        && args[4] instanceof MethodHandle) {
+                    MethodHandle orig = unwrapMethodHandle((MethodHandle) args[4]);
+                    if (orig != args[4]) {
+                        Object[] copy = args.clone();
+                        copy[4] = orig;
+                        return method.invoke(target, copy);
+                    }
+                }
+                if ("altMetafactory".equals(name)
+                        && method.getParameterCount() == 4
+                        && args != null && args.length == 4
+                        && args[3] instanceof Object[]) {
+                    Object[] varargs = (Object[]) args[3];
+                    if (varargs.length >= 2 && varargs[1] instanceof MethodHandle) {
+                        MethodHandle orig = unwrapMethodHandle((MethodHandle) varargs[1]);
+                        if (orig != varargs[1]) {
+                            Object[] varargsCopy = varargs.clone();
+                            varargsCopy[1] = orig;
+                            Object[] copy = args.clone();
+                            copy[3] = varargsCopy;
+                            return method.invoke(target, copy);
+                        }
+                    }
+                }
+            }
         }
         if (RewindScheduler.isActive() && method != null && method.getDeclaringClass() == Executors.class) {
             Class<?>[] params = method.getParameterTypes();

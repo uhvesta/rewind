@@ -6759,6 +6759,163 @@ def _patched_asyncio_cancel_all_tasks(loop: Any) -> Any:
 
 
 _PATCHED_ALL_TASKS_REFS: list[tuple[Any, Any]] = []
+_PATCHED_MODULE_REFS: list[tuple[dict[str, Any], str, Any, Any]] = []
+_STDLIB_REBIND_BY_ID: dict[int, tuple[Any, Any]] | None = None
+_REBIND_SKIP_TOP_PACKAGES = frozenset(
+    {
+        "rewindpy",
+        "pytest",
+        "_pytest",
+        "pluggy",
+        "time",
+        "threading",
+        "queue",
+        "asyncio",
+        "random",
+        "secrets",
+        "uuid",
+        "os",
+        "builtins",
+        "io",
+        "socket",
+        "select",
+        "selectors",
+        "subprocess",
+        "concurrent",
+        "glob",
+        "pathlib",
+        "datetime",
+        "weakref",
+        "ssl",
+        "sqlite3",
+        "multiprocessing",
+    }
+)
+
+
+def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
+    pairs: list[tuple[Any, Any]] = [
+        (_orig.orig_sleep, _rewind_sleep),
+        (_orig.orig_monotonic, _rewind_monotonic),
+        (_orig.orig_monotonic_ns, _rewind_monotonic_ns),
+        (_orig.orig_perf_counter, _rewind_perf_counter),
+        (_orig.orig_perf_counter_ns, _rewind_perf_counter_ns),
+        (_orig.orig_time, _rewind_time),
+        (_orig.orig_time_ns, _rewind_time_ns),
+        (_orig.orig_localtime, _rewind_localtime),
+        (_orig.orig_gmtime, _rewind_gmtime),
+        (_orig.orig_ctime, _rewind_ctime),
+        (_orig.orig_Thread, RewindThread),
+        (_orig.orig_Timer, RewindTimer),
+        (_orig.orig_stdlib_Lock, RewindLock),
+        (_orig.orig_Lock, _patched_allocate_lock),
+        (_orig.orig_RLock, RewindRLock),
+        (_orig.orig_Condition, RewindCondition),
+        (_orig.orig_Semaphore, RewindSemaphore),
+        (_orig.orig_BoundedSemaphore, RewindBoundedSemaphore),
+        (_orig.orig_stdlib_Event, RewindEvent),
+        (_orig.orig_Barrier, RewindBarrier),
+        (_orig.orig_Queue, RewindQueue),
+        (_orig.orig_LifoQueue, RewindLifoQueue),
+        (_orig.orig_PriorityQueue, RewindPriorityQueue),
+        (_orig.orig_SimpleQueue, RewindSimpleQueue),
+        (_orig.orig_ThreadPoolExecutor, RewindThreadPoolExecutor),
+        (_orig.orig_ProcessPoolExecutor, RewindProcessPoolExecutor),
+        (_orig.orig_cf_wait, _patched_cf_wait),
+        (_orig.orig_asyncio_sleep, _patched_asyncio_sleep),
+        (_orig.orig_asyncio_tasks_sleep, _patched_asyncio_sleep),
+        (_orig.orig_asyncio_wait_for, _patched_asyncio_wait_for),
+        (_orig.orig_asyncio_tasks_wait_for, _patched_asyncio_wait_for),
+        (_orig.orig_asyncio_wait, _patched_asyncio_wait),
+        (_orig.orig_asyncio_tasks_wait, _patched_asyncio_wait),
+        (_orig.orig_asyncio_shield, _patched_asyncio_shield),
+        (_orig.orig_asyncio_tasks_shield, _patched_asyncio_shield),
+        (_orig.orig_asyncio_all_tasks, _patched_asyncio_all_tasks),
+        (_orig.orig_asyncio_tasks_all_tasks, _patched_asyncio_all_tasks),
+        (_orig.orig_os_urandom, _rewind_os_urandom),
+        (_orig.orig_uuid4, _rewind_uuid4),
+        (_orig.orig_secrets_token_bytes, _rewind_secrets_token_bytes),
+        (_orig.orig_secrets_token_hex, _rewind_secrets_token_hex),
+        (_orig.orig_secrets_token_urlsafe, _rewind_secrets_token_urlsafe),
+        (_orig.orig_secrets_randbelow, _rewind_secrets_randbelow),
+        (_orig.orig_secrets_choice, _rewind_secrets_choice),
+        (_orig.orig_listdir, _patched_listdir),
+        (_orig.orig_scandir, _patched_scandir),
+        (_orig.orig_select_select, _patched_select_select),
+        (_orig.orig_Popen, _RewindPopen),
+        (_orig.orig_builtins_open, _patched_builtins_open),
+        (_orig.orig_io_open, _patched_io_open),
+        (_orig.orig_os_open, _patched_os_open),
+    ]
+    if _orig.orig_asyncio_timeout is not None:
+        pairs.append((_orig.orig_asyncio_timeout, _patched_asyncio_timeout))
+    if _orig.orig_asyncio_timeout_at is not None:
+        pairs.append((_orig.orig_asyncio_timeout_at, _patched_asyncio_timeout_at))
+    if _ORIG_UUID7 is not None:
+        pairs.append((_ORIG_UUID7, _rewind_uuid7))
+    if _ORIG_SECRETS_RANDBITS is not None:
+        pairs.append((_ORIG_SECRETS_RANDBITS, _rewind_secrets_randbits))
+    for name, orig_rfn in _orig.orig_random_funcs.items():
+        if hasattr(_rewind_random_inst, name):
+            pairs.append((orig_rfn, getattr(_rewind_random_inst, name)))
+    by_id: dict[int, tuple[Any, Any]] = {}
+    for orig_obj, patched_obj in pairs:
+        if orig_obj is not None and id(orig_obj) not in by_id:
+            by_id[id(orig_obj)] = (orig_obj, patched_obj)
+    return by_id
+
+
+def _rebind_imported_stdlib_refs() -> None:
+    """Rebind already-imported module-level stdlib references to active Rewind wrappers."""
+    global _STDLIB_REBIND_BY_ID
+    _PATCHED_MODULE_REFS.clear()
+    rebind_by_id = _STDLIB_REBIND_BY_ID
+    if rebind_by_id is None:
+        rebind_by_id = _build_stdlib_rebind_map()
+        _STDLIB_REBIND_BY_ID = rebind_by_id
+    stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None:
+            continue
+        top_pkg = mod_name.split(".", 1)[0]
+        if top_pkg in _REBIND_SKIP_TOP_PACKAGES:
+            continue
+        if mod_name != "__main__" and top_pkg in stdlib_names:
+            continue
+        if mod_name == "__main__":
+            mod_file = getattr(mod, "__file__", None) or ""
+            if "rewindpy" in mod_file or "_pytest" in mod_file:
+                continue
+        mod_dict = getattr(mod, "__dict__", None)
+        if not isinstance(mod_dict, dict):
+            continue
+        pending: list[tuple[str, Any, Any]] | None = None
+        for attr_name, cur_val in mod_dict.items():
+            if attr_name.startswith(("orig_", "_orig_", "real_", "_real_")):
+                continue
+            entry = rebind_by_id.get(id(cur_val))
+            if entry is not None and cur_val is entry[0]:
+                if pending is None:
+                    pending = []
+                pending.append((attr_name, entry[0], entry[1]))
+        if pending is not None:
+            for attr_name, orig_obj, patched_obj in pending:
+                try:
+                    mod_dict[attr_name] = patched_obj
+                    _PATCHED_MODULE_REFS.append((mod_dict, attr_name, orig_obj, patched_obj))
+                except Exception:
+                    pass
+
+
+def _restore_imported_stdlib_refs() -> None:
+    """Restore module-level stdlib references rebound by ``_rebind_imported_stdlib_refs``."""
+    for mod_dict, attr_name, orig_obj, patched_obj in _PATCHED_MODULE_REFS:
+        try:
+            if mod_dict.get(attr_name) is patched_obj:
+                mod_dict[attr_name] = orig_obj
+        except Exception:
+            pass
+    _PATCHED_MODULE_REFS.clear()
 
 
 class _DeterministicTaskSet(_orig.orig_builtins_set):  # type: ignore[misc]
@@ -7048,6 +7205,13 @@ def _patched_BaseEventLoop_time(self: Any) -> float:
     return (sched.virtual_time_ns + sched._clock_read_offset_ns) / 1e9
 
 
+def _virtual_loop_time_no_poll(loop: Any, sched: Any) -> float:
+    """Read virtual loop time for internal scheduler bookkeeping without counting as a clock poll."""
+    if getattr(getattr(loop, "time", None), "__func__", None) is _patched_BaseEventLoop_time:
+        return (sched.virtual_time_ns + sched._clock_read_offset_ns) / 1e9
+    return loop.time()
+
+
 def _ceil_when_after(now: float, delay: float, when: float) -> float:
     """Ensure virtual `when` satisfies `(target_ns / 1e9) - now >= delay` under IEEE-754."""
     if delay <= 0:
@@ -7062,7 +7226,7 @@ def _patched_BaseEventLoop_call_at(self: Any, when: float, callback: Any, *args:
                                    context: Any = None) -> Any:
     sched = get_active_scheduler()
     if sched is not None and not sched._should_bypass_sync() and when is not None:
-        now = self.time()
+        now = _virtual_loop_time_no_poll(self, sched)
         if when > now:
             delay_est = round((when - now) * 1_000_000_000) / 1_000_000_000.0
             if delay_est > 0:
@@ -7081,7 +7245,7 @@ def _patched_asyncio_timeout(delay: float | None) -> Any:
 def _patched_asyncio_timeout_at(when: float | None) -> Any:
     sched = get_active_scheduler()
     if sched is not None and when is not None and not sched._should_bypass_sync():
-        now = asyncio.get_running_loop().time()
+        now = _virtual_loop_time_no_poll(asyncio.get_running_loop(), sched)
         if when > now and sched.should_timeout_chaos_asyncio(when - now, loc=_external_caller_loc(sched)):
             when = now
     return _orig.orig_asyncio_timeout_at(when)
@@ -7167,7 +7331,7 @@ def _patched_BaseEventLoop_call_later(
     if sched is None or delay is None or sched._should_bypass_sync():
         return _orig.orig_BaseEventLoop_call_later(self, delay, callback, *args, context=context)
     # call_later already applied scaling, so bypass the patched call_at.
-    now = self.time()
+    now = _virtual_loop_time_no_poll(self, sched)
     when = _ceil_when_after(now, delay, now + delay) if delay > 0 else now + delay
     timer = _orig.orig_BaseEventLoop_call_at(self, when, callback, *args, context=context)
     if is_zero_delay:
@@ -7370,7 +7534,7 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
     if self._ready or self._stopping:
         timeout = 0
     elif self._scheduled:
-        timeout = self._scheduled[0]._when - self.time()
+        timeout = self._scheduled[0]._when - _virtual_loop_time_no_poll(self, sched)
         if timeout > max_sel_timeout:
             timeout = max_sel_timeout
         elif timeout < 0:
@@ -7394,7 +7558,7 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
 
     order_chaos = getattr(sched, "asyncio_order_chaos", False)
     had_ready_before_timers = bool(self._ready)
-    end_time = self.time()
+    end_time = _virtual_loop_time_no_poll(self, sched)
     timers_fired = False
     if self._scheduled and self._scheduled[0]._when <= end_time:
         earliest_when = self._scheduled[0]._when
@@ -7916,6 +8080,7 @@ def install_patches(
             _orig.orig_asyncio_TaskGroup_cls.create_task = _patched_asyncio_TaskGroup_create_task  # type: ignore[attr-defined]
         if _orig.orig_asyncio_TaskGroup_abort is not None:
             _orig.orig_asyncio_TaskGroup_cls._abort = _patched_asyncio_TaskGroup_abort  # type: ignore[attr-defined]
+    _rebind_imported_stdlib_refs()
 
 
 def uninstall_patches() -> None:
@@ -7946,7 +8111,7 @@ def uninstall_patches() -> None:
     _orig.orig_Thread.join = _orig.orig_Thread_join  # type: ignore[method-assign]
     _orig.orig_Thread.is_alive = _orig.orig_Thread_is_alive  # type: ignore[method-assign]
     threading.Timer = _orig.orig_Timer  # type: ignore[misc]
-    threading.Lock = _orig.orig_Lock  # type: ignore[misc]
+    threading.Lock = _orig.orig_stdlib_Lock  # type: ignore[misc]
     threading.RLock = _orig.orig_RLock  # type: ignore[misc]
     threading.Condition = _orig.orig_Condition  # type: ignore[misc]
     threading.Semaphore = _orig.orig_Semaphore  # type: ignore[misc]
@@ -8168,6 +8333,7 @@ def uninstall_patches() -> None:
             _orig.orig_asyncio_TaskGroup_cls.create_task = _orig.orig_asyncio_TaskGroup_create_task  # type: ignore[attr-defined]
         if _orig.orig_asyncio_TaskGroup_abort is not None:
             _orig.orig_asyncio_TaskGroup_cls._abort = _orig.orig_asyncio_TaskGroup_abort  # type: ignore[attr-defined]
+    _restore_imported_stdlib_refs()
 
 
 def is_patched() -> bool:

@@ -288,6 +288,7 @@ _AGENT_TEST_CLASSES = [
     ("wave_r_jvm_fixes_test", "dev.rewind.WaveRJvmFixesTest"),
     ("wave_s_jvm_fixes_test", "dev.rewind.WaveSJvmFixesTest"),
     ("wave_t_jvm_fixes_test", "dev.rewind.WaveTJvmFixesTest"),
+    ("wave_u_jvm_fixes_test", "dev.rewind.WaveUJvmFixesTest"),
 ]
 
 [

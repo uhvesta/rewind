@@ -9,8 +9,10 @@ import importlib
 import json
 import os
 import select
+import shutil
 import signal
 import sys
+import tempfile
 import threading
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -44,7 +46,7 @@ from .scheduler import (
     resolve_wall_timeout_ms,
     set_active_process_watchdog,
 )
-from .stacklet import os_thread_count
+from .stacklet import list_open_fds, os_thread_count
 
 try:
     from .scheduler import terminate_tracked_child_processes
@@ -109,7 +111,13 @@ def _write_worker_config_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _preimport_target_hints(target_hints: Sequence[str], project_root: Path) -> None:
-    """Pre-import pytest and any target hint modules/files once before forking."""
+    """Pre-import pytest once before forking without pre-importing target modules.
+
+    Target modules (regardless of filename, e.g. ``test_*.py`` or ``smoke.py::test_x``)
+    must only be imported in the child after request-specific environment variables,
+    deterministic stdlib patches, and pytest's assertion-rewriting hook are active.
+    """
+    del target_hints, project_root
     if get_active_scheduler() is not None:
         return
 
@@ -125,30 +133,6 @@ def _preimport_target_hints(target_hints: Sequence[str], project_root: Path) -> 
             import pytest  # noqa: F401
         except Exception:
             pass
-
-        for raw_hint in target_hints:
-            hint = str(raw_hint).strip()
-            if not hint:
-                continue
-            file_part = _split_nodeid(hint)[0].strip()
-            if not file_part:
-                continue
-            try:
-                cand = Path(file_part)
-                resolved = cand.resolve() if cand.is_absolute() else (project_root / cand).resolve()
-                if resolved.is_file() and resolved.suffix == ".py":
-                    # Do not pre-import pytest test files before pytest installs AssertionRewritingHook,
-                    # otherwise forked runs execute un-rewritten assert bytecode that diverges from
-                    # cold `rewindpy.worker` runs on assert lines.
-                    if resolved.name.startswith("test_") or resolved.name.endswith("_test.py"):
-                        continue
-                    _load_module_from_path(resolved, project_root)
-                    continue
-                if "::" not in hint and os.sep not in file_part and "/" not in file_part:
-                    importlib.import_module(file_part)
-            except Exception:
-                # Target hints are best-effort warmups; ignore unimportable hints gracefully.
-                continue
     finally:
         if random_state is not None and random_mod is not None and hasattr(random_mod, "setstate"):
             random_mod.setstate(random_state)
@@ -1099,6 +1083,7 @@ def _execute_checkpoint_mid_exec(
         base_pw: ProcessWatchdog | None = None
         probe_pw: ProcessWatchdog | None = None
         base_t0 = _orig.orig_monotonic()
+        ckpt_base_dir: Path | None = None
         try:
             try:
                 os.setpgid(0, 0)  # one killpg from the server reaches the base and every probe
@@ -1112,6 +1097,8 @@ def _execute_checkpoint_mid_exec(
                     if entry and entry not in sys.path:
                         sys.path.insert(0, entry)
             eff_cfg = _apply_extra_env_to_cfg(base_cfg, cfg_path, extra_env)
+            ckpt_base_dir = Path(tempfile.mkdtemp(prefix="rewind-ckpt-"))
+            base_session_cfg = replace(eff_cfg, run_dir=ckpt_base_dir, probe_outcome_path=None)
             if hasattr(threading, "_active_limbo_lock"):
                 threading._active_limbo_lock = _orig.orig_RLock()  # type: ignore[attr-defined]
             set_active_process_watchdog(None)
@@ -1124,11 +1111,12 @@ def _execute_checkpoint_mid_exec(
                 locale=eff_cfg.locale,
                 granularity=eff_cfg.granularity,
             )
-            _redirect_child_fds(eff_cfg.run_dir)
+            _redirect_child_fds(base_session_cfg.run_dir)
             if STARTUP_PYTHONHASHSEED is not None:
                 os.environ["PYTHONHASHSEED"] = STARTUP_PYTHONHASHSEED
             _orig.orig_random_inst.seed(eff_cfg.seed)
 
+            checkpoint_baseline_fds = list_open_fds()
             project_root = (eff_cfg.project_root or resolved_root).resolve()
             if str(project_root) not in sys.path:
                 sys.path.insert(0, str(project_root))
@@ -1145,7 +1133,34 @@ def _execute_checkpoint_mid_exec(
                     set_active_process_watchdog(None)
                     base_pw = None
                     _await_single_os_thread()
-                if not sched.can_fork_mid_execution():
+                if checkpoint_baseline_fds is None:
+                    can_mid = False
+                else:
+                    eff_allowed_fds = set(checkpoint_baseline_fds)
+                    harness_inodes: set[tuple[int, int]] = set()
+                    for h_path in (
+                        base_session_cfg.run_dir / "worker.stdout.log",
+                        base_session_cfg.run_dir / "worker.stderr.log",
+                        Path(os.devnull),
+                    ):
+                        try:
+                            st = _orig.orig_os_stat(str(h_path))
+                            harness_inodes.add((st.st_dev, st.st_ino))
+                        except OSError:
+                            pass
+                    if harness_inodes:
+                        cur_fds = list_open_fds()
+                        if cur_fds is not None:
+                            for fd in cur_fds:
+                                if fd not in eff_allowed_fds and fd > 2:
+                                    try:
+                                        fst = _orig.orig_os_fstat(fd)
+                                        if (fst.st_dev, fst.st_ino) in harness_inodes:
+                                            eff_allowed_fds.add(fd)
+                                    except OSError:
+                                        pass
+                    can_mid = sched.can_fork_mid_execution(allowed_fds=eff_allowed_fds)
+                if not can_mid:
                     left_ms = wall_ms
                     if wall_ms > 0:
                         left_ms = max(1, wall_ms - int((_orig.orig_monotonic() - base_t0) * 1000))
@@ -1164,16 +1179,63 @@ def _execute_checkpoint_mid_exec(
                     mid_exec_frozen = True
 
                 base_sched_path = sched.schedule_writer.path
-                base_sched_bytes = base_sched_path.read_bytes() if base_sched_path.is_file() else b""
                 base_events_path = sched.event_writer.path
-                base_events_bytes = base_events_path.read_bytes() if base_events_path.is_file() else b""
+                with _orig.suspend_blockbuster():
+                    if base_sched_path.is_file():
+                        with _orig.orig_builtins_open(base_sched_path, "rb") as fp:
+                            base_sched_bytes = fp.read()
+                    else:
+                        base_sched_bytes = b""
+                    if base_events_path.is_file():
+                        with _orig.orig_builtins_open(base_events_path, "rb") as fp:
+                            base_events_bytes = fp.read()
+                    else:
+                        base_events_bytes = b""
+
+                # Close parent writers before forking probes so neither parent cleanup nor
+                # inherited FDs can interfere with probe artifacts.
+                try:
+                    if getattr(sched.schedule_writer, "_fp", None) is not None and not sched.schedule_writer._fp.closed:
+                        sched.schedule_writer._fp.close()
+                except Exception:
+                    pass
+                try:
+                    if getattr(sched.event_writer, "_fp", None) is not None and not sched.event_writer._fp.closed:
+                        sched.event_writer._fp.close()
+                except Exception:
+                    pass
+
+                was_patched_at_ckpt = is_patched()
+                if was_patched_at_ckpt:
+                    # Ensure CPython's os.register_at_fork handlers (e.g. threading._after_fork)
+                    # recreate internal stdlib locks with unpatched OS primitives in probe children.
+                    uninstall_patches()
 
                 for p_cfg in probe_configs:
                     _orig.orig_os_makedirs(p_cfg.run_dir, exist_ok=True)
-                    p_pid = os.fork()
+                    try:
+                        p_pid = os.fork()
+                    except BaseException:
+                        if was_patched_at_ckpt and not is_patched():
+                            install_patches(
+                                virtual_cpus=eff_cfg.virtual_cpus,
+                                timezone=eff_cfg.timezone,
+                                locale=eff_cfg.locale,
+                                granularity=eff_cfg.granularity,
+                            )
+                        raise
                     if p_pid == 0:
                         is_probe_child = True
                         active_probe_cfg = p_cfg
+                        if hasattr(threading, "_active_limbo_lock"):
+                            threading._active_limbo_lock = _orig.orig_RLock()  # type: ignore[attr-defined]
+                        if was_patched_at_ckpt and not is_patched():
+                            install_patches(
+                                virtual_cpus=eff_cfg.virtual_cpus,
+                                timezone=eff_cfg.timezone,
+                                locale=eff_cfg.locale,
+                                granularity=eff_cfg.granularity,
+                            )
                         try:
                             os.close(w_fd)
                         except OSError:
@@ -1186,24 +1248,22 @@ def _execute_checkpoint_mid_exec(
 
                         # Rebind schedule & event writers to probe child's own run_dir
                         new_sched_path = p_cfg.run_dir / "schedule.bin"
-                        new_sched_path.write_bytes(base_sched_bytes)
-                        try:
-                            sched.schedule_writer._fp.close()
-                        except Exception:
-                            pass
+                        sched_fp = open_raw_fd_file(new_sched_path, append=False)
+                        if base_sched_bytes:
+                            sched_fp.write(base_sched_bytes)
+                            sched_fp.flush()
                         sched.schedule_writer.path = new_sched_path
-                        sched.schedule_writer._fp = open_raw_fd_file(new_sched_path, append=True)
+                        sched.schedule_writer._fp = sched_fp
 
                         new_events_path = p_cfg.run_dir / "events.jsonl"
-                        new_events_path.write_bytes(base_events_bytes)
-                        try:
-                            if sched.event_writer._fp is not None and not sched.event_writer._fp.closed:
-                                sched.event_writer._fp.close()
-                        except Exception:
-                            pass
+                        events_fp = open_raw_fd_file(new_events_path, append=False)
+                        if base_events_bytes:
+                            events_fp.write(base_events_bytes)
+                            events_fp.flush()
                         sched.event_writer.path = new_events_path
                         sched.event_writer.defer_write = False
-                        sched.event_writer._fp = open_raw_fd_file(new_events_path, append=True)
+                        sched.event_writer._closed = False
+                        sched.event_writer._fp = events_fp
 
                         session.run_dir = p_cfg.run_dir
                         session.seed = p_cfg.seed
@@ -1216,6 +1276,9 @@ def _execute_checkpoint_mid_exec(
                             sched.strategy = p_cfg.strategy
                         if sched.manifest is not None:
                             sched.manifest._run_dir = _orig.safe_realpath(p_cfg.run_dir)
+                        probe_dir_real = _orig.safe_realpath(p_cfg.run_dir)
+                        if hasattr(sched, "_hermetic_rw_roots") and probe_dir_real not in sched._hermetic_rw_roots:
+                            sched._hermetic_rw_roots = (*sched._hermetic_rw_roots, probe_dir_real)
                         with _runtime._ACTIVE_SESSION_LOCK:
                             if session not in _runtime._ACTIVE_SESSION_STACK:
                                 _runtime._ACTIVE_SESSION_STACK.append(session)
@@ -1271,11 +1334,20 @@ def _execute_checkpoint_mid_exec(
                     )
                     mid_exec_results.append(_build_run_response("fork", p_cfg, p_pid, p_res))
 
+                if was_patched_at_ckpt and not is_patched():
+                    install_patches(
+                        virtual_cpus=eff_cfg.virtual_cpus,
+                        timezone=eff_cfg.timezone,
+                        locale=eff_cfg.locale,
+                        granularity=eff_cfg.granularity,
+                    )
+                sched.event_writer._closed = True
+                sched.manifest = None
                 mid_exec_succeeded = True
                 raise RewindAbortError()
 
             session = build_session_from_config(
-                eff_cfg,
+                base_session_cfg,
                 include_paths=include_paths,
                 project_root=project_root,
                 mode=run_mode,
@@ -1363,6 +1435,13 @@ def _execute_checkpoint_mid_exec(
                     os.close(w_fd)
                 except OSError:
                     pass
+                if ckpt_base_dir is not None:
+                    try:
+                        if is_patched():
+                            uninstall_patches()
+                        shutil.rmtree(ckpt_base_dir, ignore_errors=True)
+                    except BaseException:
+                        pass
             try:
                 sys.stdout.flush()
                 sys.stderr.flush()

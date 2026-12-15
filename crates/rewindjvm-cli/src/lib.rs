@@ -8,7 +8,7 @@ use rewind_cli_common::cli::CheckArgs;
 use rewind_cli_common::commands::{CliBackend, ExistingRunContext, ResolvedRunContext};
 use rewind_core::classpath_audit::{detect_classpath_duplicates, ClasspathDuplicate};
 use rewind_core::hash::{
-    hash_jvm_inputs_with_config, is_uncacheable_inputs_hash, UNCACHEABLE_INPUTS_HASH_PREFIX,
+    hash_jvm_inputs_with_config_in, is_uncacheable_inputs_hash, UNCACHEABLE_INPUTS_HASH_PREFIX,
 };
 use rewind_core::jdk_toolchain::{validate_jdk_version, JdkVendor};
 use rewind_core::runner::WorkerAdapter;
@@ -510,7 +510,7 @@ impl JvmBackend {
         .unwrap_or_else(|| DEFAULT_LOCALE.to_string());
         let args_for_hash = jvm_args_for_inputs_hash(&env_info.jvm_args);
         let inputs_hash = fold_clock_epoch_ms_into_inputs_hash(
-            hash_jvm_inputs_with_config(
+            hash_jvm_inputs_with_config_in(
                 &env_info.agent_jar,
                 &env_info.classpath_entries,
                 &env_info.java_version,
@@ -522,6 +522,7 @@ impl JvmBackend {
                 &effective_tz,
                 &effective_locale,
                 &perturbations,
+                Some(&env_info.work_dir),
             )?,
             perturbations.clock_epoch_ms,
         );
@@ -804,7 +805,7 @@ impl JvmBackend {
                 .to_string()
         });
         let args_for_hash = jvm_args_for_inputs_hash(&jvm_args);
-        let recomputed_inputs_hash = hash_jvm_inputs_with_config(
+        let recomputed_inputs_hash = hash_jvm_inputs_with_config_in(
             &agent_jar,
             &classpath_entries,
             &resolved_java_version,
@@ -816,6 +817,7 @@ impl JvmBackend {
             effective_tz,
             &effective_locale_owned,
             &record.perturbations,
+            Some(&work_dir),
         )
         .ok()
         .map(|h| fold_clock_epoch_ms_into_inputs_hash(h, record.perturbations.clock_epoch_ms));
@@ -994,6 +996,7 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rewind_core::hash::hash_jvm_inputs_with_config;
 
     #[test]
     fn parse_recorded_command_skips_default_flags_and_preserves_overrides() {
@@ -3095,5 +3098,215 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
         .unwrap();
         assert_ne!(env_resolved.inputs_hash, env_resolved2.inputs_hash);
         assert_ne!(env_fp1, env_resolved.adapter.launch_fingerprint(&req));
+    }
+
+    fn build_stored_jar_for_lib_test(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        struct CdMeta {
+            name: Vec<u8>,
+            crc: u32,
+            size: u32,
+            offset: u32,
+        }
+        let mut out = Vec::new();
+        let mut cds = Vec::new();
+        for (name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let crc = rewind_core::artifact_diff::crc32_ieee(data);
+            let size = data.len() as u32;
+            let offset = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+            cds.push(CdMeta {
+                name: name_bytes.to_vec(),
+                crc,
+                size,
+                offset,
+            });
+        }
+        let cd_offset = out.len() as u32;
+        for cd in &cds {
+            out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&cd.crc.to_le_bytes());
+            out.extend_from_slice(&cd.size.to_le_bytes());
+            out.extend_from_slice(&cd.size.to_le_bytes());
+            out.extend_from_slice(&(cd.name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&cd.offset.to_le_bytes());
+            out.extend_from_slice(&cd.name);
+        }
+        let cd_size = (out.len() as u32) - cd_offset;
+        let count = cds.len() as u16;
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn u_rust_01_u_rust_02_u_rust_03_jvm_backend_tracks_manifest_classpath_bootclasspath_and_argfile_agents() {
+        use crate::agent::tests::{
+            write_executable_java_stub, write_fake_file, EnvVarGuard, TestTempDir,
+        };
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_cli_common::commands::detect_inputs_drift;
+        use rewind_core::runner::RunMode;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env = EnvVarGuard::acquire(&[
+            "JAVA_HOME",
+            "REWIND_SKIP_GRADLE_PROBE",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+        ]);
+        _env.remove("REWIND_SKIP_GRADLE_PROBE");
+        _env.remove("JAVA_TOOL_OPTIONS");
+        _env.remove("_JAVA_OPTIONS");
+        _env.remove("JDK_JAVA_OPTIONS");
+
+        let root = TestTempDir::new("u-rust-01-02-03-backend");
+        let root_canon = std::fs::canonicalize(root.path()).unwrap();
+        let sub_dir = root_canon.join("subproject");
+        let jdk_dir = root_canon.join("jdk");
+        let java_exe = jdk_dir.join("bin/java");
+        write_executable_java_stub(&java_exe, "21.0.5");
+        _env.set("JAVA_HOME", &jdk_dir);
+
+        let agent_jar = root_canon.join("agent.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+
+        // Manifest Class-Path dependency referenced by main.jar.
+        let cp_dep = sub_dir.join("libs/dep.jar");
+        write_fake_file(&cp_dep, &build_stored_jar_for_lib_test(&[("D.class", b"dep-v1")]));
+        let main_jar = sub_dir.join("main.jar");
+        write_fake_file(
+            &main_jar,
+            &build_stored_jar_for_lib_test(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: libs/dep.jar\r\n",
+            )]),
+        );
+
+        let boot_jar = sub_dir.join("boot/patch.jar");
+        let argfile_agent = sub_dir.join("agents/inside.jar");
+        write_fake_file(&boot_jar, b"PK\x03\x04boot-v1");
+        write_fake_file(&argfile_agent, b"PK\x03\x04inside-v1");
+        let argfile = sub_dir.join("opts.args");
+        write_fake_file(&argfile, b"-javaagent:agents/inside.jar=opt=1\n");
+
+        let gradlew = root_canon.join("gradlew");
+        std::fs::write(
+            &gradlew,
+            format!(
+                "#!/bin/sh\n\
+                 echo 'REWIND_TEST_TASK_PATH=:subproject:test'\n\
+                 echo 'REWIND_TEST_PROJECT_DIR={sub}'\n\
+                 echo 'REWIND_TEST_WORKING_DIR={sub}'\n\
+                 echo 'REWIND_TEST_CLASSES_DIRS=main.jar'\n\
+                 echo 'REWIND_TEST_CLASSPATH=main.jar'\n\
+                 echo 'REWIND_TEST_JVM_ARGS_JSON=[]'\n\
+                 echo 'REWIND_TEST_SYSPROPS_JSON={{}}'\n",
+                sub = sub_dir.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--no-cache",
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--gradle-task",
+            ":subproject:test",
+            "--jvm-arg",
+            "-Xbootclasspath/a:boot/patch.jar",
+            "--jvm-arg",
+            "@opts.args",
+            "--",
+            "SubTest#m",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let resolved = (JvmBackend { extra: cli.extra })
+            .resolve_for_check_in(&check_args, 1_000_000, &root_canon)
+            .unwrap();
+        assert!(!is_uncacheable_inputs_hash(&resolved.inputs_hash));
+
+        let mut req = dummy_run_request("SubTest#m");
+        req.mode = RunMode::Check;
+        let cmd = resolved
+            .adapter
+            .build_command(&req, &root_canon, &root_canon.join(".worker_config.json"))
+            .unwrap();
+        let fp1 = resolved.adapter.launch_fingerprint(&req);
+        assert!(!is_uncacheable_inputs_hash(&fp1));
+
+        let mut rec = dummy_run_record(&java_exe, &agent_jar);
+        rec.runtime_version = resolved.runtime_version.clone();
+        rec.target = resolved.target.clone();
+        rec.max_steps = check_args.max_steps;
+        rec.timeout_virtual_ns = 1_000_000;
+        rec.timezone = resolved.timezone.clone();
+        rec.locale = resolved.locale.clone();
+        rec.inputs_hash = resolved.inputs_hash.clone();
+        rec.command = std::iter::once(cmd.program.clone())
+            .chain(cmd.args.clone())
+            .collect();
+
+        let plain = JvmBackend {
+            extra: JvmCliExtra::default(),
+        };
+
+        // 1. Mutating manifest Class-Path dep invalidates inputs_hash.
+        write_fake_file(&cp_dep, &build_stored_jar_for_lib_test(&[("D.class", b"dep-v2")]));
+        let m1 = plain.resolve_for_existing_detailed_in(&rec, &root_canon).unwrap();
+        assert_ne!(m1.inputs_hash.as_deref(), Some(resolved.inputs_hash.as_str()));
+        assert!(detect_inputs_drift(&resolved.inputs_hash, m1.inputs_hash.as_deref().unwrap()).is_some());
+
+        // 2. Mutating -Xbootclasspath/a JAR invalidates both inputs_hash and launch_fingerprint.
+        write_fake_file(&boot_jar, b"PK\x03\x04boot-v2");
+        let m2 = plain.resolve_for_existing_detailed_in(&rec, &root_canon).unwrap();
+        assert_ne!(m2.inputs_hash, m1.inputs_hash);
+        let fp2 = resolved.adapter.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        // 3. Mutating -javaagent JAR inside @opts.args invalidates both inputs_hash and launch_fingerprint.
+        write_fake_file(&argfile_agent, b"PK\x03\x04inside-v2");
+        let m3 = plain.resolve_for_existing_detailed_in(&rec, &root_canon).unwrap();
+        assert_ne!(m3.inputs_hash, m2.inputs_hash);
+        let fp3 = resolved.adapter.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3);
     }
 }

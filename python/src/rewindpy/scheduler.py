@@ -24,7 +24,7 @@ import traceback
 import warnings
 import weakref
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -73,6 +73,7 @@ from .protocol import (
 from .stacklet import (
     StackletPool,
     can_fork_mid_execution as _stacklet_can_fork_mid_execution,
+    list_open_fds as _list_open_fds,
 )
 
 
@@ -867,7 +868,7 @@ _NON_VALIDATED_PREFIX_OPS = frozenset(
 
 
 def _is_canonical_prefix_event(kind: str, op: str) -> bool:
-    if kind == "RUN_END":
+    if kind in ("RUN_START", "RUN_END"):
         return False
     if op.startswith("diag.") or op in _NON_VALIDATED_PREFIX_OPS:
         return False
@@ -889,7 +890,7 @@ class _ReplayPrefixValidator:
         self.end_step = end_step
         expected: list[tuple[int, str, str, str, str, str]] = []
         for ev_step, _t, tid, kind, op, loc, res, _detail in parent_events:
-            if 1 <= ev_step <= end_step and _is_canonical_prefix_event(kind, op):
+            if 0 <= ev_step <= end_step and _is_canonical_prefix_event(kind, op):
                 expected.append((ev_step, tid, kind, op, loc, res))
                 if (
                     stop_after_end_decision
@@ -912,7 +913,7 @@ class _ReplayPrefixValidator:
     def check(self, step: int, tid: str, kind: str, op: str, loc: str, res: str) -> None:
         if not _is_canonical_prefix_event(kind, op):
             return
-        if step < 1 or step > self.end_step or self.mismatch is not None:
+        if step < 0 or step > self.end_step or self.mismatch is not None:
             return
         if self._idx >= len(self._expected):
             actual_str = f"{tid} {kind} {op} {loc} {res}".strip()
@@ -1769,6 +1770,7 @@ class RewindScheduler:
 
         # Resource leak, port leak, finalizer/asyncgen, assert/mtime/temp state
         self._baseline_fds: set[int] = set()
+        self._baseline_fds_captured: bool = False
         self._tracked_thread_pools: list[tuple[Any, str]] = []
         self._tracked_sockets: list[tuple[weakref.ref[Any], str]] = []
         self._tracked_sockets_meta: dict[int, list[Any]] = {}
@@ -2377,8 +2379,9 @@ class RewindScheduler:
         cur_ident = _orig.orig_get_ident()
         if cur_ident is not None:
             self._baseline_os_idents.add(cur_ident)
-        if self.check_resource_leaks:
-            self._baseline_fds = self._snapshot_open_fds()
+        baseline_fds = _list_open_fds()
+        self._baseline_fds = self._snapshot_open_fds()
+        self._baseline_fds_captured = baseline_fds is not None
         try:
             _set_active_scheduler(self)
             if get_active_process_watchdog() is None:
@@ -4247,6 +4250,7 @@ class RewindScheduler:
     _TIME_POLL_BASE_QUANTUM_NS = 1_000_000
     _TIME_POLL_SINGLE_THREAD_MAX_QUANTUM_NS = 20_000_000
     _TIME_POLL_MAX_QUANTUM_NS = 100_000_000
+    _CLOCK_POLL_FRESH_TURNS = 16
     # Program clock reads (time.monotonic/perf_counter/time, loop.time); a read during a
     # spin resets its quantum so `while loop.time() < t` cannot overshoot t by a big jump.
     _clock_read_seq: int = 0
@@ -4362,10 +4366,10 @@ class RewindScheduler:
                 return 0
             self._asyncio_loop_turns += 1
             # state: [spin turns, clock at last turn, quantum ns, latched clock-read seq,
-            #         clock-poll advances, saw user clock read since last turn]
+            #         clock-poll advances, fresh clock-read turn countdown]
             state = self._asyncio_spin_state.get(loop)
             if state is None:
-                state = [0, None, self.ASYNCIO_SPIN_QUANTUM_NS, self._clock_read_seq, 0, False]
+                state = [0, None, self.ASYNCIO_SPIN_QUANTUM_NS, self._clock_read_seq, 0, 0]
                 self._asyncio_spin_state[loop] = state
             now = self.virtual_time_ns
             if not ready_spin:
@@ -4373,7 +4377,7 @@ class RewindScheduler:
                 state[1] = None
                 state[2] = self.ASYNCIO_SPIN_QUANTUM_NS
                 state[4] = 0
-                state[5] = False
+                state[5] = 0
                 return 0
             # Step-cost charges made by this turn do not count as progress.
             if state[1] is not None and now == state[1] + step_cost_charged_ns:
@@ -4382,9 +4386,9 @@ class RewindScheduler:
                 state[0] = 1
                 state[2] = self.ASYNCIO_SPIN_QUANTUM_NS
                 state[4] = 0
-                state[5] = False
+                state[5] = 0
             state[1] = now
-            had_clock_read = bool(state[5]) or (state[3] != self._clock_read_seq)
+            had_clock_read = (state[5] > 0) or (state[3] != self._clock_read_seq)
             if state[3] != self._clock_read_seq:
                 state[3] = self._clock_read_seq
             if had_clock_read:
@@ -4408,16 +4412,28 @@ class RewindScheduler:
             thread_deadline = self.earliest_thread_deadline_ns_locked()
             if thread_deadline is not None and thread_deadline > now and (target is None or thread_deadline < target):
                 target = thread_deadline
-            if target is None:
+            if target is None and not had_clock_read:
                 return 0
             quantum = state[2]
-            delta = max(1, min(target - now, quantum))
+            if target is not None:
+                delta = max(1, min(target - now, quantum))
+            else:
+                max_quantum = (
+                    self._TIME_POLL_MAX_QUANTUM_NS
+                    if self.live_thread_count > 1
+                    else self._TIME_POLL_SINGLE_THREAD_MAX_QUANTUM_NS
+                )
+                quantum = min(quantum, max_quantum)
+                delta = quantum
             if had_clock_read:
                 state[4] += 1
-            state[5] = False
+            state[5] = 0
             if not had_clock_read or state[4] >= 64:
                 # The same spin continues: the next advance may cover twice the distance.
-                state[2] = quantum * 2
+                next_quantum = quantum * 2
+                if target is None:
+                    next_quantum = min(next_quantum, max_quantum)
+                state[2] = next_quantum
             self._emit_event_locked(
                 step=self.current_step,
                 t=now,
@@ -4439,7 +4455,7 @@ class RewindScheduler:
             if woken_sleep or woken_timed:
                 state[2] = self.ASYNCIO_SPIN_QUANTUM_NS  # a thread woke: progress
                 state[4] = 0
-                state[5] = False
+                state[5] = 0
                 self._asyncio_spin_yield_locked(caller)
             return delta
 
@@ -4476,7 +4492,7 @@ class RewindScheduler:
                 state[0] = 0
                 state[2] = self.ASYNCIO_SPIN_QUANTUM_NS
                 state[4] = 0
-                state[5] = False
+                state[5] = 0
             self._schedule_decision_locked(
                 caller=caller,
                 decision_kind=DECISION_YIELD,
@@ -4498,10 +4514,10 @@ class RewindScheduler:
             state = self._asyncio_spin_state.get(loop)
             if state is not None:
                 if self._clock_read_seq != state[3]:
-                    state[5] = True
+                    state[5] = self._CLOCK_POLL_FRESH_TURNS
                     state[3] = self._clock_read_seq
-                else:
-                    state[5] = False
+                elif state[5] > 0:
+                    state[5] -= 1
 
     def note_timing_margin_asyncio(self, label: str = "asyncio") -> None:
         """Record that step-cost advancement woke an asyncio timer while other tasks were ready."""
@@ -5463,44 +5479,32 @@ class RewindScheduler:
     # Resource Leak Detection & Asyncio Cancel Chaos
     # ------------------------------------------------------------------
 
-    def _snapshot_open_fds(self) -> set[int]:
+    def _internal_open_fds(self) -> set[int]:
         excluded: set[int] = set()
         tracker = getattr(sys.modules.get("multiprocessing.resource_tracker"), "_resource_tracker", None)
         for fd in (getattr(tracker, "_fd", None), getattr(get_active_process_watchdog(), "_stdin_fd", None)):
             if isinstance(fd, int) and fd >= 0:
                 excluded.add(fd)
+        if isinstance(self.snapshot_control_pipe, int) and self.snapshot_control_pipe >= 0:
+            excluded.add(self.snapshot_control_pipe)
         candidates: list[Any] = [
             getattr(self.schedule_writer, "_fp", None),
             getattr(self.event_writer, "_fp", None),
+            getattr(self.event_writer, "_spool_fp", None),
         ]
-        candidates.append(getattr(self.event_writer, "_spool_fp", None))
         for fp in candidates:
             if fp is not None and not getattr(fp, "closed", True):
                 try:
                     excluded.add(fp.fileno())
                 except Exception:
                     pass
-        fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
-        if not os.path.isdir(fd_dir):
+        return excluded
+
+    def _snapshot_open_fds(self) -> set[int]:
+        open_fds = _list_open_fds()
+        if open_fds is None:
             return set()
-        open_fds: set[int] = set()
-        try:
-            names = _orig.orig_listdir(fd_dir)
-        except OSError:
-            return set()
-        for name in names:
-            try:
-                fd = int(name)
-            except ValueError:
-                continue
-            if fd in excluded:
-                continue
-            try:
-                fcntl.fcntl(fd, fcntl.F_GETFD)
-                open_fds.add(fd)
-            except OSError:
-                pass
-        return open_fds
+        return open_fds - self._internal_open_fds()
 
     def register_thread_pool(self, pool: Any, loc: str = "") -> None:
         if not self.check_resource_leaks:
@@ -9455,9 +9459,14 @@ class RewindScheduler:
         """Attach a causal crash slice dict to be included in FailureInfo.metadata."""
         self._crash_slice = crash_slice
 
-    def can_fork_mid_execution(self) -> bool:
-        """Return True if execution is single-OS-threaded and safe for mid-execution os.fork()."""
-        return _stacklet_can_fork_mid_execution(self.stacklet_pool)
+    def can_fork_mid_execution(self, *, allowed_fds: AbstractSet[int] | None = None) -> bool:
+        """Return True if execution is single-OS-threaded, has no user open FDs, and is safe for mid-execution os.fork()."""
+        eff_allowed: set[int] | None = None
+        if allowed_fds is not None:
+            eff_allowed = set(allowed_fds) | self._internal_open_fds()
+        elif self._baseline_fds_captured:
+            eff_allowed = set(self._baseline_fds) | self._internal_open_fds()
+        return _stacklet_can_fork_mid_execution(self.stacklet_pool, allowed_fds=eff_allowed)
 
     def _reseed_after_fork_locked(
         self,

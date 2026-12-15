@@ -36,7 +36,13 @@ from .manifest import (
     capture_static_mutation_snapshot,
     diff_static_mutation_snapshots,
 )
-from .patch import install_patches, install_sota_async_hooks, is_patched, uninstall_sota_async_hooks
+from .patch import (
+    install_patches,
+    install_sota_async_hooks,
+    is_patched,
+    uninstall_patches,
+    uninstall_sota_async_hooks,
+)
 from .prng import TEST_ORDER_SEED_MASK, SplitMix64
 from .protocol import VALID_PREEMPT_ON, VALID_STRATEGIES, normalize_preempt_on
 from .runtime import (
@@ -648,6 +654,18 @@ def _uninstall_always_on_hooks() -> None:
             threading.Lock = _ALWAYS_ON_SAVED.get("threading.Lock", _orig.orig_Lock)  # type: ignore[misc, assignment]
         _ALWAYS_ON_SAVED.clear()
         _ALWAYS_ON_HOOKS_INSTALLED = False
+
+
+def _reapply_always_on_hooks_if_active() -> None:
+    with _ALWAYS_ON_HOOKS_LOCK:
+        if not _ALWAYS_ON_HOOKS_INSTALLED or is_patched():
+            return
+        time.time = _always_on_time
+        time.monotonic = _always_on_monotonic
+        random.random = _always_on_random
+        os.getenv = _always_on_getenv
+        builtins.open = _always_on_open
+        threading.Lock = _AlwaysOnLock  # type: ignore[misc, assignment]
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -1327,6 +1345,15 @@ def _reset_function_fixtures(item: pytest.Item) -> None:
         state.teardown_exact(item.parent)
     else:
         item.teardown()
+    if (
+        isinstance(item, pytest.Function)
+        and isinstance(item.parent, pytest.Class)
+        and not getattr(item, "_ALLOW_MARKERS", True)
+        and hasattr(item.parent.obj, item.originalname)
+    ):
+        # Construct a fresh class instance per seed so self.* state cannot leak across seeds.
+        item.__dict__.pop("_instance", None)
+        item._obj = None
     init_request = getattr(item, "_initrequest", None)
     if init_request:
         init_request()
@@ -1360,20 +1387,27 @@ def pytest_runtest_call(item: pytest.Item) -> Any:
     store_opt = item.config.getoption("--rewind-store")
 
     def _rewind_runtest() -> None:
+        was_patched = is_patched()
         install_patches()
-        base_seed = int(opts["seed"])
-        num_seeds = max(1, int(opts["seeds"]))
-        for offset in range(num_seeds):
-            seed = base_seed + offset
-            if offset:
-                _reset_function_fixtures(item)
-            run = contextvars.copy_context().run
-            if store_opt:
-                run_dir = Path(store_opt) / f"{_sanitize_run_dir_component(item.name)}-seed-{seed}"
-                run(_run_single_seed, item, orig_runtest, run_dir, root_path, opts, seed)
-            else:
-                with tempfile.TemporaryDirectory(prefix="rewindpy-pytest-") as tmp:
-                    run(_run_single_seed, item, orig_runtest, Path(tmp), root_path, opts, seed)
+        try:
+            base_seed = int(opts["seed"])
+            num_seeds = max(1, int(opts["seeds"]))
+            for offset in range(num_seeds):
+                seed = base_seed + offset
+                if offset:
+                    _reset_function_fixtures(item)
+                run = contextvars.copy_context().run
+                if store_opt:
+                    run_key = getattr(item, "nodeid", None) or item.name
+                    run_dir = Path(store_opt) / f"{_sanitize_run_dir_component(run_key)}-seed-{seed}"
+                    run(_run_single_seed, item, orig_runtest, run_dir, root_path, opts, seed)
+                else:
+                    with tempfile.TemporaryDirectory(prefix="rewindpy-pytest-") as tmp:
+                        run(_run_single_seed, item, orig_runtest, Path(tmp), root_path, opts, seed)
+        finally:
+            if not was_patched:
+                uninstall_patches()
+                _reapply_always_on_hooks_if_active()
 
     item.runtest = _rewind_runtest  # type: ignore[method-assign]
     try:

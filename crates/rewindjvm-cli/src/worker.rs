@@ -831,13 +831,20 @@ impl WorkerAdapter for JvmWorker {
     }
 
     /// The exact cold launch (java, agent, jvm args, classpath, env overrides, ambient overrides,
-    /// cwd) with any per-process `@argfile` normalized back to `-cp <classpath>`, plus the warm
-    /// server launch mode/JIT flags when warm pooling is active. The agent-jar and classpath
+    /// cwd, and inherited `JAVA_TOOL_OPTIONS`/`_JAVA_OPTIONS`/`JDK_JAVA_OPTIONS` refs when not
+    /// scrubbed) with any per-process `@argfile` normalized back to `-cp <classpath>`, plus the
+    /// warm server launch mode/JIT flags when warm pooling is active. The agent-jar and classpath
     /// contents are already covered by `inputs_hash`.
     fn launch_fingerprint(&self, req: &RunRequest) -> String {
         let Ok(cmd) = self.build_command_with_argfile(req, Path::new(""), false) else {
             return "jvm-launch:unbuildable".to_string();
         };
+        let (env_opts_fp, env_opts_uncacheable) =
+            rewind_core::runner::jvm_env_options_fingerprint(
+                &cmd.env,
+                cmd.cwd.as_deref(),
+                !req.perturbations.scrub_env,
+            );
         let server_fp = match self.build_server_command_with_argfile(req, Path::new(""), false) {
             Ok(Some(server_cmd)) => format!(
                 "warm:{}",
@@ -849,13 +856,21 @@ impl WorkerAdapter for JvmWorker {
             .into_iter()
             .map(|(k, v)| format!("ambient:{k}={v}"))
             .collect();
-        let mut extra: Vec<&str> = Vec::with_capacity(2 + ambient.len());
+        let mut extra: Vec<&str> = Vec::with_capacity(3 + ambient.len());
         extra.push("jvm");
         extra.push(server_fp.as_str());
+        if !env_opts_fp.is_empty() {
+            extra.push(env_opts_fp.as_str());
+        }
         for entry in &ambient {
             extra.push(entry.as_str());
         }
-        rewind_core::runner::worker_command_fingerprint(&cmd, &extra)
+        let fp = rewind_core::runner::worker_command_fingerprint(&cmd, &extra);
+        if env_opts_uncacheable && !rewind_core::hash::is_uncacheable_inputs_hash(&fp) {
+            format!("{}{fp}", rewind_core::hash::UNCACHEABLE_INPUTS_HASH_PREFIX)
+        } else {
+            fp
+        }
     }
 }
 
@@ -2001,5 +2016,124 @@ mod tests {
         assert!(rewind_core::hash::is_uncacheable_inputs_hash(
             &env_worker.launch_fingerprint(&req)
         ));
+    }
+
+    #[test]
+    fn u_rust_02_u_rust_03_jvm_worker_tracks_bootclasspath_agentpath_and_argfile_agents_in_fingerprint() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"]);
+        for k in ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"] {
+            env::remove_var(k);
+        }
+
+        let dir = crate::agent::tests::TestTempDir::new("worker-u-rust-02-03");
+        let work_dir = dir.path().join("subproject");
+        let agent_jar = dir.path().join("rewind-agent-all.jar");
+        let boot_jar = work_dir.join("boot/extra.jar");
+        let native_lib = work_dir.join("native/agent.so");
+        let argfile_agent = work_dir.join("agents/from-argfile.jar");
+        std::fs::create_dir_all(boot_jar.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(native_lib.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(argfile_agent.parent().unwrap()).unwrap();
+        std::fs::write(&agent_jar, b"PK\x03\x04rewind").unwrap();
+        std::fs::write(&boot_jar, b"PK\x03\x04boot-v1").unwrap();
+        std::fs::write(&native_lib, b"ELF-v1").unwrap();
+        std::fs::write(&argfile_agent, b"PK\x03\x04argagent-v1").unwrap();
+
+        let argfile = work_dir.join("opts.args");
+        std::fs::write(&argfile, "-javaagent:agents/from-argfile.jar=x=1\n").unwrap();
+
+        let mut worker = sample_worker(vec![
+            "-Xbootclasspath/a:boot/extra.jar",
+            "-agentpath:native/agent.so=dbg",
+            "@opts.args",
+        ]);
+        worker.agent_jar = agent_jar;
+        worker.work_dir = work_dir;
+
+        let req = sample_req();
+        let cmd = worker
+            .build_command(&req, dir.path(), &dir.path().join(".worker_config.json"))
+            .unwrap();
+        assert!(cmd
+            .args
+            .contains(&format!("-Xbootclasspath/a:{}", boot_jar.display())));
+        assert!(cmd
+            .args
+            .contains(&format!("-agentpath:{}=dbg", native_lib.display())));
+
+        let fp1 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+
+        std::fs::write(&boot_jar, b"PK\x03\x04boot-v2").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        std::fs::write(&native_lib, b"ELF-v2").unwrap();
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3);
+
+        std::fs::write(&argfile_agent, b"PK\x03\x04argagent-v2").unwrap();
+        let fp4 = worker.launch_fingerprint(&req);
+        assert_ne!(fp3, fp4);
+    }
+
+    #[test]
+    fn u_rust_04_jvm_worker_launch_fingerprint_tracks_inherited_java_tool_options_and_respects_scrub_env() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"]);
+        for k in ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"] {
+            env::remove_var(k);
+        }
+
+        let dir = crate::agent::tests::TestTempDir::new("worker-u-rust-04");
+        let work_dir = dir.path().join("subproject");
+        let agent_jar = dir.path().join("rewind-agent-all.jar");
+        let tool_agent = work_dir.join("agents/tool.jar");
+        let boot_jar = work_dir.join("boot/env.jar");
+        let jdk_args = work_dir.join("jdk_env.args");
+        let nested_agent = work_dir.join("agents/nested.jar");
+        std::fs::create_dir_all(tool_agent.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(boot_jar.parent().unwrap()).unwrap();
+        std::fs::write(&agent_jar, b"PK\x03\x04rewind").unwrap();
+        std::fs::write(&tool_agent, b"PK\x03\x04tool-v1").unwrap();
+        std::fs::write(&boot_jar, b"PK\x03\x04boot-v1").unwrap();
+        std::fs::write(&nested_agent, b"PK\x03\x04nested-v1").unwrap();
+        std::fs::write(&jdk_args, "-javaagent:agents/nested.jar\n").unwrap();
+
+        env::set_var("JAVA_TOOL_OPTIONS", "-javaagent:agents/tool.jar=fast");
+        env::set_var("_JAVA_OPTIONS", "-Xbootclasspath/a:boot/env.jar");
+        env::set_var("JDK_JAVA_OPTIONS", "@jdk_env.args");
+
+        let mut worker = sample_worker(vec![]);
+        worker.agent_jar = agent_jar;
+        worker.work_dir = work_dir;
+
+        let req = sample_req();
+        let fp1 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+
+        std::fs::write(&tool_agent, b"PK\x03\x04tool-v2").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        std::fs::write(&boot_jar, b"PK\x03\x04boot-v2").unwrap();
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3);
+
+        std::fs::write(&nested_agent, b"PK\x03\x04nested-v2").unwrap();
+        let fp4 = worker.launch_fingerprint(&req);
+        assert_ne!(fp3, fp4);
+
+        // Missing referenced agent in inherited JAVA_TOOL_OPTIONS marks launch_fingerprint uncacheable.
+        std::fs::remove_file(&tool_agent).unwrap();
+        let fp_missing = worker.launch_fingerprint(&req);
+        assert!(rewind_core::hash::is_uncacheable_inputs_hash(&fp_missing));
+
+        // When scrub_env is enabled, inherited JAVA_TOOL_OPTIONS/_JAVA_OPTIONS/JDK_JAVA_OPTIONS are stripped.
+        let mut scrub_req = sample_req();
+        scrub_req.perturbations.scrub_env = true;
+        let fp_scrub = worker.launch_fingerprint(&scrub_req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp_scrub));
     }
 }

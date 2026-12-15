@@ -2,10 +2,9 @@ use crate::artifact_diff::{crc32_ieee, inflate_raw, MAX_INFLATE_BYTES};
 use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 const DEFAULT_TARGET_JAVA_RELEASE: u16 = 25;
 const CLASSFILE_MAGIC_BYTES: [u8; 4] = [0xCA, 0xFE, 0xBA, 0xBE];
@@ -36,6 +35,10 @@ pub struct ClasspathScanResult {
     /// `skipped_invalid`; strict callers reject them up front with
     /// [`validate_classpath_entries`].
     pub invalid_classes: Vec<InvalidClassFile>,
+    /// `true` when directory scanning encountered unreadable or cyclic symlinks.
+    pub incomplete: bool,
+    /// Diagnostic notes describing unreadable or cyclic symlinks skipped during directory scan.
+    pub scan_notes: Vec<String>,
 }
 
 /// A class file that was found on the classpath but could not be read as a class.
@@ -645,23 +648,167 @@ struct EntryScanOutput {
     skipped_multi_release: usize,
     skipped_invalid: usize,
     invalid_classes: Vec<InvalidClassFile>,
+    incomplete: bool,
+    scan_notes: Vec<String>,
 }
 
 fn is_valid_classfile_header(bytes: &[u8]) -> bool {
     bytes.len() >= 10 && bytes[0..4] == CLASSFILE_MAGIC_BYTES
 }
 
-fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
-    let mut class_files = Vec::new();
-    for entry in WalkDir::new(dir_path).follow_links(false) {
-        let entry = entry.with_context(|| format!("walking directory '{}'", dir_path.display()))?;
-        let ft = entry.file_type();
-        let is_file = ft.is_file()
-            || (ft.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_file()));
-        if !is_file {
-            continue;
+/// Traverse `dir_path` following symlinked package directories while preventing cycles via
+/// canonical ancestor tracking.
+///
+/// Returns `(sorted (rel_posix, full_path) pairs, scan_notes)`. Fails only when `dir_path`
+/// itself cannot be canonicalized or read; unreadable/broken/cyclic symlinks and unreadable
+/// subdirectories inside the tree are skipped and recorded in `scan_notes`.
+pub(crate) fn collect_directory_files_with_symlinks(
+    dir_path: &Path,
+) -> Result<(Vec<(String, PathBuf)>, Vec<String>)> {
+    fn visit_dir(
+        logical_dir: &Path,
+        rel_prefix: &str,
+        is_root: bool,
+        ancestors: &mut BTreeSet<PathBuf>,
+        files: &mut Vec<(String, PathBuf)>,
+        notes: &mut Vec<String>,
+    ) -> Result<()> {
+        let entries_res = fs::read_dir(logical_dir);
+        let read_dir = match entries_res {
+            Ok(rd) => rd,
+            Err(e) if is_root => {
+                return Err(e).with_context(|| {
+                    format!("walking directory '{}'", logical_dir.display())
+                });
+            }
+            Err(e) => {
+                notes.push(format!(
+                    "unreadable directory '{}': {e}",
+                    logical_dir.display()
+                ));
+                return Ok(());
+            }
+        };
+
+        let mut dir_entries = Vec::new();
+        for item in read_dir {
+            match item {
+                Ok(entry) => dir_entries.push(entry),
+                Err(e) => {
+                    notes.push(format!(
+                        "failed reading directory entry in '{}': {e}",
+                        logical_dir.display()
+                    ));
+                }
+            }
         }
-        let path = entry.path();
+        dir_entries.sort_by_key(|a| a.file_name());
+
+        for entry in dir_entries {
+            let child_path = entry.path();
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) => {
+                    notes.push(format!(
+                        "unreadable entry '{}': {e}",
+                        child_path.display()
+                    ));
+                    continue;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().replace('\\', "/");
+            if name.is_empty() {
+                continue;
+            }
+            let child_rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+
+            if ft.is_file() {
+                files.push((child_rel, child_path));
+            } else if ft.is_dir() {
+                match fs::canonicalize(&child_path) {
+                    Ok(canon) => {
+                        if ancestors.insert(canon.clone()) {
+                            visit_dir(&child_path, &child_rel, false, ancestors, files, notes)?;
+                            ancestors.remove(&canon);
+                        } else {
+                            notes.push(format!(
+                                "cyclic directory '{}' -> '{}' skipped",
+                                child_path.display(),
+                                canon.display()
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        notes.push(format!(
+                            "unreadable directory '{}': {e}",
+                            child_path.display()
+                        ));
+                    }
+                }
+            } else if ft.is_symlink() {
+                match fs::metadata(&child_path) {
+                    Ok(meta) if meta.is_file() => {
+                        files.push((child_rel, child_path));
+                    }
+                    Ok(meta) if meta.is_dir() => match fs::canonicalize(&child_path) {
+                        Ok(canon) => {
+                            if ancestors.insert(canon.clone()) {
+                                visit_dir(
+                                    &child_path,
+                                    &child_rel,
+                                    false,
+                                    ancestors,
+                                    files,
+                                    notes,
+                                )?;
+                                ancestors.remove(&canon);
+                            } else {
+                                notes.push(format!(
+                                    "cyclic symlink directory '{}' -> '{}' skipped",
+                                    child_path.display(),
+                                    canon.display()
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            notes.push(format!(
+                                "unreadable symlink directory '{}': {e}",
+                                child_path.display()
+                            ));
+                        }
+                    },
+                    Ok(_) => {}
+                    Err(e) => {
+                        notes.push(format!(
+                            "unreadable or cyclic symlink '{}': {e}",
+                            child_path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let canon_root = fs::canonicalize(dir_path)
+        .with_context(|| format!("canonicalizing directory '{}'", dir_path.display()))?;
+    let mut ancestors = BTreeSet::new();
+    ancestors.insert(canon_root);
+    let mut files = Vec::new();
+    let mut notes = Vec::new();
+    visit_dir(dir_path, "", true, &mut ancestors, &mut files, &mut notes)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((files, notes))
+}
+
+fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
+    let (all_files, scan_notes) = collect_directory_files_with_symlinks(dir_path)?;
+    let mut class_files = Vec::new();
+    for (rel, path) in all_files {
         if !path
             .extension()
             .and_then(|e| e.to_str())
@@ -669,11 +816,6 @@ fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
         {
             continue;
         }
-        let rel = path
-            .strip_prefix(dir_path)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
         let file_name = rel.rsplit('/').next().unwrap_or(&rel);
         if file_name.eq_ignore_ascii_case("module-info.class")
             || file_name.eq_ignore_ascii_case("package-info.class")
@@ -687,7 +829,7 @@ fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
         if internal_name.is_empty() {
             continue;
         }
-        class_files.push((internal_name, path.to_path_buf()));
+        class_files.push((internal_name, path));
     }
 
     class_files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -729,6 +871,8 @@ fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
         skipped_multi_release: 0,
         skipped_invalid: invalid_classes.len(),
         invalid_classes,
+        incomplete: !scan_notes.is_empty(),
+        scan_notes,
     })
 }
 
@@ -752,6 +896,8 @@ fn scan_loose_class_file(path: &Path) -> Result<EntryScanOutput> {
         skipped_multi_release: 0,
         skipped_invalid: 0,
         invalid_classes: Vec::new(),
+        incomplete: false,
+        scan_notes: Vec::new(),
     };
     match parsed {
         Ok(internal_name) => out.classes.push(LoadedClass {
@@ -782,6 +928,8 @@ fn scan_single_classpath_entry(
             skipped_multi_release: 0,
             skipped_invalid: 1,
             invalid_classes: Vec::new(),
+            incomplete: true,
+            scan_notes: vec![format!("classpath entry '{}' does not exist", path.display())],
         });
     }
 
@@ -804,6 +952,8 @@ fn scan_single_classpath_entry(
             skipped_multi_release: 0,
             skipped_invalid: 1,
             invalid_classes: Vec::new(),
+            incomplete: true,
+            scan_notes: vec![format!("unsupported classpath entry '{}'", path.display())],
         });
     }
 
@@ -824,6 +974,8 @@ fn scan_single_classpath_entry(
                         origin: label.into_owned(),
                         reason: format!("{e:#}"),
                     }],
+                    incomplete: true,
+                    scan_notes: Vec::new(),
                 });
             }
         };
@@ -848,6 +1000,8 @@ fn scan_single_classpath_entry(
         skipped_multi_release,
         skipped_invalid: invalid_classes.len(),
         invalid_classes,
+        incomplete: false,
+        scan_notes: Vec::new(),
     })
 }
 
@@ -871,6 +1025,8 @@ pub fn scan_classpath_with_release(
     let mut skipped_multi_release = 0usize;
     let mut skipped_invalid = 0usize;
     let mut invalid_classes = Vec::new();
+    let mut incomplete = false;
+    let mut scan_notes = Vec::new();
 
     for output in per_entry {
         jar_count += output.jar_count;
@@ -878,6 +1034,8 @@ pub fn scan_classpath_with_release(
         skipped_multi_release += output.skipped_multi_release;
         skipped_invalid += output.skipped_invalid;
         invalid_classes.extend(output.invalid_classes);
+        incomplete |= output.incomplete;
+        scan_notes.extend(output.scan_notes);
         for cls in output.classes {
             if seen.insert(cls.internal_name.clone()) {
                 classes.push(cls);
@@ -904,6 +1062,8 @@ pub fn scan_classpath_with_release(
         skipped_multi_release,
         skipped_invalid,
         invalid_classes,
+        incomplete,
+        scan_notes,
     })
 }
 
@@ -1881,5 +2041,91 @@ mod tests {
             .find(|c| c.internal_name == "com/example/Linked")
             .unwrap();
         assert_eq!(linked.bytes, linked_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn u_stat_02_traverses_symlinked_package_dirs_tracks_diamonds_and_marks_cycles_incomplete() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let classes_dir = dir.path().join("classes");
+        let ext_acme = dir.path().join("external_acme");
+        let shared_leaf = dir.path().join("shared_leaf");
+        fs::create_dir_all(classes_dir.join("com")).unwrap();
+        fs::create_dir_all(ext_acme.join("sub")).unwrap();
+        fs::create_dir_all(&shared_leaf).unwrap();
+
+        let mut pkg_cls = ClassBuilder::new("com/acme/FromPkgLink");
+        pkg_cls.version(65, 0);
+        let bytes_v1 = pkg_cls.build();
+        pkg_cls.add_field(0x0001, "extra", "I");
+        let bytes_v2 = pkg_cls.build();
+
+        let deep_bytes = make_class_bytes("com/acme/sub/Deep", 65);
+        let shared_a_bytes = make_class_bytes("com/a/Shared", 65);
+        let shared_b_bytes = make_class_bytes("com/b/Shared", 65);
+
+        fs::write(ext_acme.join("FromPkgLink.class"), &bytes_v1).unwrap();
+        fs::write(ext_acme.join("sub/Deep.class"), &deep_bytes).unwrap();
+        fs::write(shared_leaf.join("Shared.class"), &shared_a_bytes).unwrap();
+
+        // Symlinked package directory + diamond symlinks pointing to the same canonical target.
+        symlink(&ext_acme, classes_dir.join("com/acme")).unwrap();
+        symlink(&shared_leaf, classes_dir.join("com/a")).unwrap();
+        symlink(&shared_leaf, classes_dir.join("com/b")).unwrap();
+
+        let res1 = scan_classpath(std::slice::from_ref(&classes_dir)).unwrap();
+        assert!(!res1.incomplete, "unexpected notes: {:?}", res1.scan_notes);
+        assert!(res1.scan_notes.is_empty());
+        assert_eq!(
+            res1.classes
+                .iter()
+                .map(|c| c.internal_name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "com/a/Shared",
+                "com/acme/FromPkgLink",
+                "com/acme/sub/Deep",
+                "com/b/Shared",
+            ]
+        );
+        let _ = shared_b_bytes;
+
+        // Mutating class bytes behind symlinked package directory changes classpath_sha256.
+        fs::write(ext_acme.join("FromPkgLink.class"), &bytes_v2).unwrap();
+        let res2 = scan_classpath(std::slice::from_ref(&classes_dir)).unwrap();
+        assert_ne!(res1.classpath_sha256, res2.classpath_sha256);
+
+        // Cyclic symlinked directory marks scan + bytecode audit report incomplete with notes.
+        symlink(&classes_dir, ext_acme.join("cycle_to_root")).unwrap();
+        let res_cycle = scan_classpath(std::slice::from_ref(&classes_dir)).unwrap();
+        assert!(res_cycle.incomplete);
+        assert!(
+            res_cycle.scan_notes.iter().any(|n| n.contains("cyclic")),
+            "expected cyclic note, got {:?}",
+            res_cycle.scan_notes
+        );
+        assert_eq!(res_cycle.classes.len(), 4);
+
+        let audit_rep =
+            super::super::audit_classpath(std::slice::from_ref(&classes_dir), false, None, None)
+                .unwrap();
+        assert!(audit_rep.incomplete);
+        assert!(
+            audit_rep.analysis_notes.iter().any(|n| n.contains("cyclic")),
+            "expected cyclic analysis note, got {:?}",
+            audit_rep.analysis_notes
+        );
+
+        // Dangling symlink (without cycle) also marks scan incomplete.
+        fs::remove_file(ext_acme.join("cycle_to_root")).unwrap();
+        symlink(dir.path().join("missing/Ghost.class"), ext_acme.join("Ghost.class")).unwrap();
+        let res_broken = scan_classpath(std::slice::from_ref(&classes_dir)).unwrap();
+        assert!(res_broken.incomplete);
+        assert!(
+            !res_broken.scan_notes.is_empty(),
+            "expected note for dangling symlink"
+        );
     }
 }

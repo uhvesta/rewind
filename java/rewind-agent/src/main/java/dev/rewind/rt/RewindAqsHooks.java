@@ -79,6 +79,7 @@ public final class RewindAqsHooks {
         sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "release", loc);
         boolean released = ((AbstractQueuedSynchronizer) sync).release(arg);
         if (released) {
+            sched.onAqsRelease(sync);
             wakeWaiters(sched, sync, loc);
         }
         return released;
@@ -124,6 +125,7 @@ public final class RewindAqsHooks {
         String loc = RewindLoc.fileLoc(file, line);
         sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "releaseShared", loc);
         boolean released = ((AbstractQueuedSynchronizer) sync).releaseShared(arg);
+        sched.onAqsRelease(sync);
         if (released) {
             wakeWaiters(sched, sync, loc);
         }
@@ -170,6 +172,7 @@ public final class RewindAqsHooks {
         sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "release", loc);
         boolean released = ((AbstractQueuedLongSynchronizer) sync).release(arg);
         if (released) {
+            sched.onAqsRelease(sync);
             wakeWaiters(sched, sync, loc);
         }
         return released;
@@ -215,6 +218,7 @@ public final class RewindAqsHooks {
         String loc = RewindLoc.fileLoc(file, line);
         sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "releaseShared", loc);
         boolean released = ((AbstractQueuedLongSynchronizer) sync).releaseShared(arg);
+        sched.onAqsRelease(sync);
         if (released) {
             wakeWaiters(sched, sync, loc);
         }
@@ -294,6 +298,7 @@ public final class RewindAqsHooks {
             while (true) {
                 sched.onWeakMemOpAccess(OP_PREFIX, label, op, loc);
                 if (attempt(sync, shared, arg)) {
+                    sched.onAqsAcquire(sync);
                     return true;
                 }
                 long parkNs = -1L;

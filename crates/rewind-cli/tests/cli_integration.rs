@@ -3978,6 +3978,7 @@ fn audit_build_syscalls_offline_trace_flags_undeclared_io_and_passes_when_declar
                 "outputFiles": {
                     "build/classes/App.class": {"size": 24, "mtimeMillis": 200, "sha256": "bbb"},
                     "build/untracked.txt": {"size": 10, "mtimeMillis": 200, "sha256": "ddd"},
+                    "build/tmp/stage.bin": {"size": 10, "mtimeMillis": 200, "sha256": "ee0"},
                     "build/dist/renamed.bin": {"size": 10, "mtimeMillis": 200, "sha256": "eee"},
                     "build/stale/deleted.txt": {"size": 0, "mtimeMillis": 200, "sha256": "fff"}
                 }

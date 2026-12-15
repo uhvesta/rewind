@@ -313,7 +313,11 @@ public class RewindStampedLock extends StampedLock {
         lock.lock();
         try {
             long s = stampState;
-            return ((s & WBIT) == 0L) ? (s & SBITS) : 0L;
+            long stamp = ((s & WBIT) == 0L) ? (s & SBITS) : 0L;
+            if (stamp != 0L) {
+                RewindScheduler.mergeHbClock(writeReleaseHb);
+            }
+            return stamp;
         } finally {
             unlockIfHeld();
         }

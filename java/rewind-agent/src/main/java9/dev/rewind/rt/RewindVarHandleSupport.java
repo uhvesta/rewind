@@ -412,18 +412,24 @@ final class RewindVarHandleSupport {
         }
         if ("toMethodHandle".equals(name) && FOLD_TO_METHOD_HANDLE != null) {
             if (boundReceiver == null) {
-                return MethodHandles.foldArguments(FOLD_TO_METHOD_HANDLE, mh);
+                return RewindHooks.registerWrappedMethodHandle(
+                        MethodHandles.foldArguments(FOLD_TO_METHOD_HANDLE, mh), mh);
             }
-            return MethodHandles.foldArguments(
-                    MethodHandles.insertArguments(FOLD_TO_METHOD_HANDLE, 1, boundReceiver), mh);
+            return RewindHooks.registerWrappedMethodHandle(
+                    MethodHandles.foldArguments(
+                            MethodHandles.insertArguments(FOLD_TO_METHOD_HANDLE, 1, boundReceiver), mh),
+                    mh);
         }
         if (("withInvokeExactBehavior".equals(name) || "withInvokeBehavior".equals(name))
                 && FOLD_DERIVED_VH != null) {
             if (boundReceiver == null) {
-                return MethodHandles.foldArguments(FOLD_DERIVED_VH, mh);
+                return RewindHooks.registerWrappedMethodHandle(
+                        MethodHandles.foldArguments(FOLD_DERIVED_VH, mh), mh);
             }
-            return MethodHandles.filterReturnValue(
-                    mh, MethodHandles.insertArguments(FOLD_DERIVED_VH, 1, boundReceiver));
+            return RewindHooks.registerWrappedMethodHandle(
+                    MethodHandles.filterReturnValue(
+                            mh, MethodHandles.insertArguments(FOLD_DERIVED_VH, 1, boundReceiver)),
+                    mh);
         }
         VarHandle.AccessMode mode = accessModeForMethodName(name);
         if (mode != null) {
@@ -445,12 +451,12 @@ final class RewindVarHandleSupport {
             boolean isStatic = "findStaticVarHandle".equals(name);
             if (boundLookup == null && mh.type().parameterCount() == 4) {
                 MethodHandle post = MethodHandles.insertArguments(FOLD_FIND_FIELD_VH, 5, Boolean.valueOf(isStatic));
-                return MethodHandles.foldArguments(post, mh);
+                return RewindHooks.registerWrappedMethodHandle(MethodHandles.foldArguments(post, mh), mh);
             }
             if (boundLookup != null && mh.type().parameterCount() == 3) {
                 MethodHandle post = MethodHandles.insertArguments(FOLD_FIND_FIELD_VH, 1, boundLookup);
                 post = MethodHandles.insertArguments(post, 4, Boolean.valueOf(isStatic));
-                return MethodHandles.foldArguments(post, mh);
+                return RewindHooks.registerWrappedMethodHandle(MethodHandles.foldArguments(post, mh), mh);
             }
         }
         if ("unreflectVarHandle".equals(name)) {
@@ -462,7 +468,7 @@ final class RewindVarHandleSupport {
                 if (FOLD_UNREFLECT_VH != null) {
                     curr = MethodHandles.foldArguments(FOLD_UNREFLECT_VH, curr);
                 }
-                return curr;
+                return RewindHooks.registerWrappedMethodHandle(curr, mh);
             }
             if (boundLookup != null && mh.type().parameterCount() == 1) {
                 MethodHandle curr = mh;
@@ -473,7 +479,7 @@ final class RewindVarHandleSupport {
                     MethodHandle post = MethodHandles.insertArguments(FOLD_UNREFLECT_VH, 1, boundLookup);
                     curr = MethodHandles.foldArguments(post, curr);
                 }
-                return curr;
+                return RewindHooks.registerWrappedMethodHandle(curr, mh);
             }
         }
         return mh;
@@ -487,18 +493,21 @@ final class RewindVarHandleSupport {
                 && FOLD_VARHANDLE_INVOKER != null && mh.type().parameterCount() == 2) {
             boolean exact = "varHandleExactInvoker".equals(name);
             MethodHandle post = MethodHandles.insertArguments(FOLD_VARHANDLE_INVOKER, 3, Boolean.valueOf(exact));
-            return MethodHandles.foldArguments(post, mh);
+            return RewindHooks.registerWrappedMethodHandle(MethodHandles.foldArguments(post, mh), mh);
         }
         if ("arrayElementVarHandle".equals(name) && FILTER_ARRAY_ELEMENT_VH != null) {
-            return MethodHandles.filterReturnValue(mh, FILTER_ARRAY_ELEMENT_VH);
+            return RewindHooks.registerWrappedMethodHandle(
+                    MethodHandles.filterReturnValue(mh, FILTER_ARRAY_ELEMENT_VH), mh);
         }
         if ("byteArrayViewVarHandle".equals(name)
                 && FOLD_BYTE_ARRAY_VIEW_VH != null && mh.type().parameterCount() == 2) {
-            return MethodHandles.foldArguments(FOLD_BYTE_ARRAY_VIEW_VH, mh);
+            return RewindHooks.registerWrappedMethodHandle(
+                    MethodHandles.foldArguments(FOLD_BYTE_ARRAY_VIEW_VH, mh), mh);
         }
         if ("byteBufferViewVarHandle".equals(name)
                 && FOLD_BYTE_BUFFER_VIEW_VH != null && mh.type().parameterCount() == 2) {
-            return MethodHandles.foldArguments(FOLD_BYTE_BUFFER_VIEW_VH, mh);
+            return RewindHooks.registerWrappedMethodHandle(
+                    MethodHandles.foldArguments(FOLD_BYTE_BUFFER_VIEW_VH, mh), mh);
         }
         return mh;
     }
@@ -511,10 +520,11 @@ final class RewindVarHandleSupport {
                 && FOLD_CB_FIELD_VH != null && mh.type().parameterCount() == 5) {
             boolean isStatic = "staticFieldVarHandle".equals(name);
             MethodHandle post = MethodHandles.insertArguments(FOLD_CB_FIELD_VH, 6, Boolean.valueOf(isStatic));
-            return MethodHandles.foldArguments(post, mh);
+            return RewindHooks.registerWrappedMethodHandle(MethodHandles.foldArguments(post, mh), mh);
         }
         if ("arrayVarHandle".equals(name) && FILTER_ARRAY_ELEMENT_VH != null) {
-            return MethodHandles.filterReturnValue(mh, FILTER_ARRAY_ELEMENT_VH);
+            return RewindHooks.registerWrappedMethodHandle(
+                    MethodHandles.filterReturnValue(mh, FILTER_ARRAY_ELEMENT_VH), mh);
         }
         return mh;
     }

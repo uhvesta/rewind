@@ -263,4 +263,120 @@ class RewindHermeticityAndCleanupWave1Test {
         RewindMergeTaskIoManifestsAction(spoofOnlyManifest, ":nonexistent:task").execute(dummyTask)
         assertFalse(spoofOnlyManifest.exists())
     }
+
+    @Test fun `U-GBN-02 cache-fingerprints records outputFiles outputDirs and dependsOn`() {
+        val producerOut = write("build/gen/generated.txt")
+        val producerDirFile = write("build/genDir/nested.txt")
+        val producerDir = producerDirFile.parentFile
+        val helperOut = write("build/helper/side-effect.txt")
+
+        val producer = project.tasks.register("producer").get().apply {
+            outputs.file(producerOut)
+            outputs.dir(producerDir)
+            doLast {}
+        }
+        val helper = project.tasks.register("helper").get().apply {
+            outputs.file(helperOut)
+            doLast {}
+        }
+        val consumer = project.tasks.register("consumer").get().apply {
+            dependsOn(helper)
+            inputs.files(producer.outputs.files)
+            doLast {}
+        }
+
+        val initialProducer = RewindCacheExplainSupport.captureTaskFingerprint(producer, root, root)
+        val initialConsumer = RewindCacheExplainSupport.captureTaskFingerprint(
+            consumer,
+            root,
+            root,
+            precomputedDependsOn = listOf(helper.path, producer.path, ":rewindAuditInputs")
+        )
+        val updatedProducer = RewindCacheExplainSupport.mergePostExecutionOutputsAndDeps(
+            initialProducer,
+            producer,
+            root,
+            listOf(":rewindDummy")
+        )
+
+        val fingerprintsFile = root.resolve("build/reports/rewind/cache-fingerprints.json")
+        fingerprintsFile.parentFile.mkdirs()
+        fingerprintsFile.writeText(
+            RewindCacheExplainSupport.serializeFingerprintsJson(
+                root,
+                listOf(consumer.path),
+                listOf(updatedProducer, initialConsumer)
+            )
+        )
+
+        val parsed = RewindCacheExplainSupport.readFingerprintsFile(fingerprintsFile).associateBy { it.taskPath }
+        val producerFp = parsed.getValue(producer.path)
+        assertTrue("build/gen/generated.txt" in producerFp.outputFiles, "${producerFp.outputFiles}")
+        assertTrue("build/genDir/nested.txt" in producerFp.outputFiles, "${producerFp.outputFiles}")
+        assertTrue("build/genDir" in producerFp.outputDirs, "${producerFp.outputDirs}")
+
+        val consumerFp = parsed.getValue(consumer.path)
+        assertEquals(listOf(":helper", ":producer"), consumerFp.dependsOn)
+
+        val prodEntry = auditor.collectTaskManifestEntry(
+            producer,
+            producer.state,
+            root,
+            includeTestReports = false
+        )
+        val consEntry = auditor.collectTaskManifestEntry(
+            consumer,
+            consumer.state,
+            root,
+            includeTestReports = false,
+            precomputedDependsOn = listOf(helper.path, producer.path)
+        )
+        val roundtrip = auditor.deserializeTaskManifest(auditor.serializeTaskManifest(listOf(prodEntry, consEntry)))
+            .associateBy { it.taskPath }
+        assertTrue("build/genDir" in roundtrip.getValue(producer.path).outputDirs)
+        assertEquals(listOf(":helper", ":producer"), roundtrip.getValue(consumer.path).dependsOn)
+    }
+
+    @Test fun `U-GBN-03 auditor does not collapse symlink parent traversal to declared input`() {
+        val declared = write("data")
+        val hiddenSub = root.resolve("hidden/sub").apply { mkdirs() }
+        write("hidden/data")
+        val symLink = root.resolve("link").toPath()
+        Files.createSymbolicLink(symLink, hiddenSub.toPath())
+
+        val dangling = root.resolve("dangling").toPath()
+        Files.createSymbolicLink(dangling, root.resolve("nonexistent/sub").toPath())
+
+        val task = project.tasks.register("reader").get().apply {
+            inputs.files(declared)
+            doLast {}
+        }
+
+        val ioDir = temp.resolve("task-io-trav").apply { mkdirs() }
+        ioDir.resolve("reader.json").writeText(
+            RewindJson.write(
+                mapOf(
+                    "taskPath" to task.path,
+                    "readFiles" to listOf(
+                        symLink.resolve("..").resolve("data").toString(),
+                        dangling.resolve("..").resolve("data").toString(),
+                        root.toPath().resolve("deletedLink/../data").toString()
+                    )
+                )
+            )
+        )
+        val ingested = auditor.ingestTaskIoManifests(listOf(ioDir), root)
+        val undeclaredFindings = findings(task, ingested.filesByTask.getValue(task.path))
+        val undeclaredPaths = undeclaredFindings.filter { it.kind == "undeclared_file_input" }.map { it.inputPath }.toSet()
+        val unusedPaths = undeclaredFindings.filter { it.kind == "unused_declared_input" }.map { it.inputPath }
+
+        assertTrue("hidden/data" in undeclaredPaths, "Expected hidden/data in $undeclaredPaths")
+        assertTrue("dangling/../data" in undeclaredPaths, "Expected dangling/../data in $undeclaredPaths")
+        assertTrue("deletedLink/../data" in undeclaredPaths, "Expected deletedLink/../data in $undeclaredPaths")
+        assertEquals(
+            listOf("data"),
+            unusedPaths,
+            "Symlink traversal to hidden/data must not count declared 'data' as read"
+        )
+    }
 }

@@ -247,7 +247,7 @@ public final class RewindJava9Hooks {
             if (mh.isVarargsCollector() && n > 0 && origType.parameterType(n - 1).isArray()) {
                 wrapped = wrapped.asVarargsCollector(origType.parameterType(n - 1));
             }
-            return wrapped;
+            return RewindHooks.registerWrappedMethodHandle(wrapped, mh);
         } catch (Throwable t) {
             return mh;
         }

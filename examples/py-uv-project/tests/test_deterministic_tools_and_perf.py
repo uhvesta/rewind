@@ -1240,7 +1240,7 @@ def test_detect_check_then_act_synchronized_toctou_and_zero_fp(tmp_path: Path) -
         ]
     )
     assert cp_cta.returncode == 0, cp_cta.stdout + cp_cta.stderr
-    cli_events = _read_events(store_dir / "test_cli_toctou-seed-0")
+    cli_events = _read_events(next(store_dir.glob("*test_cli_toctou*-seed-0")))
     assert any(ev["op"] == "diag.check_then_act" for ev in cli_events)
 
 

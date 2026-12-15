@@ -86,7 +86,8 @@ def test_preimport(tmp_path, monkeypatch):
     script = pkg / "smoke.py"
     script.write_text("sentinel = object()")
     fork_server._preimport_target_hints(["hint_example/smoke.py::test_x"], tmp_path)
-    module = sys.modules["hint_example.smoke"]
+    assert "hint_example.smoke" not in sys.modules
+    module = worker._load_module_from_path(script, tmp_path)
     assert worker._load_module_from_path(script, tmp_path) is module
 
 

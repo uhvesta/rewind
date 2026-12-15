@@ -100,14 +100,21 @@ class Wave1APrimitivesAndHooksTest {
     }
 
     @Test void stampedLockEdges() throws Exception {
-        for (String mode : new String[]{"read", "failed", "writeRead", "writeWrite", "optimistic", "validate"}) {
+        for (String mode : new String[]{"read", "failed", "failedOptimistic", "writeRead", "writeWrite", "optimistic", "validate"}) {
             RewindStampedLock lock = new RewindStampedLock();
             boolean reader = mode.equals("read") || mode.equals("failed");
+            boolean expectRace = reader || mode.equals("failedOptimistic");
             checkRace(mode, () -> {
                 if (reader) lock.unlockRead(lock.readLock());
-                else lock.unlockWrite(lock.writeLock());
+                else if (mode.equals("failedOptimistic")) {
+                    lock.unlockWrite(lock.writeLock());
+                    lock.writeLock();
+                } else lock.unlockWrite(lock.writeLock());
             }, () -> {
-                if (mode.equals("optimistic") || mode.equals("validate")) {
+                if (mode.equals("failedOptimistic")) {
+                    assertEquals(0L, lock.tryOptimisticRead());
+                } else if (mode.equals("optimistic") || mode.equals("validate")) {
+                    // Nonzero tryOptimisticRead() acquires writeReleaseHb immediately so reads before validate() have HB (U-JVM-04).
                     long stamp = lock.tryOptimisticRead();
                     assertNotEquals(0L, stamp);
                     if (mode.equals("validate")) assertTrue(lock.validate(stamp));
@@ -116,7 +123,7 @@ class Wave1APrimitivesAndHooksTest {
                     if (mode.equals("failed")) assertEquals(0L, lock.tryWriteLock());
                     lock.unlock(stamp);
                 }
-            }, reader || mode.equals("optimistic"));
+            }, expectRace);
         }
     }
 

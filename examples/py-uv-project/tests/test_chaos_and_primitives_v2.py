@@ -272,7 +272,7 @@ def test_worker_and_pytest_cli_v2_chaos_flags(tmp_path: Path) -> None:
         text=True,
     )
     assert cli_cp.returncode == 0, cli_cp.stdout + cli_cp.stderr
-    cli_events = _read_events(store_dir / "test_smoke-seed-0")
+    cli_events = _read_events(next(store_dir.glob("*test_smoke*-seed-0")))
     assert any(ev["op"] == "chaos.spurious_wakeup" for ev in cli_events)
     assert any(ev["op"] == "chaos.timeout" for ev in cli_events)
 
