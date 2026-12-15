@@ -1,7 +1,6 @@
 package dev.rewind.rt;
 
 import java.util.Collection;
-import java.util.Deque;
 import java.util.Iterator;
 import java.util.Objects;
 import java.util.Spliterator;
@@ -16,13 +15,13 @@ import java.util.function.Predicate;
 /**
  * Cooperative LinkedBlockingQueue subclass backed by RewindReentrantLock and Conditions.
  */
-public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
+public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> implements ElementHb.PurgeableQueue {
     private final int capacity;
     // A2:JMM-11: no HB through the bookkeeping lock; per-element publication lives in HbDeque.
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition notEmpty = lock.newCondition();
     private final Condition notFull = lock.newCondition();
-    private final Deque<E> items = new ElementHb.HbDeque<>();
+    private final ElementHb.HbDeque<E> items = new ElementHb.HbDeque<>();
 
     public RewindLinkedBlockingQueue() {
         this(Integer.MAX_VALUE);
@@ -261,7 +260,7 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
 
     @Override
     public Iterator<E> iterator() {
-        return ElementHb.snapshotIterator(toArray(), this::removeEq);
+        return ElementHb.snapshotNodeIterator(snapshotNodes(), this::removeNode);
     }
 
     @Override
@@ -298,13 +297,22 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
         return ElementHb.toStringFromSnapshot(this, toArray());
     }
 
-    private void removeEq(Object o) {
-        if (o == null) {
+    private Object[] snapshotNodes() {
+        lock.lock();
+        try {
+            return items.snapshotNodes(false);
+        } finally {
+            unlockIfHeld();
+        }
+    }
+
+    private void removeNode(ElementHb.Node<E> node) {
+        if (node == null) {
             return;
         }
         lock.lock();
         try {
-            if (ElementHb.removeFirstIdentity(items, o)) {
+            if (items.removeNode(node)) {
                 notFull.signal();
             }
         } finally {
@@ -322,6 +330,18 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
                 if (items.size() < before) {
                     notFull.signalAll();
                 }
+            }
+        } finally {
+            unlockIfHeld();
+        }
+    }
+
+    @Override
+    public void purgeCancelledFutures() {
+        lock.lock();
+        try {
+            if (items.purgeCancelledFutures()) {
+                notFull.signalAll();
             }
         } finally {
             unlockIfHeld();

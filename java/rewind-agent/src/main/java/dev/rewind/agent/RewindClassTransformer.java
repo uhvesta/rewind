@@ -4117,9 +4117,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             return enclosing.locationBridge(name, desc, currentLine);
                     }
                 }
-                if ("java/lang/Thread".equals(owner) && "sleep".equals(name)
-                        && ("(J)V".equals(desc) || "(JI)V".equals(desc))) {
-                    return enclosing.locationBridge("threadSleep", desc, currentLine);
+                if ("java/lang/Thread".equals(owner)) {
+                    if ("sleep".equals(name) && ("(J)V".equals(desc) || "(JI)V".equals(desc))) {
+                        return enclosing.locationBridge("threadSleep", desc, currentLine);
+                    }
+                    if ("yield".equals(name) && "()V".equals(desc)) {
+                        return enclosing.locationBridge("threadYield", desc, currentLine);
+                    }
                 }
             } else if (tag == Opcodes.H_INVOKEVIRTUAL) {
                 if ("java/lang/Object".equals(owner) && "()V".equals(desc)

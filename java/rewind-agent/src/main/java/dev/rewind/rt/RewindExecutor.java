@@ -19,6 +19,8 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.RunnableFuture;
 import java.util.concurrent.RunnableScheduledFuture;
 import java.util.concurrent.ScheduledFuture;
@@ -109,7 +111,33 @@ public final class RewindExecutor extends AbstractExecutorService {
     }
 
     void setMaxPoolSize(int maxPoolSize) {
-        this.maxPoolSize = Math.max(1, maxPoolSize);
+        lock.lock();
+        try {
+            this.maxPoolSize = Math.max(1, maxPoolSize);
+            if (workers.size() - joinBlockedWorkers > this.maxPoolSize) {
+                notEmpty.signalAll();
+            }
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    boolean prestartWorker(int targetCorePoolSize) {
+        lock.lock();
+        try {
+            registerIfActive();
+            if (shutdown || workers.size() >= targetCorePoolSize) {
+                return false;
+            }
+            spawnWorkerLocked();
+            return true;
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
     }
 
     private void registerIfActive() {
@@ -174,21 +202,37 @@ public final class RewindExecutor extends AbstractExecutorService {
         }
     }
 
+    private void rejectTask(Runnable task) {
+        if (owner != null) {
+            RejectedExecutionHandler handler = owner.getRejectedExecutionHandler();
+            if (handler != null) {
+                handler.rejectedExecution(task, owner);
+                return;
+            }
+        }
+        throw new RejectedExecutionException("Executor is shut down");
+    }
+
     @Override
     public void execute(Runnable command) {
         if (command == null) {
             throw new NullPointerException();
         }
+        boolean rejected = false;
         lock.lock();
         try {
             if (shutdown) {
-                throw new java.util.concurrent.RejectedExecutionException("Executor is shut down");
+                rejected = true;
+            } else {
+                enqueueLocked(command, RewindHooks.nanoTime(), false);
             }
-            enqueueLocked(command, RewindHooks.nanoTime(), false);
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
+        }
+        if (rejected) {
+            rejectTask(command);
         }
     }
 
@@ -1129,16 +1173,21 @@ public final class RewindExecutor extends AbstractExecutorService {
     }
 
     private void enqueueScheduled(RewindScheduledFuture<?> future, long deadlineNs, boolean delayed) {
+        boolean rejected = false;
         lock.lock();
         try {
             if (shutdown) {
-                throw new java.util.concurrent.RejectedExecutionException("Executor is shut down");
+                rejected = true;
+            } else {
+                enqueueLocked(future, deadlineNs, delayed);
             }
-            enqueueLocked(future, deadlineNs, delayed);
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
+        }
+        if (rejected) {
+            rejectTask(future);
         }
     }
 

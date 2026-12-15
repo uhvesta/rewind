@@ -1714,6 +1714,10 @@ public final class RewindScheduler {
     private volatile boolean hasActiveHttpServersFlag = false;
     private volatile int inFlightHttpExchanges = 0;
     private volatile int pendingExternalIoCount = 0;
+    private String deferredExternalIoLoc = "";
+    private String deferredExternalIoOp = "";
+    private boolean deferredExternalIoSyncYield = false;
+    private boolean deferredExternalIoIsHandoff = false;
     private long ioRescueEpoch = 1L;
     private final List<ThreadState> httpBridgeWorkers = new ArrayList<>();
     private final List<Runnable> pendingExternalIoTasks = new ArrayList<>();
@@ -3080,6 +3084,27 @@ public final class RewindScheduler {
             ThreadState activeSt = activeThreadState;
             if (activeSt == null || activeSt.waitingInScheduler) {
                 prevRunnableStack = null;
+                if (activeSt == null && pendingExternalIoCount > 0
+                        && (System.nanoTime() - lastStepWallNs) > thresholdNs) {
+                    Thread stuckThread = null;
+                    schedLock.lock();
+                    try {
+                        if (!finished && !aborted && activeTid == -1 && pendingExternalIoCount > 0) {
+                            for (ThreadState cand : threadsById.values()) {
+                                if (!cand.exited && "external.io".equals(cand.waitingForResource)) {
+                                    stuckThread = cand.javaThread;
+                                    break;
+                                }
+                            }
+                        }
+                    } finally {
+                        schedLock.unlock();
+                    }
+                    if (stuckThread != null) {
+                        handleUnmanagedBlocking(stuckThread, null);
+                        return;
+                    }
+                }
                 continue;
             }
             Thread target = activeJavaThread;
@@ -9665,7 +9690,8 @@ public final class RewindScheduler {
             if (me == null || me.clinitDepth > 0 || finished) return null;
             checkAbortedLocked();
             me.ioCancel = cancelOnAbort;
-            if (activeTid != me.id || (countRunnableLocked() <= 1 && !hasPendingTimerLocked(me))) {
+            boolean noRunnableOrTimer = countRunnableLocked() <= 1 && !hasPendingTimerLocked(me);
+            if (activeTid != me.id || (noRunnableOrTimer && pendingExternalIoCount <= 0)) {
                 return new IoSuspendToken(me, false);
             }
             commitPendingLeaseLocked(activeThreadState);
@@ -9698,6 +9724,18 @@ public final class RewindScheduler {
             wakeupQueue.remove(me.id);
             boolean isHandoff = pendingWakeupHandoff;
             pendingWakeupHandoff = false;
+            if (noRunnableOrTimer) {
+                deferredExternalIoLoc = loc;
+                deferredExternalIoOp = op;
+                deferredExternalIoSyncYield = syncYield;
+                deferredExternalIoIsHandoff = isHandoff;
+                activeTid = -1;
+                activeJavaThread = null;
+                activeThreadState = null;
+                heartbeatSeq++;
+                lastStepWallNs = System.nanoTime();
+                return new IoSuspendToken(me, true);
+            }
             ThreadState chosen = selectAndRecordDecisionLocked(ScheduleCodec.KIND_YIELD, syncYield, isHandoff, loc, "", op);
             activeTid = chosen.id;
             activeJavaThread = chosen.javaThread;
@@ -9731,6 +9769,28 @@ public final class RewindScheduler {
             me.tinyPollCount = 0;
             recordWakeupTargetLocked(me);
             externalIoCond.signalAll();
+            if (activeTid == -1) {
+                activeTid = -2;
+                try {
+                    ThreadState chosen = selectAndRecordDecisionLocked(
+                            ScheduleCodec.KIND_YIELD,
+                            deferredExternalIoSyncYield,
+                            deferredExternalIoIsHandoff,
+                            deferredExternalIoLoc,
+                            "",
+                            deferredExternalIoOp);
+                    activeTid = chosen.id;
+                    activeJavaThread = chosen.javaThread;
+                    activeThreadState = chosen;
+                    heartbeatSeq++;
+                    lastStepWallNs = System.nanoTime();
+                    chosen.turnCond.signal();
+                } finally {
+                    if (activeTid == -2) {
+                        activeTid = -1;
+                    }
+                }
+            }
             if (activeTid == me.id) me.turnCond.signal();
             waitForTurnLocked(me);
         } finally {

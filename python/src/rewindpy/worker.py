@@ -6,6 +6,7 @@ import ast
 import collections
 import contextlib
 import contextvars
+from dataclasses import replace
 import functools
 import importlib.util
 import inspect
@@ -2888,10 +2889,7 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
                 pytest_args.append(arg)
 
         def run_pytest_args() -> None:
-            if not has_path_arg:
-                with _temporary_chdir_root(project_root):
-                    _run_pytest_with_target_plugin(pytest_args, cfg.target)
-            else:
+            with _temporary_chdir_root(project_root):
                 _run_pytest_with_target_plugin(pytest_args, cfg.target)
 
         return run_pytest_args, include_paths
@@ -3577,15 +3575,104 @@ def _validate_protocol_version(cfg: WorkerConfig | None = None) -> None:
         _parse_protocol_version_value(cfg.protocol_version, "protocolVersion")
 
 
-def _peek_run_dir(config_path: str | Path) -> Path:
+def _resolve_worker_base_dir(base_dir: Path | None = None) -> Path:
+    if base_dir is not None:
+        return Path(base_dir).resolve()
+    raw = os.environ.get("REWIND_SERVER_CWD")
+    if raw is not None and raw.strip():
+        return Path(raw.strip()).resolve()
+    return Path(_orig.orig_os_getcwd()).resolve()
+
+
+def resolve_base_path(path: str | Path, base_dir: Path | None = None) -> Path:
+    p = Path(path)
+    if p.is_absolute():
+        return p.resolve()
+    return (_resolve_worker_base_dir(base_dir) / p).resolve()
+
+
+def resolve_snapshot_control_pipe(
+    spec: str | None, base_dir: Path | None = None
+) -> str | None:
+    if spec is None:
+        return None
+    s = str(spec).strip()
+    if not s:
+        return None
+    eff_base = _resolve_worker_base_dir(base_dir)
+    if "=" in s:
+        parts: list[str] = []
+        for part in s.split(","):
+            k, sep, v = part.partition("=")
+            if not sep:
+                parts.append(part)
+                continue
+            val = v.strip()
+            if val and not val.isdigit() and not val.lower().startswith("fd:"):
+                val = str(resolve_base_path(val, eff_base))
+            parts.append(f"{k}={val}")
+        return ",".join(parts)
+    if s.lower().startswith("fd:") or s.isdigit():
+        return s
+    if "," in s:
+        left, right = [p.strip() for p in s.split(",", 1)]
+        if left.isdigit() and right.isdigit():
+            return s
+        resolved_left = str(resolve_base_path(left, eff_base)) if left and not left.isdigit() else left
+        resolved_right = str(resolve_base_path(right, eff_base)) if right and not right.isdigit() else right
+        return f"{resolved_left},{resolved_right}"
+    return str(resolve_base_path(s, eff_base))
+
+
+def resolve_worker_config_paths(
+    cfg: WorkerConfig, base_dir: Path | None = None
+) -> WorkerConfig:
+    """Resolve relative run/config paths on a WorkerConfig against base_dir."""
+    eff_base = _resolve_worker_base_dir(base_dir)
+    return replace(
+        cfg,
+        run_dir=resolve_base_path(cfg.run_dir, eff_base),
+        parent_schedule_path=(
+            resolve_base_path(cfg.parent_schedule_path, eff_base)
+            if cfg.parent_schedule_path is not None
+            else None
+        ),
+        parent_events_path=(
+            resolve_base_path(cfg.parent_events_path, eff_base)
+            if cfg.parent_events_path is not None
+            else None
+        ),
+        project_root=(
+            resolve_base_path(cfg.project_root, eff_base)
+            if cfg.project_root is not None
+            else None
+        ),
+        probe_outcome_path=(
+            resolve_base_path(cfg.probe_outcome_path, eff_base)
+            if cfg.probe_outcome_path is not None
+            else None
+        ),
+        net_replay_path=(
+            resolve_base_path(cfg.net_replay_path, eff_base)
+            if cfg.net_replay_path is not None
+            else None
+        ),
+        snapshot_control_pipe=resolve_snapshot_control_pipe(
+            cfg.snapshot_control_pipe, eff_base
+        ),
+    )
+
+
+def _peek_run_dir(config_path: str | Path, *, base_dir: Path | None = None) -> Path:
     """Best-effort extraction of runDir from a worker config path, falling back to its parent."""
-    path = Path(config_path)
+    eff_base = _resolve_worker_base_dir(base_dir)
+    path = resolve_base_path(config_path, eff_base)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             run_dir = raw.get("runDir")
             if isinstance(run_dir, str) and run_dir.strip():
-                return Path(run_dir)
+                return resolve_base_path(run_dir, eff_base)
     except Exception:
         pass
     return path.parent
@@ -3706,12 +3793,15 @@ def build_session_from_config(
     )
 
 
-def _peek_probe_outcome(config_path: str | Path) -> tuple[Path, int] | None:
+def _peek_probe_outcome(
+    config_path: str | Path, *, base_dir: Path | None = None
+) -> tuple[Path, int] | None:
     """Best-effort extraction of (probeOutcomePath, probeOutcomeSlot) from config JSON or env."""
+    eff_base = _resolve_worker_base_dir(base_dir)
     raw_path: Any = None
     raw_slot: Any = None
     try:
-        raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        raw = json.loads(resolve_base_path(config_path, eff_base).read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             raw_path = raw.get("probeOutcomePath")
             raw_slot = raw.get("probeOutcomeSlot")
@@ -3728,7 +3818,7 @@ def _peek_probe_outcome(config_path: str | Path) -> tuple[Path, int] | None:
         return None
     if po_slot < 0:
         return None
-    return Path(po_str), po_slot
+    return resolve_base_path(po_str, eff_base), po_slot
 
 
 def _invalidate_cfg_probe_outcome(cfg: WorkerConfig) -> None:
@@ -3744,6 +3834,7 @@ def _invalidate_cfg_probe_outcome(cfg: WorkerConfig) -> None:
 
 def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> WorkerResult:
     """Execute a WorkerConfig under RewindSession and return its WorkerResult."""
+    cfg = resolve_worker_config_paths(cfg)
     _invalidate_cfg_probe_outcome(cfg)
     try:
         _validate_protocol_version(cfg)
@@ -3777,55 +3868,57 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
         )
 
     project_root = (cfg.project_root or Path.cwd()).resolve()
-    if str(project_root) not in sys.path:
-        sys.path.insert(0, str(project_root))
+    with _temporary_chdir_root(project_root):
+        if str(project_root) not in sys.path:
+            sys.path.insert(0, str(project_root))
 
-    try:
-        target_fn, include_paths = _build_target_callable(cfg, project_root)
-    except (Exception, SystemExit) as exc:
-        detail = (
-            f"target raised SystemExit({exc.code!r}) during loading"
-            if isinstance(exc, SystemExit)
-            else str(exc)
-        )
-        sys.stderr.write(f"rewindpy.worker: failed to load target {cfg.target!r}: {detail}\n")
-        return _write_harness_error(
-            cfg.run_dir,
-            f"Target load error: {detail}",
-            write_result=write_result,
-            target_reached=False,
-            target_name=cfg.target,
-        )
+        try:
+            target_fn, include_paths = _build_target_callable(cfg, project_root)
+        except (Exception, SystemExit) as exc:
+            detail = (
+                f"target raised SystemExit({exc.code!r}) during loading"
+                if isinstance(exc, SystemExit)
+                else str(exc)
+            )
+            sys.stderr.write(f"rewindpy.worker: failed to load target {cfg.target!r}: {detail}\n")
+            return _write_harness_error(
+                cfg.run_dir,
+                f"Target load error: {detail}",
+                write_result=write_result,
+                target_reached=False,
+                target_name=cfg.target,
+            )
 
-    session = build_session_from_config(
-        cfg,
-        include_paths=include_paths,
-        project_root=project_root,
-    )
-    had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ
-    prev_order_env = os.environ.get("REWIND_TEST_ORDER_SEED")
-    if cfg.test_order_seed is not None:
-        os.environ["REWIND_TEST_ORDER_SEED"] = str(cfg.test_order_seed)
-    try:
-        return session.run(target_fn, write_result=write_result)
-    except HarnessConfigError as exc:
-        sys.stderr.write(f"rewindpy.worker: {exc}\n")
-        return _write_harness_error(
-            cfg.run_dir,
-            str(exc),
-            write_result=write_result,
-            target_reached=False,
-            target_name=cfg.target,
+        session = build_session_from_config(
+            cfg,
+            include_paths=include_paths,
+            project_root=project_root,
         )
-    finally:
+        had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ
+        prev_order_env = os.environ.get("REWIND_TEST_ORDER_SEED")
         if cfg.test_order_seed is not None:
-            if had_order_env and prev_order_env is not None:
-                os.environ["REWIND_TEST_ORDER_SEED"] = prev_order_env
-            else:
-                os.environ.pop("REWIND_TEST_ORDER_SEED", None)
+            os.environ["REWIND_TEST_ORDER_SEED"] = str(cfg.test_order_seed)
+        try:
+            return session.run(target_fn, write_result=write_result)
+        except HarnessConfigError as exc:
+            sys.stderr.write(f"rewindpy.worker: {exc}\n")
+            return _write_harness_error(
+                cfg.run_dir,
+                str(exc),
+                write_result=write_result,
+                target_reached=False,
+                target_name=cfg.target,
+            )
+        finally:
+            if cfg.test_order_seed is not None:
+                if had_order_env and prev_order_env is not None:
+                    os.environ["REWIND_TEST_ORDER_SEED"] = prev_order_env
+                else:
+                    os.environ.pop("REWIND_TEST_ORDER_SEED", None)
 
 
 def main(argv: list[str] | None = None) -> int:
+    base_dir = _resolve_worker_base_dir()
     config_path = os.environ.get("REWIND_CONFIG")
     if not config_path and argv:
         config_path = argv[0]
@@ -3833,17 +3926,20 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write("rewindpy.worker: REWIND_CONFIG environment variable is required\n")
         return 1
 
+    resolved_config_path = resolve_base_path(config_path, base_dir)
     try:
         _validate_protocol_version()
-        cfg = read_worker_config(config_path)
+        cfg = resolve_worker_config_paths(
+            read_worker_config(resolved_config_path), base_dir
+        )
     except Exception as exc:
-        po_info = _peek_probe_outcome(config_path)
+        po_info = _peek_probe_outcome(resolved_config_path, base_dir=base_dir)
         if po_info is not None:
             try:
                 invalidate_probe_outcome(po_info[0], slot_index=po_info[1])
             except Exception:
                 pass
-        run_dir = _peek_run_dir(config_path)
+        run_dir = _peek_run_dir(resolved_config_path, base_dir=base_dir)
         _write_harness_error(run_dir, str(exc), write_result=True)
         sys.stderr.write(f"rewindpy.worker: {exc}\n")
         return 1

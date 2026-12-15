@@ -12,7 +12,11 @@ use rewind_core::artifact_diff::{
     diff_artifacts_with_writers, ArtifactDiffKind, ArtifactDiffReport, ArtifactEntryDiff,
     DiffCategory, EntryDiffKind,
 };
-use rewind_core::bisect::{bisect_test_order, BisectConfig, BisectOutcome, BisectReport};
+use rewind_core::bisect::{
+    bisect_test_order_with_victim_outcomes, test_id_matches, BisectConfig, BisectOutcome,
+    BisectReport, VictimBisectOutcome,
+};
+use rewind_core::repro::test_id_matches_victim;
 use rewind_core::runner::{execute_single_run, RunMode, RunRequest};
 use rewind_core::schema::{
     classify_outcome, OutcomeClass, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
@@ -153,6 +157,48 @@ pub struct BisectOrderExecution {
     pub store_dir: PathBuf,
 }
 
+fn extract_victim_attribution_from_store(
+    store: &RunStore,
+    run_id: &str,
+    explicit_victim: Option<&str>,
+) -> (Option<bool>, Vec<String>) {
+    let run_dir = store.root().join(run_id);
+    let Ok((events, _)) = store.read_run_events(&run_dir) else {
+        return (None, Vec::new());
+    };
+    let mut passed_tests: Vec<String> = Vec::new();
+    let mut failed_tests: Vec<String> = Vec::new();
+    for ev in events {
+        if ev.op == "ASSERTION_ENTRY" && !ev.res.is_empty() {
+            if ev.detail.trim().is_empty() {
+                if !failed_tests.contains(&ev.res) && !passed_tests.contains(&ev.res) {
+                    passed_tests.push(ev.res);
+                }
+            } else {
+                passed_tests.retain(|p| p != &ev.res);
+                if !failed_tests.contains(&ev.res) {
+                    failed_tests.push(ev.res);
+                }
+            }
+        }
+    }
+    let victim_failed = explicit_victim.and_then(|victim| {
+        if failed_tests
+            .iter()
+            .any(|t| test_id_matches(t, victim) || test_id_matches_victim(t, victim))
+        {
+            Some(true)
+        } else if passed_tests.iter().any(|t| test_id_matches(t, victim)) {
+            Some(false)
+        } else if !failed_tests.is_empty() {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    (victim_failed, failed_tests)
+}
+
 /// Execute test-order bisection using `backend` and `RunStore`, retaining only
 /// `minimal_failing_run_id` and cleaning up ephemeral intermediate/passing runs.
 pub fn execute_bisect_order_with_backend(
@@ -187,7 +233,7 @@ pub fn execute_bisect_order_with_backend(
     };
 
     let mut created_run_ids: Vec<String> = Vec::new();
-    let report = bisect_test_order(&args.tests, &bisect_cfg, |seq| {
+    let report = bisect_test_order_with_victim_outcomes(&args.tests, &bisect_cfg, |seq| {
         let check_args = CheckArgs {
             seeds: 1,
             seed: args.seed,
@@ -279,11 +325,17 @@ pub fn execute_bisect_order_with_backend(
         created_run_ids.push(rec.run_id.clone());
 
         let outcome_class = classify_outcome(&rec);
-        Ok(BisectOutcome {
-            passed: outcome_class == OutcomeClass::TargetPass,
-            outcome_class: Some(outcome_class),
-            run_id: Some(rec.run_id),
-            failure_message: rec.failure.map(|f| f.message),
+        let (victim_failed, failed_tests) =
+            extract_victim_attribution_from_store(&store, &rec.run_id, args.victim.as_deref());
+        Ok(VictimBisectOutcome {
+            outcome: BisectOutcome {
+                passed: outcome_class == OutcomeClass::TargetPass,
+                outcome_class: Some(outcome_class),
+                run_id: Some(rec.run_id),
+                failure_message: rec.failure.map(|f| f.message),
+            },
+            victim_failed,
+            failed_tests,
         })
     })?;
 
@@ -1199,5 +1251,221 @@ mod tests {
             assert!(verbose.contains(name), "missing {name} in:\n{verbose}");
         }
         assert_eq!(verbose.matches("-noextraheaders: true").count(), 1, "{verbose}");
+    }
+
+    struct MockBystanderBackend {
+        work_dir: PathBuf,
+        emit_assertion_entries: bool,
+        has_real_polluter: bool,
+    }
+
+    impl WorkerAdapter for MockBystanderBackend {
+        fn build_command(
+            &self,
+            req: &RunRequest,
+            run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let tests: Vec<&str> = req.target.split_whitespace().collect();
+            let brittle_failed = tests.iter().any(|&t| t == "test_brittle");
+            let p_idx = tests.iter().position(|&t| t == "test_polluter");
+            let v_idx = tests.iter().position(|&t| t == "test_victim");
+            let victim_failed =
+                self.has_real_polluter && matches!((p_idx, v_idx), (Some(p), Some(v)) if p < v);
+            let passed = !brittle_failed && !victim_failed;
+
+            let mut events = vec![CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".to_string(),
+                kind: EventKind::RunStart,
+                op: "start".to_string(),
+                loc: String::new(),
+                res: String::new(),
+                detail: req.target.clone(),
+            }];
+            if self.emit_assertion_entries {
+                for (i, t) in tests.iter().enumerate() {
+                    let detail = if (*t == "test_brittle" && brittle_failed)
+                        || (*t == "test_victim" && victim_failed)
+                    {
+                        "AssertionError".to_string()
+                    } else {
+                        String::new()
+                    };
+                    events.push(CanonicalEvent {
+                        step: (i + 1) as u64,
+                        t: ((i + 1) * 10) as u64,
+                        tid: "T0".to_string(),
+                        kind: EventKind::Step,
+                        op: "ASSERTION_ENTRY".to_string(),
+                        loc: String::new(),
+                        res: (*t).to_string(),
+                        detail,
+                    });
+                }
+            }
+            let events_text = serialize_events(&events)?;
+            fs::write(run_dir.join("events.jsonl"), &events_text)?;
+            let hash = compute_event_hash(&events_text);
+            let result = WorkerResult {
+                status: if passed {
+                    RunStatus::Pass
+                } else {
+                    RunStatus::Fail
+                },
+                exit_code: if passed { 0 } else { 1 },
+                steps: events.len() as u64,
+                virtual_time_ns: 10,
+                event_count: Some(events.len() as u64),
+                event_hash: Some(hash),
+                failure: (!passed).then(|| FailureInfo {
+                    kind: "assertion_error".to_string(),
+                    message: "AssertionError: generic failure".to_string(),
+                    step: Some(1),
+                    thread: Some("T0".to_string()),
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                }),
+                first_concurrent_step: None,
+                last_concurrent_step: None,
+                had_unmanaged: false,
+                had_external_io: false,
+                replayable: Some(true),
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached: None,
+                target_name: None,
+                target_entry: None,
+                assertion_entry: None,
+                causal_boundary_reached: None,
+                valid_completion: None,
+                first_blocker: None,
+                fault_telemetry: None,
+                instrumentation_gaps: None,
+            };
+            fs::write(
+                run_dir.join(".worker_result.json"),
+                serde_json::to_string(&result)?,
+            )?;
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exit 0".to_string()],
+                env: Vec::new(),
+                cwd: Some(self.work_dir.clone()),
+            })
+        }
+    }
+
+    impl CliBackend for MockBystanderBackend {
+        fn tool_name(&self) -> &'static str {
+            "mock_bystander"
+        }
+
+        fn resolve_for_check(
+            &self,
+            args: &CheckArgs,
+            _timeout_virtual_ns: u64,
+        ) -> Result<ResolvedRunContext> {
+            let target = args.target.join(" ");
+            Ok(ResolvedRunContext {
+                runtime: RuntimeKind::Python,
+                runtime_version: "3.12.0".to_string(),
+                target: target.clone(),
+                target_kind: "pytest".to_string(),
+                preempt_on: "line".to_string(),
+                inputs_hash: format!("sha256:{}", target.len()),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                perturbations: args.perturbations.to_config(),
+                adapter: Box::new(MockBystanderBackend {
+                    work_dir: self.work_dir.clone(),
+                    emit_assertion_entries: self.emit_assertion_entries,
+                    has_real_polluter: self.has_real_polluter,
+                }),
+            })
+        }
+
+        fn resolve_for_existing(
+            &self,
+            _record: &RunRecord,
+        ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn ab_rust_05_bisect_order_driver_uses_assertion_entry_attribution_and_prefix_check() {
+        let dir = tempdir().unwrap();
+        let store_path = dir.path().join("runs");
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let make_args = |tests: Vec<&str>| BisectOrderArgs {
+            runtime: RuntimeChoice::Python,
+            victim: Some("test_victim".to_string()),
+            test_order_seed: None,
+            max_runs: 50,
+            seed: 0,
+            strategy: CliStrategy::Pct,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual: "30s".to_string(),
+            granularity: CliGranularity::Full,
+            debug: false,
+            store: Some(store_path.clone()),
+            json: false,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            perturbations: CommonPerturbationArgs::default(),
+            jvm: JvmCliExtra::default(),
+            python: PythonCliExtra::default(),
+            tests: tests.into_iter().map(String::from).collect(),
+        };
+
+        // 1. With ASSERTION_ENTRY per-test attribution, failing bystander yields `all_passed` (no false found_pair).
+        let exec_attr_bystander = execute_bisect_order_with_backend(
+            &make_args(vec!["test_brittle", "test_victim"]),
+            &MockBystanderBackend {
+                work_dir: work_dir.clone(),
+                emit_assertion_entries: true,
+                has_real_polluter: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(exec_attr_bystander.report.status, "all_passed");
+        assert_eq!(exec_attr_bystander.report.polluter, None);
+
+        // 2. With ASSERTION_ENTRY attribution and real polluter after failing bystander, finds `test_polluter`.
+        let exec_attr_real = execute_bisect_order_with_backend(
+            &make_args(vec!["test_brittle", "test_polluter", "test_victim"]),
+            &MockBystanderBackend {
+                work_dir: work_dir.clone(),
+                emit_assertion_entries: true,
+                has_real_polluter: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(exec_attr_real.report.status, "found_pair");
+        assert_eq!(
+            exec_attr_real.report.polluter.as_deref(),
+            Some("test_polluter")
+        );
+
+        // 3. Without ASSERTION_ENTRY attribution and generic failure message, failing bystander prefix yields `inconclusive`.
+        let exec_unattr = execute_bisect_order_with_backend(
+            &make_args(vec!["test_brittle", "test_victim"]),
+            &MockBystanderBackend {
+                work_dir,
+                emit_assertion_entries: false,
+                has_real_polluter: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(exec_unattr.report.status, "inconclusive");
+        assert_eq!(exec_unattr.report.polluter, None);
     }
 }

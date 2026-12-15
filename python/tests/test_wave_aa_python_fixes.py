@@ -225,46 +225,39 @@ def test_aa_py_01_as_completed_bytearray_memoryview_adversarial_and_cross_proc(
             await asyncio.sleep(0)
             return buf.tobytes()
 
+        def _pick_out_of_order_coros(pool: list[Any]) -> tuple[Any, ...]:
+            for i in range(len(pool)):
+                for j in range(i + 1, len(pool)):
+                    cand = (pool[i], pool[j])
+                    if _orig.orig_builtins_list(_orig.orig_builtins_set(cand)) == [
+                        pool[j],
+                        pool[i],
+                    ]:
+                        return cand
+            for size in range(3, len(pool) + 1):
+                cand_n = tuple(pool[:size])
+                if _orig.orig_builtins_list(_orig.orig_builtins_set(cand_n)) != list(cand_n):
+                    return cand_n
+            raise AssertionError("Could not find out-of-order coroutine set")
+
         async def _main() -> None:
             ba_pool = [_worker_ba(bytearray(f"ba-{i:02d}".encode())) for i in range(16)]
-            adv_ba = next(
-                (
-                    (ba_pool[i], ba_pool[j])
-                    for i in range(len(ba_pool))
-                    for j in range(i + 1, len(ba_pool))
-                    if _orig.orig_builtins_list(
-                        _orig.orig_builtins_set((ba_pool[i], ba_pool[j]))
-                    )
-                    == [ba_pool[j], ba_pool[i]]
-                ),
-                None,
-            )
-            assert adv_ba is not None
+            adv_ba = _pick_out_of_order_coros(ba_pool)
             for c in ba_pool:
                 if c not in adv_ba:
                     c.close()
-            raw_ba_set = _orig.orig_builtins_set((adv_ba[1], adv_ba[0]))
+            raw_ba_set = _orig.orig_builtins_set(adv_ba)
+            assert _orig.orig_builtins_list(raw_ba_set) != list(adv_ba)
             ba_got = [await fut for fut in asyncio.as_completed(raw_ba_set)]
             assert ba_got == sorted(ba_got)
 
             mv_pool = [_worker_mv(memoryview(f"mv-{i:02d}".encode())) for i in range(16)]
-            adv_mv = next(
-                (
-                    (mv_pool[i], mv_pool[j])
-                    for i in range(len(mv_pool))
-                    for j in range(i + 1, len(mv_pool))
-                    if _orig.orig_builtins_list(
-                        _orig.orig_builtins_set((mv_pool[i], mv_pool[j]))
-                    )
-                    == [mv_pool[j], mv_pool[i]]
-                ),
-                None,
-            )
-            assert adv_mv is not None
+            adv_mv = _pick_out_of_order_coros(mv_pool)
             for c in mv_pool:
                 if c not in adv_mv:
                     c.close()
-            raw_mv_set = _orig.orig_builtins_set((adv_mv[1], adv_mv[0]))
+            raw_mv_set = _orig.orig_builtins_set(adv_mv)
+            assert _orig.orig_builtins_list(raw_mv_set) != list(adv_mv)
             mv_got = [await fut async for fut in asyncio.as_completed(raw_mv_set)]
             assert mv_got == sorted(mv_got)
 

@@ -705,6 +705,91 @@ static void test_symlink_resolution_and_dedup_on_repoint(const char *tmp_dir) {
     CHECK(rmdir(other_dir) == 0);
 }
 
+static void test_lstat_trailing_slash_follows_directory_symlink(const char *tmp_dir) {
+    /* AB-GBN-05: trailing '/' in lstat() follows directory symlinks (e.g. /tmp/ -> /private/tmp). */
+    reset_trace_state_for_test();
+    char trace_base[4096];
+    int n = snprintf(trace_base, sizeof(trace_base), "%s/lstat_slash.rwtr", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(trace_base));
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    char target_dir[4608];
+    char dir_link[4608];
+    char dir_link_slash[4608];
+    char dir_link_multi_slash[4608];
+    CHECK(snprintf(target_dir, sizeof(target_dir), "%s/ab05_target_dir", tmp_dir) > 0);
+    CHECK(snprintf(dir_link, sizeof(dir_link), "%s/ab05_dir_link", tmp_dir) > 0);
+    CHECK(snprintf(dir_link_slash, sizeof(dir_link_slash), "%s/ab05_dir_link/", tmp_dir) > 0);
+    CHECK(snprintf(dir_link_multi_slash, sizeof(dir_link_multi_slash), "%s/ab05_dir_link///", tmp_dir) > 0);
+    CHECK(mkdir(target_dir, 0755) == 0);
+    CHECK(symlink(target_dir, dir_link) == 0);
+
+    char canon_tmp[4096];
+    char canon_target[4096];
+    char canon_link_nofol[4608];
+    CHECK(realpath(tmp_dir, canon_tmp) != NULL);
+    CHECK(realpath(target_dir, canon_target) != NULL);
+    CHECK(snprintf(canon_link_nofol, sizeof(canon_link_nofol), "%s/ab05_dir_link", canon_tmp) > 0);
+
+    CHECK(rewind_trace_sink_ready());
+
+    struct stat st;
+    CHECK(TEST_LSTAT(dir_link, &st) == 0);
+    CHECK(S_ISLNK(st.st_mode));
+
+    CHECK(TEST_LSTAT(dir_link_slash, &st) == 0);
+    CHECK(S_ISDIR(st.st_mode));
+
+    CHECK(TEST_LSTAT(dir_link_multi_slash, &st) == 0);
+    CHECK(S_ISDIR(st.st_mode));
+
+    /* Also exercise relative lstat with and without trailing '/'. */
+    char orig_cwd[4096];
+    CHECK(getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
+    CHECK(chdir(tmp_dir) == 0);
+    CHECK(TEST_LSTAT("ab05_dir_link", &st) == 0);
+    CHECK(S_ISLNK(st.st_mode));
+    CHECK(TEST_LSTAT("ab05_dir_link/", &st) == 0);
+    CHECK(S_ISDIR(st.st_mode));
+    CHECK(chdir(orig_cwd) == 0);
+
+    /* Also verify /tmp/ vs /tmp when /tmp is a symlink (e.g. /tmp -> private/tmp on macOS). */
+    struct stat tmp_link_st;
+    char canon_system_tmp[4096];
+    if (lstat("/tmp", &tmp_link_st) == 0 && S_ISLNK(tmp_link_st.st_mode) &&
+        realpath("/tmp", canon_system_tmp) != NULL) {
+        CHECK(TEST_LSTAT("/tmp", &st) == 0);
+        CHECK(TEST_LSTAT("/tmp/", &st) == 0);
+        CHECK(trace_file_count_pair(
+            g_trace_file_path, REWIND_TRACE_OP_STAT, "/tmp", "/tmp") == 1u);
+        CHECK(trace_file_count_pair(
+            g_trace_file_path, REWIND_TRACE_OP_STAT, "/tmp/", canon_system_tmp) == 1u);
+    }
+
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, dir_link, canon_link_nofol) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, dir_link_slash, canon_target) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, dir_link_multi_slash, canon_target) == 1u);
+
+    char rel_slash_req[4608];
+    CHECK(snprintf(rel_slash_req, sizeof(rel_slash_req), "%s/ab05_dir_link/", canon_tmp) > 0);
+    size_t rel_canon = trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, rel_slash_req, canon_target);
+    size_t rel_raw = trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, dir_link_slash, canon_target);
+    /* Dedup may coalesce if dir_link_slash == rel_slash_req, or record distinct requested strings. */
+    CHECK(rel_canon + rel_raw >= 1u);
+
+    int sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    CHECK(TEST_CLOSE(sink_fd) == 0);
+    CHECK(unlink(g_trace_file_path) == 0);
+    CHECK(unlink(dir_link) == 0);
+    CHECK(rmdir(target_dir) == 0);
+}
+
 static void test_relative_trace_dest_across_fork_and_chdir(const char *tmp_dir) {
     /* X-GBN-06: relative REWIND_TRACE_FILE must be absolutized/cached so forked
      * children that chdir() still write into the original trace destination. */
@@ -906,6 +991,7 @@ int main(void) {
     test_ambiguous_close_failure_does_not_adopt_reused_fd(tmp_dir);
     test_shm_acquire_slots_exact_full_ring();
     test_symlink_resolution_and_dedup_on_repoint(tmp_dir);
+    test_lstat_trailing_slash_follows_directory_symlink(tmp_dir);
     test_relative_trace_dest_across_fork_and_chdir(tmp_dir);
 
     rmdir(tmp_dir);

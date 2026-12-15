@@ -1798,7 +1798,7 @@ fn dispatch_triage(args: &TriageArgs) -> anyhow::Result<i32> {
     };
     use rewind_core::store::{resolve_store_dir, resolve_store_for_run, RunStore};
     use rewind_core::triage::{
-        classify_triage_observations, run_triage, TriageObservations, TriageRequest,
+        classify_triage_observations, run_triage, TriageObservations,
     };
     use rewindjvm_cli::JvmBackend;
     use rewindpy_cli::PythonBackend;
@@ -1899,15 +1899,7 @@ fn dispatch_triage(args: &TriageArgs) -> anyhow::Result<i32> {
         if args.seed != 0 {
             base_req.seed = args.seed;
         }
-        let req = TriageRequest {
-            base_req,
-            suite_target: args.suite.clone(),
-            suite_tests: Vec::new(),
-            order_seeds: args.order_seeds,
-            extra_log_path: args.log.clone(),
-            existing_run_id: Some(rec.run_id),
-            project_dir: cwd,
-        };
+        let req = triage_cmd::build_triage_request(base_req, args, Some(rec.run_id), cwd);
         (run_triage(&store, adapter.as_ref(), &req)?, runtime)
     } else if let Some(log_path) = args
         .log
@@ -2052,20 +2044,7 @@ fn dispatch_triage(args: &TriageArgs) -> anyhow::Result<i32> {
             .into_iter()
             .map(|r| r.run_id)
             .collect();
-        let suite_tests = if args.target.len() > 1 && args.suite.is_none() {
-            args.target.clone()
-        } else {
-            Vec::new()
-        };
-        let req = TriageRequest {
-            base_req,
-            suite_target: args.suite.clone(),
-            suite_tests,
-            order_seeds: args.order_seeds,
-            extra_log_path: args.log.clone(),
-            existing_run_id: None,
-            project_dir: cwd,
-        };
+        let req = triage_cmd::build_triage_request(base_req, args, None, cwd);
         let report = run_triage(&store, ctx.adapter.as_ref(), &req)?;
         let new_runs: Vec<rewind_core::schema::RunRecord> = store
             .list_runs(None, None, usize::MAX)
@@ -3522,5 +3501,28 @@ CounterTest > counterTimeout() FAILED
         let val: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(val["error"]["kind"], "usage_error");
         assert!(val["next"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ab_rust_06_triage_cli_parses_and_forwards_order_seeds_zero_one_and_five() {
+        for (raw, expected) in [("0", 0u64), ("1", 1u64), ("5", 5u64)] {
+            let parsed = parse_cli_from([
+                "rewind",
+                "triage",
+                "--order-seeds",
+                raw,
+                "--",
+                "tests/test_suite.py",
+            ])
+            .unwrap();
+            match parsed.command {
+                RewindCommand::Triage(t) => {
+                    assert!(t.command.is_none());
+                    assert_eq!(t.triage.order_seeds, expected);
+                    assert_eq!(t.triage.target, vec!["tests/test_suite.py"]);
+                }
+                _ => panic!("expected triage command"),
+            }
+        }
     }
 }

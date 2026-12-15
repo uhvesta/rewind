@@ -24,7 +24,13 @@ PY_HAD_TOML=false
 PY_HAD_MARKER=false
 ENV_TMP=""
 BIN_TMP=""
+STAGED_REWIND_TMP=""
+STAGED_REWINDJVM_TMP=""
+STAGED_REWINDPY_TMP=""
 CARGO_JSON_TMP=""
+JAR_RESOLVE_INIT=""
+JAR_OUTPUTS_FILE=""
+EMBED_VERIFY_DIR=""
 WARNINGS=0
 
 for arg in "$@"; do
@@ -163,8 +169,21 @@ cleanup() {
   if [[ -n "$BIN_TMP" && -f "$BIN_TMP" ]]; then
     rm -f "$BIN_TMP"
   fi
+  local staged_tmp
+  for staged_tmp in "$STAGED_REWIND_TMP" "$STAGED_REWINDJVM_TMP" "$STAGED_REWINDPY_TMP"; do
+    [[ -n "$staged_tmp" && -f "$staged_tmp" ]] && rm -f "$staged_tmp"
+  done
   if [[ -n "$CARGO_JSON_TMP" && -f "$CARGO_JSON_TMP" ]]; then
     rm -f "$CARGO_JSON_TMP"
+  fi
+  if [[ -n "$JAR_RESOLVE_INIT" && -f "$JAR_RESOLVE_INIT" ]]; then
+    rm -f "$JAR_RESOLVE_INIT"
+  fi
+  if [[ -n "$JAR_OUTPUTS_FILE" && -f "$JAR_OUTPUTS_FILE" ]]; then
+    rm -f "$JAR_OUTPUTS_FILE"
+  fi
+  if [[ -n "$EMBED_VERIFY_DIR" && ! -L "$EMBED_VERIFY_DIR" && -d "$EMBED_VERIFY_DIR" ]]; then
+    rm -rf "$EMBED_VERIFY_DIR"
   fi
   if [[ -n "$ENV_TMP" && -f "$ENV_TMP" ]]; then
     rm -f "$ENV_TMP"
@@ -445,21 +464,61 @@ verify_rewind_home_layout
 verify_bin_destinations
 
 # 1. JVM jars first: the Rust build scripts (crates/rewind-cli/build.rs,
-#    crates/rewindjvm-cli/build.rs) embed whatever jars exist at cargo build time
-#    unless REWIND_SKIP_JVM_EMBED=1 is set (used for Python-only installs).
-AGENT_JAR="$SRC_DIR/java/rewind-agent/build/libs/rewind-agent-all.jar"
-GRADLE_PLUGIN_JAR="$SRC_DIR/java/rewind-gradle-plugin/build/libs/rewind-gradle-plugin-0.1.0.jar"
-DIAGNOSE_PLUGIN_JAR="$SRC_DIR/java/rewind-diagnose-plugin/build/libs/rewind-diagnose-plugin-0.1.0.jar"
+#    crates/rewindjvm-cli/build.rs) embed whatever jars are exported via
+#    REWIND_EMBED_*_JAR (or exist in workspace) at cargo build time unless
+#    REWIND_SKIP_JVM_EMBED=1 is set (used for Python-only installs).
+AGENT_JAR=""
+GRADLE_PLUGIN_JAR=""
+DIAGNOSE_PLUGIN_JAR=""
 HAVE_JAVA=false
 if command -v java >/dev/null 2>&1 && command -v javac >/dev/null 2>&1 \
    && java -version >/dev/null 2>&1 && javac -version >/dev/null 2>&1; then
   HAVE_JAVA=true
+  INSTALL_TMP_BASE="${TMPDIR:-/tmp}"
+  INSTALL_TMP_BASE="${INSTALL_TMP_BASE%/}"
+  [[ -z "$INSTALL_TMP_BASE" ]] && INSTALL_TMP_BASE="/tmp"
+  JAR_RESOLVE_INIT="$(mktemp "$INSTALL_TMP_BASE/rewind-jar-resolve.XXXXXX.gradle")"
+  JAR_OUTPUTS_FILE="$(mktemp "$INSTALL_TMP_BASE/rewind-jar-outputs.XXXXXX")"
+  cat > "$JAR_RESOLVE_INIT" <<'EOF'
+gradle.projectsEvaluated {
+  def outPath = System.getProperty("rewind.jarOutputsFile")
+  if (outPath) {
+    def specs = [
+      ["AGENT_JAR", ":rewind-agent", "shadowJar"],
+      ["GRADLE_PLUGIN_JAR", ":rewind-gradle-plugin", "jar"],
+      ["DIAGNOSE_PLUGIN_JAR", ":rewind-diagnose-plugin", "jar"],
+    ]
+    def lines = []
+    specs.each { spec ->
+      def proj = rootProject.findProject(spec[1])
+      def task = proj?.tasks?.findByName(spec[2])
+      if (task != null && task.hasProperty("archiveFile")) {
+        lines << "${spec[0]}=${task.archiveFile.get().asFile.absolutePath}"
+      }
+    }
+    new File(outPath).text = lines.join("\n") + "\n"
+  }
+}
+EOF
   echo "Building JVM agent jar, Gradle plugin and diagnose plugin..."
-  (cd "$SRC_DIR/java" && ./gradlew --no-daemon --max-workers="$GRADLE_MAX_WORKERS" --console=plain -q \
+  (cd "$SRC_DIR/java" && ./gradlew --no-daemon --no-configuration-cache \
+    --max-workers="$GRADLE_MAX_WORKERS" --console=plain -q \
+    --init-script "$JAR_RESOLVE_INIT" \
+    "-Drewind.jarOutputsFile=$JAR_OUTPUTS_FILE" \
     :rewind-agent:shadowJar :rewind-gradle-plugin:jar :rewind-diagnose-plugin:jar)
+  while IFS='=' read -r key val; do
+    case "$key" in
+      AGENT_JAR) AGENT_JAR="$val" ;;
+      GRADLE_PLUGIN_JAR) GRADLE_PLUGIN_JAR="$val" ;;
+      DIAGNOSE_PLUGIN_JAR) DIAGNOSE_PLUGIN_JAR="$val" ;;
+    esac
+  done < "$JAR_OUTPUTS_FILE"
+  rm -f "$JAR_RESOLVE_INIT" "$JAR_OUTPUTS_FILE"
+  JAR_RESOLVE_INIT=""
+  JAR_OUTPUTS_FILE=""
   for jar in "$AGENT_JAR" "$GRADLE_PLUGIN_JAR" "$DIAGNOSE_PLUGIN_JAR"; do
-    if [[ ! -s "$jar" ]]; then
-      echo "Error: Gradle build did not produce $jar" >&2
+    if [[ -z "$jar" || ! -f "$jar" || ! -s "$jar" ]]; then
+      echo "Error: Gradle build did not produce ${jar:-expected JAR output}" >&2
       exit 1
     fi
   done
@@ -578,8 +637,12 @@ CARGO_JSON_TMP="$(mktemp "$CARGO_TMP_BASE/rewind-cargo-build.XXXXXX")"
 
 if [[ "$HAVE_JAVA" == "true" ]]; then
   unset REWIND_SKIP_JVM_EMBED
+  export REWIND_EMBED_AGENT_JAR="$AGENT_JAR"
+  export REWIND_EMBED_GRADLE_PLUGIN_JAR="$GRADLE_PLUGIN_JAR"
+  export REWIND_EMBED_DIAGNOSE_PLUGIN_JAR="$DIAGNOSE_PLUGIN_JAR"
 else
   export REWIND_SKIP_JVM_EMBED=1
+  unset REWIND_EMBED_AGENT_JAR REWIND_EMBED_GRADLE_PLUGIN_JAR REWIND_EMBED_DIAGNOSE_PLUGIN_JAR
 fi
 
 # shellcheck disable=SC2086 # word splitting of the flag lists is intended
@@ -587,25 +650,96 @@ cargo build --locked ${CARGO_PROFILE_FLAG:+$CARGO_PROFILE_FLAG} \
   --message-format=json-render-diagnostics \
   --manifest-path "$SRC_DIR/Cargo.toml" $CARGO_BIN_ARGS > "$CARGO_JSON_TMP"
 
+BUILT_REWIND=""
+BUILT_REWINDJVM=""
+BUILT_REWINDPY=""
 for bin in $BINS; do
   BUILT_BIN=""
-  if ! BUILT_BIN="$(resolve_cargo_bin_executable "$CARGO_JSON_TMP" "$bin")" || [[ -z "$BUILT_BIN" || ! -x "$BUILT_BIN" ]]; then
+  if ! BUILT_BIN="$(resolve_cargo_bin_executable "$CARGO_JSON_TMP" "$bin")" || [[ -z "$BUILT_BIN" || ! -x "$BUILT_BIN" || ! -s "$BUILT_BIN" ]]; then
     echo "Error: cargo did not produce executable for $bin${BUILT_BIN:+ ($BUILT_BIN)}" >&2
     exit 1
   fi
-  if [[ -d "$BIN_DIR/$bin" ]]; then
-    if [[ -L "$BIN_DIR/$bin" ]]; then
-      echo "Error: refusing to install binary over directory symlink at $BIN_DIR/$bin" >&2
-    else
-      echo "Error: refusing to install binary over existing directory at $BIN_DIR/$bin" >&2
+  case "$bin" in
+    rewind) BUILT_REWIND="$BUILT_BIN" ;;
+    rewindjvm) BUILT_REWINDJVM="$BUILT_BIN" ;;
+    rewindpy) BUILT_REWINDPY="$BUILT_BIN" ;;
+  esac
+done
+
+# Validate embedded JVM/Gradle artifacts from the freshly built binary in an
+# isolated staging directory BEFORE replacing any existing binaries in BIN_DIR.
+if [[ "$HAVE_JAVA" == "true" ]]; then
+  EMBED_VERIFY_DIR="$(mktemp -d "$CARGO_TMP_BASE/rewind-embed-verify.XXXXXX")"
+  mkdir -p "$EMBED_VERIFY_DIR/bin" "$EMBED_VERIFY_DIR/home" "$EMBED_VERIFY_DIR/extract"
+  cp "$BUILT_REWIND" "$EMBED_VERIFY_DIR/bin/rewind"
+  chmod +x "$EMBED_VERIFY_DIR/bin/rewind"
+
+  (cd "$EMBED_VERIFY_DIR" && REWIND_HOME="$EMBED_VERIFY_DIR/home" "$EMBED_VERIFY_DIR/bin/rewind" setup gradle --dir "$EMBED_VERIFY_DIR/extract" >/dev/null)
+  for pair in "rewind-agent-all.jar:$AGENT_JAR" \
+              "rewind-gradle-plugin.jar:$GRADLE_PLUGIN_JAR" \
+              "rewind-diagnose-plugin.jar:$DIAGNOSE_PLUGIN_JAR"; do
+    name="${pair%%:*}"
+    built="${pair#*:}"
+    if [[ ! -s "$EMBED_VERIFY_DIR/extract/lib/$name" ]] || ! cmp -s "$EMBED_VERIFY_DIR/extract/lib/$name" "$built"; then
+      echo "Error: freshly built rewind binary embedded a missing or stale $name (expected match with $built); refusing to overwrite installed binaries in $BIN_DIR" >&2
+      exit 1
     fi
+  done
+  for script in rewind-init.gradle.kts rewind-diagnose-init.gradle.kts rewind-profile-init.gradle.kts; do
+    if [[ ! -s "$EMBED_VERIFY_DIR/extract/gradle/$script" ]]; then
+      echo "Error: freshly built rewind binary failed to extract $script; refusing to overwrite installed binaries in $BIN_DIR" >&2
+      exit 1
+    fi
+  done
+  EMBED_STATUS_JSON="$(cd "$EMBED_VERIFY_DIR" && REWIND_HOME="$EMBED_VERIFY_DIR/home" "$EMBED_VERIFY_DIR/bin/rewind" setup gradle --status --dir "$EMBED_VERIFY_DIR/extract" --json)"
+  if command -v python3 >/dev/null 2>&1; then
+    if ! printf '%s' "$EMBED_STATUS_JSON" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+arts = data.get("artifacts") or []
+sys.exit(0 if data.get("artifactsCurrent") is True and len(arts) == 6 and all(a.get("state") == "current" for a in arts) else 1)
+'; then
+      echo "Error: freshly built rewind binary failed embedded artifact status validation; refusing to overwrite installed binaries in $BIN_DIR" >&2
+      exit 1
+    fi
+  elif ! printf '%s' "$EMBED_STATUS_JSON" | grep -q '"artifactsCurrent":true'; then
+    echo "Error: freshly built rewind binary failed embedded artifact status validation; refusing to overwrite installed binaries in $BIN_DIR" >&2
     exit 1
   fi
+  rm -rf "$EMBED_VERIFY_DIR"
+  EMBED_VERIFY_DIR=""
+fi
+
+verify_bin_destinations
+for bin in $BINS; do
+  case "$bin" in
+    rewind) BUILT_BIN="$BUILT_REWIND" ;;
+    rewindjvm) BUILT_BIN="$BUILT_REWINDJVM" ;;
+    rewindpy) BUILT_BIN="$BUILT_REWINDPY" ;;
+  esac
   BIN_TMP="$(mktemp "$BIN_DIR/.$bin.tmp.XXXXXX")"
   cp "$BUILT_BIN" "$BIN_TMP"
   chmod +x "$BIN_TMP"
-  mv -f "$BIN_TMP" "$BIN_DIR/$bin"
+  case "$bin" in
+    rewind) STAGED_REWIND_TMP="$BIN_TMP" ;;
+    rewindjvm) STAGED_REWINDJVM_TMP="$BIN_TMP" ;;
+    rewindpy) STAGED_REWINDPY_TMP="$BIN_TMP" ;;
+  esac
   BIN_TMP=""
+done
+
+for bin in $BINS; do
+  case "$bin" in
+    rewind) SRC_TMP="$STAGED_REWIND_TMP" ;;
+    rewindjvm) SRC_TMP="$STAGED_REWINDJVM_TMP" ;;
+    rewindpy) SRC_TMP="$STAGED_REWINDPY_TMP" ;;
+  esac
+  mv -f "$SRC_TMP" "$BIN_DIR/$bin"
+  case "$bin" in
+    rewind) STAGED_REWIND_TMP="" ;;
+    rewindjvm) STAGED_REWINDJVM_TMP="" ;;
+    rewindpy) STAGED_REWINDPY_TMP="" ;;
+  esac
   if [[ -L "$BIN_DIR/$bin" || ! -f "$BIN_DIR/$bin" || ! -x "$BIN_DIR/$bin" || ! -s "$BIN_DIR/$bin" ]]; then
     echo "Error: installed binary $BIN_DIR/$bin is not a regular executable file" >&2
     exit 1

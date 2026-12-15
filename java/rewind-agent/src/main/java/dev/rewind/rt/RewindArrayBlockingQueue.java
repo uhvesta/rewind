@@ -1,7 +1,6 @@
 package dev.rewind.rt;
 
 import java.util.Collection;
-import java.util.Deque;
 import java.util.Iterator;
 import java.util.Objects;
 import java.util.Spliterator;
@@ -16,12 +15,12 @@ import java.util.function.Predicate;
 /**
  * Cooperative ArrayBlockingQueue subclass backed by RewindReentrantLock and Conditions.
  */
-public class RewindArrayBlockingQueue<E> extends ArrayBlockingQueue<E> {
+public class RewindArrayBlockingQueue<E> extends ArrayBlockingQueue<E> implements ElementHb.PurgeableQueue {
     private final int capacity;
     private final RewindReentrantLock lock;
     private final Condition notEmpty;
     private final Condition notFull;
-    private final Deque<E> items;
+    private final ElementHb.HbDeque<E> items;
 
     public RewindArrayBlockingQueue(int capacity) {
         this(capacity, false);
@@ -266,7 +265,7 @@ public class RewindArrayBlockingQueue<E> extends ArrayBlockingQueue<E> {
 
     @Override
     public Iterator<E> iterator() {
-        return ElementHb.snapshotIterator(toArray(), this::removeEq);
+        return ElementHb.snapshotNodeIterator(snapshotNodes(), this::removeNode);
     }
 
     @Override
@@ -303,13 +302,22 @@ public class RewindArrayBlockingQueue<E> extends ArrayBlockingQueue<E> {
         return ElementHb.toStringFromSnapshot(this, toArray());
     }
 
-    private void removeEq(Object o) {
-        if (o == null) {
+    private Object[] snapshotNodes() {
+        lock.lock();
+        try {
+            return items.snapshotNodes(false);
+        } finally {
+            unlockIfHeld();
+        }
+    }
+
+    private void removeNode(ElementHb.Node<E> node) {
+        if (node == null) {
             return;
         }
         lock.lock();
         try {
-            if (ElementHb.removeFirstIdentity(items, o)) {
+            if (items.removeNode(node)) {
                 notFull.signal();
             }
         } finally {
@@ -327,6 +335,18 @@ public class RewindArrayBlockingQueue<E> extends ArrayBlockingQueue<E> {
                 if (items.size() < before) {
                     notFull.signalAll();
                 }
+            }
+        } finally {
+            unlockIfHeld();
+        }
+    }
+
+    @Override
+    public void purgeCancelledFutures() {
+        lock.lock();
+        try {
+            if (items.purgeCancelledFutures()) {
+                notFull.signalAll();
             }
         } finally {
             unlockIfHeld();

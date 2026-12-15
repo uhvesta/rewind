@@ -1,12 +1,18 @@
 package dev.rewind.rt;
 
 import java.lang.ref.WeakReference;
+import java.util.AbstractQueue;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.ConcurrentModificationException;
 import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Spliterator;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
@@ -19,6 +25,8 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.Condition;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * Cooperative ThreadPoolExecutor subclass backed by RewindThread workers and
@@ -36,6 +44,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
     private final Condition taskAvailable = lock.newCondition();
     private final Condition terminatedCond = lock.newCondition();
     private final BlockingQueue<Runnable> workQueue;
+    private final BlockingQueue<Runnable> queueView = new WorkQueueView();
     private final Deque<Runnable> handoffQueue = new ArrayDeque<>();
     private final List<Thread> workers = new ArrayList<>();
 
@@ -50,8 +59,10 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
 
     private volatile boolean shutdown = false;
     private boolean shutdownNow = false;
+    private boolean terminatedInvoked = false;
     private int activeCount = 0;
     private int idleWorkers = 0;
+    private int retiringWorkers = 0;
     private int largestPoolSize = 0;
     private long completedTaskCount = 0L;
 
@@ -217,9 +228,11 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         boolean rejected = false;
         lock.lock();
         try {
+            reconcileTaskHbIfExcessLocked();
+            int activePool = workers.size() - retiringWorkers;
             if (shutdown) {
                 rejected = true;
-            } else if (workers.size() < corePoolSize) {
+            } else if (activePool < corePoolSize) {
                 spawnWorkerLocked(command);
             } else if (workQueue instanceof SynchronousQueue) {
                 // Only hand off when at least one idle waiter has not already been claimed by handoffQueue (Z-JVM-02).
@@ -227,27 +240,25 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     handoffQueue.addLast(command);
                     taskHb.put(command);
                     taskAvailable.signal();
-                } else if (workers.size() < maximumPoolSize) {
+                } else if (activePool < maximumPoolSize) {
                     spawnWorkerLocked(command);
                 } else {
                     rejected = true;
                 }
             } else if (workQueue.offer(command)) {
                 taskHb.put(command);
-                if (workers.isEmpty() && maximumPoolSize > 0) {
+                if (activePool == 0 && maximumPoolSize > 0) {
                     spawnWorkerLocked(null);
                 } else {
                     taskAvailable.signal();
                 }
-            } else if (workers.size() < maximumPoolSize) {
+            } else if (activePool < maximumPoolSize) {
                 spawnWorkerLocked(command);
             } else {
                 rejected = true;
             }
         } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
-            }
+            unlockIfHeld();
         }
         if (rejected) {
             rejectedHandler.rejectedExecution(command, this);
@@ -282,6 +293,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         Runnable task = firstTask;
         long[] pendingFirstTaskHb = firstTaskHb;
         boolean countedActive = false;
+        boolean countedRetiring = false;
         Throwable uncaught = null;
         boolean completedAbruptly = false;
         boolean aborted = false;
@@ -298,6 +310,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                         boolean timedWait = false;
                         while (true) {
                             if (shutdownNow) {
+                                countedRetiring = true;
+                                retiringWorkers++;
                                 return;
                             }
                             RewindExecutor.clearCurrentThreadInterruptWithoutHb();
@@ -309,11 +323,17 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                                 break;
                             }
                             if (shutdown && isQueuesEmptyLocked()) {
+                                countedRetiring = true;
+                                retiringWorkers++;
                                 return;
                             }
                             long ka = keepAliveTimeNs;
-                            boolean canTimeout = allowCoreTimeOut || workers.size() > corePoolSize;
-                            if (timedWait && canTimeout && remainingNanos <= 0L) {
+                            int activePool = workers.size() - retiringWorkers;
+                            boolean overMax = activePool > maximumPoolSize;
+                            boolean canTimeout = allowCoreTimeOut || activePool > corePoolSize;
+                            if (overMax || (canTimeout && (ka <= 0L || (timedWait && remainingNanos <= 0L)))) {
+                                countedRetiring = true;
+                                retiringWorkers++;
                                 return;
                             }
                             boolean timed = canTimeout && ka > 0L;
@@ -333,6 +353,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                                 }
                             } catch (InterruptedException e) {
                                 if (shutdownNow || (shutdown && isQueuesEmptyLocked())) {
+                                    countedRetiring = true;
+                                    retiringWorkers++;
                                     return;
                                 }
                             } finally {
@@ -340,9 +362,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                             }
                         }
                     } finally {
-                        if (lock.isHeldByCurrentThread()) {
-                            lock.unlock();
-                        }
+                        unlockIfHeld();
                     }
                 } else {
                     lock.lock();
@@ -355,9 +375,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                             RewindExecutor.clearCurrentThreadInterruptWithoutHb();
                         }
                     } finally {
-                        if (lock.isHeldByCurrentThread()) {
-                            lock.unlock();
-                        }
+                        unlockIfHeld();
                     }
                 }
 
@@ -392,9 +410,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                             RewindExecutor.clearCurrentThreadInterruptWithoutHb();
                         }
                     } finally {
-                        if (lock.isHeldByCurrentThread()) {
-                            lock.unlock();
-                        }
+                        unlockIfHeld();
                     }
                 }
             }
@@ -411,26 +427,25 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 if (countedActive) {
                     activeCount--;
                 }
+                if (countedRetiring) {
+                    retiringWorkers--;
+                }
                 exitHb.recordJoin();
-                workers.remove(Thread.currentThread());
                 Thread currWorker = Thread.currentThread();
+                workers.remove(currWorker);
                 if (currWorker instanceof RewindThread) {
                     ((RewindThread) currWorker).markExiting();
                 }
+                int liveAfterRemove = workers.size() - retiringWorkers;
                 if (!aborted && !shutdownNow && maximumPoolSize > 0
                         && ((!isQueuesEmptyLocked() && (workers.isEmpty()
-                        || (completedAbruptly && workers.size() < maximumPoolSize)))
-                        || (completedAbruptly && !shutdown && workers.size() < corePoolSize))) {
+                        || (completedAbruptly && liveAfterRemove < maximumPoolSize)))
+                        || (completedAbruptly && !shutdown && liveAfterRemove < corePoolSize))) {
                     spawnWorkerLocked(null);
                 }
-                if (shutdown && workers.isEmpty() && isQueuesEmptyLocked()) {
-                    terminatedCond.signalAll();
-                    callTerminated = true;
-                }
+                callTerminated = checkTerminatedLocked();
             } finally {
-                if (lock.isHeldByCurrentThread()) {
-                    lock.unlock();
-                }
+                unlockIfHeld();
             }
             if (callTerminated) {
                 terminated();
@@ -450,7 +465,48 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         }
     }
 
+    private void unlockIfHeld() {
+        if (lock.isHeldByCurrentThread()) {
+            lock.unlock();
+        }
+    }
+
+    private void reconcileTaskHbIfExcessLocked() {
+        if (taskHb.size() > handoffQueue.size() + workQueue.size()) {
+            taskHb.retainPresent(handoffQueue, workQueue);
+        }
+    }
+
+    private void reconcileTaskHbLocked() {
+        taskHb.retainPresent(handoffQueue, workQueue);
+    }
+
+    private static int countIdentity(Iterable<?> items, Object target) {
+        if (target == null) {
+            return 0;
+        }
+        int c = 0;
+        for (Object item : items) {
+            if (item == target) {
+                c++;
+            }
+        }
+        return c;
+    }
+
+    private boolean checkTerminatedLocked() {
+        if (shutdown && workers.isEmpty() && isQueuesEmptyLocked()) {
+            terminatedCond.signalAll();
+            if (!terminatedInvoked) {
+                terminatedInvoked = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
     private Runnable pollTaskLocked() {
+        reconcileTaskHbIfExcessLocked();
         Runnable r = handoffQueue.pollFirst();
         if (r != null) return r;
         return workQueue.poll();
@@ -462,43 +518,44 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
 
     @Override
     public void shutdown() {
+        boolean callTerminated;
         lock.lock();
         try {
             shutdown = true;
             taskAvailable.signalAll();
-            if (workers.isEmpty() && isQueuesEmptyLocked()) {
-                terminatedCond.signalAll();
-            }
+            callTerminated = checkTerminatedLocked();
         } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
-            }
+            unlockIfHeld();
+        }
+        if (callTerminated) {
+            terminated();
         }
     }
 
     @Override
     public List<Runnable> shutdownNow() {
+        boolean callTerminated;
+        List<Runnable> remaining;
         lock.lock();
         try {
             shutdown = true;
             shutdownNow = true;
-            List<Runnable> remaining = new ArrayList<>(handoffQueue);
+            remaining = new ArrayList<>(handoffQueue);
             handoffQueue.clear();
             workQueue.drainTo(remaining);
-            for (Runnable r : remaining) taskHb.drop(r);
+            taskHb.clear();
             taskAvailable.signalAll();
             for (Thread w : workers) {
                 w.interrupt();
             }
-            if (workers.isEmpty()) {
-                terminatedCond.signalAll();
-            }
-            return remaining;
+            callTerminated = checkTerminatedLocked();
         } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
-            }
+            unlockIfHeld();
         }
+        if (callTerminated) {
+            terminated();
+        }
+        return remaining;
     }
 
     @Override
@@ -557,26 +614,98 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
 
     @Override
     public BlockingQueue<Runnable> getQueue() {
-        return workQueue;
+        return queueView;
     }
 
     @Override
     public boolean remove(Runnable task) {
+        if (task == null) {
+            return false;
+        }
+        boolean removed;
+        boolean callTerminated = false;
         lock.lock();
         try {
-            boolean removed = handoffQueue.remove(task) || workQueue.remove(task);
-            if (removed) taskHb.drop(task);
-            return removed;
-        } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
+            Object victim = ElementHb.firstEqual(task, handoffQueue);
+            removed = victim != null && handoffQueue.remove(victim);
+            if (!removed) {
+                victim = ElementHb.firstEqual(task, workQueue);
+                removed = workQueue.remove(task);
             }
+            if (removed) {
+                taskHb.drop(victim != null ? victim : task);
+                reconcileTaskHbIfExcessLocked();
+                callTerminated = checkTerminatedLocked();
+            }
+        } finally {
+            unlockIfHeld();
         }
+        if (callTerminated) {
+            terminated();
+        }
+        return removed;
     }
 
     @Override
     public void purge() {
-        // No-op: FutureTasks are cleaned up directly on execution
+        boolean callTerminated = false;
+        lock.lock();
+        try {
+            Iterator<Runnable> hit = handoffQueue.iterator();
+            while (hit.hasNext()) {
+                Runnable r = hit.next();
+                if (r instanceof Future<?> && ((Future<?>) r).isCancelled()) {
+                    hit.remove();
+                    taskHb.drop(r);
+                }
+            }
+            if (workQueue instanceof ElementHb.PurgeableQueue) {
+                ((ElementHb.PurgeableQueue) workQueue).purgeCancelledFutures();
+                reconcileTaskHbLocked();
+            } else {
+                try {
+                    Map<Object, Integer> keptCounts = null;
+                    Iterator<Runnable> it = workQueue.iterator();
+                    while (it.hasNext()) {
+                        Runnable r = it.next();
+                        if (r instanceof Future<?> && ((Future<?>) r).isCancelled()) {
+                            int before = countIdentity(workQueue, r);
+                            it.remove();
+                            int after = countIdentity(workQueue, r);
+                            if (after < before) {
+                                if (taskHb.count(r) <= 1) {
+                                    taskHb.drop(r);
+                                } else {
+                                    int idx = (keptCounts != null && keptCounts.containsKey(r)) ? keptCounts.get(r) : 0;
+                                    taskHb.dropAt(r, idx);
+                                }
+                            }
+                        } else if (taskHb.count(r) > 1) {
+                            if (keptCounts == null) {
+                                keptCounts = new IdentityHashMap<>();
+                            }
+                            Integer prev = keptCounts.get(r);
+                            keptCounts.put(r, prev != null ? prev + 1 : 1);
+                        }
+                    }
+                } catch (ConcurrentModificationException fallThrough) {
+                    for (Object obj : workQueue.toArray()) {
+                        if (obj instanceof Future<?> && ((Future<?>) obj).isCancelled()) {
+                            if (workQueue.remove(obj)) {
+                                taskHb.drop(obj);
+                            }
+                        }
+                    }
+                }
+                reconcileTaskHbIfExcessLocked();
+            }
+            callTerminated = checkTerminatedLocked();
+        } finally {
+            unlockIfHeld();
+        }
+        if (callTerminated) {
+            terminated();
+        }
     }
 
     @Override
@@ -649,21 +778,23 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         if (corePoolSize < 0) throw new IllegalArgumentException();
         lock.lock();
         try {
+            if (corePoolSize > this.maximumPoolSize) {
+                throw new IllegalArgumentException();
+            }
             this.corePoolSize = corePoolSize;
             if (!shutdown) {
                 int queued = handoffQueue.size() + workQueue.size();
-                if (corePoolSize > workers.size() && queued > 0) {
-                    int target = Math.min(corePoolSize, workers.size() + queued);
-                    while (workers.size() < target) {
+                int activePool = workers.size() - retiringWorkers;
+                if (corePoolSize > activePool && queued > 0) {
+                    int target = Math.min(corePoolSize, activePool + queued);
+                    while (workers.size() - retiringWorkers < target) {
                         spawnWorkerLocked(null);
                     }
                 }
             }
             taskAvailable.signalAll();
         } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
-            }
+            unlockIfHeld();
         }
     }
 
@@ -725,8 +856,19 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
 
     @Override
     public void setMaximumPoolSize(int maximumPoolSize) {
-        if (maximumPoolSize <= 0 || maximumPoolSize < corePoolSize) throw new IllegalArgumentException();
-        this.maximumPoolSize = maximumPoolSize;
+        if (maximumPoolSize <= 0) throw new IllegalArgumentException();
+        lock.lock();
+        try {
+            if (maximumPoolSize < this.corePoolSize) {
+                throw new IllegalArgumentException();
+            }
+            this.maximumPoolSize = maximumPoolSize;
+            if (workers.size() - retiringWorkers > maximumPoolSize) {
+                taskAvailable.signalAll();
+            }
+        } finally {
+            unlockIfHeld();
+        }
     }
 
     @Override
@@ -755,15 +897,13 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
     public boolean prestartCoreThread() {
         lock.lock();
         try {
-            if (workers.size() < corePoolSize && !shutdown) {
+            if (workers.size() - retiringWorkers < corePoolSize && !shutdown) {
                 spawnWorkerLocked(null);
                 return true;
             }
             return false;
         } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
-            }
+            unlockIfHeld();
         }
     }
 
@@ -774,5 +914,473 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             n++;
         }
         return n;
+    }
+
+    private final class WorkQueueView extends AbstractQueue<Runnable> implements BlockingQueue<Runnable> {
+        @Override
+        public int size() {
+            return workQueue.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return workQueue.isEmpty();
+        }
+
+        @Override
+        public int remainingCapacity() {
+            return workQueue.remainingCapacity();
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            return workQueue.contains(o);
+        }
+
+        @Override
+        public boolean containsAll(Collection<?> c) {
+            return workQueue.containsAll(c);
+        }
+
+        @Override
+        public Runnable peek() {
+            return workQueue.peek();
+        }
+
+        @Override
+        public Object[] toArray() {
+            return workQueue.toArray();
+        }
+
+        @Override
+        public <T> T[] toArray(T[] a) {
+            return workQueue.toArray(a);
+        }
+
+        @Override
+        public String toString() {
+            return workQueue.toString();
+        }
+
+        @Override
+        public Spliterator<Runnable> spliterator() {
+            return workQueue.spliterator();
+        }
+
+        @Override
+        public void forEach(Consumer<? super Runnable> action) {
+            workQueue.forEach(action);
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends Runnable> c) {
+            Objects.requireNonNull(c);
+            if (c == this || c == workQueue) {
+                throw new IllegalArgumentException();
+            }
+            boolean modified = false;
+            for (Runnable e : c) {
+                if (add(e)) {
+                    modified = true;
+                }
+            }
+            return modified;
+        }
+
+        @Override
+        public boolean offer(Runnable e) {
+            Objects.requireNonNull(e);
+            lock.lock();
+            try {
+                boolean added = workQueue.offer(e);
+                if (added) {
+                    taskHb.put(e);
+                }
+                return added;
+            } finally {
+                unlockIfHeld();
+            }
+        }
+
+        @Override
+        public void put(Runnable e) throws InterruptedException {
+            Objects.requireNonNull(e);
+            lock.lock();
+            try {
+                if (workQueue.offer(e)) {
+                    taskHb.put(e);
+                    return;
+                }
+            } finally {
+                unlockIfHeld();
+            }
+            long epoch = RewindScheduler.currentSessionEpoch();
+            long[] snap = epoch != 0L ? RewindScheduler.snapshotAndBumpHbClock() : null;
+            workQueue.put(e);
+            lock.lock();
+            try {
+                if (taskHb.size() < handoffQueue.size() + workQueue.size()) {
+                    taskHb.putWithClock(e, epoch, snap);
+                }
+            } finally {
+                unlockIfHeld();
+            }
+        }
+
+        @Override
+        public boolean offer(Runnable e, long timeout, TimeUnit unit) throws InterruptedException {
+            Objects.requireNonNull(e);
+            long nanos = unit.toNanos(timeout);
+            lock.lock();
+            try {
+                if (workQueue.offer(e)) {
+                    taskHb.put(e);
+                    return true;
+                }
+            } finally {
+                unlockIfHeld();
+            }
+            if (nanos <= 0L) {
+                return false;
+            }
+            long epoch = RewindScheduler.currentSessionEpoch();
+            long[] snap = epoch != 0L ? RewindScheduler.snapshotAndBumpHbClock() : null;
+            boolean added = workQueue.offer(e, nanos, TimeUnit.NANOSECONDS);
+            if (added) {
+                lock.lock();
+                try {
+                    if (taskHb.size() < handoffQueue.size() + workQueue.size()) {
+                        taskHb.putWithClock(e, epoch, snap);
+                    }
+                } finally {
+                    unlockIfHeld();
+                }
+            }
+            return added;
+        }
+
+        @Override
+        public Runnable poll() {
+            Runnable r;
+            boolean callTerminated = false;
+            lock.lock();
+            try {
+                r = workQueue.poll();
+                if (r != null) {
+                    taskHb.drop(r);
+                    reconcileTaskHbIfExcessLocked();
+                    callTerminated = checkTerminatedLocked();
+                }
+            } finally {
+                unlockIfHeld();
+            }
+            if (callTerminated) {
+                terminated();
+            }
+            return r;
+        }
+
+        @Override
+        public Runnable take() throws InterruptedException {
+            boolean callTerminated = false;
+            lock.lock();
+            try {
+                Runnable r = workQueue.poll();
+                if (r != null) {
+                    taskHb.drop(r);
+                    reconcileTaskHbIfExcessLocked();
+                    callTerminated = checkTerminatedLocked();
+                    return r;
+                }
+            } finally {
+                unlockIfHeld();
+                if (callTerminated) {
+                    terminated();
+                }
+            }
+            Runnable r = workQueue.take();
+            callTerminated = false;
+            lock.lock();
+            try {
+                if (r != null) {
+                    if (taskHb.size() > handoffQueue.size() + workQueue.size()) {
+                        taskHb.drop(r);
+                    }
+                    reconcileTaskHbIfExcessLocked();
+                }
+                callTerminated = checkTerminatedLocked();
+            } finally {
+                unlockIfHeld();
+            }
+            if (callTerminated) {
+                terminated();
+            }
+            return r;
+        }
+
+        @Override
+        public Runnable poll(long timeout, TimeUnit unit) throws InterruptedException {
+            long nanos = unit.toNanos(timeout);
+            boolean callTerminated = false;
+            lock.lock();
+            try {
+                Runnable r = workQueue.poll();
+                if (r != null) {
+                    taskHb.drop(r);
+                    reconcileTaskHbIfExcessLocked();
+                    callTerminated = checkTerminatedLocked();
+                    return r;
+                }
+            } finally {
+                unlockIfHeld();
+                if (callTerminated) {
+                    terminated();
+                }
+            }
+            if (nanos <= 0L) {
+                return null;
+            }
+            Runnable r = workQueue.poll(nanos, TimeUnit.NANOSECONDS);
+            if (r != null) {
+                callTerminated = false;
+                lock.lock();
+                try {
+                    if (taskHb.size() > handoffQueue.size() + workQueue.size()) {
+                        taskHb.drop(r);
+                    }
+                    reconcileTaskHbIfExcessLocked();
+                    callTerminated = checkTerminatedLocked();
+                } finally {
+                    unlockIfHeld();
+                }
+                if (callTerminated) {
+                    terminated();
+                }
+            }
+            return r;
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            if (o == null) {
+                return false;
+            }
+            boolean removed;
+            boolean callTerminated = false;
+            lock.lock();
+            try {
+                Object victim = ElementHb.firstEqual(o, workQueue);
+                removed = workQueue.remove(o);
+                if (removed) {
+                    taskHb.drop(victim != null ? victim : o);
+                    reconcileTaskHbIfExcessLocked();
+                    callTerminated = checkTerminatedLocked();
+                }
+            } finally {
+                unlockIfHeld();
+            }
+            if (callTerminated) {
+                terminated();
+            }
+            return removed;
+        }
+
+        @Override
+        public void clear() {
+            boolean callTerminated = false;
+            lock.lock();
+            try {
+                workQueue.clear();
+                if (handoffQueue.isEmpty()) {
+                    taskHb.clear();
+                } else {
+                    taskHb.retainPresent(handoffQueue);
+                }
+                callTerminated = checkTerminatedLocked();
+            } finally {
+                unlockIfHeld();
+            }
+            if (callTerminated) {
+                terminated();
+            }
+        }
+
+        @Override
+        public int drainTo(Collection<? super Runnable> c) {
+            return drainTo(c, Integer.MAX_VALUE);
+        }
+
+        @Override
+        public int drainTo(Collection<? super Runnable> c, int maxElements) {
+            Objects.requireNonNull(c);
+            if (c == this || c == workQueue) {
+                throw new IllegalArgumentException();
+            }
+            if (maxElements <= 0) {
+                return 0;
+            }
+            List<Runnable> drained = new ArrayList<>();
+            boolean callTerminated = false;
+            lock.lock();
+            try {
+                workQueue.drainTo(drained, maxElements);
+                for (Runnable r : drained) {
+                    taskHb.drop(r);
+                }
+                reconcileTaskHbIfExcessLocked();
+                callTerminated = checkTerminatedLocked();
+            } finally {
+                unlockIfHeld();
+            }
+            if (callTerminated) {
+                terminated();
+            }
+            c.addAll(drained);
+            return drained.size();
+        }
+
+        @Override
+        public boolean removeIf(Predicate<? super Runnable> filter) {
+            Objects.requireNonNull(filter);
+            boolean removed;
+            boolean callTerminated = false;
+            lock.lock();
+            try {
+                final Map<Object, Integer> seenCounts = new IdentityHashMap<>();
+                final List<Runnable> matchedItems = new ArrayList<>();
+                final List<Integer> matchedIndices = new ArrayList<>();
+                removed = workQueue.removeIf(r -> {
+                    Integer prev = seenCounts.get(r);
+                    int seenIdx = prev != null ? prev : 0;
+                    boolean match = filter.test(r);
+                    if (match) {
+                        matchedItems.add(r);
+                        matchedIndices.add(seenIdx);
+                    } else {
+                        seenCounts.put(r, seenIdx + 1);
+                    }
+                    return match;
+                });
+                if (removed) {
+                    for (int i = 0; i < matchedItems.size(); i++) {
+                        Runnable r = matchedItems.get(i);
+                        int idx = matchedIndices.get(i);
+                        if (taskHb.count(r) <= 1) {
+                            taskHb.drop(r);
+                        } else {
+                            taskHb.dropAt(r, idx);
+                        }
+                    }
+                    reconcileTaskHbIfExcessLocked();
+                    callTerminated = checkTerminatedLocked();
+                }
+            } finally {
+                unlockIfHeld();
+            }
+            if (callTerminated) {
+                terminated();
+            }
+            return removed;
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> c) {
+            Objects.requireNonNull(c);
+            boolean modified;
+            boolean callTerminated = false;
+            lock.lock();
+            try {
+                modified = workQueue.removeAll(c);
+                if (modified) {
+                    reconcileTaskHbLocked();
+                    callTerminated = checkTerminatedLocked();
+                }
+            } finally {
+                unlockIfHeld();
+            }
+            if (callTerminated) {
+                terminated();
+            }
+            return modified;
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> c) {
+            Objects.requireNonNull(c);
+            boolean modified;
+            boolean callTerminated = false;
+            lock.lock();
+            try {
+                modified = workQueue.retainAll(c);
+                if (modified) {
+                    reconcileTaskHbLocked();
+                    callTerminated = checkTerminatedLocked();
+                }
+            } finally {
+                unlockIfHeld();
+            }
+            if (callTerminated) {
+                terminated();
+            }
+            return modified;
+        }
+
+        @Override
+        public Iterator<Runnable> iterator() {
+            final Iterator<Runnable> it = workQueue.iterator();
+            return new Iterator<Runnable>() {
+                private final Map<Object, Integer> seenCounts = new IdentityHashMap<>();
+                private Runnable last;
+                private int lastOccurrenceIdx = -1;
+                private boolean canRemove;
+
+                @Override
+                public boolean hasNext() {
+                    return it.hasNext();
+                }
+
+                @Override
+                public Runnable next() {
+                    last = it.next();
+                    Integer prev = seenCounts.get(last);
+                    int idx = prev != null ? prev : 0;
+                    seenCounts.put(last, idx + 1);
+                    lastOccurrenceIdx = idx;
+                    canRemove = true;
+                    return last;
+                }
+
+                @Override
+                public void remove() {
+                    if (!canRemove) {
+                        it.remove();
+                        return;
+                    }
+                    boolean callTerminated = false;
+                    lock.lock();
+                    try {
+                        int before = countIdentity(workQueue, last);
+                        it.remove();
+                        canRemove = false;
+                        int after = countIdentity(workQueue, last);
+                        if (after < before) {
+                            if (taskHb.count(last) <= 1) {
+                                taskHb.drop(last);
+                            } else {
+                                int dropIdx = Math.min(lastOccurrenceIdx, Math.max(0, before - 1));
+                                taskHb.dropAt(last, dropIdx);
+                            }
+                            reconcileTaskHbIfExcessLocked();
+                            callTerminated = checkTerminatedLocked();
+                        }
+                    } finally {
+                        unlockIfHeld();
+                    }
+                    if (callTerminated) {
+                        terminated();
+                    }
+                }
+            };
+        }
     }
 }

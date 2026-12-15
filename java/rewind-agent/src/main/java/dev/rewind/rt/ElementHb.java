@@ -1,13 +1,19 @@
 package dev.rewind.rt;
 
+import java.lang.reflect.Array;
+import java.util.AbstractCollection;
+import java.util.AbstractQueue;
 import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.PriorityQueue;
+import java.util.concurrent.Future;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -19,10 +25,13 @@ import java.util.function.Predicate;
  * return no element (size, isEmpty, contains, a poll that returns null) create no edge. The collection's own
  * bookkeeping lock is created with {@code transferHb=false}; this class carries the edges instead.
  *
- * <p>Keyed by element identity, storing one FIFO clock slot per queued copy so a dropped or removed copy
- * never contaminates an earlier or later copy of the same reference. Callers must hold the collection's lock.
+ * <p>Callers must hold the collection's lock.
  */
 final class ElementHb {
+    interface PurgeableQueue {
+        void purgeCancelledFutures();
+    }
+
     private static final long[] NO_CLOCK = new long[0];
 
     private static final class Entry {
@@ -57,33 +66,63 @@ final class ElementHb {
             return c;
         }
 
-        boolean isEmpty() {
-            return !hasFirst;
-        }
-
-        void mergeAllIntoCurrent() {
-            if (hasFirst) {
-                RewindScheduler.mergeHbClock(first);
-                if (more != null) {
-                    for (long[] c : more) {
-                        if (c != NO_CLOCK) {
-                            RewindScheduler.mergeHbClock(c);
-                        }
-                    }
+        boolean dropAt(int index) {
+            if (!hasFirst || index < 0) {
+                return false;
+            }
+            if (index == 0) {
+                popFront();
+                return true;
+            }
+            int moreIdx = index - 1;
+            if (more == null || moreIdx >= more.size()) {
+                return false;
+            }
+            Iterator<long[]> it = more.iterator();
+            for (int i = 0; it.hasNext(); i++) {
+                it.next();
+                if (i == moreIdx) {
+                    it.remove();
+                    return true;
                 }
             }
+            return false;
+        }
+
+        int size() {
+            return hasFirst ? 1 + (more != null ? more.size() : 0) : 0;
+        }
+
+        boolean isEmpty() {
+            return !hasFirst;
         }
     }
 
     private Map<Object, Entry> entries = new IdentityHashMap<>();
     private long sessionEpoch = 0L;
+    private int totalCount = 0;
 
     private void syncSession() {
         long cur = RewindScheduler.currentSessionEpoch();
         if (cur != 0L && sessionEpoch != cur) {
             entries.clear();
+            totalCount = 0;
             sessionEpoch = cur;
         }
+    }
+
+    int size() {
+        syncSession();
+        return totalCount;
+    }
+
+    int count(Object e) {
+        if (e == null) {
+            return 0;
+        }
+        syncSession();
+        Entry en = entries.get(e);
+        return en != null ? en.size() : 0;
     }
 
     /** Insert side: snapshot the inserting thread's clock onto a new FIFO copy slot for {@code e}. */
@@ -97,6 +136,21 @@ final class ElementHb {
             entries.put(e, en);
         }
         en.pushBack(snap);
+        totalCount++;
+    }
+
+    /** Insert side with a pre-captured session-scoped clock (for blocking queue puts outside lock). */
+    void putWithClock(Object e, long clockEpoch, long[] snap) {
+        if (e == null) return;
+        syncSession();
+        long[] effective = (clockEpoch != 0L && clockEpoch == RewindScheduler.currentSessionEpoch()) ? snap : null;
+        Entry en = entries.get(e);
+        if (en == null) {
+            en = new Entry();
+            entries.put(e, en);
+        }
+        en.pushBack(effective);
+        totalCount++;
     }
 
     /** Removal side: acquire the element's oldest copy publication and drop that copy. Returns {@code e}. */
@@ -106,130 +160,141 @@ final class ElementHb {
         Entry en = entries.get(e);
         if (en != null) {
             RewindScheduler.mergeHbClock(en.popFront());
+            totalCount--;
             if (en.isEmpty()) entries.remove(e);
         }
-        return e;
-    }
-
-    /** Access without removal (peek, iteration): acquire publication for present copies. Returns {@code e}. */
-    <T> T see(T e) {
-        if (e == null) return null;
-        syncSession();
-        Entry en = entries.get(e);
-        if (en != null) en.mergeAllIntoCurrent();
         return e;
     }
 
     /** Element left the collection without being handed to the caller (clear, remove): no edge. */
     void drop(Object e) {
         if (e == null) return;
+        syncSession();
         Entry en = entries.get(e);
         if (en != null) {
             en.popFront();
+            totalCount--;
             if (en.isEmpty()) entries.remove(e);
         }
     }
 
-    /** Bulk access (iterator, toArray, forEach, bulk removal predicates): acquire every element present. */
-    void seeAll(Iterable<?> items) {
-        for (Object e : items) see(e);
+    /** Drops a specific occurrence index (0-based FIFO slot) for {@code e} without merging HB. */
+    void dropAt(Object e, int index) {
+        if (e == null) return;
+        syncSession();
+        Entry en = entries.get(e);
+        if (en != null && en.dropAt(index)) {
+            totalCount--;
+            if (en.isEmpty()) entries.remove(e);
+        }
     }
 
-    /** After a bulk removal whose victims are unknown: keep entries only for elements still present. */
-    void retainPresent(Iterable<?> items) {
+    /** Reconciles stored entries to retain only occurrences still present across {@code sources}. */
+    void retainPresent(Iterable<?>... sources) {
+        syncSession();
         Map<Object, Entry> kept = new IdentityHashMap<>();
-        for (Object e : items) {
-            Entry old = entries.get(e);
-            if (old == null || old.isEmpty()) continue;
-            Entry en = kept.get(e);
-            if (en == null) {
-                en = new Entry();
-                kept.put(e, en);
+        int keptTotal = 0;
+        for (Iterable<?> items : sources) {
+            if (items == null) continue;
+            for (Object e : items) {
+                if (e == null) continue;
+                Entry old = entries.get(e);
+                if (old == null || old.isEmpty()) continue;
+                Entry en = kept.get(e);
+                if (en == null) {
+                    en = new Entry();
+                    kept.put(e, en);
+                }
+                en.pushBack(old.popFront());
+                keptTotal++;
             }
-            en.pushBack(old.popFront());
         }
         entries = kept;
+        totalCount = keptTotal;
     }
 
     void clear() {
         entries.clear();
+        totalCount = 0;
     }
 
-    private static Object firstEqual(Object o, Iterator<?> it) {
-        while (it.hasNext()) {
-            Object e = it.next();
-            if (o.equals(e)) return e;
+    static Object firstEqual(Object o, Iterable<?> items) {
+        if (o == null || items == null) {
+            return null;
+        }
+        for (Object e : items) {
+            if (o.equals(e)) {
+                return e;
+            }
         }
         return null;
     }
 
-    static <E> Iterator<E> wrapBackingIterator(final Iterator<E> it, final ElementHb hb) {
-        return new Iterator<E>() {
-            private E last;
+    /**
+     * Per-slot node holding an element reference and its exact submission/insertion HB clock.
+     * Each queued copy gets a distinct {@code Node}, giving exact position-scoped HB on peek/poll/remove
+     * and stable occurrence identity for snapshot iterators.
+     */
+    static final class Node<E> {
+        final E item;
+        private final long clockEpoch;
+        private final long[] clock;
+        Node<E> prev;
+        Node<E> next;
+        boolean linked = true;
 
-            @Override public boolean hasNext() {
-                return it.hasNext();
-            }
+        Node(E item, long clockEpoch, long[] clock) {
+            this.item = item;
+            this.clockEpoch = clockEpoch;
+            this.clock = clock;
+        }
 
-            @Override public E next() {
-                last = it.next();
-                return last;
-            }
+        static <E> Node<E> capture(E item) {
+            long epoch = RewindScheduler.currentSessionEpoch();
+            long[] clock = epoch != 0L ? RewindScheduler.snapshotAndBumpHbClock() : null;
+            return new Node<>(item, epoch, clock);
+        }
 
-            @Override public void remove() {
-                it.remove();
-                hb.drop(last);
+        void acquire() {
+            if (clock != null && clockEpoch != 0L && clockEpoch == RewindScheduler.currentSessionEpoch()) {
+                RewindScheduler.mergeHbClock(clock);
             }
-        };
+        }
     }
 
-    static <E> Iterator<E> snapshotIterator(final Object[] snapshot, final Consumer<Object> removeAction) {
+    static <E> Iterator<E> snapshotNodeIterator(
+            final Object[] nodeSnapshot,
+            final Consumer<Node<E>> removeAction) {
         return new Iterator<E>() {
             private int cursor;
             private int lastRet = -1;
 
             @Override public boolean hasNext() {
-                return cursor < snapshot.length;
+                return cursor < nodeSnapshot.length;
             }
 
             @Override
             @SuppressWarnings("unchecked")
             public E next() {
-                if (cursor >= snapshot.length) {
+                if (cursor >= nodeSnapshot.length) {
                     throw new NoSuchElementException();
                 }
                 lastRet = cursor;
-                return (E) snapshot[cursor++];
+                Node<E> node = (Node<E>) nodeSnapshot[cursor++];
+                node.acquire();
+                return node.item;
             }
 
             @Override public void remove() {
                 if (lastRet < 0) {
                     throw new IllegalStateException();
                 }
-                removeAction.accept(snapshot[lastRet]);
+                @SuppressWarnings("unchecked")
+                Node<E> node = (Node<E>) nodeSnapshot[lastRet];
+                removeAction.accept(node);
                 lastRet = -1;
             }
         };
-    }
-
-    static <E> boolean removeFirstIdentity(Iterable<E> items, Object target) {
-        if (target == null) {
-            return false;
-        }
-        return removeFirstIdentity(items.iterator(), target);
-    }
-
-    static <E> boolean removeFirstIdentity(Iterator<E> it, Object target) {
-        if (target == null) {
-            return false;
-        }
-        while (it.hasNext()) {
-            if (target == it.next()) {
-                it.remove();
-                return true;
-            }
-        }
-        return false;
     }
 
     @SuppressWarnings("unchecked")
@@ -256,190 +321,646 @@ final class ElementHb {
     }
 
     /**
-     * ArrayDeque whose insert/remove primitives carry per-element publication. Covers every path of the
-     * deque-backed queues (add/offer/put go through addFirst/addLast, poll/take/remove through pollX or
-     * removeXOccurrence; ArrayList copies for iterators go through toArray). JDK-internal bulk removals
-     * are reconciled by {@link #retainPresent}.
+     * Doubly-linked deque whose slots carry per-occurrence publication clocks in exact deque order.
      */
-    static final class HbDeque<E> extends ArrayDeque<E> {
-        final ElementHb hb = new ElementHb();
+    static final class HbDeque<E> extends AbstractCollection<E> implements Deque<E> {
+        private Node<E> head;
+        private Node<E> tail;
+        private int size;
 
         HbDeque() {
-            super();
         }
 
-        HbDeque(int numElements) {
-            super(numElements);
+        HbDeque(int ignoredInitialCapacity) {
+        }
+
+        private void linkFirst(E e) {
+            if (e == null) {
+                throw new NullPointerException();
+            }
+            Node<E> node = Node.capture(e);
+            Node<E> f = head;
+            node.next = f;
+            head = node;
+            if (f == null) {
+                tail = node;
+            } else {
+                f.prev = node;
+            }
+            size++;
+        }
+
+        private void linkLast(E e) {
+            if (e == null) {
+                throw new NullPointerException();
+            }
+            Node<E> node = Node.capture(e);
+            Node<E> l = tail;
+            node.prev = l;
+            tail = node;
+            if (l == null) {
+                head = node;
+            } else {
+                l.next = node;
+            }
+            size++;
+        }
+
+        private void unlink(Node<E> node) {
+            Node<E> p = node.prev;
+            Node<E> n = node.next;
+            if (p == null) {
+                head = n;
+            } else {
+                p.next = n;
+                node.prev = null;
+            }
+            if (n == null) {
+                tail = p;
+            } else {
+                n.prev = p;
+                node.next = null;
+            }
+            node.linked = false;
+            size--;
+        }
+
+        Object[] snapshotNodes(boolean descending) {
+            Object[] snap = new Object[size];
+            int i = 0;
+            if (!descending) {
+                for (Node<E> n = head; n != null; n = n.next) {
+                    snap[i++] = n;
+                }
+            } else {
+                for (Node<E> n = tail; n != null; n = n.prev) {
+                    snap[i++] = n;
+                }
+            }
+            return snap;
+        }
+
+        boolean removeNode(Node<E> node) {
+            if (node == null || !node.linked) {
+                return false;
+            }
+            unlink(node);
+            return true;
+        }
+
+        boolean purgeCancelledFutures() {
+            boolean removed = false;
+            for (Node<E> n = head; n != null; ) {
+                Node<E> next = n.next;
+                if (n.item instanceof Future<?> && ((Future<?>) n.item).isCancelled()) {
+                    unlink(n);
+                    removed = true;
+                }
+                n = next;
+            }
+            return removed;
         }
 
         @Override public void addFirst(E e) {
-            super.addFirst(e);
-            hb.put(e);
+            linkFirst(e);
         }
 
         @Override public void addLast(E e) {
-            super.addLast(e);
-            hb.put(e);
+            linkLast(e);
+        }
+
+        @Override public boolean offerFirst(E e) {
+            linkFirst(e);
+            return true;
+        }
+
+        @Override public boolean offerLast(E e) {
+            linkLast(e);
+            return true;
+        }
+
+        @Override public E removeFirst() {
+            E x = pollFirst();
+            if (x == null) {
+                throw new NoSuchElementException();
+            }
+            return x;
+        }
+
+        @Override public E removeLast() {
+            E x = pollLast();
+            if (x == null) {
+                throw new NoSuchElementException();
+            }
+            return x;
         }
 
         @Override public E pollFirst() {
-            return hb.take(super.pollFirst());
+            Node<E> f = head;
+            if (f == null) {
+                return null;
+            }
+            unlink(f);
+            f.acquire();
+            return f.item;
         }
 
         @Override public E pollLast() {
-            return hb.take(super.pollLast());
+            Node<E> l = tail;
+            if (l == null) {
+                return null;
+            }
+            unlink(l);
+            l.acquire();
+            return l.item;
+        }
+
+        @Override public E getFirst() {
+            E x = peekFirst();
+            if (x == null) {
+                throw new NoSuchElementException();
+            }
+            return x;
+        }
+
+        @Override public E getLast() {
+            E x = peekLast();
+            if (x == null) {
+                throw new NoSuchElementException();
+            }
+            return x;
         }
 
         @Override public E peekFirst() {
-            return hb.see(super.peekFirst());
+            Node<E> f = head;
+            if (f == null) {
+                return null;
+            }
+            f.acquire();
+            return f.item;
         }
 
         @Override public E peekLast() {
-            return hb.see(super.peekLast());
+            Node<E> l = tail;
+            if (l == null) {
+                return null;
+            }
+            l.acquire();
+            return l.item;
         }
 
         @Override public boolean removeFirstOccurrence(Object o) {
-            Object victim = o == null ? null : firstEqual(o, iterator());
-            boolean removed = super.removeFirstOccurrence(o);
-            if (removed) hb.take(victim);
-            return removed;
+            if (o == null) {
+                return false;
+            }
+            for (Node<E> n = head; n != null; n = n.next) {
+                if (o.equals(n.item)) {
+                    unlink(n);
+                    n.acquire();
+                    return true;
+                }
+            }
+            return false;
         }
 
         @Override public boolean removeLastOccurrence(Object o) {
-            Object victim = o == null ? null : firstEqual(o, descendingIterator());
-            boolean removed = super.removeLastOccurrence(o);
-            if (removed) hb.take(victim);
-            return removed;
+            if (o == null) {
+                return false;
+            }
+            for (Node<E> n = tail; n != null; n = n.prev) {
+                if (o.equals(n.item)) {
+                    unlink(n);
+                    n.acquire();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override public boolean add(E e) {
+            linkLast(e);
+            return true;
+        }
+
+        @Override public boolean offer(E e) {
+            linkLast(e);
+            return true;
+        }
+
+        @Override public E remove() {
+            return removeFirst();
+        }
+
+        @Override public E poll() {
+            return pollFirst();
+        }
+
+        @Override public E element() {
+            return getFirst();
+        }
+
+        @Override public E peek() {
+            return peekFirst();
+        }
+
+        @Override public void push(E e) {
+            linkFirst(e);
+        }
+
+        @Override public E pop() {
+            return removeFirst();
+        }
+
+        @Override public boolean remove(Object o) {
+            return removeFirstOccurrence(o);
+        }
+
+        @Override public boolean contains(Object o) {
+            if (o == null) {
+                return false;
+            }
+            for (Node<E> n = head; n != null; n = n.next) {
+                if (o.equals(n.item)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override public int size() {
+            return size;
+        }
+
+        @Override public boolean isEmpty() {
+            return size == 0;
         }
 
         @Override public void clear() {
-            super.clear();
-            hb.clear();
+            for (Node<E> n = head; n != null; ) {
+                Node<E> next = n.next;
+                n.linked = false;
+                n.prev = null;
+                n.next = null;
+                n = next;
+            }
+            head = null;
+            tail = null;
+            size = 0;
         }
 
         @Override public Object[] toArray() {
-            hb.seeAll(this);
-            return super.toArray();
+            Object[] a = new Object[size];
+            int i = 0;
+            for (Node<E> n = head; n != null; n = n.next) {
+                n.acquire();
+                a[i++] = n.item;
+            }
+            return a;
         }
 
-        @Override public <T> T[] toArray(T[] a) {
-            hb.seeAll(this);
-            return super.toArray(a);
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> T[] toArray(T[] a) {
+            if (a.length < size) {
+                a = (T[]) Array.newInstance(a.getClass().getComponentType(), size);
+            }
+            int i = 0;
+            Object[] result = a;
+            for (Node<E> n = head; n != null; n = n.next) {
+                n.acquire();
+                result[i++] = n.item;
+            }
+            if (a.length > size) {
+                a[size] = null;
+            }
+            return a;
+        }
+
+        @Override public String toString() {
+            return toStringFromSnapshot(this, toArray());
         }
 
         @Override public Iterator<E> iterator() {
-            return wrapBackingIterator(super.iterator(), hb);
+            return new NodeIterator(false);
         }
 
         @Override public Iterator<E> descendingIterator() {
-            return wrapBackingIterator(super.descendingIterator(), hb);
+            return new NodeIterator(true);
+        }
+
+        private final class NodeIterator implements Iterator<E> {
+            private final boolean descending;
+            private Node<E> next;
+            private Node<E> lastRet;
+
+            NodeIterator(boolean descending) {
+                this.descending = descending;
+                this.next = descending ? tail : head;
+            }
+
+            @Override public boolean hasNext() {
+                return next != null;
+            }
+
+            @Override public E next() {
+                if (next == null) {
+                    throw new NoSuchElementException();
+                }
+                lastRet = next;
+                next = descending ? next.prev : next.next;
+                lastRet.acquire();
+                return lastRet.item;
+            }
+
+            @Override public void remove() {
+                if (lastRet == null) {
+                    throw new IllegalStateException();
+                }
+                if (lastRet.linked) {
+                    unlink(lastRet);
+                }
+                lastRet = null;
+            }
         }
 
         @Override public boolean removeIf(Predicate<? super E> filter) {
-            hb.seeAll(this);
-            try {
-                return super.removeIf(filter);
-            } finally {
-                hb.retainPresent(this);
+            Objects.requireNonNull(filter);
+            boolean removed = false;
+            for (Node<E> n = head; n != null; ) {
+                Node<E> next = n.next;
+                n.acquire();
+                if (filter.test(n.item)) {
+                    unlink(n);
+                    removed = true;
+                }
+                n = next;
             }
+            return removed;
         }
 
         @Override public boolean removeAll(Collection<?> c) {
-            hb.seeAll(this);
-            try {
-                return super.removeAll(c);
-            } finally {
-                hb.retainPresent(this);
+            Objects.requireNonNull(c);
+            boolean modified = false;
+            for (Node<E> n = head; n != null; ) {
+                Node<E> next = n.next;
+                n.acquire();
+                if (c.contains(n.item)) {
+                    unlink(n);
+                    modified = true;
+                }
+                n = next;
             }
+            return modified;
         }
 
         @Override public boolean retainAll(Collection<?> c) {
-            hb.seeAll(this);
-            try {
-                return super.retainAll(c);
-            } finally {
-                hb.retainPresent(this);
+            Objects.requireNonNull(c);
+            boolean modified = false;
+            for (Node<E> n = head; n != null; ) {
+                Node<E> next = n.next;
+                n.acquire();
+                if (!c.contains(n.item)) {
+                    unlink(n);
+                    modified = true;
+                }
+                n = next;
             }
+            return modified;
         }
     }
 
     /**
-     * PriorityQueue whose insert/remove primitives carry per-element publication. peek() is NOT hooked
-     * (DelayQueue peeks internally to decide whether anything is due); wrappers call {@code hb.see} on the
-     * element they actually return.
+     * PriorityQueue whose slots carry per-occurrence publication clocks. {@link #peek()} is NOT hooked
+     * (DelayQueue peeks internally to decide whether anything is due); callers use {@link #peekAndSee()}
+     * when returning an element to user code, acquiring ONLY that exact heap-root slot's clock.
      */
-    static final class HbPriorityQueue<E> extends PriorityQueue<E> {
-        final ElementHb hb = new ElementHb();
+    static final class HbPriorityQueue<E> extends AbstractQueue<E> {
+        private final PriorityQueue<Node<E>> pq;
 
         HbPriorityQueue(int initialCapacity) {
-            super(initialCapacity);
+            this(initialCapacity, null);
         }
 
-        HbPriorityQueue(int initialCapacity, Comparator<? super E> comparator) {
-            super(initialCapacity, comparator);
+        HbPriorityQueue(int initialCapacity, final Comparator<? super E> comparator) {
+            this.pq = new PriorityQueue<>(initialCapacity, new Comparator<Node<E>>() {
+                @Override
+                @SuppressWarnings("unchecked")
+                public int compare(Node<E> a, Node<E> b) {
+                    if (comparator != null) {
+                        return comparator.compare(a.item, b.item);
+                    }
+                    return ((Comparable<? super E>) a.item).compareTo(b.item);
+                }
+            });
         }
 
         @Override public boolean offer(E e) {
-            boolean added = super.offer(e);
-            if (added) hb.put(e);
-            return added;
+            if (e == null) {
+                throw new NullPointerException();
+            }
+            return pq.offer(Node.capture(e));
         }
 
         @Override public E poll() {
-            return hb.take(super.poll());
+            Node<E> n = pq.poll();
+            if (n == null) {
+                return null;
+            }
+            n.linked = false;
+            n.acquire();
+            return n.item;
+        }
+
+        @Override public E peek() {
+            Node<E> n = pq.peek();
+            return n != null ? n.item : null;
+        }
+
+        E peekAndSee() {
+            Node<E> n = pq.peek();
+            if (n == null) {
+                return null;
+            }
+            n.acquire();
+            return n.item;
+        }
+
+        Object[] snapshotNodes() {
+            return pq.toArray();
+        }
+
+        boolean removeNode(Node<E> node) {
+            if (node == null || !node.linked) {
+                return false;
+            }
+            for (Iterator<Node<E>> it = pq.iterator(); it.hasNext(); ) {
+                if (it.next() == node) {
+                    it.remove();
+                    node.linked = false;
+                    return true;
+                }
+            }
+            node.linked = false;
+            return false;
+        }
+
+        void purgeCancelledFutures() {
+            for (Iterator<Node<E>> it = pq.iterator(); it.hasNext(); ) {
+                Node<E> n = it.next();
+                if (n.item instanceof Future<?> && ((Future<?>) n.item).isCancelled()) {
+                    it.remove();
+                    n.linked = false;
+                }
+            }
+        }
+
+        @Override public int size() {
+            return pq.size();
+        }
+
+        @Override public boolean isEmpty() {
+            return pq.isEmpty();
+        }
+
+        @Override public boolean contains(Object o) {
+            if (o == null) {
+                return false;
+            }
+            for (Node<E> n : pq) {
+                if (o.equals(n.item)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         @Override public boolean remove(Object o) {
-            Object victim = o == null ? null : firstEqual(o, iterator());
-            boolean removed = super.remove(o);
-            if (removed) hb.take(victim);
-            return removed;
+            if (o == null) {
+                return false;
+            }
+            for (Iterator<Node<E>> it = pq.iterator(); it.hasNext(); ) {
+                Node<E> n = it.next();
+                if (o.equals(n.item)) {
+                    it.remove();
+                    n.linked = false;
+                    n.acquire();
+                    return true;
+                }
+            }
+            return false;
         }
 
         @Override public void clear() {
-            super.clear();
-            hb.clear();
+            for (Node<E> n : pq) {
+                n.linked = false;
+            }
+            pq.clear();
         }
 
         @Override public Object[] toArray() {
-            hb.seeAll(this);
-            return super.toArray();
+            Object[] raw = pq.toArray();
+            Object[] out = new Object[raw.length];
+            for (int i = 0; i < raw.length; i++) {
+                @SuppressWarnings("unchecked")
+                Node<E> n = (Node<E>) raw[i];
+                n.acquire();
+                out[i] = n.item;
+            }
+            return out;
         }
 
-        @Override public <T> T[] toArray(T[] a) {
-            hb.seeAll(this);
-            return super.toArray(a);
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> T[] toArray(T[] a) {
+            Object[] raw = pq.toArray();
+            if (a.length < raw.length) {
+                a = (T[]) Array.newInstance(a.getClass().getComponentType(), raw.length);
+            }
+            Object[] result = a;
+            for (int i = 0; i < raw.length; i++) {
+                Node<E> n = (Node<E>) raw[i];
+                n.acquire();
+                result[i] = n.item;
+            }
+            if (a.length > raw.length) {
+                a[raw.length] = null;
+            }
+            return a;
+        }
+
+        @Override public String toString() {
+            return toStringFromSnapshot(this, toArray());
         }
 
         @Override public Iterator<E> iterator() {
-            return wrapBackingIterator(super.iterator(), hb);
+            final Iterator<Node<E>> it = pq.iterator();
+            return new Iterator<E>() {
+                private Node<E> lastRet;
+
+                @Override public boolean hasNext() {
+                    return it.hasNext();
+                }
+
+                @Override public E next() {
+                    lastRet = it.next();
+                    lastRet.acquire();
+                    return lastRet.item;
+                }
+
+                @Override public void remove() {
+                    if (lastRet == null) {
+                        throw new IllegalStateException();
+                    }
+                    it.remove();
+                    lastRet.linked = false;
+                    lastRet = null;
+                }
+            };
         }
 
         @Override public boolean removeIf(Predicate<? super E> filter) {
-            hb.seeAll(this);
-            try {
-                return super.removeIf(filter);
-            } finally {
-                hb.retainPresent(this);
+            Objects.requireNonNull(filter);
+            boolean removed = false;
+            for (Iterator<Node<E>> it = pq.iterator(); it.hasNext(); ) {
+                Node<E> n = it.next();
+                n.acquire();
+                if (filter.test(n.item)) {
+                    it.remove();
+                    n.linked = false;
+                    removed = true;
+                }
             }
+            return removed;
         }
 
         @Override public boolean removeAll(Collection<?> c) {
-            hb.seeAll(this);
-            try {
-                return super.removeAll(c);
-            } finally {
-                hb.retainPresent(this);
+            Objects.requireNonNull(c);
+            boolean modified = false;
+            for (Iterator<Node<E>> it = pq.iterator(); it.hasNext(); ) {
+                Node<E> n = it.next();
+                n.acquire();
+                if (c.contains(n.item)) {
+                    it.remove();
+                    n.linked = false;
+                    modified = true;
+                }
             }
+            return modified;
         }
 
         @Override public boolean retainAll(Collection<?> c) {
-            hb.seeAll(this);
-            try {
-                return super.retainAll(c);
-            } finally {
-                hb.retainPresent(this);
+            Objects.requireNonNull(c);
+            boolean modified = false;
+            for (Iterator<Node<E>> it = pq.iterator(); it.hasNext(); ) {
+                Node<E> n = it.next();
+                n.acquire();
+                if (!c.contains(n.item)) {
+                    it.remove();
+                    n.linked = false;
+                    modified = true;
+                }
             }
+            return modified;
         }
     }
 }

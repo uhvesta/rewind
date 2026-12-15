@@ -3367,6 +3367,10 @@ fn parse_quoted_literal_at(src: &str, pos: usize) -> Option<(String, usize)> {
     None
 }
 
+fn next_char_len(s: &str, i: usize) -> usize {
+    s[i..].chars().next().map_or(1, char::len_utf8)
+}
+
 fn extract_balanced_parens(src: &str, open_paren_pos: usize) -> Option<(&str, usize)> {
     let bytes = src.as_bytes();
     if bytes.get(open_paren_pos) != Some(&b'(') {
@@ -3391,7 +3395,7 @@ fn extract_balanced_parens(src: &str, open_paren_pos: usize) -> Option<(&str, us
             }
             _ => {}
         }
-        i += 1;
+        i += next_char_len(src, i);
     }
     None
 }
@@ -3427,7 +3431,7 @@ fn split_top_level_comma_args(inner: &str) -> Vec<&str> {
             }
             _ => {}
         }
-        i += 1;
+        i += next_char_len(inner, i);
     }
     out.push(&inner[start..]);
     out
@@ -3532,7 +3536,7 @@ fn extract_include_literals(span: &str) -> (Vec<String>, bool) {
         }
         // Unquoted token inside include(...) suggests variable/expression.
         dynamic = true;
-        i += 1;
+        i += next_char_len(span, i);
     }
     (literals, dynamic)
 }
@@ -3560,7 +3564,7 @@ fn extract_groovy_rhs_expr(src: &str, start: usize) -> (&str, usize) {
             }
             _ => {}
         }
-        i += 1;
+        i += next_char_len(src, i);
     }
     (&src[start..], bytes.len())
 }
@@ -3585,7 +3589,7 @@ fn extract_groovy_unparen_arg_span(src: &str, start: usize) -> (&str, usize) {
             }
             _ => {}
         }
-        i += 1;
+        i += next_char_len(src, i);
     }
     (&src[start..], bytes.len())
 }
@@ -3623,7 +3627,10 @@ fn parse_gradle_settings_layout(project_root: &Path) -> GradleProjectLayout {
             i += 1;
             continue;
         }
-        let prev_is_ident = i > 0 && (is_ident_byte(bytes[i - 1]) || bytes[i - 1] == b'.');
+        let prev_is_ident = stripped[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.');
         if !prev_is_ident {
             if stripped[i..].starts_with("includeBuild") {
                 let after_kw = i + "includeBuild".len();
@@ -3744,7 +3751,7 @@ fn parse_gradle_settings_layout(project_root: &Path) -> GradleProjectLayout {
                 }
             }
         }
-        i += 1;
+        i += next_char_len(&stripped, i);
     }
 
     for (proj_parts, dir_parts) in &layout.project_to_dir {
@@ -9581,6 +9588,35 @@ mod tests {
                 .any(|e| e.contains("outside build root")),
             "{:?}",
             esc_dir_summary.scan_errors
+        );
+    }
+
+    #[test]
+    fn ab_stat_01_parse_gradle_settings_layout_handles_non_ascii_without_panicking() {
+        let proj = tempdir().unwrap();
+        fs::write(
+            proj.path().join("settings.gradle.kts"),
+            concat!(
+                "val café = \"app\"\n",
+                "include(café)\n",
+                "val 日本語 = \"ignored\"\n",
+                "include(\":modules:café-lib\", \":app\")\n",
+                "project(\":modules:café-lib\").projectDir = file(\"custom/café\")\n",
+            ),
+        )
+        .unwrap();
+
+        let layout = parse_gradle_settings_layout(proj.path());
+        assert!(layout.has_settings_file);
+        assert_eq!(
+            layout.project_to_dir.get(&vec!["app".to_string()]),
+            Some(&vec!["app".to_string()])
+        );
+        assert_eq!(
+            layout
+                .project_to_dir
+                .get(&vec!["modules".to_string(), "café-lib".to_string()]),
+            Some(&vec!["custom".to_string(), "café".to_string()])
         );
     }
 }

@@ -668,6 +668,44 @@ def _reapply_always_on_hooks_if_active() -> None:
         threading.Lock = _AlwaysOnLock  # type: ignore[misc, assignment]
 
 
+_PLUGIN_PATCHES_LOCK = _orig.orig_Lock()
+_PLUGIN_EARLY_PENDING_OWNERSHIP: bool = False
+
+
+def _claim_early_plugin_patch_ownership(config: pytest.Config | None) -> None:
+    global _PLUGIN_EARLY_PENDING_OWNERSHIP
+    with _PLUGIN_PATCHES_LOCK:
+        if _PLUGIN_EARLY_PENDING_OWNERSHIP:
+            _PLUGIN_EARLY_PENDING_OWNERSHIP = False
+            if config is not None:
+                setattr(config, "_rewind_plugin_owns_patches", True)
+
+
+def _install_plugin_global_patches(
+    config: pytest.Config | None, *, from_early_hook: bool = False
+) -> None:
+    global _PLUGIN_EARLY_PENDING_OWNERSHIP
+    with _PLUGIN_PATCHES_LOCK:
+        if _PLUGIN_EARLY_PENDING_OWNERSHIP:
+            _PLUGIN_EARLY_PENDING_OWNERSHIP = False
+            if config is not None:
+                setattr(config, "_rewind_plugin_owns_patches", True)
+            if not is_patched():
+                install_patches()
+            return
+        if config is not None and getattr(config, "_rewind_plugin_owns_patches", False):
+            if not is_patched():
+                install_patches()
+            return
+        if is_patched():
+            return
+        install_patches()
+        if config is not None:
+            setattr(config, "_rewind_plugin_owns_patches", True)
+        if from_early_hook:
+            _PLUGIN_EARLY_PENDING_OWNERSHIP = True
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_load_initial_conftests(
     early_config: pytest.Config, parser: pytest.Parser, args: list[str]
@@ -680,12 +718,13 @@ def pytest_load_initial_conftests(
         or any(a.startswith(p) for p in _SOTA_CLI_OPTIONS)
         for a in args
     ):
-        install_patches()
+        _install_plugin_global_patches(early_config, from_early_hook=True)
 
 
 def pytest_configure(config: pytest.Config) -> None:
     if is_multiprocessing_child():
         return
+    _claim_early_plugin_patch_ownership(config)
     config.addinivalue_line(
         "markers",
         "rewind(seeds=20, seed=0, strategy='pct', depth=3, max_steps=100000): run test under rewindpy scheduler",
@@ -704,7 +743,7 @@ def pytest_configure(config: pytest.Config) -> None:
         if nonneg_val is not None and int(nonneg_val) < 0:
             raise pytest.UsageError(f"{nonneg_opt} must be >= 0, got {nonneg_val}")
     if config.getoption("--rewind") or any(config.getoption(opt) for opt in _PATCH_TRIGGER_PREFIXES):
-        install_patches()
+        _install_plugin_global_patches(config)
 
     always_on_enabled = _is_always_on_enabled(config)
     if always_on_enabled:
@@ -729,7 +768,7 @@ def pytest_configure(config: pytest.Config) -> None:
         cfg = SotaRuntimeConfig(**sota_kwargs)
         set_sota_config(cfg)
         setattr(config, "_rewind_sota_configured", True)
-        install_patches()
+        _install_plugin_global_patches(config)
         if detect_async_leaks:
             install_sota_async_hooks()
             setattr(config, "_rewind_sota_async_hooks", True)
@@ -739,6 +778,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
+    global _PLUGIN_EARLY_PENDING_OWNERSHIP
     if is_multiprocessing_child():
         return
     if getattr(config, "_rewind_always_on_recorder", None) is not None:
@@ -761,6 +801,16 @@ def pytest_unconfigure(config: pytest.Config) -> None:
             delattr(config, "_rewind_sota_configured")
         except AttributeError:
             pass
+    owns_patches = bool(getattr(config, "_rewind_plugin_owns_patches", False))
+    try:
+        delattr(config, "_rewind_plugin_owns_patches")
+    except AttributeError:
+        pass
+    if owns_patches:
+        with _PLUGIN_PATCHES_LOCK:
+            _PLUGIN_EARLY_PENDING_OWNERSHIP = False
+            if is_patched() and get_active_scheduler() is None:
+                uninstall_patches()
 
 
 def pytest_collection_modifyitems(

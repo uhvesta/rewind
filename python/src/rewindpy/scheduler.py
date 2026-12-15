@@ -26,7 +26,7 @@ import types
 import warnings
 import weakref
 from collections import deque
-from collections.abc import Iterable, Sequence, Set as AbstractSet
+from collections.abc import Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -157,12 +157,147 @@ def _is_within_root(real_path: str, real_root: str) -> bool:
     return real_path == real_root or real_path.startswith(real_root + os.sep)
 
 
+_INT_DIRECT_REPR_MAX_BITS = 512
+_UNSET_SLOT_SENTINEL = object()
+_UNREADABLE_ATTR_SENTINEL = object()
+_NON_ORDINARY_INSTANCE_ATTR_TYPES = (
+    type,
+    types.ModuleType,
+    types.FunctionType,
+    types.BuiltinFunctionType,
+    types.CodeType,
+    types.FrameType,
+)
+
+
+def _encode_deterministic_int(val: int) -> str:
+    """Encode an int deterministically without triggering Python's str-digit limit."""
+    if isinstance(val, bool):
+        return repr(val)
+    iv = int(val)
+    bl = iv.bit_length()
+    if bl <= _INT_DIRECT_REPR_MAX_BITS:
+        if type(val) is int:
+            return repr(iv)
+        try:
+            return repr(val)
+        except Exception:
+            pass
+    nbytes = max(1, (bl + 7) // 8)
+    payload = abs(iv).to_bytes(nbytes, "big")
+    digest = hashlib.sha256(payload).hexdigest()[:16]
+    sign = "-" if iv < 0 else ""
+    prefix = "" if type(val) is int else f"{type(val).__qualname__}:"
+    return f"{prefix}{sign}int({bl}b:{digest})"
+
+
 def _safe_repr(obj: Any) -> str:
     """Return repr(obj) with a deterministic fallback if __repr__ fails."""
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        return _encode_deterministic_int(obj)
     try:
         return repr(obj)
     except Exception:
         return f"<{type(obj).__qualname__}>"
+
+
+def _safe_attr_key_str(key: Any) -> str:
+    if isinstance(key, str):
+        return key
+    if isinstance(key, int) and not isinstance(key, bool):
+        return _encode_deterministic_int(key)
+    return _safe_repr(key)
+
+
+def _is_non_fingerprinted_runtime_obj(obj: Any) -> bool:
+    """Return True for Rewind internal runtime/scheduler objects whose dicts vary per run."""
+    if isinstance(
+        obj,
+        (
+            RewindScheduler,
+            ProcessWatchdog,
+            EventWriter,
+            ScheduleWriter,
+            ManifestRecorder,
+            TempPathTracker,
+        ),
+    ):
+        return True
+    mod_name = getattr(type(obj), "__module__", "") or ""
+    if mod_name in (
+        "rewindpy.runtime",
+        "rewindpy.protocol",
+        "rewindpy.manifest",
+        "rewindpy.monitor",
+        "rewindpy.capsule_v2",
+        "rewindpy.detectors_sota",
+        "rewindpy.stacklet",
+        "rewindpy.bytecode_engine",
+        "rewindpy.crash_slicer",
+        "rewindpy.native_bridge",
+    ):
+        return True
+    return False
+
+
+def _extract_instance_attrs(obj: Any) -> list[tuple[str, Any]] | None:
+    """Extract sorted (attr_name, value) pairs from __slots__ and __dict__ on ordinary instances."""
+    if isinstance(obj, _NON_ORDINARY_INSTANCE_ATTR_TYPES):
+        return None
+    if _is_non_fingerprinted_runtime_obj(obj):
+        return None
+    asyncio_mod = sys.modules.get("asyncio")
+    loop_cls = getattr(asyncio_mod, "AbstractEventLoop", None) if asyncio_mod is not None else None
+    if loop_cls is not None and isinstance(obj, loop_cls):
+        return None
+    if inspect.iscoroutine(obj) or inspect.isgenerator(obj) or inspect.isasyncgen(obj):
+        return None
+    cls = type(obj)
+    attrs: dict[str, Any] = {}
+    found_storage = False
+    for base in cls.__mro__:
+        base_dict = base.__dict__
+        if "__slots__" not in base_dict:
+            continue
+        found_storage = True
+        slots_spec = base_dict["__slots__"]
+        if isinstance(slots_spec, str):
+            slot_names: Iterable[Any] = (slots_spec,)
+        elif isinstance(slots_spec, Iterable):
+            slot_names = slots_spec
+        else:
+            continue
+        for slot_name in slot_names:
+            if not isinstance(slot_name, str) or slot_name in ("__dict__", "__weakref__"):
+                continue
+            if slot_name.startswith("__") and not slot_name.endswith("__"):
+                stripped = base.__name__.lstrip("_")
+                attr_name = f"_{stripped}{slot_name}" if stripped else slot_name
+            else:
+                attr_name = slot_name
+            if attr_name in attrs:
+                continue
+            descr = base_dict.get(attr_name)
+            if isinstance(descr, types.MemberDescriptorType):
+                try:
+                    attrs[attr_name] = descr.__get__(obj, cls)
+                except AttributeError:
+                    attrs[attr_name] = _UNSET_SLOT_SENTINEL
+                except Exception:
+                    attrs[attr_name] = _UNREADABLE_ATTR_SENTINEL
+    try:
+        obj_dict = object.__getattribute__(obj, "__dict__")
+    except Exception:
+        obj_dict = None
+    if isinstance(obj_dict, Mapping):
+        found_storage = True
+        for k, v in obj_dict.items():
+            sk = _safe_attr_key_str(k)
+            if sk not in attrs:
+                attrs[sk] = v
+    if not found_storage:
+        return None
+    return sorted(attrs.items(), key=lambda kv: kv[0])
 
 
 _active_scheduler: RewindScheduler | None = None
@@ -1816,6 +1951,7 @@ class RewindScheduler:
         self._saw_multiple_asyncio_tasks: bool = False
         self._asyncio_task_nums: dict[int, int] = {}
         self._next_asyncio_task_num: int = 0
+        self._reserved_eager_task_nums: dict[str, tuple[int, int]] = {}
         self._asyncio_future_nums: dict[int, int] = {}
         self._next_asyncio_future_num: int = 0
         self._asyncio_waitable_seqs: dict[int, int] = {}
@@ -4639,8 +4775,14 @@ class RewindScheduler:
     def _describe_asyncio_arg_locked(
         self, arg: Any, *, _depth: int = 0, _seen: dict[int, int] | None = None
     ) -> str:
-        if arg is None or isinstance(arg, (bool, int, float)):
+        if arg is _UNSET_SLOT_SENTINEL:
+            return "<unset>"
+        if arg is _UNREADABLE_ATTR_SENTINEL:
+            return "<error>"
+        if arg is None or isinstance(arg, (bool, float)):
             return repr(arg)
+        if isinstance(arg, int):
+            return _encode_deterministic_int(arg)
         if isinstance(arg, str):
             if len(arg) <= 32:
                 return repr(arg)
@@ -4825,7 +4967,22 @@ class RewindScheduler:
             return self._describe_asyncio_callback_locked(
                 None, arg, (), _depth=_depth + 1, _seen=_seen
             )
-        return type(arg).__qualname__
+        if isinstance(arg, BaseException):
+            seen = _seen if _seen is not None else {}
+            rid = id(arg)
+            if rid in seen:
+                return f"<cycle:{type(arg).__qualname__}@{seen[rid]}>"
+            if _depth >= 4:
+                return type(arg).__qualname__
+            seen[rid] = _depth
+            try:
+                args_sig = self._describe_asyncio_arg_locked(
+                    getattr(arg, "args", ()), _depth=_depth + 1, _seen=seen
+                )
+                return f"{type(arg).__qualname__}{args_sig}"
+            finally:
+                seen.pop(rid, None)
+        return self._describe_instance_locked(arg, _depth=_depth, _seen=_seen)
 
     def _lookup_sync_res_id_locked(self, obj: Any) -> str | None:
         raw_id = id(obj)
@@ -4844,8 +5001,61 @@ class RewindScheduler:
                 return st.res_id
         return None
 
-    def _describe_asyncio_receiver_locked(self, loop: Any, obj: Any) -> str:
-        """Return a deterministic label for a bound callback receiver."""
+    def _describe_instance_locked(
+        self, obj: Any, *, _depth: int = 0, _seen: dict[int, int] | None = None
+    ) -> str:
+        """Return a deterministic bounded structural fingerprint for an ordinary instance."""
+        cls = type(obj)
+        if obj is self or isinstance(obj, RewindScheduler):
+            return "RewindScheduler"
+        if isinstance(obj, type):
+            return f"{obj.__module__}.{obj.__qualname__}"
+        if isinstance(obj, types.ModuleType):
+            return f"module:{getattr(obj, '__name__', '')}"
+        if isinstance(obj, _NON_ORDINARY_INSTANCE_ATTR_TYPES) or _is_non_fingerprinted_runtime_obj(obj):
+            return cls.__qualname__
+        seen = _seen if _seen is not None else {}
+        rid = id(obj)
+        if rid in seen:
+            return f"<cycle:{cls.__qualname__}@{seen[rid]}>"
+        if _depth >= 4:
+            return cls.__qualname__
+        seen[rid] = _depth
+        try:
+            attrs = _extract_instance_attrs(obj)
+            if not attrs:
+                return cls.__qualname__
+            n = len(attrs)
+            if n <= 256:
+                attr_sigs = [
+                    f"{k}={self._describe_asyncio_arg_locked(v, _depth=_depth + 1, _seen=seen)}"
+                    for k, v in attrs
+                ]
+            else:
+                attr_sigs = (
+                    [
+                        f"{k}={self._describe_asyncio_arg_locked(v, _depth=_depth + 1, _seen=seen)}"
+                        for k, v in attrs[:128]
+                    ]
+                    + [f"<...{n - 256}...>"]
+                    + [
+                        f"{k}={self._describe_asyncio_arg_locked(v, _depth=_depth + 1, _seen=seen)}"
+                        for k, v in attrs[-128:]
+                    ]
+                )
+            return f"{cls.__qualname__}{{{self._format_asyncio_arg_sigs(attr_sigs)}}}"
+        finally:
+            seen.pop(rid, None)
+
+    def _describe_asyncio_receiver_locked(
+        self,
+        loop: Any,
+        obj: Any,
+        *,
+        _depth: int = 0,
+        _seen: dict[int, int] | None = None,
+    ) -> str:
+        """Return a deterministic label or structural fingerprint for a bound callback receiver."""
         if self._is_asyncio_task_obj(obj):
             return self._get_asyncio_task_label_locked(obj)
         if self._is_asyncio_future_obj(obj):
@@ -4857,7 +5067,29 @@ class RewindScheduler:
         sync_res = self._lookup_sync_res_id_locked(obj)
         if sync_res is not None:
             return sync_res
-        return type(obj).__qualname__
+        if isinstance(
+            obj,
+            (
+                bool,
+                int,
+                float,
+                str,
+                bytes,
+                bytearray,
+                memoryview,
+                tuple,
+                list,
+                dict,
+                types.MappingProxyType,
+                _orig.orig_builtins_set,
+                _orig.orig_builtins_frozenset,
+                functools.partial,
+                types.FunctionType,
+                BaseException,
+            ),
+        ):
+            return self._describe_asyncio_arg_locked(obj, _depth=_depth + 1, _seen=_seen)
+        return self._describe_instance_locked(obj, _depth=_depth, _seen=_seen)
 
     def _describe_function_captures_locked(
         self,
@@ -4893,24 +5125,24 @@ class RewindScheduler:
             parts.append(f"d=({self._format_asyncio_arg_sigs(def_sigs)})")
         kwdefaults = getattr(fn, "__kwdefaults__", None)
         if isinstance(kwdefaults, dict) and kwdefaults:
-            keys = sorted(kwdefaults.keys(), key=lambda k: str(k))
+            keys = sorted(kwdefaults.keys(), key=_safe_attr_key_str)
             n_kw = len(keys)
             if n_kw <= 256:
                 kw_sigs = [
-                    f"{k if isinstance(k, str) else repr(k)}="
+                    f"{k if isinstance(k, str) else self._describe_asyncio_arg_locked(k, _depth=_depth + 1, _seen=_seen)}="
                     f"{self._describe_asyncio_arg_locked(kwdefaults[k], _depth=_depth + 1, _seen=_seen)}"
                     for k in keys
                 ]
             else:
                 kw_sigs = (
                     [
-                        f"{k if isinstance(k, str) else repr(k)}="
+                        f"{k if isinstance(k, str) else self._describe_asyncio_arg_locked(k, _depth=_depth + 1, _seen=_seen)}="
                         f"{self._describe_asyncio_arg_locked(kwdefaults[k], _depth=_depth + 1, _seen=_seen)}"
                         for k in keys[:128]
                     ]
                     + [f"<...{n_kw - 256}...>"]
                     + [
-                        f"{k if isinstance(k, str) else repr(k)}="
+                        f"{k if isinstance(k, str) else self._describe_asyncio_arg_locked(k, _depth=_depth + 1, _seen=_seen)}="
                         f"{self._describe_asyncio_arg_locked(kwdefaults[k], _depth=_depth + 1, _seen=_seen)}"
                         for k in keys[-128:]
                     ]
@@ -4968,7 +5200,9 @@ class RewindScheduler:
                     fn = getattr(callback, "__name__", None) or "step"
                 else:
                     fn = getattr(callback, "__name__", None) or "call"
-                base = f"{self._describe_asyncio_receiver_locked(loop, cb_self)}.{fn}"
+                base = (
+                    f"{self._describe_asyncio_receiver_locked(loop, cb_self, _depth=_depth, _seen=seen)}.{fn}"
+                )
                 if (
                     not self._is_asyncio_task_obj(cb_self)
                     and not self._is_asyncio_future_obj(cb_self)
@@ -4998,8 +5232,12 @@ class RewindScheduler:
                     self._describe_asyncio_arg_locked(a, _depth=_depth + 1, _seen=seen)
                     for a in p_args
                 ]
-                for k in sorted(p_kw.keys(), key=lambda key: str(key)):
-                    k_str = k if isinstance(k, str) else repr(k)
+                for k in sorted(p_kw.keys(), key=_safe_attr_key_str):
+                    k_str = (
+                        k
+                        if isinstance(k, str)
+                        else self._describe_asyncio_arg_locked(k, _depth=_depth + 1, _seen=seen)
+                    )
                     v_sig = self._describe_asyncio_arg_locked(
                         p_kw[k], _depth=_depth + 1, _seen=seen
                     )
@@ -5016,7 +5254,11 @@ class RewindScheduler:
                     code = getattr(callback, "__code__", None)
                     if code is not None:
                         scalar_consts = [
-                            repr(c[:16] if isinstance(c, str) else c)
+                            (
+                                _encode_deterministic_int(c)
+                                if isinstance(c, int) and not isinstance(c, bool)
+                                else repr(c[:16] if isinstance(c, str) else c)
+                            )
                             for c in getattr(code, "co_consts", ())
                             if c is not None and isinstance(c, (bool, int, float, str))
                         ]
@@ -6925,10 +7167,67 @@ class RewindScheduler:
                 pass
         return num
 
+    def get_cf_future_id(self, fut: Any) -> int | None:
+        """Return the per-session ID of a registered concurrent.futures.Future, if any."""
+        with self._sched_lock:
+            return self._cf_future_nums.get(id(fut))
+
     def register_cf_future(self, fut: Any) -> int:
         """Assign and return a deterministic creation ID for a concurrent.futures.Future."""
         with self._sched_lock:
             return self._get_or_alloc_cf_future_num_locked(fut)
+
+    def register_cf_futures_ordered(self, futures: Sequence[Any]) -> None:
+        """Assign stable per-session IDs in sequence order to unregistered concurrent.futures.Future objects."""
+        if self._should_bypass_sync():
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return
+            for fut in futures:
+                if (
+                    getattr(fut, "_rewind_cf_seq", None) is None
+                    and getattr(fut, "_rewind_id", None) is None
+                    and id(fut) not in self._cf_future_nums
+                ):
+                    self._get_or_alloc_cf_future_num_locked(fut)
+
+    def report_non_replayable_cf_futures(self, *, count: int, op: str, loc: str = "") -> None:
+        """Reject an ambiguous unordered collection of multiple unregistered futures as non-replayable."""
+        with self._sched_lock:
+            self.replayable = False
+            self.had_unmanaged = True
+            self._in_turbo_prefix = False
+            if not self._abort_requested:
+                caller = self.get_managed_thread()
+                tid_name = caller.name if caller is not None else "T0"
+                eff_loc = self._turbo_eff_loc_locked(loc, caller.loc if caller is not None else "")
+                self._emit_event_locked(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=tid_name,
+                    kind="UNMANAGED",
+                    op=op,
+                    loc=eff_loc,
+                    res="futures",
+                    detail=f"unregistered={count}",
+                )
+                self.result_status = "unmanaged_error"
+                self.failure_info = FailureInfo(
+                    kind="unmanaged_error",
+                    message=(
+                        f"Non-replayable unordered collection of {count} unregistered "
+                        f"concurrent.futures.Future objects in {op}"
+                    ),
+                    step=self.current_step,
+                    thread=tid_name,
+                    location=self._parse_loc_info(eff_loc),
+                )
+                self._abort_requested = True
+                self._active_tid = None
+                for t in self._threads.values():
+                    t.cond.notify_all()
+            raise RewindAbortError()
 
     def _get_cf_future_label_locked(self, fut: Any) -> str:
         return f"cfut:{self._get_or_alloc_cf_future_num_locked(fut)}"
@@ -7409,15 +7708,69 @@ class RewindScheduler:
             if sv > dst[i]:
                 dst[i] = sv
 
+    def reserve_eager_asyncio_task_num(self) -> tuple[int, int]:
+        """Allocate a deterministic Task-<n> identity before custom eager task execution starts."""
+        with self._sched_lock:
+            self._next_asyncio_task_num += 1
+            num = self._next_asyncio_task_num
+            self._next_asyncio_waitable_seq += 1
+            wait_seq = self._next_asyncio_waitable_seq
+            self._reserved_eager_task_nums[f"Task-{num}"] = (num, wait_seq)
+            return num, wait_seq
+
+    def bind_reserved_asyncio_task_num(self, task: Any, task_num: int, wait_seq: int) -> None:
+        """Bind a pre-reserved eager Task-<n> identity to the constructed Task object."""
+        if task is None:
+            self.cancel_reserved_asyncio_task_num(task_num)
+            return
+        with self._sched_lock:
+            self._reserved_eager_task_nums.pop(f"Task-{task_num}", None)
+            raw_id = id(task)
+            if raw_id in self._asyncio_task_nums:
+                return
+            self._asyncio_task_nums[raw_id] = task_num
+            if raw_id not in self._asyncio_waitable_seqs:
+                self._asyncio_waitable_seqs[raw_id] = wait_seq
+            try:
+                _orig.orig_weakref_finalize(
+                    task,
+                    self._cleanup_id_maps,
+                    raw_id,
+                    self._asyncio_task_nums,
+                    self._asyncio_waitable_seqs,
+                )
+            except TypeError:
+                pass
+
+    def cancel_reserved_asyncio_task_num(self, task_num: int) -> None:
+        """Release an unused reserved eager Task-<n> identity on constructor error."""
+        with self._sched_lock:
+            self._reserved_eager_task_nums.pop(f"Task-{task_num}", None)
+
     def _get_or_alloc_asyncio_task_num_locked(self, task: Any) -> int:
         raw_id = id(task)
         num = self._asyncio_task_nums.get(raw_id)
         if num is None:
-            self._next_asyncio_task_num += 1
-            num = self._next_asyncio_task_num
-            self._asyncio_task_nums[raw_id] = num
-            self._next_asyncio_waitable_seq += 1
-            self._asyncio_waitable_seqs[raw_id] = self._next_asyncio_waitable_seq
+            reserved: tuple[int, int] | None = None
+            if self._reserved_eager_task_nums:
+                get_name = getattr(task, "get_name", None)
+                if callable(get_name):
+                    try:
+                        cur_name = get_name()
+                    except Exception:
+                        cur_name = None
+                    if isinstance(cur_name, str):
+                        reserved = self._reserved_eager_task_nums.pop(cur_name, None)
+            if reserved is not None:
+                num, wait_seq = reserved
+                self._asyncio_task_nums[raw_id] = num
+                self._asyncio_waitable_seqs[raw_id] = wait_seq
+            else:
+                self._next_asyncio_task_num += 1
+                num = self._next_asyncio_task_num
+                self._asyncio_task_nums[raw_id] = num
+                self._next_asyncio_waitable_seq += 1
+                self._asyncio_waitable_seqs[raw_id] = self._next_asyncio_waitable_seq
             try:
                 _orig.orig_weakref_finalize(
                     task,

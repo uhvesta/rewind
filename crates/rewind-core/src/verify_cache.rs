@@ -201,13 +201,20 @@ enum ProjectCopyMode {
     PreserveIncrementalState,
 }
 
+fn is_rewind_internal_component(name: &str) -> bool {
+    matches!(
+        name,
+        ".rewind" | ".rewind-rt" | ".rewind-gradle-home" | ".rewind-jdk-manifest.json"
+    ) || (name.starts_with(".rewind-syscalls-") && name.ends_with(".strace"))
+}
+
 /// Shared source-tree exclusions applied consistently to both clean and incremental copies.
 /// Preserves `.git` and source/dependency lockfiles (e.g. `versions.lock`) across modes.
 fn should_skip_shared_source_entry(root: &Path, path: &Path, is_dir: bool) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     (is_dir && matches!(name.as_ref(), "node_modules" | ".venv"))
         || (name.starts_with("bazel-") && path.parent() == Some(root))
-        || name.starts_with(".rewind")
+        || is_rewind_internal_component(name.as_ref())
 }
 
 /// Known transient build-state lock files (such as `.gradle/*.lock` and `.gradle/<ver>/*.lock`).
@@ -255,8 +262,8 @@ fn should_skip_copy_entry_for_mode(
 ///
 /// Preserves `.git` for git-aware build plugins while skipping project outputs
 /// (`build`, `target`), `node_modules`, `.venv`, root `bazel-*` convenience symlinks,
-/// `.gradle`, and `.rewind*` entries, and preserves file permissions (including the
-/// executable bit on `gradlew`).
+/// `.gradle`, and verifier-owned `.rewind` / `.rewind-rt` entries, and preserves file permissions
+/// (including the executable bit on `gradlew`).
 pub fn copy_project_for_build(src: &Path, dst: &Path) -> Result<()> {
     copy_project_for_build_excluding(src, dst, &[])
 }
@@ -274,7 +281,7 @@ pub(crate) fn copy_project_for_build_excluding(
 /// Recursively copy a project directory while preserving `build/`, subproject `build/`,
 /// `target/`, `.gradle/` incremental compilation state, `.git`, and source/dependency lockfiles.
 ///
-/// Shares source-copy exclusions (`.rewind*`, `node_modules`, `.venv`, root `bazel-*`) with
+/// Shares source-copy exclusions (`.rewind`, `.rewind-rt`, `node_modules`, `.venv`, root `bazel-*`) with
 /// [`copy_project_for_build`], skips symlinks escaping the project root, and excludes only known
 /// transient build-state lock files (`.gradle/**/*.lock`).
 pub fn copy_project_preserving_incremental_state(src: &Path, dst: &Path) -> Result<()> {
@@ -1184,7 +1191,11 @@ fn is_build_dir_symlink_rel_path(rel: &Path) -> bool {
         return false;
     }
     !comps.iter().any(|c| {
-        c == "src" || c == "buildSrc" || c == ".git" || c == ".gradle" || c.starts_with(".rewind")
+        c == "src"
+            || c == "buildSrc"
+            || c == ".git"
+            || c == ".gradle"
+            || is_rewind_internal_component(c)
     })
 }
 
@@ -1245,7 +1256,7 @@ fn is_build_output_rel_path(rel: &Path) -> bool {
     }
     !comps
         .iter()
-        .any(|c| c == ".git" || c == ".gradle" || c.starts_with(".rewind"))
+        .any(|c| c == ".git" || c == ".gradle" || is_rewind_internal_component(c))
 }
 
 fn scan_build_outputs(root: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
@@ -1289,7 +1300,7 @@ fn is_internal_metadata_rel_path(rel: &Path) -> bool {
         .collect();
     if comps
         .iter()
-        .any(|c| c == ".git" || c == ".gradle" || c.starts_with(".rewind"))
+        .any(|c| c == ".git" || c == ".gradle" || is_rewind_internal_component(c))
     {
         return true;
     }
@@ -6334,5 +6345,103 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
         );
         assert_eq!(report_clean.compared_outputs, 2);
         assert_eq!(report_clean.identical_outputs, 2);
+    }
+
+    #[test]
+    fn ab_stat_02_metadata_exclusions_match_exact_verifier_entries_only() {
+        // Verifier-owned directories/files remain excluded.
+        for internal in [
+            ".rewind/runs/r1.json",
+            ".rewind-rt/cache/classpath/k.json",
+            ".rewind-gradle-home/init.d/rewind.gradle",
+            ".rewind-jdk-manifest.json",
+            "build/reports/rewind/task-order.txt",
+        ] {
+            assert!(
+                is_internal_metadata_rel_path(Path::new(internal)),
+                "expected verifier metadata '{internal}' to be excluded"
+            );
+            assert!(
+                !is_build_output_rel_path(Path::new(internal)),
+                "expected verifier metadata '{internal}' not to be scanned as build output"
+            );
+        }
+
+        // User paths merely prefixed with `.rewind` or `rewind` must NOT be excluded.
+        for user_path in [
+            "build/generated/.rewindable-index",
+            "build/generated/.rewindable-cache/entry.bin",
+        ] {
+            assert!(
+                !is_internal_metadata_rel_path(Path::new(user_path)),
+                "user path '{user_path}' must not be excluded as internal metadata"
+            );
+            assert!(
+                is_build_output_rel_path(Path::new(user_path)),
+                "user build output '{user_path}' must be scanned"
+            );
+        }
+        assert!(
+            !is_internal_metadata_rel_path(Path::new("build/reports/rewindable/summary.txt")),
+            "declared report under build/reports/rewindable must not be excluded as internal metadata"
+        );
+
+        let src = tempfile::tempdir().unwrap();
+        let clean_dst = tempfile::tempdir().unwrap();
+        let inc_dst = tempfile::tempdir().unwrap();
+        create_sample_project(src.path());
+        fs::create_dir_all(src.path().join("src/main/resources")).unwrap();
+        fs::write(
+            src.path().join("src/main/resources/.rewindable-index"),
+            b"user-resource\n",
+        )
+        .unwrap();
+        fs::create_dir_all(src.path().join("build/generated")).unwrap();
+        fs::write(
+            src.path().join("build/generated/.rewindable-index"),
+            b"user-generated\n",
+        )
+        .unwrap();
+        fs::create_dir_all(src.path().join(".rewind-rt/runs")).unwrap();
+        fs::write(src.path().join(".rewind-rt/runs/r.json"), b"{}").unwrap();
+        fs::write(src.path().join(".rewind-jdk-manifest.json"), b"{}").unwrap();
+
+        copy_project_for_build(src.path(), clean_dst.path()).unwrap();
+        copy_project_preserving_incremental_state(src.path(), inc_dst.path()).unwrap();
+
+        assert!(clean_dst
+            .path()
+            .join("src/main/resources/.rewindable-index")
+            .is_file());
+        assert!(!clean_dst.path().join(".rewind").exists());
+        assert!(!clean_dst.path().join(".rewind-rt").exists());
+        assert!(!clean_dst.path().join(".rewind-jdk-manifest.json").exists());
+
+        assert!(inc_dst
+            .path()
+            .join("src/main/resources/.rewindable-index")
+            .is_file());
+        assert!(inc_dst
+            .path()
+            .join("build/generated/.rewindable-index")
+            .is_file());
+        assert!(!inc_dst.path().join(".rewind").exists());
+        assert!(!inc_dst.path().join(".rewind-rt").exists());
+        assert!(!inc_dst.path().join(".rewind-jdk-manifest.json").exists());
+
+        // User output `build/generated/.rewindable-index` is compared across clean/cached workspaces.
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        fs::create_dir_all(a.path().join("build/generated")).unwrap();
+        fs::create_dir_all(b.path().join("build/generated")).unwrap();
+        fs::write(a.path().join("build/generated/.rewindable-index"), b"v1").unwrap();
+        fs::write(b.path().join("build/generated/.rewindable-index"), b"v2").unwrap();
+        let cmp = compare_build_outputs(a.path(), b.path(), &[], 16).unwrap();
+        assert!(!cmp.all_identical);
+        assert_eq!(cmp.diffs.len(), 1);
+        assert_eq!(
+            cmp.diffs[0].relative_path,
+            "build/generated/.rewindable-index"
+        );
     }
 }

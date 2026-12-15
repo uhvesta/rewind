@@ -344,7 +344,7 @@ fn short_test_name(test_id: &str) -> Option<&str> {
     None
 }
 
-fn test_id_matches(observed: &str, expected: &str) -> bool {
+pub fn test_id_matches(observed: &str, expected: &str) -> bool {
     if observed == expected {
         return true;
     }
@@ -442,7 +442,7 @@ where
     };
 
     if is_brittle_mode {
-        if out.is_valid_pass() {
+        if out.is_valid_pass() || out.victim_reproduced_failure(victim) == Some(false) {
             return Ok(CandidateCheck::Accept(out));
         }
         return Ok(CandidateCheck::Reject);
@@ -455,9 +455,6 @@ where
     if let Some(victim_failed) = out.victim_reproduced_failure(victim) {
         if !victim_failed {
             return Ok(CandidateCheck::Reject);
-        }
-        if !is_prefix_from_start {
-            *best_prefix_passes_alone = None;
         }
         return Ok(CandidateCheck::Accept(out));
     }
@@ -476,7 +473,9 @@ where
                 }
             }
         }
-        if *best_prefix_passes_alone == Some(true) && !is_prefix_from_start {
+        if *best_prefix_passes_alone == Some(false)
+            || (*best_prefix_passes_alone == Some(true) && !is_prefix_from_start)
+        {
             match eval.eval(sub)? {
                 EvalResult::BudgetExhausted => return Ok(CandidateCheck::BudgetExhausted),
                 EvalResult::InvalidProbe(bad) => return Ok(CandidateCheck::InvalidProbe(bad)),
@@ -572,7 +571,15 @@ where
         }
     }
     let mut brittle_failure = None;
-    let (victim, mut best_prefix, mut best_run_id, mut best_failure_message) =
+    let (
+        victim,
+        mut best_prefix,
+        mut best_run_id,
+        mut best_failure_message,
+        mut best_victim_attributed,
+        mut best_prefix_proven_passing,
+        mut best_brittle_confirmed,
+    ) =
         if let Some(ref explicit_victim) = target {
             let prefix: Vec<String> =
                 if let Some(pos) = initial_order.iter().position(|t| t == explicit_victim) {
@@ -653,43 +660,64 @@ where
                 EvalResult::InvalidProbe(bad) => {
                     return Ok(eval.build_inconclusive_report(initial_order, bad));
                 }
-                EvalResult::Outcome(out) if !out.is_valid_pass() && brittle_failure.is_some() => {
-                    let failure = brittle_failure.take().unwrap();
-                    return Ok(eval.build_report(
-                        "standalone_failure",
-                        initial_order,
-                        solo,
-                        None,
-                        vec![],
-                        Some(explicit_victim.clone()),
-                        false,
-                        failure.outcome.run_id,
-                        failure.outcome.failure_message,
-                    ));
+                EvalResult::Outcome(out) => {
+                    let victim_attr = out.victim_reproduced_failure(explicit_victim);
+                    let bystander_only = victim_attr.is_none()
+                        && failure_targets_bystander_only(
+                            out.outcome.failure_message.as_deref(),
+                            explicit_victim,
+                            &prefix,
+                        );
+                    if brittle_failure.is_some() {
+                        if !out.is_valid_pass() && victim_attr != Some(false) && !bystander_only {
+                            let failure = brittle_failure.take().unwrap();
+                            return Ok(eval.build_report(
+                                "standalone_failure",
+                                initial_order,
+                                solo,
+                                None,
+                                vec![],
+                                Some(explicit_victim.clone()),
+                                false,
+                                failure.outcome.run_id,
+                                failure.outcome.failure_message,
+                            ));
+                        }
+                        let brittle_confirmed = out.is_valid_pass() || victim_attr == Some(false);
+                        (
+                            explicit_victim.clone(),
+                            prefix,
+                            out.outcome.run_id,
+                            out.outcome.failure_message,
+                            false,
+                            false,
+                            brittle_confirmed,
+                        )
+                    } else if out.is_valid_pass() || victim_attr == Some(false) || bystander_only
+                    {
+                        return Ok(eval.build_report(
+                            "all_passed",
+                            initial_order,
+                            Vec::new(),
+                            None,
+                            Vec::new(),
+                            Some(explicit_victim.clone()),
+                            false,
+                            None,
+                            None,
+                        ));
+                    } else {
+                        (
+                            explicit_victim.clone(),
+                            prefix,
+                            out.outcome.run_id,
+                            out.outcome.failure_message,
+                            victim_attr == Some(true),
+                            false,
+                            false,
+                        )
+                    }
                 }
-                EvalResult::Outcome(out)
-                    if (out.is_valid_pass()
-                        || out.victim_reproduced_failure(explicit_victim) == Some(false))
-                        && brittle_failure.is_none() =>
-                {
-                    return Ok(eval.build_report(
-                        "all_passed",
-                        initial_order,
-                        Vec::new(),
-                        None,
-                        Vec::new(),
-                        Some(explicit_victim.clone()),
-                        false,
-                        None,
-                        None,
-                    ));
-                }
-                EvalResult::Outcome(out) => (
-                    explicit_victim.clone(),
-                    prefix,
-                    out.outcome.run_id,
-                    out.outcome.failure_message,
-                ),
             }
         } else {
             let full_out = match suite.expect("discovery evaluated the suite") {
@@ -841,7 +869,7 @@ where
                 EvalResult::Outcome(_) => {}
             }
 
-            (victim, prefix, best_fail_run_id, best_fail_msg)
+            (victim, prefix, best_fail_run_id, best_fail_msg, false, true, false)
         };
 
     // Zeller & Hildebrandt ddmin over `best_prefix`, always appending `victim`.
@@ -874,9 +902,17 @@ where
                     return Ok(eval.build_inconclusive_report(initial_order, bad));
                 }
                 CandidateCheck::Accept(out) => {
+                    let prev_proven =
+                        best_prefix_proven_passing || best_prefix_passes_alone == Some(true);
+                    let victim_attr = out.victim_reproduced_failure(&victim);
+                    best_brittle_confirmed = out.is_valid_pass() || victim_attr == Some(false);
+                    best_victim_attributed = victim_attr == Some(true);
                     best_prefix = chunk.to_vec();
                     best_run_id = out.outcome.run_id;
                     best_failure_message = out.outcome.failure_message;
+                    best_prefix_passes_alone = eval.cached_is_valid_pass(&best_prefix);
+                    best_prefix_proven_passing =
+                        best_prefix_passes_alone == Some(true) || (prev_proven && start == 0);
                     n = 2;
                     continue 'outer;
                 }
@@ -908,9 +944,17 @@ where
                         return Ok(eval.build_inconclusive_report(initial_order, bad));
                     }
                     CandidateCheck::Accept(out) => {
+                        let prev_proven =
+                            best_prefix_proven_passing || best_prefix_passes_alone == Some(true);
+                        let victim_attr = out.victim_reproduced_failure(&victim);
+                        best_brittle_confirmed = out.is_valid_pass() || victim_attr == Some(false);
+                        best_victim_attributed = victim_attr == Some(true);
                         best_prefix = comp;
                         best_run_id = out.outcome.run_id;
                         best_failure_message = out.outcome.failure_message;
+                        best_prefix_passes_alone = eval.cached_is_valid_pass(&best_prefix);
+                        best_prefix_proven_passing =
+                            best_prefix_passes_alone == Some(true) || (prev_proven && end == len);
                         n = (n_eff - 1).max(2);
                         continue 'outer;
                     }
@@ -923,6 +967,59 @@ where
             break;
         }
         n = (n_eff * 2).min(len);
+    }
+
+    if brittle_failure.is_none()
+        && !truncated
+        && !best_victim_attributed
+        && !best_prefix_proven_passing
+        && !best_prefix.is_empty()
+    {
+        match eval.eval(&best_prefix)? {
+            EvalResult::BudgetExhausted => {
+                truncated = true;
+            }
+            EvalResult::InvalidProbe(bad) => {
+                return Ok(eval.build_inconclusive_report(initial_order, bad));
+            }
+            EvalResult::Outcome(prefix_out) if !prefix_out.is_valid_pass() => {
+                let failure_message = Some(format!(
+                    "inconclusive: candidate prefix [{}] fails independently without '{}' and per-test victim attribution is unavailable",
+                    best_prefix.join(", "),
+                    victim
+                ));
+                return Ok(eval.build_report(
+                    "inconclusive",
+                    initial_order,
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    Some(victim),
+                    false,
+                    None,
+                    failure_message,
+                ));
+            }
+            EvalResult::Outcome(_) => {}
+        }
+    }
+    if brittle_failure.is_some() && !truncated && !best_brittle_confirmed {
+        let failure_message = Some(format!(
+            "inconclusive: bystander failure masked whether '{}' passed after prefix [{}]",
+            victim,
+            best_prefix.join(", ")
+        ));
+        return Ok(eval.build_report(
+            "inconclusive",
+            initial_order,
+            Vec::new(),
+            None,
+            Vec::new(),
+            Some(victim),
+            false,
+            None,
+            failure_message,
+        ));
     }
 
     let minimal_order = with_victim(&best_prefix, &victim);
@@ -1616,5 +1713,186 @@ mod tests {
         .unwrap();
         assert_eq!(report_all_passed.status, "all_passed");
         assert_eq!(report_all_passed.polluter, None);
+    }
+
+    #[test]
+    fn ab_rust_05_explicit_victim_rejects_bystander_and_verifies_prefix_before_found_pair() {
+        // 1. Initial full-prefix failure naming only a bystander in failure_message -> all_passed (no found_pair).
+        for order in [
+            vec!["T_brittle".to_string(), "T_victim".to_string()],
+            vec![
+                "T_clean".to_string(),
+                "T_brittle".to_string(),
+                "T_victim".to_string(),
+            ],
+        ] {
+            let report = bisect_test_order(
+                &order,
+                &BisectConfig {
+                    victim: Some("T_victim".to_string()),
+                    ..Default::default()
+                },
+                |seq| {
+                    let brittle_failed = seq.iter().any(|t| t == "T_brittle");
+                    Ok(BisectOutcome {
+                        passed: !brittle_failed,
+                        outcome_class: Some(if brittle_failed {
+                            OutcomeClass::TargetFailure
+                        } else {
+                            OutcomeClass::TargetPass
+                        }),
+                        run_id: Some(format!("run_{}", seq.join("_"))),
+                        failure_message: brittle_failed
+                            .then(|| "FAILED T_brittle - RuntimeError: broken fixture".to_string()),
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(report.status, "all_passed", "order={order:?}");
+            assert_eq!(report.polluter, None);
+        }
+
+        // 2. Generic failure message without per-test attribution where prefix fails alone -> inconclusive, never found_pair.
+        for order in [
+            vec!["T_brittle".to_string(), "T_victim".to_string()],
+            vec![
+                "T_clean".to_string(),
+                "T_brittle".to_string(),
+                "T_victim".to_string(),
+            ],
+        ] {
+            let report = bisect_test_order(
+                &order,
+                &BisectConfig {
+                    victim: Some("T_victim".to_string()),
+                    ..Default::default()
+                },
+                |seq| {
+                    let brittle_failed = seq.iter().any(|t| t == "T_brittle");
+                    Ok(BisectOutcome {
+                        passed: !brittle_failed,
+                        outcome_class: Some(if brittle_failed {
+                            OutcomeClass::TargetFailure
+                        } else {
+                            OutcomeClass::TargetPass
+                        }),
+                        run_id: Some(format!("run_{}", seq.join("_"))),
+                        failure_message: brittle_failed
+                            .then(|| "AssertionError: generic failure".to_string()),
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(report.status, "inconclusive", "order={order:?}");
+            assert_eq!(report.polluter, None);
+            assert!(report.polluters.is_empty());
+            assert!(report.minimal_order.is_empty());
+        }
+
+        // 3. Generic failure without attribution where broken bystander precedes real polluter -> finds P_real, not T_brittle.
+        let mixed_order: Vec<String> = ["T_brittle", "P_real", "T_victim"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let mixed_report = bisect_test_order(
+            &mixed_order,
+            &BisectConfig {
+                victim: Some("T_victim".to_string()),
+                ..Default::default()
+            },
+            |seq| {
+                let brittle_failed = seq.iter().any(|t| t == "T_brittle");
+                let p = seq.iter().position(|t| t == "P_real");
+                let v = seq.iter().position(|t| t == "T_victim");
+                let victim_failed = matches!((p, v), (Some(a), Some(b)) if a < b);
+                let passed = !brittle_failed && !victim_failed;
+                Ok(BisectOutcome {
+                    passed,
+                    outcome_class: Some(if passed {
+                        OutcomeClass::TargetPass
+                    } else {
+                        OutcomeClass::TargetFailure
+                    }),
+                    run_id: Some(format!("run_{}", seq.join("_"))),
+                    failure_message: (!passed).then(|| "AssertionError: generic".to_string()),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(mixed_report.status, "found_pair");
+        assert_eq!(mixed_report.polluter.as_deref(), Some("P_real"));
+        assert_eq!(mixed_report.victim.as_deref(), Some("T_victim"));
+
+        // 4. Explicit per-test attribution confirms victim failure even when polluter itself also failed.
+        let attributed_order: Vec<String> = ["P_failing", "T_victim"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let attr_report = bisect_test_order_with_victim_outcomes(
+            &attributed_order,
+            &BisectConfig {
+                victim: Some("T_victim".to_string()),
+                ..Default::default()
+            },
+            |seq| {
+                let p = seq.iter().position(|t| t == "P_failing");
+                let v = seq.iter().position(|t| t == "T_victim");
+                let p_failed = p.is_some();
+                let v_failed = matches!((p, v), (Some(a), Some(b)) if a < b);
+                let mut failed_tests = Vec::new();
+                if p_failed {
+                    failed_tests.push("P_failing".to_string());
+                }
+                if v_failed {
+                    failed_tests.push("T_victim".to_string());
+                }
+                Ok(VictimBisectOutcome {
+                    outcome: outcome(failed_tests.is_empty(), seq),
+                    victim_failed: None,
+                    failed_tests,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(attr_report.status, "found_pair");
+        assert_eq!(attr_report.polluter.as_deref(), Some("P_failing"));
+
+        // 5. Brittle explicit victim where a bystander fails in full order while victim passes via attribution.
+        let brittle_order: Vec<String> = ["T_brittle", "T_setter", "T_victim"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let brittle_report = bisect_test_order_with_victim_outcomes(
+            &brittle_order,
+            &BisectConfig {
+                victim: Some("T_victim".to_string()),
+                ..Default::default()
+            },
+            |seq| {
+                let brittle_failed = seq.iter().any(|t| t == "T_brittle");
+                let setter_pos = seq.iter().position(|t| t == "T_setter");
+                let victim_pos = seq.iter().position(|t| t == "T_victim");
+                let victim_failed =
+                    matches!(victim_pos, Some(v) if !matches!(setter_pos, Some(s) if s < v));
+                let mut failed_tests = Vec::new();
+                if brittle_failed {
+                    failed_tests.push("T_brittle".to_string());
+                }
+                if victim_failed {
+                    failed_tests.push("T_victim".to_string());
+                }
+                Ok(VictimBisectOutcome {
+                    outcome: outcome(failed_tests.is_empty(), seq),
+                    victim_failed: Some(victim_failed),
+                    failed_tests,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            brittle_report.dependency_kind,
+            Some(OrderDependencyKind::Brittle)
+        );
+        assert_eq!(brittle_report.state_setters, vec!["T_setter".to_string()]);
     }
 }

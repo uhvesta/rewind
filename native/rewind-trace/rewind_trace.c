@@ -1795,8 +1795,12 @@ static bool rewind_resolve_realpath(const char *effective,
     bool ok = false;
     char rp[PATH_MAX > 4096 ? PATH_MAX : 4096];
     bool has_parent = rewind_path_has_parent_ref(effective);
+    size_t orig_len = strlen(effective);
+    /* POSIX pathname resolution follows a symlink before a trailing '/', even for lstat(). */
+    bool effective_follow_last =
+        follow_last || (orig_len > 1u && effective[orig_len - 1u] == '/');
 
-    if (follow_last) {
+    if (effective_follow_last) {
         if (realpath(effective, rp) != NULL && rp[0] == '/') {
             size_t len = strnlen(rp, buf_cap);
             if (len > 0u && len < buf_cap) {

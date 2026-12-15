@@ -1,4 +1,4 @@
-load("@rules_python//python:defs.bzl", "py_binary")
+load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -12,4 +12,18 @@ py_binary(
     name = "wheel_builder",
     srcs = ["wheel_builder.py"],
     main = "wheel_builder.py",
+)
+
+py_test(
+    name = "wheel_metadata_parity_test",
+    size = "small",
+    srcs = ["wheel_metadata_parity_test.py"],
+    args = [
+        "$(rootpath //python:wheel)",
+        "$(rootpath //python:pyproject.toml)",
+    ],
+    data = [
+        "//python:pyproject.toml",
+        "//python:wheel",
+    ],
 )

@@ -30,6 +30,9 @@ def main() -> None:
     parser.add_argument("--version", required=True)
     parser.add_argument("--summary", required=True)
     parser.add_argument("--requires-python", required=True)
+    parser.add_argument("--requires-dist", action="append", default=[])
+    parser.add_argument("--provides-extra", action="append", default=[])
+    parser.add_argument("--extra-requires-dist", action="append", default=[], help="extra=requirement")
     parser.add_argument("--entry-points", default="")
     parser.add_argument("--src", action="append", default=[], help="arcname=filepath")
     args = parser.parse_args()
@@ -42,13 +45,35 @@ def main() -> None:
         with open(filepath, "rb") as f:
             entries[arcname] = f.read()
 
-    metadata = (
-        f"Metadata-Version: 2.1\n"
-        f"Name: {args.name}\n"
-        f"Version: {args.version}\n"
-        f"Summary: {args.summary}\n"
-        f"Requires-Python: {args.requires_python}\n"
-    ).encode("utf-8")
+    metadata_lines = [
+        "Metadata-Version: 2.1",
+        f"Name: {args.name}",
+        f"Version: {args.version}",
+        f"Summary: {args.summary}",
+        f"Requires-Python: {args.requires_python}",
+    ]
+    for dep in args.requires_dist:
+        metadata_lines.append(f"Requires-Dist: {dep}")
+
+    provides_extras = list(args.provides_extra)
+    extra_deps: list[tuple[str, str]] = []
+    for item in args.extra_requires_dist:
+        extra, dep = item.split("=", 1)
+        if extra not in provides_extras:
+            provides_extras.append(extra)
+        extra_deps.append((extra, dep))
+    for extra in sorted(dict.fromkeys(provides_extras)):
+        metadata_lines.append(f"Provides-Extra: {extra}")
+    for extra, dep in extra_deps:
+        if ";" in dep:
+            req_part, marker_part = dep.split(";", 1)
+            metadata_lines.append(
+                f'Requires-Dist: {req_part.strip()}; ({marker_part.strip()}) and extra == "{extra}"'
+            )
+        else:
+            metadata_lines.append(f'Requires-Dist: {dep}; extra == "{extra}"')
+
+    metadata = ("\n".join(metadata_lines) + "\n").encode("utf-8")
     entries[f"{dist_info}/METADATA"] = metadata
 
     wheel = (

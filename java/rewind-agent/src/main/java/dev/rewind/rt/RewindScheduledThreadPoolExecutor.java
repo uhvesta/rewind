@@ -204,6 +204,20 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
         delegate.purgeCancelledTasks();
     }
 
+    @Override
+    public boolean prestartCoreThread() {
+        return delegate.prestartWorker(corePoolSize);
+    }
+
+    @Override
+    public int prestartAllCoreThreads() {
+        int n = 0;
+        while (delegate.prestartWorker(corePoolSize)) {
+            n++;
+        }
+        return n;
+    }
+
     /**
      * A2:TIME-10: the shutdown policies are inherited state of the (unused) JDK superclass; mirror them
      * into the cooperative delegate, which owns the queue and decides what runs after shutdown.

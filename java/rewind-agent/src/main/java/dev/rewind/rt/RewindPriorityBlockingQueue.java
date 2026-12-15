@@ -4,7 +4,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Iterator;
-import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.SortedSet;
@@ -19,7 +18,7 @@ import java.util.function.Predicate;
  * Cooperative PriorityBlockingQueue subclass backed by RewindReentrantLock,
  * Condition, and PriorityQueue so waits yield deterministically under RewindScheduler.
  */
-public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> {
+public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> implements ElementHb.PurgeableQueue {
     // A2:JMM-11: no HB through the bookkeeping lock; per-element publication lives in HbPriorityQueue.
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition notEmpty = lock.newCondition();
@@ -65,6 +64,16 @@ public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> {
         for (E e : c) {
             Objects.requireNonNull(e);
             this.q.offer(e);
+        }
+    }
+
+    @Override
+    public void purgeCancelledFutures() {
+        lock.lock();
+        try {
+            q.purgeCancelledFutures();
+        } finally {
+            unlockIfHeld();
         }
     }
 
@@ -149,7 +158,7 @@ public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> {
     public E peek() {
         lock.lock();
         try {
-            return q.hb.see(q.peek());
+            return q.peekAndSee();
         } finally {
             unlockIfHeld();
         }
@@ -211,18 +220,22 @@ public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> {
         }
     }
 
-    void removeEq(Object o) {
-        if (o == null) {
+    private Object[] snapshotNodes() {
+        lock.lock();
+        try {
+            return q.snapshotNodes();
+        } finally {
+            unlockIfHeld();
+        }
+    }
+
+    private void removeNode(ElementHb.Node<E> node) {
+        if (node == null) {
             return;
         }
         lock.lock();
         try {
-            for (Iterator<E> it = q.iterator(); it.hasNext(); ) {
-                if (o == it.next()) {
-                    it.remove();
-                    break;
-                }
-            }
+            q.removeNode(node);
         } finally {
             unlockIfHeld();
         }
@@ -291,17 +304,12 @@ public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> {
 
     @Override
     public String toString() {
-        lock.lock();
-        try {
-            return q.toString();
-        } finally {
-            unlockIfHeld();
-        }
+        return ElementHb.toStringFromSnapshot(this, toArray());
     }
 
     @Override
     public Iterator<E> iterator() {
-        return new Itr(toArray());
+        return ElementHb.snapshotNodeIterator(snapshotNodes(), this::removeNode);
     }
 
     @Override
@@ -355,40 +363,6 @@ public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> {
             return q.retainAll(c);
         } finally {
             unlockIfHeld();
-        }
-    }
-
-    private final class Itr implements Iterator<E> {
-        private final Object[] array;
-        private int cursor;
-        private int lastRet = -1;
-
-        Itr(Object[] array) {
-            this.array = array;
-        }
-
-        @Override
-        public boolean hasNext() {
-            return cursor < array.length;
-        }
-
-        @Override
-        @SuppressWarnings("unchecked")
-        public E next() {
-            if (cursor >= array.length) {
-                throw new NoSuchElementException();
-            }
-            lastRet = cursor;
-            return (E) array[cursor++];
-        }
-
-        @Override
-        public void remove() {
-            if (lastRet < 0) {
-                throw new IllegalStateException();
-            }
-            removeEq(array[lastRet]);
-            lastRet = -1;
         }
     }
 }

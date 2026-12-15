@@ -3,9 +3,7 @@ package dev.rewind.rt;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
-import java.util.NoSuchElementException;
 import java.util.Objects;
-import java.util.PriorityQueue;
 import java.util.Spliterator;
 import java.util.concurrent.DelayQueue;
 import java.util.concurrent.Delayed;
@@ -16,7 +14,7 @@ import java.util.concurrent.locks.Condition;
  * Cooperative DelayQueue subclass backed by RewindReentrantLock and a virtual-time Condition
  * so timed waits advance cooperatively under RewindScheduler without OS-level parking.
  */
-public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> {
+public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implements ElementHb.PurgeableQueue {
     // A2:JMM-11: no HB through the bookkeeping lock; per-element publication lives in HbPriorityQueue.
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final ElementHb.HbPriorityQueue<E> q = new ElementHb.HbPriorityQueue<>(11);
@@ -30,6 +28,16 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> {
     public RewindDelayQueue(Collection<? extends E> c) {
         this();
         addAll(c);
+    }
+
+    @Override
+    public void purgeCancelledFutures() {
+        lock.lock();
+        try {
+            q.purgeCancelledFutures();
+        } finally {
+            unlockIfHeld();
+        }
     }
 
     private void unlockIfHeld() {
@@ -175,7 +183,7 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> {
     public E peek() {
         lock.lock();
         try {
-            return q.hb.see(q.peek());
+            return q.peekAndSee();
         } finally {
             unlockIfHeld();
         }
@@ -232,15 +240,22 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> {
         }
     }
 
-    void removeEQ(Object o) {
+    private Object[] snapshotNodes() {
         lock.lock();
         try {
-            for (Iterator<E> it = q.iterator(); it.hasNext(); ) {
-                if (o == it.next()) {
-                    it.remove();
-                    break;
-                }
-            }
+            return q.snapshotNodes();
+        } finally {
+            unlockIfHeld();
+        }
+    }
+
+    private void removeNode(ElementHb.Node<E> node) {
+        if (node == null) {
+            return;
+        }
+        lock.lock();
+        try {
+            q.removeNode(node);
         } finally {
             unlockIfHeld();
         }
@@ -310,7 +325,7 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> {
 
     @Override
     public Iterator<E> iterator() {
-        return new Itr(toArray());
+        return ElementHb.snapshotNodeIterator(snapshotNodes(), this::removeNode);
     }
 
     @Override
@@ -320,40 +335,6 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> {
             return new ArrayList<>(q).spliterator();
         } finally {
             unlockIfHeld();
-        }
-    }
-
-    private final class Itr implements Iterator<E> {
-        private final Object[] array;
-        private int cursor;
-        private int lastRet = -1;
-
-        Itr(Object[] array) {
-            this.array = array;
-        }
-
-        @Override
-        public boolean hasNext() {
-            return cursor < array.length;
-        }
-
-        @Override
-        @SuppressWarnings("unchecked")
-        public E next() {
-            if (cursor >= array.length) {
-                throw new NoSuchElementException();
-            }
-            lastRet = cursor;
-            return (E) array[cursor++];
-        }
-
-        @Override
-        public void remove() {
-            if (lastRet < 0) {
-                throw new IllegalStateException();
-            }
-            removeEQ(array[lastRet]);
-            lastRet = -1;
         }
     }
 }

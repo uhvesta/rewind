@@ -40,7 +40,8 @@ internal object RewindCacheExplainSupport {
         val outputFiles: List<String> = emptyList(),
         val outputDirs: List<String> = emptyList(),
         val dependsOn: List<String> = emptyList(),
-        val inputDirs: List<String> = emptyList()
+        val inputDirs: List<String> = emptyList(),
+        val emptyInputDirs: List<String> = emptyList()
     )
 
     internal data class ChangedInputFile(
@@ -211,6 +212,7 @@ internal object RewindCacheExplainSupport {
 
         val byPath = TreeMap<String, InputFileFingerprint>()
         val inputDirs = TreeSet<String>()
+        val emptyInputDirs = TreeSet<String>()
         runCatching {
             val rawInputRoots = task.inputs.files.files
             val files = RewindHermeticityAuditor.expandRegularFiles(rawInputRoots)
@@ -236,23 +238,23 @@ internal object RewindCacheExplainSupport {
                     byPath[canonKeyPath] = InputFileFingerprint(canonKeyPath, size, mtime, hash)
                 }
             }
-            for (dir in RewindHermeticityAuditor.expandDirectories(
-                RewindHermeticityAuditor.collectDeclaredInputDirectoryRoots(task)
-            )) {
-                val (rawKey, _) = RewindHermeticityAuditor.displayPathPreservingSymlinks(dir, rootDir, rootPath)
-                if (rawKey != "." && rawKey.isNotEmpty()) {
-                    inputDirs.add(rawKey)
-                }
-                val p = dir.canonicalFile.toPath().normalize()
-                val canonKey = if (p.startsWith(rootPath)) {
-                    RewindHermeticityAuditor.displayPath(p, rootPath)
-                } else {
-                    p.toString().replace(File.separatorChar, '/')
-                }
-                if (canonKey != "." && canonKey.isNotEmpty() && canonKey != rawKey) {
-                    inputDirs.add(canonKey)
-                }
-            }
+            inputDirs.addAll(
+                RewindHermeticityAuditor.collectFormattedDirectoryPaths(
+                    RewindHermeticityAuditor.expandDirectories(
+                        RewindHermeticityAuditor.collectDeclaredInputDirectoryRoots(task)
+                    ),
+                    rootDir,
+                    rootPath
+                )
+            )
+            emptyInputDirs.addAll(
+                RewindHermeticityAuditor.collectFormattedDirectoryPaths(
+                    RewindHermeticityAuditor.collectDeclaredEmptyInputDirs(task),
+                    rootDir,
+                    rootPath
+                )
+            )
+            emptyInputDirs.removeAll(inputDirs)
         }
 
         return TaskFingerprint(
@@ -269,7 +271,8 @@ internal object RewindCacheExplainSupport {
             outputFiles = outputsAndDeps.outputFiles,
             outputDirs = outputsAndDeps.outputDirs,
             dependsOn = outputsAndDeps.dependsOn,
-            inputDirs = inputDirs.toList()
+            inputDirs = inputDirs.toList(),
+            emptyInputDirs = emptyInputDirs.toList()
         )
     }
 
@@ -729,6 +732,7 @@ internal object RewindCacheExplainSupport {
                         )
                     },
                     "inputDirs" to t.inputDirs,
+                    "emptyInputDirs" to t.emptyInputDirs,
                     "absolutePathLeaks" to t.absolutePathLeaks.map { l ->
                         linkedMapOf(
                             "propertyKey" to l.propertyKey,
@@ -769,7 +773,8 @@ internal object RewindCacheExplainSupport {
                 outputFiles = RewindJson.asStringList(obj["outputFiles"]),
                 outputDirs = RewindJson.asStringList(obj["outputDirs"]),
                 dependsOn = RewindJson.asStringList(obj["dependsOn"]),
-                inputDirs = RewindJson.asStringList(obj["inputDirs"])
+                inputDirs = RewindJson.asStringList(obj["inputDirs"]),
+                emptyInputDirs = RewindJson.asStringList(obj["emptyInputDirs"])
             )
         }
     }

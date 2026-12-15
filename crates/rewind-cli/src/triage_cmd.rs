@@ -286,6 +286,29 @@ fn emit_triage_output(
     flush_ignoring_broken_pipe(out)
 }
 
+pub(crate) fn build_triage_request(
+    base_req: RunRequest,
+    args: &TriageArgs,
+    existing_run_id: Option<String>,
+    project_dir: PathBuf,
+) -> TriageRequest {
+    let suite_tests = if existing_run_id.is_none() && args.target.len() > 1 && args.suite.is_none()
+    {
+        args.target.clone()
+    } else {
+        Vec::new()
+    };
+    TriageRequest {
+        base_req,
+        suite_target: args.suite.clone(),
+        suite_tests,
+        order_seeds: args.order_seeds,
+        extra_log_path: args.log.clone(),
+        existing_run_id,
+        project_dir,
+    }
+}
+
 /// Execute `rewind triage` against an existing run ID, offline log file, or live target.
 pub fn handle_triage(args: &TriageArgs) -> Result<i32> {
     if args.run_id.is_none() && args.log.is_none() && args.target.is_empty() {
@@ -301,15 +324,7 @@ pub fn handle_triage(args: &TriageArgs) -> Result<i32> {
             resolve_adapter_for_existing(args.runtime, &rec, &args.jvm, &args.python);
         let base_req =
             build_request_from_record(&rec, target_kind, preempt_on, args, wall_timeout_ms);
-        let req = TriageRequest {
-            base_req,
-            suite_target: args.suite.clone(),
-            suite_tests: Vec::new(),
-            order_seeds: args.order_seeds,
-            extra_log_path: args.log.clone(),
-            existing_run_id: Some(rec.run_id),
-            project_dir: cwd,
-        };
+        let req = build_triage_request(base_req, args, Some(rec.run_id), cwd);
         run_triage(&store, adapter.as_ref(), &req)?
     } else if let Some(log_path) = args
         .log
@@ -441,20 +456,7 @@ pub fn handle_triage(args: &TriageArgs) -> Result<i32> {
             no_warm_pool: false,
         };
         let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
-        let suite_tests = if args.target.len() > 1 && args.suite.is_none() {
-            args.target.clone()
-        } else {
-            Vec::new()
-        };
-        let req = TriageRequest {
-            base_req,
-            suite_target: args.suite.clone(),
-            suite_tests,
-            order_seeds: args.order_seeds,
-            extra_log_path: args.log.clone(),
-            existing_run_id: None,
-            project_dir: cwd,
-        };
+        let req = build_triage_request(base_req, args, None, cwd);
         run_triage(&store, ctx.adapter.as_ref(), &req)?
     };
 
@@ -603,5 +605,71 @@ mod tests {
             target: Vec::new(),
         };
         assert!(handle_triage(&args).is_err());
+    }
+
+    #[test]
+    fn ab_rust_06_triage_args_order_seeds_propagates_zero_one_and_unbounded_values() {
+        let dir = tempdir().unwrap();
+        let make_args = |order_seeds: u64| TriageArgs {
+            runtime: RuntimeChoice::Auto,
+            run_id: None,
+            log: None,
+            suite: None,
+            order_seeds,
+            seed: 0,
+            max_steps: 100_000,
+            timeout_virtual: "30s".to_string(),
+            wall_timeout: None,
+            store: None,
+            json: false,
+            jvm: JvmCliExtra::default(),
+            python: PythonCliExtra::default(),
+            target: vec!["tests/test_suite.py".to_string()],
+        };
+        let base_req = RunRequest {
+            runtime: RuntimeKind::Python,
+            target: "tests/test_suite.py".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:t".to_string(),
+            runtime_version: "3.12.0".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "pytest".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: rewind_core::schema::PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: 5000,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
+        };
+        for expected in [0u64, 1, 5] {
+            let args = make_args(expected);
+            let req = build_triage_request(base_req.clone(), &args, None, dir.path().to_path_buf());
+            assert_eq!(req.order_seeds, expected);
+        }
     }
 }

@@ -2485,35 +2485,35 @@ fn unescape_trace_path(raw: &str) -> String {
 
 fn extract_quoted_strings(arg_slice: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let bytes = arg_slice.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            i += 1;
-            let start = i;
+    let mut chars = arg_slice.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
             let mut buf = String::new();
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    if bytes[i + 1] == b'0' {
-                        // Skip embedded NUL escape used by dtruss.
-                        i += 2;
-                        continue;
+            while let Some(inner) = chars.next() {
+                if inner == '\\' {
+                    match chars.next() {
+                        Some('0') => {
+                            // Skip embedded NUL escape used by dtruss.
+                            continue;
+                        }
+                        Some(next_ch) => {
+                            buf.push('\\');
+                            buf.push(next_ch);
+                            continue;
+                        }
+                        None => {
+                            buf.push('\\');
+                            break;
+                        }
                     }
-                    buf.push(bytes[i] as char);
-                    buf.push(bytes[i + 1] as char);
-                    i += 2;
-                    continue;
                 }
-                if bytes[i] == b'"' {
+                if inner == '"' {
                     break;
                 }
-                buf.push(bytes[i] as char);
-                i += 1;
+                buf.push(inner);
             }
-            let _ = start;
             out.push(unescape_trace_path(&buf));
         }
-        i += 1;
     }
     out
 }
@@ -3785,27 +3785,111 @@ pub struct AuditBuildSyscallsReport {
     pub summary: String,
 }
 
-fn normalize_manifest_rel_path(project_dir: &Path, canonical_project: &Path, raw: &str) -> String {
+fn collect_declared_path_aliases(
+    project_dir: &Path,
+    canonical_project: &Path,
+    norm_project: &Path,
+    raw: &str,
+    out: &mut BTreeSet<String>,
+) {
     let replaced = raw.trim().replace('\\', "/");
-    let p = Path::new(&replaced);
-    if p.is_absolute() {
-        if let Ok(rel) = p.strip_prefix(project_dir) {
-            return normalize_slash(&rel.to_string_lossy());
-        }
-        if let Ok(rel) = p.strip_prefix(canonical_project) {
-            return normalize_slash(&rel.to_string_lossy());
-        }
-        if let Ok(rel) = p.strip_prefix(DEFAULT_VM_WORKSPACE) {
-            return normalize_slash(&rel.to_string_lossy());
-        }
+    if replaced.is_empty() {
+        return;
     }
-    normalize_slash(&replaced)
+    let p = Path::new(&replaced);
+    let vm_ws = Path::new(DEFAULT_VM_WORKSPACE);
+
+    let insert_clean_rel = |rel: &Path, out: &mut BTreeSet<String>| {
+        let lex = lexically_normalize(rel);
+        if lex.as_os_str().is_empty()
+            || lex.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return;
+        }
+        let s = normalize_slash(&lex.to_string_lossy());
+        if !s.is_empty() && s != "." {
+            out.insert(s);
+        }
+    };
+
+    if p.is_absolute() {
+        let lex_rel_opt = p
+            .strip_prefix(project_dir)
+            .ok()
+            .or_else(|| p.strip_prefix(canonical_project).ok())
+            .or_else(|| {
+                if !vm_ws.exists() {
+                    p.strip_prefix(vm_ws).ok()
+                } else {
+                    None
+                }
+            });
+
+        let resolved_abs = if !vm_ws.exists() {
+            if let Ok(vm_rel) = p.strip_prefix(vm_ws) {
+                let Some(resolved) = step_path_with_symlinks(
+                    canonical_project.to_path_buf(),
+                    vm_rel,
+                    Some(canonical_project),
+                ) else {
+                    return;
+                };
+                resolved
+            } else {
+                resolve_abs_with_symlinks(p)
+            }
+        } else {
+            resolve_abs_with_symlinks(p)
+        };
+
+        let canon_rel = if let Ok(rel) = resolved_abs.strip_prefix(canonical_project) {
+            rel
+        } else if let Ok(rel) = resolved_abs.strip_prefix(norm_project) {
+            rel
+        } else {
+            return;
+        };
+
+        if let Some(lex_rel) = lex_rel_opt {
+            if !lex_rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                insert_clean_rel(lex_rel, out);
+            }
+        }
+        insert_clean_rel(canon_rel, out);
+    } else {
+        let Some(resolved) =
+            step_path_with_symlinks(canonical_project.to_path_buf(), p, Some(canonical_project))
+        else {
+            return;
+        };
+        let canon_rel = if let Ok(rel) = resolved.strip_prefix(canonical_project) {
+            rel
+        } else if let Ok(rel) = resolved.strip_prefix(norm_project) {
+            rel
+        } else {
+            return;
+        };
+
+        if !p.components().any(|c| matches!(c, Component::ParentDir)) {
+            insert_clean_rel(p, out);
+        }
+        insert_clean_rel(canon_rel, out);
+    }
 }
 
 fn collect_io_paths_from_value(
     val: Option<&Value>,
     project_dir: &Path,
     canonical_project: &Path,
+    norm_project: &Path,
     out: &mut BTreeSet<String>,
 ) {
     let Some(val) = val else {
@@ -3816,18 +3900,23 @@ fn collect_io_paths_from_value(
             for item in items {
                 match item {
                     Value::String(s) => {
-                        let norm = normalize_manifest_rel_path(project_dir, canonical_project, s);
-                        if !norm.is_empty() {
-                            out.insert(norm);
-                        }
+                        collect_declared_path_aliases(
+                            project_dir,
+                            canonical_project,
+                            norm_project,
+                            s,
+                            out,
+                        );
                     }
                     Value::Object(obj) => {
                         if let Some(p) = obj.get("path").and_then(|v| v.as_str()) {
-                            let norm =
-                                normalize_manifest_rel_path(project_dir, canonical_project, p);
-                            if !norm.is_empty() {
-                                out.insert(norm);
-                            }
+                            collect_declared_path_aliases(
+                                project_dir,
+                                canonical_project,
+                                norm_project,
+                                p,
+                                out,
+                            );
                         }
                     }
                     _ => {}
@@ -3836,10 +3925,13 @@ fn collect_io_paths_from_value(
         }
         Value::Object(obj) => {
             for k in obj.keys() {
-                let norm = normalize_manifest_rel_path(project_dir, canonical_project, k);
-                if !norm.is_empty() {
-                    out.insert(norm);
-                }
+                collect_declared_path_aliases(
+                    project_dir,
+                    canonical_project,
+                    norm_project,
+                    k,
+                    out,
+                );
             }
         }
         _ => {}
@@ -3883,14 +3975,43 @@ pub fn load_declared_io_from_project(
 
     let canonical_project =
         fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let norm_project = resolve_abs_with_symlinks(project_dir);
     let mut inputs = BTreeSet::new();
     let mut outputs = BTreeSet::new();
 
-    for key in ["inputs", "inputFiles", "declaredInputs"] {
-        collect_io_paths_from_value(root.get(key), project_dir, &canonical_project, &mut inputs);
+    for key in [
+        "inputs",
+        "inputFiles",
+        "input_files",
+        "inputDirs",
+        "input_dirs",
+        "declaredInputs",
+        "declared_inputs",
+    ] {
+        collect_io_paths_from_value(
+            root.get(key),
+            project_dir,
+            &canonical_project,
+            &norm_project,
+            &mut inputs,
+        );
     }
-    for key in ["outputs", "outputFiles", "outputDirs", "declaredOutputs"] {
-        collect_io_paths_from_value(root.get(key), project_dir, &canonical_project, &mut outputs);
+    for key in [
+        "outputs",
+        "outputFiles",
+        "output_files",
+        "outputDirs",
+        "output_dirs",
+        "declaredOutputs",
+        "declared_outputs",
+    ] {
+        collect_io_paths_from_value(
+            root.get(key),
+            project_dir,
+            &canonical_project,
+            &norm_project,
+            &mut outputs,
+        );
     }
 
     if let Some(tasks_arr) = root.get("tasks").and_then(|v| v.as_array()) {
@@ -3898,19 +4019,37 @@ pub fn load_declared_io_from_project(
             let Some(obj) = task.as_object() else {
                 continue;
             };
-            for key in ["inputFiles", "inputs", "declaredInputs"] {
+            for key in [
+                "inputFiles",
+                "input_files",
+                "inputDirs",
+                "input_dirs",
+                "inputs",
+                "declaredInputs",
+                "declared_inputs",
+            ] {
                 collect_io_paths_from_value(
                     obj.get(key),
                     project_dir,
                     &canonical_project,
+                    &norm_project,
                     &mut inputs,
                 );
             }
-            for key in ["outputFiles", "outputDirs", "outputs", "declaredOutputs"] {
+            for key in [
+                "outputFiles",
+                "output_files",
+                "outputDirs",
+                "output_dirs",
+                "outputs",
+                "declaredOutputs",
+                "declared_outputs",
+            ] {
                 collect_io_paths_from_value(
                     obj.get(key),
                     project_dir,
                     &canonical_project,
+                    &norm_project,
                     &mut outputs,
                 );
             }
@@ -4064,7 +4203,12 @@ fn resolve_trace_path_in_project(
         }
     };
 
-    if rel_str.is_empty() || rel_str == "." || rel_str.starts_with("..") {
+    if rel_str.is_empty()
+        || rel_str == "."
+        || Path::new(&rel_str)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
         return None;
     }
     Some(rel_str)
@@ -7955,5 +8099,233 @@ mod tests {
         );
         let rep_ok = audit_build_syscalls_from_trace(&cfg, &trace_ok, "strace").unwrap();
         assert!(rep_ok.passed, "declared read should pass: {rep_ok:#?}");
+    }
+
+    #[test]
+    fn ab_stat_08_loads_input_dirs_and_input_dirs_snake_case_at_root_and_task_scope() {
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "inputDirs": ["root-camel"],
+                "input_dirs": ["root-snake"],
+                "tasks": [{
+                    "taskPath": ":app",
+                    "inputDirs": ["task-camel"],
+                    "input_dirs": ["task-snake"],
+                    "outputFiles": ["build/out.txt"]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let p = proj.path().display().to_string();
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+
+        let trace_ok = format!(
+            "\
+10 openat(AT_FDCWD, \"{p}/root-camel/a.txt\", O_RDONLY) = 3
+10 openat(AT_FDCWD, \"{p}/root-snake/sub/b.txt\", O_RDONLY) = 4
+10 openat(AT_FDCWD, \"{p}/task-camel/c.txt\", O_RDONLY) = 5
+10 openat(AT_FDCWD, \"{p}/task-snake/d.txt\", O_RDONLY) = 6
+10 openat(AT_FDCWD, \"{p}/build/out.txt\", O_WRONLY|O_CREAT, 0644) = 7
+"
+        );
+        let ok_rep = audit_build_syscalls_from_trace(&cfg, &trace_ok, "strace").unwrap();
+        assert!(ok_rep.passed, "inputDirs descendants must pass: {ok_rep:#?}");
+
+        let trace_undecl = format!(
+            "\
+10 openat(AT_FDCWD, \"{p}/root-camel/a.txt\", O_RDONLY) = 3
+10 openat(AT_FDCWD, \"{p}/undeclared-dir/x.txt\", O_RDONLY) = 4
+"
+        );
+        let bad_rep = audit_build_syscalls_from_trace(&cfg, &trace_undecl, "strace").unwrap();
+        assert!(!bad_rep.passed);
+        assert_eq!(bad_rep.undeclared_reads.len(), 1);
+        assert_eq!(bad_rep.undeclared_reads[0].path, "undeclared-dir/x.txt");
+    }
+
+    #[test]
+    fn ab_stat_09_extract_quoted_strings_preserves_utf8_multibyte_paths() {
+        let extracted =
+            extract_quoted_strings(r#"AT_FDCWD, "src/café.txt", "src/日本語/\"quoted\"\\file\0", O_RDONLY"#);
+        assert_eq!(
+            extracted,
+            vec![
+                "src/café.txt".to_string(),
+                r#"src/日本語/"quoted"\file"#.to_string()
+            ]
+        );
+
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{"tasks": [{"taskPath": ":app", "inputFiles": ["src/café.txt"]}]}"#,
+        )
+        .unwrap();
+
+        let p = proj.path().display().to_string();
+        let trace = format!(
+            "\
+10 openat(AT_FDCWD, \"{p}/src/café.txt\", O_RDONLY) = 3
+10 openat(AT_FDCWD, \"{p}/src/naïve.txt\", O_RDONLY) = 4
+"
+        );
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+        let rep = audit_build_syscalls_from_trace(&cfg, &trace, "strace").unwrap();
+        assert!(!rep.passed);
+        let reads: Vec<&str> = rep.undeclared_reads.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(reads, vec!["src/naïve.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ab_stat_10_declared_paths_index_both_lexical_and_contained_canonical_symlink_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), "secret\n").unwrap();
+
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::create_dir_all(proj.path().join("real_inputs")).unwrap();
+        fs::create_dir_all(proj.path().join("real_out")).unwrap();
+        fs::write(proj.path().join("real_inputs/data.txt"), "data\n").unwrap();
+
+        symlink(
+            proj.path().join("real_inputs"),
+            proj.path().join("linked_inputs"),
+        )
+        .unwrap();
+        symlink(
+            proj.path().join("real_inputs/data.txt"),
+            proj.path().join("alias_file.txt"),
+        )
+        .unwrap();
+        symlink(proj.path().join("real_out"), proj.path().join("linked_out")).unwrap();
+        symlink(outside.path(), proj.path().join("escaping_link")).unwrap();
+
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":app",
+                    "inputDirs": ["linked_inputs"],
+                    "inputFiles": ["alias_file.txt", "escaping_link/secret.txt", "../outside.txt"],
+                    "outputDirs": ["linked_out"]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let (_, declared_inputs, declared_outputs) =
+            load_declared_io_from_project(proj.path(), None).unwrap();
+        assert!(declared_inputs.contains("linked_inputs"));
+        assert!(declared_inputs.contains("real_inputs"));
+        assert!(declared_inputs.contains("alias_file.txt"));
+        assert!(declared_inputs.contains("real_inputs/data.txt"));
+        assert!(!declared_inputs.iter().any(|p| p.contains("secret.txt") || p.contains("escaping_link") || p.contains("outside.txt")));
+        assert!(declared_outputs.contains("linked_out"));
+        assert!(declared_outputs.contains("real_out"));
+
+        let p = proj.path().display().to_string();
+        let canon_p = fs::canonicalize(proj.path()).unwrap().display().to_string();
+        let trace = format!(
+            "\
+10 openat(AT_FDCWD, \"{p}/linked_inputs/data.txt\", O_RDONLY) = 3<{canon_p}/real_inputs/data.txt>
+10 openat(AT_FDCWD, \"{p}/alias_file.txt\", O_RDONLY) = 4<{canon_p}/real_inputs/data.txt>
+10 openat(AT_FDCWD, \"{p}/linked_out/gen.txt\", O_WRONLY|O_CREAT, 0644) = 5<{canon_p}/real_out/gen.txt>
+"
+        );
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+        let rep = audit_build_syscalls_from_trace(&cfg, &trace, "strace").unwrap();
+        assert!(
+            rep.passed,
+            "canonicalized syscall paths matching declared symlink aliases must pass: {rep:#?}"
+        );
+    }
+
+    #[test]
+    fn ab_stat_11_resolve_trace_path_audits_double_dot_prefixed_filenames() {
+        let proj = tempdir().unwrap();
+        let canon = fs::canonicalize(proj.path()).unwrap();
+
+        assert_eq!(
+            resolve_trace_path_in_project("..local-config", proj.path(), &canon),
+            Some("..local-config".to_string())
+        );
+        assert_eq!(
+            resolve_trace_path_in_project(
+                &proj.path().join("sub/..env").to_string_lossy(),
+                proj.path(),
+                &canon
+            ),
+            Some("sub/..env".to_string())
+        );
+        assert_eq!(
+            resolve_trace_path_in_project("..", proj.path(), &canon),
+            None
+        );
+        assert_eq!(
+            resolve_trace_path_in_project("../outside.txt", proj.path(), &canon),
+            None
+        );
+
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{"tasks": [{"taskPath": ":app", "inputFiles": ["src/Main.java"]}]}"#,
+        )
+        .unwrap();
+
+        let p = proj.path().display().to_string();
+        let trace = format!(
+            "\
+10 openat(AT_FDCWD, \"{p}/..local-config\", O_RDONLY) = 3
+10 openat(AT_FDCWD, \"{p}/sub/..env\", O_WRONLY|O_CREAT, 0644) = 4
+"
+        );
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+        let rep = audit_build_syscalls_from_trace(&cfg, &trace, "strace").unwrap();
+        assert!(!rep.passed);
+        assert_eq!(rep.undeclared_reads.len(), 1);
+        assert_eq!(rep.undeclared_reads[0].path, "..local-config");
+        assert_eq!(rep.undeclared_writes.len(), 1);
+        assert_eq!(rep.undeclared_writes[0].path, "sub/..env");
     }
 }

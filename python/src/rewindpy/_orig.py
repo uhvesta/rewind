@@ -236,6 +236,8 @@ orig_cf_yield_finished_futures = getattr(concurrent.futures._base, "_yield_finis
 orig_create_and_install_waiters = concurrent.futures._base._create_and_install_waiters
 orig_cf_wait = concurrent.futures.wait
 orig_cf_base_wait = concurrent.futures._base.wait
+orig_cf_as_completed = concurrent.futures.as_completed
+orig_cf_base_as_completed = concurrent.futures._base.as_completed
 
 # Original random
 orig_Random = _random.Random
@@ -299,6 +301,10 @@ orig_asyncio_PyTask_init = (
     if orig_asyncio_PyTask is not None and orig_asyncio_PyTask is not orig_asyncio_Task
     else None
 )
+orig_asyncio_eager_task_factory = getattr(_asyncio, "eager_task_factory", None)
+orig_asyncio_tasks_eager_task_factory = getattr(_asyncio_tasks, "eager_task_factory", None)
+orig_asyncio_create_eager_task_factory = getattr(_asyncio, "create_eager_task_factory", None)
+orig_asyncio_tasks_create_eager_task_factory = getattr(_asyncio_tasks, "create_eager_task_factory", None)
 orig_BaseEventLoop_call_at = _asyncio.BaseEventLoop.call_at
 orig_BaseEventLoop_time = _asyncio.BaseEventLoop.time
 orig_BaseEventLoop_run_in_executor = _asyncio.BaseEventLoop.run_in_executor

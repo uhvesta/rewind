@@ -1529,11 +1529,19 @@ fn rewindpy_sources_digest(worker: &PythonWorker) -> String {
         }
         let mut files = Vec::new();
         let mut stack = vec![root.clone()];
+        let mut visited = std::collections::HashSet::new();
+        if let Ok(canon) = fs::canonicalize(&root) {
+            visited.insert(canon);
+        }
         while let Some(dir) = stack.pop() {
             for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let p = e.path();
                 if p.is_dir() {
-                    if p.file_name().is_some_and(|n| n != "__pycache__") {
+                    if let Ok(canon) = fs::canonicalize(&p) {
+                        if visited.insert(canon) {
+                            stack.push(p);
+                        }
+                    } else {
                         stack.push(p);
                     }
                 } else if p.extension().is_some_and(|x| x == "py") {
@@ -2689,18 +2697,18 @@ pub(crate) mod tests {
         fs::write(&target_init, "T = 1\n").unwrap();
         fs::write(ext_rust.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
         fs::write(ext_rust.join("target/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
-        fs::write(ext_rust.join("target/debug/gen.py"), "G = 1\n").unwrap();
+        fs::write(ext_rust.join("target/debug/libx.rlib"), b"RLIB-1").unwrap();
 
         let mut worker = sample_worker(vec![app.clone(), ext_py, ext_rust.clone()]);
         worker.project_root = app;
         let req = sample_req();
 
         let fp1 = worker.launch_fingerprint(&req);
-        fs::write(ext_rust.join("target/debug/gen.py"), "G = 2\n").unwrap();
+        fs::write(ext_rust.join("target/debug/libx.rlib"), b"RLIB-2").unwrap();
         assert_eq!(
             fp1,
             worker.launch_fingerprint(&req),
-            "Cargo target/ build dir on PYTHONPATH must stay ignored"
+            "Cargo target/ build dir without Python files on PYTHONPATH must stay ignored"
         );
 
         fs::write(&target_init, "T = 2\n").unwrap();
@@ -3094,7 +3102,7 @@ pub(crate) mod tests {
         let tox_extra = proj.join(".tox/extra");
         let tox_unreferenced = proj.join(".tox/unreferenced");
         let nm_extra = proj.join("node_modules/py_ext");
-        let target_gen = proj.join("pkg/target/gen_py");
+        let target_gen = proj.join("pkg/target/gen_data");
         let proj_src = proj.join("src");
         for d in [
             &venv_sp,
@@ -3119,7 +3127,7 @@ pub(crate) mod tests {
         fs::write(tox_unreferenced.join("ign.py"), "IGN = 1\n").unwrap();
         fs::write(venv_custom.join("venv_mod.py"), "VC = 1\n").unwrap();
         fs::write(nm_extra.join("nm_mod.py"), "NM = 1\n").unwrap();
-        fs::write(target_gen.join("gen.py"), "GEN = 1\n").unwrap();
+        fs::write(target_gen.join("data.json"), "{\"gen\":1}\n").unwrap();
 
         // Non-excluded `proj` and `proj/src` remain covered by `project_root` walk (empty PYTHONPATH digest).
         let mut base_worker = sample_worker(vec![proj.clone(), proj_src.clone()]);
@@ -3132,7 +3140,7 @@ pub(crate) mod tests {
             PathBuf::from(".tox/extra"),
             PathBuf::from(".venv/custom_mods"),
             PathBuf::from("node_modules/py_ext"),
-            PathBuf::from("pkg/target/gen_py"),
+            PathBuf::from("pkg/target/gen_data"),
         ])
         .unwrap();
         env::set_var("PYTHONPATH", &joined);
@@ -3159,8 +3167,8 @@ pub(crate) mod tests {
         let fp4 = base_worker.launch_fingerprint(&req);
         assert_ne!(fp3, fp4);
 
-        // Mutating Cargo `pkg/target/gen_py` on PYTHONPATH invalidates launch_fingerprint.
-        fs::write(target_gen.join("gen.py"), "GEN = 2\n").unwrap();
+        // Mutating Cargo `pkg/target/gen_data` on PYTHONPATH invalidates launch_fingerprint.
+        fs::write(target_gen.join("data.json"), "{\"gen\":2}\n").unwrap();
         let fp5 = base_worker.launch_fingerprint(&req);
         assert_ne!(fp4, fp5);
 
@@ -3372,5 +3380,88 @@ pub(crate) mod tests {
             }
             let _ = fs::set_permissions(&sys_sp, fs::Permissions::from_mode(0o755));
         }
+    }
+
+    #[test]
+    fn ab_rust_03_worker_tracks_pycache_py_sources_and_subdirs_while_ignoring_disposable_bytecode() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("ab_rust_03_pycache");
+        let app = ws.path.join("app");
+        let ext = ws.path.join("ext");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(ext.join("pkg/__pycache__/subpkg")).unwrap();
+
+        let py_in_cache = ext.join("pkg/__pycache__/mod.py");
+        let py_in_sub = ext.join("pkg/__pycache__/subpkg/nested.py");
+        let stale_pyc = ext.join("pkg/__pycache__/stale.cpython-312.pyc");
+        let stale_pyo = ext.join("pkg/__pycache__/stale.cpython-312.pyo");
+        fs::write(&py_in_cache, "M = 1\n").unwrap();
+        fs::write(&py_in_sub, "N = 1\n").unwrap();
+        fs::write(&stale_pyc, b"PYC-1").unwrap();
+        fs::write(&stale_pyo, b"PYO-1").unwrap();
+
+        let mut worker = sample_worker(vec![app.clone(), ext]);
+        worker.project_root = app;
+        let req = sample_req();
+
+        let fp1 = worker.launch_fingerprint(&req);
+        fs::write(&stale_pyc, b"PYC-2").unwrap();
+        fs::write(&stale_pyo, b"PYO-2").unwrap();
+        assert_eq!(fp1, worker.launch_fingerprint(&req));
+
+        fs::write(&py_in_cache, "M = 2\n").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        fs::write(&py_in_sub, "N = 2\n").unwrap();
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3);
+
+        // `rewindpy_sources_digest` traverses `rewindpy/__pycache__/` for `.py` and subdirs, ignoring `.pyc`/`.pyo`.
+        let rw_a = ws.path.join("rw_a");
+        let rw_b = ws.path.join("rw_b");
+        for (rw_root, mod_body, sub_body, pyc_body) in [
+            (&rw_a, "R = 1\n", "S = 1\n", b"PYC-A".as_slice()),
+            (&rw_b, "R = 1\n", "S = 1\n", b"PYC-B".as_slice()),
+        ] {
+            let pyc_dir = rw_root.join("rewindpy/__pycache__/sub");
+            fs::create_dir_all(&pyc_dir).unwrap();
+            fs::write(rw_root.join("rewindpy/__init__.py"), "INIT = 1\n").unwrap();
+            fs::write(rw_root.join("rewindpy/__pycache__/helper.py"), mod_body).unwrap();
+            fs::write(pyc_dir.join("nested.py"), sub_body).unwrap();
+            fs::write(rw_root.join("rewindpy/__pycache__/cached.cpython-312.pyc"), pyc_body).unwrap();
+            fs::write(rw_root.join("rewindpy/__pycache__/cached.cpython-312.pyo"), pyc_body).unwrap();
+        }
+        let rw_c = ws.path.join("rw_c");
+        fs::create_dir_all(rw_c.join("rewindpy/__pycache__/sub")).unwrap();
+        fs::write(rw_c.join("rewindpy/__init__.py"), "INIT = 1\n").unwrap();
+        fs::write(rw_c.join("rewindpy/__pycache__/helper.py"), "R = 2\n").unwrap();
+        fs::write(rw_c.join("rewindpy/__pycache__/sub/nested.py"), "S = 1\n").unwrap();
+
+        let rw_d = ws.path.join("rw_d");
+        fs::create_dir_all(rw_d.join("rewindpy/__pycache__/sub")).unwrap();
+        fs::write(rw_d.join("rewindpy/__init__.py"), "INIT = 1\n").unwrap();
+        fs::write(rw_d.join("rewindpy/__pycache__/helper.py"), "R = 1\n").unwrap();
+        fs::write(rw_d.join("rewindpy/__pycache__/sub/nested.py"), "S = 2\n").unwrap();
+
+        let digest_for = |root: PathBuf| {
+            let mut w = sample_worker(vec![root.clone()]);
+            w.project_root = root;
+            w.venv_dir = None;
+            rewindpy_sources_digest(&w)
+                .split_once('=')
+                .map(|(_, h)| h.to_string())
+                .unwrap()
+        };
+        let d_a = digest_for(rw_a);
+        let d_b = digest_for(rw_b);
+        let d_c = digest_for(rw_c);
+        let d_d = digest_for(rw_d);
+        assert_eq!(d_a, d_b, "disposable .pyc/.pyo in rewindpy/__pycache__ must not change digest");
+        assert_ne!(d_a, d_c, "editing .py directly inside rewindpy/__pycache__ must change digest");
+        assert_ne!(d_a, d_d, "editing .py inside rewindpy/__pycache__/sub must change digest");
     }
 }

@@ -1,9 +1,7 @@
 package dev.rewind.rt;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -18,13 +16,13 @@ import java.util.function.Predicate;
 /**
  * Cooperative LinkedBlockingDeque subclass backed by RewindReentrantLock and Conditions.
  */
-public class RewindLinkedBlockingDeque<E> extends LinkedBlockingDeque<E> {
+public class RewindLinkedBlockingDeque<E> extends LinkedBlockingDeque<E> implements ElementHb.PurgeableQueue {
     private final int capacity;
     // A2:JMM-11: no HB through the bookkeeping lock; per-element publication lives in HbDeque.
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition notEmpty = lock.newCondition();
     private final Condition notFull = lock.newCondition();
-    private final Deque<E> items = new ElementHb.HbDeque<>();
+    private final ElementHb.HbDeque<E> items = new ElementHb.HbDeque<>();
 
     public RewindLinkedBlockingDeque() {
         this(Integer.MAX_VALUE);
@@ -43,6 +41,18 @@ public class RewindLinkedBlockingDeque<E> extends LinkedBlockingDeque<E> {
                 throw new IllegalStateException("Deque full");
             }
             items.addLast(e);
+        }
+    }
+
+    @Override
+    public void purgeCancelledFutures() {
+        lock.lock();
+        try {
+            if (items.purgeCancelledFutures()) {
+                notFull.signalAll();
+            }
+        } finally {
+            unlockIfHeld();
         }
     }
 
@@ -555,12 +565,7 @@ public class RewindLinkedBlockingDeque<E> extends LinkedBlockingDeque<E> {
 
     @Override
     public String toString() {
-        lock.lock();
-        try {
-            return items.toString();
-        } finally {
-            unlockIfHeld();
-        }
+        return ElementHb.toStringFromSnapshot(this, toArray());
     }
 
     @Override
@@ -576,41 +581,30 @@ public class RewindLinkedBlockingDeque<E> extends LinkedBlockingDeque<E> {
 
     @Override
     public Iterator<E> iterator() {
-        return ElementHb.snapshotIterator(toArray(), this::removeFirstEq);
+        return ElementHb.snapshotNodeIterator(snapshotNodes(false), this::removeNode);
     }
 
     @Override
     public Iterator<E> descendingIterator() {
-        Object[] snap = toArray();
-        for (int i = 0, j = snap.length - 1; i < j; i++, j--) {
-            Object tmp = snap[i];
-            snap[i] = snap[j];
-            snap[j] = tmp;
-        }
-        return ElementHb.snapshotIterator(snap, this::removeLastEq);
+        return ElementHb.snapshotNodeIterator(snapshotNodes(true), this::removeNode);
     }
 
-    private void removeFirstEq(Object o) {
-        if (o == null) {
-            return;
-        }
+    private Object[] snapshotNodes(boolean descending) {
         lock.lock();
         try {
-            if (ElementHb.removeFirstIdentity(items.iterator(), o)) {
-                notFull.signal();
-            }
+            return items.snapshotNodes(descending);
         } finally {
             unlockIfHeld();
         }
     }
 
-    private void removeLastEq(Object o) {
-        if (o == null) {
+    private void removeNode(ElementHb.Node<E> node) {
+        if (node == null) {
             return;
         }
         lock.lock();
         try {
-            if (ElementHb.removeFirstIdentity(items.descendingIterator(), o)) {
+            if (items.removeNode(node)) {
                 notFull.signal();
             }
         } finally {

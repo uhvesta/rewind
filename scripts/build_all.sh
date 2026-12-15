@@ -60,47 +60,69 @@ if [[ "$BUILD_MODE" == "bazel" ]]; then
   exit 0
 fi
 
-resolve_single_jar() {
-  local dir="$1"
-  local pattern="$2"
-  local best=""
-  local candidate
-  shopt -s nullglob
-  for candidate in "$dir"/$pattern; do
-    case "$candidate" in
-      *-sources.jar|*-javadoc.jar|*-plain.jar) continue ;;
-    esac
-    if [[ -z "$best" || "$candidate" -nt "$best" ]]; then
-      best="$candidate"
-    fi
-  done
-  shopt -u nullglob
-  printf '%s' "$best"
+JAR_RESOLVE_INIT=""
+JAR_OUTPUTS_FILE=""
+cleanup_build_all() {
+  if [[ -n "$JAR_RESOLVE_INIT" && -f "$JAR_RESOLVE_INIT" ]]; then
+    rm -f "$JAR_RESOLVE_INIT"
+  fi
+  if [[ -n "$JAR_OUTPUTS_FILE" && -f "$JAR_OUTPUTS_FILE" ]]; then
+    rm -f "$JAR_OUTPUTS_FILE"
+  fi
 }
+trap cleanup_build_all EXIT
+
+JAR_RESOLVE_INIT="$(mktemp "${TMPDIR:-/tmp}/rewind-jar-resolve.XXXXXX.gradle")"
+JAR_OUTPUTS_FILE="$(mktemp "${TMPDIR:-/tmp}/rewind-jar-outputs.XXXXXX")"
+cat > "$JAR_RESOLVE_INIT" <<'EOF'
+gradle.projectsEvaluated {
+  def outPath = System.getProperty("rewind.jarOutputsFile")
+  if (outPath) {
+    def specs = [
+      ["AGENT_JAR", ":rewind-agent", "shadowJar"],
+      ["GRADLE_PLUGIN_JAR", ":rewind-gradle-plugin", "jar"],
+      ["DIAGNOSE_PLUGIN_JAR", ":rewind-diagnose-plugin", "jar"],
+    ]
+    def lines = []
+    specs.each { spec ->
+      def proj = rootProject.findProject(spec[1])
+      def task = proj?.tasks?.findByName(spec[2])
+      if (task != null && task.hasProperty("archiveFile")) {
+        lines << "${spec[0]}=${task.archiveFile.get().asFile.absolutePath}"
+      }
+    }
+    new File(outPath).text = lines.join("\n") + "\n"
+  }
+}
+EOF
 
 echo "==> Building Java agent, tracer JAR, and Gradle plugins (build + shadowJar)..."
-(cd "$REPO_ROOT/java" && ./gradlew --no-daemon build shadowJar)
+(cd "$REPO_ROOT/java" && ./gradlew --no-daemon --no-configuration-cache \
+  --init-script "$JAR_RESOLVE_INIT" \
+  "-Drewind.jarOutputsFile=$JAR_OUTPUTS_FILE" \
+  build shadowJar)
 
-AGENT_JAR="$REPO_ROOT/java/rewind-agent/build/libs/rewind-agent-all.jar"
-GRADLE_PLUGIN_JAR="$(resolve_single_jar "$REPO_ROOT/java/rewind-gradle-plugin/build/libs" "rewind-gradle-plugin-*.jar")"
-if [[ -z "$GRADLE_PLUGIN_JAR" && -f "$REPO_ROOT/java/rewind-gradle-plugin/build/libs/rewind-gradle-plugin.jar" ]]; then
-  GRADLE_PLUGIN_JAR="$REPO_ROOT/java/rewind-gradle-plugin/build/libs/rewind-gradle-plugin.jar"
-fi
-DIAGNOSE_PLUGIN_JAR="$(resolve_single_jar "$REPO_ROOT/java/rewind-diagnose-plugin/build/libs" "rewind-diagnose-plugin-*.jar")"
-if [[ -z "$DIAGNOSE_PLUGIN_JAR" && -f "$REPO_ROOT/java/rewind-diagnose-plugin/build/libs/rewind-diagnose-plugin.jar" ]]; then
-  DIAGNOSE_PLUGIN_JAR="$REPO_ROOT/java/rewind-diagnose-plugin/build/libs/rewind-diagnose-plugin.jar"
-fi
+AGENT_JAR=""
+GRADLE_PLUGIN_JAR=""
+DIAGNOSE_PLUGIN_JAR=""
+while IFS='=' read -r key val; do
+  case "$key" in
+    AGENT_JAR) AGENT_JAR="$val" ;;
+    GRADLE_PLUGIN_JAR) GRADLE_PLUGIN_JAR="$val" ;;
+    DIAGNOSE_PLUGIN_JAR) DIAGNOSE_PLUGIN_JAR="$val" ;;
+  esac
+done < "$JAR_OUTPUTS_FILE"
 
-if [[ ! -s "$AGENT_JAR" ]]; then
-  echo "Error: missing or empty agent JAR at $AGENT_JAR" >&2
+if [[ -z "$AGENT_JAR" || ! -f "$AGENT_JAR" || ! -s "$AGENT_JAR" ]]; then
+  echo "Error: missing or empty agent JAR from :rewind-agent:shadowJar (${AGENT_JAR:-unset})" >&2
   exit 1
 fi
-if [[ -z "$GRADLE_PLUGIN_JAR" || ! -s "$GRADLE_PLUGIN_JAR" ]]; then
-  echo "Error: missing or empty Gradle plugin JAR under $REPO_ROOT/java/rewind-gradle-plugin/build/libs/" >&2
+if [[ -z "$GRADLE_PLUGIN_JAR" || ! -f "$GRADLE_PLUGIN_JAR" || ! -s "$GRADLE_PLUGIN_JAR" ]]; then
+  echo "Error: missing or empty Gradle plugin JAR from :rewind-gradle-plugin:jar (${GRADLE_PLUGIN_JAR:-unset})" >&2
   exit 1
 fi
-if [[ -z "$DIAGNOSE_PLUGIN_JAR" || ! -s "$DIAGNOSE_PLUGIN_JAR" ]]; then
-  echo "Error: missing or empty diagnose plugin JAR under $REPO_ROOT/java/rewind-diagnose-plugin/build/libs/" >&2
+if [[ -z "$DIAGNOSE_PLUGIN_JAR" || ! -f "$DIAGNOSE_PLUGIN_JAR" || ! -s "$DIAGNOSE_PLUGIN_JAR" ]]; then
+  echo "Error: missing or empty diagnose plugin JAR from :rewind-diagnose-plugin:jar (${DIAGNOSE_PLUGIN_JAR:-unset})" >&2
   exit 1
 fi
 

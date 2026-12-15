@@ -502,7 +502,7 @@ class RewindHermeticityAndCleanupWave1Test {
         }
     }
 
-    @Test fun `AA-GBN-01 filtered fileTree does not record root directory in inputDirs while unfiltered tree does`() {
+    @Test fun `AA-GBN-01 filtered and unfiltered fileTrees never emit DirectoryTree roots into inputDirs`() {
         write("data/in.txt")
         write("data/secret.json")
         write("data/sub/nested.txt")
@@ -510,7 +510,12 @@ class RewindHermeticityAndCleanupWave1Test {
         root.resolve("data/empty-sub").mkdirs()
         write("extra.txt")
         write("unfiltered/u.txt")
+        write("unfiltered/.gitignore")
+        write("unfiltered/excluded-only-sub/.gitignore")
         root.resolve("unfiltered/empty-sub").mkdirs()
+        write("empty-only-tree/.gitignore")
+        write("unfiltered-dir/d.txt")
+        root.resolve("unfiltered-dir/empty-sub").mkdirs()
 
         val includeTask = project.tasks.register("filteredInclude").get().apply {
             inputs.files(project.fileTree("data") { include("*.txt") })
@@ -539,9 +544,26 @@ class RewindHermeticityAndCleanupWave1Test {
             inputs.files(project.fileTree("unfiltered"))
             doLast {}
         }
+        val unfilteredCfcTreeTask = project.tasks.register("unfilteredCfcTree").get().apply {
+            inputs.files(project.objects.fileCollection().from(project.fileTree("unfiltered")))
+            doLast {}
+        }
+        val emptyOnlyTreeTask = project.tasks.register("emptyOnlyTree").get().apply {
+            inputs.files(project.fileTree("empty-only-tree"))
+            doLast {}
+        }
+        val unfilteredDirTask = project.tasks.register("unfilteredDir").get().apply {
+            inputs.dir(root.resolve("unfiltered-dir"))
+            doLast {}
+        }
 
         val filteredTasks = listOf(includeTask, excludeTask, matchingTask, cfcTask, multiArgTask, beanTask)
-        val allTasks = filteredTasks + unfilteredTreeTask
+        val allTasks = filteredTasks + listOf(
+            unfilteredTreeTask,
+            unfilteredCfcTreeTask,
+            emptyOnlyTreeTask,
+            unfilteredDirTask
+        )
         val fps = allTasks.map { RewindCacheExplainSupport.captureTaskFingerprint(it, root, root) }
         val fpFile = root.resolve("build/reports/rewind/cache-fingerprints.json").apply {
             parentFile.mkdirs()
@@ -573,21 +595,45 @@ class RewindHermeticityAndCleanupWave1Test {
         val multiFiles = parsedByPath.getValue(multiArgTask.path).inputFiles.map { it.path }.toSet()
         assertEquals(setOf("data/in.txt", "extra.txt"), multiFiles)
 
-        val unfilteredFp = parsedByPath.getValue(unfilteredTreeTask.path)
-        assertTrue("unfiltered" in unfilteredFp.inputDirs, "${unfilteredFp.inputDirs}")
-        assertTrue("unfiltered/empty-sub" in unfilteredFp.inputDirs, "${unfilteredFp.inputDirs}")
-        assertTrue("unfiltered/u.txt" in unfilteredFp.inputFiles.map { it.path }, "${unfilteredFp.inputFiles}")
+        for (treeTask in listOf(unfilteredTreeTask, unfilteredCfcTreeTask)) {
+            val unfilteredFp = parsedByPath.getValue(treeTask.path)
+            assertTrue(
+                unfilteredFp.inputDirs.isEmpty(),
+                "Unfiltered fileTree ${treeTask.path} must not emit root into inputDirs: ${unfilteredFp.inputDirs}"
+            )
+            val fpFiles = unfilteredFp.inputFiles.map { it.path }.toSet()
+            assertTrue("unfiltered/u.txt" in fpFiles, "$fpFiles")
+            assertFalse("unfiltered/.gitignore" in fpFiles, "Default-excluded .gitignore leaked: $fpFiles")
+            assertFalse("unfiltered/excluded-only-sub/.gitignore" in fpFiles, "Default-excluded .gitignore leaked: $fpFiles")
+            assertTrue("unfiltered/empty-sub" in unfilteredFp.emptyInputDirs, "${unfilteredFp.emptyInputDirs}")
+            assertTrue("unfiltered/excluded-only-sub" in unfilteredFp.emptyInputDirs, "${unfilteredFp.emptyInputDirs}")
 
-        val unfilteredEntry = auditor.collectTaskManifestEntry(
-            unfilteredTreeTask,
-            unfilteredTreeTask.state,
-            root,
-            includeTestReports = false
-        )
-        val unfilteredRoundtrip = auditor.deserializeTaskManifest(
-            auditor.serializeTaskManifest(listOf(unfilteredEntry))
-        ).single()
-        assertTrue("unfiltered" in unfilteredRoundtrip.inputDirs, "${unfilteredRoundtrip.inputDirs}")
-        assertTrue("unfiltered/empty-sub" in unfilteredRoundtrip.inputDirs, "${unfilteredRoundtrip.inputDirs}")
+            val unfilteredEntry = auditor.collectTaskManifestEntry(
+                treeTask,
+                treeTask.state,
+                root,
+                includeTestReports = false
+            )
+            val unfilteredRoundtrip = auditor.deserializeTaskManifest(
+                auditor.serializeTaskManifest(listOf(unfilteredEntry))
+            ).single()
+            assertTrue(
+                unfilteredRoundtrip.inputDirs.isEmpty(),
+                "Unfiltered fileTree ${treeTask.path} manifest must not emit root into inputDirs: ${unfilteredRoundtrip.inputDirs}"
+            )
+            assertTrue("unfiltered/u.txt" in unfilteredRoundtrip.inputFiles.keys, "${unfilteredRoundtrip.inputFiles}")
+            assertFalse("unfiltered/.gitignore" in unfilteredRoundtrip.inputFiles.keys, "${unfilteredRoundtrip.inputFiles}")
+            assertTrue("unfiltered/empty-sub" in unfilteredRoundtrip.emptyInputDirs, "${unfilteredRoundtrip.emptyInputDirs}")
+            assertTrue("unfiltered/excluded-only-sub" in unfilteredRoundtrip.emptyInputDirs, "${unfilteredRoundtrip.emptyInputDirs}")
+        }
+
+        val emptyTreeFp = parsedByPath.getValue(emptyOnlyTreeTask.path)
+        assertTrue(emptyTreeFp.inputDirs.isEmpty(), "${emptyTreeFp.inputDirs}")
+        assertTrue(emptyTreeFp.inputFiles.isEmpty(), "${emptyTreeFp.inputFiles}")
+        assertTrue("empty-only-tree" in emptyTreeFp.emptyInputDirs, "${emptyTreeFp.emptyInputDirs}")
+
+        val dirFp = parsedByPath.getValue(unfilteredDirTask.path)
+        assertTrue("unfiltered-dir" in dirFp.inputDirs, "${dirFp.inputDirs}")
+        assertTrue("unfiltered-dir/empty-sub" in dirFp.inputDirs, "${dirFp.inputDirs}")
     }
 }

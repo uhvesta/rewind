@@ -55,6 +55,12 @@ fn is_in_pycache_dir(path: &Path) -> bool {
         .is_some_and(|n| n == OsStr::new("__pycache__"))
 }
 
+fn is_pycache_bytecode_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc") || ext.eq_ignore_ascii_case("pyo"))
+}
+
 fn is_python_source_or_bytecode_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -74,10 +80,14 @@ fn target_contains_python_files_bounded(
     }
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
     for sub in immediate_subdirs {
-        if let Ok(canon) = fs::canonicalize(&sub) {
-            if visited_dirs.insert(canon) {
-                queue.push_back((sub, 1));
+        match fs::canonicalize(&sub) {
+            Ok(canon) => {
+                if visited_dirs.insert(canon) {
+                    queue.push_back((sub, 1));
+                }
             }
+            // Conservatively treat unresolvable subdirectories as inconclusive.
+            Err(_) => return true,
         }
     }
     let mut scanned_entries = 0usize;
@@ -86,21 +96,30 @@ fn target_contains_python_files_bounded(
             // Conservatively avoid skipping when a subdirectory cannot be inspected.
             return true;
         };
-        for entry in rd.flatten() {
+        for item in rd {
+            let Ok(entry) = item else {
+                return true;
+            };
             scanned_entries += 1;
             if scanned_entries > MAX_TARGET_PY_SCAN_ENTRIES {
-                return false;
+                return true;
             }
             let p = entry.path();
             if p.is_file() {
                 if is_python_source_or_bytecode_ext(&p) {
                     return true;
                 }
-            } else if p.is_dir() && depth < MAX_TARGET_PY_SCAN_DEPTH {
-                if let Ok(canon) = fs::canonicalize(&p) {
-                    if visited_dirs.insert(canon) {
-                        queue.push_back((p, depth + 1));
+            } else if p.is_dir() {
+                if depth >= MAX_TARGET_PY_SCAN_DEPTH {
+                    return true;
+                }
+                match fs::canonicalize(&p) {
+                    Ok(canon) => {
+                        if visited_dirs.insert(canon) {
+                            queue.push_back((p, depth + 1));
+                        }
                     }
+                    Err(_) => return true,
                 }
             }
         }
@@ -108,10 +127,9 @@ fn target_contains_python_files_bounded(
     false
 }
 
-/// Returns `true` only when `dir` is a Cargo/Rust `target` build directory (contains
-/// `CACHEDIR.TAG` without direct `.py`/`.pyc` files, or has Cargo build markers
-/// `debug`/`release`/`.rustc_info.json`/`.cargo-lock` and contains no `.py`/`.pyc` files in
-/// immediate or nested subdirectories).
+/// Returns `true` only when `dir` is a Cargo/Rust `target` build directory (has Cargo build
+/// markers `CACHEDIR.TAG`, `debug`, `release`, `.rustc_info.json`, or `.cargo-lock` and contains
+/// no `.py`/`.pyc` files in immediate or nested subdirectories).
 pub fn should_skip_python_target_dir(dir: &Path) -> bool {
     if dir.file_name() != Some(OsStr::new("target")) {
         return false;
@@ -119,14 +137,16 @@ pub fn should_skip_python_target_dir(dir: &Path) -> bool {
     let Ok(rd) = fs::read_dir(dir) else {
         return false;
     };
-    let mut has_cachedir_tag = false;
     let mut has_cargo_marker = false;
     let mut immediate_subdirs = Vec::new();
-    for entry in rd.flatten() {
+    for item in rd {
+        let Ok(entry) = item else {
+            return false;
+        };
         let p = entry.path();
         let name = entry.file_name();
         if name == OsStr::new("CACHEDIR.TAG") && p.is_file() {
-            has_cachedir_tag = true;
+            has_cargo_marker = true;
         } else if (name == OsStr::new("debug") || name == OsStr::new("release")) && p.is_dir() {
             has_cargo_marker = true;
             immediate_subdirs.push(p);
@@ -139,9 +159,6 @@ pub fn should_skip_python_target_dir(dir: &Path) -> bool {
         } else if p.is_dir() {
             immediate_subdirs.push(p);
         }
-    }
-    if has_cachedir_tag {
-        return true;
     }
     has_cargo_marker
         && !target_contains_python_files_bounded(immediate_subdirs, fs::canonicalize(dir).ok())
@@ -201,10 +218,33 @@ pub fn hash_file_sha256_hex(path: &Path) -> Result<String> {
     Ok(hex::encode(hash_file_sha256(path)?))
 }
 
+fn encode_os_str_bytes_lossless(bytes: &[u8], escape_slash: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let should_escape =
+            b == b'%' || b == b'\0' || (escape_slash && b == b'/') || b < 0x20 || b >= 0x7f;
+        if should_escape {
+            let _ = write!(out, "%{b:02x}");
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+fn encode_path_component_lossless(s: &OsStr) -> String {
+    encode_os_str_bytes_lossless(s.as_encoded_bytes(), true)
+}
+
+fn encode_path_lossless(path: &Path) -> String {
+    encode_os_str_bytes_lossless(path.as_os_str().as_encoded_bytes(), false)
+}
+
 fn to_posix_relative(root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     rel.components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .map(|c| encode_path_component_lossless(c.as_os_str()))
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -640,10 +680,7 @@ fn is_active_pycache_bytecode(path: &Path) -> bool {
     if pycache_dir.file_name() != Some(OsStr::new("__pycache__")) {
         return false;
     }
-    let is_pyc_ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc") || ext.eq_ignore_ascii_case("pyo"));
+    let is_pyc_ext = is_pycache_bytecode_ext(path);
     if !is_pyc_ext {
         return false;
     }
@@ -699,7 +736,7 @@ pub fn is_ignored_python_project_file(path: &Path) -> bool {
     if path.file_name().is_some_and(|n| n == OsStr::new(".DS_Store")) {
         return true;
     }
-    if is_in_pycache_dir(path) {
+    if is_in_pycache_dir(path) && is_pycache_bytecode_ext(path) {
         return !is_active_pycache_bytecode(path);
     }
     false
@@ -757,7 +794,7 @@ fn collect_tree_recursive(
 
         if ft.is_symlink() {
             let target_str = fs::read_link(&path)
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| encode_path_lossless(&p))
                 .unwrap_or_else(|e| format!("<unreadable:{e}>"));
             match fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
@@ -770,9 +807,6 @@ fn collect_tree_recursive(
                     }
                 }
                 Ok(meta) if meta.is_dir() => {
-                    if in_pycache_dir {
-                        continue;
-                    }
                     if matches!(
                         filter,
                         TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
@@ -824,16 +858,13 @@ fn collect_tree_recursive(
                     ancestors.pop();
                 }
                 Ok(_) => {
-                    if in_pycache_dir {
-                        continue;
-                    }
                     out.symlink_entries
                         .push((labelled_rel, format!("special:{target_str}")));
                     out.uncacheable = true;
                 }
                 Err(_) => {
-                    // Skip broken symlinks inside excluded Python dirs (e.g. .venv) or __pycache__.
-                    if in_pycache_dir
+                    // Skip broken symlinks inside excluded Python dirs (e.g. .venv) or disposable bytecode in __pycache__.
+                    if (in_pycache_dir && is_pycache_bytecode_ext(&path))
                         || (matches!(
                             filter,
                             TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
@@ -847,9 +878,6 @@ fn collect_tree_recursive(
                 }
             }
         } else if ft.is_dir() {
-            if in_pycache_dir {
-                continue;
-            }
             if matches!(
                 filter,
                 TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
@@ -922,7 +950,7 @@ fn collect_root_manifest_file(
     };
     if lmeta.file_type().is_symlink() {
         let target_str = fs::read_link(&candidate)
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| encode_path_lossless(&p))
             .unwrap_or_else(|e| format!("<unreadable:{e}>"));
         match fs::metadata(&candidate) {
             Ok(rmeta) if rmeta.is_file() => {
@@ -1386,9 +1414,9 @@ fn hash_python_inputs_with_workspace_and_data_cap(
         let mut target_exists = false;
         if lmeta.file_type().is_symlink() {
             let target_str = fs::read_link(&cand)
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| encode_path_lossless(&p))
                 .unwrap_or_else(|e| format!("<unreadable:{e}>"));
-            let label = format!("target:{pos}:{}", cand.to_string_lossy());
+            let label = format!("target:{pos}:{}", encode_path_lossless(&cand));
             match fs::metadata(&cand) {
                 Ok(rmeta) if rmeta.is_file() => {
                     target_exists = true;
@@ -1656,7 +1684,7 @@ fn collect_external_target_pytest_ancestors(
                 match fs::symlink_metadata(&path) {
                     Ok(lmeta) if lmeta.file_type().is_symlink() => {
                         let target_str = fs::read_link(&path)
-                            .map(|p| p.to_string_lossy().into_owned())
+                            .map(|p| encode_path_lossless(&p))
                             .unwrap_or_else(|e| format!("<unreadable:{e}>"));
                         let label = format!("target_ancestor:{pos}:{chain_idx}:{depth}:{filename}");
                         match fs::metadata(&path) {
@@ -2341,7 +2369,7 @@ fn inspect_external_file_state(
     match fs::symlink_metadata(file_path) {
         Ok(lmeta) if lmeta.file_type().is_symlink() => {
             let target_str = fs::read_link(file_path)
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| encode_path_lossless(&p))
                 .unwrap_or_else(|e| format!("<unreadable:{e}>"));
             match fs::metadata(file_path) {
                 Ok(rm) if rm.is_file() => {
@@ -2389,7 +2417,7 @@ fn inspect_file_or_dir_into_audit(
     mark_missing_uncacheable: bool,
     audit: &mut JvmTokensExternalAudit,
 ) {
-    let path_str = resolved.to_string_lossy().into_owned();
+    let path_str = encode_path_lossless(resolved);
     let walk_dir = |dir_path: &Path, prefix: String, audit: &mut JvmTokensExternalAudit| {
         let mut dir_tree = TreeWalkOutput::default();
         let mut ancestors = Vec::new();
@@ -2449,14 +2477,14 @@ fn inspect_file_or_dir_into_audit(
             match res {
                 Ok((digest, exec_bits)) => audit.records.push((
                     format!("{label_prefix}:dir_file:{rel}"),
-                    p.to_string_lossy().into_owned(),
+                    encode_path_lossless(&p),
                     JvmExternalFileHashState::Hashed(digest, exec_bits),
                 )),
                 Err(_) => {
                     audit.uncacheable = true;
                     audit.records.push((
                         format!("{label_prefix}:dir_file:{rel}"),
-                        p.to_string_lossy().into_owned(),
+                        encode_path_lossless(&p),
                         JvmExternalFileHashState::Unreadable,
                     ));
                 }
@@ -2467,7 +2495,7 @@ fn inspect_file_or_dir_into_audit(
     match fs::symlink_metadata(resolved) {
         Ok(lmeta) if lmeta.file_type().is_symlink() => {
             let target_str = fs::read_link(resolved)
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| encode_path_lossless(&p))
                 .unwrap_or_else(|e| format!("<unreadable:{e}>"));
             match fs::metadata(resolved) {
                 Ok(rm) if rm.is_file() => {
@@ -2632,7 +2660,7 @@ fn inspect_jvm_options_file_into_audit(
     expanded_argfiles: &mut HashSet<PathBuf>,
     audit: &mut JvmTokensExternalAudit,
 ) {
-    let path_str = resolved_file.to_string_lossy().into_owned();
+    let path_str = encode_path_lossless(resolved_file);
     let label = format!("{scope_prefix}:{idx}:{kind_tag}");
     let state = inspect_external_file_state(
         resolved_file,
@@ -2772,7 +2800,7 @@ fn inspect_jvm_tokens_recursive(
                 continue;
             };
             let resolved = resolve_jvm_token_path(flags_path, base_dir);
-            let path_str = resolved.to_string_lossy().into_owned();
+            let path_str = encode_path_lossless(&resolved);
             let state = inspect_external_file_state(
                 &resolved,
                 format!("{scope_prefix}:{idx}:xx_flags_file:{path_str}"),
@@ -2800,7 +2828,7 @@ fn inspect_jvm_tokens_recursive(
                 continue;
             };
             let resolved = resolve_jvm_token_path(jar_path, base_dir);
-            let path_str = resolved.to_string_lossy().into_owned();
+            let path_str = encode_path_lossless(&resolved);
             let state = inspect_external_file_state(
                 &resolved,
                 format!("{scope_prefix}:{idx}:javaagent:{path_str}"),
@@ -2830,7 +2858,7 @@ fn inspect_jvm_tokens_recursive(
                 continue;
             };
             let resolved = resolve_jvm_token_path(lib_path, base_dir);
-            let path_str = resolved.to_string_lossy().into_owned();
+            let path_str = encode_path_lossless(&resolved);
             let state = inspect_external_file_state(
                 &resolved,
                 format!("{scope_prefix}:{idx}:agentpath:{path_str}"),
@@ -2968,7 +2996,7 @@ fn inspect_jvm_tokens_recursive(
                 continue;
             };
             let resolved = resolve_jvm_token_path(summary_path, base_dir);
-            let path_str = resolved.to_string_lossy().into_owned();
+            let path_str = encode_path_lossless(&resolved);
             let state = inspect_external_file_state(
                 &resolved,
                 format!("{scope_prefix}:{idx}:classSummaryFile:{path_str}"),
@@ -3264,13 +3292,13 @@ pub fn hash_jvm_inputs_with_config_in(
             let dir = java_classpath_wildcard_dir(entry);
             if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
                 let target_str = fs::read_link(&dir)
-                    .map(|p| p.to_string_lossy().into_owned())
+                    .map(|p| encode_path_lossless(&p))
                     .unwrap_or_else(|e| format!("<unreadable:{e}>"));
                 symlink_entries.push((format!("cp:{idx}:wildcard_dir"), target_str));
             }
             if !dir.is_dir() {
                 items.push((
-                    format!("cp:{idx}:wildcard_unexpanded:{}", entry.to_string_lossy()),
+                    format!("cp:{idx}:wildcard_unexpanded:{}", encode_path_lossless(entry)),
                     None,
                 ));
                 uncacheable = true;
@@ -3278,7 +3306,7 @@ pub fn hash_jvm_inputs_with_config_in(
             }
             let Ok(rd) = fs::read_dir(&dir) else {
                 items.push((
-                    format!("cp:{idx}:wildcard_unexpanded:{}", entry.to_string_lossy()),
+                    format!("cp:{idx}:wildcard_unexpanded:{}", encode_path_lossless(entry)),
                     None,
                 ));
                 uncacheable = true;
@@ -3294,14 +3322,14 @@ pub fn hash_jvm_inputs_with_config_in(
                 if !is_java_wildcard_jar(&sub_path) {
                     continue;
                 }
-                let jar_name = sub.file_name().to_string_lossy().into_owned();
+                let jar_name = encode_path_component_lossless(&sub.file_name());
                 let Ok(ft) = sub.file_type() else {
                     uncacheable = true;
                     continue;
                 };
                 if ft.is_symlink() {
                     let target_str = fs::read_link(&sub_path)
-                        .map(|p| p.to_string_lossy().into_owned())
+                        .map(|p| encode_path_lossless(&p))
                         .unwrap_or_else(|e| format!("<unreadable:{e}>"));
                     match fs::metadata(&sub_path) {
                         Ok(rm) if rm.is_file() => {
@@ -3326,7 +3354,7 @@ pub fn hash_jvm_inputs_with_config_in(
             jars.sort_by(|a, b| a.0.cmp(&b.0));
             if jars.is_empty() {
                 items.push((
-                    format!("cp:{idx}:wildcard_empty:{}", entry.to_string_lossy()),
+                    format!("cp:{idx}:wildcard_empty:{}", encode_path_lossless(entry)),
                     None,
                 ));
             } else {
@@ -3344,12 +3372,12 @@ pub fn hash_jvm_inputs_with_config_in(
             .is_ok_and(|m| m.file_type().is_symlink());
         if is_entry_symlink {
             let target_str = fs::read_link(entry)
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| encode_path_lossless(&p))
                 .unwrap_or_else(|e| format!("<unreadable:{e}>"));
             let name = entry
                 .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| entry.to_string_lossy().into_owned());
+                .map(encode_path_component_lossless)
+                .unwrap_or_else(|| encode_path_lossless(entry));
             match fs::metadata(entry) {
                 Ok(rm) if rm.is_file() => {
                     symlink_entries.push((format!("cp:{idx}:entry:{name}"), format!("file:{target_str}")));
@@ -3387,7 +3415,7 @@ pub fn hash_jvm_inputs_with_config_in(
                 _ => {
                     symlink_entries.push((format!("cp:{idx}:entry:{name}"), format!("unresolved:{target_str}")));
                     items.push((
-                        format!("cp:{idx}:broken_symlink:{}", entry.to_string_lossy()),
+                        format!("cp:{idx}:broken_symlink:{}", encode_path_lossless(entry)),
                         None,
                     ));
                     uncacheable = true;
@@ -3399,8 +3427,8 @@ pub fn hash_jvm_inputs_with_config_in(
         if entry.is_file() {
             let name = entry
                 .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| entry.to_string_lossy().into_owned());
+                .map(encode_path_component_lossless)
+                .unwrap_or_else(|| encode_path_lossless(entry));
             classpath_jar_queue.push_back(entry.clone());
             items.push((format!("cp:{idx}:file:{name}"), Some(entry.clone())));
         } else if entry.is_dir() {
@@ -3431,7 +3459,7 @@ pub fn hash_jvm_inputs_with_config_in(
             cp_dirs.extend(dir_tree.dirs);
         } else {
             items.push((
-                format!("cp:{idx}:missing:{}", entry.to_string_lossy()),
+                format!("cp:{idx}:missing:{}", encode_path_lossless(entry)),
                 None,
             ));
         }
@@ -3662,7 +3690,7 @@ fn is_skipped_venv_file(path: &Path) -> bool {
     if path.file_name().is_some_and(|n| n == OsStr::new(".DS_Store")) {
         return true;
     }
-    if is_in_pycache_dir(path) {
+    if is_in_pycache_dir(path) && is_pycache_bytecode_ext(path) {
         return !is_active_pycache_bytecode(path);
     }
     false
@@ -3797,7 +3825,7 @@ fn collect_venv_tree_recursive(
 
         if ft.is_symlink() {
             let target_str = fs::read_link(&path)
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| encode_path_lossless(&p))
                 .unwrap_or_else(|e| format!("<unreadable:{e}>"));
             match fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
@@ -3816,7 +3844,7 @@ fn collect_venv_tree_recursive(
                     }
                 }
                 Ok(meta) if meta.is_dir() => {
-                    if in_pycache_dir || skip_dir(&name, &path) {
+                    if skip_dir(&name, &path) {
                         continue;
                     }
                     let Ok(canon) = fs::canonicalize(&path) else {
@@ -3855,15 +3883,12 @@ fn collect_venv_tree_recursive(
                     ancestors.pop();
                 }
                 Ok(_) => {
-                    if in_pycache_dir {
-                        continue;
-                    }
                     out.symlink_entries
                         .push((labelled_rel, format!("special:{target_str}")));
                     out.uncacheable = true;
                 }
                 Err(_) => {
-                    if in_pycache_dir
+                    if (in_pycache_dir && is_pycache_bytecode_ext(&path))
                         || is_pycache_dir_name(&name)
                         || (editable_mode && is_excluded_py_name(&name))
                     {
@@ -3875,7 +3900,7 @@ fn collect_venv_tree_recursive(
                 }
             }
         } else if ft.is_dir() {
-            if in_pycache_dir || skip_dir(&name, &path) {
+            if skip_dir(&name, &path) {
                 continue;
             }
             if !is_pycache_dir_name(&name) {
@@ -4186,7 +4211,7 @@ fn hash_python_site_packages_digest_with_data_cap(
             match fs::symlink_metadata(&cfg_path) {
                 Ok(lmeta) if lmeta.file_type().is_symlink() => {
                     let target_str = fs::read_link(&cfg_path)
-                        .map(|p| p.to_string_lossy().into_owned())
+                        .map(|p| encode_path_lossless(&p))
                         .unwrap_or_else(|e| format!("<unreadable:{e}>"));
                     if fs::metadata(&cfg_path).is_ok_and(|m| m.is_file()) {
                         out.symlink_entries
@@ -4223,8 +4248,8 @@ fn hash_python_site_packages_digest_with_data_cap(
                                     continue;
                                 };
                                 let fname = entry.file_name();
-                                let fname_str = fname.to_string_lossy();
-                                if fname_str.starts_with("python") || fname_str.starts_with("pypy") {
+                                let fname_bytes = fname.as_encoded_bytes();
+                                if fname_bytes.starts_with(b"python") || fname_bytes.starts_with(b"pypy") {
                                     for sp_name in ["site-packages", "dist-packages"] {
                                         sp_candidates.push(entry.path().join(sp_name));
                                     }
@@ -4257,18 +4282,18 @@ fn hash_python_site_packages_digest_with_data_cap(
         };
         if lmeta.file_type().is_symlink() {
             let target_str = fs::read_link(&cand)
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| encode_path_lossless(&p))
                 .unwrap_or_else(|e| format!("<unreadable:{e}>"));
             if !fs::metadata(&cand).is_ok_and(|m| m.is_dir()) {
                 out.symlink_entries.push((
-                    format!("sp_root:{}", cand.to_string_lossy()),
+                    format!("sp_root:{}", encode_path_lossless(&cand)),
                     format!("unresolved:{target_str}"),
                 ));
                 out.uncacheable = true;
                 continue;
             }
             out.symlink_entries.push((
-                format!("sp_root:{}", cand.to_string_lossy()),
+                format!("sp_root:{}", encode_path_lossless(&cand)),
                 format!("dir:{target_str}"),
             ));
         } else if !lmeta.is_dir() {
@@ -4401,9 +4426,9 @@ fn hash_python_site_packages_digest_with_data_cap(
         };
         if lmeta.file_type().is_symlink() {
             let target_str = fs::read_link(&target)
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| encode_path_lossless(&p))
                 .unwrap_or_else(|e| format!("<unreadable:{e}>"));
-            let label = format!("ed_link:{}", target.to_string_lossy());
+            let label = format!("ed_link:{}", encode_path_lossless(&target));
             match fs::metadata(&target) {
                 Ok(rm) if rm.is_dir() => match fs::canonicalize(&target) {
                     Ok(canon) => {
@@ -4456,7 +4481,7 @@ fn hash_python_site_packages_digest_with_data_cap(
                         && seen_editable_files.insert(canon.clone())
                     {
                         editable_files.push((
-                            format!("ed_file:{}", target.to_string_lossy()),
+                            format!("ed_file:{}", encode_path_lossless(&target)),
                             canon,
                         ));
                     }
@@ -4514,12 +4539,12 @@ fn hash_python_site_packages_digest_with_data_cap(
     hasher.update(b"rewind-py-venv-v1\0");
     for sp in &sp_roots {
         hasher.update(b"sp_root\0");
-        hasher.update(sp.to_string_lossy().as_bytes());
+        hasher.update(encode_path_lossless(sp).as_bytes());
         hasher.update(b"\0");
     }
     for ed in &editable_dirs {
         hasher.update(b"ed_root\0");
-        hasher.update(ed.to_string_lossy().as_bytes());
+        hasher.update(encode_path_lossless(ed).as_bytes());
         hasher.update(b"\0");
     }
     for (label, digest_opt) in hashed_files {
@@ -6693,20 +6718,20 @@ mod tests {
         let h3 = hash_py();
         assert_ne!(h2, h3, "editing nested `pkg/target` Python module must invalidate hash");
 
-        // Rust build dir (`Cargo.toml` sibling + `CACHEDIR.TAG` without direct `.py`/`.pyc`) is skipped.
+        // Rust build dir (`Cargo.toml` sibling + `CACHEDIR.TAG` without Python files) is skipped.
         let rust_py_proj = dir.path().join("rust_py");
         fs::create_dir_all(rust_py_proj.join("target/debug/build")).unwrap();
         fs::create_dir_all(rust_py_proj.join("tests")).unwrap();
         fs::write(rust_py_proj.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
         fs::write(rust_py_proj.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
         fs::write(rust_py_proj.join("target/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
-        fs::write(rust_py_proj.join("target/debug/build/gen.py"), "GEN = 1\n").unwrap();
+        fs::write(rust_py_proj.join("target/debug/build/artifact.rlib"), b"RLIB-1").unwrap();
         fs::write(rust_py_proj.join("tests/test_r.py"), "def test_r(): pass\n").unwrap();
 
         let hr1 = hash_python_inputs(&rust_py_proj, "3.12.0", "tests/test_r.py", 1000, 30_000, &[]).unwrap();
-        fs::write(rust_py_proj.join("target/debug/build/gen.py"), "GEN = 2\n").unwrap();
+        fs::write(rust_py_proj.join("target/debug/build/artifact.rlib"), b"RLIB-2").unwrap();
         let hr2 = hash_python_inputs(&rust_py_proj, "3.12.0", "tests/test_r.py", 1000, 30_000, &[]).unwrap();
-        assert_eq!(hr1, hr2, "Cargo build `target/` directory should remain skipped");
+        assert_eq!(hr1, hr2, "Cargo build `target/` directory without Python files should remain skipped");
     }
 
     #[test]
@@ -8498,9 +8523,9 @@ mod tests {
         let h0 = hash_now();
         assert!(!is_uncacheable_inputs_hash(&h0));
 
-        // Empty dirs inside excluded dirs (.venv, __pycache__, .git, Cargo target) stay ignored.
+        // Empty dirs inside excluded dirs (.venv, .git, Cargo target) and empty __pycache__ itself stay ignored.
         fs::create_dir_all(proj.join(".venv/empty_ignored")).unwrap();
-        fs::create_dir_all(proj.join("tests/__pycache__/empty_ignored")).unwrap();
+        fs::create_dir_all(proj.join("tests/__pycache__")).unwrap();
         fs::create_dir_all(proj.join(".git/empty_ignored")).unwrap();
         fs::create_dir_all(proj.join("target/debug/empty_ignored")).unwrap();
         fs::write(
@@ -8934,5 +8959,349 @@ mod tests {
         fs::set_permissions(&standalone, fs::Permissions::from_mode(0o755)).unwrap();
         let h2 = hash_now();
         assert_ne!(h0, h2);
+    }
+
+    #[test]
+    fn ab_rust_01_target_bounded_scan_treats_budget_exhaustion_as_inconclusive() {
+        let dir = tempdir().unwrap();
+
+        // 1. Entry budget exhaustion (> MAX_TARGET_PY_SCAN_ENTRIES) retains `target/` in hash walk.
+        let entry_proj = dir.path().join("entry_budget");
+        let deps_dir = entry_proj.join("target/debug/deps");
+        let hidden_pkg = entry_proj.join("target/zzz_pkg");
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&hidden_pkg).unwrap();
+        fs::create_dir_all(entry_proj.join("tests")).unwrap();
+        fs::write(entry_proj.join("Cargo.toml"), "[package]\nname = \"e\"\n").unwrap();
+        fs::write(entry_proj.join("pyproject.toml"), "[project]\nname = \"e\"\n").unwrap();
+        fs::write(entry_proj.join("tests/test_e.py"), "def test_e(): pass\n").unwrap();
+        for i in 0..=MAX_TARGET_PY_SCAN_ENTRIES {
+            fs::write(deps_dir.join(format!("obj_{i:05}.o")), b"O").unwrap();
+        }
+        let hidden_py = hidden_pkg.join("hidden.py");
+        fs::write(&hidden_py, "VAL = 1\n").unwrap();
+
+        assert!(
+            !should_skip_python_target_dir(&entry_proj.join("target")),
+            "exhausting entry budget must treat target scan as inconclusive and retain directory"
+        );
+        let h1 = hash_python_inputs(&entry_proj, "3.12.0", "tests/test_e.py", 1000, 30_000, &[])
+            .unwrap();
+        fs::write(&hidden_py, "VAL = 2\n").unwrap();
+        let h2 = hash_python_inputs(&entry_proj, "3.12.0", "tests/test_e.py", 1000, 30_000, &[])
+            .unwrap();
+        assert_ne!(h1, h2);
+
+        // 2. Depth budget exhaustion (>= MAX_TARGET_PY_SCAN_DEPTH) retains `target/` in hash walk.
+        let depth_proj = dir.path().join("depth_budget");
+        let mut cur = depth_proj.join("target/debug");
+        fs::create_dir_all(&cur).unwrap();
+        for lvl in 2..=MAX_TARGET_PY_SCAN_DEPTH + 1 {
+            cur = cur.join(format!("d{lvl}"));
+        }
+        fs::create_dir_all(&cur).unwrap();
+        fs::create_dir_all(depth_proj.join("tests")).unwrap();
+        fs::write(depth_proj.join("Cargo.toml"), "[package]\nname = \"d\"\n").unwrap();
+        fs::write(depth_proj.join("pyproject.toml"), "[project]\nname = \"d\"\n").unwrap();
+        fs::write(depth_proj.join("tests/test_d.py"), "def test_d(): pass\n").unwrap();
+        let deep_py = cur.join("deep.py");
+        fs::write(&deep_py, "DEEP = 1\n").unwrap();
+
+        assert!(
+            !should_skip_python_target_dir(&depth_proj.join("target")),
+            "exhausting depth budget must treat target scan as inconclusive and retain directory"
+        );
+        let d1 = hash_python_inputs(&depth_proj, "3.12.0", "tests/test_d.py", 1000, 30_000, &[])
+            .unwrap();
+        fs::write(&deep_py, "DEEP = 2\n").unwrap();
+        let d2 = hash_python_inputs(&depth_proj, "3.12.0", "tests/test_d.py", 1000, 30_000, &[])
+            .unwrap();
+        assert_ne!(d1, d2);
+    }
+
+    #[test]
+    fn ab_rust_02_cachedir_tag_target_checks_nested_python_files() {
+        let dir = tempdir().unwrap();
+
+        // `target/CACHEDIR.TAG` with nested `.py` or `.pyc` must NOT be skipped.
+        let nested_py = dir.path().join("cachedir_with_nested_py");
+        fs::create_dir_all(nested_py.join("target/subpkg")).unwrap();
+        fs::create_dir_all(nested_py.join("tests")).unwrap();
+        fs::write(nested_py.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
+        fs::write(
+            nested_py.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let mod_py = nested_py.join("target/subpkg/mod.py");
+        fs::write(&mod_py, "X = 1\n").unwrap();
+        fs::write(nested_py.join("tests/test_t.py"), "def test_t(): pass\n").unwrap();
+
+        assert!(!should_skip_python_target_dir(&nested_py.join("target")));
+        let h1 = hash_python_inputs(&nested_py, "3.12.0", "tests/test_t.py", 1000, 30_000, &[])
+            .unwrap();
+        fs::write(&mod_py, "X = 2\n").unwrap();
+        let h2 = hash_python_inputs(&nested_py, "3.12.0", "tests/test_t.py", 1000, 30_000, &[])
+            .unwrap();
+        assert_ne!(h1, h2);
+
+        let nested_pyc = dir.path().join("cachedir_with_nested_pyc");
+        fs::create_dir_all(nested_pyc.join("target/debug/pkg")).unwrap();
+        fs::write(
+            nested_pyc.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(nested_pyc.join("target/debug/pkg/compiled.pyc"), b"PYC").unwrap();
+        assert!(!should_skip_python_target_dir(&nested_pyc.join("target")));
+
+        // `target/CACHEDIR.TAG` without Python files in immediate or nested dirs IS skipped.
+        let pure_rust = dir.path().join("cachedir_no_py");
+        fs::create_dir_all(pure_rust.join("target/debug/deps")).unwrap();
+        fs::write(
+            pure_rust.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(pure_rust.join("target/debug/deps/libfoo.rlib"), b"ELF").unwrap();
+        assert!(should_skip_python_target_dir(&pure_rust.join("target")));
+    }
+
+    #[test]
+    fn ab_rust_03_pycache_excludes_only_disposable_bytecode_and_tracks_py_and_subdirs() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let venv = proj.join(".venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let ed_root = dir.path().join("ed_root");
+        for d in [
+            proj.join("pkg/__pycache__/subpkg"),
+            sp.join("vpkg/__pycache__/vsub"),
+            ed_root.join("epkg/__pycache__/esub"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(proj.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(sp.join("ed.pth"), format!("{}\n", ed_root.display())).unwrap();
+
+        let proj_py = proj.join("pkg/__pycache__/source_mod.py");
+        let proj_sub_py = proj.join("pkg/__pycache__/subpkg/mod.py");
+        let proj_pyc = proj.join("pkg/__pycache__/stale.cpython-312.pyc");
+        let proj_pyo = proj.join("pkg/__pycache__/stale.cpython-312.pyo");
+        fs::write(&proj_py, "A = 1\n").unwrap();
+        fs::write(&proj_sub_py, "B = 1\n").unwrap();
+        fs::write(&proj_pyc, b"PYC-1").unwrap();
+        fs::write(&proj_pyo, b"PYO-1").unwrap();
+
+        let sp_py = sp.join("vpkg/__pycache__/vmod.py");
+        let sp_sub_py = sp.join("vpkg/__pycache__/vsub/mod.py");
+        let sp_pyc = sp.join("vpkg/__pycache__/stale.cpython-312.pyc");
+        let sp_pyo = sp.join("vpkg/__pycache__/stale.cpython-312.pyo");
+        fs::write(&sp_py, "VA = 1\n").unwrap();
+        fs::write(&sp_sub_py, "VB = 1\n").unwrap();
+        fs::write(&sp_pyc, b"VPYC-1").unwrap();
+        fs::write(&sp_pyo, b"VPYO-1").unwrap();
+
+        let ed_py = ed_root.join("epkg/__pycache__/emod.py");
+        let ed_sub_py = ed_root.join("epkg/__pycache__/esub/mod.py");
+        let ed_pyc = ed_root.join("epkg/__pycache__/stale.cpython-312.pyc");
+        let ed_pyo = ed_root.join("epkg/__pycache__/stale.cpython-312.pyo");
+        fs::write(&ed_py, "EA = 1\n").unwrap();
+        fs::write(&ed_sub_py, "EB = 1\n").unwrap();
+        fs::write(&ed_pyc, b"EPYC-1").unwrap();
+        fs::write(&ed_pyo, b"EPYO-1").unwrap();
+
+        let hash_now = || {
+            hash_python_inputs(&proj, "3.12.0", "pkg/__pycache__/source_mod.py", 1000, 30_000, &[])
+                .unwrap()
+        };
+        let venv_now = || hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+
+        let h0 = hash_now();
+        let d0 = venv_now();
+
+        // Disposable `.pyc`/`.pyo` inside `__pycache__/` stay ignored.
+        fs::write(&proj_pyc, b"PYC-2").unwrap();
+        fs::write(&proj_pyo, b"PYO-2").unwrap();
+        assert_eq!(h0, hash_now());
+
+        fs::write(&sp_pyc, b"VPYC-2").unwrap();
+        fs::write(&sp_pyo, b"VPYO-2").unwrap();
+        fs::write(&ed_pyc, b"EPYC-2").unwrap();
+        fs::write(&ed_pyo, b"EPYO-2").unwrap();
+        assert_eq!(d0, venv_now());
+
+        // Ordinary `.py` directly inside `__pycache__/` and `.py` inside `__pycache__/subdir/` invalidate.
+        fs::write(&proj_py, "A = 2\n").unwrap();
+        let h1 = hash_now();
+        assert_ne!(h0, h1);
+
+        fs::write(&proj_sub_py, "B = 2\n").unwrap();
+        let h2 = hash_now();
+        assert_ne!(h1, h2);
+
+        // Empty importable namespace subdir under `__pycache__/` also invalidates.
+        let empty_sub = proj.join("pkg/__pycache__/empty_ns");
+        fs::create_dir(&empty_sub).unwrap();
+        let h3 = hash_now();
+        assert_ne!(h2, h3);
+
+        // Same for venv site-packages and editable targets.
+        fs::write(&sp_py, "VA = 2\n").unwrap();
+        let d1 = venv_now();
+        assert_ne!(d0, d1);
+
+        fs::write(&sp_sub_py, "VB = 2\n").unwrap();
+        let d2 = venv_now();
+        assert_ne!(d1, d2);
+
+        let sp_empty_sub = sp.join("vpkg/__pycache__/empty_ns");
+        fs::create_dir(&sp_empty_sub).unwrap();
+        let d3 = venv_now();
+        assert_ne!(d2, d3);
+
+        fs::write(&ed_py, "EA = 2\n").unwrap();
+        let d4 = venv_now();
+        assert_ne!(d3, d4);
+
+        fs::write(&ed_sub_py, "EB = 2\n").unwrap();
+        let d5 = venv_now();
+        assert_ne!(d4, d5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ab_rust_04_lossless_path_encoding_distinguishes_non_utf8_bytes() {
+        use std::collections::HashSet;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::write(proj.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        fs::write(proj.join("tests/test_a.py"), "def test_a(): pass\n").unwrap();
+
+        let p_ff = proj.join(OsStr::from_bytes(b"data-\xff"));
+        let p_fe = proj.join(OsStr::from_bytes(b"data-\xfe"));
+        let p_pct = proj.join("data-%ff");
+
+        // 1. Path encoding helpers always preserve raw platform bytes losslessly on all Unix OSes
+        //    (including macOS APFS, which rejects creating raw non-UTF-8 filenames via EILSEQ).
+        let r_ff = to_posix_relative(&proj, &p_ff);
+        let r_fe = to_posix_relative(&proj, &p_fe);
+        let r_pct = to_posix_relative(&proj, &p_pct);
+        assert_eq!(HashSet::from([&r_ff, &r_fe, &r_pct]).len(), 3);
+        assert_ne!(encode_path_lossless(&p_ff), encode_path_lossless(&p_fe));
+        assert_ne!(encode_path_lossless(&p_ff), encode_path_lossless(&p_pct));
+
+        // 2. End-to-end Python manifest hashing with distinct non-UTF-8 relative keys.
+        let real_a = proj.join("a.txt");
+        let real_b = proj.join("b.txt");
+        fs::write(&real_a, b"ONE").unwrap();
+        fs::write(&real_b, b"TWO").unwrap();
+        let hashed_1 = hash_python_manifest_files(vec![
+            (r_ff.clone(), real_a.clone()),
+            (r_fe.clone(), real_b.clone()),
+        ])
+        .unwrap();
+        let hashed_2 = hash_python_manifest_files(vec![
+            (r_ff.clone(), real_b.clone()),
+            (r_fe.clone(), real_a.clone()),
+        ])
+        .unwrap();
+        assert_ne!(hashed_1, hashed_2);
+
+        // 3. On filesystems that allow raw non-UTF-8 filenames (e.g., Linux ext4/tmpfs),
+        //    exercise full tree walks for Python inputs, symlinks, JVM resources, and venv digest.
+        if fs::write(&p_ff, b"ONE").is_ok() && fs::write(&p_fe, b"TWO").is_ok() {
+            fs::write(&p_pct, b"THREE").unwrap();
+            let hash_py = || {
+                hash_python_inputs(&proj, "3.12.0", "tests/test_a.py", 1000, 30_000, &[]).unwrap()
+            };
+            let h_init = hash_py();
+            fs::write(&p_ff, b"TWO").unwrap();
+            fs::write(&p_fe, b"ONE").unwrap();
+            let h_swapped = hash_py();
+            assert_ne!(h_init, h_swapped);
+
+            fs::write(&p_ff, b"THREE").unwrap();
+            fs::write(&p_pct, b"TWO").unwrap();
+            let h_pct_swapped = hash_py();
+            assert_ne!(h_swapped, h_pct_swapped);
+        }
+
+        let link_dir = dir.path().join("link_proj");
+        fs::create_dir_all(&link_dir).unwrap();
+        let link_path = link_dir.join("sym");
+        if symlink(OsStr::from_bytes(b"target-\xff"), &link_path).is_ok() {
+            let h_sym_ff = hash_python_inputs(&link_dir, "3.12.0", ".", 1000, 30_000, &[]).unwrap();
+            fs::remove_file(&link_path).unwrap();
+            symlink(OsStr::from_bytes(b"target-\xfe"), &link_path).unwrap();
+            let h_sym_fe = hash_python_inputs(&link_dir, "3.12.0", ".", 1000, 30_000, &[]).unwrap();
+            assert_ne!(h_sym_ff, h_sym_fe);
+        }
+
+        // 4. End-to-end JVM classpath hashing distinguishes non-UTF-8 raw path bytes even on macOS.
+        let agent = dir.path().join("agent.jar");
+        fs::write(&agent, b"PK\x03\x04agent").unwrap();
+        let hash_jvm = |cp: &[PathBuf]| {
+            hash_jvm_inputs_with_config(
+                &agent,
+                cp,
+                "21.0.5",
+                "MainTest#t",
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+            )
+            .unwrap()
+        };
+
+        let missing_ff = dir.path().join(OsStr::from_bytes(b"missing-\xff.jar"));
+        let missing_fe = dir.path().join(OsStr::from_bytes(b"missing-\xfe.jar"));
+        let missing_pct = dir.path().join("missing-%ff.jar");
+        let hj_ff = hash_jvm(&[missing_ff]);
+        let hj_fe = hash_jvm(&[missing_fe]);
+        let hj_pct = hash_jvm(&[missing_pct]);
+        assert_ne!(hj_ff, hj_fe);
+        assert_ne!(hj_ff, hj_pct);
+
+        let wild_ff = dir.path().join(OsStr::from_bytes(b"wild-\xff")).join("*");
+        let wild_fe = dir.path().join(OsStr::from_bytes(b"wild-\xfe")).join("*");
+        assert_ne!(hash_jvm(&[wild_ff]), hash_jvm(&[wild_fe]));
+
+        let classes = dir.path().join("classes");
+        fs::create_dir_all(&classes).unwrap();
+        let res_ff = classes.join(OsStr::from_bytes(b"res-\xff.txt"));
+        let res_fe = classes.join(OsStr::from_bytes(b"res-\xfe.txt"));
+        if fs::write(&res_ff, b"A").is_ok() && fs::write(&res_fe, b"B").is_ok() {
+            let hj1 = hash_jvm(std::slice::from_ref(&classes));
+            fs::write(&res_ff, b"B").unwrap();
+            fs::write(&res_fe, b"A").unwrap();
+            let hj2 = hash_jvm(std::slice::from_ref(&classes));
+            assert_ne!(hj1, hj2);
+        }
+
+        // 5. Venv site-packages digest distinguishes non-UTF-8 paths on filesystems allowing raw bytes.
+        let venv = dir.path().join("venv_raw");
+        let sp = venv.join("lib/python3.12/site-packages");
+        fs::create_dir_all(&sp).unwrap();
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let sp_ff = sp.join(OsStr::from_bytes(b"mod-\xff.py"));
+        let sp_fe = sp.join(OsStr::from_bytes(b"mod-\xfe.py"));
+        if fs::write(&sp_ff, b"X = 1\n").is_ok() && fs::write(&sp_fe, b"X = 2\n").is_ok() {
+            let vd1 = hash_python_venv_site_packages_digest(Some(&venv), None, &[]);
+            fs::write(&sp_ff, b"X = 2\n").unwrap();
+            fs::write(&sp_fe, b"X = 1\n").unwrap();
+            let vd2 = hash_python_venv_site_packages_digest(Some(&venv), None, &[]);
+            assert_ne!(vd1, vd2);
+        }
     }
 }

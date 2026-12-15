@@ -1406,9 +1406,8 @@ pub fn run_triage(
             let (obs, _deleted) = execute_probe_run(store, adapter, &suite_req)?;
             runs_executed += 1;
             suite_obs = Some(obs);
-        } else if !is_specific_test_target(&target) && req.order_seeds > 1 {
-            let max_order_checks = req.order_seeds.min(3);
-            for order_seed in 1..=max_order_checks {
+        } else if !is_specific_test_target(&target) && req.order_seeds > 0 {
+            for order_seed in 1..=req.order_seeds {
                 let mut order_req = req.base_req.clone();
                 order_req.perturbations.test_order_seed = Some(order_seed);
                 let (obs, _deleted) = execute_probe_run(store, adapter, &order_req)?;
@@ -2958,5 +2957,85 @@ fi
             .next_commands
             .iter()
             .any(|c| c.contains("--max-steps 100000")));
+    }
+
+    #[test]
+    fn ab_rust_06_triage_order_seeds_probes_from_1_through_full_requested_count_with_early_exit() {
+        let dir = tempdir().unwrap();
+
+        let make_seed_adapter = |fail_on_seed: Option<u64>| {
+            let cond = match fail_on_seed {
+                Some(s) => format!(r#"[ -n "$order_seed" ] && [ "$order_seed" -eq {s} ]"#),
+                None => "false".to_string(),
+            };
+            ScriptedTriageAdapter::new(&format!(
+                r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+order_seed=$(sed -n 's/.*"testOrderSeed": *\([0-9]*\).*/\1/p' "$cfg")
+
+cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+{{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"line","loc":"suite.py:1","res":"","detail":""}}
+EOF
+
+if {cond}; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{{"kind":"assertion","message":"order sensitive","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":null}}
+EOF
+  exit 0
+fi
+"#
+            ))
+        };
+
+        // 1. `order_seeds = 0` skips order probing (baseline only).
+        let store0 = RunStore::new(dir.path().join("runs_0"));
+        let adapter0 = make_seed_adapter(Some(1));
+        let mut req0 = TriageRequest::new(base_test_req("tests/test_suite.py"), dir.path().to_path_buf());
+        req0.order_seeds = 0;
+        let rep0 = run_triage(&store0, &adapter0, &req0).unwrap();
+        assert_eq!(rep0.runs_executed, 1);
+        assert!(!rep0.order_dependent);
+
+        // 2. `order_seeds = 1` runs seed 1 and detects order dependency (no silent `> 1` gate).
+        let store1 = RunStore::new(dir.path().join("runs_1"));
+        let adapter1 = make_seed_adapter(Some(1));
+        let mut req1 = TriageRequest::new(base_test_req("tests/test_suite.py"), dir.path().to_path_buf());
+        req1.order_seeds = 1;
+        let rep1 = run_triage(&store1, &adapter1, &req1).unwrap();
+        assert_eq!(rep1.runs_executed, 2);
+        assert_eq!(rep1.category, TriageCategory::OrderDependency);
+        assert!(rep1.order_dependent);
+
+        // 3. `order_seeds = 5` iterates beyond 3 and detects order dependency on seed 5.
+        let store5_flip = RunStore::new(dir.path().join("runs_5_flip"));
+        let adapter5_flip = make_seed_adapter(Some(5));
+        let mut req5 = TriageRequest::new(base_test_req("tests/test_suite.py"), dir.path().to_path_buf());
+        req5.order_seeds = 5;
+        let rep5_flip = run_triage(&store5_flip, &adapter5_flip, &req5).unwrap();
+        assert_eq!(rep5_flip.runs_executed, 6);
+        assert_eq!(rep5_flip.category, TriageCategory::OrderDependency);
+        assert!(rep5_flip.order_dependent);
+
+        // 4. `order_seeds = 5` runs all 5 probes when no flip occurs.
+        let store5_all_pass = RunStore::new(dir.path().join("runs_5_pass"));
+        let adapter5_all_pass = make_seed_adapter(None);
+        let rep5_pass = run_triage(&store5_all_pass, &adapter5_all_pass, &req5).unwrap();
+        assert_eq!(rep5_pass.runs_executed, 6);
+        assert!(!rep5_pass.order_dependent);
+
+        // 5. `order_seeds = 5` still terminates early as soon as seed 2 flips.
+        let store5_early = RunStore::new(dir.path().join("runs_5_early"));
+        let adapter5_early = make_seed_adapter(Some(2));
+        let rep5_early = run_triage(&store5_early, &adapter5_early, &req5).unwrap();
+        assert_eq!(rep5_early.runs_executed, 3);
+        assert_eq!(rep5_early.category, TriageCategory::OrderDependency);
+        assert!(rep5_early.order_dependent);
     }
 }

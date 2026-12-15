@@ -454,7 +454,6 @@ struct EntryScanData {
 fn is_manifest_path(raw_name: &str) -> bool {
     raw_name
         .replace('\\', "/")
-        .trim_start_matches('/')
         .eq_ignore_ascii_case("META-INF/MANIFEST.MF")
 }
 
@@ -519,31 +518,48 @@ fn manifest_declares_multi_release(bytes: &[u8]) -> bool {
     false
 }
 
-/// Classify a JAR `.class` entry into `(release_version, canonical_class_path)`.
-/// Base entries return `version = 0`; JEP 238 `META-INF/versions/<N>/<class_path>` entries
-/// return `version = N` (`N >= 9`). Returns `None` for `module-info.class` and non-class entries.
-fn classify_jar_class_entry(norm_path: &str) -> Option<(u16, String)> {
-    let trimmed = norm_path.trim_start_matches('/');
-    if trimmed.is_empty() || trimmed.ends_with('/') || !trimmed.ends_with(".class") {
+/// Parse a canonical JEP 238 `META-INF/versions/<N>/<logical_path>` entry into
+/// `(version, logical_path)`. Rejects non-canonical version directories, leading slashes,
+/// and attempts to version `META-INF` itself.
+fn parse_mr_versioned_path(norm_path: &str) -> Option<(u16, &str)> {
+    let after = norm_path.strip_prefix("META-INF/versions/")?;
+    let (ver_str, rest) = after.split_once('/')?;
+    if ver_str.is_empty()
+        || ver_str.starts_with('0')
+        || !ver_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
-    let (version, rel_path) = if let Some(after) = trimmed.strip_prefix("META-INF/versions/") {
-        let (ver_str, rest) = after.split_once('/')?;
-        if ver_str.is_empty()
-            || ver_str.starts_with('0')
-            || !ver_str.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let ver = ver_str.parse::<u16>().ok()?;
-        if ver < 9 || rest.is_empty() || rest.starts_with("META-INF/") {
-            return None;
-        }
-        (ver, rest)
-    } else if trimmed.starts_with("META-INF/") {
+    let ver = ver_str.parse::<u16>().ok()?;
+    if ver < 9
+        || rest.is_empty()
+        || rest.starts_with('/')
+        || rest == "META-INF"
+        || rest.starts_with("META-INF/")
+    {
+        return None;
+    }
+    Some((ver, rest))
+}
+
+/// Classify a JAR `.class` entry into `(release_version, canonical_class_path)`.
+/// Base entries return `version = 0`; JEP 238 `META-INF/versions/<N>/<class_path>` entries
+/// return `version = N` (`N >= 9`). Returns `None` for leading-slash entries, `module-info.class`,
+/// and non-class entries.
+fn classify_jar_class_entry(norm_path: &str) -> Option<(u16, String)> {
+    if norm_path.is_empty()
+        || norm_path.starts_with('/')
+        || norm_path.ends_with('/')
+        || !norm_path.ends_with(".class")
+    {
+        return None;
+    }
+    let (version, rel_path) = if norm_path.starts_with("META-INF/versions/") {
+        parse_mr_versioned_path(norm_path)?
+    } else if norm_path.starts_with("META-INF/") {
         return None;
     } else {
-        (0u16, trimmed)
+        (0u16, norm_path)
     };
 
     let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
@@ -608,7 +624,7 @@ fn scan_entry(
             .is_some_and(|(_, mf_bytes)| manifest_declares_multi_release(mf_bytes));
 
         let mut selected_classes: BTreeMap<String, (u16, String, Vec<u8>)> = BTreeMap::new();
-        let mut seen_resources = BTreeSet::new();
+        let mut selected_resources: BTreeMap<String, (u16, String, Vec<u8>)> = BTreeMap::new();
 
         for (info, data) in zip_entries {
             let norm = info.name.replace('\\', "/");
@@ -632,14 +648,41 @@ fn scan_entry(
                 continue;
             }
 
-            if should_skip_resource(&norm, include_metadata) || !seen_resources.insert(norm.clone()) {
+            if norm.starts_with('/') && norm.ends_with(".class") {
                 continue;
             }
-            resources.push((norm, sha256, data));
+
+            let (res_ver, res_path) = if is_multi_release && norm.starts_with("META-INF/versions/") {
+                if let Some((ver, rel)) = parse_mr_versioned_path(&norm) {
+                    if ver > target_release {
+                        continue;
+                    }
+                    (ver, rel.to_string())
+                } else {
+                    (0u16, norm)
+                }
+            } else {
+                (0u16, norm)
+            };
+
+            if should_skip_resource(&res_path, include_metadata) {
+                continue;
+            }
+            match selected_resources.get(&res_path) {
+                Some((existing_ver, _, _)) if res_ver < *existing_ver => {}
+                _ => {
+                    selected_resources.insert(res_path, (res_ver, sha256, data));
+                }
+            }
         }
 
         classes.extend(
             selected_classes
+                .into_iter()
+                .map(|(path, (_, sha256, bytes))| (path, sha256, bytes)),
+        );
+        resources.extend(
+            selected_resources
                 .into_iter()
                 .map(|(path, (_, sha256, bytes))| (path, sha256, bytes)),
         );
@@ -1868,6 +1911,14 @@ struct AncestorWalkState<'a> {
     uninspectable: BTreeSet<String>,
 }
 
+fn parse_expected_class_file(bytes: &[u8], expected_internal_name: &str) -> Option<ParsedClassFile> {
+    let parsed = parse_class_file(bytes).ok()?;
+    if parsed.this_class != expected_internal_name {
+        return None;
+    }
+    Some(parsed)
+}
+
 impl<'a> AncestorWalkState<'a> {
     fn visit_ancestor(&mut self, internal_name: &str, expect_interface: bool) {
         if self.visiting.contains(internal_name) {
@@ -1917,7 +1968,7 @@ impl<'a> AncestorWalkState<'a> {
             self.uninspectable.insert(internal_name.to_string());
             return;
         };
-        let Ok(parsed) = parse_class_file(&winner.bytes) else {
+        let Some(parsed) = parse_expected_class_file(&winner.bytes, internal_name) else {
             self.uninspectable.insert(internal_name.to_string());
             return;
         };
@@ -1943,12 +1994,13 @@ impl<'a> AncestorWalkState<'a> {
 
 fn inspect_member_with_inheritance(
     copy: &ScannedCopy,
+    expected_internal_name: &str,
     class_index: &BTreeMap<String, Vec<ScannedCopy>>,
     kind: LinkageErrorKind,
     member_name: &str,
     member_desc: Option<&str>,
 ) -> (Option<bool>, Vec<String>, Vec<String>) {
-    let Ok(parsed) = parse_class_file(&copy.bytes) else {
+    let Some(parsed) = parse_expected_class_file(&copy.bytes, expected_internal_name) else {
         return (
             None,
             Vec::new(),
@@ -2013,7 +2065,8 @@ fn resolve_query(
     entries_scanned: usize,
     unscanned_entries: usize,
 ) -> LinkageResolution {
-    let resource_path = format!("{}.class", query.class_name.replace('.', "/"));
+    let internal_name = query.class_name.replace('.', "/");
+    let resource_path = format!("{internal_name}.class");
     let Some(copies) = class_index.get(&resource_path) else {
         let caveat = if unscanned_entries > 0 {
             format!(
@@ -2048,6 +2101,7 @@ fn resolve_query(
         let (has_member, matching_members) = if let Some(ref member_name) = query.member_name {
             let (found_opt, matched, uninspectable) = inspect_member_with_inheritance(
                 copy,
+                &internal_name,
                 class_index,
                 query.kind,
                 member_name,
@@ -2344,13 +2398,41 @@ fn is_gradle_subproject_build_file(name: &std::ffi::OsStr) -> bool {
         || s.ends_with(".versions.toml")
 }
 
-fn find_newer_file_in_tree(
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct BuildInputInventoryEntry {
+    rel_path: String,
+    #[serde(default)]
+    len: Option<u64>,
+    #[serde(default)]
+    modified_nanos: Option<i128>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CachedProbeInputInventory {
+    probe_sha256: String,
+    probe_written_nanos: i128,
+    #[serde(default)]
+    by_project: BTreeMap<String, Vec<BuildInputInventoryEntry>>,
+}
+
+fn system_time_nanos(t: std::time::SystemTime) -> i128 {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    }
+}
+
+fn collect_build_inputs_in_tree(
+    root: &Path,
     dir: &Path,
-    since: std::time::SystemTime,
     ancestors: &mut BTreeSet<PathBuf>,
     include_file: &dyn Fn(&std::ffi::OsStr) -> bool,
-) -> Option<PathBuf> {
-    let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir).ok()?.flatten().collect();
+    out: &mut BTreeMap<String, BuildInputInventoryEntry>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<fs::DirEntry> = rd.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
@@ -2366,30 +2448,39 @@ fn find_newer_file_in_tree(
             }
             if let Ok(canon) = fs::canonicalize(&path) {
                 if ancestors.insert(canon.clone()) {
-                    let hit = find_newer_file_in_tree(&path, since, ancestors, include_file);
+                    collect_build_inputs_in_tree(root, &path, ancestors, include_file, out);
                     ancestors.remove(&canon);
-                    if hit.is_some() {
-                        return hit;
-                    }
                 }
             }
         } else if (ft.is_file() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_file())))
             && include_file(&entry.file_name())
-            && fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .is_ok_and(|m| m > since)
         {
-            return Some(path);
+            if let Ok(meta) = fs::metadata(&path) {
+                if let Ok(modified) = meta.modified() {
+                    let rel_path = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.insert(
+                        rel_path.clone(),
+                        BuildInputInventoryEntry {
+                            rel_path,
+                            len: Some(meta.len()),
+                            modified_nanos: Some(system_time_nanos(modified)),
+                        },
+                    );
+                }
+            }
         }
     }
-    None
 }
 
-fn find_newer_gradle_build_input(
+fn collect_gradle_build_inputs(
     root: &Path,
     project: &Path,
-    since: std::time::SystemTime,
-) -> Option<PathBuf> {
+) -> BTreeMap<String, BuildInputInventoryEntry> {
+    let mut out = BTreeMap::new();
     let mut search_roots = vec![root];
     if project != root {
         search_roots.push(project);
@@ -2398,11 +2489,24 @@ fn find_newer_gradle_build_input(
     for dir in &search_roots {
         for rel in GRADLE_BUILD_FILES {
             let candidate = dir.join(rel);
-            if fs::metadata(&candidate)
-                .and_then(|m| m.modified())
-                .is_ok_and(|m| m > since)
-            {
-                return Some(candidate);
+            if let Ok(meta) = fs::metadata(&candidate) {
+                if meta.is_file() {
+                    if let Ok(modified) = meta.modified() {
+                        let rel_path = candidate
+                            .strip_prefix(root)
+                            .unwrap_or(&candidate)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        out.insert(
+                            rel_path.clone(),
+                            BuildInputInventoryEntry {
+                                rel_path,
+                                len: Some(meta.len()),
+                                modified_nanos: Some(system_time_nanos(modified)),
+                            },
+                        );
+                    }
+                }
             }
         }
     }
@@ -2417,11 +2521,7 @@ fn find_newer_gradle_build_input(
             if let Ok(canon) = fs::canonicalize(&logic_dir) {
                 ancestors.insert(canon);
             }
-            if let Some(changed) =
-                find_newer_file_in_tree(&logic_dir, since, &mut ancestors, &|_| true)
-            {
-                return Some(changed);
-            }
+            collect_build_inputs_in_tree(root, &logic_dir, &mut ancestors, &|_| true, &mut out);
         }
     }
 
@@ -2433,10 +2533,86 @@ fn find_newer_gradle_build_input(
         if let Ok(canon) = fs::canonicalize(dir) {
             ancestors.insert(canon);
         }
-        if let Some(changed) =
-            find_newer_file_in_tree(dir, since, &mut ancestors, &is_gradle_subproject_build_file)
+        collect_build_inputs_in_tree(
+            root,
+            dir,
+            &mut ancestors,
+            &is_gradle_subproject_build_file,
+            &mut out,
+        );
+    }
+
+    out
+}
+
+fn probe_inventory_sidecar_path(probe_file: &Path) -> PathBuf {
+    let mut os = probe_file.as_os_str().to_os_string();
+    os.push(".inputs");
+    PathBuf::from(os)
+}
+
+fn detect_gradle_build_input_staleness(
+    root: &Path,
+    probe_file: &Path,
+    written_nanos: i128,
+    current: &BTreeMap<String, BuildInputInventoryEntry>,
+    persisted: Option<&[BuildInputInventoryEntry]>,
+) -> Option<String> {
+    for entry in current.values() {
+        if entry
+            .modified_nanos
+            .is_some_and(|mtime| mtime > written_nanos)
         {
-            return Some(changed);
+            return Some(format!(
+                "ignored cached Gradle probe {} because {} changed after it was written",
+                probe_file.display(),
+                root.join(&entry.rel_path).display()
+            ));
+        }
+    }
+
+    let persisted = persisted?;
+    let mut expected = BTreeMap::new();
+    for item in persisted {
+        let norm = item.rel_path.replace('\\', "/");
+        expected.insert(
+            norm.clone(),
+            BuildInputInventoryEntry {
+                rel_path: norm,
+                len: item.len,
+                modified_nanos: item.modified_nanos,
+            },
+        );
+    }
+
+    for (rel_path, exp) in &expected {
+        let Some(cur) = current.get(rel_path) else {
+            return Some(format!(
+                "ignored cached Gradle probe {} because {} was deleted after it was written",
+                probe_file.display(),
+                root.join(rel_path).display()
+            ));
+        };
+        let len_differs = exp.len.is_some_and(|l| cur.len != Some(l));
+        let mtime_differs = exp
+            .modified_nanos
+            .is_some_and(|m| cur.modified_nanos != Some(m));
+        if len_differs || mtime_differs {
+            return Some(format!(
+                "ignored cached Gradle probe {} because {} changed after it was written",
+                probe_file.display(),
+                root.join(rel_path).display()
+            ));
+        }
+    }
+
+    for rel_path in current.keys() {
+        if !expected.contains_key(rel_path) {
+            return Some(format!(
+                "ignored cached Gradle probe {} because {} was added after it was written",
+                probe_file.display(),
+                root.join(rel_path).display()
+            ));
         }
     }
 
@@ -2457,6 +2633,8 @@ struct GradleTaskProbeMetadata {
     task_path: Option<String>,
     #[serde(default)]
     project_dir: Option<PathBuf>,
+    #[serde(default)]
+    build_inputs: Option<Vec<BuildInputInventoryEntry>>,
 }
 
 fn parse_cached_probe_records(bytes: &[u8]) -> Vec<GradleTaskProbeMetadata> {
@@ -2471,12 +2649,14 @@ fn parse_cached_probe_records(bytes: &[u8]) -> Vec<GradleTaskProbeMetadata> {
 
 /// Look for a resolved `Test` task runtime classpath for `project_dir` cached by an earlier Gradle
 /// probe (`rewind check` writes `.rewind-rt/cache/classpath/<key>.json` at the Gradle root). Never
-/// launches Gradle. A cache older than any Gradle build file is ignored (recorded in `notes`).
+/// launches Gradle. A cache older than any Gradle build file or with an altered build-input
+/// inventory is ignored (recorded in `notes`).
 fn find_cached_gradle_probe(
     project_dir: &Path,
     notes: &mut Vec<String>,
 ) -> Option<(GradleTaskProbeMetadata, PathBuf)> {
     let project = canonical_or_self(project_dir);
+    let project_key = project.to_string_lossy().into_owned();
     for root in project.ancestors() {
         let cache_dir = root.join(".rewind-rt/cache/classpath");
         let Ok(read_dir) = fs::read_dir(&cache_dir) else {
@@ -2492,7 +2672,7 @@ fn find_cached_gradle_probe(
         for (written, file) in files {
             let Ok(bytes) = fs::read(&file) else { continue };
             let records = parse_cached_probe_records(&bytes);
-            let matching: Vec<_> = records
+            let mut matching: Vec<_> = records
                 .into_iter()
                 .filter(|r| !r.classpath.is_empty())
                 .filter(|r| match &r.project_dir {
@@ -2503,23 +2683,62 @@ fn find_cached_gradle_probe(
             if matching.is_empty() {
                 continue;
             }
-            let newer_build_file = find_newer_gradle_build_input(root, &project, written);
-            if let Some(changed) = newer_build_file {
-                notes.push(format!(
-                    "ignored cached Gradle probe {} because {} changed after it was written",
-                    file.display(),
-                    changed.display()
-                ));
-                continue;
-            }
             let is_test = |r: &GradleTaskProbeMetadata| {
                 r.task_path
                     .as_deref()
                     .is_some_and(|t| t == "test" || t.ends_with(":test"))
             };
-            let mut matching = matching;
             let pick = matching.iter().position(is_test).unwrap_or(0);
-            return Some((matching.swap_remove(pick), file));
+            let chosen = matching.swap_remove(pick);
+
+            let written_nanos = system_time_nanos(written);
+            let probe_sha256 = sha256_prefixed(&bytes);
+            let current_inputs = collect_gradle_build_inputs(root, &project);
+
+            let sidecar_path = probe_inventory_sidecar_path(&file);
+            let existing_sidecar = fs::read(&sidecar_path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<CachedProbeInputInventory>(&raw).ok())
+                .filter(|inv| {
+                    inv.probe_sha256 == probe_sha256 && inv.probe_written_nanos == written_nanos
+                });
+
+            let persisted_slice: Option<&[BuildInputInventoryEntry]> = chosen
+                .build_inputs
+                .as_deref()
+                .or_else(|| {
+                    existing_sidecar
+                        .as_ref()
+                        .and_then(|inv| inv.by_project.get(&project_key).map(Vec::as_slice))
+                });
+
+            if let Some(stale_note) = detect_gradle_build_input_staleness(
+                root,
+                &file,
+                written_nanos,
+                &current_inputs,
+                persisted_slice,
+            ) {
+                notes.push(stale_note);
+                continue;
+            }
+
+            if persisted_slice.is_none() {
+                let mut sidecar = existing_sidecar.unwrap_or_else(|| CachedProbeInputInventory {
+                    probe_sha256: probe_sha256.clone(),
+                    probe_written_nanos: written_nanos,
+                    by_project: BTreeMap::new(),
+                });
+                sidecar.by_project.insert(
+                    project_key.clone(),
+                    current_inputs.into_values().collect(),
+                );
+                if let Ok(encoded) = serde_json::to_vec(&sidecar) {
+                    let _ = fs::write(&sidecar_path, encoded);
+                }
+            }
+
+            return Some((chosen, file));
         }
     }
     None
@@ -3421,7 +3640,7 @@ mod tests {
         assert_eq!(source.kind, ClasspathSourceKind::CachedGradleProbe);
         assert_eq!(source.task_path.as_deref(), Some(":test"));
         assert_eq!(source.cache_file.as_deref(), Some(cached.to_string_lossy().as_ref()));
-        assert_eq!(entries, vec![root.join("build/classes/java/test"), dep]);
+        assert_eq!(entries, vec![root.join("build/classes/java/test"), dep.clone()]);
 
         // Editing a build file after the probe makes the cache stale: fall back, and say so.
         let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
@@ -4027,14 +4246,15 @@ mod tests {
         .unwrap();
         assert_eq!(non_mr_rep.resolutions[0].winner_has_member, Some(false));
 
-        // 5. Duplicate comparison against a plain JAR compares the MR-selected class (v21 vs v8)
-        //    AND raw resource duplicates independently, with include_metadata controlling raw META-INF resources.
+        // 5. Duplicate comparison against a plain JAR compares MR-selected classes AND
+        //    MR-selected ordinary resources (with plain JAR's non-MR META-INF/versions/* remaining raw metadata).
         let plain_jar = dir.path().join("plain.jar");
         fs::write(
             &plain_jar,
             build_stored_jar(&[
                 ("com/acme/Foo.class", &foo_v8),
                 ("META-INF/versions/17/mr-resource.txt", b"v17-plain\n"),
+                ("mr-resource.txt", b"plain-res\n"),
                 ("shared.properties", b"mode=plain\n"),
             ]),
         )
@@ -4045,7 +4265,10 @@ mod tests {
             .iter()
             .map(|d| d.resource_path.as_str())
             .collect();
-        assert_eq!(dup_paths, vec!["com/acme/Foo.class", "shared.properties"]);
+        assert_eq!(
+            dup_paths,
+            vec!["com/acme/Foo.class", "mr-resource.txt", "shared.properties"]
+        );
         let abi = dup_rep.duplicates[0].abi_diff.as_ref().unwrap();
         assert_eq!(abi.diffs[0].extra_methods, vec!["v21Method()V"]);
 
@@ -4055,7 +4278,11 @@ mod tests {
             .iter()
             .map(|d| d.resource_path.as_str())
             .collect();
-        assert!(meta_paths.contains(&"META-INF/versions/17/mr-resource.txt"), "{meta_paths:?}");
+        assert!(
+            !meta_paths.contains(&"META-INF/versions/17/mr-resource.txt"),
+            "MR JAR resolves META-INF/versions/17/mr-resource.txt as logical mr-resource.txt: {meta_paths:?}"
+        );
+        assert!(meta_paths.contains(&"mr-resource.txt"), "{meta_paths:?}");
         assert!(meta_paths.contains(&"com/acme/Foo.class"), "{meta_paths:?}");
         assert!(meta_paths.contains(&"shared.properties"), "{meta_paths:?}");
     }
@@ -5042,7 +5269,7 @@ mod tests {
 
         let (entries, valid_src) = resolve_project_classpath(&root);
         assert_eq!(valid_src.kind, ClasspathSourceKind::CachedGradleProbe);
-        assert_eq!(entries, vec![root.join("build/classes/java/test"), dep]);
+        assert_eq!(entries, vec![root.join("build/classes/java/test"), dep.clone()]);
 
         // Modifying each subproject build input invalidates the root project's cached Gradle probe.
         for (changed_path, expected_name) in [
@@ -5234,7 +5461,7 @@ mod tests {
 
         let (entries, valid_src) = resolve_project_classpath(&root);
         assert_eq!(valid_src.kind, ClasspathSourceKind::CachedGradleProbe);
-        assert_eq!(entries, vec![root.join("build/classes/java/test"), dep]);
+        assert_eq!(entries, vec![root.join("build/classes/java/test"), dep.clone()]);
 
         for (changed_path, expected_name) in [
             (&root_applied, "dependencies.gradle"),
@@ -5258,5 +5485,345 @@ mod tests {
             );
             set_mtime(changed_path, old);
         }
+    }
+
+    #[test]
+    fn ab_stat_03_deleting_optional_gradle_script_invalidates_cached_gradle_probe() {
+        let dir = tempdir().unwrap();
+        let root = canonical_or_self(dir.path());
+        let cache = root.join(".rewind-rt/cache/classpath");
+        fs::create_dir_all(&cache).unwrap();
+
+        let root_build = root.join("build.gradle");
+        let optional_gradle = root.join("optional.gradle");
+        fs::write(
+            &root_build,
+            "if (file('optional.gradle').exists()) { apply from: 'optional.gradle' }\n",
+        )
+        .unwrap();
+        fs::write(&optional_gradle, "dependencies {}\n").unwrap();
+
+        let dep = root.join("deps/lib-1.0.jar");
+        let record = serde_json::json!([{
+            "classpath": [root.join("build/classes/java/test"), dep],
+            "task_path": ":test",
+            "project_dir": root,
+        }]);
+        let cached = cache.join("probe.json");
+        fs::write(&cached, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for p in [&root_build, &optional_gradle] {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+
+        // First lookup succeeds and persists build-input inventory sidecar.
+        let (entries, hit_src) = resolve_project_classpath(&root);
+        assert_eq!(hit_src.kind, ClasspathSourceKind::CachedGradleProbe);
+        assert_eq!(entries, vec![root.join("build/classes/java/test"), dep.clone()]);
+
+        // Deleting `optional.gradle` invalidates the cached probe even without touching `build.gradle`.
+        fs::remove_file(&optional_gradle).unwrap();
+        let (_, deleted_src) = resolve_project_classpath(&root);
+        assert_eq!(deleted_src.kind, ClasspathSourceKind::HeuristicDiscovery);
+        assert!(
+            deleted_src.notes.iter().any(|n| {
+                n.contains("ignored cached Gradle probe") && n.contains("optional.gradle")
+            }),
+            "expected staleness note mentioning optional.gradle, got {:?}",
+            deleted_src.notes
+        );
+
+        // Embedded `build_inputs` inventory also invalidates immediately before any prior lookup.
+        let embedded_file = cache.join("embedded.json");
+        let embedded_rec = serde_json::json!([{
+            "classpath": [root.join("build/classes/java/test"), dep],
+            "task_path": ":test",
+            "project_dir": root,
+            "build_inputs": [
+                { "rel_path": "build.gradle" },
+                { "rel_path": "optional.gradle" }
+            ]
+        }]);
+        fs::remove_file(&cached).unwrap();
+        fs::write(&embedded_file, serde_json::to_vec(&embedded_rec).unwrap()).unwrap();
+        let (_, embedded_stale) = resolve_project_classpath(&root);
+        assert_eq!(embedded_stale.kind, ClasspathSourceKind::HeuristicDiscovery);
+        assert!(embedded_stale
+            .notes
+            .iter()
+            .any(|n| n.contains("optional.gradle")));
+    }
+
+    #[test]
+    fn ab_stat_04_duplicate_jar_resources_retain_last_entry_matching_zipfile() {
+        let dir = tempdir().unwrap();
+        let dup_jar = dir.path().join("dup-res.jar");
+        fs::write(
+            &dup_jar,
+            build_stored_jar(&[
+                ("config.properties", b"mode=first\n"),
+                ("config.properties", b"mode=last\n"),
+            ]),
+        )
+        .unwrap();
+
+        let same_as_first = dir.path().join("first.jar");
+        fs::write(
+            &same_as_first,
+            build_stored_jar(&[("config.properties", b"mode=first\n")]),
+        )
+        .unwrap();
+        let same_as_last = dir.path().join("last.jar");
+        fs::write(
+            &same_as_last,
+            build_stored_jar(&[("config.properties", b"mode=last\n")]),
+        )
+        .unwrap();
+
+        let rep_vs_first = audit_classpath(&[dup_jar.clone(), same_as_first], &[]).unwrap();
+        assert_eq!(rep_vs_first.duplicates.len(), 1);
+        assert!(
+            rep_vs_first.duplicates[0].bytes_differ,
+            "dup_jar must retain last entry ('mode=last'), differing from 'mode=first'"
+        );
+
+        let rep_vs_last = audit_classpath(&[dup_jar, same_as_last], &[]).unwrap();
+        assert_eq!(rep_vs_last.duplicates.len(), 1);
+        assert!(
+            !rep_vs_last.duplicates[0].bytes_differ,
+            "dup_jar must match 'mode=last' cleanly"
+        );
+    }
+
+    #[test]
+    fn ab_stat_05_multi_release_selects_ordinary_resources_without_versioning_meta_inf() {
+        let dir = tempdir().unwrap();
+        let mr_jar = dir.path().join("mr-res.jar");
+        fs::write(
+            &mr_jar,
+            build_stored_jar(&[
+                (
+                    "META-INF/MANIFEST.MF",
+                    b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n",
+                ),
+                ("cfg/app.properties", b"ver=base\n"),
+                ("META-INF/versions/11/cfg/app.properties", b"ver=11\n"),
+                (
+                    "META-INF/versions/17/cfg/app.properties",
+                    b"ver=17-first\n",
+                ),
+                (
+                    "META-INF/versions/17/cfg/app.properties",
+                    b"ver=17-last\n",
+                ),
+                ("META-INF/versions/21/cfg/app.properties", b"ver=21\n"),
+                ("META-INF/services/com.acme.Spi", b"base.Impl\n"),
+                (
+                    "META-INF/versions/17/META-INF/services/com.acme.Spi",
+                    b"v17.Impl\n",
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let expected_17_jar = dir.path().join("expect-17.jar");
+        fs::write(
+            &expected_17_jar,
+            build_stored_jar(&[
+                ("cfg/app.properties", b"ver=17-last\n"),
+                ("META-INF/services/com.acme.Spi", b"base.Impl\n"),
+            ]),
+        )
+        .unwrap();
+
+        // Target release 17 selects last v17 ordinary resource under logical name `cfg/app.properties`,
+        // ignores v21, and refuses to version `META-INF/services/com.acme.Spi`.
+        let rep_17 = audit_classpath_with_release(
+            &[mr_jar.clone(), expected_17_jar],
+            &[],
+            true,
+            Some(17),
+        )
+        .unwrap();
+        let app_dup = rep_17
+            .duplicates
+            .iter()
+            .find(|d| d.resource_path == "cfg/app.properties")
+            .expect("logical cfg/app.properties duplicate expected");
+        assert!(!app_dup.bytes_differ);
+        let spi_dup = rep_17
+            .duplicates
+            .iter()
+            .find(|d| d.resource_path == "META-INF/services/com.acme.Spi")
+            .expect("base META-INF/services/com.acme.Spi duplicate expected");
+        assert!(
+            !spi_dup.bytes_differ,
+            "META-INF/versions/17/META-INF/... must never override META-INF itself"
+        );
+
+        // Target release 8 falls back to base `cfg/app.properties` (`ver=base`).
+        let expected_8_jar = dir.path().join("expect-8.jar");
+        fs::write(
+            &expected_8_jar,
+            build_stored_jar(&[("cfg/app.properties", b"ver=base\n")]),
+        )
+        .unwrap();
+        let rep_8 =
+            audit_classpath_with_release(&[mr_jar, expected_8_jar], &[], false, Some(8)).unwrap();
+        assert_eq!(rep_8.duplicates.len(), 1);
+        assert_eq!(rep_8.duplicates[0].resource_path, "cfg/app.properties");
+        assert!(!rep_8.duplicates[0].bytes_differ);
+    }
+
+    #[test]
+    fn ab_stat_06_rejects_leading_slash_class_and_manifest_entries() {
+        assert_eq!(classify_jar_class_entry("/p/C.class"), None);
+        assert_eq!(
+            classify_jar_class_entry("META-INF/versions/17//p/C.class"),
+            None
+        );
+        assert!(!is_manifest_path("/META-INF/MANIFEST.MF"));
+
+        let dir = tempdir().unwrap();
+        let legit = build_minimal_class(
+            "p/C",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "ok",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let bogus = build_minimal_class("p/C", "java/lang/Object", &[], &[], &[], false);
+
+        // 1. `/p/C.class` must not overwrite legitimate `p/C.class`.
+        let shadow_jar = dir.path().join("shadow.jar");
+        fs::write(
+            &shadow_jar,
+            build_stored_jar(&[("p/C.class", &legit), ("/p/C.class", &bogus)]),
+        )
+        .unwrap();
+        let rep_shadow = audit_classpath(&[shadow_jar], &["p.C#ok()V".to_string()]).unwrap();
+        assert_eq!(rep_shadow.resolutions[0].winner_has_member, Some(true));
+
+        // 2. `/p/C.class` alone must not satisfy lookup for `p.C`, and `/META-INF/MANIFEST.MF`
+        //    must not activate Multi-Release mode.
+        let mr_only = build_minimal_class(
+            "p/MrOnly",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "ok",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let leading_only = dir.path().join("leading-only.jar");
+        fs::write(
+            &leading_only,
+            build_stored_jar(&[
+                (
+                    "/META-INF/MANIFEST.MF",
+                    b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n",
+                ),
+                ("/p/C.class", &legit),
+                ("META-INF/versions/17/p/MrOnly.class", &mr_only),
+            ]),
+        )
+        .unwrap();
+        let rep_only = audit_classpath(
+            &[leading_only],
+            &["p.C#ok()V".to_string(), "p.MrOnly#ok()V".to_string()],
+        )
+        .unwrap();
+        assert!(!rep_only.resolutions[0].class_found);
+        assert!(!rep_only.resolutions[1].class_found);
+
+        let slash_class_only = dir.path().join("slash-class-only.jar");
+        fs::write(
+            &slash_class_only,
+            build_stored_jar(&[("/p/C.class", &legit)]),
+        )
+        .unwrap();
+        let rep_slash_class =
+            audit_classpath(&[slash_class_only], &["p.C#ok()V".to_string()]).unwrap();
+        assert!(!rep_slash_class.resolutions[0].class_found);
+        assert_eq!(rep_slash_class.resources_indexed, 0);
+    }
+
+    #[test]
+    fn ab_stat_07_validates_this_class_against_expected_internal_name_in_linkage_resolution() {
+        let dir = tempdir().unwrap();
+
+        let spoofed = build_minimal_class(
+            "com/acme/Other",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "secret",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let spoofed_base = build_minimal_class(
+            "com/acme/WrongBase",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "fromBase",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let child = build_minimal_class(
+            "com/acme/Child",
+            "com/acme/SpoofedBase",
+            &[],
+            &[],
+            &[],
+            false,
+        );
+
+        let jar = dir.path().join("spoofed.jar");
+        fs::write(
+            &jar,
+            build_stored_jar(&[
+                ("com/acme/Spoofed.class", &spoofed),
+                ("com/acme/SpoofedBase.class", &spoofed_base),
+                ("com/acme/Child.class", &child),
+            ]),
+        )
+        .unwrap();
+
+        let rep = audit_classpath(
+            &[jar],
+            &[
+                "com.acme.Spoofed#secret()V".to_string(),
+                "com.acme.Child#fromBase()V".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rep.resolutions[0].winner_has_member, None);
+        assert!(rep.resolutions[0].diagnosis.contains("UNKNOWN"));
+        assert_eq!(rep.resolutions[1].winner_has_member, None);
+        assert!(rep.resolutions[1].diagnosis.contains("UNKNOWN"));
+        assert!(rep.resolutions[1]
+            .diagnosis
+            .contains("com/acme/SpoofedBase"));
     }
 }

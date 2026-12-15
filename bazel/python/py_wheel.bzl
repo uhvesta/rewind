@@ -10,6 +10,12 @@ def _rewind_py_wheel_impl(ctx):
     args.add("--requires-python", ctx.attr.requires_python)
     if ctx.attr.entry_points:
         args.add("--entry-points", ctx.attr.entry_points)
+    for dep in ctx.attr.requires_dist:
+        args.add("--requires-dist", dep)
+    for extra in sorted(ctx.attr.optional_dependencies.keys()):
+        args.add("--provides-extra", extra)
+        for dep in ctx.attr.optional_dependencies[extra]:
+            args.add("--extra-requires-dist", "{}={}".format(extra, dep))
 
     prefix = ctx.attr.strip_prefix
     if prefix and not prefix.endswith("/"):
@@ -41,6 +47,8 @@ rewind_py_wheel = rule(
         "version": attr.string(mandatory = True),
         "summary": attr.string(mandatory = True),
         "requires_python": attr.string(default = ">=3.10"),
+        "requires_dist": attr.string_list(default = []),
+        "optional_dependencies": attr.string_list_dict(default = {}),
         "entry_points": attr.string(default = ""),
         "strip_prefix": attr.string(default = ""),
         "srcs": attr.label_list(allow_files = True, mandatory = True),
