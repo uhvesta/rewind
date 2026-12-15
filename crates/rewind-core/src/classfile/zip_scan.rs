@@ -185,16 +185,16 @@ fn apply_zip64_extra(
 }
 
 fn classify_entry_path(raw_name: &str) -> Option<(u16, String)> {
-    let normalized = raw_name.replace('\\', "/");
-    if normalized.is_empty()
-        || normalized.starts_with('/')
-        || normalized.ends_with('/')
-        || !normalized.ends_with(".class")
+    if raw_name.is_empty()
+        || raw_name.starts_with('/')
+        || raw_name.ends_with('/')
+        || raw_name.contains('\\')
+        || !raw_name.ends_with(".class")
     {
         return None;
     }
 
-    let (version, rel_path) = if let Some(after) = normalized.strip_prefix("META-INF/versions/") {
+    let (version, rel_path) = if let Some(after) = raw_name.strip_prefix("META-INF/versions/") {
         let (ver_str, rest) = after.split_once('/')?;
         // JEP 238 version directories must use canonical decimal integers >= 9 without leading zeros.
         if ver_str.is_empty()
@@ -209,7 +209,7 @@ fn classify_entry_path(raw_name: &str) -> Option<(u16, String)> {
         }
         (ver, rest)
     } else {
-        (0u16, normalized.as_str())
+        (0u16, raw_name)
     };
 
     let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
@@ -321,8 +321,7 @@ fn extract_zip_entry(jar_bytes: &[u8], source_label: &str, cand: &CdCandidate) -
 }
 
 fn is_manifest_path(raw_name: &str) -> bool {
-    let normalized = raw_name.replace('\\', "/");
-    normalized.eq_ignore_ascii_case("META-INF/MANIFEST.MF")
+    raw_name.eq_ignore_ascii_case("META-INF/MANIFEST.MF")
 }
 
 /// Splits a JAR manifest into physical lines on `\r\n`, `\n`, and standalone `\r`.
@@ -718,7 +717,7 @@ pub(crate) fn collect_directory_files_with_symlinks(
                     continue;
                 }
             };
-            let name = entry.file_name().to_string_lossy().replace('\\', "/");
+            let name = entry.file_name().to_string_lossy().into_owned();
             if name.is_empty() {
                 continue;
             }
@@ -2290,6 +2289,85 @@ mod tests {
         assert!(
             leading_classes.is_empty(),
             "leading-slash class or manifest must not activate: {leading_classes:?}"
+        );
+    }
+
+    #[test]
+    fn ac_stat_06_preserves_backslashes_and_classifies_canonical_forward_slash_only() {
+        assert_eq!(classify_entry_path("p\\C.class"), None);
+        assert_eq!(classify_entry_path("\\p\\C.class"), None);
+        assert_eq!(
+            classify_entry_path("META-INF\\versions\\17\\p\\C.class"),
+            None
+        );
+        assert_eq!(
+            classify_entry_path("META-INF/versions/17/p\\C.class"),
+            None
+        );
+        assert_eq!(
+            classify_entry_path("p/C.class"),
+            Some((0, "p/C".to_string()))
+        );
+        assert!(!is_manifest_path("META-INF\\MANIFEST.MF"));
+        assert!(!is_manifest_path("meta-inf\\manifest.mf"));
+        assert!(is_manifest_path("META-INF/MANIFEST.MF"));
+
+        let legit = make_class_bytes("p/C", 65);
+        let bogus = make_class_bytes("p/Bogus", 65);
+        let v17_class = make_class_bytes("p/MrOnly", 65);
+
+        // 1. `p\C.class` must not shadow or replace `p/C.class`.
+        let jar_shadow = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "p/C.class".to_string(),
+                    data: legit.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "p\\C.class".to_string(),
+                    data: bogus.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        let (classes, _) = scan_jar_class_entries(&jar_shadow, "bs-shadow.jar", None).unwrap();
+        assert_eq!(classes.len(), 1);
+        assert_eq!(classes[0].internal_name, "p/C");
+        assert_eq!(classes[0].bytes, legit);
+
+        // 2. `META-INF\MANIFEST.MF` must not enable Multi-Release, and `p\C.class` alone exposes nothing.
+        let jar_bs_only = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "META-INF\\MANIFEST.MF".to_string(),
+                    data: b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n".to_vec(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "p\\C.class".to_string(),
+                    data: bogus,
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/17/p/MrOnly.class".to_string(),
+                    data: v17_class,
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        let (bs_classes, _) =
+            scan_jar_class_entries(&jar_bs_only, "bs-only.jar", Some(21)).unwrap();
+        assert!(
+            bs_classes.is_empty(),
+            "backslash class or manifest must not activate: {bs_classes:?}"
         );
     }
 }

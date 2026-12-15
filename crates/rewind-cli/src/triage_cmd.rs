@@ -286,15 +286,72 @@ fn emit_triage_output(
     flush_ignoring_broken_pipe(out)
 }
 
+fn extract_positional_suite_tests(tokens: &[String]) -> Vec<String> {
+    const TWO_TOKEN_FLAGS: &[&str] = &[
+        "-k",
+        "-m",
+        "-c",
+        "-o",
+        "-W",
+        "-p",
+        "-n",
+        "-t",
+        "--rootdir",
+        "--confcutdir",
+        "--maxfail",
+        "--tb",
+        "--junitxml",
+        "--junit-xml",
+        "--capture",
+        "--durations",
+        "--basetemp",
+        "--ignore",
+        "--ignore-glob",
+        "--deselect",
+        "--pattern",
+        "--start-directory",
+        "--top-level-directory",
+    ];
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    let mut after_double_dash = false;
+    for tok in tokens {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if !after_double_dash && trimmed == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && trimmed.starts_with('-') {
+            if !trimmed.contains('=') && TWO_TOKEN_FLAGS.contains(&trimmed) {
+                skip_next = true;
+            }
+            continue;
+        }
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
 pub(crate) fn build_triage_request(
     base_req: RunRequest,
     args: &TriageArgs,
     existing_run_id: Option<String>,
     project_dir: PathBuf,
 ) -> TriageRequest {
-    let suite_tests = if existing_run_id.is_none() && args.target.len() > 1 && args.suite.is_none()
-    {
-        args.target.clone()
+    let suite_tests = if existing_run_id.is_none() && args.suite.is_none() {
+        let positional = extract_positional_suite_tests(&args.target);
+        if positional.len() > 1 {
+            positional
+        } else {
+            Vec::new()
+        }
     } else {
         Vec::new()
     };
@@ -671,5 +728,97 @@ mod tests {
             let req = build_triage_request(base_req.clone(), &args, None, dir.path().to_path_buf());
             assert_eq!(req.order_seeds, expected);
         }
+    }
+
+    #[test]
+    fn ac_rust_03_build_triage_request_treats_multiple_punctuated_targets_as_suite() {
+        let dir = tempdir().unwrap();
+        let make_args = |target: Vec<&str>| TriageArgs {
+            runtime: RuntimeChoice::Auto,
+            run_id: None,
+            log: None,
+            suite: None,
+            order_seeds: DEFAULT_TRIAGE_ORDER_SEEDS,
+            seed: 0,
+            max_steps: 100_000,
+            timeout_virtual: "30s".to_string(),
+            wall_timeout: None,
+            store: None,
+            json: false,
+            jvm: JvmCliExtra::default(),
+            python: PythonCliExtra::default(),
+            target: target.into_iter().map(String::from).collect(),
+        };
+        let base_req = RunRequest {
+            runtime: RuntimeKind::Python,
+            target: "tests/test_a.py::test_1 tests/test_a.py::test_2".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:t".to_string(),
+            runtime_version: "3.12.0".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "pytest".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: rewind_core::schema::PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: 5000,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
+        };
+
+        // Multiple pytest `::` targets -> suite_tests populated.
+        let py_args = make_args(vec!["tests/test_a.py::test_1", "tests/test_a.py::test_2"]);
+        let py_req = build_triage_request(base_req.clone(), &py_args, None, dir.path().to_path_buf());
+        assert_eq!(
+            py_req.suite_tests,
+            vec![
+                "tests/test_a.py::test_1".to_string(),
+                "tests/test_a.py::test_2".to_string(),
+            ]
+        );
+
+        // Multiple JVM `#` targets -> suite_tests populated.
+        let mut jvm_base = base_req.clone();
+        jvm_base.runtime = RuntimeKind::Jvm;
+        jvm_base.target = "com.example.Suite#a com.example.Suite#b".to_string();
+        let jvm_args = make_args(vec!["com.example.Suite#a", "com.example.Suite#b"]);
+        let jvm_req = build_triage_request(jvm_base, &jvm_args, None, dir.path().to_path_buf());
+        assert_eq!(
+            jvm_req.suite_tests,
+            vec![
+                "com.example.Suite#a".to_string(),
+                "com.example.Suite#b".to_string(),
+            ]
+        );
+
+        // Single target plus CLI flags (`-k expr`, `-q`) -> NOT treated as multi-test suite.
+        let flagged_args = make_args(vec!["tests/test_a.py::test_1", "-k", "test_1", "-q"]);
+        let flagged_req =
+            build_triage_request(base_req, &flagged_args, None, dir.path().to_path_buf());
+        assert!(flagged_req.suite_tests.is_empty());
     }
 }

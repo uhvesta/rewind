@@ -46,7 +46,7 @@ public final class RewindExecutor extends AbstractExecutorService {
     }
 
     private volatile int maxPoolSize;
-    private final ThreadFactory threadFactory;
+    private volatile ThreadFactory threadFactory;
     private final boolean virtualThreads;
     private final RewindScheduledThreadPoolExecutor owner;
     // A2:JMM-11: no HB through the bookkeeping lock. Submit -> run travels on QueueEntry.submitHb; worker
@@ -117,6 +117,71 @@ public final class RewindExecutor extends AbstractExecutorService {
             if (workers.size() - joinBlockedWorkers > this.maxPoolSize) {
                 notEmpty.signalAll();
             }
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    void setThreadFactory(ThreadFactory threadFactory) {
+        this.threadFactory = Objects.requireNonNull(threadFactory);
+    }
+
+    void updateCorePoolSize(int newCorePoolSize, RewindScheduledThreadPoolExecutor ownerPool) {
+        lock.lock();
+        try {
+            if (newCorePoolSize < 0 || newCorePoolSize > ownerPool.getMaximumPoolSizeRaw()) {
+                throw new IllegalArgumentException();
+            }
+            int oldCore = ownerPool.getCorePoolSizeRaw();
+            ownerPool.setCorePoolSizeRaw(newCorePoolSize);
+            this.maxPoolSize = Math.max(1, newCorePoolSize);
+            if (!shutdown && newCorePoolSize > oldCore) {
+                registerIfActive();
+                int queued = queue.size();
+                int livePool = workers.size() - joinBlockedWorkers;
+                if (newCorePoolSize > livePool && queued > 0) {
+                    int target = Math.min(newCorePoolSize, livePool + queued);
+                    while (workers.size() - joinBlockedWorkers < target) {
+                        spawnWorkerLocked();
+                    }
+                }
+            }
+            if (workers.size() - joinBlockedWorkers > this.maxPoolSize) {
+                notEmpty.signalAll();
+            }
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    void updateMaximumPoolSize(int newMaximumPoolSize, RewindScheduledThreadPoolExecutor ownerPool) {
+        lock.lock();
+        try {
+            if (newMaximumPoolSize <= 0 || newMaximumPoolSize < ownerPool.getCorePoolSizeRaw()) {
+                throw new IllegalArgumentException();
+            }
+            ownerPool.setMaximumPoolSizeRaw(newMaximumPoolSize);
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    boolean prestartCoreWorker() {
+        lock.lock();
+        try {
+            registerIfActive();
+            int targetCore = owner != null ? owner.getCorePoolSizeRaw() : maxPoolSize;
+            if (shutdown || workers.size() >= targetCore) {
+                return false;
+            }
+            spawnWorkerLocked();
+            return true;
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
@@ -286,8 +351,9 @@ public final class RewindExecutor extends AbstractExecutorService {
         Runnable loop = this::workerLoop;
         Thread t;
         boolean markVirtual = virtualThreads;
-        if (threadFactory != null) {
-            t = threadFactory.newThread(loop);
+        ThreadFactory factory = owner != null ? owner.getThreadFactory() : this.threadFactory;
+        if (factory != null) {
+            t = factory.newThread(loop);
             if (t == null) {
                 t = new RewindThread(loop, "rewind-pool-" + (workers.size() + 1));
             } else if (t instanceof RewindThread) {

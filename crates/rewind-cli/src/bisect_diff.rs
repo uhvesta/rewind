@@ -188,9 +188,10 @@ fn extract_victim_attribution_from_store(
             .any(|t| test_id_matches(t, victim) || test_id_matches_victim(t, victim))
         {
             Some(true)
-        } else if passed_tests.iter().any(|t| test_id_matches(t, victim)) {
-            Some(false)
-        } else if !failed_tests.is_empty() {
+        } else if passed_tests
+            .iter()
+            .any(|t| test_id_matches(t, victim) || test_id_matches_victim(t, victim))
+        {
             Some(false)
         } else {
             None
@@ -1467,5 +1468,275 @@ mod tests {
         .unwrap();
         assert_eq!(exec_unattr.report.status, "inconclusive");
         assert_eq!(exec_unattr.report.polluter, None);
+    }
+
+    struct MockEarlyAbortBrittleBackend {
+        work_dir: PathBuf,
+        affirmative_victim_pass_with_setter: bool,
+    }
+
+    impl WorkerAdapter for MockEarlyAbortBrittleBackend {
+        fn build_command(
+            &self,
+            req: &RunRequest,
+            run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let tests: Vec<&str> = req.target.split_whitespace().collect();
+            let has_brittle = tests.iter().any(|&t| t == "test_brittle");
+            let s_idx = tests.iter().position(|&t| t == "test_setter");
+            let v_idx = tests.iter().position(|&t| t == "test_victim");
+            let victim_passes = matches!((s_idx, v_idx), (Some(s), Some(v)) if s < v);
+
+            let mut events = vec![CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".to_string(),
+                kind: EventKind::RunStart,
+                op: "start".to_string(),
+                loc: String::new(),
+                res: String::new(),
+                detail: req.target.clone(),
+            }];
+            let passed;
+            if has_brittle {
+                // Simulate `-x` early abort: `test_brittle` fails, and `test_victim` only gets
+                // an ASSERTION_ENTRY when `affirmative_victim_pass_with_setter` is true and setter ran.
+                events.push(CanonicalEvent {
+                    step: 1,
+                    t: 10,
+                    tid: "T0".to_string(),
+                    kind: EventKind::Step,
+                    op: "ASSERTION_ENTRY".to_string(),
+                    loc: String::new(),
+                    res: "test_brittle".to_string(),
+                    detail: "AssertionError".to_string(),
+                });
+                if self.affirmative_victim_pass_with_setter && victim_passes {
+                    events.push(CanonicalEvent {
+                        step: 2,
+                        t: 20,
+                        tid: "T0".to_string(),
+                        kind: EventKind::Step,
+                        op: "ASSERTION_ENTRY".to_string(),
+                        loc: String::new(),
+                        res: "test_victim".to_string(),
+                        detail: String::new(),
+                    });
+                }
+                passed = false;
+            } else {
+                passed = victim_passes;
+                if v_idx.is_some() {
+                    events.push(CanonicalEvent {
+                        step: 1,
+                        t: 10,
+                        tid: "T0".to_string(),
+                        kind: EventKind::Step,
+                        op: "ASSERTION_ENTRY".to_string(),
+                        loc: String::new(),
+                        res: "test_victim".to_string(),
+                        detail: if passed {
+                            String::new()
+                        } else {
+                            "AssertionError".to_string()
+                        },
+                    });
+                }
+            }
+
+            let events_text = serialize_events(&events)?;
+            fs::write(run_dir.join("events.jsonl"), &events_text)?;
+            let hash = compute_event_hash(&events_text);
+            let result = WorkerResult {
+                status: if passed {
+                    RunStatus::Pass
+                } else {
+                    RunStatus::Fail
+                },
+                exit_code: if passed { 0 } else { 1 },
+                steps: events.len() as u64,
+                virtual_time_ns: 10,
+                event_count: Some(events.len() as u64),
+                event_hash: Some(hash),
+                failure: (!passed).then(|| FailureInfo {
+                    kind: "assertion_error".to_string(),
+                    message: "AssertionError: failed".to_string(),
+                    step: Some(1),
+                    thread: Some("T0".to_string()),
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                }),
+                first_concurrent_step: None,
+                last_concurrent_step: None,
+                had_unmanaged: false,
+                had_external_io: false,
+                replayable: Some(true),
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached: None,
+                target_name: None,
+                target_entry: None,
+                assertion_entry: None,
+                causal_boundary_reached: None,
+                valid_completion: None,
+                first_blocker: None,
+                fault_telemetry: None,
+                instrumentation_gaps: None,
+            };
+            fs::write(
+                run_dir.join(".worker_result.json"),
+                serde_json::to_string(&result)?,
+            )?;
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exit 0".to_string()],
+                env: Vec::new(),
+                cwd: Some(self.work_dir.clone()),
+            })
+        }
+    }
+
+    impl CliBackend for MockEarlyAbortBrittleBackend {
+        fn tool_name(&self) -> &'static str {
+            "mock_early_abort_brittle"
+        }
+
+        fn resolve_for_check(
+            &self,
+            args: &CheckArgs,
+            _timeout_virtual_ns: u64,
+        ) -> Result<ResolvedRunContext> {
+            let target = args.target.join(" ");
+            Ok(ResolvedRunContext {
+                runtime: RuntimeKind::Python,
+                runtime_version: "3.12.0".to_string(),
+                target: target.clone(),
+                target_kind: "pytest".to_string(),
+                preempt_on: "line".to_string(),
+                inputs_hash: format!("sha256:{}", target.len()),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                perturbations: args.perturbations.to_config(),
+                adapter: Box::new(MockEarlyAbortBrittleBackend {
+                    work_dir: self.work_dir.clone(),
+                    affirmative_victim_pass_with_setter: self.affirmative_victim_pass_with_setter,
+                }),
+            })
+        }
+
+        fn resolve_for_existing(
+            &self,
+            _record: &RunRecord,
+        ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn ac_rust_01_driver_preserves_unknown_victim_and_requires_affirmative_pass_for_brittle() {
+        let dir = tempdir().unwrap();
+        let store_path = dir.path().join("runs");
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let make_args = |tests: Vec<&str>| BisectOrderArgs {
+            runtime: RuntimeChoice::Python,
+            victim: Some("test_victim".to_string()),
+            test_order_seed: None,
+            max_runs: 50,
+            seed: 0,
+            strategy: CliStrategy::Pct,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual: "30s".to_string(),
+            granularity: CliGranularity::Full,
+            debug: false,
+            store: Some(store_path.clone()),
+            json: false,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            perturbations: CommonPerturbationArgs::default(),
+            jvm: JvmCliExtra::default(),
+            python: PythonCliExtra::default(),
+            tests: tests.into_iter().map(String::from).collect(),
+        };
+
+        // 1. Brittle victim where `test_brittle` fails and aborts without `test_victim` ASSERTION_ENTRY
+        //    must return `inconclusive`, never `found_pair`.
+        let exec_abort = execute_bisect_order_with_backend(
+            &make_args(vec!["test_brittle", "test_victim"]),
+            &MockEarlyAbortBrittleBackend {
+                work_dir: work_dir.clone(),
+                affirmative_victim_pass_with_setter: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(exec_abort.report.status, "inconclusive");
+        assert_eq!(exec_abort.report.dependency_kind, None);
+        assert!(exec_abort.report.state_setters.is_empty());
+
+        // 2. Direct unit check of `extract_victim_attribution_from_store` returning `None` when
+        //    another test failed and victim had no recorded ASSERTION_ENTRY.
+        let store = RunStore::new(store_path.clone());
+        let (_rid, rdir) = store.allocate_run_dir("attr_unknown_01").unwrap();
+        let evs = vec![CanonicalEvent {
+            step: 1,
+            t: 10,
+            tid: "T0".to_string(),
+            kind: EventKind::Step,
+            op: "ASSERTION_ENTRY".to_string(),
+            loc: String::new(),
+            res: "test_other".to_string(),
+            detail: "AssertionError".to_string(),
+        }];
+        fs::write(rdir.join("events.jsonl"), serialize_events(&evs).unwrap()).unwrap();
+        let (vf, failed) =
+            extract_victim_attribution_from_store(&store, "attr_unknown_01", Some("test_victim"));
+        assert_eq!(vf, None);
+        assert_eq!(failed, vec!["test_other".to_string()]);
+
+        // 3. When `test_brittle` fails and aborts before `test_setter` & `test_victim`, ddmin still
+        //    recovers `test_setter` via an affirmative passing run `[test_setter, test_victim]`.
+        let exec_recovers_setter = execute_bisect_order_with_backend(
+            &make_args(vec!["test_brittle", "test_setter", "test_victim"]),
+            &MockEarlyAbortBrittleBackend {
+                work_dir: work_dir.clone(),
+                affirmative_victim_pass_with_setter: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(exec_recovers_setter.report.status, "found_pair");
+        assert_eq!(
+            exec_recovers_setter.report.dependency_kind,
+            Some(rewind_core::bisect::OrderDependencyKind::Brittle)
+        );
+        assert_eq!(
+            exec_recovers_setter.report.state_setters,
+            vec!["test_setter".to_string()]
+        );
+
+        // 4. When `test_victim` affirmatively emits a passing ASSERTION_ENTRY after `test_setter`
+        //    even though `test_brittle` failed, confirms brittle `found_pair` for `test_setter`.
+        let exec_affirmed = execute_bisect_order_with_backend(
+            &make_args(vec!["test_brittle", "test_setter", "test_victim"]),
+            &MockEarlyAbortBrittleBackend {
+                work_dir,
+                affirmative_victim_pass_with_setter: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(exec_affirmed.report.status, "found_pair");
+        assert_eq!(
+            exec_affirmed.report.dependency_kind,
+            Some(rewind_core::bisect::OrderDependencyKind::Brittle)
+        );
+        assert_eq!(
+            exec_affirmed.report.state_setters,
+            vec!["test_setter".to_string()]
+        );
     }
 }

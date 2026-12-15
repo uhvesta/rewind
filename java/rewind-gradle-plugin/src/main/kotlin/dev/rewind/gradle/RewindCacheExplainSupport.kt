@@ -69,6 +69,11 @@ internal object RewindCacheExplainSupport {
         val currentSha256: String?
     )
 
+    internal data class ChangedInputDir(
+        val path: String,
+        val changeKind: String
+    )
+
     internal data class CacheMissExplanation(
         val taskPath: String,
         val outcome: String,
@@ -80,6 +85,7 @@ internal object RewindCacheExplainSupport {
         val changedInputProperties: List<ChangedInputProperty>,
         val absolutePathLeaks: List<RewindHermeticityAuditor.AbsolutePathLeak>,
         val changedDependencies: List<ChangedDependency> = emptyList(),
+        val changedInputDirs: List<ChangedInputDir> = emptyList(),
         val summary: String
     )
 
@@ -92,7 +98,8 @@ internal object RewindCacheExplainSupport {
         val changedInputFilesCount: Int,
         val changedInputPropertiesCount: Int,
         val absolutePathLeaksCount: Int,
-        val changedDependenciesCount: Int = 0
+        val changedDependenciesCount: Int = 0,
+        val changedInputDirsCount: Int = 0
     )
 
     internal data class CacheExplainReport(
@@ -211,11 +218,9 @@ internal object RewindCacheExplainSupport {
         val outputsAndDeps = collectTaskOutputsAndDependencies(task, rootDir, precomputedDependsOn)
 
         val byPath = TreeMap<String, InputFileFingerprint>()
-        val inputDirs = TreeSet<String>()
         val emptyInputDirs = TreeSet<String>()
         runCatching {
-            val rawInputRoots = task.inputs.files.files
-            val files = RewindHermeticityAuditor.expandRegularFiles(rawInputRoots)
+            val files = RewindHermeticityAuditor.collectMatchedInputFiles(task)
             for (file in files) {
                 val (rawKeyPath, _) = RewindHermeticityAuditor.displayPathPreservingSymlinks(file, rootDir, rootPath)
                 val p = file.canonicalFile.toPath().normalize()
@@ -238,15 +243,6 @@ internal object RewindCacheExplainSupport {
                     byPath[canonKeyPath] = InputFileFingerprint(canonKeyPath, size, mtime, hash)
                 }
             }
-            inputDirs.addAll(
-                RewindHermeticityAuditor.collectFormattedDirectoryPaths(
-                    RewindHermeticityAuditor.expandDirectories(
-                        RewindHermeticityAuditor.collectDeclaredInputDirectoryRoots(task)
-                    ),
-                    rootDir,
-                    rootPath
-                )
-            )
             emptyInputDirs.addAll(
                 RewindHermeticityAuditor.collectFormattedDirectoryPaths(
                     RewindHermeticityAuditor.collectDeclaredEmptyInputDirs(task),
@@ -254,7 +250,6 @@ internal object RewindCacheExplainSupport {
                     rootPath
                 )
             )
-            emptyInputDirs.removeAll(inputDirs)
         }
 
         return TaskFingerprint(
@@ -271,7 +266,7 @@ internal object RewindCacheExplainSupport {
             outputFiles = outputsAndDeps.outputFiles,
             outputDirs = outputsAndDeps.outputDirs,
             dependsOn = outputsAndDeps.dependsOn,
-            inputDirs = inputDirs.toList(),
+            inputDirs = emptyList(),
             emptyInputDirs = emptyInputDirs.toList()
         )
     }
@@ -507,13 +502,17 @@ internal object RewindCacheExplainSupport {
             }
 
             val changedFiles = diffInputFiles(prev.inputFiles, cur.inputFiles)
+            val changedDirs = diffInputDirs(prev, cur)
             val changedProps = diffInputProperties(prev.inputProperties, cur.inputProperties)
             val changedDeps = diffDependencyHashes(prev.dependencyHashes, cur.dependencyHashes)
             val isForcedRerun = cur.executionReasons.any {
                 it.contains("--rerun-tasks", ignoreCase = true)
             }
             val missKind = when {
-                changedFiles.isNotEmpty() || changedProps.isNotEmpty() || changedDeps.isNotEmpty() -> "input_changed"
+                changedFiles.isNotEmpty() ||
+                    changedDirs.isNotEmpty() ||
+                    changedProps.isNotEmpty() ||
+                    changedDeps.isNotEmpty() -> "input_changed"
                 isForcedRerun -> "forced_rerun"
                 else -> "execution_reason_only"
             }
@@ -530,6 +529,7 @@ internal object RewindCacheExplainSupport {
                     changedInputProperties = changedProps,
                     absolutePathLeaks = cur.absolutePathLeaks,
                     changedDependencies = changedDeps,
+                    changedInputDirs = changedDirs,
                     summary = buildMissSummary(
                         taskPath = cur.taskPath,
                         outcome = cur.outcome,
@@ -538,6 +538,7 @@ internal object RewindCacheExplainSupport {
                         changedProps = changedProps,
                         absLeaks = cur.absolutePathLeaks,
                         changedDeps = changedDeps,
+                        changedDirs = changedDirs,
                         reasons = cur.executionReasons
                     )
                 )
@@ -556,7 +557,8 @@ internal object RewindCacheExplainSupport {
             changedInputFilesCount = misses.sumOf { it.changedInputFiles.size },
             changedInputPropertiesCount = misses.sumOf { it.changedInputProperties.size },
             absolutePathLeaksCount = misses.sumOf { it.absolutePathLeaks.size },
-            changedDependenciesCount = misses.sumOf { it.changedDependencies.size }
+            changedDependenciesCount = misses.sumOf { it.changedDependencies.size },
+            changedInputDirsCount = misses.sumOf { it.changedInputDirs.size }
         )
 
         val status = if (misses.isEmpty()) "clean" else "cache_misses_explained"
@@ -578,6 +580,7 @@ internal object RewindCacheExplainSupport {
         changedProps: List<ChangedInputProperty>,
         absLeaks: List<RewindHermeticityAuditor.AbsolutePathLeak>,
         changedDeps: List<ChangedDependency> = emptyList(),
+        changedDirs: List<ChangedInputDir> = emptyList(),
         reasons: List<String> = emptyList()
     ): String {
         val parts = mutableListOf<String>()
@@ -585,6 +588,12 @@ internal object RewindCacheExplainSupport {
             parts.add(
                 "${changedFiles.size} changed input file(s): " +
                     changedFiles.take(3).joinToString(", ") { "${it.path} (${it.changeKind})" }
+            )
+        }
+        if (changedDirs.isNotEmpty()) {
+            parts.add(
+                "${changedDirs.size} changed input directory(ies): " +
+                    changedDirs.take(3).joinToString(", ") { "${it.path} (${it.changeKind})" }
             )
         }
         if (changedProps.isNotEmpty()) {
@@ -615,6 +624,25 @@ internal object RewindCacheExplainSupport {
             )
         }
         return parts.joinToString("; ")
+    }
+
+    private fun diffInputDirs(
+        prev: TaskFingerprint,
+        cur: TaskFingerprint
+    ): List<ChangedInputDir> {
+        val prevDirs = (prev.inputDirs + prev.emptyInputDirs).toSortedSet()
+        val curDirs = (cur.inputDirs + cur.emptyInputDirs).toSortedSet()
+        val allPaths = (prevDirs + curDirs).toSortedSet()
+        val changed = mutableListOf<ChangedInputDir>()
+        for (path in allPaths) {
+            val inPrev = path in prevDirs
+            val inCur = path in curDirs
+            when {
+                !inPrev && inCur -> changed.add(ChangedInputDir(path, "added"))
+                inPrev && !inCur -> changed.add(ChangedInputDir(path, "removed"))
+            }
+        }
+        return changed
     }
 
     private fun diffInputFiles(
@@ -834,6 +862,7 @@ internal object RewindCacheExplainSupport {
                 "executedCount" to report.summary.executedCount,
                 "explainedMissCount" to report.summary.explainedMissCount,
                 "changedInputFilesCount" to report.summary.changedInputFilesCount,
+                "changedInputDirsCount" to report.summary.changedInputDirsCount,
                 "changedInputPropertiesCount" to report.summary.changedInputPropertiesCount,
                 "absolutePathLeaksCount" to report.summary.absolutePathLeaksCount,
                 "changedDependenciesCount" to report.summary.changedDependenciesCount
@@ -856,6 +885,12 @@ internal object RewindCacheExplainSupport {
                             "currentSize" to f.currentSize,
                             "previousMtimeMillis" to f.previousMtimeMillis,
                             "currentMtimeMillis" to f.currentMtimeMillis
+                        )
+                    },
+                    "changedInputDirs" to m.changedInputDirs.map { d ->
+                        linkedMapOf(
+                            "path" to d.path,
+                            "changeKind" to d.changeKind
                         )
                     },
                     "changedInputProperties" to m.changedInputProperties.map { p ->

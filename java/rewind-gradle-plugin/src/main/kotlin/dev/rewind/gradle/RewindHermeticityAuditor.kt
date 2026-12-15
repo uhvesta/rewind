@@ -2168,11 +2168,9 @@ internal object RewindHermeticityAuditor {
         }
 
         val inputFiles = LinkedHashMap<String, String>()
-        val inputDirs = java.util.TreeSet<String>()
         val emptyInputDirs = java.util.TreeSet<String>()
         runCatching {
-            val rawInputRoots = task.inputs.files.files
-            val files = expandRegularFiles(rawInputRoots)
+            val files = collectMatchedInputFiles(task)
             val sortedEntries = java.util.TreeMap<String, String>()
             for (file in files) {
                 val (rawKey, rawInside) = displayPathPreservingSymlinks(file, rootDir, rootPath)
@@ -2205,13 +2203,6 @@ internal object RewindHermeticityAuditor {
             }
             inputFiles.putAll(sortedEntries)
 
-            inputDirs.addAll(
-                collectFormattedDirectoryPaths(
-                    expandDirectories(collectDeclaredInputDirectoryRoots(task)),
-                    rootDir,
-                    rootPath
-                )
-            )
             emptyInputDirs.addAll(
                 collectFormattedDirectoryPaths(
                     collectDeclaredEmptyInputDirs(task),
@@ -2219,7 +2210,6 @@ internal object RewindHermeticityAuditor {
                     rootPath
                 )
             )
-            emptyInputDirs.removeAll(inputDirs)
         }
 
         val tempDirPath = runCatching { task.temporaryDir.canonicalFile.toPath().normalize() }.getOrNull()
@@ -2258,9 +2248,36 @@ internal object RewindHermeticityAuditor {
             outputFiles = outputFiles,
             dependsOn = outputsAndDeps.dependsOn,
             outputDirs = filteredOutputDirs,
-            inputDirs = inputDirs.toList(),
+            inputDirs = emptyList(),
             emptyInputDirs = emptyInputDirs.toList()
         )
+    }
+
+    internal fun collectMatchedInputFiles(task: Task): List<File> {
+        val rawInputRoots = runCatching { task.inputs.files.files }.getOrDefault(emptySet())
+        val out = LinkedHashSet<File>()
+        for (root in rawInputRoots) {
+            if (!root.exists()) continue
+            if (root.isFile) {
+                out.add(root)
+            } else if (root.isDirectory) {
+                var visited = false
+                runCatching {
+                    task.project.fileTree(root).visit(object : org.gradle.api.file.FileVisitor {
+                        override fun visitDir(dirDetails: org.gradle.api.file.FileVisitDetails) {}
+
+                        override fun visitFile(fileDetails: org.gradle.api.file.FileVisitDetails) {
+                            out.add(fileDetails.file)
+                        }
+                    })
+                    visited = true
+                }
+                if (!visited) {
+                    out.addAll(expandRegularFiles(setOf(root)))
+                }
+            }
+        }
+        return out.toList()
     }
 
     internal fun expandRegularFiles(roots: Set<File>): List<File> {
@@ -2317,46 +2334,6 @@ internal object RewindHermeticityAuditor {
         return out
     }
 
-    private fun extractDirectoryRootsFromPropertyValue(
-        raw: Any?,
-        out: MutableSet<File>,
-        depth: Int = 0
-    ) {
-        if (raw == null || depth > 4) return
-        val unwrapped = unwrapProviderValue(raw) ?: return
-        when (unwrapped) {
-            // DirectoryTree / FileTree apply patterns and default exclusions (e.g. .gitignore),
-            // so never emit their roots into unrestricted inputDirs.
-            is org.gradle.api.file.DirectoryTree, is org.gradle.api.file.FileTree -> Unit
-            is Directory -> out.add(unwrapped.asFile)
-            is File -> if (unwrapped.isDirectory) out.add(unwrapped)
-            is Path -> unwrapped.toFile().takeIf { it.isDirectory }?.let { out.add(it) }
-            is org.gradle.api.file.ConfigurableFileCollection -> {
-                runCatching {
-                    for (elem in unwrapped.from) {
-                        extractDirectoryRootsFromPropertyValue(elem, out, depth + 1)
-                    }
-                }
-                runCatching {
-                    for (f in unwrapped.files) {
-                        if (f.isDirectory) out.add(f)
-                    }
-                }
-            }
-            is FileCollection -> runCatching {
-                for (f in unwrapped.files) {
-                    if (f.isDirectory) out.add(f)
-                }
-            }
-            is Array<*> -> for (elem in unwrapped) {
-                extractDirectoryRootsFromPropertyValue(elem, out, depth + 1)
-            }
-            is Iterable<*> -> for (elem in unwrapped) {
-                extractDirectoryRootsFromPropertyValue(elem, out, depth + 1)
-            }
-        }
-    }
-
     private fun extractEmptyDirsFromFileTree(
         tree: org.gradle.api.file.FileTree,
         out: MutableSet<File>
@@ -2395,7 +2372,7 @@ internal object RewindHermeticityAuditor {
                 out.add(dir)
             }
         }
-        if (matchedFiles.isEmpty() && visitedDirs.isEmpty() && tree is org.gradle.api.file.DirectoryTree) {
+        if (matchedFiles.isEmpty() && tree is org.gradle.api.file.DirectoryTree) {
             val treeDir = runCatching { tree.dir }.getOrNull()
             val patternsEmpty = runCatching { tree.patterns.isEmpty }.getOrDefault(false)
             if (patternsEmpty && treeDir != null && treeDir.isDirectory) {
@@ -2406,6 +2383,7 @@ internal object RewindHermeticityAuditor {
 
     private fun extractEmptyInputDirsFromPropertyValue(
         raw: Any?,
+        project: Project,
         out: MutableSet<File>,
         depth: Int = 0
     ) {
@@ -2413,24 +2391,54 @@ internal object RewindHermeticityAuditor {
         val unwrapped = unwrapProviderValue(raw) ?: return
         when (unwrapped) {
             is org.gradle.api.file.FileTree -> extractEmptyDirsFromFileTree(unwrapped, out)
+            is Directory -> unwrapped.asFile.takeIf { it.isDirectory }?.let { dir ->
+                runCatching { extractEmptyDirsFromFileTree(project.fileTree(dir), out) }
+            }
+            is File -> if (unwrapped.isDirectory) {
+                runCatching { extractEmptyDirsFromFileTree(project.fileTree(unwrapped), out) }
+            }
+            is Path -> unwrapped.toFile().takeIf { it.isDirectory }?.let { dir ->
+                runCatching { extractEmptyDirsFromFileTree(project.fileTree(dir), out) }
+            }
             is org.gradle.api.file.ConfigurableFileCollection -> {
                 runCatching {
                     for (elem in unwrapped.from) {
-                        extractEmptyInputDirsFromPropertyValue(elem, out, depth + 1)
+                        extractEmptyInputDirsFromPropertyValue(elem, project, out, depth + 1)
+                    }
+                }
+                runCatching {
+                    for (f in unwrapped.files) {
+                        if (f.isDirectory) {
+                            extractEmptyDirsFromFileTree(project.fileTree(f), out)
+                        }
+                    }
+                }
+            }
+            is FileCollection -> runCatching {
+                for (f in unwrapped.files) {
+                    if (f.isDirectory) {
+                        extractEmptyDirsFromFileTree(project.fileTree(f), out)
                     }
                 }
             }
             is Array<*> -> for (elem in unwrapped) {
-                extractEmptyInputDirsFromPropertyValue(elem, out, depth + 1)
+                extractEmptyInputDirsFromPropertyValue(elem, project, out, depth + 1)
             }
             is Iterable<*> -> for (elem in unwrapped) {
-                extractEmptyInputDirsFromPropertyValue(elem, out, depth + 1)
+                extractEmptyInputDirsFromPropertyValue(elem, project, out, depth + 1)
             }
         }
     }
 
     internal fun collectDeclaredEmptyInputDirs(task: Task): Set<File> {
         val out = LinkedHashSet<File>()
+        runCatching {
+            for (f in task.inputs.files.files) {
+                if (f.isDirectory) {
+                    extractEmptyDirsFromFileTree(task.project.fileTree(f), out)
+                }
+            }
+        }
         if (task.inputs is TaskInputsInternal) {
             runCatching {
                 visitAllTaskProperties(task, object : PropertyVisitor {
@@ -2446,7 +2454,7 @@ internal object RewindHermeticityAuditor {
                     ) {
                         val rawVal = runCatching { value.call() }.getOrNull() ?: return
                         if (optional && unwrapProviderValue(rawVal) == null) return
-                        extractEmptyInputDirsFromPropertyValue(rawVal, out)
+                        extractEmptyInputDirsFromPropertyValue(rawVal, task.project, out)
                     }
                 })
             }
@@ -2455,33 +2463,9 @@ internal object RewindHermeticityAuditor {
     }
 
     internal fun collectDeclaredInputDirectoryRoots(task: Task): Set<File> {
-        val out = LinkedHashSet<File>()
-        runCatching {
-            for (f in task.inputs.files.files) {
-                if (f.isDirectory) out.add(f)
-            }
-        }
-        if (task.inputs is TaskInputsInternal) {
-            runCatching {
-                visitAllTaskProperties(task, object : PropertyVisitor {
-                    override fun visitInputFileProperty(
-                        propertyName: String,
-                        optional: Boolean,
-                        behavior: InputBehavior,
-                        directorySensitivity: DirectorySensitivity,
-                        lineEndingSensitivity: LineEndingSensitivity,
-                        fileNormalizer: FileNormalizer?,
-                        value: PropertyValue,
-                        filePropertyType: InputFilePropertyType
-                    ) {
-                        val rawVal = runCatching { value.call() }.getOrNull() ?: return
-                        if (optional && unwrapProviderValue(rawVal) == null) return
-                        extractDirectoryRootsFromPropertyValue(rawVal, out)
-                    }
-                })
-            }
-        }
-        return out
+        // AC-GBN-01: Gradle directory inputs (inputs.dir, @InputDirectory, FileTree) apply default
+        // exclusions such as .gitignore, so never emit their roots into unrestricted inputDirs.
+        return emptySet()
     }
 
     internal fun expandDirectories(roots: Set<File>): List<File> {

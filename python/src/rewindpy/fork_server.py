@@ -579,17 +579,35 @@ def _redirect_child_fds(run_dir: Path) -> None:
     sys.__stderr__ = sys.stderr
 
 
+def _with_default_project_root(
+    cfg: WorkerConfig, default_root: Path | None
+) -> WorkerConfig:
+    if cfg.project_root is None and default_root is not None:
+        return replace(cfg, project_root=default_root.resolve())
+    return cfg
+
+
 def _apply_extra_env_to_cfg(
     cfg: WorkerConfig,
     cfg_path: Path | None,
     extra_env: dict[str, str],
     *,
     server_cwd: Path | None = None,
+    default_project_root: Path | None = None,
 ) -> WorkerConfig:
     eff_cwd = _resolve_server_cwd(server_cwd)
+    fallback_root = cfg.project_root if cfg.project_root is not None else default_project_root
     if extra_env and cfg_path is not None and cfg_path.is_file():
-        return resolve_worker_config_paths(read_worker_config(cfg_path), eff_cwd)
-    return resolve_worker_config_paths(cfg, eff_cwd)
+        return resolve_worker_config_paths(
+            read_worker_config(cfg_path),
+            eff_cwd,
+            default_project_root=fallback_root,
+        )
+    return resolve_worker_config_paths(
+        cfg,
+        eff_cwd,
+        default_project_root=fallback_root,
+    )
 
 
 def _execute_forked(
@@ -640,7 +658,11 @@ def _execute_forked(
                     if entry and entry not in sys.path:
                         sys.path.insert(0, entry)
             eff_cfg = _apply_extra_env_to_cfg(
-                cfg, eff_cfg_path, extra_env, server_cwd=eff_cwd
+                cfg,
+                eff_cfg_path,
+                extra_env,
+                server_cwd=eff_cwd,
+                default_project_root=cfg.project_root,
             )
             if hasattr(threading, "_active_limbo_lock"):
                 threading._active_limbo_lock = _orig.orig_RLock()  # type: ignore[attr-defined]
@@ -754,7 +776,11 @@ def _execute_subprocess(
     own environment and cwd) whenever fork is unavailable, disallowed or unsafe."""
     eff_cwd = _resolve_server_cwd(server_cwd)
     resolved_cfg_path = resolve_base_path(cfg_path, eff_cwd)
-    eff_cfg = resolve_worker_config_paths(cfg, eff_cwd)
+    eff_cfg = resolve_worker_config_paths(
+        cfg,
+        eff_cwd,
+        default_project_root=default_root,
+    )
     eff_extra_env = _resolve_env_server_paths(extra_env, eff_cwd)
 
     _orig.orig_os_makedirs(eff_cfg.run_dir, exist_ok=True)
@@ -766,6 +792,7 @@ def _execute_subprocess(
     sub_env.setdefault("REWIND_PARENT_PID", str(os.getpid()))
     sub_env["REWIND_STDIN_SENTINEL"] = "0"
     cwd = str((eff_cfg.project_root or default_root).resolve())
+    sub_env["REWIND_PROJECT_ROOT"] = cwd
     _invalidate_attempt_outputs(eff_cfg, eff_extra_env)
 
     with (
@@ -1063,6 +1090,7 @@ def _run_probe_fallback(
     server_cwd: Path | None = None,
 ) -> dict[str, Any]:
     eff_cwd = _resolve_server_cwd(server_cwd)
+    p_cfg = _with_default_project_root(p_cfg, resolved_root)
     _push_server_cwd(eff_cwd)
     try:
         if _can_fork(allow_fork=allow_fork):
@@ -1149,7 +1177,12 @@ def _execute_checkpoint_mid_exec(
     if out_stream is not sys.stdout:
         out_stream.flush()
     eff_cwd = _resolve_server_cwd(server_cwd)
-    base_cfg = resolve_worker_config_paths(base_cfg, eff_cwd)
+    base_cfg = resolve_worker_config_paths(
+        base_cfg,
+        eff_cwd,
+        default_project_root=resolved_root,
+    )
+    probe_configs = [_with_default_project_root(p_cfg, resolved_root) for p_cfg in probe_configs]
     extra_env = _resolve_env_server_paths(extra_env, eff_cwd)
     for p_cfg in probe_configs:
         _invalidate_attempt_outputs(p_cfg, extra_env)
@@ -1198,7 +1231,11 @@ def _execute_checkpoint_mid_exec(
                     if entry and entry not in sys.path:
                         sys.path.insert(0, entry)
             eff_cfg = _apply_extra_env_to_cfg(
-                base_cfg, cfg_path, extra_env, server_cwd=eff_cwd
+                base_cfg,
+                cfg_path,
+                extra_env,
+                server_cwd=eff_cwd,
+                default_project_root=resolved_root,
             )
             ckpt_base_dir = Path(tempfile.mkdtemp(prefix="rewind-ckpt-"))
             base_session_cfg = replace(eff_cfg, run_dir=ckpt_base_dir, probe_outcome_path=None)
@@ -1676,6 +1713,7 @@ def _execute_fork_at_step_impl(
     eff_cwd: Path,
 ) -> dict[str, Any]:
     cfg_path, base_cfg, extra_env = _parse_run_request(raw)
+    base_cfg = _with_default_project_root(base_cfg, resolved_root)
     raw_ckpt = raw.get("checkpointStep", 0)
     if isinstance(raw_ckpt, str) and raw_ckpt.strip().upper() == "TARGET_START":
         checkpoint_step = 0
@@ -1924,6 +1962,7 @@ def serve(
 
             try:
                 cfg_path, cfg, extra_env = _parse_run_request(raw)
+                cfg = _with_default_project_root(cfg, resolved_root)
             except HarnessConfigError as exc:
                 run_dir = _extract_run_dir_from_request(raw)
                 if run_dir is not None:

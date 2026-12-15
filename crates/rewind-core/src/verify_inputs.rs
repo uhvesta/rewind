@@ -191,24 +191,41 @@ fn resolve_manifest_path(project_dir: &Path, explicit: Option<&Path>) -> Result<
     )
 }
 
-fn parse_input_files_value(val: Option<&Value>) -> BTreeSet<String> {
+fn parse_input_files_value_strict(
+    path: &Path,
+    task_path: &str,
+    key: &str,
+    val: &Value,
+) -> Result<BTreeSet<String>> {
     let mut set = BTreeSet::new();
-    let Some(val) = val else {
-        return set;
-    };
     match val {
         Value::Array(items) => {
-            for item in items {
+            for (idx, item) in items.iter().enumerate() {
                 match item {
                     Value::String(s) => {
                         set.insert(normalize_slash_path(s));
                     }
                     Value::Object(obj) => {
-                        if let Some(raw_path) = obj.get("path").and_then(|v| v.as_str()) {
-                            set.insert(normalize_slash_path(raw_path));
-                        }
+                        let Some(raw_path) = obj.get("path").and_then(|v| v.as_str()) else {
+                            bail!(
+                                "malformed object entry at index {} in '{}' for task '{}' in '{}': missing string 'path'",
+                                idx,
+                                key,
+                                task_path,
+                                path.display()
+                            );
+                        };
+                        set.insert(normalize_slash_path(raw_path));
                     }
-                    _ => {}
+                    _ => {
+                        bail!(
+                            "malformed element at index {} in '{}' for task '{}' in '{}': expected string or object with 'path'",
+                            idx,
+                            key,
+                            task_path,
+                            path.display()
+                        );
+                    }
                 }
             }
         }
@@ -217,12 +234,23 @@ fn parse_input_files_value(val: Option<&Value>) -> BTreeSet<String> {
                 set.insert(normalize_slash_path(k));
             }
         }
-        _ => {}
+        _ => {
+            bail!(
+                "malformed '{}' for task '{}' in '{}': expected array or object",
+                key,
+                task_path,
+                path.display()
+            );
+        }
     }
-    set
+    Ok(set)
 }
 
-fn parse_task_dependencies_value(obj: &serde_json::Map<String, Value>) -> Option<Vec<String>> {
+fn parse_task_dependencies_value_strict(
+    path: &Path,
+    task_path: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<Vec<String>>> {
     let mut seen_key = false;
     let mut deps = BTreeSet::new();
     for key in [
@@ -233,23 +261,51 @@ fn parse_task_dependencies_value(obj: &serde_json::Map<String, Value>) -> Option
         "dependencies",
         "predecessors",
     ] {
-        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
-            seen_key = true;
-            for item in arr {
-                let s = item
-                    .as_str()
-                    .or_else(|| item.get("taskPath").and_then(|v| v.as_str()))
-                    .or_else(|| item.get("path").and_then(|v| v.as_str()));
-                if let Some(raw) = s {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty() {
-                        deps.insert(trimmed.to_string());
-                    }
+        let Some(val) = obj.get(key) else {
+            continue;
+        };
+        let Some(arr) = val.as_array() else {
+            bail!(
+                "malformed '{}' for task '{}' in '{}': expected array",
+                key,
+                task_path,
+                path.display()
+            );
+        };
+        seen_key = true;
+        for (idx, item) in arr.iter().enumerate() {
+            let raw = match item {
+                Value::String(s) => s.as_str(),
+                Value::Object(dep_obj) => dep_obj
+                    .get("taskPath")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| dep_obj.get("path").and_then(|v| v.as_str()))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "malformed dependency object at index {} in '{}' for task '{}' in '{}': missing string 'taskPath' or 'path'",
+                            idx,
+                            key,
+                            task_path,
+                            path.display()
+                        )
+                    })?,
+                _ => {
+                    bail!(
+                        "malformed dependency element at index {} in '{}' for task '{}' in '{}': expected string or object",
+                        idx,
+                        key,
+                        task_path,
+                        path.display()
+                    );
                 }
+            };
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                deps.insert(trimmed.to_string());
             }
         }
     }
-    seen_key.then(|| deps.into_iter().collect())
+    Ok(seen_key.then(|| deps.into_iter().collect()))
 }
 
 fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, ParsedTaskFingerprint>> {
@@ -263,35 +319,76 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
         .with_context(|| format!("missing 'tasks' array in '{}'", path.display()))?;
 
     let mut by_task = BTreeMap::new();
-    for item in tasks_arr {
+    for (idx, item) in tasks_arr.iter().enumerate() {
         let Some(obj) = item.as_object() else {
-            continue;
+            bail!(
+                "malformed task entry at index {} in '{}': expected JSON object",
+                idx,
+                path.display()
+            );
         };
-        let Some(task_path) = obj
-            .get("taskPath")
-            .or_else(|| obj.get("task_path"))
-            .and_then(|v| v.as_str())
-        else {
-            continue;
+        let primary_tp = match obj.get("taskPath") {
+            Some(v) => Some(
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "malformed 'taskPath' at task index {} in '{}': expected non-empty string",
+                            idx,
+                            path.display()
+                        )
+                    })?,
+            ),
+            None => None,
         };
+        let snake_tp = match obj.get("task_path") {
+            Some(v) => Some(
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "malformed 'task_path' at task index {} in '{}': expected non-empty string",
+                            idx,
+                            path.display()
+                        )
+                    })?,
+            ),
+            None => None,
+        };
+        let task_path = primary_tp.or(snake_tp).ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing 'taskPath' at task index {} in '{}'",
+                idx,
+                path.display()
+            )
+        })?;
         let input_files = {
             let mut m = BTreeSet::new();
+            let mut took_primary_input_key = false;
             for key in ["inputFiles", "input_files", "inputs", "declaredInputs", "declared_inputs"] {
-                let parsed_in = parse_input_files_value(obj.get(key));
-                if !parsed_in.is_empty() {
-                    m.extend(parsed_in);
-                    break;
+                if let Some(val) = obj.get(key) {
+                    let parsed_in = parse_input_files_value_strict(path, task_path, key, val)?;
+                    if !took_primary_input_key && !parsed_in.is_empty() {
+                        m.extend(parsed_in);
+                        took_primary_input_key = true;
+                    }
                 }
             }
             for key in ["inputDirs", "input_dirs"] {
-                m.extend(parse_input_files_value(obj.get(key)));
+                if let Some(val) = obj.get(key) {
+                    m.extend(parse_input_files_value_strict(path, task_path, key, val)?);
+                }
             }
             m
         };
         let empty_input_dirs = {
             let mut m = BTreeSet::new();
             for key in ["emptyInputDirs", "empty_input_dirs"] {
-                m.extend(parse_input_files_value(obj.get(key)));
+                if let Some(val) = obj.get(key) {
+                    m.extend(parse_input_files_value_strict(path, task_path, key, val)?);
+                }
             }
             m
         };
@@ -310,10 +407,8 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
                 "output_paths",
             ] {
                 if let Some(val) = obj.get(key) {
-                    if val.is_array() || val.is_object() {
-                        seen_key = true;
-                        m.extend(parse_input_files_value(Some(val)));
-                    }
+                    seen_key = true;
+                    m.extend(parse_input_files_value_strict(path, task_path, key, val)?);
                 }
             }
             seen_key.then_some(m)
@@ -322,7 +417,7 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
             input_files,
             empty_input_dirs,
             output_files,
-            depends_on: parse_task_dependencies_value(obj),
+            depends_on: parse_task_dependencies_value_strict(path, task_path, obj)?,
         };
         by_task.insert(task_path.to_string(), parsed);
     }
@@ -382,6 +477,7 @@ struct ParsedManifestCandidate {
     path: PathBuf,
     mtime: Option<std::time::SystemTime>,
     has_dep_or_output_meta: bool,
+    has_explicit_dep_or_output_fields: bool,
     tasks: BTreeMap<String, ParsedTaskFingerprint>,
 }
 
@@ -424,11 +520,14 @@ fn load_declared_inputs_for_task(
             match parse_fingerprints_or_manifest(&cand_path) {
                 Ok(parsed) => {
                     let has_dep_or_output_meta = manifest_has_dep_or_output_metadata(&parsed);
+                    let has_explicit_dep_or_output_fields =
+                        manifest_has_explicit_dep_or_output_fields(&parsed);
                     parsed_candidates.push(ParsedManifestCandidate {
                         cand_order,
                         path: cand_path,
                         mtime,
                         has_dep_or_output_meta,
+                        has_explicit_dep_or_output_fields,
                         tasks: parsed,
                     });
                 }
@@ -451,6 +550,10 @@ fn load_declared_inputs_for_task(
                 b.mtime
                     .cmp(&a.mtime)
                     .then_with(|| b.has_dep_or_output_meta.cmp(&a.has_dep_or_output_meta))
+                    .then_with(|| {
+                        b.has_explicit_dep_or_output_fields
+                            .cmp(&a.has_explicit_dep_or_output_fields)
+                    })
                     .then_with(|| a.cand_order.cmp(&b.cand_order))
             });
 
@@ -481,14 +584,14 @@ fn load_declared_inputs_for_task(
                 }
             }
 
-            // AB-GBN-04: Merge genuinely absent (`None`) metadata from sibling manifests
-            // (iterated newest-first) without overwriting explicit empty vectors (`Some([])`)
-            // and without resurrecting unreferenced removed producers when primary has explicit metadata.
+            // AB-GBN-04 & AC-GBN-03: Merge genuinely absent (`None`) metadata from sibling manifests
+            // (iterated newest-first, including siblings whose explicit metadata fields are empty)
+            // resolving each absent field independently from the newest sibling that declares it.
             let primary_has_explicit_fields =
                 manifest_has_explicit_dep_or_output_fields(&primary_tasks);
 
             for sibling in &parsed_candidates {
-                if !sibling.has_dep_or_output_meta {
+                if !sibling.has_explicit_dep_or_output_fields {
                     continue;
                 }
                 for (sib_task, sib_fp) in &sibling.tasks {
@@ -552,14 +655,25 @@ fn load_declared_inputs_for_task(
 
             if !primary_has_explicit_fields {
                 for sibling in parsed_candidates {
-                    if !sibling.has_dep_or_output_meta {
+                    if !sibling.has_explicit_dep_or_output_fields {
                         continue;
                     }
                     for (sib_task, sib_fp) in sibling.tasks {
-                        if !primary_tasks.keys().any(|k| task_matches(k, &sib_task))
-                            && (sib_fp.output_files.as_ref().is_some_and(|s| !s.is_empty())
-                                || sib_fp.depends_on.as_ref().is_some_and(|d| !d.is_empty()))
+                        if let Some((_, existing_fp)) = primary_tasks
+                            .iter_mut()
+                            .find(|(k, _)| task_matches(k, &sib_task))
                         {
+                            if existing_fp.output_files.is_none() {
+                                if let Some(sib_out) = sib_fp.output_files {
+                                    existing_fp.output_files = Some(sib_out);
+                                }
+                            }
+                            if existing_fp.depends_on.is_none() {
+                                if let Some(sib_deps) = sib_fp.depends_on {
+                                    existing_fp.depends_on = Some(sib_deps);
+                                }
+                            }
+                        } else if sib_fp.output_files.is_some() || sib_fp.depends_on.is_some() {
                             primary_tasks.insert(sib_task, sib_fp);
                         }
                     }
@@ -590,11 +704,13 @@ fn load_declared_inputs_for_task(
 
     // Collect transitive declared dependencies of the target task so upstream tasks
     // without declared outputs (e.g. ad-hoc writers) are also excluded with `-x`.
+    // AC-GBN-04: Normalize all producer/dependency exclusions to absolute `:...` Gradle paths
+    // before deduplication and `-x` argument construction.
     let mut upstream_task_set = BTreeSet::new();
     let mut visited_deps = BTreeSet::new();
     let mut queue = std::collections::VecDeque::new();
     queue.push_back(matched_task_name.clone());
-    visited_deps.insert(matched_task_name.clone());
+    visited_deps.insert(normalize_absolute_gradle_task_path(matched_task_name));
     while let Some(curr) = queue.pop_front() {
         let Some(curr_fp) = tasks.get(&curr) else {
             continue;
@@ -604,12 +720,18 @@ fn load_declared_inputs_for_task(
                 continue;
             }
             if let Some((canonical_dep, _)) = tasks.iter().find(|(k, _)| task_matches(k, dep)) {
-                upstream_task_set.insert(canonical_dep.clone());
-                if visited_deps.insert(canonical_dep.clone()) {
-                    queue.push_back(canonical_dep.clone());
+                let norm_dep = normalize_absolute_gradle_task_path(canonical_dep);
+                if !norm_dep.is_empty() {
+                    upstream_task_set.insert(norm_dep.clone());
+                    if visited_deps.insert(norm_dep) {
+                        queue.push_back(canonical_dep.clone());
+                    }
                 }
             } else {
-                upstream_task_set.insert(dep.clone());
+                let norm_dep = normalize_absolute_gradle_task_path(dep);
+                if !norm_dep.is_empty() {
+                    upstream_task_set.insert(norm_dep);
+                }
             }
         }
     }
@@ -624,7 +746,10 @@ fn load_declared_inputs_for_task(
         }
         // Exclude every producer task in the manifest so it cannot run inside the sandbox and
         // recreate undeclared inputs, while continuing to stage ONLY declared/overlapping inputs.
-        upstream_task_set.insert(other_task_name.clone());
+        let norm_producer = normalize_absolute_gradle_task_path(other_task_name);
+        if !norm_producer.is_empty() {
+            upstream_task_set.insert(norm_producer);
+        }
         for out_raw in other_outputs {
             let out_norm =
                 normalize_manifest_path_for_overlap(project_dir, &canonical_project, out_raw);
@@ -1253,34 +1378,52 @@ fn populate_empty_input_dirs(
         if !fs::metadata(&src).is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        let (clean_rel, dst) =
-            verify_sandbox_destination_strictly_beneath(sandbox_dir, canonical_sandbox, &rel)?;
-        match fs::symlink_metadata(&dst) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    bail!(
-                        "staged empty directory '{}' must not be a symlink in sandbox '{}'",
-                        clean_rel.display(),
-                        sandbox_dir.display()
-                    );
+        let real_src = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+        let mut targets_to_stage = vec![rel.clone()];
+        if real_src != src {
+            if let Ok(target_rel) = real_src.strip_prefix(canonical_project) {
+                if !target_rel.as_os_str().is_empty() {
+                    if let Ok(clean_target_rel) = validate_sandbox_rel_path(target_rel) {
+                        if clean_target_rel != rel {
+                            targets_to_stage.push(clean_target_rel);
+                        }
+                    }
                 }
-                if meta.is_dir() {
-                    ensure_owner_writable(&dst)?;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir_all(&dst).with_context(|| {
-                    format!("failed to create staged empty dir '{}'", dst.display())
-                })?;
-                ensure_owner_writable(&dst)?;
-            }
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("failed to inspect staged empty dir '{}'", dst.display())
-                });
             }
         }
-        recorded.insert(normalize_slash_path(&clean_rel.to_string_lossy()));
+        for stage_rel in targets_to_stage {
+            let (clean_rel, dst) = verify_sandbox_destination_strictly_beneath(
+                sandbox_dir,
+                canonical_sandbox,
+                &stage_rel,
+            )?;
+            match fs::symlink_metadata(&dst) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        bail!(
+                            "staged empty directory '{}' must not be a symlink in sandbox '{}'",
+                            clean_rel.display(),
+                            sandbox_dir.display()
+                        );
+                    }
+                    if meta.is_dir() {
+                        ensure_owner_writable(&dst)?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir_all(&dst).with_context(|| {
+                        format!("failed to create staged empty dir '{}'", dst.display())
+                    })?;
+                    ensure_owner_writable(&dst)?;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to inspect staged empty dir '{}'", dst.display())
+                    });
+                }
+            }
+            recorded.insert(normalize_slash_path(&clean_rel.to_string_lossy()));
+        }
     }
     Ok(())
 }
@@ -2807,10 +2950,15 @@ fn append_common_verify_gradle_args(
     {
         args.push("--console=plain".to_string());
     }
+    let mut emitted_exclusions = BTreeSet::new();
     for upstream in upstream_tasks {
-        if !gradle_args_excludes_task(&sanitized_extra, upstream) {
+        let norm_upstream = normalize_absolute_gradle_task_path(upstream);
+        if !norm_upstream.is_empty()
+            && emitted_exclusions.insert(norm_upstream.clone())
+            && !gradle_args_excludes_task(&sanitized_extra, &norm_upstream)
+        {
             args.push("-x".to_string());
-            args.push(upstream.clone());
+            args.push(norm_upstream);
         }
     }
     args.extend(sanitized_extra);
@@ -10207,5 +10355,427 @@ mod tests {
             .windows(2)
             .any(|w| w == ["-x", ":removedProducer"]));
         assert!(!enriched_args.iter().any(|a| a == ":existingProducer"));
+    }
+
+    #[test]
+    fn ac_gbn_01_dir_inputs_stage_matched_files_and_empty_dirs_without_excluded_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("dir_inputs/.git")).unwrap();
+        fs::create_dir_all(root.join("dir_inputs/empty_sub")).unwrap();
+        fs::create_dir_all(root.join("dir_inputs/excluded_only_sub")).unwrap();
+        fs::create_dir_all(root.join("sym_empty_target")).unwrap();
+        fs::create_dir_all(root.join("build/reports/rewind")).unwrap();
+        fs::write(root.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(root.join("settings.gradle"), "rootProject.name = 'ac01'\n").unwrap();
+        fs::write(root.join("build.gradle"), "// ac01\n").unwrap();
+        fs::write(root.join("dir_inputs/keep.txt"), "keep\n").unwrap();
+        fs::write(root.join("dir_inputs/.gitignore"), "*.secret\n").unwrap();
+        fs::write(root.join("dir_inputs/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(root.join("dir_inputs/excluded_only_sub/.gitignore"), "*\n").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            root.join("sym_empty_target"),
+            root.join("dir_inputs/sym_empty"),
+        )
+        .unwrap();
+
+        let empty_dirs_json = if cfg!(unix) {
+            serde_json::json!([
+                "dir_inputs/empty_sub",
+                "dir_inputs/excluded_only_sub",
+                "dir_inputs/sym_empty"
+            ])
+        } else {
+            serde_json::json!(["dir_inputs/empty_sub", "dir_inputs/excluded_only_sub"])
+        };
+
+        let manifest = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":dirTask",
+                    "hasActions": true,
+                    "inputFiles": [{ "path": "dir_inputs/keep.txt" }],
+                    "inputDirs": [],
+                    "emptyInputDirs": empty_dirs_json,
+                    "outputFiles": [],
+                    "dependsOn": []
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":dirTask".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            assert!(inv.work_dir.join("dir_inputs/keep.txt").is_file());
+            assert!(inv.work_dir.join("dir_inputs/empty_sub").is_dir());
+            assert!(inv.work_dir.join("dir_inputs/excluded_only_sub").is_dir());
+            assert!(!inv.work_dir.join("dir_inputs/.gitignore").exists());
+            assert!(!inv.work_dir.join("dir_inputs/.git").exists());
+            assert!(!inv
+                .work_dir
+                .join("dir_inputs/excluded_only_sub/.gitignore")
+                .exists());
+            #[cfg(unix)]
+            {
+                let sym_dir = inv.work_dir.join("dir_inputs/sym_empty");
+                assert!(sym_dir.is_dir());
+                assert!(!fs::symlink_metadata(&sym_dir).unwrap().file_type().is_symlink());
+                assert!(inv.work_dir.join("sym_empty_target").is_dir());
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :dirTask\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report.passed);
+
+        let canonical_root = fs::canonicalize(root).unwrap();
+        let ctx = load_declared_inputs_for_task(root, ":dirTask", None).unwrap();
+        let staged = stage_verify_inputs_sandbox(&cfg, &canonical_root, &ctx).unwrap();
+        assert!(!staged
+            .allowlisted_real_paths
+            .contains(&canonical_root.join("dir_inputs")));
+        assert!(!staged
+            .allowlisted_real_paths
+            .contains(&canonical_root.join("dir_inputs/empty_sub")));
+        assert!(!staged
+            .allowlisted_real_paths
+            .contains(&canonical_root.join("dir_inputs/excluded_only_sub")));
+        assert!(!staged
+            .allowlisted_real_paths
+            .contains(&canonical_root.join("sym_empty_target")));
+        assert!(staged
+            .allowlisted_real_paths
+            .contains(&canonical_root.join("dir_inputs/keep.txt")));
+    }
+
+    #[test]
+    fn ac_gbn_02_malformed_task_entries_fail_closed_instead_of_silently_parsing_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_test_project(root);
+
+        let older_valid = root.join("build/reports/rewind/cache-fingerprints.json");
+        set_test_file_mtime_offset_secs(&older_valid, 60);
+
+        let newer_bad = root.join("build/reports/rewind/task-io-manifest.json");
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":processCustom".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        let malformed_payloads = [
+            serde_json::json!({ "tasks": [123] }),
+            serde_json::json!({ "tasks": [{ "inputFiles": ["src/main/resources/declared.txt"] }] }),
+            serde_json::json!({ "tasks": [{ "taskPath": 42, "inputFiles": ["src/main/resources/declared.txt"] }] }),
+            serde_json::json!({ "tasks": [{ "taskPath": "   ", "inputFiles": [] }] }),
+            serde_json::json!({ "tasks": [{ "taskPath": ":processCustom", "inputFiles": "not-an-array" }] }),
+            serde_json::json!({ "tasks": [{ "taskPath": ":processCustom", "inputFiles": [123] }] }),
+            serde_json::json!({ "tasks": [{ "taskPath": ":processCustom", "inputFiles": [{ "sha256": "abc" }] }] }),
+            serde_json::json!({ "tasks": [{ "taskPath": ":processCustom", "inputFiles": ["src/main/resources/declared.txt"], "declaredInputs": [false] }] }),
+            serde_json::json!({ "tasks": [{ "taskPath": ":processCustom", "inputDirs": "src/main" }] }),
+            serde_json::json!({ "tasks": [{ "taskPath": ":processCustom", "emptyInputDirs": [null] }] }),
+            serde_json::json!({ "tasks": [{ "taskPath": ":processCustom", "outputFiles": 123 }] }),
+            serde_json::json!({ "tasks": [{ "taskPath": ":processCustom", "dependsOn": ":dep" }] }),
+            serde_json::json!({ "tasks": [{ "taskPath": ":processCustom", "dependsOn": [{}] }] }),
+        ];
+
+        for bad_json in &malformed_payloads {
+            fs::write(&newer_bad, serde_json::to_string_pretty(bad_json).unwrap()).unwrap();
+            set_test_file_mtime_offset_secs(&newer_bad, 10);
+
+            let err = verify_task_inputs_with_runner(&cfg, |_| unreachable!())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("refusing fallback to") && err.contains("task-io-manifest.json"),
+                "Malformed newer manifest must fail closed instead of falling back for payload {bad_json}: {err}"
+            );
+        }
+
+        // Even when no fallback manifest exists, direct parsing must return the malformed entry error.
+        fs::remove_file(&older_valid).unwrap();
+        let err_single = verify_task_inputs_with_runner(&cfg, |_| unreachable!())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_single.contains("malformed") || err_single.contains("missing 'taskPath'"),
+            "Malformed sole manifest must fail with structural error: {err_single}"
+        );
+    }
+
+    #[test]
+    fn ac_gbn_03_sibling_manifests_with_empty_metadata_block_older_fields_per_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("build/removed")).unwrap();
+        fs::create_dir_all(root.join("build/stale")).unwrap();
+        fs::create_dir_all(root.join("build/reports/rewind")).unwrap();
+        fs::create_dir_all(root.join(".rewind")).unwrap();
+        fs::write(root.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(root.join("settings.gradle"), "rootProject.name = 'ac03'\n").unwrap();
+        fs::write(root.join("build.gradle"), "// ac03\n").unwrap();
+        fs::write(root.join("src/in.txt"), "in\n").unwrap();
+        fs::write(root.join("build/removed/out.txt"), "removed-out\n").unwrap();
+        fs::write(root.join("build/stale/out.txt"), "stale-out\n").unwrap();
+
+        // 1. Oldest manifest carries removed producer outputs and stale consumer dependency/outputs.
+        let older_fp_path = root.join("build/reports/rewind/cache-fingerprints.json");
+        let older_fp = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":removedProducer",
+                    "inputFiles": [],
+                    "outputFiles": ["build/removed/out.txt"],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":staleProducer",
+                    "inputFiles": [],
+                    "outputFiles": ["build/stale/out.txt"],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":consumer",
+                    "inputFiles": [{ "path": "src/in.txt" }],
+                    "outputFiles": ["build/stale/consumer.txt"],
+                    "dependsOn": [":oldDep"]
+                }
+            ]
+        });
+        fs::write(&older_fp_path, serde_json::to_string_pretty(&older_fp).unwrap()).unwrap();
+        set_test_file_mtime_offset_secs(&older_fp_path, 120);
+
+        // 2. Intermediate sibling has ONLY empty explicit metadata arrays (has_dep_or_output_meta == false,
+        //    has_explicit_dep_or_output_fields == true):
+        //    - `:removedProducer` explicitly cleared both `declaredOutputs: []` and `dependsOn: []`.
+        //    - `:consumer` explicitly cleared `declaredOutputs: []` while omitting `dependsOn` (`None`).
+        let middle_path = root.join(".rewind/task-io-manifest.json");
+        let middle_manifest = serde_json::json!({
+            "tasks": [
+                {
+                    "taskPath": ":removedProducer",
+                    "declaredInputs": [],
+                    "declaredOutputs": [],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":consumer",
+                    "declaredInputs": ["src/stale.txt"],
+                    "declaredOutputs": []
+                }
+            ]
+        });
+        fs::write(&middle_path, serde_json::to_string_pretty(&middle_manifest).unwrap()).unwrap();
+        set_test_file_mtime_offset_secs(&middle_path, 60);
+
+        // 3. Newest primary has NO explicit outputFiles or dependsOn fields (`!primary_has_explicit_fields`).
+        let newest_path = root.join("build/reports/rewind/task-io-manifest.json");
+        let newest_manifest = serde_json::json!({
+            "tasks": [
+                {
+                    "taskPath": ":consumer",
+                    "declaredInputs": ["src/in.txt"]
+                }
+            ]
+        });
+        fs::write(&newest_path, serde_json::to_string_pretty(&newest_manifest).unwrap()).unwrap();
+        set_test_file_mtime_offset_secs(&newest_path, 10);
+
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":consumer".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        let mut seen_args = Vec::new();
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            seen_args = inv.args.clone();
+            assert!(!inv.work_dir.join("build/removed/out.txt").exists());
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :consumer\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report.passed);
+        // Absent `dependsOn` on `:consumer` resolves independently from `older_fp`, while
+        // `:removedProducer`'s explicit empty `declaredOutputs: []` in `middle_manifest` blocks
+        // resurrection of `:removedProducer` from `older_fp`.
+        assert!(seen_args.windows(2).any(|w| w == ["-x", ":oldDep"]), "{seen_args:?}");
+        assert!(seen_args.windows(2).any(|w| w == ["-x", ":staleProducer"]), "{seen_args:?}");
+        assert!(
+            !seen_args.iter().any(|a| a == ":removedProducer"),
+            "Intermediate empty-field sibling must block older removed producer: {seen_args:?}"
+        );
+
+        // Now verify when middle explicitly sets `dependsOn: []` on `:consumer` AND clears
+        // `:staleProducer`, ALL collections are empty (`has_dep_or_output_meta == false`), yet
+        // middle still blocks `:oldDep`, `:removedProducer`, and `:staleProducer` from `older_fp`.
+        let middle_all_empty = serde_json::json!({
+            "tasks": [
+                {
+                    "taskPath": ":removedProducer",
+                    "declaredInputs": [],
+                    "declaredOutputs": [],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":staleProducer",
+                    "declaredInputs": [],
+                    "declaredOutputs": [],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":consumer",
+                    "declaredInputs": ["src/stale.txt"],
+                    "declaredOutputs": [],
+                    "dependsOn": []
+                }
+            ]
+        });
+        fs::write(&middle_path, serde_json::to_string_pretty(&middle_all_empty).unwrap()).unwrap();
+        set_test_file_mtime_offset_secs(&middle_path, 60);
+
+        let mut cleared_args = Vec::new();
+        let cleared_report = verify_task_inputs_with_runner(&cfg, |inv| {
+            cleared_args = inv.args.clone();
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :consumer\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(cleared_report.passed);
+        assert!(
+            !cleared_args
+                .iter()
+                .any(|a| a == ":oldDep" || a == ":removedProducer" || a == ":staleProducer"),
+            "Intermediate all-empty sibling must override older non-empty fields: {cleared_args:?}"
+        );
+    }
+
+    #[test]
+    fn ac_gbn_04_normalizes_all_manifest_producer_and_dep_exclusions_to_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("build/gen")).unwrap();
+        fs::create_dir_all(root.join("build/reports/rewind")).unwrap();
+        fs::write(root.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(root.join("settings.gradle"), "rootProject.name = 'ac04'\n").unwrap();
+        fs::write(root.join("build.gradle"), "// ac04\n").unwrap();
+        fs::write(root.join("src/in.txt"), "in\n").unwrap();
+        fs::write(root.join("build/gen/a.txt"), "a\n").unwrap();
+        fs::write(root.join("build/gen/b.txt"), "b\n").unwrap();
+
+        let manifest = serde_json::json!({
+            "tasks": [
+                {
+                    "taskPath": "prodA",
+                    "declaredInputs": [],
+                    "declaredOutputs": ["build/gen/a.txt"]
+                },
+                {
+                    "taskPath": "sub:prodB",
+                    "declaredInputs": [],
+                    "declaredOutputs": ["build/gen/b.txt"]
+                },
+                {
+                    "taskPath": "prep",
+                    "declaredInputs": [],
+                    "dependsOn": ["deepPrep", "nested:deep"]
+                },
+                {
+                    "taskPath": "consumer",
+                    "declaredInputs": ["src/in.txt"],
+                    "dependsOn": ["prep", ":prep", "sub:prep"]
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/task-io-manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: "consumer".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        let mut seen_args = Vec::new();
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            seen_args = inv.args.clone();
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :consumer\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report.passed);
+
+        let excluded: Vec<&str> = seen_args
+            .windows(2)
+            .filter_map(|w| (w[0] == "-x").then_some(w[1].as_str()))
+            .collect();
+        assert_eq!(
+            excluded,
+            vec![
+                ":deepPrep",
+                ":nested:deep",
+                ":prep",
+                ":prodA",
+                ":sub:prep",
+                ":sub:prodB",
+            ],
+            "All exclusions must be normalized to absolute `:...` Gradle paths and deduplicated: {seen_args:?}"
+        );
+
+        // Defense in depth: `append_common_verify_gradle_args` normalizes and deduplicates raw exclusions.
+        let mut raw_args = Vec::new();
+        append_common_verify_gradle_args(
+            &mut raw_args,
+            &[
+                "prodA".to_string(),
+                ":prodA".to_string(),
+                "sub:prodB".to_string(),
+                ":sub:prodB".to_string(),
+            ],
+            &["-x".to_string(), "prodA".to_string()],
+        );
+        let dedup_excluded: Vec<&str> = raw_args
+            .windows(2)
+            .filter_map(|w| (w[0] == "-x").then_some(w[1].as_str()))
+            .collect();
+        assert_eq!(dedup_excluded, vec![":sub:prodB", "prodA"]);
     }
 }

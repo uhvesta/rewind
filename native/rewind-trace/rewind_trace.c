@@ -1807,7 +1807,7 @@ static bool rewind_resolve_realpath(const char *effective,
                 memcpy(buf, rp, len + 1u);
                 ok = true;
             }
-        } else if (has_parent) {
+        } else if (has_parent || !follow_last) {
             size_t elen = strlen(effective);
             while (elen > 1u && effective[elen - 1u] == '/') {
                 elen--;
@@ -1875,14 +1875,7 @@ static bool rewind_resolve_realpath(const char *effective,
                     memcpy(leaf_buf, slash + 1, llen);
                     leaf_buf[llen] = '\0';
                     if (realpath(parent_buf, rp) != NULL && rp[0] == '/') {
-                        bool exists = false;
-                        struct stat st;
-                        if (lstat(effective, &st) == 0) {
-                            exists = true;
-                        }
-                        if (exists || has_parent) {
-                            ok = rewind_join_dir_path_internal(rp, leaf_buf, buf, buf_cap, false);
-                        }
+                        ok = rewind_join_dir_path_internal(rp, leaf_buf, buf, buf_cap, false);
                     }
                 }
             }

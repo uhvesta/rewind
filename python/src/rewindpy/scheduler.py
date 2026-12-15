@@ -1114,6 +1114,18 @@ class _CondWaitTicket:
 
 
 @dataclass(slots=True)
+class _NativeCfWaitTicket:
+    tid: int
+    fut_id: int
+    done_ev: Any
+    active: bool = True
+    blocked: bool = False
+    notified: bool = False
+    fallback_external: bool = False
+    wakeup_vc: list[int] | None = None
+
+
+@dataclass(slots=True)
 class ConditionState:
     res_id: str
     waiters: deque[_CondWaitTicket] = field(default_factory=deque)
@@ -1957,6 +1969,7 @@ class RewindScheduler:
         self._asyncio_waitable_seqs: dict[int, int] = {}
         self._next_asyncio_waitable_seq: int = 0
         self._cf_future_nums: dict[int, int] = {}
+        self._native_cf_waiters: dict[int, list[_NativeCfWaitTicket]] = {}
         self._actor_vcs: dict[tuple[int, int], dict[tuple[int, int], int]] = {}
         self._actor_locks: dict[tuple[int, int], list[str]] = {}
         self._actor_lock_release_epoch: dict[tuple[int, int], int] = {}
@@ -7192,42 +7205,376 @@ class RewindScheduler:
                 ):
                     self._get_or_alloc_cf_future_num_locked(fut)
 
+    def _abort_non_replayable_collection_locked(
+        self,
+        *,
+        op: str,
+        res: str,
+        detail: str,
+        message: str,
+        loc: str = "",
+    ) -> None:
+        self.replayable = False
+        self.had_unmanaged = True
+        self._in_turbo_prefix = False
+        if not self._abort_requested:
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = self._turbo_eff_loc_locked(loc, caller.loc if caller is not None else "")
+            self._emit_event_locked(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=tid_name,
+                kind="UNMANAGED",
+                op=op,
+                loc=eff_loc,
+                res=res,
+                detail=detail,
+            )
+            self.result_status = "unmanaged_error"
+            self.failure_info = FailureInfo(
+                kind="unmanaged_error",
+                message=message,
+                step=self.current_step,
+                thread=tid_name,
+                location=self._parse_loc_info(eff_loc),
+            )
+            self._abort_requested = True
+            self._active_tid = None
+            for t in self._threads.values():
+                t.cond.notify_all()
+        raise RewindAbortError()
+
     def report_non_replayable_cf_futures(self, *, count: int, op: str, loc: str = "") -> None:
         """Reject an ambiguous unordered collection of multiple unregistered futures as non-replayable."""
         with self._sched_lock:
-            self.replayable = False
-            self.had_unmanaged = True
-            self._in_turbo_prefix = False
-            if not self._abort_requested:
-                caller = self.get_managed_thread()
-                tid_name = caller.name if caller is not None else "T0"
-                eff_loc = self._turbo_eff_loc_locked(loc, caller.loc if caller is not None else "")
-                self._emit_event_locked(
+            self._abort_non_replayable_collection_locked(
+                op=op,
+                res="futures",
+                detail=f"unregistered={count}",
+                message=(
+                    f"Non-replayable unordered collection of {count} unregistered "
+                    f"concurrent.futures.Future objects in {op}"
+                ),
+                loc=loc,
+            )
+
+    def report_non_replayable_awaitables(self, *, count: int, op: str, loc: str = "") -> None:
+        """Reject an ambiguous unordered collection of tying awaitables as non-replayable."""
+        with self._sched_lock:
+            self._abort_non_replayable_collection_locked(
+                op=op,
+                res="awaitables",
+                detail=f"ambiguous={count}",
+                message=(
+                    f"Non-replayable ambiguous unordered collection of {count} "
+                    f"indistinguishable awaitables in {op}"
+                ),
+                loc=loc,
+            )
+
+    def _has_other_os_threads_locked(self, *, include_baseline: bool = True) -> bool:
+        cur_ident = _orig.orig_get_ident()
+        for t in _orig.orig_enumerate():
+            t_ident = t.ident
+            if t_ident is None or not t.is_alive():
+                continue
+            if (
+                t_ident == cur_ident
+                or t_ident == self.watchdog_ident
+                or t_ident in _INTERNAL_OS_IDENTS
+                or getattr(t, "_is_rewind_internal", False)
+            ):
+                continue
+            os_mt = self._os_to_managed.get(t_ident)
+            if os_mt is not None and os_mt.state != "finished":
+                continue
+            if not include_baseline and t_ident in self._baseline_os_idents:
+                continue
+            return True
+        return False
+
+    def has_sleeping_threads(self) -> bool:
+        """Return True if any managed thread is currently sleeping in virtual time."""
+        with self._sched_lock:
+            return any(t.state == "sleeping" for t in self._threads.values())
+
+    def _wait_external_cf_future(
+        self,
+        fut: Any,
+        done_ev: Any,
+        real_endtime: float | None,
+        *,
+        loc: str = "",
+    ) -> bool:
+        delay = 0.001
+        self.enter_external_wait()
+        try:
+            while not done_ev.is_set() and not fut.done():
+                if real_endtime is not None:
+                    rem = real_endtime - _orig.orig_monotonic()
+                    if rem <= 0:
+                        return bool(done_ev.is_set() or fut.done())
+                    slice_s = min(delay, rem, 0.02)
+                else:
+                    slice_s = min(delay, 0.02)
+                self.touch_external_wait()
+                if self._abort_requested:
+                    raise RewindAbortError()
+                if self._in_prefix:
+                    if self.has_other_runnable_threads() and self.is_next_prefix_selector_yield():
+                        self.selector_yield(loc=loc, step_ns=0)
+                    else:
+                        done_ev.wait(slice_s)
+                elif self.has_other_runnable_threads():
+                    self.selector_yield(loc=loc, step_ns=0)
+                elif self.has_sleeping_threads():
+                    self.selector_yield(loc=loc, step_ns=1_000_000)
+                else:
+                    done_ev.wait(slice_s)
+                delay = min(delay * 2, 0.02)
+            return True
+        finally:
+            self.exit_external_wait()
+
+    def wait_native_cf_future(
+        self,
+        fut: Any,
+        timeout: float | None = None,
+        loc: str = "",
+    ) -> bool:
+        """Wait cooperatively on a concurrent.futures.Future backed by native threading.Condition."""
+        if self._should_bypass_sync():
+            return bool(fut.done())
+        if timeout is not None and timeout <= 0:
+            return bool(fut.done())
+        done_ev = _orig.orig_Event()
+        real_endtime = (
+            _orig.orig_monotonic() + timeout
+            if (timeout is not None and math.isfinite(timeout))
+            else None
+        )
+
+        def _on_done(_f: Any) -> None:
+            done_ev.set()
+            s = get_active_scheduler()
+            if s is self and not self._should_bypass_sync() and self.get_managed_thread() is not None:
+                self.notify_native_cf_future(fut)
+
+        _on_done._rewind_internal_cf_waiter = True  # type: ignore[attr-defined]
+        add_cb = getattr(fut, "add_done_callback", None)
+        if callable(add_cb):
+            add_cb(_on_done)
+        cond = getattr(fut, "_condition", None)
+        ticket: _NativeCfWaitTicket | None = None
+        fut_id = id(fut)
+        try:
+            if done_ev.is_set() or fut.done():
+                return True
+            with self._sched_lock:
+                caller = self._require_caller_locked()
+                if done_ev.is_set() or fut.done():
+                    return True
+                eff_loc = self._turbo_eff_loc_locked(loc, caller.loc)
+                if (
+                    timeout is not None
+                    and timeout > 0
+                    and self._should_timeout_chaos_locked(
+                        caller, op="cf.wait", res="cf.future", loc=eff_loc
+                    )
+                ):
+                    self._schedule_decision_locked(
+                        caller=caller,
+                        decision_kind=DECISION_YIELD,
+                        op="chaos.timeout",
+                        loc=eff_loc,
+                        res="cf.future",
+                    )
+                    return bool(done_ev.is_set() or fut.done())
+                use_external_only = (
+                    (self.live_thread_count <= 1 and self._has_other_os_threads_locked(include_baseline=True))
+                    or self._has_other_os_threads_locked(include_baseline=False)
+                )
+                if not use_external_only:
+                    deadline_ns = self._deadline_ns(timeout)
+                    ticket = _NativeCfWaitTicket(tid=caller.tid, fut_id=fut_id, done_ev=done_ev)
+                    self._native_cf_waiters.setdefault(fut_id, []).append(ticket)
+                    caller.state = "blocked"
+                    caller.blocked_res = "cf.future"
+                    caller.deadline_ns = deadline_ns
+                    caller.timed_out = False
+                    ticket.blocked = True
+                    eff_loc = self._emit_event_locked(
+                        step=self.current_step,
+                        t=self.virtual_time_ns,
+                        tid=caller.name,
+                        kind="SYNC_BLOCK",
+                        op="cf.wait",
+                        loc=eff_loc,
+                        res="cf.future",
+                        detail="",
+                    )
+                    self._schedule_decision_locked(
+                        caller=caller,
+                        decision_kind=DECISION_YIELD,
+                        op="cf.wait",
+                        loc=eff_loc,
+                        res="cf.future",
+                    )
+                    if ticket.fallback_external:
+                        use_external_only = True
+                    elif caller.timed_out:
+                        caller.timed_out = False
+                        return bool(done_ev.is_set() or fut.done())
+                    else:
+                        if (
+                            (self.detect_races or self.detect_check_then_act)
+                            and not self._in_turbo_prefix
+                            and ticket.wakeup_vc
+                        ):
+                            self._merge_vc(caller.vc, ticket.wakeup_vc)
+                        return bool(done_ev.is_set() or fut.done())
+            if use_external_only:
+                return self._wait_external_cf_future(fut, done_ev, real_endtime, loc=loc)
+            return bool(done_ev.is_set() or fut.done())
+        finally:
+            if ticket is not None:
+                with self._sched_lock:
+                    ticket.active = False
+                    ticket.blocked = False
+                    waiters = self._native_cf_waiters.get(fut_id)
+                    if waiters is not None:
+                        kept = [t for t in waiters if t is not ticket and t.active]
+                        if kept:
+                            self._native_cf_waiters[fut_id] = kept
+                        else:
+                            self._native_cf_waiters.pop(fut_id, None)
+            if callable(add_cb) and cond is not None:
+                try:
+                    with cond:
+                        cbs = getattr(fut, "_done_callbacks", None)
+                        if isinstance(cbs, list):
+                            try:
+                                cbs.remove(_on_done)
+                            except ValueError:
+                                pass
+                except Exception:
+                    pass
+
+    def _poll_native_cf_waiters_locked(
+        self, runnable: list[ManagedThread]
+    ) -> list[ManagedThread]:
+        if not self._native_cf_waiters:
+            return runnable
+        allow_external_fallback = not runnable and (
+            (
+                self.live_thread_count <= 1
+                and self._has_other_os_threads_locked(include_baseline=True)
+            )
+            or self._has_other_os_threads_locked(include_baseline=False)
+        )
+        woken_cf = False
+        for fid, tickets in list(self._native_cf_waiters.items()):
+            kept_tickets: list[_NativeCfWaitTicket] = []
+            for ticket in tickets:
+                if not ticket.active:
+                    continue
+                w = self._threads.get(ticket.tid)
+                if w is None or w.state == "finished":
+                    ticket.active = False
+                    continue
+                if (
+                    ticket.blocked
+                    and w.state == "blocked"
+                    and w.blocked_res == "cf.future"
+                    and (ticket.done_ev.is_set() or allow_external_fallback)
+                ):
+                    ticket.active = False
+                    if ticket.done_ev.is_set():
+                        ticket.notified = True
+                    else:
+                        ticket.fallback_external = True
+                    w.state = "runnable"
+                    w.blocked_res = ""
+                    w.deadline_ns = None
+                    woken_cf = True
+                else:
+                    kept_tickets.append(ticket)
+            if kept_tickets:
+                self._native_cf_waiters[fid] = kept_tickets
+            else:
+                self._native_cf_waiters.pop(fid, None)
+        if woken_cf:
+            return [t for t in self._threads_ordered if t.state == "runnable"]
+        return runnable
+
+    def notify_native_cf_future(self, fut: Any, loc: str = "") -> None:
+        """Wake managed threads waiting cooperatively on a native-condition Future."""
+        if self._should_bypass_sync():
+            return
+        did_yield = False
+        fut_id = id(fut)
+        with self._sched_lock:
+            waiters = self._native_cf_waiters.get(fut_id)
+            if not waiters:
+                return
+            caller = self.get_managed_thread()
+            if caller is None or caller.state == "finished" or self._abort_requested or self._finished:
+                return
+            woke: list[str] = []
+            woken_tids: list[int] = []
+            snap_vc: list[int] | None = None
+            track_vc = (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix
+            if track_vc:
+                snap_vc = list(caller.vc)
+                self._vc_inc(caller.vc, caller.tid)
+            remaining: list[_NativeCfWaitTicket] = []
+            for ticket in waiters:
+                if not ticket.active:
+                    continue
+                w = self._threads.get(ticket.tid)
+                if w is None or w.state == "finished":
+                    ticket.active = False
+                    continue
+                if ticket.blocked and w.state == "blocked" and w.blocked_res == "cf.future":
+                    ticket.active = False
+                    ticket.notified = True
+                    if snap_vc is not None:
+                        ticket.wakeup_vc = list(snap_vc)
+                    w.state = "runnable"
+                    w.blocked_res = ""
+                    w.deadline_ns = None
+                    woke.append(w.name)
+                    woken_tids.append(ticket.tid)
+                else:
+                    remaining.append(ticket)
+            if remaining:
+                self._native_cf_waiters[fut_id] = remaining
+            else:
+                self._native_cf_waiters.pop(fut_id, None)
+            if woke:
+                eff_loc = self._turbo_eff_loc_locked(loc, caller.loc)
+                eff_loc = self._emit_event_locked(
                     step=self.current_step,
                     t=self.virtual_time_ns,
-                    tid=tid_name,
-                    kind="UNMANAGED",
-                    op=op,
+                    tid=caller.name,
+                    kind="SYNC_RELEASE",
+                    op="cf.notify",
                     loc=eff_loc,
-                    res="futures",
-                    detail=f"unregistered={count}",
+                    res="cf.future",
+                    detail=f"woke={','.join(woke)}",
                 )
-                self.result_status = "unmanaged_error"
-                self.failure_info = FailureInfo(
-                    kind="unmanaged_error",
-                    message=(
-                        f"Non-replayable unordered collection of {count} unregistered "
-                        f"concurrent.futures.Future objects in {op}"
-                    ),
-                    step=self.current_step,
-                    thread=tid_name,
-                    location=self._parse_loc_info(eff_loc),
+                self._record_wakeup_locked(woken_tids)
+                did_yield = True
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_UNBLOCK,
+                    op="cf.notify",
+                    loc=eff_loc,
+                    res="cf.future",
                 )
-                self._abort_requested = True
-                self._active_tid = None
-                for t in self._threads.values():
-                    t.cond.notify_all()
-            raise RewindAbortError()
+        if did_yield:
+            self.maybe_run_gc_chaos(loc=loc)
 
     def _get_cf_future_label_locked(self, fut: Any) -> str:
         return f"cfut:{self._get_or_alloc_cf_future_num_locked(fut)}"
@@ -10766,6 +11113,8 @@ class RewindScheduler:
                     self._record_timing_margin_threads_locked(*woken_sleep, *woken_timed)
                 if woken_sleep or woken_timed:
                     runnable = [t for t in self._threads_ordered if t.state == "runnable"]
+
+            runnable = self._poll_native_cf_waiters_locked(runnable)
 
             if not runnable:
                 timed = [

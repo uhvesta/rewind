@@ -28,6 +28,7 @@ STAGED_REWIND_TMP=""
 STAGED_REWINDJVM_TMP=""
 STAGED_REWINDPY_TMP=""
 CARGO_JSON_TMP=""
+JAR_RESOLVE_DIR=""
 JAR_RESOLVE_INIT=""
 JAR_OUTPUTS_FILE=""
 EMBED_VERIFY_DIR=""
@@ -178,6 +179,9 @@ cleanup() {
   fi
   if [[ -n "$JAR_RESOLVE_INIT" && -f "$JAR_RESOLVE_INIT" ]]; then
     rm -f "$JAR_RESOLVE_INIT"
+  fi
+  if [[ -n "$JAR_RESOLVE_DIR" && ! -L "$JAR_RESOLVE_DIR" && -d "$JAR_RESOLVE_DIR" ]]; then
+    rm -rf "$JAR_RESOLVE_DIR"
   fi
   if [[ -n "$JAR_OUTPUTS_FILE" && -f "$JAR_OUTPUTS_FILE" ]]; then
     rm -f "$JAR_OUTPUTS_FILE"
@@ -477,7 +481,8 @@ if command -v java >/dev/null 2>&1 && command -v javac >/dev/null 2>&1 \
   INSTALL_TMP_BASE="${TMPDIR:-/tmp}"
   INSTALL_TMP_BASE="${INSTALL_TMP_BASE%/}"
   [[ -z "$INSTALL_TMP_BASE" ]] && INSTALL_TMP_BASE="/tmp"
-  JAR_RESOLVE_INIT="$(mktemp "$INSTALL_TMP_BASE/rewind-jar-resolve.XXXXXX.gradle")"
+  JAR_RESOLVE_DIR="$(mktemp -d "$INSTALL_TMP_BASE/rewind-jar-resolve.XXXXXX")"
+  JAR_RESOLVE_INIT="$JAR_RESOLVE_DIR/resolve.gradle"
   JAR_OUTPUTS_FILE="$(mktemp "$INSTALL_TMP_BASE/rewind-jar-outputs.XXXXXX")"
   cat > "$JAR_RESOLVE_INIT" <<'EOF'
 gradle.projectsEvaluated {
@@ -514,6 +519,10 @@ EOF
     esac
   done < "$JAR_OUTPUTS_FILE"
   rm -f "$JAR_RESOLVE_INIT" "$JAR_OUTPUTS_FILE"
+  if [[ -n "$JAR_RESOLVE_DIR" && ! -L "$JAR_RESOLVE_DIR" && -d "$JAR_RESOLVE_DIR" ]]; then
+    rm -rf "$JAR_RESOLVE_DIR"
+  fi
+  JAR_RESOLVE_DIR=""
   JAR_RESOLVE_INIT=""
   JAR_OUTPUTS_FILE=""
   for jar in "$AGENT_JAR" "$GRADLE_PLUGIN_JAR" "$DIAGNOSE_PLUGIN_JAR"; do

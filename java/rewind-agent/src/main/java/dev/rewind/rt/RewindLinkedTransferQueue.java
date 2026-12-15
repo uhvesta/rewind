@@ -9,6 +9,7 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Spliterator;
 import java.util.Spliterators;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedTransferQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
@@ -18,7 +19,7 @@ import java.util.function.Predicate;
 /**
  * Cooperative LinkedTransferQueue subclass backed by RewindReentrantLock and Conditions.
  */
-public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> {
+public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> implements ElementHb.PerNodeClockQueue {
     private static final class Entry<E> {
         final E value;
         final boolean transfer;
@@ -435,6 +436,54 @@ public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> {
                 }
             }
             return count;
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    @Override
+    public void purgeCancelledFutures() {
+        lock.lock();
+        boolean removedTransfer = false;
+        try {
+            Iterator<Entry<E>> it = items.iterator();
+            while (it.hasNext()) {
+                Entry<E> entry = it.next();
+                if (entry.cancelled || entry.taken) {
+                    it.remove();
+                    continue;
+                }
+                if (entry.value instanceof Future<?> && ((Future<?>) entry.value).isCancelled()) {
+                    it.remove();
+                    entry.taken = true;
+                    if (entry.transfer) {
+                        removedTransfer = true;
+                    }
+                }
+            }
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                if (removedTransfer) {
+                    cond.signalAll();
+                }
+                lock.unlock();
+            }
+        }
+    }
+
+    @Override
+    public Object[] snapshotItemsWithoutHb() {
+        lock.lock();
+        try {
+            ArrayList<Object> out = new ArrayList<Object>(items.size());
+            for (Entry<E> entry : items) {
+                if (!entry.cancelled && !entry.taken) {
+                    out.add(entry.value);
+                }
+            }
+            return out.toArray();
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();

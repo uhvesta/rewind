@@ -96,14 +96,19 @@ impl VictimBisectOutcome {
     }
 
     /// Returns `Some(true)` if per-test attribution confirms `victim` failed,
-    /// `Some(false)` if per-test attribution confirms `victim` did not fail,
-    /// or `None` when no per-test attribution was supplied.
+    /// `Some(false)` if explicit `victim_failed` confirms `victim` did not fail,
+    /// or `None` when `victim` has no recorded outcome (even when `failed_tests`
+    /// records failures for other tests).
     pub fn victim_reproduced_failure(&self, victim: &str) -> Option<bool> {
         if let Some(vf) = self.victim_failed {
             return Some(vf);
         }
-        if !self.failed_tests.is_empty() {
-            return Some(self.failed_tests.iter().any(|t| test_id_matches(t, victim)));
+        if self
+            .failed_tests
+            .iter()
+            .any(|t| test_id_matches(t, victim) || crate::repro::test_id_matches_victim(t, victim))
+        {
+            return Some(true);
         }
         None
     }
@@ -668,8 +673,14 @@ where
                             explicit_victim,
                             &prefix,
                         );
+                    let bystander_attribution_only =
+                        victim_attr.is_none() && !out.failed_tests.is_empty();
                     if brittle_failure.is_some() {
-                        if !out.is_valid_pass() && victim_attr != Some(false) && !bystander_only {
+                        if !out.is_valid_pass()
+                            && victim_attr != Some(false)
+                            && !bystander_only
+                            && !bystander_attribution_only
+                        {
                             let failure = brittle_failure.take().unwrap();
                             return Ok(eval.build_report(
                                 "standalone_failure",
@@ -693,7 +704,9 @@ where
                             false,
                             brittle_confirmed,
                         )
-                    } else if out.is_valid_pass() || victim_attr == Some(false) || bystander_only
+                    } else if out.is_valid_pass()
+                        || victim_attr == Some(false)
+                        || (bystander_only && out.failed_tests.is_empty())
                     {
                         return Ok(eval.build_report(
                             "all_passed",
@@ -1894,5 +1907,139 @@ mod tests {
             Some(OrderDependencyKind::Brittle)
         );
         assert_eq!(brittle_report.state_setters, vec!["T_setter".to_string()]);
+    }
+
+    #[test]
+    fn ac_rust_01_unknown_victim_attribution_preserves_none_and_guards_brittle_found_pair() {
+        // 1. VictimBisectOutcome::victim_reproduced_failure preserves None when victim_failed is None
+        //    and another test failed without a recorded outcome for victim.
+        let unrecorded_victim = VictimBisectOutcome {
+            outcome: outcome(false, &["T_bystander".into(), "T_victim".into()]),
+            victim_failed: None,
+            failed_tests: vec!["T_bystander".to_string()],
+        };
+        assert_eq!(unrecorded_victim.victim_reproduced_failure("T_victim"), None);
+
+        let recorded_victim_fail = VictimBisectOutcome {
+            outcome: outcome(false, &["T_bystander".into(), "T_victim".into()]),
+            victim_failed: None,
+            failed_tests: vec!["T_bystander".to_string(), "T_victim".to_string()],
+        };
+        assert_eq!(
+            recorded_victim_fail.victim_reproduced_failure("T_victim"),
+            Some(true)
+        );
+
+        // 2. Brittle victim where bystander fails and aborts before victim runs (`victim_failed: None`,
+        //    `failed_tests: ["T_bystander"]`) must return `inconclusive`, never `found_pair` or `standalone_failure`.
+        let masked_brittle_order: Vec<String> = ["T_bystander", "T_victim"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let masked_brittle_report = bisect_test_order_with_victim_outcomes(
+            &masked_brittle_order,
+            &BisectConfig {
+                victim: Some("T_victim".to_string()),
+                ..Default::default()
+            },
+            |seq| {
+                if seq.iter().any(|t| t == "T_bystander") {
+                    return Ok(VictimBisectOutcome {
+                        outcome: BisectOutcome {
+                            passed: false,
+                            outcome_class: Some(OutcomeClass::TargetFailure),
+                            run_id: Some(format!("run_{}", seq.join("_"))),
+                            failure_message: Some("AssertionError: generic failure".to_string()),
+                        },
+                        victim_failed: None,
+                        failed_tests: vec!["T_bystander".to_string()],
+                    });
+                }
+                Ok(VictimBisectOutcome {
+                    outcome: outcome(false, seq),
+                    victim_failed: Some(true),
+                    failed_tests: vec!["T_victim".to_string()],
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(masked_brittle_report.status, "inconclusive");
+        assert_eq!(masked_brittle_report.dependency_kind, None);
+        assert!(masked_brittle_report.state_setters.is_empty());
+
+        // 3. Brittle victim with bystander aborting prefix [T_bystander, T_setter, T_victim]:
+        //    must reject T_bystander (unknown victim outcome) and find T_setter (`found_pair`) where victim passes.
+        let setter_order: Vec<String> = ["T_bystander", "T_setter", "T_victim"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let setter_report = bisect_test_order_with_victim_outcomes(
+            &setter_order,
+            &BisectConfig {
+                victim: Some("T_victim".to_string()),
+                ..Default::default()
+            },
+            |seq| {
+                if seq.iter().any(|t| t == "T_bystander") {
+                    return Ok(VictimBisectOutcome {
+                        outcome: outcome(false, seq),
+                        victim_failed: None,
+                        failed_tests: vec!["T_bystander".to_string()],
+                    });
+                }
+                let setter_pos = seq.iter().position(|t| t == "T_setter");
+                let victim_pos = seq.iter().position(|t| t == "T_victim");
+                let victim_failed =
+                    matches!(victim_pos, Some(v) if !matches!(setter_pos, Some(s) if s < v));
+                Ok(VictimBisectOutcome {
+                    outcome: outcome(!victim_failed, seq),
+                    victim_failed: Some(victim_failed),
+                    failed_tests: if victim_failed {
+                        vec!["T_victim".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(setter_report.status, "found_pair");
+        assert_eq!(
+            setter_report.dependency_kind,
+            Some(OrderDependencyKind::Brittle)
+        );
+        assert_eq!(setter_report.state_setters, vec!["T_setter".to_string()]);
+
+        // 4. Pollution mode with bystander aborting before victim (`victim_failed: None`,
+        //    `failed_tests: ["T_bystander"]`) must not falsely claim `all_passed`.
+        let masked_poll_report = bisect_test_order_with_victim_outcomes(
+            &masked_brittle_order,
+            &BisectConfig {
+                victim: Some("T_victim".to_string()),
+                ..Default::default()
+            },
+            |seq| {
+                if seq.iter().any(|t| t == "T_bystander") {
+                    return Ok(VictimBisectOutcome {
+                        outcome: BisectOutcome {
+                            passed: false,
+                            outcome_class: Some(OutcomeClass::TargetFailure),
+                            run_id: Some(format!("run_{}", seq.join("_"))),
+                            failure_message: Some("FAILED T_bystander".to_string()),
+                        },
+                        victim_failed: None,
+                        failed_tests: vec!["T_bystander".to_string()],
+                    });
+                }
+                Ok(VictimBisectOutcome {
+                    outcome: outcome(true, seq),
+                    victim_failed: Some(false),
+                    failed_tests: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(masked_poll_report.status, "inconclusive");
+        assert_eq!(masked_poll_report.polluter, None);
     }
 }

@@ -2994,6 +2994,10 @@ fn to_posix_path(path: &Path) -> String {
     }
 }
 
+fn is_rewind_internal_dir_name(name: &str) -> bool {
+    matches!(name, ".rewind" | ".rewind-rt" | ".rewind-gradle-home")
+}
+
 fn should_visit_for_class_dir_discovery(project_dir: &Path, entry: &DirEntry) -> bool {
     if entry.depth() == 0 {
         return true;
@@ -3007,7 +3011,9 @@ fn should_visit_for_class_dir_discovery(project_dir: &Path, entry: &DirEntry) ->
         return false;
     }
     let name = entry.file_name().to_string_lossy();
-    if matches!(name.as_ref(), ".git" | ".gradle" | "src") || name.starts_with(".rewind") {
+    if matches!(name.as_ref(), ".git" | ".gradle" | "src")
+        || is_rewind_internal_dir_name(name.as_ref())
+    {
         return false;
     }
     // Do not recurse into package subdirectories inside an already-matched output dir.
@@ -3040,21 +3046,84 @@ fn is_compiled_class_dir_rel(rel: &Path) -> bool {
     gradle_match || maven_match
 }
 
-/// Discover compiled class output directories (`build/classes/{java,kotlin,scala}/*`,
-/// `target/classes`, `target/test-classes`) relative to `project_dir` in deterministic sorted order.
-pub fn discover_compiled_class_dirs(project_dir: &Path) -> Vec<PathBuf> {
-    if !project_dir.is_dir() {
-        return Vec::new();
+fn join_rel_parts(base: &Path, parts: &[String]) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for part in parts {
+        out.push(part);
     }
-    let mut found = BTreeSet::new();
-    let walker = WalkDir::new(project_dir)
+    out
+}
+
+fn verify_contained_dir_for_discovery(
+    root: &Path,
+    canon_root: &Path,
+    rel_parts: &[String],
+) -> std::result::Result<Option<PathBuf>, String> {
+    let mut cur = root.to_path_buf();
+    let mut active = BTreeSet::new();
+    active.insert(canon_root.to_path_buf());
+    for part in rel_parts {
+        cur.push(part);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(format!("failed to inspect '{}': {err}", cur.display())),
+        };
+        let canon = if meta.file_type().is_symlink() || meta.is_dir() {
+            fs::canonicalize(&cur)
+                .map_err(|err| format!("failed to resolve '{}': {err}", cur.display()))?
+        } else {
+            return Err(format!("project directory '{}' is not a directory", cur.display()));
+        };
+        if !canon.starts_with(canon_root) {
+            return Err(format!(
+                "project directory '{}' resolves to '{}' outside build root '{}'",
+                cur.display(),
+                canon.display(),
+                root.display()
+            ));
+        }
+        let target_meta = fs::metadata(&canon)
+            .map_err(|err| format!("failed to inspect '{}': {err}", cur.display()))?;
+        if !target_meta.is_dir() {
+            return Err(format!("project directory '{}' is not a directory", cur.display()));
+        }
+        if meta.file_type().is_symlink() && !active.insert(canon) {
+            return Err(format!(
+                "symlink cycle detected at project directory '{}'",
+                cur.display()
+            ));
+        }
+    }
+    Ok(Some(cur))
+}
+
+fn walk_dir_for_class_dirs(
+    root: &Path,
+    scan_anchor: &Path,
+    found: &mut BTreeSet<PathBuf>,
+    errors: &mut Vec<(Vec<String>, String)>,
+) {
+    let walker = WalkDir::new(scan_anchor)
         .into_iter()
-        .filter_entry(|e| should_visit_for_class_dir_discovery(project_dir, e));
-    for entry in walker.flatten() {
+        .filter_entry(|e| should_visit_for_class_dir_discovery(scan_anchor, e));
+    for item in walker {
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(err) => {
+                let err_parts = err
+                    .path()
+                    .and_then(|p| p.strip_prefix(root).ok())
+                    .and_then(path_to_normal_parts)
+                    .unwrap_or_default();
+                errors.push((err_parts, format!("failed to scan class directories: {err}")));
+                continue;
+            }
+        };
         if entry.depth() == 0 {
             continue;
         }
-        if let Ok(rel) = entry.path().strip_prefix(project_dir) {
+        if let Ok(rel) = entry.path().strip_prefix(root) {
             if is_compiled_class_dir_rel(rel)
                 && (entry.file_type().is_dir() || entry.file_type().is_symlink())
             {
@@ -3062,7 +3131,164 @@ pub fn discover_compiled_class_dirs(project_dir: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    found.into_iter().collect()
+}
+
+fn discover_direct_resolved_project_class_dirs(
+    root: &Path,
+    canon_root: &Path,
+    dir_parts: &[String],
+    found: &mut BTreeSet<PathBuf>,
+    errors: &mut Vec<(Vec<String>, String)>,
+) {
+    let proj_abs = match verify_contained_dir_for_discovery(root, canon_root, dir_parts) {
+        Ok(Some(path)) => path,
+        Ok(None) => return,
+        Err(msg) => {
+            errors.push((dir_parts.to_vec(), msg));
+            return;
+        }
+    };
+
+    // Walk the resolved projectDir directly before generic `src`/`.rewind` pruning on `root`,
+    // while keeping `src`/`.git`/`.gradle`/verifier `.rewind` pruning relative to `proj_abs`.
+    if !dir_parts.is_empty() {
+        walk_dir_for_class_dirs(root, &proj_abs, found, errors);
+    }
+
+    // Also inspect Gradle `build/classes/<lang>/<source_set>` and Maven `target/{classes,test-classes}`
+    // directly so symlinked `build/` or `classes/` containers inside a resolved projectDir are
+    // discovered or reported if escaping/unreadable.
+    let mut build_parts = dir_parts.to_vec();
+    build_parts.push("build".to_string());
+    if let Ok(Some(_)) = verify_contained_dir_for_discovery(root, canon_root, &build_parts) {
+        let mut classes_parts = build_parts;
+        classes_parts.push("classes".to_string());
+        match verify_contained_dir_for_discovery(root, canon_root, &classes_parts) {
+            Ok(Some(_)) => {
+                for lang in ["java", "kotlin", "scala"] {
+                    let mut lang_parts = classes_parts.clone();
+                    lang_parts.push(lang.to_string());
+                    match verify_contained_dir_for_discovery(root, canon_root, &lang_parts) {
+                        Ok(Some(lang_dir)) => match fs::read_dir(&lang_dir) {
+                            Ok(rd) => {
+                                for item in rd {
+                                    match item {
+                                        Ok(entry) => {
+                                            let ok_type = entry
+                                                .file_type()
+                                                .map(|ft| ft.is_dir() || ft.is_symlink())
+                                                .unwrap_or(false);
+                                            if ok_type {
+                                                if let Ok(rel) = entry.path().strip_prefix(root) {
+                                                    if is_compiled_class_dir_rel(rel) {
+                                                        found.insert(rel.to_path_buf());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(err) => errors.push((
+                                            lang_parts.clone(),
+                                            format!(
+                                                "failed to read '{}': {err}",
+                                                lang_dir.display()
+                                            ),
+                                        )),
+                                    }
+                                }
+                            }
+                            Err(err) => errors.push((
+                                lang_parts,
+                                format!("failed to read '{}': {err}", lang_dir.display()),
+                            )),
+                        },
+                        Ok(None) => {}
+                        Err(msg) => errors.push((lang_parts, msg)),
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(msg) => errors.push((classes_parts, msg)),
+        }
+    } else if let Err(msg) = verify_contained_dir_for_discovery(root, canon_root, &build_parts) {
+        errors.push((build_parts, msg));
+    }
+
+    let mut target_parts = dir_parts.to_vec();
+    target_parts.push("target".to_string());
+    match verify_contained_dir_for_discovery(root, canon_root, &target_parts) {
+        Ok(Some(target_dir)) => {
+            for sub in ["classes", "test-classes"] {
+                let cand = target_dir.join(sub);
+                match fs::symlink_metadata(&cand) {
+                    Ok(meta) if meta.is_dir() || meta.file_type().is_symlink() => {
+                        if let Ok(rel) = cand.strip_prefix(root) {
+                            if is_compiled_class_dir_rel(rel) {
+                                found.insert(rel.to_path_buf());
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => errors.push((
+                        target_parts.clone(),
+                        format!("failed to inspect '{}': {err}", cand.display()),
+                    )),
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(msg) => errors.push((target_parts, msg)),
+    }
+}
+
+fn discover_compiled_class_dirs_with_layout(
+    project_dir: &Path,
+    layout: Option<&GradleProjectLayout>,
+) -> (Vec<PathBuf>, Vec<(Vec<String>, String)>) {
+    if !project_dir.is_dir() {
+        return (Vec::new(), Vec::new());
+    }
+    let parsed_layout;
+    let resolved_layout = match layout {
+        Some(l) => l,
+        None => {
+            parsed_layout = parse_gradle_settings_layout(project_dir);
+            &parsed_layout
+        }
+    };
+    let canon_root =
+        fs::canonicalize(project_dir).unwrap_or_else(|_| lexical_absolute(project_dir));
+
+    let mut found = BTreeSet::new();
+    let mut errors = Vec::new();
+    let mut inspected_proj_dirs = BTreeSet::new();
+    for dir_parts in resolved_layout
+        .project_to_dir
+        .values()
+        .chain(resolved_layout.nested_project_to_dir.values())
+    {
+        if inspected_proj_dirs.insert(dir_parts.clone()) {
+            discover_direct_resolved_project_class_dirs(
+                project_dir,
+                &canon_root,
+                dir_parts,
+                &mut found,
+                &mut errors,
+            );
+        }
+    }
+
+    // Generic walk from `project_dir` discovers convention layouts without `settings.gradle`,
+    // while pruning generic `src`/`.git`/`.gradle`/verifier `.rewind` directories.
+    walk_dir_for_class_dirs(project_dir, project_dir, &mut found, &mut errors);
+
+    (found.into_iter().collect(), errors)
+}
+
+/// Discover compiled class output directories (`build/classes/{java,kotlin,scala}/*`,
+/// `target/classes`, `target/test-classes`) relative to `project_dir` in deterministic sorted order.
+pub fn discover_compiled_class_dirs(project_dir: &Path) -> Vec<PathBuf> {
+    discover_compiled_class_dirs_with_layout(project_dir, None).0
 }
 
 fn lowercase_first_ascii(s: &str) -> String {
@@ -3088,6 +3314,8 @@ struct GradleProjectLayout {
     /// mapped to their Gradle task path prefixes (e.g. `["buildSrc"]`).
     nested_dir_to_project: BTreeMap<Vec<String>, Vec<String>>,
     nested_project_to_dir: BTreeMap<Vec<String>, Vec<String>>,
+    /// Known projects whose `projectDir` could not be resolved inside the workspace root.
+    unresolvable_projects: BTreeMap<Vec<String>, String>,
     from_runtime: bool,
     has_settings_file: bool,
 }
@@ -3096,6 +3324,8 @@ struct GradleProjectLayout {
 struct EffectiveClassDirs {
     dirs: Vec<PathBuf>,
     unattributed_inc_dirs: Vec<PathBuf>,
+    uninspectable_target_projects: Vec<String>,
+    discovery_errors: Vec<String>,
 }
 
 fn escape_groovy_single_quoted(s: &str) -> String {
@@ -3204,9 +3434,28 @@ fn parse_runtime_project_dirs_files(
             let norm_dir =
                 fs::canonicalize(abs_dir).unwrap_or_else(|_| lexical_absolute(abs_dir));
             let Ok(rel) = norm_dir.strip_prefix(&canon_root) else {
+                if !nested {
+                    layout.unresolvable_projects.insert(
+                        proj_parts,
+                        format!(
+                            "resolved projectDir '{}' lies outside workspace root '{}'",
+                            norm_dir.display(),
+                            canon_root.display()
+                        ),
+                    );
+                }
                 continue;
             };
             let Some(dir_parts) = path_to_normal_parts(rel) else {
+                if !nested {
+                    layout.unresolvable_projects.insert(
+                        proj_parts,
+                        format!(
+                            "resolved projectDir '{}' could not be normalized within workspace root",
+                            norm_dir.display()
+                        ),
+                    );
+                }
                 continue;
             };
             if nested {
@@ -3686,10 +3935,10 @@ fn parse_gradle_settings_layout(project_root: &Path) -> GradleProjectLayout {
                     i = end_pos;
                     continue;
                 }
-            } else if let Some(kw_len) = if stripped[i..].starts_with("findProject") {
-                Some("findProject".len())
+            } else if let Some((kw, kw_len)) = if stripped[i..].starts_with("findProject") {
+                Some(("findProject", "findProject".len()))
             } else if stripped[i..].starts_with("project") {
-                Some("project".len())
+                Some(("project", "project".len()))
             } else {
                 None
             } {
@@ -3720,7 +3969,19 @@ fn parse_gradle_settings_layout(project_root: &Path) -> GradleProjectLayout {
                                             let (rhs, end_pos) =
                                                 extract_groovy_rhs_expr(&stripped, eq_pos + 1);
                                             if let Some(dir_parts) = parse_gradle_dir_expr(rhs) {
+                                                layout.unresolvable_projects.remove(&proj_parts);
                                                 layout.project_to_dir.insert(proj_parts, dir_parts);
+                                            } else if kw == "project"
+                                                || layout.project_to_dir.contains_key(&proj_parts)
+                                            {
+                                                layout.project_to_dir.remove(&proj_parts);
+                                                layout.unresolvable_projects.insert(
+                                                    proj_parts,
+                                                    format!(
+                                                        "projectDir expression `{}` could not be resolved inside workspace root",
+                                                        rhs.trim()
+                                                    ),
+                                                );
                                             }
                                             i = end_pos;
                                             continue;
@@ -3736,8 +3997,24 @@ fn parse_gradle_settings_layout(project_root: &Path) -> GradleProjectLayout {
                                                     parse_gradle_dir_expr(arg_inner)
                                                 {
                                                     layout
+                                                        .unresolvable_projects
+                                                        .remove(&proj_parts);
+                                                    layout
                                                         .project_to_dir
                                                         .insert(proj_parts, dir_parts);
+                                                } else if kw == "project"
+                                                    || layout
+                                                        .project_to_dir
+                                                        .contains_key(&proj_parts)
+                                                {
+                                                    layout.project_to_dir.remove(&proj_parts);
+                                                    layout.unresolvable_projects.insert(
+                                                        proj_parts,
+                                                        format!(
+                                                            "setProjectDir expression `{}` could not be resolved inside workspace root",
+                                                            arg_inner.trim()
+                                                        ),
+                                                    );
                                                 }
                                                 i = end_pos;
                                                 continue;
@@ -3902,6 +4179,9 @@ fn resolve_target_project_is_known(
         return true;
     }
     let tp_vec: Vec<String> = tp.iter().map(|s| (*s).to_string()).collect();
+    if layout.unresolvable_projects.contains_key(&tp_vec) {
+        return false;
+    }
     if layout.from_runtime || layout.has_settings_file {
         if layout.project_to_dir.contains_key(&tp_vec)
             || layout.nested_project_to_dir.contains_key(&tp_vec)
@@ -3919,6 +4199,63 @@ fn resolve_target_project_is_known(
         })
 }
 
+fn format_gradle_project_path(parts: &[String]) -> String {
+    if parts.is_empty() {
+        ":".to_string()
+    } else {
+        format!(":{}", parts.join(":"))
+    }
+}
+
+fn is_direct_compiler_task_name(task_name: &str) -> bool {
+    if let Some(rest) = task_name.strip_prefix("compile") {
+        ["Java", "Kotlin", "Scala"]
+            .iter()
+            .any(|suffix| rest.ends_with(suffix))
+    } else {
+        false
+    }
+}
+
+fn is_class_producing_or_lifecycle_task_name(task_name: &str) -> bool {
+    is_direct_compiler_task_name(task_name)
+        || task_name == "classes"
+        || task_name
+            .strip_suffix("Classes")
+            .is_some_and(|prefix| !prefix.is_empty())
+        || matches!(
+            task_name,
+            "jar" | "assemble" | "bootJar" | "shadowJar" | "test" | "check" | "build"
+        )
+}
+
+fn resolve_dir_parts_for_project(
+    tp_vec: &[String],
+    layout: &GradleProjectLayout,
+    inc_root: &Path,
+    clean_root: &Path,
+) -> Option<Vec<String>> {
+    if tp_vec.is_empty() {
+        return Some(Vec::new());
+    }
+    if layout.unresolvable_projects.contains_key(tp_vec) {
+        return None;
+    }
+    if let Some(dir_parts) = layout.project_to_dir.get(tp_vec) {
+        return Some(dir_parts.clone());
+    }
+    if let Some(dir_parts) = layout.nested_project_to_dir.get(tp_vec) {
+        return Some(dir_parts.clone());
+    }
+    if (!layout.from_runtime && !layout.has_settings_file
+        || (!layout.from_runtime && tp_vec == ["buildSrc"]))
+        && has_gradle_build_script(inc_root, clean_root, tp_vec)
+    {
+        return Some(tp_vec.to_vec());
+    }
+    None
+}
+
 fn has_unqualified_matcher_for(task_matchers: &[String], lang: &str, source_set: &str) -> bool {
     task_matchers.iter().any(|t| {
         matches!(parse_task_project_and_name(t), Some((None, _)))
@@ -3931,8 +4268,9 @@ fn has_unqualified_matcher_for(task_matchers: &[String], lang: &str, source_set:
 /// (e.g., when all sources in a targeted source set were deleted so clean ran `NO-SOURCE`).
 ///
 /// Maps Gradle project paths to actual filesystem `projectDir`s (from runtime `settingsEvaluated`
-/// metadata or `settings.gradle[.kts]`). Incremental-only directories that cannot be safely
-/// attributed to a known project are surfaced in `unattributed_inc_dirs` so verification returns
+/// metadata or `settings.gradle[.kts]`), inspecting resolved project directories before generic
+/// `src` / `.rewind` pruning. Incremental-only directories that cannot be safely attributed and
+/// known target projects whose outputs could not be inspected are surfaced so verification returns
 /// `Inconclusive` rather than falsely claiming clean.
 fn discover_effective_class_dirs_for_tasks(
     inc_root: &Path,
@@ -3941,20 +4279,6 @@ fn discover_effective_class_dirs_for_tasks(
     clean_out: &GradleInvocationOutput,
     runtime_layout: Option<&GradleProjectLayout>,
 ) -> EffectiveClassDirs {
-    let clean_dirs: BTreeSet<PathBuf> = discover_compiled_class_dirs(clean_root)
-        .into_iter()
-        .collect();
-    let mut selected = clean_dirs.clone();
-    let clean_task_paths: Vec<String> =
-        parse_gradle_task_outcomes(&clean_out.stdout, &clean_out.stderr)
-            .into_keys()
-            .collect();
-    let task_matchers: &[String] = if clean_task_paths.is_empty() {
-        requested_tasks
-    } else {
-        &clean_task_paths
-    };
-
     let parsed_layout;
     let layout: &GradleProjectLayout = match runtime_layout {
         Some(rt) => rt,
@@ -3969,6 +4293,18 @@ fn discover_effective_class_dirs_for_tasks(
         }
     };
 
+    let (clean_discovered, clean_discovery_errors) =
+        discover_compiled_class_dirs_with_layout(clean_root, Some(layout));
+    let clean_dirs: BTreeSet<PathBuf> = clean_discovered.into_iter().collect();
+    let mut selected = clean_dirs.clone();
+    let clean_outcomes = parse_gradle_task_outcomes(&clean_out.stdout, &clean_out.stderr);
+    let clean_task_paths: Vec<String> = clean_outcomes.keys().cloned().collect();
+    let task_matchers: &[String] = if clean_task_paths.is_empty() {
+        requested_tasks
+    } else {
+        &clean_task_paths
+    };
+
     let has_unmapped_target_project = task_matchers.iter().any(|t| {
         matches!(
             parse_task_project_and_name(t),
@@ -3977,8 +4313,10 @@ fn discover_effective_class_dirs_for_tasks(
         )
     });
 
+    let (inc_discovered, inc_discovery_errors) =
+        discover_compiled_class_dirs_with_layout(inc_root, Some(layout));
     let mut unattributed_inc_dirs = Vec::new();
-    for inc_dir in discover_compiled_class_dirs(inc_root) {
+    for inc_dir in inc_discovered {
         if selected.contains(&inc_dir) {
             continue;
         }
@@ -4028,9 +4366,140 @@ fn discover_effective_class_dirs_for_tasks(
         }
     }
 
+    let mut target_proj_has_inspected_dir = BTreeSet::new();
+    let mut target_proj_has_inspected_classes = BTreeSet::new();
+    for d in &selected {
+        let Some((dir_parts, _, _)) = parse_gradle_class_dir_components(d) else {
+            continue;
+        };
+        let proj_opt = if dir_parts.is_empty() {
+            Some(Vec::new())
+        } else if let Some(proj) = layout.dir_to_project.get(&dir_parts) {
+            Some(proj.clone())
+        } else if let Some(nested_proj) = layout.nested_dir_to_project.get(&dir_parts) {
+            Some(nested_proj.clone())
+        } else if has_gradle_build_script(inc_root, clean_root, &dir_parts) {
+            Some(dir_parts.clone())
+        } else {
+            None
+        };
+        if let Some(proj) = proj_opt {
+            target_proj_has_inspected_dir.insert(proj.clone());
+            if dir_contains_class_files(clean_root, d) || dir_contains_class_files(inc_root, d) {
+                target_proj_has_inspected_classes.insert(proj);
+            }
+        }
+    }
+
+    let mut target_compile_executed: BTreeMap<Vec<String>, bool> = BTreeMap::new();
+    let mut target_compile_no_source_only: BTreeMap<Vec<String>, bool> = BTreeMap::new();
+    let mut target_lifecycle_executed: BTreeSet<Vec<String>> = BTreeSet::new();
+    for (task_path, outcome) in &clean_outcomes {
+        let Some((Some(tp_slice), task_name)) = parse_task_project_and_name(task_path) else {
+            continue;
+        };
+        if !is_class_producing_or_lifecycle_task_name(task_name) {
+            continue;
+        }
+        let tp: Vec<String> = tp_slice.iter().map(|s| (*s).to_string()).collect();
+        let skipped = matches!(outcome.as_str(), "NO-SOURCE" | "SKIPPED");
+        if is_direct_compiler_task_name(task_name) {
+            if skipped {
+                target_compile_no_source_only.entry(tp).or_insert(true);
+            } else {
+                target_compile_no_source_only.insert(tp.clone(), false);
+                target_compile_executed.insert(tp, true);
+            }
+        } else if !skipped {
+            target_lifecycle_executed.insert(tp);
+        }
+    }
+
+    let mut targeted_projects: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut explicitly_requested_unskipped: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut has_unqualified_compile_task = false;
+    for t in requested_tasks.iter().chain(clean_task_paths.iter()) {
+        match parse_task_project_and_name(t) {
+            Some((Some(tp_slice), task_name)) => {
+                if is_class_producing_or_lifecycle_task_name(task_name) {
+                    let tp: Vec<String> = tp_slice.iter().map(|s| (*s).to_string()).collect();
+                    targeted_projects.insert(tp.clone());
+                    if clean_outcomes.is_empty() {
+                        explicitly_requested_unskipped.insert(tp);
+                    }
+                }
+            }
+            Some((None, task_name)) if is_class_producing_or_lifecycle_task_name(task_name) => {
+                has_unqualified_compile_task = true;
+            }
+            _ => {}
+        }
+    }
+    if has_unqualified_compile_task {
+        for proj in layout.unresolvable_projects.keys() {
+            targeted_projects.insert(proj.clone());
+        }
+        for proj in layout.project_to_dir.keys() {
+            if clean_outcomes.is_empty() {
+                targeted_projects.insert(proj.clone());
+            }
+        }
+    }
+
+    let mut uninspectable_set = BTreeSet::new();
+    let mut discovery_errors_set = BTreeSet::new();
+    for tp in &targeted_projects {
+        let tp_slices: Vec<&str> = tp.iter().map(String::as_str).collect();
+        if layout.unresolvable_projects.contains_key(tp)
+            || !resolve_target_project_is_known(&tp_slices, layout, inc_root, clean_root, &clean_dirs)
+        {
+            uninspectable_set.insert(format_gradle_project_path(tp));
+            continue;
+        }
+        let dir_parts_opt = resolve_dir_parts_for_project(tp, layout, inc_root, clean_root);
+        if let Some(ref dir_parts) = dir_parts_opt {
+            for (err_parts, msg) in clean_discovery_errors
+                .iter()
+                .chain(inc_discovery_errors.iter())
+            {
+                if err_parts.starts_with(dir_parts.as_slice()) {
+                    discovery_errors_set.insert(msg.clone());
+                    uninspectable_set.insert(format_gradle_project_path(tp));
+                }
+            }
+        }
+        let direct_executed = target_compile_executed.get(tp).copied().unwrap_or(false);
+        let lifecycle_only_unskipped = target_lifecycle_executed.contains(tp)
+            && !target_compile_no_source_only.get(tp).copied().unwrap_or(false);
+        let requested_quiet = explicitly_requested_unskipped.contains(tp);
+
+        if direct_executed {
+            if !target_proj_has_inspected_classes.contains(tp) {
+                uninspectable_set.insert(format_gradle_project_path(tp));
+            }
+        } else if (lifecycle_only_unskipped || requested_quiet)
+            && !target_proj_has_inspected_dir.contains(tp)
+        {
+            uninspectable_set.insert(format_gradle_project_path(tp));
+        }
+    }
+
+    for (err_parts, msg) in clean_discovery_errors
+        .iter()
+        .chain(inc_discovery_errors.iter())
+    {
+        if selected.iter().any(|d| {
+            path_to_normal_parts(d).is_some_and(|p| p.starts_with(err_parts.as_slice()))
+        }) {
+            discovery_errors_set.insert(msg.clone());
+        }
+    }
+
     EffectiveClassDirs {
         dirs: selected.into_iter().collect(),
         unattributed_inc_dirs,
+        uninspectable_target_projects: uninspectable_set.into_iter().collect(),
+        discovery_errors: discovery_errors_set.into_iter().collect(),
     }
 }
 
@@ -4252,7 +4721,9 @@ fn walk_class_dir(
         let file_name = entry.file_name();
         if ctx.dir_posix == "." && rel_inside.as_os_str().is_empty() {
             let name = file_name.to_string_lossy();
-            if matches!(name.as_ref(), ".git" | ".gradle") || name.starts_with(".rewind") {
+            if matches!(name.as_ref(), ".git" | ".gradle")
+                || is_rewind_internal_dir_name(name.as_ref())
+            {
                 continue;
             }
         }
@@ -4900,7 +5371,9 @@ fn clear_explicit_class_dirs_in_clean_guard(
                     return true;
                 }
                 let name = e.file_name().to_string_lossy();
-                !(e.file_type().is_dir() && (matches!(name.as_ref(), ".git" | ".gradle") || name.starts_with(".rewind")))
+                !(e.file_type().is_dir()
+                    && (matches!(name.as_ref(), ".git" | ".gradle")
+                        || is_rewind_internal_dir_name(name.as_ref())))
             });
             for entry in walker.flatten() {
                 if entry.file_type().is_file()
@@ -5096,12 +5569,12 @@ where
         // Also exclude `<projectDir>/build` for subprojects declared in `settings.gradle[.kts]`
         // even if they rely on root `subprojects { ... }` without a local `build.gradle[.kts]`.
         let pre_layout = parse_gradle_settings_layout(&cfg.project_dir);
-        for dir_parts in pre_layout.project_to_dir.values() {
-            let mut build_dir = PathBuf::new();
-            for part in dir_parts {
-                build_dir.push(part);
-            }
-            build_dir.push("build");
+        for dir_parts in pre_layout
+            .project_to_dir
+            .values()
+            .chain(pre_layout.nested_project_to_dir.values())
+        {
+            let build_dir = join_rel_parts(Path::new(""), dir_parts).join("build");
             if !clean_skip_dirs.contains(&build_dir) {
                 clean_skip_dirs.push(build_dir);
             }
@@ -5164,10 +5637,14 @@ where
         EffectiveClassDirs {
             dirs: unique.into_iter().collect(),
             unattributed_inc_dirs: Vec::new(),
+            uninspectable_target_projects: Vec::new(),
+            discovery_errors: Vec::new(),
         }
     };
     let effective_dirs = effective.dirs;
     let unattributed_inc_dirs = effective.unattributed_inc_dirs;
+    let uninspectable_target_projects = effective.uninspectable_target_projects;
+    let discovery_errors = effective.discovery_errors;
 
     let class_dirs_inspected: Vec<String> = effective_dirs
         .iter()
@@ -5214,7 +5691,7 @@ where
         });
     }
 
-    let cmp = if effective_dirs.is_empty() {
+    let mut cmp = if effective_dirs.is_empty() {
         IcComparisonSummary::default()
     } else {
         compare_compiled_trees_impl(
@@ -5225,6 +5702,9 @@ where
             cfg.max_findings,
         )?
     };
+    if !discovery_errors.is_empty() {
+        cmp.scan_errors.extend(discovery_errors);
+    }
 
     let compared_pairs = cmp.exact_raw_matches + cmp.cp_reordered_identical_count;
     let real_divergences = cmp.total_findings - cmp.class_parse_errors;
@@ -5265,6 +5745,14 @@ where
                 names.join(", ")
             ),
         )
+    } else if !uninspectable_target_projects.is_empty() {
+        (
+            IcVerdict::Inconclusive,
+            format!(
+                "targeted Gradle project(s) [{}] could not be inspected for compiled class outputs; pass `--class-dir` explicitly",
+                uninspectable_target_projects.join(", ")
+            ),
+        )
     } else if compared_pairs == 0 {
         (
             IcVerdict::Inconclusive,
@@ -5285,7 +5773,9 @@ where
     for f in &cmp.findings {
         rem_set.insert(f.remediation.clone());
     }
-    if verdict == IcVerdict::Inconclusive && !unattributed_inc_dirs.is_empty() {
+    if verdict == IcVerdict::Inconclusive
+        && (!unattributed_inc_dirs.is_empty() || !uninspectable_target_projects.is_empty())
+    {
         rem_set.insert(
             "Pass explicit `--class-dir` paths for subprojects with custom `projectDir` / `buildDir` layouts and re-run `rewind build verify ic`."
                 .to_string(),
@@ -9617,6 +10107,282 @@ mod tests {
                 .project_to_dir
                 .get(&vec!["modules".to_string(), "café-lib".to_string()]),
             Some(&vec!["custom".to_string(), "café".to_string()])
+        );
+    }
+
+    #[test]
+    fn ac_stat_02_discovers_projects_under_src_or_dot_rewind_and_flags_uninspectable_targets() {
+        let app_bytes = build_sample_class(false, 10, 42, "app", "()V", &[], None);
+        let engine_bytes = build_sample_class(false, 10, 43, "engine", "()V", &[], None);
+        let stale_bytes = build_sample_class(false, 10, 99, "stale", "()V", &[], None);
+
+        // 1. `project(':engine').projectDir = file('src/engine')` and `project(':rev').projectDir = file('.rewind-custom/rev')`
+        //    must be discovered before generic `src` / `.rewind` pruning, while unmapped `src/main/build/classes/...`
+        //    and `src/engine/src/main/build/classes/...` stay ignored.
+        let proj = tempdir().unwrap();
+        fs::write(
+            proj.path().join("settings.gradle"),
+            "include ':app', ':engine', ':rev'\n\
+             project(':engine').projectDir = file('src/engine')\n\
+             project(':rev').projectDir = file('.rewind-custom/rev')\n",
+        )
+        .unwrap();
+        fs::create_dir_all(proj.path().join("app/build/classes/java/main/com/acme")).unwrap();
+        fs::write(proj.path().join("app/build.gradle"), "// app\n").unwrap();
+        fs::create_dir_all(proj.path().join("src/engine/build/classes/java/main/com/acme")).unwrap();
+        fs::create_dir_all(proj.path().join("src/engine/src/main/build/classes/java/main/com/acme")).unwrap();
+        fs::create_dir_all(proj.path().join("src/main/build/classes/java/main/com/acme")).unwrap();
+        fs::create_dir_all(proj.path().join(".rewind-custom/rev/build/classes/java/main/com/acme")).unwrap();
+        fs::create_dir_all(proj.path().join(".rewind/ignored/build/classes/java/main/com/acme")).unwrap();
+
+        fs::write(proj.path().join("app/build/classes/java/main/com/acme/App.class"), &app_bytes).unwrap();
+        fs::write(
+            proj.path().join("src/engine/build/classes/java/main/com/acme/Engine.class"),
+            &stale_bytes,
+        )
+        .unwrap();
+        fs::write(
+            proj.path().join("src/engine/src/main/build/classes/java/main/com/acme/IgnoredSrc.class"),
+            &stale_bytes,
+        )
+        .unwrap();
+        fs::write(
+            proj.path().join("src/main/build/classes/java/main/com/acme/IgnoredRootSrc.class"),
+            &stale_bytes,
+        )
+        .unwrap();
+        fs::write(
+            proj.path().join(".rewind-custom/rev/build/classes/java/main/com/acme/Rev.class"),
+            &engine_bytes,
+        )
+        .unwrap();
+        fs::write(
+            proj.path().join(".rewind/ignored/build/classes/java/main/com/acme/Internal.class"),
+            &stale_bytes,
+        )
+        .unwrap();
+
+        let discovered = discover_compiled_class_dirs(proj.path());
+        assert_eq!(
+            discovered,
+            vec![
+                PathBuf::from(".rewind-custom/rev/build/classes/java/main"),
+                PathBuf::from("app/build/classes/java/main"),
+                PathBuf::from("src/engine/build/classes/java/main"),
+            ]
+        );
+
+        let cfg = VerifyIcConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![
+                ":app:compileJava".to_string(),
+                ":engine:compileJava".to_string(),
+                ":rev:compileJava".to_string(),
+            ],
+            ..Default::default()
+        };
+        let rep_div = verify_incremental_compilation_with(&cfg, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                for (rel, bytes) in [
+                    ("app/build/classes/java/main/com/acme/App.class", &app_bytes),
+                    ("src/engine/build/classes/java/main/com/acme/Engine.class", &engine_bytes),
+                    (".rewind-custom/rev/build/classes/java/main/com/acme/Rev.class", &engine_bytes),
+                ] {
+                    let p = inv.work_dir.join(rel);
+                    fs::create_dir_all(p.parent().unwrap())?;
+                    fs::write(p, bytes)?;
+                }
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :app:compileJava\n> Task :engine:compileJava\n> Task :rev:compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_div.verdict, IcVerdict::Diverged, "{rep_div:?}");
+        assert_eq!(rep_div.total_findings, 1);
+        assert_eq!(
+            rep_div.findings[0].relative_class_path,
+            "src/engine/build/classes/java/main/com/acme/Engine.class"
+        );
+
+        // Fix incremental `Engine.class` to match clean -> IcVerdict::Match across all 3 projects.
+        fs::write(
+            proj.path().join("src/engine/build/classes/java/main/com/acme/Engine.class"),
+            &engine_bytes,
+        )
+        .unwrap();
+        let rep_match = verify_incremental_compilation_with(&cfg, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                for (rel, bytes) in [
+                    ("app/build/classes/java/main/com/acme/App.class", &app_bytes),
+                    ("src/engine/build/classes/java/main/com/acme/Engine.class", &engine_bytes),
+                    (".rewind-custom/rev/build/classes/java/main/com/acme/Rev.class", &engine_bytes),
+                ] {
+                    let p = inv.work_dir.join(rel);
+                    fs::create_dir_all(p.parent().unwrap())?;
+                    fs::write(p, bytes)?;
+                }
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :app:compileJava\n> Task :engine:compileJava\n> Task :rev:compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_match.verdict, IcVerdict::Match, "{rep_match:?}");
+        assert_eq!(rep_match.classes_compared, 3);
+
+        // 2. Known target project with custom `buildDir` (executed `:engine:compileJava` but no
+        //    class dir under `src/engine/build/classes`) must return Inconclusive rather than Match.
+        let proj_custom_bd = tempdir().unwrap();
+        fs::write(
+            proj_custom_bd.path().join("settings.gradle"),
+            "include ':app', ':engine'\nproject(':engine').projectDir = file('src/engine')\n",
+        )
+        .unwrap();
+        fs::create_dir_all(proj_custom_bd.path().join("app/build/classes/java/main/com/acme")).unwrap();
+        fs::create_dir_all(proj_custom_bd.path().join("src/engine")).unwrap();
+        fs::write(
+            proj_custom_bd
+                .path()
+                .join("app/build/classes/java/main/com/acme/App.class"),
+            &app_bytes,
+        )
+        .unwrap();
+        let cfg_custom_bd = VerifyIcConfig {
+            project_dir: proj_custom_bd.path().to_path_buf(),
+            tasks: vec![":app:compileJava".to_string(), ":engine:compileJava".to_string()],
+            ..Default::default()
+        };
+        let rep_custom_bd = verify_incremental_compilation_with(&cfg_custom_bd, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let p = inv.work_dir.join("app/build/classes/java/main/com/acme/App.class");
+                fs::create_dir_all(p.parent().unwrap())?;
+                fs::write(p, &app_bytes)?;
+                let custom = inv.work_dir.join("out/engine/classes/java/main/com/acme/Engine.class");
+                fs::create_dir_all(custom.parent().unwrap())?;
+                fs::write(custom, &engine_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :app:compileJava\n> Task :engine:compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_custom_bd.verdict, IcVerdict::Inconclusive, "{rep_custom_bd:?}");
+        assert!(!rep_custom_bd.clean_matches_incremental);
+        assert!(
+            rep_custom_bd.verdict_reason.contains(":engine"),
+            "{}",
+            rep_custom_bd.verdict_reason
+        );
+
+        // 3. Known target project whose `projectDir` resolves outside workspace (`../outside-engine`)
+        //    must return Inconclusive rather than Match even when `:app` matches.
+        let proj_outside = tempdir().unwrap();
+        fs::write(
+            proj_outside.path().join("settings.gradle"),
+            "include ':app', ':engine'\nproject(':engine').projectDir = file('../outside-engine')\n",
+        )
+        .unwrap();
+        fs::create_dir_all(proj_outside.path().join("app/build/classes/java/main/com/acme")).unwrap();
+        fs::write(
+            proj_outside
+                .path()
+                .join("app/build/classes/java/main/com/acme/App.class"),
+            &app_bytes,
+        )
+        .unwrap();
+        let cfg_outside = VerifyIcConfig {
+            project_dir: proj_outside.path().to_path_buf(),
+            tasks: vec![":app:compileJava".to_string(), ":engine:compileJava".to_string()],
+            ..Default::default()
+        };
+        let rep_outside = verify_incremental_compilation_with(&cfg_outside, |inv| {
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let p = inv.work_dir.join("app/build/classes/java/main/com/acme/App.class");
+                fs::create_dir_all(p.parent().unwrap())?;
+                fs::write(p, &app_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :app:compileJava\n> Task :engine:compileJava NO-SOURCE\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_outside.verdict, IcVerdict::Inconclusive, "{rep_outside:?}");
+        assert!(
+            rep_outside.verdict_reason.contains(":engine"),
+            "{}",
+            rep_outside.verdict_reason
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ac_stat_05_verify_ic_preserves_regular_bazel_files_and_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let fresh_bytes = build_sample_class(false, 10, 42, "fresh", "()V", &[], None);
+        let stale_bytes = build_sample_class(false, 10, 99, "stale", "()V", &[], None);
+
+        let proj = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::create_dir_all(outside.path().join("bazel-external")).unwrap();
+        symlink(outside.path().join("bazel-external"), proj.path().join("bazel-bin")).unwrap();
+
+        fs::write(
+            proj.path().join("settings.gradle"),
+            "include ':bazel-integration'\n",
+        )
+        .unwrap();
+        fs::write(proj.path().join("bazel-config.properties"), "mode=strict\n").unwrap();
+        fs::create_dir_all(
+            proj.path()
+                .join("bazel-integration/build/classes/java/main/com/acme"),
+        )
+        .unwrap();
+        fs::write(
+            proj.path()
+                .join("bazel-integration/build/classes/java/main/com/acme/It.class"),
+            &stale_bytes,
+        )
+        .unwrap();
+
+        let cfg = VerifyIcConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":bazel-integration:compileJava".to_string()],
+            ..Default::default()
+        };
+        let rep = verify_incremental_compilation_with(&cfg, |inv| {
+            // Both inc and clean workspaces must preserve `bazel-config.properties` and
+            // `bazel-integration/`, while skipping `bazel-bin` convenience symlink.
+            assert!(inv.work_dir.join("bazel-config.properties").is_file());
+            assert!(inv.work_dir.join("bazel-integration").is_dir());
+            assert!(!inv.work_dir.join("bazel-bin").exists());
+            if inv.args.iter().any(|a| a == "--rerun-tasks") {
+                let p = inv
+                    .work_dir
+                    .join("bazel-integration/build/classes/java/main/com/acme/It.class");
+                fs::create_dir_all(p.parent().unwrap())?;
+                fs::write(p, &fresh_bytes)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :bazel-integration:compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep.verdict, IcVerdict::Diverged, "{rep:?}");
+        assert_eq!(
+            rep.findings[0].relative_class_path,
+            "bazel-integration/build/classes/java/main/com/acme/It.class"
         );
     }
 }

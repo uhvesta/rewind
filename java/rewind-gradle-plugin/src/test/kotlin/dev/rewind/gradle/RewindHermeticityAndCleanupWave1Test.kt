@@ -3,10 +3,12 @@ package dev.rewind.gradle
 import org.gradle.api.DefaultTask
 import org.gradle.api.Task
 import org.gradle.api.file.ConfigurableFileTree
+import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.model.ReplacedBy
 import org.gradle.api.services.ServiceReference
 import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.PathSensitive
@@ -418,8 +420,7 @@ class RewindHermeticityAndCleanupWave1Test {
         assertTrue("src/symdir/nested.txt" in fpInputPaths, "$fpInputPaths")
         assertTrue("shared/real.txt" in fpInputPaths, "$fpInputPaths")
         assertTrue("shared/dir/nested.txt" in fpInputPaths, "$fpInputPaths")
-        assertTrue("src/symdir" in parsedFp.inputDirs, "${parsedFp.inputDirs}")
-        assertTrue("shared/dir" in parsedFp.inputDirs, "${parsedFp.inputDirs}")
+        assertTrue(parsedFp.inputDirs.isEmpty(), "inputs.dir must not emit unrestricted inputDirs: ${parsedFp.inputDirs}")
 
         val entry = auditor.collectTaskManifestEntry(task, task.state, root, includeTestReports = false)
         val roundtrip = auditor.deserializeTaskManifest(auditor.serializeTaskManifest(listOf(entry))).single()
@@ -428,8 +429,7 @@ class RewindHermeticityAndCleanupWave1Test {
         assertTrue("src/symdir/nested.txt" in roundtrip.inputFiles.keys, "${roundtrip.inputFiles.keys}")
         assertTrue("shared/real.txt" in roundtrip.inputFiles.keys, "${roundtrip.inputFiles.keys}")
         assertTrue("shared/dir/nested.txt" in roundtrip.inputFiles.keys, "${roundtrip.inputFiles.keys}")
-        assertTrue("src/symdir" in roundtrip.inputDirs, "${roundtrip.inputDirs}")
-        assertTrue("shared/dir" in roundtrip.inputDirs, "${roundtrip.inputDirs}")
+        assertTrue(roundtrip.inputDirs.isEmpty(), "inputs.dir must not emit unrestricted inputDirs: ${roundtrip.inputDirs}")
     }
 
     @Test fun `W-GBN-05 empty declared input directories are recorded in fingerprints and manifests`() {
@@ -466,6 +466,7 @@ class RewindHermeticityAndCleanupWave1Test {
         val parsedByPath = RewindCacheExplainSupport.readFingerprintsFile(fpFile).associateBy { it.taskPath }
         val parsedFp = parsedByPath.getValue(task.path)
         assertTrue(parsedFp.inputFiles.isEmpty(), "Expected no regular files, got ${parsedFp.inputFiles}")
+        assertTrue(parsedFp.inputDirs.isEmpty(), "Expected no unrestricted inputDirs, got ${parsedFp.inputDirs}")
         for (expectedDir in listOf(
             "src/empty-inputs",
             "src/nested-inputs",
@@ -473,15 +474,18 @@ class RewindHermeticityAndCleanupWave1Test {
             "src/sym-empty",
             "shared/empty-target"
         )) {
-            assertTrue(expectedDir in parsedFp.inputDirs, "Missing '$expectedDir' in ${parsedFp.inputDirs}")
+            assertTrue(expectedDir in parsedFp.emptyInputDirs, "Missing '$expectedDir' in ${parsedFp.emptyInputDirs}")
         }
-        assertFalse("." in parsedByPath.getValue(rootInputTask.path).inputDirs, "Root '.' must never be recorded")
+        val parsedRootFp = parsedByPath.getValue(rootInputTask.path)
+        assertFalse("." in parsedRootFp.inputDirs, "Root '.' must never be recorded")
+        assertFalse("." in parsedRootFp.emptyInputDirs, "Root '.' must never be recorded")
 
         val entry = auditor.collectTaskManifestEntry(task, task.state, root, includeTestReports = false)
         val rootEntry = auditor.collectTaskManifestEntry(rootInputTask, rootInputTask.state, root, includeTestReports = false)
         val roundtripByPath = auditor.deserializeTaskManifest(auditor.serializeTaskManifest(listOf(entry, rootEntry)))
             .associateBy { it.taskPath }
         val roundtrip = roundtripByPath.getValue(task.path)
+        assertTrue(roundtrip.inputDirs.isEmpty(), "Expected no unrestricted inputDirs, got ${roundtrip.inputDirs}")
         for (expectedDir in listOf(
             "src/empty-inputs",
             "src/nested-inputs",
@@ -489,9 +493,11 @@ class RewindHermeticityAndCleanupWave1Test {
             "src/sym-empty",
             "shared/empty-target"
         )) {
-            assertTrue(expectedDir in roundtrip.inputDirs, "Missing '$expectedDir' in ${roundtrip.inputDirs}")
+            assertTrue(expectedDir in roundtrip.emptyInputDirs, "Missing '$expectedDir' in ${roundtrip.emptyInputDirs}")
         }
-        assertFalse("." in roundtripByPath.getValue(rootInputTask.path).inputDirs, "Root '.' must never be recorded")
+        val roundtripRoot = roundtripByPath.getValue(rootInputTask.path)
+        assertFalse("." in roundtripRoot.inputDirs, "Root '.' must never be recorded")
+        assertFalse("." in roundtripRoot.emptyInputDirs, "Root '.' must never be recorded")
     }
 
     open class FilteredTreeTask : DefaultTask() {
@@ -633,7 +639,153 @@ class RewindHermeticityAndCleanupWave1Test {
         assertTrue("empty-only-tree" in emptyTreeFp.emptyInputDirs, "${emptyTreeFp.emptyInputDirs}")
 
         val dirFp = parsedByPath.getValue(unfilteredDirTask.path)
-        assertTrue("unfiltered-dir" in dirFp.inputDirs, "${dirFp.inputDirs}")
-        assertTrue("unfiltered-dir/empty-sub" in dirFp.inputDirs, "${dirFp.inputDirs}")
+        assertTrue(dirFp.inputDirs.isEmpty(), "inputs.dir must not emit unrestricted inputDirs: ${dirFp.inputDirs}")
+        assertTrue("unfiltered-dir/d.txt" in dirFp.inputFiles.map { it.path }, "${dirFp.inputFiles}")
+        assertTrue("unfiltered-dir/empty-sub" in dirFp.emptyInputDirs, "${dirFp.emptyInputDirs}")
+    }
+
+    abstract class AnnotatedDirTask : DefaultTask() {
+        @get:InputDirectory
+        @get:PathSensitive(PathSensitivity.RELATIVE)
+        abstract val inputDir: DirectoryProperty
+    }
+
+    @Test fun `AC-GBN-01 inputs dir and InputDirectory emit matched inputFiles and emptyInputDirs without inputDirs`() {
+        write("ac01/keep.txt")
+        write("ac01/.gitignore")
+        write("ac01/.git/HEAD")
+        write("ac01/sub/nested.txt")
+        write("ac01/sub/.gitignore")
+        write("ac01/excluded-only-sub/.gitignore")
+        root.resolve("ac01/empty-sub").mkdirs()
+
+        write("ac01-excluded-only/.gitignore")
+        root.resolve("ac01-nested-empty/sub-a").mkdirs()
+        write("ac01-nested-empty/sub-b/.gitignore")
+
+        write("ac01-shared/sym-dir-target/sym.txt")
+        write("ac01-shared/sym-dir-target/.gitignore")
+        root.resolve("ac01-shared/sym-dir-target/sym-empty-sub").mkdirs()
+        val symDir = root.resolve("ac01-sym").toPath()
+        Files.createSymbolicLink(symDir, root.resolve("ac01-shared/sym-dir-target").toPath())
+
+        val dirTask = project.tasks.register("ac01InputsDir").get().apply {
+            inputs.dir(root.resolve("ac01"))
+            inputs.dir(root.resolve("ac01-excluded-only"))
+            inputs.dir(root.resolve("ac01-nested-empty"))
+            inputs.dir(symDir.toFile())
+            doLast {}
+        }
+        val filesDirTask = project.tasks.register("ac01InputsFilesDir").get().apply {
+            inputs.files(root.resolve("ac01"))
+            doLast {}
+        }
+        val beanDirTask = project.tasks.register("ac01AnnotatedDir", AnnotatedDirTask::class.java).get().apply {
+            inputDir.set(root.resolve("ac01"))
+            doLast {}
+        }
+
+        val allTasks = listOf(dirTask, filesDirTask, beanDirTask)
+        val fps = allTasks.map { RewindCacheExplainSupport.captureTaskFingerprint(it, root, root) }
+        val fpFile = root.resolve("build/reports/rewind/ac01-fingerprints.json").apply {
+            parentFile.mkdirs()
+            writeText(RewindCacheExplainSupport.serializeFingerprintsJson(root, allTasks.map { it.path }, fps))
+        }
+        val parsedFps = RewindCacheExplainSupport.readFingerprintsFile(fpFile).associateBy { it.taskPath }
+
+        for (t in allTasks) {
+            val fp = parsedFps.getValue(t.path)
+            assertTrue(fp.inputDirs.isEmpty(), "${t.path} must not emit inputDirs: ${fp.inputDirs}")
+            val fpPaths = fp.inputFiles.map { it.path }.toSet()
+            assertTrue("ac01/keep.txt" in fpPaths, "${t.path} missing ac01/keep.txt in $fpPaths")
+            assertTrue("ac01/sub/nested.txt" in fpPaths, "${t.path} missing ac01/sub/nested.txt in $fpPaths")
+            assertFalse(fpPaths.any { it.endsWith(".gitignore") || it.contains("/.git/") }, "${t.path} leaked default-excluded file: $fpPaths")
+            assertTrue("ac01/empty-sub" in fp.emptyInputDirs, "${t.path} missing ac01/empty-sub in ${fp.emptyInputDirs}")
+            assertTrue("ac01/excluded-only-sub" in fp.emptyInputDirs, "${t.path} missing ac01/excluded-only-sub in ${fp.emptyInputDirs}")
+            assertFalse(fp.emptyInputDirs.any { it == "ac01/.git" || it.contains("/.git") }, "${t.path} leaked .git dir: ${fp.emptyInputDirs}")
+
+            val entry = auditor.collectTaskManifestEntry(t, t.state, root, includeTestReports = false)
+            val roundtrip = auditor.deserializeTaskManifest(auditor.serializeTaskManifest(listOf(entry))).single()
+            assertTrue(roundtrip.inputDirs.isEmpty(), "${t.path} manifest must not emit inputDirs: ${roundtrip.inputDirs}")
+            assertTrue("ac01/keep.txt" in roundtrip.inputFiles.keys, "${t.path} manifest missing ac01/keep.txt")
+            assertTrue("ac01/sub/nested.txt" in roundtrip.inputFiles.keys, "${t.path} manifest missing ac01/sub/nested.txt")
+            assertFalse(roundtrip.inputFiles.keys.any { it.endsWith(".gitignore") || it.contains("/.git/") }, "${t.path} manifest leaked default-excluded file")
+            assertTrue("ac01/empty-sub" in roundtrip.emptyInputDirs, "${t.path} manifest missing ac01/empty-sub")
+            assertTrue("ac01/excluded-only-sub" in roundtrip.emptyInputDirs, "${t.path} manifest missing ac01/excluded-only-sub")
+        }
+
+        val dirFp = parsedFps.getValue(dirTask.path)
+        val dirFpFiles = dirFp.inputFiles.map { it.path }.toSet()
+        assertTrue("ac01-sym/sym.txt" in dirFpFiles, "$dirFpFiles")
+        assertTrue("ac01-shared/sym-dir-target/sym.txt" in dirFpFiles, "$dirFpFiles")
+        for (expectedEmpty in listOf(
+            "ac01-excluded-only",
+            "ac01-nested-empty",
+            "ac01-nested-empty/sub-a",
+            "ac01-nested-empty/sub-b",
+            "ac01-sym/sym-empty-sub",
+            "ac01-shared/sym-dir-target/sym-empty-sub"
+        )) {
+            assertTrue(expectedEmpty in dirFp.emptyInputDirs, "Missing '$expectedEmpty' in ${dirFp.emptyInputDirs}")
+        }
+    }
+
+    @Test fun `AC-GBN-05 explainCache classifies added and removed emptyInputDirs as input_changed`() {
+        write("ac05/data/in.txt")
+        write("ac05/data/.gitignore")
+        val removedEmpty = root.resolve("ac05/data/removed-empty").apply { mkdirs() }
+
+        val task = project.tasks.register("ac05Task").get().apply {
+            inputs.dir(root.resolve("ac05/data"))
+            doLast {}
+        }
+
+        val baselineFp = RewindCacheExplainSupport.captureTaskFingerprint(task, root, root)
+            .copy(outcome = "EXECUTED")
+
+        // Adding/removing empty directories while regular files & properties stay identical
+        assertTrue(removedEmpty.delete())
+        root.resolve("ac05/data/added-empty").mkdirs()
+        write("ac05/data/added-excluded-only/.gitignore")
+
+        val currentFp = RewindCacheExplainSupport.captureTaskFingerprint(task, root, root)
+            .copy(outcome = "EXECUTED", executionReasons = listOf("Input property 'dir' file ... has changed"))
+
+        val report = RewindCacheExplainSupport.diffFingerprints(
+            baselineTasks = listOf(baselineFp),
+            currentTasks = listOf(currentFp)
+        )
+        assertEquals("cache_misses_explained", report.status)
+        assertEquals(1, report.summary.explainedMissCount)
+        assertEquals(0, report.summary.changedInputFilesCount)
+        assertEquals(3, report.summary.changedInputDirsCount)
+
+        val miss = report.cacheMisses.single()
+        assertEquals("input_changed", miss.missKind)
+        assertTrue(miss.changedInputFiles.isEmpty())
+        assertEquals(
+            listOf(
+                RewindCacheExplainSupport.ChangedInputDir("ac05/data/added-empty", "added"),
+                RewindCacheExplainSupport.ChangedInputDir("ac05/data/added-excluded-only", "added"),
+                RewindCacheExplainSupport.ChangedInputDir("ac05/data/removed-empty", "removed")
+            ),
+            miss.changedInputDirs
+        )
+        assertTrue(miss.summary.contains("changed input directory(ies)"), miss.summary)
+        assertTrue(miss.summary.contains("ac05/data/added-empty (added)"), miss.summary)
+
+        val explainFile = root.resolve("build/reports/rewind/ac05-explain.json").apply {
+            parentFile.mkdirs()
+            writeText(RewindCacheExplainSupport.serializeExplainReportJson(report))
+        }
+        val explainObj = RewindJson.asObject(RewindJson.parse(explainFile.readText()))
+        val summaryObj = RewindJson.asObject(explainObj["summary"])
+        assertEquals(3, RewindJson.asInt(summaryObj["changedInputDirsCount"]))
+        val missObj = RewindJson.asArray(explainObj["cacheMisses"]).single().let { RewindJson.asObject(it) }
+        assertEquals("input_changed", RewindJson.asString(missObj["missKind"]))
+        val jsonChangedDirs = RewindJson.asArray(missObj["changedInputDirs"]).map { RewindJson.asObject(it) }
+        assertEquals(3, jsonChangedDirs.size)
+        assertEquals("ac05/data/added-empty", RewindJson.asString(jsonChangedDirs[0]["path"]))
+        assertEquals("added", RewindJson.asString(jsonChangedDirs[0]["changeKind"]))
     }
 }

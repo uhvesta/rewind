@@ -15,7 +15,7 @@ import java.util.function.Predicate;
 /**
  * Cooperative ArrayBlockingQueue subclass backed by RewindReentrantLock and Conditions.
  */
-public class RewindArrayBlockingQueue<E> extends ArrayBlockingQueue<E> implements ElementHb.PurgeableQueue {
+public class RewindArrayBlockingQueue<E> extends ArrayBlockingQueue<E> implements ElementHb.PerNodeClockQueue {
     private final int capacity;
     private final RewindReentrantLock lock;
     private final Condition notEmpty;
@@ -348,6 +348,16 @@ public class RewindArrayBlockingQueue<E> extends ArrayBlockingQueue<E> implement
             if (items.purgeCancelledFutures()) {
                 notFull.signalAll();
             }
+        } finally {
+            unlockIfHeld();
+        }
+    }
+
+    @Override
+    public Object[] snapshotItemsWithoutHb() {
+        lock.lock();
+        try {
+            return items.snapshotItemsWithoutHb();
         } finally {
             unlockIfHeld();
         }

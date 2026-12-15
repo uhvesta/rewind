@@ -1,6 +1,6 @@
 use crate::artifact_diff::read_zip_entries_with_data;
 use crate::classfile::zip_scan::collect_directory_files_with_symlinks;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -452,9 +452,7 @@ struct EntryScanData {
 }
 
 fn is_manifest_path(raw_name: &str) -> bool {
-    raw_name
-        .replace('\\', "/")
-        .eq_ignore_ascii_case("META-INF/MANIFEST.MF")
+    raw_name.eq_ignore_ascii_case("META-INF/MANIFEST.MF")
 }
 
 /// Splits a JAR manifest into physical lines on `\r\n`, `\n`, and standalone `\r`.
@@ -546,20 +544,21 @@ fn parse_mr_versioned_path(norm_path: &str) -> Option<(u16, &str)> {
 /// Base entries return `version = 0`; JEP 238 `META-INF/versions/<N>/<class_path>` entries
 /// return `version = N` (`N >= 9`). Returns `None` for leading-slash entries, `module-info.class`,
 /// and non-class entries.
-fn classify_jar_class_entry(norm_path: &str) -> Option<(u16, String)> {
-    if norm_path.is_empty()
-        || norm_path.starts_with('/')
-        || norm_path.ends_with('/')
-        || !norm_path.ends_with(".class")
+fn classify_jar_class_entry(raw_name: &str) -> Option<(u16, String)> {
+    if raw_name.is_empty()
+        || raw_name.starts_with('/')
+        || raw_name.ends_with('/')
+        || raw_name.contains('\\')
+        || !raw_name.ends_with(".class")
     {
         return None;
     }
-    let (version, rel_path) = if norm_path.starts_with("META-INF/versions/") {
-        parse_mr_versioned_path(norm_path)?
-    } else if norm_path.starts_with("META-INF/") {
+    let (version, rel_path) = if raw_name.starts_with("META-INF/versions/") {
+        parse_mr_versioned_path(raw_name)?
+    } else if raw_name.starts_with("META-INF/") {
         return None;
     } else {
-        (0u16, norm_path)
+        (0u16, raw_name)
     };
 
     let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
@@ -627,15 +626,15 @@ fn scan_entry(
         let mut selected_resources: BTreeMap<String, (u16, String, Vec<u8>)> = BTreeMap::new();
 
         for (info, data) in zip_entries {
-            let norm = info.name.replace('\\', "/");
-            if norm.is_empty() || norm.ends_with('/') {
+            let entry_name = info.name;
+            if entry_name.is_empty() || entry_name.ends_with('/') {
                 continue;
             }
             let sha256 = info
                 .content_sha256
                 .unwrap_or_else(|| sha256_prefixed(&data));
 
-            if let Some((version, class_path)) = classify_jar_class_entry(&norm) {
+            if let Some((version, class_path)) = classify_jar_class_entry(&entry_name) {
                 if (!is_multi_release && version > 0) || version > target_release {
                     continue;
                 }
@@ -648,22 +647,23 @@ fn scan_entry(
                 continue;
             }
 
-            if norm.starts_with('/') && norm.ends_with(".class") {
+            if entry_name.starts_with('/') && entry_name.ends_with(".class") {
                 continue;
             }
 
-            let (res_ver, res_path) = if is_multi_release && norm.starts_with("META-INF/versions/") {
-                if let Some((ver, rel)) = parse_mr_versioned_path(&norm) {
-                    if ver > target_release {
-                        continue;
+            let (res_ver, res_path) =
+                if is_multi_release && entry_name.starts_with("META-INF/versions/") {
+                    if let Some((ver, rel)) = parse_mr_versioned_path(&entry_name) {
+                        if ver > target_release {
+                            continue;
+                        }
+                        (ver, rel.to_string())
+                    } else {
+                        (0u16, entry_name)
                     }
-                    (ver, rel.to_string())
                 } else {
-                    (0u16, norm)
-                }
-            } else {
-                (0u16, norm)
-            };
+                    (0u16, entry_name)
+                };
 
             if should_skip_resource(&res_path, include_metadata) {
                 continue;
@@ -2398,6 +2398,8 @@ fn is_gradle_subproject_build_file(name: &std::ffi::OsStr) -> bool {
         || s.ends_with(".versions.toml")
 }
 
+pub(crate) const PROBE_INPUT_INVENTORY_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct BuildInputInventoryEntry {
     rel_path: String,
@@ -2405,10 +2407,14 @@ struct BuildInputInventoryEntry {
     len: Option<u64>,
     #[serde(default)]
     modified_nanos: Option<i128>,
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct CachedProbeInputInventory {
+    #[serde(default)]
+    schema_version: u32,
     probe_sha256: String,
     probe_written_nanos: i128,
     #[serde(default)]
@@ -2419,6 +2425,36 @@ fn system_time_nanos(t: std::time::SystemTime) -> i128 {
     match t.duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => d.as_nanos() as i128,
         Err(e) => -(e.duration().as_nanos() as i128),
+    }
+}
+
+fn is_valid_sha256_prefixed(digest: Option<&str>) -> bool {
+    let Some(raw) = digest else {
+        return false;
+    };
+    let Some(hex_part) = raw.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn build_input_inventory_entry(
+    root: &Path,
+    path: &Path,
+    meta: &fs::Metadata,
+    modified: std::time::SystemTime,
+) -> BuildInputInventoryEntry {
+    let rel_path = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let sha256 = fs::read(path).ok().map(|bytes| sha256_prefixed(&bytes));
+    BuildInputInventoryEntry {
+        rel_path,
+        len: Some(meta.len()),
+        modified_nanos: Some(system_time_nanos(modified)),
+        sha256,
     }
 }
 
@@ -2442,7 +2478,16 @@ fn collect_build_inputs_in_tree(
         if ft.is_dir() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_dir())) {
             if matches!(
                 entry.file_name().to_str(),
-                Some("build" | "target" | ".git" | ".gradle" | ".rewind" | ".rewind-rt" | "node_modules")
+                Some(
+                    "build"
+                        | "target"
+                        | ".git"
+                        | ".gradle"
+                        | ".rewind"
+                        | ".rewind-rt"
+                        | ".rewind-gradle-home"
+                        | "node_modules"
+                )
             ) {
                 continue;
             }
@@ -2457,19 +2502,8 @@ fn collect_build_inputs_in_tree(
         {
             if let Ok(meta) = fs::metadata(&path) {
                 if let Ok(modified) = meta.modified() {
-                    let rel_path = path
-                        .strip_prefix(root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    out.insert(
-                        rel_path.clone(),
-                        BuildInputInventoryEntry {
-                            rel_path,
-                            len: Some(meta.len()),
-                            modified_nanos: Some(system_time_nanos(modified)),
-                        },
-                    );
+                    let item = build_input_inventory_entry(root, &path, &meta, modified);
+                    out.insert(item.rel_path.clone(), item);
                 }
             }
         }
@@ -2492,19 +2526,8 @@ fn collect_gradle_build_inputs(
             if let Ok(meta) = fs::metadata(&candidate) {
                 if meta.is_file() {
                     if let Ok(modified) = meta.modified() {
-                        let rel_path = candidate
-                            .strip_prefix(root)
-                            .unwrap_or(&candidate)
-                            .to_string_lossy()
-                            .replace('\\', "/");
-                        out.insert(
-                            rel_path.clone(),
-                            BuildInputInventoryEntry {
-                                rel_path,
-                                len: Some(meta.len()),
-                                modified_nanos: Some(system_time_nanos(modified)),
-                            },
-                        );
+                        let item = build_input_inventory_entry(root, &candidate, &meta, modified);
+                        out.insert(item.rel_path.clone(), item);
                     }
                 }
             }
@@ -2556,7 +2579,7 @@ fn detect_gradle_build_input_staleness(
     probe_file: &Path,
     written_nanos: i128,
     current: &BTreeMap<String, BuildInputInventoryEntry>,
-    persisted: Option<&[BuildInputInventoryEntry]>,
+    persisted: &[BuildInputInventoryEntry],
 ) -> Option<String> {
     for entry in current.values() {
         if entry
@@ -2571,16 +2594,23 @@ fn detect_gradle_build_input_staleness(
         }
     }
 
-    let persisted = persisted?;
     let mut expected = BTreeMap::new();
     for item in persisted {
         let norm = item.rel_path.replace('\\', "/");
+        if !is_valid_sha256_prefixed(item.sha256.as_deref()) {
+            return Some(format!(
+                "ignored cached Gradle probe {} because build-input inventory entry {} uses a legacy schema without content SHA-256 digest",
+                probe_file.display(),
+                root.join(&norm).display()
+            ));
+        }
         expected.insert(
             norm.clone(),
             BuildInputInventoryEntry {
                 rel_path: norm,
                 len: item.len,
                 modified_nanos: item.modified_nanos,
+                sha256: item.sha256.clone(),
             },
         );
     }
@@ -2593,11 +2623,12 @@ fn detect_gradle_build_input_staleness(
                 root.join(rel_path).display()
             ));
         };
+        let digest_differs = cur.sha256.as_deref() != exp.sha256.as_deref();
         let len_differs = exp.len.is_some_and(|l| cur.len != Some(l));
         let mtime_differs = exp
             .modified_nanos
             .is_some_and(|m| cur.modified_nanos != Some(m));
-        if len_differs || mtime_differs {
+        if digest_differs || len_differs || mtime_differs {
             return Some(format!(
                 "ignored cached Gradle probe {} because {} changed after it was written",
                 probe_file.display(),
@@ -2623,6 +2654,127 @@ fn canonical_or_self(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Persist a versioned build-input inventory (with content SHA-256 digests) as a `.inputs`
+/// sidecar next to `probe_file` at probe-production time.
+pub(crate) fn persist_cached_gradle_probe_inventory(
+    root: &Path,
+    probe_file: &Path,
+    probe_bytes: &[u8],
+    project_dirs: &[&Path],
+) -> Result<()> {
+    use std::io::Write;
+    let canon_root = canonical_or_self(root);
+    let written = fs::metadata(probe_file)
+        .with_context(|| format!("failed to stat probe file '{}'", probe_file.display()))?
+        .modified()
+        .with_context(|| format!("failed to read mtime of '{}'", probe_file.display()))?;
+    let probe_written_nanos = system_time_nanos(written);
+    let probe_sha256 = sha256_prefixed(probe_bytes);
+
+    let mut by_project = BTreeMap::new();
+    let targets: Vec<&Path> = if project_dirs.is_empty() {
+        vec![canon_root.as_path()]
+    } else {
+        project_dirs.to_vec()
+    };
+    for proj_dir in targets {
+        let canon_proj = canonical_or_self(proj_dir);
+        let project_key = canon_proj.to_string_lossy().into_owned();
+        if by_project.contains_key(&project_key) {
+            continue;
+        }
+        let inputs = collect_gradle_build_inputs(&canon_root, &canon_proj);
+        for item in inputs.values() {
+            if !is_valid_sha256_prefixed(item.sha256.as_deref()) {
+                bail!(
+                    "failed to compute SHA-256 digest for Gradle build input '{}'",
+                    canon_root.join(&item.rel_path).display()
+                );
+            }
+        }
+        by_project.insert(project_key, inputs.into_values().collect());
+    }
+
+    let sidecar = CachedProbeInputInventory {
+        schema_version: PROBE_INPUT_INVENTORY_SCHEMA_VERSION,
+        probe_sha256,
+        probe_written_nanos,
+        by_project,
+    };
+    let encoded = serde_json::to_vec(&sidecar)?;
+    let sidecar_path = probe_inventory_sidecar_path(probe_file);
+    let tmp_path = sidecar_path.with_extension(format!("inputs.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let write_res = (|| -> Result<()> {
+        options.open(&tmp_path)?.write_all(&encoded)?;
+        fs::rename(&tmp_path, &sidecar_path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// Validate that `probe_file` has a current-schema `.inputs` sidecar whose content SHA-256
+/// digests match the current Gradle build inputs on disk for every probed `project_dir`.
+pub(crate) fn cached_gradle_probe_inventory_is_fresh(
+    root: &Path,
+    probe_file: &Path,
+    probe_bytes: &[u8],
+    project_dirs: &[&Path],
+) -> bool {
+    let canon_root = canonical_or_self(root);
+    let Ok(written) = fs::metadata(probe_file).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let written_nanos = system_time_nanos(written);
+    let probe_sha256 = sha256_prefixed(probe_bytes);
+    let sidecar_path = probe_inventory_sidecar_path(probe_file);
+    let Ok(raw_sidecar) = fs::read(&sidecar_path) else {
+        return false;
+    };
+    let Ok(inv) = serde_json::from_slice::<CachedProbeInputInventory>(&raw_sidecar) else {
+        return false;
+    };
+    if inv.schema_version != PROBE_INPUT_INVENTORY_SCHEMA_VERSION
+        || inv.probe_sha256 != probe_sha256
+        || inv.probe_written_nanos != written_nanos
+    {
+        return false;
+    }
+
+    let targets: Vec<&Path> = if project_dirs.is_empty() {
+        vec![canon_root.as_path()]
+    } else {
+        project_dirs.to_vec()
+    };
+    for proj_dir in targets {
+        let canon_proj = canonical_or_self(proj_dir);
+        let project_key = canon_proj.to_string_lossy().into_owned();
+        let Some(persisted) = inv.by_project.get(&project_key) else {
+            return false;
+        };
+        let current_inputs = collect_gradle_build_inputs(&canon_root, &canon_proj);
+        if detect_gradle_build_input_staleness(
+            &canon_root,
+            probe_file,
+            written_nanos,
+            &current_inputs,
+            persisted.as_slice(),
+        )
+        .is_some()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// The subset of a cached Gradle probe record (`gradle::GradleTaskProbeMetadata`, snake_case JSON)
 /// that the audit needs. Decoded locally so older records without task/project fields still parse.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -2635,6 +2787,8 @@ struct GradleTaskProbeMetadata {
     project_dir: Option<PathBuf>,
     #[serde(default)]
     build_inputs: Option<Vec<BuildInputInventoryEntry>>,
+    #[serde(default)]
+    build_inputs_schema_version: Option<u32>,
 }
 
 fn parse_cached_probe_records(bytes: &[u8]) -> Vec<GradleTaskProbeMetadata> {
@@ -2649,8 +2803,8 @@ fn parse_cached_probe_records(bytes: &[u8]) -> Vec<GradleTaskProbeMetadata> {
 
 /// Look for a resolved `Test` task runtime classpath for `project_dir` cached by an earlier Gradle
 /// probe (`rewind check` writes `.rewind-rt/cache/classpath/<key>.json` at the Gradle root). Never
-/// launches Gradle. A cache older than any Gradle build file or with an altered build-input
-/// inventory is ignored (recorded in `notes`).
+/// launches Gradle. Probes lacking a current-schema build-input inventory (`.inputs` sidecar or
+/// embedded `build_inputs` with SHA-256 digests) or with altered build inputs are ignored.
 fn find_cached_gradle_probe(
     project_dir: &Path,
     notes: &mut Vec<String>,
@@ -2695,22 +2849,76 @@ fn find_cached_gradle_probe(
             let probe_sha256 = sha256_prefixed(&bytes);
             let current_inputs = collect_gradle_build_inputs(root, &project);
 
-            let sidecar_path = probe_inventory_sidecar_path(&file);
-            let existing_sidecar = fs::read(&sidecar_path)
-                .ok()
-                .and_then(|raw| serde_json::from_slice::<CachedProbeInputInventory>(&raw).ok())
-                .filter(|inv| {
-                    inv.probe_sha256 == probe_sha256 && inv.probe_written_nanos == written_nanos
-                });
+            if let Some(embedded) = chosen.build_inputs.as_deref() {
+                if let Some(ver) = chosen.build_inputs_schema_version {
+                    if ver != PROBE_INPUT_INVENTORY_SCHEMA_VERSION {
+                        notes.push(format!(
+                            "ignored cached Gradle probe {} because its embedded build-input inventory uses legacy schema version {ver}; re-run `rewind check` to refresh",
+                            file.display()
+                        ));
+                        continue;
+                    }
+                } else if embedded.is_empty() {
+                    notes.push(format!(
+                        "ignored cached Gradle probe {} because its embedded build-input inventory is empty without a schema version; re-run `rewind check` to refresh",
+                        file.display()
+                    ));
+                    continue;
+                }
+                if let Some(stale_note) = detect_gradle_build_input_staleness(
+                    root,
+                    &file,
+                    written_nanos,
+                    &current_inputs,
+                    embedded,
+                ) {
+                    notes.push(stale_note);
+                    continue;
+                }
+                return Some((chosen, file));
+            }
 
-            let persisted_slice: Option<&[BuildInputInventoryEntry]> = chosen
-                .build_inputs
-                .as_deref()
-                .or_else(|| {
-                    existing_sidecar
-                        .as_ref()
-                        .and_then(|inv| inv.by_project.get(&project_key).map(Vec::as_slice))
-                });
+            let sidecar_path = probe_inventory_sidecar_path(&file);
+            let Ok(raw_sidecar) = fs::read(&sidecar_path) else {
+                notes.push(format!(
+                    "ignored cached Gradle probe {} because it has no build-input inventory; re-run `rewind check` to refresh",
+                    file.display()
+                ));
+                continue;
+            };
+            let Ok(sidecar) = serde_json::from_slice::<CachedProbeInputInventory>(&raw_sidecar)
+            else {
+                notes.push(format!(
+                    "ignored cached Gradle probe {} because its build-input inventory sidecar uses an unreadable or legacy schema; re-run `rewind check` to refresh",
+                    file.display()
+                ));
+                continue;
+            };
+            if sidecar.schema_version != PROBE_INPUT_INVENTORY_SCHEMA_VERSION {
+                notes.push(format!(
+                    "ignored cached Gradle probe {} because its build-input inventory sidecar uses legacy schema version {}; re-run `rewind check` to refresh",
+                    file.display(),
+                    sidecar.schema_version
+                ));
+                continue;
+            }
+            if sidecar.probe_sha256 != probe_sha256 || sidecar.probe_written_nanos != written_nanos
+            {
+                notes.push(format!(
+                    "ignored cached Gradle probe {} because its build-input inventory sidecar does not match the probe file; re-run `rewind check` to refresh",
+                    file.display()
+                ));
+                continue;
+            }
+            let Some(persisted_slice) = sidecar.by_project.get(&project_key).map(Vec::as_slice)
+            else {
+                notes.push(format!(
+                    "ignored cached Gradle probe {} because its build-input inventory has no entry for {}; re-run `rewind check` to refresh",
+                    file.display(),
+                    project.display()
+                ));
+                continue;
+            };
 
             if let Some(stale_note) = detect_gradle_build_input_staleness(
                 root,
@@ -2721,21 +2929,6 @@ fn find_cached_gradle_probe(
             ) {
                 notes.push(stale_note);
                 continue;
-            }
-
-            if persisted_slice.is_none() {
-                let mut sidecar = existing_sidecar.unwrap_or_else(|| CachedProbeInputInventory {
-                    probe_sha256: probe_sha256.clone(),
-                    probe_written_nanos: written_nanos,
-                    by_project: BTreeMap::new(),
-                });
-                sidecar.by_project.insert(
-                    project_key.clone(),
-                    current_inputs.into_values().collect(),
-                );
-                if let Ok(encoded) = serde_json::to_vec(&sidecar) {
-                    let _ = fs::write(&sidecar_path, encoded);
-                }
             }
 
             return Some((chosen, file));
@@ -3626,8 +3819,8 @@ mod tests {
             "java_executable": null, "task_path": ":test", "project_dir": root,
         }]);
         let cached = cache.join("k.json");
-        fs::write(&cached, serde_json::to_vec(&record).unwrap()).unwrap();
-        // Make the build file older than the cache entry.
+        let probe_bytes = serde_json::to_vec(&record).unwrap();
+        // Make the build file older than the cache entry before persisting its inventory.
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         fs::File::options()
             .write(true)
@@ -3635,6 +3828,8 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
+        fs::write(&cached, &probe_bytes).unwrap();
+        persist_cached_gradle_probe_inventory(&root, &cached, &probe_bytes, &[&root]).unwrap();
 
         let (entries, source) = resolve_project_classpath(&root);
         assert_eq!(source.kind, ClasspathSourceKind::CachedGradleProbe);
@@ -5135,7 +5330,7 @@ mod tests {
             "project_dir": sub,
         }]);
         let cached = cache.join("probe.json");
-        fs::write(&cached, serde_json::to_vec(&record).unwrap()).unwrap();
+        let probe_bytes = serde_json::to_vec(&record).unwrap();
 
         let set_mtime = |path: &Path, t: std::time::SystemTime| {
             fs::File::options()
@@ -5162,6 +5357,9 @@ mod tests {
         // Build outputs inside `buildSrc/build` and `build-logic/*/build` being newer must NOT invalidate!
         set_mtime(&build_src_out, future);
         set_mtime(&build_logic_out, future);
+
+        fs::write(&cached, &probe_bytes).unwrap();
+        persist_cached_gradle_probe_inventory(&root, &cached, &probe_bytes, &[&sub]).unwrap();
 
         let (entries, valid_src) = resolve_project_classpath(&sub);
         assert_eq!(valid_src.kind, ClasspathSourceKind::CachedGradleProbe);
@@ -5237,7 +5435,7 @@ mod tests {
             "project_dir": root,
         }]);
         let cached = cache.join("root-probe.json");
-        fs::write(&cached, serde_json::to_vec(&record).unwrap()).unwrap();
+        let probe_bytes = serde_json::to_vec(&record).unwrap();
 
         let set_mtime = |path: &Path, t: std::time::SystemTime| {
             fs::File::options()
@@ -5266,6 +5464,9 @@ mod tests {
         for p in &ignored_files {
             set_mtime(p, future);
         }
+
+        fs::write(&cached, &probe_bytes).unwrap();
+        persist_cached_gradle_probe_inventory(&root, &cached, &probe_bytes, &[&root]).unwrap();
 
         let (entries, valid_src) = resolve_project_classpath(&root);
         assert_eq!(valid_src.kind, ClasspathSourceKind::CachedGradleProbe);
@@ -5433,7 +5634,7 @@ mod tests {
             "project_dir": root,
         }]);
         let cached = cache.join("probe.json");
-        fs::write(&cached, serde_json::to_vec(&record).unwrap()).unwrap();
+        let probe_bytes = serde_json::to_vec(&record).unwrap();
 
         let set_mtime = |path: &Path, t: std::time::SystemTime| {
             fs::File::options()
@@ -5458,6 +5659,9 @@ mod tests {
             set_mtime(p, old);
         }
         set_mtime(&ignored_build_dir, future);
+
+        fs::write(&cached, &probe_bytes).unwrap();
+        persist_cached_gradle_probe_inventory(&root, &cached, &probe_bytes, &[&root]).unwrap();
 
         let (entries, valid_src) = resolve_project_classpath(&root);
         assert_eq!(valid_src.kind, ClasspathSourceKind::CachedGradleProbe);
@@ -5510,7 +5714,7 @@ mod tests {
             "project_dir": root,
         }]);
         let cached = cache.join("probe.json");
-        fs::write(&cached, serde_json::to_vec(&record).unwrap()).unwrap();
+        let probe_bytes = serde_json::to_vec(&record).unwrap();
 
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         for p in [&root_build, &optional_gradle] {
@@ -5522,7 +5726,10 @@ mod tests {
                 .unwrap();
         }
 
-        // First lookup succeeds and persists build-input inventory sidecar.
+        fs::write(&cached, &probe_bytes).unwrap();
+        persist_cached_gradle_probe_inventory(&root, &cached, &probe_bytes, &[&root]).unwrap();
+
+        // First lookup succeeds with persisted v2 build-input inventory sidecar.
         let (entries, hit_src) = resolve_project_classpath(&root);
         assert_eq!(hit_src.kind, ClasspathSourceKind::CachedGradleProbe);
         assert_eq!(entries, vec![root.join("build/classes/java/test"), dep.clone()]);
@@ -5539,18 +5746,32 @@ mod tests {
             deleted_src.notes
         );
 
-        // Embedded `build_inputs` inventory also invalidates immediately before any prior lookup.
+        // Embedded `build_inputs` inventory (with SHA-256 digests) also invalidates when an input is deleted.
+        let build_raw = fs::read(&root_build).unwrap();
+        let build_meta = fs::metadata(&root_build).unwrap();
         let embedded_file = cache.join("embedded.json");
         let embedded_rec = serde_json::json!([{
             "classpath": [root.join("build/classes/java/test"), dep],
             "task_path": ":test",
             "project_dir": root,
+            "build_inputs_schema_version": PROBE_INPUT_INVENTORY_SCHEMA_VERSION,
             "build_inputs": [
-                { "rel_path": "build.gradle" },
-                { "rel_path": "optional.gradle" }
+                {
+                    "rel_path": "build.gradle",
+                    "len": build_meta.len(),
+                    "modified_nanos": system_time_nanos(build_meta.modified().unwrap()),
+                    "sha256": sha256_prefixed(&build_raw),
+                },
+                {
+                    "rel_path": "optional.gradle",
+                    "len": 15,
+                    "modified_nanos": system_time_nanos(old),
+                    "sha256": sha256_prefixed(b"dependencies {}\n"),
+                }
             ]
         }]);
         fs::remove_file(&cached).unwrap();
+        let _ = fs::remove_file(probe_inventory_sidecar_path(&cached));
         fs::write(&embedded_file, serde_json::to_vec(&embedded_rec).unwrap()).unwrap();
         let (_, embedded_stale) = resolve_project_classpath(&root);
         assert_eq!(embedded_stale.kind, ClasspathSourceKind::HeuristicDiscovery);
@@ -5825,5 +6046,322 @@ mod tests {
         assert!(rep.resolutions[1]
             .diagnosis
             .contains("com/acme/SpoofedBase"));
+    }
+
+    #[test]
+    fn ac_stat_06_preserves_literal_backslashes_in_zip_entries_and_classifies_forward_slash_only() {
+        assert_eq!(classify_jar_class_entry("p\\C.class"), None);
+        assert_eq!(classify_jar_class_entry("\\p\\C.class"), None);
+        assert_eq!(
+            classify_jar_class_entry("META-INF\\versions\\17\\p\\C.class"),
+            None
+        );
+        assert_eq!(
+            classify_jar_class_entry("META-INF/versions/17/p\\C.class"),
+            None
+        );
+        assert_eq!(
+            classify_jar_class_entry("p/C.class"),
+            Some((0, "p/C.class".to_string()))
+        );
+        assert!(!is_manifest_path("META-INF\\MANIFEST.MF"));
+        assert!(!is_manifest_path("meta-inf\\manifest.mf"));
+        assert!(is_manifest_path("META-INF/MANIFEST.MF"));
+
+        let dir = tempdir().unwrap();
+        let legit = build_minimal_class(
+            "p/C",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "ok",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let bogus = build_minimal_class("p/C", "java/lang/Object", &[], &[], &[], false);
+        let mr_only = build_minimal_class(
+            "p/MrOnly",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "ok",
+                descriptor: "()V",
+            }],
+            false,
+        );
+
+        // 1. `p\C.class` must neither overwrite nor duplicate `p/C.class`, and literal `\`
+        //    resources stay distinct from forward-slash resources.
+        let mixed_jar = dir.path().join("mixed.jar");
+        fs::write(
+            &mixed_jar,
+            build_stored_jar(&[
+                ("p/C.class", &legit),
+                ("p\\C.class", &bogus),
+                ("cfg\\app.properties", b"kind=backslash\n"),
+                ("cfg/app.properties", b"kind=slash\n"),
+            ]),
+        )
+        .unwrap();
+        let rep_mixed = audit_classpath(&[mixed_jar.clone()], &["p.C#ok()V".to_string()]).unwrap();
+        assert_eq!(rep_mixed.resolutions[0].winner_has_member, Some(true));
+        assert!(rep_mixed.duplicates.is_empty(), "{:?}", rep_mixed.duplicates);
+        assert_eq!(rep_mixed.resources_indexed, 4);
+
+        // Duplicate `cfg\app.properties` across two JARs preserves literal `\` in resource_path.
+        let other_bs = dir.path().join("other-bs.jar");
+        fs::write(
+            &other_bs,
+            build_stored_jar(&[("cfg\\app.properties", b"kind=other\n")]),
+        )
+        .unwrap();
+        let rep_dup = audit_classpath(&[mixed_jar, other_bs], &[]).unwrap();
+        assert_eq!(rep_dup.duplicates.len(), 1);
+        assert_eq!(rep_dup.duplicates[0].resource_path, "cfg\\app.properties");
+        assert!(rep_dup.duplicates[0].bytes_differ);
+
+        // 2. `META-INF\MANIFEST.MF` must not enable Multi-Release, and `p\C.class` alone does
+        //    not satisfy lookup for `p.C`.
+        let bs_only_jar = dir.path().join("bs-only.jar");
+        fs::write(
+            &bs_only_jar,
+            build_stored_jar(&[
+                (
+                    "META-INF\\MANIFEST.MF",
+                    b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n",
+                ),
+                ("p\\C.class", &legit),
+                ("META-INF/versions/17/p/MrOnly.class", &mr_only),
+            ]),
+        )
+        .unwrap();
+        let rep_bs_only = audit_classpath(
+            &[bs_only_jar],
+            &["p.C#ok()V".to_string(), "p.MrOnly#ok()V".to_string()],
+        )
+        .unwrap();
+        assert!(!rep_bs_only.resolutions[0].class_found);
+        assert!(!rep_bs_only.resolutions[1].class_found);
+    }
+
+    #[test]
+    fn ac_stat_03_rejects_inventory_less_probes_and_catches_deletion_before_first_lookup() {
+        let dir = tempdir().unwrap();
+        let root = canonical_or_self(dir.path());
+        let cache = root.join(".rewind-rt/cache/classpath");
+        fs::create_dir_all(&cache).unwrap();
+
+        let root_build = root.join("build.gradle");
+        let optional_gradle = root.join("optional.gradle");
+        fs::write(&root_build, "apply from: 'optional.gradle'\n").unwrap();
+        fs::write(&optional_gradle, "dependencies {}\n").unwrap();
+
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for p in [&root_build, &optional_gradle] {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+
+        let dep = root.join("deps/lib-1.0.jar");
+        let record = serde_json::json!([{
+            "classpath": [root.join("build/classes/java/test"), dep],
+            "task_path": ":test",
+            "project_dir": root,
+        }]);
+        let probe_bytes = serde_json::to_vec(&record).unwrap();
+
+        // 1. An inventory-less probe (no `.inputs` sidecar and no embedded `build_inputs`) MUST be
+        //    rejected rather than lazily treated as fresh.
+        let no_inv = cache.join("no-inv.json");
+        fs::write(&no_inv, &probe_bytes).unwrap();
+        let (_, no_inv_src) = resolve_project_classpath(&root);
+        assert_eq!(no_inv_src.kind, ClasspathSourceKind::HeuristicDiscovery);
+        assert!(
+            no_inv_src
+                .notes
+                .iter()
+                .any(|n| n.contains("no build-input inventory")),
+            "expected missing-inventory rejection note, got {:?}",
+            no_inv_src.notes
+        );
+        assert!(
+            !probe_inventory_sidecar_path(&no_inv).exists(),
+            "missing inventory must never be lazily fabricated on lookup"
+        );
+
+        // 2. When inventory IS persisted at probe production time and `optional.gradle` is deleted
+        //    BEFORE the very first lookup, the lookup must reject the probe immediately.
+        fs::remove_file(&no_inv).unwrap();
+        let with_inv = cache.join("with-inv.json");
+        fs::write(&with_inv, &probe_bytes).unwrap();
+        persist_cached_gradle_probe_inventory(&root, &with_inv, &probe_bytes, &[&root]).unwrap();
+        fs::remove_file(&optional_gradle).unwrap();
+
+        let (_, deleted_before_lookup) = resolve_project_classpath(&root);
+        assert_eq!(
+            deleted_before_lookup.kind,
+            ClasspathSourceKind::HeuristicDiscovery
+        );
+        assert!(
+            deleted_before_lookup
+                .notes
+                .iter()
+                .any(|n| n.contains("ignored cached Gradle probe") && n.contains("optional.gradle")),
+            "expected deletion note on first lookup, got {:?}",
+            deleted_before_lookup.notes
+        );
+    }
+
+    #[test]
+    fn ac_stat_04_catches_same_length_mtime_preserving_edits_and_rejects_legacy_schemas() {
+        let dir = tempdir().unwrap();
+        let root = canonical_or_self(dir.path());
+        let cache = root.join(".rewind-rt/cache/classpath");
+        fs::create_dir_all(&cache).unwrap();
+
+        let build_file = root.join("build.gradle");
+        let applied_file = root.join("deps.gradle");
+        fs::write(&build_file, "apply from: 'deps.gradle'\n").unwrap();
+        fs::write(&applied_file, "ext.dep = 'v1'\n").unwrap();
+
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let set_mtime = |path: &Path, t: std::time::SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        set_mtime(&build_file, old);
+        set_mtime(&applied_file, old);
+
+        let dep = root.join("deps/lib-1.0.jar");
+        let record = serde_json::json!([{
+            "classpath": [root.join("build/classes/java/test"), dep],
+            "task_path": ":test",
+            "project_dir": root,
+        }]);
+        let probe_bytes = serde_json::to_vec(&record).unwrap();
+        let probe_file = cache.join("probe.json");
+        fs::write(&probe_file, &probe_bytes).unwrap();
+        persist_cached_gradle_probe_inventory(&root, &probe_file, &probe_bytes, &[&root]).unwrap();
+
+        // Baseline lookup hits.
+        let (_, hit) = resolve_project_classpath(&root);
+        assert_eq!(hit.kind, ClasspathSourceKind::CachedGradleProbe);
+
+        // 1. Same-length mtime-preserving edit to `deps.gradle` MUST invalidate via SHA-256 digest!
+        let before_len = fs::metadata(&applied_file).unwrap().len();
+        fs::write(&applied_file, "ext.dep = 'v2'\n").unwrap();
+        let after_len = fs::metadata(&applied_file).unwrap().len();
+        assert_eq!(before_len, after_len);
+        set_mtime(&applied_file, old);
+
+        let (_, tampered_src) = resolve_project_classpath(&root);
+        assert_eq!(tampered_src.kind, ClasspathSourceKind::HeuristicDiscovery);
+        assert!(
+            tampered_src
+                .notes
+                .iter()
+                .any(|n| n.contains("ignored cached Gradle probe") && n.contains("deps.gradle")),
+            "expected SHA-256 invalidation note, got {:?}",
+            tampered_src.notes
+        );
+
+        // Restore `deps.gradle` -> hits again.
+        fs::write(&applied_file, "ext.dep = 'v1'\n").unwrap();
+        set_mtime(&applied_file, old);
+        assert_eq!(
+            resolve_project_classpath(&root).1.kind,
+            ClasspathSourceKind::CachedGradleProbe
+        );
+
+        // 2. Legacy sidecar without `schema_version` / `sha256` MUST be rejected.
+        let written_nanos = system_time_nanos(fs::metadata(&probe_file).unwrap().modified().unwrap());
+        let legacy_sidecar = serde_json::json!({
+            "probe_sha256": sha256_prefixed(&probe_bytes),
+            "probe_written_nanos": written_nanos,
+            "by_project": {
+                root.to_string_lossy().into_owned(): [
+                    {
+                        "rel_path": "build.gradle",
+                        "len": fs::metadata(&build_file).unwrap().len(),
+                        "modified_nanos": system_time_nanos(old),
+                    },
+                    {
+                        "rel_path": "deps.gradle",
+                        "len": before_len,
+                        "modified_nanos": system_time_nanos(old),
+                    }
+                ]
+            }
+        });
+        fs::write(
+            probe_inventory_sidecar_path(&probe_file),
+            serde_json::to_vec(&legacy_sidecar).unwrap(),
+        )
+        .unwrap();
+        let (_, legacy_sidecar_src) = resolve_project_classpath(&root);
+        assert_eq!(
+            legacy_sidecar_src.kind,
+            ClasspathSourceKind::HeuristicDiscovery
+        );
+        assert!(
+            legacy_sidecar_src
+                .notes
+                .iter()
+                .any(|n| n.contains("legacy schema")),
+            "expected legacy sidecar rejection note, got {:?}",
+            legacy_sidecar_src.notes
+        );
+
+        // 3. Legacy embedded `build_inputs` without `sha256` MUST be rejected.
+        let _ = fs::remove_file(&probe_file);
+        let _ = fs::remove_file(probe_inventory_sidecar_path(&probe_file));
+        let legacy_embedded = serde_json::json!([{
+            "classpath": [root.join("build/classes/java/test"), dep],
+            "task_path": ":test",
+            "project_dir": root,
+            "build_inputs": [
+                {
+                    "rel_path": "build.gradle",
+                    "len": fs::metadata(&build_file).unwrap().len(),
+                    "modified_nanos": system_time_nanos(old),
+                },
+                {
+                    "rel_path": "deps.gradle",
+                    "len": before_len,
+                    "modified_nanos": system_time_nanos(old),
+                }
+            ]
+        }]);
+        fs::write(
+            cache.join("legacy-embedded.json"),
+            serde_json::to_vec(&legacy_embedded).unwrap(),
+        )
+        .unwrap();
+        let (_, legacy_embedded_src) = resolve_project_classpath(&root);
+        assert_eq!(
+            legacy_embedded_src.kind,
+            ClasspathSourceKind::HeuristicDiscovery
+        );
+        assert!(
+            legacy_embedded_src
+                .notes
+                .iter()
+                .any(|n| n.contains("legacy schema")),
+            "expected legacy embedded rejection note, got {:?}",
+            legacy_embedded_src.notes
+        );
     }
 }

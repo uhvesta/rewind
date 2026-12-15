@@ -894,8 +894,8 @@ public class WaveABJvmFixesTest {
 
     @Test
     void scheduledThreadPoolPrestartsCooperativeWorkersWithoutSuperclassLeak(@TempDir Path dir) throws Throwable {
+        List<Thread> createdThreads = Collections.synchronizedList(new ArrayList<>());
         RewindScheduler.SessionResult res = runSession(baseConfig(dir.resolve("ab05"), 501L), sched -> {
-            List<Thread> createdThreads = Collections.synchronizedList(new ArrayList<>());
             ThreadFactory tf = r -> {
                 RewindThread t = new RewindThread(r, "ab05-worker-" + createdThreads.size());
                 createdThreads.add(t);
@@ -937,7 +937,8 @@ public class WaveABJvmFixesTest {
                 assertEquals(0, stpe.getPoolSize());
                 for (Thread t : createdThreads) {
                     RewindHooks.threadJoin(t, "AB05.java", 1);
-                    assertFalse(t.isAlive(), "Prestarted cooperative worker must exit cleanly on shutdown");
+                    assertFalse(RewindHooks.threadIsAlive(t),
+                            "Prestarted cooperative worker must exit cleanly on shutdown");
                 }
             }
 
@@ -953,6 +954,10 @@ public class WaveABJvmFixesTest {
             }
         });
         assertEquals("pass", res.status, describe(res));
+        for (Thread t : createdThreads) {
+            t.join(5_000L);
+            assertFalse(t.isAlive(), "Prestarted cooperative worker OS thread must exit cleanly on shutdown");
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1453,9 +1458,9 @@ public class WaveABJvmFixesTest {
                 t2Finished.set(true);
             });
 
+            t1EnteredIo.set(true);
             Object tok1 = sched.suspendForExternalIo("io.write", "AB11.java:3", noopCancel);
             try {
-                t1EnteredIo.set(true);
                 assertTrue(allowThread1Return.await(5L, TimeUnit.SECONDS));
                 if (delayFirstReturn.get()) {
                     // In replay, let t2 reach resumeFromExternalIo first (claiming activeTid = -2)
@@ -1513,12 +1518,12 @@ public class WaveABJvmFixesTest {
                 }
             });
 
+            t1In.set(true);
             Object tok1 = sched.suspendForExternalIo("io.write", "AB11.java:12", () -> {
                 cancel1Closed.set(true);
                 hangLatch1.countDown();
             });
             try {
-                t1In.set(true);
                 hangLatch1.await(5L, TimeUnit.SECONDS);
             } finally {
                 sched.resumeFromExternalIo(tok1);

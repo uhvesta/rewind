@@ -3720,4 +3720,152 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
         assert!(is_uncacheable_inputs_hash(m_missing.inputs_hash.as_deref().unwrap()));
         assert!(is_uncacheable_inputs_hash(&resolved.adapter.launch_fingerprint(&req)));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn ac_rust_03_jvm_backend_multi_hash_targets_trigger_order_triage_as_suite() {
+        use crate::agent::tests::{
+            write_executable_java_stub, write_fake_file, EnvVarGuard, TestTempDir,
+        };
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_core::runner::{RunMode, RunRequest, WorkerAdapter, WorkerCommand};
+        use rewind_core::schema::{PerturbationConfig, StrategyKind};
+        use rewind_core::store::RunStore;
+        use rewind_core::triage::{run_triage, TriageCategory, TriageRequest};
+
+        let _env = EnvVarGuard::acquire(&["JAVA_HOME", "REWIND_AGENT_JAR"]);
+        let root = TestTempDir::new("ac_rust_03_jvm_suite");
+        let root_canon = std::fs::canonicalize(root.path()).unwrap();
+        let jdk_dir = root_canon.join("jdk");
+        let java_exe = jdk_dir.join("bin/java");
+        write_executable_java_stub(&java_exe, "21.0.5");
+        _env.set("JAVA_HOME", &jdk_dir);
+        let agent_jar = root_canon.join("agent.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+        let classes = root_canon.join("classes");
+        std::fs::create_dir_all(&classes).unwrap();
+
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "--cp",
+            classes.to_str().unwrap(),
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--junit",
+            "check",
+            "--",
+            "com.example.Suite#testOne",
+            "com.example.Suite#testTwo",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let backend = JvmBackend { extra: cli.extra };
+        let resolved = backend
+            .resolve_for_check_in(&check_args, 30_000_000_000, &root_canon)
+            .unwrap();
+        assert_eq!(
+            resolved.target,
+            "com.example.Suite#testOne com.example.Suite#testTwo"
+        );
+        assert_eq!(resolved.target_kind, "junit");
+
+        struct JvmSeedFlipAdapter {
+            cwd: std::path::PathBuf,
+        }
+        impl WorkerAdapter for JvmSeedFlipAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                _run_dir: &std::path::Path,
+                _config_path: &std::path::Path,
+            ) -> Result<WorkerCommand> {
+                let fail = req.perturbations.test_order_seed == Some(1);
+                let script = if fail {
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"line","loc":"Suite.java:10","res":"","detail":""}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{"kind":"assertion","message":"order flip","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+exit 1
+"#
+                } else {
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"line","loc":"Suite.java:10","res":"","detail":""}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":null}
+EOF
+exit 0
+"#
+                };
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: Some(self.cwd.clone()),
+                })
+            }
+        }
+
+        let base_req = RunRequest {
+            runtime: resolved.runtime,
+            target: resolved.target,
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            debug: false,
+            inputs_hash: resolved.inputs_hash,
+            runtime_version: resolved.runtime_version,
+            unmanaged_block_ms: 2000,
+            target_kind: resolved.target_kind,
+            preempt_on: resolved.preempt_on,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: resolved.virtual_cpus,
+            timezone: resolved.timezone,
+            locale: resolved.locale,
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: 5000,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
+        };
+        let mut triage_req = TriageRequest::new(base_req, root_canon.clone());
+        triage_req.suite_tests = check_args.target.clone();
+        let store = RunStore::new(root_canon.join("runs"));
+        let report =
+            run_triage(&store, &JvmSeedFlipAdapter { cwd: root_canon }, &triage_req).unwrap();
+        assert_eq!(report.category, TriageCategory::OrderDependency);
+        assert!(report.order_dependent);
+        assert_eq!(report.runs_executed, 2);
+    }
 }

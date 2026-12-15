@@ -94,6 +94,8 @@ static bool trace_file_contains_path(const char *file_path,
 #define TEST_OPENAT(dfd, p, flags) rewind_openat(dfd, p, flags)
 #define TEST_STAT(p, st) rewind_stat(p, st)
 #define TEST_LSTAT(p, st) rewind_lstat(p, st)
+#define TEST_RENAME(oldp, newp) rewind_rename(oldp, newp)
+#define TEST_RENAMEAT(odfd, oldp, ndfd, newp) rewind_renameat(odfd, oldp, ndfd, newp)
 #else
 #define TEST_CLOSE(fd) close(fd)
 #define TEST_DUP2(oldfd, newfd) dup2(oldfd, newfd)
@@ -101,6 +103,8 @@ static bool trace_file_contains_path(const char *file_path,
 #define TEST_OPENAT(dfd, p, flags) openat(dfd, p, flags)
 #define TEST_STAT(p, st) stat(p, st)
 #define TEST_LSTAT(p, st) lstat(p, st)
+#define TEST_RENAME(oldp, newp) rename(oldp, newp)
+#define TEST_RENAMEAT(odfd, oldp, ndfd, newp) renameat(odfd, oldp, ndfd, newp)
 #endif
 
 static void reset_trace_state_for_test(void) {
@@ -901,6 +905,130 @@ static void test_relative_trace_dest_across_fork_and_chdir(const char *tmp_dir) 
     CHECK(rmdir(work_root) == 0);
 }
 
+static void test_rename_destination_canonicalizes_parent_when_leaf_missing(const char *tmp_dir) {
+    /* AC-GBN-06: rename destinations (no-follow) canonicalize the existing parent
+     * directory and append the literal final component even when the leaf does
+     * not exist yet and the path contains no '..'. */
+    reset_trace_state_for_test();
+    char trace_base[4096];
+    int n = snprintf(trace_base, sizeof(trace_base), "%s/rename_dest.rwtr", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(trace_base));
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    char real_dir[4608];
+    char dir_link[4608];
+    CHECK(snprintf(real_dir, sizeof(real_dir), "%s/ac06_real_dir", tmp_dir) > 0);
+    CHECK(snprintf(dir_link, sizeof(dir_link), "%s/ac06_link", tmp_dir) > 0);
+    CHECK(mkdir(real_dir, 0755) == 0);
+    CHECK(symlink(real_dir, dir_link) == 0);
+
+    char canon_real[4096];
+    CHECK(realpath(real_dir, canon_real) != NULL);
+
+    char src_abs[4608];
+    char dest_abs_req[4608];
+    char dest_abs_canon[4608];
+    CHECK(snprintf(src_abs, sizeof(src_abs), "%s/src_abs.txt", dir_link) > 0);
+    CHECK(snprintf(dest_abs_req, sizeof(dest_abs_req), "%s/dest_abs_new.txt", dir_link) > 0);
+    CHECK(snprintf(dest_abs_canon, sizeof(dest_abs_canon), "%s/dest_abs_new.txt", canon_real) > 0);
+
+    int wfd = rewind_raw_open(src_abs, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(wfd >= 0);
+    CHECK(rewind_raw_close(wfd) == 0);
+
+    char src_rel_full[4608];
+    CHECK(snprintf(src_rel_full, sizeof(src_rel_full), "%s/rel_src.txt", dir_link) > 0);
+    wfd = rewind_raw_open(src_rel_full, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(wfd >= 0);
+    CHECK(rewind_raw_close(wfd) == 0);
+
+    char src_at_full[4608];
+    CHECK(snprintf(src_at_full, sizeof(src_at_full), "%s/at_src.txt", dir_link) > 0);
+    wfd = rewind_raw_open(src_at_full, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(wfd >= 0);
+    CHECK(rewind_raw_close(wfd) == 0);
+
+    char other_target[4608];
+    char canon_other_target[4096];
+    char existing_sym_leaf[4608];
+    char over_src[4608];
+    char expected_sym_canon[4608];
+    CHECK(snprintf(other_target, sizeof(other_target), "%s/ac06_other.txt", tmp_dir) > 0);
+    wfd = rewind_raw_open(other_target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(wfd >= 0);
+    CHECK(rewind_raw_close(wfd) == 0);
+    CHECK(realpath(other_target, canon_other_target) != NULL);
+
+    CHECK(snprintf(existing_sym_leaf, sizeof(existing_sym_leaf), "%s/sym_leaf.txt", dir_link) > 0);
+    CHECK(symlink(other_target, existing_sym_leaf) == 0);
+    CHECK(snprintf(expected_sym_canon, sizeof(expected_sym_canon), "%s/sym_leaf.txt", canon_real) > 0);
+
+    CHECK(snprintf(over_src, sizeof(over_src), "%s/over_src.txt", dir_link) > 0);
+    wfd = rewind_raw_open(over_src, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(wfd >= 0);
+    CHECK(rewind_raw_close(wfd) == 0);
+
+    CHECK(rewind_trace_sink_ready());
+
+    /* 1. Absolute rename to non-existent leaf under symlink parent (no '..'). */
+    CHECK(TEST_RENAME(src_abs, dest_abs_req) == 0);
+
+    /* 2. Relative rename to non-existent leaf under symlink parent (no '..'). */
+    char orig_cwd[4096];
+    CHECK(getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
+    CHECK(chdir(tmp_dir) == 0);
+    char cur_cwd[4096];
+    CHECK(getcwd(cur_cwd, sizeof(cur_cwd)) != NULL);
+    char dest_rel_req[4608];
+    char dest_rel_canon[4608];
+    CHECK(snprintf(dest_rel_req, sizeof(dest_rel_req), "%s/ac06_link/rel_dest_new.txt", cur_cwd) > 0);
+    CHECK(snprintf(dest_rel_canon, sizeof(dest_rel_canon), "%s/rel_dest_new.txt", canon_real) > 0);
+    CHECK(TEST_RENAME("ac06_link/rel_src.txt", "ac06_link/rel_dest_new.txt") == 0);
+    CHECK(chdir(orig_cwd) == 0);
+
+    /* 3. renameat to non-existent leaf under dirfd opened on symlink parent (no '..'). */
+    int dfd = rewind_raw_open(dir_link, O_RDONLY, 0);
+    CHECK(dfd >= 0);
+    CHECK(TEST_RENAMEAT(dfd, "at_src.txt", dfd, "at_dest_new.txt") == 0);
+    CHECK(rewind_raw_close(dfd) == 0);
+
+    /* 4. Rename onto existing symlink leaf must still preserve leaf (no-follow). */
+    CHECK(TEST_RENAME(over_src, existing_sym_leaf) == 0);
+
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_RENAME, dest_abs_req, dest_abs_canon) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_RENAME, dest_rel_req, dest_rel_canon) == 1u);
+
+    char at_req_canon[4608];
+    char at_req_raw[4608];
+    CHECK(snprintf(at_req_canon, sizeof(at_req_canon), "%s/at_dest_new.txt", canon_real) > 0);
+    CHECK(snprintf(at_req_raw, sizeof(at_req_raw), "%s/at_dest_new.txt", dir_link) > 0);
+    size_t at_c = trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_RENAME, at_req_canon, at_req_canon);
+    size_t at_r = trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_RENAME, at_req_raw, at_req_canon);
+    CHECK(at_c + at_r == 1u);
+
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_RENAME, existing_sym_leaf, expected_sym_canon) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_RENAME, existing_sym_leaf, canon_other_target) == 0u);
+
+    int sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    CHECK(TEST_CLOSE(sink_fd) == 0);
+
+    CHECK(unlink(g_trace_file_path) == 0);
+    CHECK(unlink(dest_abs_canon) == 0);
+    CHECK(unlink(dest_rel_canon) == 0);
+    CHECK(unlink(at_req_canon) == 0);
+    CHECK(unlink(expected_sym_canon) == 0);
+    CHECK(unlink(other_target) == 0);
+    CHECK(unlink(dir_link) == 0);
+    CHECK(rmdir(real_dir) == 0);
+}
+
 int main(void) {
     char tmp_dir[] = "/tmp/rewind-trace-test.XXXXXX";
     CHECK(mkdtemp(tmp_dir) != NULL);
@@ -993,6 +1121,7 @@ int main(void) {
     test_symlink_resolution_and_dedup_on_repoint(tmp_dir);
     test_lstat_trailing_slash_follows_directory_symlink(tmp_dir);
     test_relative_trace_dest_across_fork_and_chdir(tmp_dir);
+    test_rename_destination_canonicalizes_parent_when_leaf_missing(tmp_dir);
 
     rmdir(tmp_dir);
     printf("PASS: rewind_trace_test\n");

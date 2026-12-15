@@ -7134,7 +7134,11 @@ fn gradle_probe_cache_key(
             || build_logic(entry.path())
         {
             let meta = entry.metadata()?;
-            files.insert(entry.path().to_owned(), (meta.len(), meta.modified()?));
+            let digest = crate::hash::sha256_hex(&fs::read(entry.path())?);
+            files.insert(
+                entry.path().to_owned(),
+                (meta.len(), meta.modified()?, digest),
+            );
         }
     }
     // The wrapper runs on JAVA_HOME, else on the first `java` on PATH.
@@ -7222,13 +7226,24 @@ pub fn probe_gradle_tasks_with(
     let key = gradle_probe_cache_key(&root, &wrapper, task, props, &script, env)?;
     let cache = root.join(".rewind-rt/cache/classpath");
     let dest = cache.join(format!("{key}.json"));
-    if let Some(data) = fs::read(&dest)
-        .ok()
-        .filter(|_| !env.no_cache)
-        .and_then(|bytes| serde_json::from_slice::<Vec<GradleTaskProbeMetadata>>(&bytes).ok())
-        .filter(|data| cached_gradle_probes_valid(data))
-    {
-        return Ok(data);
+    if let Some(bytes) = fs::read(&dest).ok().filter(|_| !env.no_cache) {
+        if let Some(data) = serde_json::from_slice::<Vec<GradleTaskProbeMetadata>>(&bytes)
+            .ok()
+            .filter(|data| cached_gradle_probes_valid(data))
+        {
+            let project_dirs: Vec<&Path> = data
+                .iter()
+                .map(|p| p.project_dir.as_deref().unwrap_or(&root))
+                .collect();
+            if crate::classpath_audit::cached_gradle_probe_inventory_is_fresh(
+                &root,
+                &dest,
+                &bytes,
+                &project_dirs,
+            ) {
+                return Ok(data);
+            }
+        }
     }
     fs::create_dir_all(&cache)?;
     let id = CLONE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -7267,8 +7282,19 @@ pub fn probe_gradle_tasks_with(
         let data = parse_gradle_task_probes(&String::from_utf8(output.stdout)?)?;
         let scrubber = crate::bazel_wrap::SecretScrubber::from_ambient_env();
         let scrubbed = scrub_gradle_task_probes_for_cache(&data, &scrubber);
-        fs::write(&tmp, serde_json::to_vec(&scrubbed)?)?;
+        let encoded = serde_json::to_vec(&scrubbed)?;
+        fs::write(&tmp, &encoded)?;
         fs::rename(&tmp, &dest)?;
+        let project_dirs: Vec<&Path> = scrubbed
+            .iter()
+            .map(|p| p.project_dir.as_deref().unwrap_or(&root))
+            .collect();
+        crate::classpath_audit::persist_cached_gradle_probe_inventory(
+            &root,
+            &dest,
+            &encoded,
+            &project_dirs,
+        )?;
         Ok(data)
     })();
     let _ = fs::remove_file(tmp);
@@ -11202,6 +11228,107 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
         assert_eq!(
             classify_check_build_status(3, 3, 0, 1, true, 1),
             CheckBuildStatus::Clean
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ac_stat_03_04_probe_persists_sha256_inventory_and_refreshes_stale_or_legacy_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let build_file = root.join("build.gradle");
+        let applied_file = root.join("deps.gradle");
+        fs::write(&build_file, "apply from: 'deps.gradle'\n").unwrap();
+        fs::write(&applied_file, "ext.dep = 'v1'\n").unwrap();
+
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for p in [&build_file, &applied_file] {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+
+        let jar = root.join("libs/dep.jar");
+        fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        fs::write(&jar, "jar").unwrap();
+        let wrapper = root.join("gradlew");
+        let count_file = root.join("probe-count");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho x >> \"{}\"\necho 'REWIND_TEST_TASK_PATH=:test'\necho 'REWIND_TEST_PROJECT_DIR={}'\necho 'REWIND_TEST_CLASSPATH={}'\n",
+                count_file.display(),
+                root.display(),
+                jar.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let task = make_gradle_test_task_info("test");
+        let props = GradleForwardedProperties::default();
+        let env = GradleProbeEnv::default();
+        let probe_count = || fs::read_to_string(&count_file).unwrap().lines().count();
+
+        // 1. Initial probe writes both `<key>.json` and `.inputs` sidecar, enabling `resolve_project_classpath`.
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(probe_count(), 1);
+        let (_, src1) = crate::classpath_audit::resolve_project_classpath(&root);
+        assert_eq!(
+            src1.kind,
+            crate::classpath_audit::ClasspathSourceKind::CachedGradleProbe
+        );
+
+        // Second probe hits cache because `.inputs` sidecar is present and fresh.
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(probe_count(), 1);
+
+        // 2. Same-length mtime-preserving edit to `deps.gradle` invalidates BOTH `resolve_project_classpath`
+        //    and `probe_gradle_tasks_with`, forcing a fresh probe and refreshed inventory.
+        fs::write(&applied_file, "ext.dep = 'v2'\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&applied_file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let (_, stale_src) = crate::classpath_audit::resolve_project_classpath(&root);
+        assert_eq!(
+            stale_src.kind,
+            crate::classpath_audit::ClasspathSourceKind::HeuristicDiscovery
+        );
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(probe_count(), 2);
+        let (_, fresh_src) = crate::classpath_audit::resolve_project_classpath(&root);
+        assert_eq!(
+            fresh_src.kind,
+            crate::classpath_audit::ClasspathSourceKind::CachedGradleProbe
+        );
+
+        // 3. Removing `.inputs` sidecar makes the probe inventory-less: `resolve_project_classpath`
+        //    rejects it and `probe_gradle_tasks_with` refreshes the probe and `.inputs` sidecar.
+        let cache_dir = root.join(".rewind-rt/cache/classpath");
+        let sidecar = fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "inputs"))
+            .expect("expected .inputs sidecar");
+        fs::remove_file(&sidecar).unwrap();
+        let (_, missing_inv_src) = crate::classpath_audit::resolve_project_classpath(&root);
+        assert_eq!(
+            missing_inv_src.kind,
+            crate::classpath_audit::ClasspathSourceKind::HeuristicDiscovery
+        );
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(probe_count(), 3);
+        assert!(sidecar.is_file());
+        assert_eq!(
+            crate::classpath_audit::resolve_project_classpath(&root).1.kind,
+            crate::classpath_audit::ClasspathSourceKind::CachedGradleProbe
         );
     }
 }

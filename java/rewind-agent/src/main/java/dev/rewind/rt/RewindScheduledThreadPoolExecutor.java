@@ -154,6 +154,22 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
         return delegate.awaitTermination(timeout, unit);
     }
 
+    int getCorePoolSizeRaw() {
+        return corePoolSize;
+    }
+
+    void setCorePoolSizeRaw(int corePoolSize) {
+        this.corePoolSize = corePoolSize;
+    }
+
+    int getMaximumPoolSizeRaw() {
+        return maximumPoolSize;
+    }
+
+    void setMaximumPoolSizeRaw(int maximumPoolSize) {
+        this.maximumPoolSize = maximumPoolSize;
+    }
+
     @Override
     public int getCorePoolSize() {
         return corePoolSize;
@@ -161,11 +177,17 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
 
     @Override
     public void setCorePoolSize(int corePoolSize) {
-        if (corePoolSize < 0) throw new IllegalArgumentException();
-        this.corePoolSize = corePoolSize;
-        if (delegate != null) {
-            delegate.setMaxPoolSize(Math.max(1, corePoolSize));
+        if (corePoolSize < 0) {
+            throw new IllegalArgumentException();
         }
+        if (delegate == null) {
+            if (corePoolSize > this.maximumPoolSize) {
+                throw new IllegalArgumentException();
+            }
+            this.corePoolSize = corePoolSize;
+            return;
+        }
+        delegate.updateCorePoolSize(corePoolSize, this);
     }
 
     @Override
@@ -185,8 +207,25 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
 
     @Override
     public void setMaximumPoolSize(int maximumPoolSize) {
-        if (maximumPoolSize <= 0 || maximumPoolSize < corePoolSize) throw new IllegalArgumentException();
-        this.maximumPoolSize = maximumPoolSize;
+        if (maximumPoolSize <= 0) {
+            throw new IllegalArgumentException();
+        }
+        if (delegate == null) {
+            if (maximumPoolSize < this.corePoolSize) {
+                throw new IllegalArgumentException();
+            }
+            this.maximumPoolSize = maximumPoolSize;
+            return;
+        }
+        delegate.updateMaximumPoolSize(maximumPoolSize, this);
+    }
+
+    @Override
+    public void setThreadFactory(ThreadFactory threadFactory) {
+        super.setThreadFactory(threadFactory);
+        if (delegate != null) {
+            delegate.setThreadFactory(threadFactory);
+        }
     }
 
     @Override
@@ -206,13 +245,13 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
 
     @Override
     public boolean prestartCoreThread() {
-        return delegate.prestartWorker(corePoolSize);
+        return delegate.prestartCoreWorker();
     }
 
     @Override
     public int prestartAllCoreThreads() {
         int n = 0;
-        while (delegate.prestartWorker(corePoolSize)) {
+        while (delegate.prestartCoreWorker()) {
             n++;
         }
         return n;

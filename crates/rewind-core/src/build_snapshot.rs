@@ -449,11 +449,10 @@ fn normalize_snapshot_project_dir(project_dir: &Path) -> PathBuf {
 }
 
 fn normalize_extra_output_rel_key(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         bail!("output_files entry must not be empty");
     }
-    let replaced = trimmed.replace('\\', "/");
+    let replaced = raw.replace('\\', "/");
     let raw_path = Path::new(&replaced);
     if raw_path.is_absolute() {
         bail!("output_files entry '{raw}' must be relative to the project directory");
@@ -655,7 +654,7 @@ fn hash_project_inputs_dir(
         if ft.is_dir() {
             if matches!(
                 name.to_str(),
-                Some(".git" | ".gradle" | ".rewind" | ".rewind-rt")
+                Some(".git" | ".gradle" | ".rewind" | ".rewind-rt" | ".rewind-gradle-home")
             ) {
                 continue;
             }
@@ -696,7 +695,7 @@ fn hash_project_inputs_dir(
                 Ok(meta) if meta.is_dir() => {
                     if matches!(
                         name.to_str(),
-                        Some(".git" | ".gradle" | ".rewind" | ".rewind-rt")
+                        Some(".git" | ".gradle" | ".rewind" | ".rewind-rt" | ".rewind-gradle-home")
                     ) {
                         hasher.update(b"SKIPPED_DIR\0");
                     } else if name == std::ffi::OsStr::new("build")
@@ -737,8 +736,8 @@ fn hash_project_inputs_dir(
             }
             hasher.update(b"\n");
         } else if ft.is_file() {
-            // Only skip Rewind's own internal files (`.rewind*` and root `rewind-*.log`)
-            // so user `*.log` inputs (e.g. `input.log`) participate in input fingerprinting.
+            // Only skip Rewind's own exact verifier-owned internal artifacts so user-owned
+            // `.rewind*` files (e.g. `config/.rewind-policy`) participate in input fingerprinting.
             if let Some(name_str) = name.to_str() {
                 if is_ignored_snapshot_input_file(is_root, name_str) {
                     continue;
@@ -755,10 +754,13 @@ fn hash_project_inputs_dir(
 }
 
 fn is_ignored_snapshot_input_file(is_root: bool, name_str: &str) -> bool {
-    name_str.starts_with(".rewind")
-        || (is_root
-            && ((name_str.starts_with("rewind-") && name_str.ends_with(".log"))
-                || (cfg!(test) && name_str == "invocations.log")))
+    is_root
+        && (name_str == ".rewind-jdk-manifest.json"
+            || (name_str.starts_with(".rewind-syscalls-")
+                && name_str.ends_with(".strace")
+                && name_str.len() > ".rewind-syscalls-.strace".len())
+            || (name_str.starts_with("rewind-") && name_str.ends_with(".log"))
+            || (cfg!(test) && name_str == "invocations.log"))
 }
 
 fn compute_project_input_fingerprint(
@@ -1922,8 +1924,7 @@ fn probe_capability_snapshot(prober: &dyn CapabilityProber, host_os: &str, host_
 }
 
 fn normalize_slash(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
+    raw.replace('\\', "/")
         .trim_start_matches("./")
         .to_string()
 }
@@ -2479,40 +2480,152 @@ pub struct BuildSyscallEvent {
 }
 
 fn unescape_trace_path(raw: &str) -> String {
-    let stripped = raw.strip_suffix("\\0").unwrap_or(raw);
-    stripped.replace("\\\\", "\\").replace("\\\"", "\"")
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= bytes.len() {
+            out.push(b'\\');
+            break;
+        }
+        let next = bytes[i + 1];
+        match next {
+            b'0'..=b'7' => {
+                let mut val = (next - b'0') as u16;
+                let mut consumed = 1usize;
+                while consumed < 3 && i + 1 + consumed < bytes.len() {
+                    let b = bytes[i + 1 + consumed];
+                    if !(b'0'..=b'7').contains(&b) {
+                        break;
+                    }
+                    let next_val = val * 8 + (b - b'0') as u16;
+                    if next_val > 0xFF {
+                        break;
+                    }
+                    val = next_val;
+                    consumed += 1;
+                }
+                if val != 0 {
+                    out.push(val as u8);
+                }
+                i += 1 + consumed;
+            }
+            b'x' => {
+                let hex_val = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let Some(d1) = bytes.get(i + 2).copied().and_then(hex_val) {
+                    let (val, consumed) =
+                        if let Some(d2) = bytes.get(i + 3).copied().and_then(hex_val) {
+                            ((d1 << 4) | d2, 2usize)
+                        } else {
+                            (d1, 1usize)
+                        };
+                    if val != 0 {
+                        out.push(val);
+                    }
+                    i += 2 + consumed;
+                } else {
+                    out.push(b'\\');
+                    out.push(b'x');
+                    i += 2;
+                }
+            }
+            b'a' => {
+                out.push(0x07);
+                i += 2;
+            }
+            b'b' => {
+                out.push(0x08);
+                i += 2;
+            }
+            b'e' => {
+                out.push(0x1B);
+                i += 2;
+            }
+            b'f' => {
+                out.push(0x0C);
+                i += 2;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 2;
+            }
+            b'r' => {
+                out.push(b'\r');
+                i += 2;
+            }
+            b't' => {
+                out.push(b'\t');
+                i += 2;
+            }
+            b'v' => {
+                out.push(0x0B);
+                i += 2;
+            }
+            b'\\' => {
+                out.push(b'\\');
+                i += 2;
+            }
+            b'"' => {
+                out.push(b'"');
+                i += 2;
+            }
+            b'\'' => {
+                out.push(b'\'');
+                i += 2;
+            }
+            b'?' => {
+                out.push(b'?');
+                i += 2;
+            }
+            other => {
+                out.push(b'\\');
+                out.push(other);
+                i += 2;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 fn extract_quoted_strings(arg_slice: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut chars = arg_slice.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '"' {
-            let mut buf = String::new();
-            while let Some(inner) = chars.next() {
-                if inner == '\\' {
-                    match chars.next() {
-                        Some('0') => {
-                            // Skip embedded NUL escape used by dtruss.
-                            continue;
-                        }
-                        Some(next_ch) => {
-                            buf.push('\\');
-                            buf.push(next_ch);
-                            continue;
-                        }
-                        None => {
-                            buf.push('\\');
-                            break;
-                        }
+    let bytes = arg_slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    if j + 1 < bytes.len() {
+                        j += 2;
+                    } else {
+                        j += 1;
+                        break;
                     }
+                    continue;
                 }
-                if inner == '"' {
+                if bytes[j] == b'"' {
                     break;
                 }
-                buf.push(inner);
+                j += 1;
             }
-            out.push(unescape_trace_path(&buf));
+            out.push(unescape_trace_path(&arg_slice[start..j]));
+            i = if j < bytes.len() { j + 1 } else { j };
+        } else {
+            i += 1;
         }
     }
     out
@@ -2741,14 +2854,13 @@ impl TraceCwdTracker {
     }
 
     fn chdir(&mut self, pid: &str, raw_path: &str) {
-        let trimmed = raw_path.trim();
-        if trimmed.is_empty() {
+        if raw_path.is_empty() {
             return;
         }
         let id = self.ensure_fs_id(pid);
-        let next = if is_trace_abs_path(trimmed) {
+        let next = if is_trace_abs_path(raw_path) {
             PidCwd::Absolute(normalize_slash(
-                &normalize_preserving_parent_dirs(Path::new(trimmed)).to_string_lossy(),
+                &normalize_preserving_parent_dirs(Path::new(raw_path)).to_string_lossy(),
             ))
         } else {
             match self
@@ -2759,14 +2871,14 @@ impl TraceCwdTracker {
             {
                 PidCwd::Absolute(abs) => {
                     let joined =
-                        normalize_preserving_parent_dirs(&Path::new(&abs).join(trimmed));
+                        normalize_preserving_parent_dirs(&Path::new(&abs).join(raw_path));
                     PidCwd::Absolute(normalize_slash(&joined.to_string_lossy()))
                 }
                 PidCwd::RelFromRoot(rel) => {
                     let base = if rel.is_empty() {
-                        PathBuf::from(trimmed)
+                        PathBuf::from(raw_path)
                     } else {
-                        Path::new(&rel).join(trimmed)
+                        Path::new(&rel).join(raw_path)
                     };
                     let norm = normalize_slash(
                         &normalize_preserving_parent_dirs(&base).to_string_lossy(),
@@ -2782,7 +2894,7 @@ impl TraceCwdTracker {
 
     fn fchdir(&mut self, pid: &str, fd_arg: Option<&str>, dir_base: Option<&str>) {
         let id = self.ensure_fs_id(pid);
-        if let Some(dir) = dir_base.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(dir) = dir_base.filter(|s| !s.is_empty()) {
             if is_trace_abs_path(dir) {
                 let norm = normalize_slash(
                     &normalize_preserving_parent_dirs(Path::new(dir)).to_string_lossy(),
@@ -2939,7 +3051,7 @@ fn resolve_dir_base_and_pathname_with_cwd(
     if raw_path.is_empty() || is_trace_abs_path(&raw_path) {
         return (raw_path, None);
     }
-    if let Some(dir) = base_dir.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(dir) = base_dir.filter(|s| !s.is_empty()) {
         if is_trace_abs_path(dir) {
             let joined = normalize_preserving_parent_dirs(&Path::new(dir).join(&raw_path));
             return (normalize_slash(&joined.to_string_lossy()), None);
@@ -2974,7 +3086,7 @@ fn extract_angle_bracket_path(arg: &str) -> Option<String> {
     let start = arg.find('<')?;
     let rest = &arg[start + 1..];
     let end = rest.rfind('>')?;
-    let inner = rest[..end].trim();
+    let inner = &rest[..end];
     if inner.is_empty() {
         None
     } else {
@@ -3792,7 +3904,7 @@ fn collect_declared_path_aliases(
     raw: &str,
     out: &mut BTreeSet<String>,
 ) {
-    let replaced = raw.trim().replace('\\', "/");
+    let replaced = raw.replace('\\', "/");
     if replaced.is_empty() {
         return;
     }
@@ -4160,11 +4272,10 @@ fn resolve_trace_path_in_project(
     project_dir: &Path,
     canonical_project: &Path,
 ) -> Option<String> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() || trimmed == "." {
+    if raw_path.is_empty() || raw_path == "." {
         return None;
     }
-    let p = Path::new(trimmed);
+    let p = Path::new(raw_path);
     let vm_ws = Path::new(DEFAULT_VM_WORKSPACE);
     let rel_str = if p.is_absolute() {
         let resolved_p = if !vm_ws.exists() {
@@ -4229,7 +4340,17 @@ fn is_gradle_scaffolding_path(rel: &str) -> bool {
         || rel == ".gradle"
         || rel.starts_with(".git/")
         || rel == ".git"
-        || rel.starts_with(".rewind")
+        || rel == ".rewind"
+        || rel.starts_with(".rewind/")
+        || rel == ".rewind-rt"
+        || rel.starts_with(".rewind-rt/")
+        || rel == ".rewind-gradle-home"
+        || rel.starts_with(".rewind-gradle-home/")
+        || rel == ".rewind-jdk-manifest.json"
+        || (!rel.contains('/')
+            && rel.starts_with(".rewind-syscalls-")
+            && rel.ends_with(".strace")
+            && rel.len() > ".rewind-syscalls-.strace".len())
         || rel.starts_with("gradle/wrapper/")
         || rel.starts_with("build/reports/rewind/")
 }
@@ -4274,7 +4395,7 @@ pub fn audit_build_syscalls_from_trace(
                                    seen_writes: &mut BTreeSet<(String, BuildSyscallOp)>,
                                    undeclared_writes: &mut Vec<BuildSyscallFinding>| {
         if let Some(fd) = unresolved_dirfd {
-            let norm_raw = normalize_slash(raw_path.trim());
+            let norm_raw = normalize_slash(raw_path);
             if norm_raw.is_empty() {
                 return;
             }
@@ -4315,7 +4436,7 @@ pub fn audit_build_syscalls_from_trace(
         match ev.op {
             BuildSyscallOp::OpenRead => {
                 if let Some(fd) = ev.unresolved_dirfd.as_deref() {
-                    let norm_raw = normalize_slash(ev.path.trim());
+                    let norm_raw = normalize_slash(&ev.path);
                     if !norm_raw.is_empty() {
                         let display_path = format!("<dirfd:{fd}>/{norm_raw}");
                         if seen_reads.insert((display_path.clone(), ev.op)) {
@@ -7289,7 +7410,7 @@ mod tests {
         fs::write(proj.path().join("build.gradle.kts"), "// ok\n").unwrap();
         fs::write(proj.path().join("input.log"), "mode=pass\n").unwrap();
         fs::write(proj.path().join("rewind-agent.log"), "diag-1\n").unwrap();
-        fs::write(proj.path().join(".rewind-scratch"), "scratch-1\n").unwrap();
+        fs::write(proj.path().join(".rewind-syscalls-1234.strace"), "scratch-1\n").unwrap();
 
         let cache_dir = tempdir().unwrap();
         let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
@@ -7339,7 +7460,7 @@ mod tests {
 
         // 2. Updating Rewind's own internal log/scratch files MUST NOT invalidate snapshot cache.
         fs::write(proj.path().join("rewind-agent.log"), "diag-2\n").unwrap();
-        fs::write(proj.path().join(".rewind-scratch"), "scratch-2\n").unwrap();
+        fs::write(proj.path().join(".rewind-syscalls-1234.strace"), "scratch-2\n").unwrap();
         calls.clear();
         let order_2 = vec![":p1".to_string(), ":s2".to_string()];
         let r_internal = evaluate_task_order_with_snapshot_cache(
@@ -8327,5 +8448,200 @@ mod tests {
         assert_eq!(rep.undeclared_reads[0].path, "..local-config");
         assert_eq!(rep.undeclared_writes.len(), 1);
         assert_eq!(rep.undeclared_writes[0].path, "sub/..env");
+    }
+
+    #[test]
+    fn ac_stat_01_snapshot_fingerprints_user_dot_rewind_prefixed_files() {
+        let _env_lock = crate::runner::tests::lock_clear_no_cache();
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("config")).unwrap();
+        fs::create_dir_all(proj.path().join(".rewind/runs")).unwrap();
+        fs::create_dir_all(proj.path().join(".rewind-rt/runs")).unwrap();
+        fs::create_dir_all(proj.path().join(".rewind-gradle-home/init.d")).unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "// ok\n").unwrap();
+        fs::write(proj.path().join("config/.rewind-policy"), "allow=v1\n").unwrap();
+        fs::write(proj.path().join(".rewind-policy"), "root=v1\n").unwrap();
+        fs::write(proj.path().join("config/.rewind-jdk-manifest.json"), "{\"v\":1}").unwrap();
+        fs::write(proj.path().join("config/.rewind-syscalls-1.strace"), "user=1\n").unwrap();
+        fs::write(proj.path().join(".rewind-jdk-manifest.json"), "{\"internal\":1}").unwrap();
+        fs::write(proj.path().join(".rewind-syscalls-999.strace"), "internal=1\n").unwrap();
+        fs::write(proj.path().join(".rewind/runs/r.json"), "1").unwrap();
+        fs::write(proj.path().join(".rewind-rt/runs/r.json"), "1").unwrap();
+        fs::write(proj.path().join(".rewind-gradle-home/init.d/i.gradle"), "1").unwrap();
+
+        let excluded = BTreeSet::new();
+        let fp_initial = compute_project_input_fingerprint(proj.path(), &excluded).unwrap();
+
+        // Mutating exact verifier-owned artifacts must NOT change the input fingerprint.
+        fs::write(proj.path().join(".rewind-jdk-manifest.json"), "{\"internal\":2}").unwrap();
+        fs::write(proj.path().join(".rewind-syscalls-999.strace"), "internal=2\n").unwrap();
+        fs::write(proj.path().join(".rewind/runs/r.json"), "2").unwrap();
+        fs::write(proj.path().join(".rewind-rt/runs/r.json"), "2").unwrap();
+        fs::write(proj.path().join(".rewind-gradle-home/init.d/i.gradle"), "2").unwrap();
+        assert_eq!(
+            compute_project_input_fingerprint(proj.path(), &excluded).unwrap(),
+            fp_initial,
+            "verifier-owned artifacts must remain excluded from snapshot fingerprint"
+        );
+
+        // Mutating any user-owned `.rewind*` file (root or nested) MUST change the fingerprint.
+        for user_file in [
+            "config/.rewind-policy",
+            ".rewind-policy",
+            "config/.rewind-jdk-manifest.json",
+            "config/.rewind-syscalls-1.strace",
+        ] {
+            let before = compute_project_input_fingerprint(proj.path(), &excluded).unwrap();
+            let path = proj.path().join(user_file);
+            let mut contents = fs::read_to_string(&path).unwrap();
+            contents.push_str("# mutated\n");
+            fs::write(&path, contents).unwrap();
+            let after = compute_project_input_fingerprint(proj.path(), &excluded).unwrap();
+            assert_ne!(
+                before, after,
+                "user file '{user_file}' must participate in snapshot input fingerprint"
+            );
+        }
+
+        // Also ensure syscall audit does NOT treat `config/.rewind-policy` or `.rewind-policy` as scaffolding.
+        assert!(!is_gradle_scaffolding_path("config/.rewind-policy"));
+        assert!(!is_gradle_scaffolding_path(".rewind-policy"));
+        assert!(is_gradle_scaffolding_path(".rewind/task-io-manifest.json"));
+        assert!(is_gradle_scaffolding_path(".rewind-syscalls-42.strace"));
+    }
+
+    #[test]
+    fn ac_stat_07_decodes_strace_octal_hex_and_c_escapes_before_utf8() {
+        let extracted = extract_quoted_strings(
+            r#""caf\303\251.txt", "\x63\x61\x66\xc3\xa9.txt", "\040spaced\t\n\"q\"\\b\0", "lit\\0""#,
+        );
+        assert_eq!(
+            extracted,
+            vec![
+                "café.txt".to_string(),
+                "café.txt".to_string(),
+                " spaced\t\n\"q\"\\b".to_string(),
+                "lit\\0".to_string(),
+            ]
+        );
+        assert_eq!(
+            extract_angle_bracket_path("3</proj/caf\\303\\251.txt>").as_deref(),
+            Some("/proj/café.txt")
+        );
+        assert_eq!(
+            extract_angle_bracket_path("4</proj/\\x6e\\x61\\xc3\\xafve\\040dir>").as_deref(),
+            Some("/proj/naïve dir")
+        );
+
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":app",
+                    "inputFiles": ["café.txt", "sub café/declared.txt"]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let p = proj.path().display().to_string();
+        let trace = format!(
+            "\
+10 openat(AT_FDCWD, \"{p}/caf\\303\\251.txt\", O_RDONLY) = 3
+10 openat(AT_FDCWD, \"{p}/na\\303\\257ve.txt\", O_RDONLY) = 4
+10 openat(5<{p}/sub\\040caf\\303\\251>, \"declared.txt\", O_RDONLY) = 6
+10 openat(AT_FDCWD, \"alias.txt\", O_RDONLY) = 7<{p}/y_caf\\303\\251.txt> <0.000010>
+10 fchdir(8<{p}/sub\\x20caf\\xc3\\xa9>) = 0
+10 openat(AT_FDCWD, \"undecl_via_fchdir.txt\", O_RDONLY) = 9
+"
+        );
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+        let rep = audit_build_syscalls_from_trace(&cfg, &trace, "strace").unwrap();
+        assert!(!rep.passed);
+        let reads: Vec<&str> = rep.undeclared_reads.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            reads,
+            vec![
+                "naïve.txt",
+                "y_café.txt",
+                "sub café/undecl_via_fchdir.txt",
+            ],
+            "unexpected undeclared_reads: {reads:?}"
+        );
+    }
+
+    #[test]
+    fn ac_stat_08_preserves_leading_and_trailing_whitespace_in_filenames() {
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::create_dir_all(proj.path().join("dir ")).unwrap();
+        fs::write(proj.path().join("config"), "no-space\n").unwrap();
+        fs::write(proj.path().join("config "), "trailing-space\n").unwrap();
+        fs::write(proj.path().join("dir /in.txt"), "ok\n").unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":app",
+                    "inputFiles": ["config", "dir /in.txt", " exact "]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let (_, declared_inputs, _) = load_declared_io_from_project(proj.path(), None).unwrap();
+        assert!(declared_inputs.contains("config"));
+        assert!(declared_inputs.contains("dir /in.txt"));
+        assert!(declared_inputs.contains(" exact "));
+        assert!(!declared_inputs.contains("exact"));
+
+        let p = proj.path().display().to_string();
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+
+        // `"config"` (declared) vs `"config "` (undeclared) and `" exact "` (declared) vs `"exact"` (undeclared).
+        // Also tests `-y` return fd `= 4<.../config >`, dirfd `5<.../dir >`, `chdir("dir ")`, and unresolved dirfd.
+        let trace = format!(
+            "\
+10 openat(AT_FDCWD, \"{p}/config\", O_RDONLY) = 3
+10 openat(AT_FDCWD, \"{p}/config \", O_RDONLY) = 4<{p}/config >
+10 openat(AT_FDCWD, \"{p}/ exact \", O_RDONLY) = 5
+10 openat(AT_FDCWD, \"{p}/exact\", O_RDONLY) = 6
+10 openat(7<{p}/dir >, \"in.txt\", O_RDONLY) = 8
+10 chdir(\"{p}/dir \") = 0
+10 openat(AT_FDCWD, \"missing \", O_RDONLY) = 9
+10 openat(10, \"unresolved \", O_RDONLY) = 11
+"
+        );
+        let rep = audit_build_syscalls_from_trace(&cfg, &trace, "strace").unwrap();
+        assert!(!rep.passed);
+        let reads: Vec<&str> = rep.undeclared_reads.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            reads,
+            vec![
+                "config ",
+                "exact",
+                "dir /missing ",
+                "<dirfd:10>/unresolved ",
+            ],
+            "filename whitespace must be preserved throughout audit: {reads:?}"
+        );
     }
 }

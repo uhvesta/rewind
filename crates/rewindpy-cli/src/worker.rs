@@ -1199,9 +1199,9 @@ fn pythonpath_sources_digest_with_cap(
         };
         if lmeta.file_type().is_symlink() {
             let target = fs::read_link(&resolved)
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| rewind_core::hash::encode_path_lossless(&p))
                 .unwrap_or_else(|e| format!("<unreadable:{e}>"));
-            let label = resolved.to_string_lossy().into_owned();
+            let label = rewind_core::hash::encode_path_lossless(&resolved);
             match fs::metadata(&resolved) {
                 Ok(rmeta) if rmeta.is_file() => {
                     entry_symlinks.push((label.clone(), format!("file:{target}")));
@@ -1245,7 +1245,8 @@ fn pythonpath_sources_digest_with_cap(
             match fs::canonicalize(&resolved) {
                 Ok(canon) => {
                     if seen_files.insert(canon.clone()) {
-                        file_entries.push((resolved.to_string_lossy().into_owned(), canon));
+                        file_entries
+                            .push((rewind_core::hash::encode_path_lossless(&resolved), canon));
                     }
                 }
                 Err(_) => uncacheable = true,
@@ -1276,9 +1277,13 @@ fn pythonpath_sources_digest_with_cap(
             uncacheable: false,
         };
     }
-    dir_roots.sort();
+    dir_roots.sort_by(|a, b| {
+        rewind_core::hash::encode_path_lossless(a).cmp(&rewind_core::hash::encode_path_lossless(b))
+    });
     file_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    file_entries.dedup_by(|a, b| a.0 == b.0);
     entry_symlinks.sort();
+    entry_symlinks.dedup();
 
     let push_field = |buf: &mut Vec<u8>, bytes: &[u8]| {
         buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -1286,34 +1291,31 @@ fn pythonpath_sources_digest_with_cap(
     };
     let mut manifest: Vec<u8> = Vec::new();
     for root in dir_roots {
-        let mut files: Vec<(String, PathBuf)> = Vec::new();
-        let mut symlinks: Vec<(String, String)> = Vec::new();
-        let mut ancestors = vec![root.clone()];
-        let mut budget = PythonpathDataBudget::new(max_data_files, max_data_bytes);
-        collect_pythonpath_tree(
-            &root,
-            &root,
-            &mut ancestors,
-            &mut budget,
-            &mut files,
-            &mut symlinks,
-            &mut uncacheable,
-        );
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        symlinks.sort();
+        let walked = rewind_core::hash::collect_pythonpath_tree(&root, max_data_files, max_data_bytes);
+        uncacheable |= walked.uncacheable;
         push_field(&mut manifest, b"pp-root");
-        push_field(&mut manifest, root.to_string_lossy().as_bytes());
-        for (rel, path) in files {
+        push_field(
+            &mut manifest,
+            rewind_core::hash::encode_path_lossless(&root).as_bytes(),
+        );
+        for (rel, path) in walked.files {
             push_field(&mut manifest, b"f");
             push_field(&mut manifest, rel.as_bytes());
-            if let Ok(hex_digest) = rewind_core::hash::hash_file_sha256_hex(&path) {
-                push_field(&mut manifest, hex_digest.as_bytes());
+            if let Ok((digest, exec_bits)) =
+                rewind_core::hash::hash_file_sha256_and_exec_bits(&path)
+            {
+                push_field(&mut manifest, &digest);
+                push_field(&mut manifest, &exec_bits.to_le_bytes());
             } else {
                 uncacheable = true;
                 push_field(&mut manifest, b"unreadable");
             }
         }
-        for (rel, info) in symlinks {
+        for dir_rel in walked.dirs {
+            push_field(&mut manifest, b"d");
+            push_field(&mut manifest, dir_rel.as_bytes());
+        }
+        for (rel, info) in walked.symlink_entries {
             push_field(&mut manifest, b"s");
             push_field(&mut manifest, rel.as_bytes());
             push_field(&mut manifest, info.as_bytes());
@@ -1322,8 +1324,9 @@ fn pythonpath_sources_digest_with_cap(
     for (label, path) in file_entries {
         push_field(&mut manifest, b"pp-file");
         push_field(&mut manifest, label.as_bytes());
-        if let Ok(hex_digest) = rewind_core::hash::hash_file_sha256_hex(&path) {
-            push_field(&mut manifest, hex_digest.as_bytes());
+        if let Ok((digest, exec_bits)) = rewind_core::hash::hash_file_sha256_and_exec_bits(&path) {
+            push_field(&mut manifest, &digest);
+            push_field(&mut manifest, &exec_bits.to_le_bytes());
         } else {
             uncacheable = true;
             push_field(&mut manifest, b"unreadable");
@@ -1340,161 +1343,6 @@ fn pythonpath_sources_digest_with_cap(
     PythonpathSourcesDigest {
         digest: rewind_core::hash::sha256_hex(&manifest),
         uncacheable,
-    }
-}
-
-struct PythonpathDataBudget {
-    files: usize,
-    bytes: u64,
-    max_files: usize,
-    max_bytes: u64,
-}
-
-impl PythonpathDataBudget {
-    fn new(max_files: usize, max_bytes: u64) -> Self {
-        Self {
-            files: 0,
-            bytes: 0,
-            max_files,
-            max_bytes,
-        }
-    }
-
-    fn record_file(&mut self, path: &Path, len: u64) -> bool {
-        if rewind_core::hash::is_python_core_project_file(path) {
-            return true;
-        }
-        self.files = self.files.saturating_add(1);
-        self.bytes = self.bytes.saturating_add(len);
-        self.files <= self.max_files && self.bytes <= self.max_bytes
-    }
-}
-
-fn collect_pythonpath_tree(
-    root: &Path,
-    dir: &Path,
-    ancestors: &mut Vec<PathBuf>,
-    budget: &mut PythonpathDataBudget,
-    files: &mut Vec<(String, PathBuf)>,
-    symlinks: &mut Vec<(String, String)>,
-    uncacheable: &mut bool,
-) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        *uncacheable = true;
-        return;
-    };
-    let mut entries: Vec<fs::DirEntry> = Vec::new();
-    for item in rd {
-        match item {
-            Ok(e) => entries.push(e),
-            Err(_) => *uncacheable = true,
-        }
-    }
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == "rewindpy" || rewind_core::hash::is_excluded_python_dir_name(&name) {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() && rewind_core::hash::should_skip_python_target_dir(&path) {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
-        let Ok(ft) = entry.file_type() else {
-            *uncacheable = true;
-            continue;
-        };
-        if ft.is_symlink() {
-            let target = fs::read_link(&path)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
-            if let Ok(meta) = fs::metadata(&path) {
-                if meta.is_dir() {
-                    if rewind_core::hash::should_skip_python_target_dir(&path) {
-                        continue;
-                    }
-                    if let Ok(canon) = fs::canonicalize(&path) {
-                        if !ancestors.contains(&canon) {
-                            symlinks.push((rel, format!("dir:{target}")));
-                            ancestors.push(canon);
-                            collect_pythonpath_tree(
-                                root,
-                                &path,
-                                ancestors,
-                                budget,
-                                files,
-                                symlinks,
-                                uncacheable,
-                            );
-                            ancestors.pop();
-                        } else {
-                            symlinks.push((rel, format!("cycle:{target}")));
-                            *uncacheable = true;
-                        }
-                    } else {
-                        *uncacheable = true;
-                    }
-                } else if meta.is_file() {
-                    if !rewind_core::hash::is_ignored_python_project_file(&path) {
-                        symlinks.push((rel.clone(), format!("file:{target}")));
-                        if budget.record_file(&path, meta.len()) {
-                            files.push((rel, path));
-                        } else {
-                            *uncacheable = true;
-                        }
-                    }
-                } else {
-                    symlinks.push((rel, format!("special:{target}")));
-                    *uncacheable = true;
-                }
-            } else {
-                symlinks.push((rel, format!("unresolved:{target}")));
-                *uncacheable = true;
-            }
-        } else if ft.is_dir() {
-            let pushed = if let Ok(canon) = fs::canonicalize(&path) {
-                ancestors.push(canon);
-                true
-            } else {
-                *uncacheable = true;
-                false
-            };
-            collect_pythonpath_tree(
-                root,
-                &path,
-                ancestors,
-                budget,
-                files,
-                symlinks,
-                uncacheable,
-            );
-            if pushed {
-                ancestors.pop();
-            }
-        } else if ft.is_file() && !rewind_core::hash::is_ignored_python_project_file(&path) {
-            if rewind_core::hash::is_python_core_project_file(&path) {
-                files.push((rel, path));
-            } else {
-                match entry.metadata() {
-                    Ok(meta) => {
-                        if budget.record_file(&path, meta.len()) {
-                            files.push((rel, path));
-                        } else {
-                            *uncacheable = true;
-                        }
-                    }
-                    Err(_) => {
-                        *uncacheable = true;
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1522,9 +1370,10 @@ fn rewindpy_sources_digest(worker: &PythonWorker) -> String {
     }
     let mut out = String::new();
     for root in roots.into_iter().filter(|r| r.is_dir()) {
+        let root_key = rewind_core::hash::encode_path_lossless(&root);
         let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
         if let Some(d) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&root) {
-            let _ = write!(out, "{}={d};", root.display());
+            let _ = write!(out, "{root_key}={d};");
             continue;
         }
         let mut files = Vec::new();
@@ -1549,20 +1398,30 @@ fn rewindpy_sources_digest(worker: &PythonWorker) -> String {
                 }
             }
         }
-        files.sort();
+        files.sort_by(|a, b| {
+            rewind_core::hash::to_posix_relative(&root, a)
+                .cmp(&rewind_core::hash::to_posix_relative(&root, b))
+        });
         let mut manifest = Vec::new();
         for f in files {
-            manifest.extend_from_slice(f.strip_prefix(&root).unwrap_or(&f).to_string_lossy().as_bytes());
+            manifest.extend_from_slice(rewind_core::hash::to_posix_relative(&root, &f).as_bytes());
             manifest.push(0);
-            let bytes = fs::read(&f).unwrap_or_default();
-            manifest.extend_from_slice(rewind_core::hash::sha256_hex(&bytes).as_bytes());
+            match rewind_core::hash::hash_file_sha256_and_exec_bits(&f) {
+                Ok((digest, exec_bits)) => {
+                    manifest.extend_from_slice(&digest);
+                    manifest.extend_from_slice(&exec_bits.to_le_bytes());
+                }
+                Err(_) => {
+                    manifest.extend_from_slice(b"unreadable");
+                }
+            }
             manifest.push(0);
         }
         let d = rewind_core::hash::sha256_hex(&manifest);
         memo.lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(root.clone(), d.clone());
-        let _ = write!(out, "{}={d};", root.display());
+        let _ = write!(out, "{root_key}={d};");
     }
     out
 }
@@ -3463,5 +3322,134 @@ pub(crate) mod tests {
         assert_eq!(d_a, d_b, "disposable .pyc/.pyo in rewindpy/__pycache__ must not change digest");
         assert_ne!(d_a, d_c, "editing .py directly inside rewindpy/__pycache__ must change digest");
         assert_ne!(d_a, d_d, "editing .py inside rewindpy/__pycache__/sub must change digest");
+    }
+
+    #[test]
+    fn ac_rust_05_worker_pythonpath_target_scans_native_extensions() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("ac_rust_05_worker_target_native");
+        let app = ws.path.join("app");
+        let ext = ws.path.join("ext");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(ext.join("target/debug")).unwrap();
+        fs::write(ext.join("Cargo.toml"), "[package]\nname=\"n\"\n").unwrap();
+        fs::write(
+            ext.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let ext_so = ext.join("target/debug/_ext.so");
+        fs::write(&ext_so, b"ELF-1").unwrap();
+
+        let mut worker = sample_worker(vec![app.clone(), ext]);
+        worker.project_root = app;
+        let req = sample_req();
+
+        let fp1 = worker.launch_fingerprint(&req);
+        fs::write(&ext_so, b"ELF-2").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp1, fp2,
+            "mutating native .so inside target/ on PYTHONPATH must invalidate launch_fingerprint"
+        );
+    }
+
+    #[test]
+    fn ac_rust_06_07_08_worker_pythonpath_uses_lossless_paths_empty_dirs_and_exec_bits() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("ac_rust_06_07_08_worker");
+        let app = ws.path.join("app");
+        let ext = ws.path.join("ext");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(ext.join("pkg/__pycache__")).unwrap();
+        fs::write(ext.join("pkg/__init__.py"), "P = 1\n").unwrap();
+        let stale_pyc = ext.join("pkg/__pycache__/ignored.cpython-312.pyc");
+        fs::write(&stale_pyc, b"PYC-1").unwrap();
+
+        let mut worker = sample_worker(vec![app.clone(), ext.clone()]);
+        worker.project_root = app.clone();
+        let req = sample_req();
+
+        // AC-RUST-07: empty namespace package dirs invalidate, while disposable __pycache__ does not.
+        let fp0 = worker.launch_fingerprint(&req);
+        fs::write(&stale_pyc, b"PYC-2").unwrap();
+        assert_eq!(fp0, worker.launch_fingerprint(&req));
+
+        let empty_ns = ext.join("ns_pkg");
+        fs::create_dir_all(&empty_ns).unwrap();
+        let fp_ns = worker.launch_fingerprint(&req);
+        assert_ne!(fp0, fp_ns, "adding empty namespace dir on PYTHONPATH must invalidate");
+
+        let empty_pycache_ns = ext.join("pkg/__pycache__/empty_sub");
+        fs::create_dir_all(&empty_pycache_ns).unwrap();
+        let fp_sub = worker.launch_fingerprint(&req);
+        assert_ne!(fp_ns, fp_sub, "adding empty subdir inside __pycache__ must invalidate");
+
+        // AC-RUST-08: executable-bit changes on PYTHONPATH directory files and file entries invalidate.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let helper = ext.join("pkg/helper.sh");
+            fs::write(&helper, "#!/bin/sh\necho hi\n").unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o644)).unwrap();
+            let fp_noexec = worker.launch_fingerprint(&req);
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+            let fp_exec = worker.launch_fingerprint(&req);
+            assert_ne!(
+                fp_noexec, fp_exec,
+                "toggling executable bit on file inside PYTHONPATH dir must invalidate"
+            );
+
+            let zip_entry = ws.path.join("bundle.zip");
+            fs::write(&zip_entry, b"PK\x03\x04bundle").unwrap();
+            fs::set_permissions(&zip_entry, fs::Permissions::from_mode(0o644)).unwrap();
+            let mut file_worker = sample_worker(vec![app.clone(), zip_entry.clone()]);
+            file_worker.project_root = app.clone();
+            let fp_zip_noexec = file_worker.launch_fingerprint(&req);
+            fs::set_permissions(&zip_entry, fs::Permissions::from_mode(0o755)).unwrap();
+            let fp_zip_exec = file_worker.launch_fingerprint(&req);
+            assert_ne!(
+                fp_zip_noexec, fp_zip_exec,
+                "toggling executable bit on PYTHONPATH file entry must invalidate"
+            );
+
+            // AC-RUST-06: non-UTF-8 paths on PYTHONPATH and inside PYTHONPATH trees never collide.
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let ext_ff = ws.path.join(OsStr::from_bytes(b"ext_\xff"));
+            let ext_fe = ws.path.join(OsStr::from_bytes(b"ext_\xfe"));
+            if fs::create_dir_all(&ext_ff).is_ok() && fs::create_dir_all(&ext_fe).is_ok() {
+                fs::write(ext_ff.join("m.py"), "M = 1\n").unwrap();
+                fs::write(ext_fe.join("m.py"), "M = 1\n").unwrap();
+                let mut w_ff = sample_worker(vec![app.clone(), ext_ff]);
+                w_ff.project_root = app.clone();
+                let mut w_fe = sample_worker(vec![app.clone(), ext_fe]);
+                w_fe.project_root = app.clone();
+                assert_ne!(
+                    w_ff.launch_fingerprint(&req),
+                    w_fe.launch_fingerprint(&req),
+                    "distinct non-UTF-8 PYTHONPATH roots must not collide"
+                );
+            }
+
+            let raw_a = ext.join(OsStr::from_bytes(b"pkg/mod_\xff.py"));
+            let raw_b = ext.join(OsStr::from_bytes(b"pkg/mod_\xfe.py"));
+            if fs::write(&raw_a, "A = 1\n").is_ok() && fs::write(&raw_b, "B = 2\n").is_ok() {
+                let fp_raw_1 = worker.launch_fingerprint(&req);
+                fs::write(&raw_a, "B = 2\n").unwrap();
+                fs::write(&raw_b, "A = 1\n").unwrap();
+                let fp_raw_2 = worker.launch_fingerprint(&req);
+                assert_ne!(
+                    fp_raw_1, fp_raw_2,
+                    "distinct non-UTF-8 relative paths inside PYTHONPATH tree must not collide"
+                );
+            }
+        }
     }
 }

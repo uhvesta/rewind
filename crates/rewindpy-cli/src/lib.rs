@@ -2998,4 +2998,155 @@ EOF
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn ac_rust_03_python_backend_multi_nodeid_targets_trigger_order_triage_as_suite() {
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_core::runner::{RunMode, RunRequest, WorkerAdapter, WorkerCommand};
+        use rewind_core::schema::{PerturbationConfig, StrategyKind};
+        use rewind_core::store::RunStore;
+        use rewind_core::triage::{run_triage, TriageCategory, TriageRequest};
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "rewindpy_ac_rust_03_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(proj.join("tests")).unwrap();
+        std::fs::write(proj.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        std::fs::write(
+            proj.join("tests/test_a.py"),
+            "def test_1(): pass\ndef test_2(): pass\n",
+        )
+        .unwrap();
+        let fake_py = base.join("python3");
+        std::fs::write(&fake_py, "#!/bin/sh\necho '3.12.0'\necho '0'\n").unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli = RewindCli::<PythonCliExtra>::try_parse_from([
+            "rewindpy",
+            "--python",
+            fake_py.to_str().unwrap(),
+            "check",
+            "--",
+            "tests/test_a.py::test_1",
+            "tests/test_a.py::test_2",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let backend = PythonBackend { extra: cli.extra };
+        let resolved = backend
+            .resolve_for_check_in(&check_args, 30_000_000_000, &proj)
+            .unwrap();
+        assert_eq!(
+            resolved.target,
+            "tests/test_a.py::test_1 tests/test_a.py::test_2"
+        );
+        assert_eq!(resolved.target_kind, "pytest");
+
+        struct SeedFlipAdapter {
+            cwd: PathBuf,
+        }
+        impl WorkerAdapter for SeedFlipAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let fail = req.perturbations.test_order_seed == Some(1);
+                let script = if fail {
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"line","loc":"test_a.py:1","res":"","detail":""}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{"kind":"assertion","message":"order flip","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+exit 1
+"#
+                } else {
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"line","loc":"test_a.py:1","res":"","detail":""}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":null}
+EOF
+exit 0
+"#
+                };
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: Some(self.cwd.clone()),
+                })
+            }
+        }
+
+        let base_req = RunRequest {
+            runtime: resolved.runtime,
+            target: resolved.target,
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            debug: false,
+            inputs_hash: resolved.inputs_hash,
+            runtime_version: resolved.runtime_version,
+            unmanaged_block_ms: 2000,
+            target_kind: resolved.target_kind,
+            preempt_on: resolved.preempt_on,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: resolved.virtual_cpus,
+            timezone: resolved.timezone,
+            locale: resolved.locale,
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: 5000,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
+        };
+        let mut triage_req = TriageRequest::new(base_req, proj.clone());
+        triage_req.suite_tests = check_args.target.clone();
+        let store = RunStore::new(base.join("runs"));
+        let report = run_triage(&store, &SeedFlipAdapter { cwd: proj }, &triage_req).unwrap();
+        assert_eq!(report.category, TriageCategory::OrderDependency);
+        assert!(report.order_dependent);
+        assert_eq!(report.runs_executed, 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

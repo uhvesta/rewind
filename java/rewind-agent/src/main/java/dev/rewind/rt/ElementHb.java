@@ -28,8 +28,18 @@ import java.util.function.Predicate;
  * <p>Callers must hold the collection's lock.
  */
 final class ElementHb {
-    interface PurgeableQueue {
+    /** Queue whose elements can be traversed for bookkeeping without acquiring HB clocks. */
+    interface BookkeepingQueue {
+        Object[] snapshotItemsWithoutHb();
+    }
+
+    /** Queue supporting future purging without HB acquisition. */
+    interface PurgeableQueue extends BookkeepingQueue {
         void purgeCancelledFutures();
+    }
+
+    /** Marker for cooperative queues whose nodes carry authoritative per-occurrence HB clocks. */
+    interface PerNodeClockQueue extends PurgeableQueue {
     }
 
     private static final long[] NO_CLOCK = new long[0];
@@ -196,21 +206,31 @@ final class ElementHb {
         int keptTotal = 0;
         for (Iterable<?> items : sources) {
             if (items == null) continue;
-            for (Object e : items) {
-                if (e == null) continue;
-                Entry old = entries.get(e);
-                if (old == null || old.isEmpty()) continue;
-                Entry en = kept.get(e);
-                if (en == null) {
-                    en = new Entry();
-                    kept.put(e, en);
+            if (items instanceof BookkeepingQueue) {
+                for (Object e : ((BookkeepingQueue) items).snapshotItemsWithoutHb()) {
+                    keptTotal = retainItem(e, kept, keptTotal);
                 }
-                en.pushBack(old.popFront());
-                keptTotal++;
+            } else {
+                for (Object e : items) {
+                    keptTotal = retainItem(e, kept, keptTotal);
+                }
             }
         }
         entries = kept;
         totalCount = keptTotal;
+    }
+
+    private int retainItem(Object e, Map<Object, Entry> kept, int keptTotal) {
+        if (e == null) return keptTotal;
+        Entry old = entries.get(e);
+        if (old == null || old.isEmpty()) return keptTotal;
+        Entry en = kept.get(e);
+        if (en == null) {
+            en = new Entry();
+            kept.put(e, en);
+        }
+        en.pushBack(old.popFront());
+        return keptTotal + 1;
     }
 
     void clear() {
@@ -220,6 +240,14 @@ final class ElementHb {
 
     static Object firstEqual(Object o, Iterable<?> items) {
         if (o == null || items == null) {
+            return null;
+        }
+        if (items instanceof BookkeepingQueue) {
+            for (Object e : ((BookkeepingQueue) items).snapshotItemsWithoutHb()) {
+                if (o.equals(e)) {
+                    return e;
+                }
+            }
             return null;
         }
         for (Object e : items) {
@@ -323,7 +351,7 @@ final class ElementHb {
     /**
      * Doubly-linked deque whose slots carry per-occurrence publication clocks in exact deque order.
      */
-    static final class HbDeque<E> extends AbstractCollection<E> implements Deque<E> {
+    static final class HbDeque<E> extends AbstractCollection<E> implements Deque<E>, BookkeepingQueue {
         private Node<E> head;
         private Node<E> tail;
         private int size;
@@ -396,6 +424,16 @@ final class ElementHb {
                 for (Node<E> n = tail; n != null; n = n.prev) {
                     snap[i++] = n;
                 }
+            }
+            return snap;
+        }
+
+        @Override
+        public Object[] snapshotItemsWithoutHb() {
+            Object[] snap = new Object[size];
+            int i = 0;
+            for (Node<E> n = head; n != null; n = n.next) {
+                snap[i++] = n.item;
             }
             return snap;
         }
@@ -731,10 +769,11 @@ final class ElementHb {
 
     /**
      * PriorityQueue whose slots carry per-occurrence publication clocks. {@link #peek()} is NOT hooked
-     * (DelayQueue peeks internally to decide whether anything is due); callers use {@link #peekAndSee()}
-     * when returning an element to user code, acquiring ONLY that exact heap-root slot's clock.
+     * (used only for internal identity/emptiness checks); callers use {@link #peekAndSee()} before
+     * returning an element to user code or invoking {@code Delayed.getDelay(...)}, acquiring ONLY that
+     * exact heap-root slot's clock.
      */
-    static final class HbPriorityQueue<E> extends AbstractQueue<E> {
+    static final class HbPriorityQueue<E> extends AbstractQueue<E> implements BookkeepingQueue {
         private final PriorityQueue<Node<E>> pq;
 
         HbPriorityQueue(int initialCapacity) {
@@ -787,6 +826,18 @@ final class ElementHb {
 
         Object[] snapshotNodes() {
             return pq.toArray();
+        }
+
+        @Override
+        public Object[] snapshotItemsWithoutHb() {
+            Object[] raw = pq.toArray();
+            Object[] out = new Object[raw.length];
+            for (int i = 0; i < raw.length; i++) {
+                @SuppressWarnings("unchecked")
+                Node<E> n = (Node<E>) raw[i];
+                out[i] = n.item;
+            }
+            return out;
         }
 
         boolean removeNode(Node<E> node) {

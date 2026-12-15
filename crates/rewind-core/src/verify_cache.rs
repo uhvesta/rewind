@@ -210,10 +210,20 @@ fn is_rewind_internal_component(name: &str) -> bool {
 
 /// Shared source-tree exclusions applied consistently to both clean and incremental copies.
 /// Preserves `.git` and source/dependency lockfiles (e.g. `versions.lock`) across modes.
-fn should_skip_shared_source_entry(root: &Path, path: &Path, is_dir: bool) -> bool {
+fn should_skip_shared_source_entry(
+    root: &Path,
+    path: &Path,
+    is_dir: bool,
+    is_symlink: Option<bool>,
+) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let is_root_bazel_symlink = name.starts_with("bazel-")
+        && path.parent() == Some(root)
+        && is_symlink.unwrap_or_else(|| {
+            fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        });
     (is_dir && matches!(name.as_ref(), "node_modules" | ".venv"))
-        || (name.starts_with("bazel-") && path.parent() == Some(root))
+        || is_root_bazel_symlink
         || is_rewind_internal_component(name.as_ref())
 }
 
@@ -234,16 +244,17 @@ fn is_transient_build_state_lock(root: &Path, path: &Path, is_dir: bool) -> bool
 }
 
 pub(crate) fn should_skip_copy_entry(root: &Path, path: &Path, is_dir: bool) -> bool {
-    should_skip_copy_entry_for_mode(root, path, is_dir, ProjectCopyMode::CleanBuild)
+    should_skip_copy_entry_for_mode(root, path, is_dir, None, ProjectCopyMode::CleanBuild)
 }
 
 fn should_skip_copy_entry_for_mode(
     root: &Path,
     path: &Path,
     is_dir: bool,
+    is_symlink: Option<bool>,
     mode: ProjectCopyMode,
 ) -> bool {
-    if should_skip_shared_source_entry(root, path, is_dir) {
+    if should_skip_shared_source_entry(root, path, is_dir, is_symlink) {
         return true;
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -344,7 +355,13 @@ fn copy_dir_filtered(
 
         if src_path == dst_root
             || skip_explicit
-            || should_skip_copy_entry_for_mode(root, &src_path, file_type.is_dir(), mode)
+            || should_skip_copy_entry_for_mode(
+                root,
+                &src_path,
+                file_type.is_dir(),
+                Some(file_type.is_symlink()),
+                mode,
+            )
         {
             continue;
         }
@@ -6443,5 +6460,91 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
             cmp.diffs[0].relative_path,
             "build/generated/.rewindable-index"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ac_stat_05_preserves_regular_bazel_files_and_dirs_while_skipping_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let src = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let clean_dst = tempfile::tempdir().unwrap();
+        let inc_dst = tempfile::tempdir().unwrap();
+        create_sample_project(src.path());
+
+        // Real root regular file and real root directory starting with `bazel-` must be preserved.
+        fs::write(src.path().join("bazel-config.properties"), "mode=strict\n").unwrap();
+        fs::create_dir_all(src.path().join("bazel-integration/src/main/java")).unwrap();
+        fs::write(
+            src.path().join("bazel-integration/build.gradle.kts"),
+            "// bazel integration subproject\n",
+        )
+        .unwrap();
+        fs::write(
+            src.path().join("bazel-integration/src/main/java/It.java"),
+            "class It {}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(src.path().join("bazel-integration/build/classes")).unwrap();
+        fs::write(
+            src.path().join("bazel-integration/build/classes/It.class"),
+            b"classbytes",
+        )
+        .unwrap();
+
+        // Root convenience symlinks starting with `bazel-` must still be excluded.
+        fs::create_dir_all(outside.path().join("bazel-external-bin")).unwrap();
+        symlink(
+            outside.path().join("bazel-external-bin"),
+            src.path().join("bazel-bin"),
+        )
+        .unwrap();
+        symlink(
+            outside.path().join("nonexistent-bazel-out"),
+            src.path().join("bazel-out"),
+        )
+        .unwrap();
+
+        assert!(!should_skip_copy_entry(
+            src.path(),
+            &src.path().join("bazel-config.properties"),
+            false
+        ));
+        assert!(!should_skip_copy_entry(
+            src.path(),
+            &src.path().join("bazel-integration"),
+            true
+        ));
+        assert!(should_skip_copy_entry(
+            src.path(),
+            &src.path().join("bazel-bin"),
+            false
+        ));
+
+        copy_project_for_build(src.path(), clean_dst.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(clean_dst.path().join("bazel-config.properties")).unwrap(),
+            "mode=strict\n"
+        );
+        assert!(clean_dst
+            .path()
+            .join("bazel-integration/src/main/java/It.java")
+            .is_file());
+        assert!(!clean_dst.path().join("bazel-integration/build").exists());
+        assert!(!clean_dst.path().join("bazel-bin").exists());
+        assert!(!clean_dst.path().join("bazel-out").exists());
+
+        copy_project_preserving_incremental_state(src.path(), inc_dst.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(inc_dst.path().join("bazel-config.properties")).unwrap(),
+            "mode=strict\n"
+        );
+        assert!(inc_dst
+            .path()
+            .join("bazel-integration/build/classes/It.class")
+            .is_file());
+        assert!(!inc_dst.path().join("bazel-bin").exists());
+        assert!(!inc_dst.path().join("bazel-out").exists());
     }
 }

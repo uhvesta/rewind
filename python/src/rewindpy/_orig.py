@@ -221,6 +221,7 @@ orig_Future_result = concurrent.futures.Future.result
 orig_Future_exception = concurrent.futures.Future.exception
 orig_Future_set_result = concurrent.futures.Future.set_result
 orig_Future_set_exception = concurrent.futures.Future.set_exception
+orig_Future_cancel = concurrent.futures.Future.cancel
 orig_ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor
 orig_cf_ThreadPoolExecutor = concurrent.futures.thread.ThreadPoolExecutor
 orig_cf_thread_threading = concurrent.futures.thread.threading

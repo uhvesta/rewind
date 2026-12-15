@@ -16,7 +16,7 @@ import java.util.function.Predicate;
 /**
  * Cooperative LinkedBlockingDeque subclass backed by RewindReentrantLock and Conditions.
  */
-public class RewindLinkedBlockingDeque<E> extends LinkedBlockingDeque<E> implements ElementHb.PurgeableQueue {
+public class RewindLinkedBlockingDeque<E> extends LinkedBlockingDeque<E> implements ElementHb.PerNodeClockQueue {
     private final int capacity;
     // A2:JMM-11: no HB through the bookkeeping lock; per-element publication lives in HbDeque.
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
@@ -51,6 +51,16 @@ public class RewindLinkedBlockingDeque<E> extends LinkedBlockingDeque<E> impleme
             if (items.purgeCancelledFutures()) {
                 notFull.signalAll();
             }
+        } finally {
+            unlockIfHeld();
+        }
+    }
+
+    @Override
+    public Object[] snapshotItemsWithoutHb() {
+        lock.lock();
+        try {
+            return items.snapshotItemsWithoutHb();
         } finally {
             unlockIfHeld();
         }

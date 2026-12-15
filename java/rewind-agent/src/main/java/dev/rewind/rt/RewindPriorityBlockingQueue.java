@@ -18,7 +18,7 @@ import java.util.function.Predicate;
  * Cooperative PriorityBlockingQueue subclass backed by RewindReentrantLock,
  * Condition, and PriorityQueue so waits yield deterministically under RewindScheduler.
  */
-public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> implements ElementHb.PurgeableQueue {
+public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> implements ElementHb.PerNodeClockQueue {
     // A2:JMM-11: no HB through the bookkeeping lock; per-element publication lives in HbPriorityQueue.
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition notEmpty = lock.newCondition();
@@ -72,6 +72,16 @@ public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> imp
         lock.lock();
         try {
             q.purgeCancelledFutures();
+        } finally {
+            unlockIfHeld();
+        }
+    }
+
+    @Override
+    public Object[] snapshotItemsWithoutHb() {
+        lock.lock();
+        try {
+            return q.snapshotItemsWithoutHb();
         } finally {
             unlockIfHeld();
         }

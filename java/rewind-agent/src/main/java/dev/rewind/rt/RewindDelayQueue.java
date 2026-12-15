@@ -14,7 +14,7 @@ import java.util.concurrent.locks.Condition;
  * Cooperative DelayQueue subclass backed by RewindReentrantLock and a virtual-time Condition
  * so timed waits advance cooperatively under RewindScheduler without OS-level parking.
  */
-public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implements ElementHb.PurgeableQueue {
+public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implements ElementHb.PerNodeClockQueue {
     // A2:JMM-11: no HB through the bookkeeping lock; per-element publication lives in HbPriorityQueue.
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final ElementHb.HbPriorityQueue<E> q = new ElementHb.HbPriorityQueue<>(11);
@@ -35,6 +35,16 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
         lock.lock();
         try {
             q.purgeCancelledFutures();
+        } finally {
+            unlockIfHeld();
+        }
+    }
+
+    @Override
+    public Object[] snapshotItemsWithoutHb() {
+        lock.lock();
+        try {
+            return q.snapshotItemsWithoutHb();
         } finally {
             unlockIfHeld();
         }
@@ -81,7 +91,7 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
     public E poll() {
         lock.lock();
         try {
-            E first = q.peek();
+            E first = q.peekAndSee();
             if (first == null || first.getDelay(TimeUnit.NANOSECONDS) > 0L) {
                 return null;
             }
@@ -96,7 +106,7 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
         lock.lockInterruptibly();
         try {
             for (;;) {
-                E first = q.peek();
+                E first = q.peekAndSee();
                 if (first == null) {
                     available.await();
                 } else {
@@ -134,7 +144,7 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
         lock.lockInterruptibly();
         try {
             for (;;) {
-                E first = q.peek();
+                E first = q.peekAndSee();
                 if (first == null) {
                     if (nanos <= 0L) {
                         return null;
@@ -279,7 +289,7 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
         try {
             int n = 0;
             while (n < maxElements) {
-                E first = q.peek();
+                E first = q.peekAndSee();
                 if (first == null || first.getDelay(TimeUnit.NANOSECONDS) > 0L) {
                     break;
                 }

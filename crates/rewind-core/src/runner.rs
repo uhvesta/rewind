@@ -5121,6 +5121,17 @@ pub fn execute_check_batch_with_prior(
     .batch)
 }
 
+fn is_valid_xml_1_0_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n'
+            | '\r'
+            | '\u{0020}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -5130,7 +5141,8 @@ fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
+            _ if is_valid_xml_1_0_char(ch) => out.push(ch),
+            _ => {}
         }
     }
     out
@@ -12636,5 +12648,94 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
         fs::write(&env_flags, "TieredStopAtLevel=3\n").unwrap();
         assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
         assert_eq!(adapter.1.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn ac_rust_09_xml_escape_filters_illegal_xml10_control_chars_while_preserving_valid_chars() {
+        let raw = "a&b<c>d\"e'f\t\n\r\x00\x07\x08\x0b\x0c\x1b[31mFAILED\x1b[0m\x1f café 🚀\u{FFFE}\u{FFFF}";
+        let escaped = xml_escape(raw);
+        assert_eq!(
+            escaped,
+            "a&amp;b&lt;c&gt;d&quot;e&apos;f\t\n\r[31mFAILED[0m café 🚀"
+        );
+        for ch in escaped.chars() {
+            assert!(
+                is_valid_xml_1_0_char(ch),
+                "unexpected invalid XML 1.0 char U+{:04X} in `{escaped}`",
+                ch as u32
+            );
+        }
+
+        let dir = tempdir().unwrap();
+        let junit_path = dir.path().join("ansi_junit.xml");
+        let rec = RunRecord {
+            format_version: 1,
+            run_id: "run_\x1b_1".to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.12.0".to_string(),
+            target: "tests/test_ansi.py::test_\x07x".to_string(),
+            command: vec!["python".to_string()],
+            inputs_hash: "sha256:test".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 5,
+            virtual_time_ns: 50,
+            event_count: 1,
+            event_hash: "sha256:ev".to_string(),
+            failure: Some(FailureInfo {
+                kind: "assertion\x1b[0m".to_string(),
+                message: "\x1b[31mAssertionError\x1b[0m:\tline1\nline2\r\ncafé 🚀\x00".to_string(),
+                step: Some(1),
+                thread: Some("T0".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            started_at_utc: "2026-01-01T00:00:00Z".to_string(),
+            duration_ms: 10,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        };
+        write_junit_xml(&junit_path, "suite\x1b[31m", &[rec]).unwrap();
+        let xml = fs::read_to_string(&junit_path).unwrap();
+        assert!(!xml.contains('\x1b'));
+        assert!(!xml.contains('\x00'));
+        assert!(!xml.contains('\x07'));
+        assert!(xml.contains("[31mAssertionError[0m:\tline1\nline2\r\ncafé 🚀"));
+        for ch in xml.chars() {
+            assert!(
+                is_valid_xml_1_0_char(ch),
+                "invalid XML 1.0 char U+{:04X} emitted into JUnit XML",
+                ch as u32
+            );
+        }
     }
 }

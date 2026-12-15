@@ -3625,10 +3625,20 @@ def resolve_snapshot_control_pipe(
 
 
 def resolve_worker_config_paths(
-    cfg: WorkerConfig, base_dir: Path | None = None
+    cfg: WorkerConfig,
+    base_dir: Path | None = None,
+    *,
+    default_project_root: Path | str | None = None,
 ) -> WorkerConfig:
     """Resolve relative run/config paths on a WorkerConfig against base_dir."""
     eff_base = _resolve_worker_base_dir(base_dir)
+    if cfg.project_root is not None:
+        eff_project_root: Path | None = resolve_base_path(cfg.project_root, eff_base)
+    elif default_project_root is not None:
+        eff_project_root = resolve_base_path(default_project_root, eff_base)
+    else:
+        env_root = os.environ.get("REWIND_PROJECT_ROOT", "").strip()
+        eff_project_root = resolve_base_path(env_root, eff_base) if env_root else None
     return replace(
         cfg,
         run_dir=resolve_base_path(cfg.run_dir, eff_base),
@@ -3642,11 +3652,7 @@ def resolve_worker_config_paths(
             if cfg.parent_events_path is not None
             else None
         ),
-        project_root=(
-            resolve_base_path(cfg.project_root, eff_base)
-            if cfg.project_root is not None
-            else None
-        ),
+        project_root=eff_project_root,
         probe_outcome_path=(
             resolve_base_path(cfg.probe_outcome_path, eff_base)
             if cfg.probe_outcome_path is not None

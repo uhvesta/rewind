@@ -61,10 +61,17 @@ fn is_pycache_bytecode_ext(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc") || ext.eq_ignore_ascii_case("pyo"))
 }
 
-fn is_python_source_or_bytecode_ext(path: &Path) -> bool {
+fn is_python_source_bytecode_or_native_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyc"))
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("py")
+                || ext.eq_ignore_ascii_case("pyc")
+                || ext.eq_ignore_ascii_case("so")
+                || ext.eq_ignore_ascii_case("pyd")
+                || ext.eq_ignore_ascii_case("dylib")
+                || ext.eq_ignore_ascii_case("dll")
+        })
 }
 
 fn target_contains_python_files_bounded(
@@ -106,7 +113,7 @@ fn target_contains_python_files_bounded(
             }
             let p = entry.path();
             if p.is_file() {
-                if is_python_source_or_bytecode_ext(&p) {
+                if is_python_source_bytecode_or_native_ext(&p) {
                     return true;
                 }
             } else if p.is_dir() {
@@ -129,7 +136,7 @@ fn target_contains_python_files_bounded(
 
 /// Returns `true` only when `dir` is a Cargo/Rust `target` build directory (has Cargo build
 /// markers `CACHEDIR.TAG`, `debug`, `release`, `.rustc_info.json`, or `.cargo-lock` and contains
-/// no `.py`/`.pyc` files in immediate or nested subdirectories).
+/// no `.py`/`.pyc`/native Python extension files in immediate or nested subdirectories).
 pub fn should_skip_python_target_dir(dir: &Path) -> bool {
     if dir.file_name() != Some(OsStr::new("target")) {
         return false;
@@ -154,7 +161,7 @@ pub fn should_skip_python_target_dir(dir: &Path) -> bool {
             && p.is_file()
         {
             has_cargo_marker = true;
-        } else if p.is_file() && is_python_source_or_bytecode_ext(&p) {
+        } else if p.is_file() && is_python_source_bytecode_or_native_ext(&p) {
             return false;
         } else if p.is_dir() {
             immediate_subdirs.push(p);
@@ -184,7 +191,7 @@ pub fn hash_file_sha256(path: &Path) -> Result<[u8; 32]> {
     hash_open_file_sha256(file)
 }
 
-fn hash_file_sha256_and_exec_bits(path: &Path) -> Result<([u8; 32], u32)> {
+pub fn hash_file_sha256_and_exec_bits(path: &Path) -> Result<([u8; 32], u32)> {
     let file =
         File::open(path).with_context(|| format!("failed to open {} for hashing", path.display()))?;
     #[cfg(unix)]
@@ -237,11 +244,11 @@ fn encode_path_component_lossless(s: &OsStr) -> String {
     encode_os_str_bytes_lossless(s.as_encoded_bytes(), true)
 }
 
-fn encode_path_lossless(path: &Path) -> String {
+pub fn encode_path_lossless(path: &Path) -> String {
     encode_os_str_bytes_lossless(path.as_os_str().as_encoded_bytes(), false)
 }
 
-fn to_posix_relative(root: &Path, path: &Path) -> String {
+pub fn to_posix_relative(root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     rel.components()
         .map(|c| encode_path_component_lossless(c.as_os_str()))
@@ -581,7 +588,71 @@ impl TreeWalkOutput {
 enum TreeWalkFilter {
     PythonProject,
     PythonExtraRoot,
+    PythonpathRoot,
     AllFiles,
+}
+
+impl TreeWalkFilter {
+    fn is_python_tree(self) -> bool {
+        matches!(
+            self,
+            TreeWalkFilter::PythonProject
+                | TreeWalkFilter::PythonExtraRoot
+                | TreeWalkFilter::PythonpathRoot
+        )
+    }
+}
+
+/// Output of collecting an external `PYTHONPATH` directory tree using Rewind's canonical
+/// Python exclusion, lossless path encoding, directory tracking, and data-cap rules.
+#[derive(Default)]
+pub struct PythonpathTreeWalk {
+    pub files: Vec<(String, PathBuf)>,
+    pub dirs: Vec<String>,
+    pub symlink_entries: Vec<(String, String)>,
+    pub uncacheable: bool,
+}
+
+/// Walk an external `PYTHONPATH` directory root for fingerprinting (`rewindpy-cli`), sharing
+/// `rewind_core::hash`'s lossless path encoding, sorted directory-entry tracking, `__pycache__`
+/// filtering, Cargo `target/` skipping, and project data-file caps.
+pub fn collect_pythonpath_tree(
+    root: &Path,
+    max_data_files: usize,
+    max_data_bytes: u64,
+) -> PythonpathTreeWalk {
+    let mut out = TreeWalkOutput::with_python_project_cap(max_data_files, max_data_bytes);
+    let mut ancestors = Vec::new();
+    if let Ok(canon) = fs::canonicalize(root) {
+        ancestors.push(canon);
+    }
+    let mut followed_symlinks = 0usize;
+    if collect_tree_recursive(
+        root,
+        root,
+        "",
+        TreeWalkFilter::PythonpathRoot,
+        None,
+        &mut ancestors,
+        &mut followed_symlinks,
+        &mut out,
+    )
+    .is_err()
+    {
+        out.uncacheable = true;
+    }
+    out.files.sort_by(|a, b| a.0.cmp(&b.0));
+    out.files.dedup_by(|a, b| a.0 == b.0);
+    out.dirs.sort();
+    out.dirs.dedup();
+    out.symlink_entries.sort();
+    out.symlink_entries.dedup();
+    PythonpathTreeWalk {
+        files: out.files,
+        dirs: out.dirs,
+        symlink_entries: out.symlink_entries,
+        uncacheable: out.uncacheable,
+    }
 }
 
 fn is_python_config_filename(path: &Path) -> bool {
@@ -747,8 +818,21 @@ fn should_collect_file(path: &Path, filter: TreeWalkFilter) -> bool {
         TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot => {
             !is_ignored_python_project_file(path)
         }
+        TreeWalkFilter::PythonpathRoot => {
+            !is_ignored_python_project_file(path)
+                && path.file_name() != Some(OsStr::new("rewindpy"))
+        }
         TreeWalkFilter::AllFiles => true,
     }
+}
+
+fn is_skipped_python_dir(name: &OsStr, path: &Path, filter: TreeWalkFilter) -> bool {
+    if !filter.is_python_tree() {
+        return false;
+    }
+    is_excluded_py_name(name)
+        || (filter == TreeWalkFilter::PythonpathRoot && name == OsStr::new("rewindpy"))
+        || should_skip_python_target_dir(path)
 }
 
 fn collect_tree_recursive(
@@ -762,7 +846,16 @@ fn collect_tree_recursive(
     out: &mut TreeWalkOutput,
 ) -> Result<()> {
     let mut entries: Vec<fs::DirEntry> = match fs::read_dir(dir) {
-        Ok(rd) => rd.collect::<std::io::Result<Vec<_>>>()?,
+        Ok(rd) => {
+            let mut collected = Vec::new();
+            for item in rd {
+                match item {
+                    Ok(e) => collected.push(e),
+                    Err(_) => out.uncacheable = true,
+                }
+            }
+            collected
+        }
         Err(_) => {
             out.uncacheable = true;
             return Ok(());
@@ -770,10 +863,8 @@ fn collect_tree_recursive(
     };
     entries.sort_by_key(|e| e.file_name());
 
-    let in_pycache_dir = matches!(
-        filter,
-        TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
-    ) && dir.file_name().is_some_and(is_pycache_dir_name);
+    let in_pycache_dir =
+        filter.is_python_tree() && dir.file_name().is_some_and(is_pycache_dir_name);
 
     for entry in entries {
         let name = entry.file_name();
@@ -807,11 +898,7 @@ fn collect_tree_recursive(
                     }
                 }
                 Ok(meta) if meta.is_dir() => {
-                    if matches!(
-                        filter,
-                        TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
-                    ) && (is_excluded_py_name(&name) || should_skip_python_target_dir(&path))
-                    {
+                    if is_skipped_python_dir(&name, &path, filter) {
                         continue;
                     }
                     let Ok(canon) = fs::canonicalize(&path) else {
@@ -835,10 +922,7 @@ fn collect_tree_recursive(
                         out.uncacheable = true;
                         continue;
                     }
-                    let is_py_pycache = matches!(
-                        filter,
-                        TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
-                    ) && is_pycache_dir_name(&name);
+                    let is_py_pycache = filter.is_python_tree() && is_pycache_dir_name(&name);
                     if !is_py_pycache {
                         out.symlink_entries
                             .push((labelled_rel, format!("dir:{target_str}")));
@@ -865,10 +949,11 @@ fn collect_tree_recursive(
                 Err(_) => {
                     // Skip broken symlinks inside excluded Python dirs (e.g. .venv) or disposable bytecode in __pycache__.
                     if (in_pycache_dir && is_pycache_bytecode_ext(&path))
-                        || (matches!(
-                            filter,
-                            TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
-                        ) && (is_excluded_py_name(&name) || is_pycache_dir_name(&name)))
+                        || (filter.is_python_tree()
+                            && (is_excluded_py_name(&name)
+                                || (filter == TreeWalkFilter::PythonpathRoot
+                                    && name == OsStr::new("rewindpy"))
+                                || is_pycache_dir_name(&name)))
                     {
                         continue;
                     }
@@ -878,11 +963,7 @@ fn collect_tree_recursive(
                 }
             }
         } else if ft.is_dir() {
-            if matches!(
-                filter,
-                TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
-            ) && (is_excluded_py_name(&name) || should_skip_python_target_dir(&path))
-            {
+            if is_skipped_python_dir(&name, &path, filter) {
                 continue;
             }
             if let Some(skip) = skip_subtree_canon {
@@ -892,10 +973,7 @@ fn collect_tree_recursive(
                     }
                 }
             }
-            let is_py_pycache = matches!(
-                filter,
-                TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
-            ) && is_pycache_dir_name(&name);
+            let is_py_pycache = filter.is_python_tree() && is_pycache_dir_name(&name);
             if !is_py_pycache {
                 out.dirs.push(labelled_rel);
             }
@@ -9302,6 +9380,94 @@ mod tests {
             fs::write(&sp_fe, b"X = 1\n").unwrap();
             let vd2 = hash_python_venv_site_packages_digest(Some(&venv), None, &[]);
             assert_ne!(vd1, vd2);
+        }
+    }
+
+    #[test]
+    fn ac_rust_05_target_scan_includes_native_python_extensions() {
+        let dir = tempdir().unwrap();
+
+        for ext in ["so", "pyd", "dylib", "dll", "SO", "Dylib"] {
+            let case_dir = dir.path().join(format!("native_{ext}"));
+            let target_dir = case_dir.join("target");
+            fs::create_dir_all(target_dir.join("debug/pkg")).unwrap();
+            fs::create_dir_all(case_dir.join("tests")).unwrap();
+            fs::write(case_dir.join("Cargo.toml"), "[package]\nname = \"n\"\n").unwrap();
+            fs::write(case_dir.join("pyproject.toml"), "[project]\nname = \"n\"\n").unwrap();
+            fs::write(
+                target_dir.join("CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55\n",
+            )
+            .unwrap();
+            fs::write(case_dir.join("tests/test_n.py"), "def test_n(): pass\n").unwrap();
+            let native_file = target_dir.join(format!("debug/pkg/_native.{ext}"));
+            fs::write(&native_file, b"BIN-1").unwrap();
+
+            assert!(
+                !should_skip_python_target_dir(&target_dir),
+                "target/ containing native extension .{ext} must NOT be skipped"
+            );
+            let h1 = hash_python_inputs(&case_dir, "3.12.0", "tests/test_n.py", 1000, 30_000, &[])
+                .unwrap();
+            fs::write(&native_file, b"BIN-2").unwrap();
+            let h2 = hash_python_inputs(&case_dir, "3.12.0", "tests/test_n.py", 1000, 30_000, &[])
+                .unwrap();
+            assert_ne!(
+                h1, h2,
+                "mutating native extension .{ext} inside target/ must invalidate inputsHash"
+            );
+        }
+
+        // Immediate native extension directly under `target/` also prevents skipping.
+        let top_dir = dir.path().join("native_top");
+        fs::create_dir_all(top_dir.join("target")).unwrap();
+        fs::write(
+            top_dir.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(top_dir.join("target/_mod.so"), b"SO").unwrap();
+        assert!(!should_skip_python_target_dir(&top_dir.join("target")));
+    }
+
+    #[test]
+    fn ac_rust_06_07_08_collect_pythonpath_tree_tracks_empty_dirs_and_lossless_paths() {
+        let dir = tempdir().unwrap();
+        let ext = dir.path().join("ext");
+        fs::create_dir_all(ext.join("ns_pkg")).unwrap();
+        fs::create_dir_all(ext.join("pkg/__pycache__")).unwrap();
+        fs::write(ext.join("pkg/__init__.py"), "X = 1\n").unwrap();
+        fs::write(ext.join("pkg/__pycache__/ignored.cpython-312.pyc"), b"PYC").unwrap();
+
+        let w1 = collect_pythonpath_tree(&ext, MAX_PYTHON_PROJECT_DATA_FILES, MAX_PYTHON_PROJECT_DATA_BYTES);
+        assert!(!w1.uncacheable);
+        assert!(w1.dirs.contains(&"ns_pkg".to_string()));
+        assert!(!w1.dirs.iter().any(|d| d.ends_with("__pycache__")));
+
+        // Empty namespace subdir inside `__pycache__` is tracked.
+        fs::create_dir_all(ext.join("pkg/__pycache__/empty_ns")).unwrap();
+        let w2 = collect_pythonpath_tree(&ext, MAX_PYTHON_PROJECT_DATA_FILES, MAX_PYTHON_PROJECT_DATA_BYTES);
+        assert!(w2.dirs.contains(&"pkg/__pycache__/empty_ns".to_string()));
+
+        // `rewindpy` inside external PYTHONPATH tree is skipped (tracked by rewindpy_sources_digest).
+        fs::create_dir_all(ext.join("rewindpy")).unwrap();
+        fs::write(ext.join("rewindpy/__init__.py"), "R = 1\n").unwrap();
+        let w3 = collect_pythonpath_tree(&ext, MAX_PYTHON_PROJECT_DATA_FILES, MAX_PYTHON_PROJECT_DATA_BYTES);
+        assert!(!w3.dirs.iter().any(|d| d == "rewindpy"));
+        assert!(!w3.files.iter().any(|(rel, _)| rel.starts_with("rewindpy/")));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw_dir = ext.join(OsStr::from_bytes(b"ns_\xff"));
+            if fs::create_dir_all(&raw_dir).is_ok() {
+                let w_raw = collect_pythonpath_tree(
+                    &ext,
+                    MAX_PYTHON_PROJECT_DATA_FILES,
+                    MAX_PYTHON_PROJECT_DATA_BYTES,
+                );
+                assert!(w_raw.dirs.contains(&"ns_%ff".to_string()));
+            }
         }
     }
 }

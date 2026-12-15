@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import traceback
+import weakref
 from pathlib import Path
 from typing import Any, Callable, cast
 
@@ -670,15 +671,77 @@ def _reapply_always_on_hooks_if_active() -> None:
 
 _PLUGIN_PATCHES_LOCK = _orig.orig_Lock()
 _PLUGIN_EARLY_PENDING_OWNERSHIP: bool = False
+_PLUGIN_EARLY_OWNER_CONFIG_REF: weakref.ref[Any] | None = None
+
+
+def _set_early_owner_ref(config: pytest.Config | None) -> None:
+    global _PLUGIN_EARLY_OWNER_CONFIG_REF
+    if config is None:
+        _PLUGIN_EARLY_OWNER_CONFIG_REF = None
+        return
+    try:
+        _PLUGIN_EARLY_OWNER_CONFIG_REF = weakref.ref(config)
+    except TypeError:
+        _PLUGIN_EARLY_OWNER_CONFIG_REF = None
+
+
+def _register_plugin_patch_cleanup(config: pytest.Config | None) -> None:
+    if config is None or getattr(config, "_rewind_patch_cleanup_registered", False):
+        return
+    add_cleanup = getattr(config, "add_cleanup", None)
+    if callable(add_cleanup):
+        setattr(config, "_rewind_patch_cleanup_registered", True)
+        add_cleanup(lambda cfg=config: _release_plugin_owned_patches(cfg))
+
+
+def _release_plugin_owned_patches(config: pytest.Config | None) -> None:
+    global _PLUGIN_EARLY_PENDING_OWNERSHIP, _PLUGIN_EARLY_OWNER_CONFIG_REF
+    with _PLUGIN_PATCHES_LOCK:
+        owns_patches = False
+        if config is not None:
+            owns_patches = bool(getattr(config, "_rewind_plugin_owns_patches", False))
+            try:
+                delattr(config, "_rewind_plugin_owns_patches")
+            except AttributeError:
+                pass
+        early_owner = (
+            _PLUGIN_EARLY_OWNER_CONFIG_REF()
+            if _PLUGIN_EARLY_OWNER_CONFIG_REF is not None
+            else None
+        )
+        if _PLUGIN_EARLY_PENDING_OWNERSHIP and (
+            config is None or early_owner is None or early_owner is config
+        ):
+            _PLUGIN_EARLY_PENDING_OWNERSHIP = False
+            _PLUGIN_EARLY_OWNER_CONFIG_REF = None
+            owns_patches = True
+        if owns_patches and is_patched() and get_active_scheduler() is None:
+            uninstall_patches()
+
+
+def _clear_pending_early_owner_locked(new_config: pytest.Config | None) -> None:
+    global _PLUGIN_EARLY_PENDING_OWNERSHIP, _PLUGIN_EARLY_OWNER_CONFIG_REF
+    early_owner = (
+        _PLUGIN_EARLY_OWNER_CONFIG_REF()
+        if _PLUGIN_EARLY_OWNER_CONFIG_REF is not None
+        else None
+    )
+    if early_owner is not None and early_owner is not new_config:
+        try:
+            delattr(early_owner, "_rewind_plugin_owns_patches")
+        except AttributeError:
+            pass
+    _PLUGIN_EARLY_PENDING_OWNERSHIP = False
+    _PLUGIN_EARLY_OWNER_CONFIG_REF = None
+    if new_config is not None:
+        setattr(new_config, "_rewind_plugin_owns_patches", True)
 
 
 def _claim_early_plugin_patch_ownership(config: pytest.Config | None) -> None:
-    global _PLUGIN_EARLY_PENDING_OWNERSHIP
     with _PLUGIN_PATCHES_LOCK:
         if _PLUGIN_EARLY_PENDING_OWNERSHIP:
-            _PLUGIN_EARLY_PENDING_OWNERSHIP = False
-            if config is not None:
-                setattr(config, "_rewind_plugin_owns_patches", True)
+            _clear_pending_early_owner_locked(config)
+            _register_plugin_patch_cleanup(config)
 
 
 def _install_plugin_global_patches(
@@ -687,15 +750,18 @@ def _install_plugin_global_patches(
     global _PLUGIN_EARLY_PENDING_OWNERSHIP
     with _PLUGIN_PATCHES_LOCK:
         if _PLUGIN_EARLY_PENDING_OWNERSHIP:
-            _PLUGIN_EARLY_PENDING_OWNERSHIP = False
-            if config is not None:
-                setattr(config, "_rewind_plugin_owns_patches", True)
+            _clear_pending_early_owner_locked(config)
             if not is_patched():
                 install_patches()
+            if from_early_hook:
+                _PLUGIN_EARLY_PENDING_OWNERSHIP = True
+                _set_early_owner_ref(config)
+            _register_plugin_patch_cleanup(config)
             return
         if config is not None and getattr(config, "_rewind_plugin_owns_patches", False):
             if not is_patched():
                 install_patches()
+            _register_plugin_patch_cleanup(config)
             return
         if is_patched():
             return
@@ -704,6 +770,8 @@ def _install_plugin_global_patches(
             setattr(config, "_rewind_plugin_owns_patches", True)
         if from_early_hook:
             _PLUGIN_EARLY_PENDING_OWNERSHIP = True
+            _set_early_owner_ref(config)
+        _register_plugin_patch_cleanup(config)
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -778,7 +846,6 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
-    global _PLUGIN_EARLY_PENDING_OWNERSHIP
     if is_multiprocessing_child():
         return
     if getattr(config, "_rewind_always_on_recorder", None) is not None:
@@ -801,16 +868,7 @@ def pytest_unconfigure(config: pytest.Config) -> None:
             delattr(config, "_rewind_sota_configured")
         except AttributeError:
             pass
-    owns_patches = bool(getattr(config, "_rewind_plugin_owns_patches", False))
-    try:
-        delattr(config, "_rewind_plugin_owns_patches")
-    except AttributeError:
-        pass
-    if owns_patches:
-        with _PLUGIN_PATCHES_LOCK:
-            _PLUGIN_EARLY_PENDING_OWNERSHIP = False
-            if is_patched() and get_active_scheduler() is None:
-                uninstall_patches()
+    _release_plugin_owned_patches(config)
 
 
 def pytest_collection_modifyitems(

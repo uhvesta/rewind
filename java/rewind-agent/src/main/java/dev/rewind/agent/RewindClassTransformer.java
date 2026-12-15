@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String HOOKS = "dev/rewind/rt/RewindHooks";
+    private static final String DURATION_HOOKS = "dev/rewind/rt/RewindDurationHooks";
     private static final String ASYNC_BOUNDARY = "dev/rewind/rt/RewindAsyncBoundary";
     private static final String COLLECTION_HOOKS = "dev/rewind/rt/RewindCollectionHooks";
     private static final String JNI_OBSERVER = "dev/rewind/rt/RewindJniObserver";
@@ -2344,6 +2345,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
         // LambdaMetafactory needs the original arity. Supply the two location arguments here.
         Handle locationBridge(String hook, String descriptor, int line) {
+            return locationBridge(HOOKS, hook, descriptor, line);
+        }
+
+        Handle locationBridge(String hookOwner, String hook, String descriptor, int line) {
             if (probeOnlyBridges) {
                 // "Would this handle be rewritten?" probe: answer without emitting an orphan bridge method.
                 return new Handle(Opcodes.H_INVOKESTATIC, className, "$rewind$" + hook + "$probe", descriptor,
@@ -2361,7 +2366,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
             bridge.visitLdcInsn(sourceFile);
             bridge.visitLdcInsn(line);
-            bridge.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, hook,
+            bridge.visitMethodInsn(Opcodes.INVOKESTATIC, hookOwner, hook,
                     descriptor.replace(")V", "Ljava/lang/String;I)V"), false);
             bridge.visitInsn(Opcodes.RETURN);
             bridge.visitMaxs(0, 0);
@@ -2370,6 +2375,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
 
         Handle hookReturnBridge(String hookName, String bridgeDesc, String hookDesc, int line) {
+            return hookReturnBridge(HOOKS, hookName, bridgeDesc, hookDesc, line);
+        }
+
+        Handle hookReturnBridge(String hookOwner, String hookName, String bridgeDesc, String hookDesc, int line) {
             if (probeOnlyBridges) {
                 return new Handle(Opcodes.H_INVOKESTATIC, className, "$rewind$" + hookName + "$probe", bridgeDesc,
                         isInterface);
@@ -2386,7 +2395,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
             bridge.visitLdcInsn(sourceFile);
             bridge.visitLdcInsn(line);
-            bridge.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, hookName, hookDesc, false);
+            bridge.visitMethodInsn(Opcodes.INVOKESTATIC, hookOwner, hookName, hookDesc, false);
             bridge.visitInsn(Type.getReturnType(bridgeDesc).getOpcode(Opcodes.IRETURN));
             bridge.visitMaxs(0, 0);
             bridge.visitEnd();
@@ -4121,22 +4130,37 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     if ("sleep".equals(name) && ("(J)V".equals(desc) || "(JI)V".equals(desc))) {
                         return enclosing.locationBridge("threadSleep", desc, currentLine);
                     }
+                    if ("sleep".equals(name) && "(Ljava/time/Duration;)V".equals(desc)) {
+                        return enclosing.locationBridge(DURATION_HOOKS, "threadSleep", desc, currentLine);
+                    }
                     if ("yield".equals(name) && "()V".equals(desc)) {
                         return enclosing.locationBridge("threadYield", desc, currentLine);
                     }
                 }
             } else if (tag == Opcodes.H_INVOKEVIRTUAL) {
-                if ("java/lang/Object".equals(owner) && "()V".equals(desc)
-                        && ("notify".equals(name) || "notifyAll".equals(name))) {
-                    return enclosing.locationBridge("notify".equals(name) ? "objectNotify" : "objectNotifyAll",
-                            "(Ljava/lang/Object;)V", currentLine);
+                if ("java/lang/Object".equals(owner)) {
+                    if ("()V".equals(desc) && ("notify".equals(name) || "notifyAll".equals(name))) {
+                        return enclosing.locationBridge("notify".equals(name) ? "objectNotify" : "objectNotifyAll",
+                                "(Ljava/lang/Object;)V", currentLine);
+                    }
+                    if ("wait".equals(name) && ("()V".equals(desc) || "(J)V".equals(desc) || "(JI)V".equals(desc))) {
+                        return enclosing.locationBridge("objectWait", "(Ljava/lang/Object;" + desc.substring(1), currentLine);
+                    }
                 }
-                if ("java/lang/Thread".equals(owner)) {
-                    if ("interrupt".equals(name) && "()V".equals(desc)) {
+                if ("java/lang/Thread".equals(owner) || ("join".equals(name) && fieldMetaCache.isThreadClass(loader, owner))) {
+                    if ("interrupt".equals(name) && "()V".equals(desc) && "java/lang/Thread".equals(owner)) {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "threadInterrupt", "(Ljava/lang/Thread;)V", false);
                     }
                     if ("join".equals(name) && ("()V".equals(desc) || "(J)V".equals(desc) || "(JI)V".equals(desc))) {
                         return enclosing.locationBridge("threadJoin", "(Ljava/lang/Thread;" + desc.substring(1), currentLine);
+                    }
+                    if ("join".equals(name) && "(Ljava/time/Duration;)Z".equals(desc)) {
+                        return enclosing.hookReturnBridge(
+                                DURATION_HOOKS,
+                                "threadJoin",
+                                "(Ljava/lang/Thread;Ljava/time/Duration;)Z",
+                                "(Ljava/lang/Thread;Ljava/time/Duration;Ljava/lang/String;I)Z",
+                                currentLine);
                     }
                 }
                 if ("isInterrupted".equals(name) && "()Z".equals(desc)
