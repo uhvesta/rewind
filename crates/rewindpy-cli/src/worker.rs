@@ -845,6 +845,34 @@ fn pythonpath_sources_digest(worker: &PythonWorker) -> PythonpathSourcesDigest {
     )
 }
 
+fn is_covered_by_venv_site_packages(venv_canon: &Path, entry_canon: &Path) -> bool {
+    let Ok(rel) = entry_canon.strip_prefix(venv_canon) else {
+        return false;
+    };
+    if rel.as_os_str().is_empty() {
+        return true;
+    }
+    if rel
+        .components()
+        .any(|c| c.as_os_str() == "site-packages" || c.as_os_str() == "dist-packages")
+    {
+        return true;
+    }
+    entry_canon.join("site-packages").is_dir()
+        || entry_canon.join("dist-packages").is_dir()
+        || (rel.components().count() == 1
+            && matches!(rel.as_os_str().to_str(), Some("lib" | "lib64" | "Lib")))
+}
+
+fn should_skip_pythonpath_dir_canon(
+    proj_canon: Option<&Path>,
+    venv_canon: Option<&Path>,
+    entry_canon: &Path,
+) -> bool {
+    proj_canon.is_some_and(|p| rewind_core::hash::is_covered_by_python_dir_walk(p, entry_canon))
+        || venv_canon.is_some_and(|v| is_covered_by_venv_site_packages(v, entry_canon))
+}
+
 fn pythonpath_sources_digest_with_cap(
     worker: &PythonWorker,
     max_data_files: usize,
@@ -896,16 +924,11 @@ fn pythonpath_sources_digest_with_cap(
                         uncacheable = true;
                         continue;
                     };
-                    if proj_canon
-                        .as_ref()
-                        .is_some_and(|p| &canon == p || canon.starts_with(p))
-                    {
-                        continue;
-                    }
-                    if venv_canon
-                        .as_ref()
-                        .is_some_and(|v| &canon == v || canon.starts_with(v))
-                    {
+                    if should_skip_pythonpath_dir_canon(
+                        proj_canon.as_deref(),
+                        venv_canon.as_deref(),
+                        &canon,
+                    ) {
                         continue;
                     }
                     entry_symlinks.push((label, format!("dir:{target}")));
@@ -936,16 +959,11 @@ fn pythonpath_sources_digest_with_cap(
                 uncacheable = true;
                 continue;
             };
-            if proj_canon
-                .as_ref()
-                .is_some_and(|p| &canon == p || canon.starts_with(p))
-            {
-                continue;
-            }
-            if venv_canon
-                .as_ref()
-                .is_some_and(|v| &canon == v || canon.starts_with(v))
-            {
+            if should_skip_pythonpath_dir_canon(
+                proj_canon.as_deref(),
+                venv_canon.as_deref(),
+                &canon,
+            ) {
                 continue;
             }
             if seen_roots.insert(canon.clone()) {
@@ -2748,5 +2766,103 @@ pub(crate) mod tests {
         assert!(rewind_core::hash::is_uncacheable_inputs_hash(
             &worker.launch_fingerprint(&req)
         ));
+    }
+
+    #[test]
+    fn x_rust_03_pythonpath_hashes_entries_inside_excluded_project_dirs() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("x_rust_03_pp_excluded");
+        let proj = ws.path.join("proj");
+        let venv = proj.join(".venv");
+        let venv_sp = venv.join("lib/python3.12/site-packages");
+        let venv_custom = venv.join("custom_mods");
+        let tox_extra = proj.join(".tox/extra");
+        let tox_unreferenced = proj.join(".tox/unreferenced");
+        let nm_extra = proj.join("node_modules/py_ext");
+        let target_gen = proj.join("pkg/target/gen_py");
+        let proj_src = proj.join("src");
+        for d in [
+            &venv_sp,
+            &venv_custom,
+            &tox_extra,
+            &tox_unreferenced,
+            &nm_extra,
+            &target_gen,
+            &proj_src,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(proj.join("pkg/Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+        fs::write(
+            proj.join("pkg/target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(proj_src.join("in_proj.py"), "IN = 1\n").unwrap();
+        fs::write(tox_extra.join("tox_mod.py"), "TOX = 1\n").unwrap();
+        fs::write(tox_unreferenced.join("ign.py"), "IGN = 1\n").unwrap();
+        fs::write(venv_custom.join("venv_mod.py"), "VC = 1\n").unwrap();
+        fs::write(nm_extra.join("nm_mod.py"), "NM = 1\n").unwrap();
+        fs::write(target_gen.join("gen.py"), "GEN = 1\n").unwrap();
+
+        // Non-excluded `proj` and `proj/src` remain covered by `project_root` walk (empty PYTHONPATH digest).
+        let mut base_worker = sample_worker(vec![proj.clone(), proj_src.clone()]);
+        base_worker.project_root = proj.clone();
+        base_worker.venv_dir = Some(venv.clone());
+        assert_eq!(pythonpath_sources_digest(&base_worker).digest, "");
+
+        let req = sample_req();
+        let joined = env::join_paths([
+            PathBuf::from(".tox/extra"),
+            PathBuf::from(".venv/custom_mods"),
+            PathBuf::from("node_modules/py_ext"),
+            PathBuf::from("pkg/target/gen_py"),
+        ])
+        .unwrap();
+        env::set_var("PYTHONPATH", &joined);
+
+        let fp1 = base_worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+
+        // Unreferenced `.tox` sibling remains ignored.
+        fs::write(tox_unreferenced.join("ign.py"), "IGN = 2\n").unwrap();
+        assert_eq!(fp1, base_worker.launch_fingerprint(&req));
+
+        // Mutating `.tox/extra` on PYTHONPATH invalidates launch_fingerprint.
+        fs::write(tox_extra.join("tox_mod.py"), "TOX = 2\n").unwrap();
+        let fp2 = base_worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        // Mutating `.venv/custom_mods` (outside site-packages) on PYTHONPATH invalidates launch_fingerprint.
+        fs::write(venv_custom.join("venv_mod.py"), "VC = 2\n").unwrap();
+        let fp3 = base_worker.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3);
+
+        // Mutating `node_modules/py_ext` on PYTHONPATH invalidates launch_fingerprint.
+        fs::write(nm_extra.join("nm_mod.py"), "NM = 2\n").unwrap();
+        let fp4 = base_worker.launch_fingerprint(&req);
+        assert_ne!(fp3, fp4);
+
+        // Mutating Cargo `pkg/target/gen_py` on PYTHONPATH invalidates launch_fingerprint.
+        fs::write(target_gen.join("gen.py"), "GEN = 2\n").unwrap();
+        let fp5 = base_worker.launch_fingerprint(&req);
+        assert_ne!(fp4, fp5);
+
+        // Symlink inside project pointing into `.tox/extra` also invalidates when mutated.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let alias = proj.join("tox_alias");
+            symlink(&tox_extra, &alias).unwrap();
+            env::set_var("PYTHONPATH", &alias);
+            let fp_sym1 = base_worker.launch_fingerprint(&req);
+            fs::write(tox_extra.join("tox_mod.py"), "TOX = 3\n").unwrap();
+            let fp_sym2 = base_worker.launch_fingerprint(&req);
+            assert_ne!(fp_sym1, fp_sym2);
+        }
     }
 }

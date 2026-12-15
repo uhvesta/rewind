@@ -238,11 +238,19 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
         lock.lock();
         try {
             int n = 0;
-            while (n < maxElements && !items.isEmpty()) {
-                c.add(items.pollFirst());
-                n++;
+            boolean removedAny = false;
+            try {
+                while (n < maxElements && !items.isEmpty()) {
+                    E e = items.pollFirst();
+                    removedAny = true;
+                    c.add(e);
+                    n++;
+                }
+            } finally {
+                if (removedAny) {
+                    notFull.signalAll();
+                }
             }
-            if (n > 0) notFull.signalAll();
             return n;
         } finally {
             if (lock.isHeldByCurrentThread()) {

@@ -477,14 +477,26 @@ fn resolve_two_token_jvm_flag_value(flag: &str, val: &str, base_dir: &Path) -> O
     }
 }
 
-/// Resolve relative `@argfile`, `-javaagent:<jar>[=opts]`, `-agentpath:<lib>[=opts]`,
-/// `-Xbootclasspath[/a|/p]:<paths>`, `--module-path=<paths>`, `--upgrade-module-path=<paths>`,
-/// `--patch-module=<module>=<paths>`, and `-Drewind.classSummaryFile=<path>` JVM argument tokens
-/// against `base_dir` so downstream hashing and worker launch inspect the exact same files
-/// regardless of CLI working directory.
+/// Resolve relative `@argfile`, `-XX:VMOptionsFile=<path>`, `-javaagent:<jar>[=opts]`,
+/// `-agentpath:<lib>[=opts]`, `-Xbootclasspath[/a|/p]:<paths>`, `--module-path=<paths>`,
+/// `--upgrade-module-path=<paths>`, `--patch-module=<module>=<paths>`, and
+/// `-Drewind.classSummaryFile=<path>` JVM argument tokens against `base_dir` so downstream hashing
+/// and worker launch inspect the exact same files regardless of CLI working directory.
 pub(crate) fn resolve_jvm_input_token_against_base(arg: &str, base_dir: &Path) -> String {
     if arg.starts_with('@') {
         return resolve_jvm_argfile_token_against_base(arg, base_dir);
+    }
+    if let Some(raw_path) = arg.strip_prefix("-XX:VMOptionsFile=") {
+        if !raw_path.trim().is_empty() {
+            let vm_opts_path = Path::new(raw_path);
+            if vm_opts_path.is_relative() {
+                return format!(
+                    "-XX:VMOptionsFile={}",
+                    lexical_absolutize_against(base_dir, vm_opts_path).display()
+                );
+            }
+        }
+        return arg.to_string();
     }
     for prefix in ["-javaagent:", "-agentpath:"] {
         if let Some(rest) = arg.strip_prefix(prefix) {
@@ -2816,6 +2828,43 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
                 "--patch-module".to_string(),
                 format!("java.xml={expected_mixed}"),
                 "--patch-module=malformed".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn x_rust_01_resolve_jvm_input_token_resolves_relative_vm_options_file() {
+        let dir = TestTempDir::new("x-rust-01-vm-options-token");
+        let sub = dir.path().join("subproject");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        assert_eq!(
+            resolve_jvm_input_token_against_base("-XX:VMOptionsFile=conf/vm.options", &sub),
+            format!(
+                "-XX:VMOptionsFile={}",
+                sub.join("conf/vm.options").display()
+            )
+        );
+        let abs = format!(
+            "-XX:VMOptionsFile={}",
+            dir.path().join("abs.vmopts").display()
+        );
+        assert_eq!(resolve_jvm_input_token_against_base(&abs, &sub), abs);
+        assert_eq!(
+            resolve_jvm_input_token_against_base("-XX:VMOptionsFile=", &sub),
+            "-XX:VMOptionsFile="
+        );
+        assert_eq!(
+            resolve_jvm_input_tokens_against_base(
+                &[
+                    "-Xmx256m".to_string(),
+                    "-XX:VMOptionsFile=conf/app.vmopts".to_string()
+                ],
+                &sub
+            ),
+            vec![
+                "-Xmx256m".to_string(),
+                format!("-XX:VMOptionsFile={}", sub.join("conf/app.vmopts").display())
             ]
         );
     }

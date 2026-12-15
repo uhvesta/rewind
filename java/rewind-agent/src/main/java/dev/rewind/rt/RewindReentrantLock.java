@@ -244,6 +244,52 @@ public class RewindReentrantLock extends ReentrantLock {
         return active != null && !active.isAbortedOrFinished() && active.isDetachedLockHeldByOther(this);
     }
 
+    /**
+     * Signals pre-session / unmanaged real AQS condition waiters when a virtual holder invokes
+     * {@code Condition.signal()} / {@code signalAll()}. Temporarily takes the superclass AQS lock
+     * only for the duration of the signal call.
+     */
+    void signalFallbackFromVirtualHold(Condition fallback, boolean all) {
+        super.lock();
+        try {
+            if (all) {
+                fallback.signalAll();
+            } else {
+                fallback.signal();
+            }
+        } finally {
+            super.unlock();
+        }
+    }
+
+    /**
+     * Ensures a waiter returning from a real {@code fallback.await*} does not hold the superclass AQS
+     * lock concurrently with an active session's virtual owner.
+     */
+    void reacquireRealAfterFallbackAwait() {
+        if (!super.isHeldByCurrentThread()) {
+            return;
+        }
+        RewindScheduler active = virtualSession;
+        if (active != null && !active.isAbortedOrFinished() && active.isDetachedLockHeldByOther(this)) {
+            int holds = super.getHoldCount();
+            for (int i = 0; i < holds; i++) {
+                super.unlock();
+            }
+            while (true) {
+                detachedAcquireUninterruptibly(-1L);
+                super.lock();
+                if (!shouldBackOffRealAcquire(0)) {
+                    for (int i = 1; i < holds; i++) {
+                        super.lock();
+                    }
+                    return;
+                }
+                super.unlock();
+            }
+        }
+    }
+
     @Override
     public void lock() {
         RewindScheduler sched = managedSched();
@@ -525,7 +571,7 @@ public class RewindReentrantLock extends ReentrantLock {
             if (isRealHeldByCurrentThread() && !sched.isLockHeldByCurrentThread(this)) {
                 return super.hasWaiters(rc.fallback) || sched.hasVirtualConditionWaitersIfHeld(rc);
             }
-            return sched.hasConditionWaiters(this, rc);
+            return sched.hasConditionWaiters(this, rc) || rc.hasRealWaiters();
         }
         if (detachedHoldCount() > 0) {
             return false;
@@ -541,7 +587,7 @@ public class RewindReentrantLock extends ReentrantLock {
             if (isRealHeldByCurrentThread() && !sched.isLockHeldByCurrentThread(this)) {
                 return super.getWaitQueueLength(rc.fallback) + sched.getVirtualConditionWaitQueueLengthIfHeld(rc);
             }
-            return sched.getConditionWaitQueueLength(this, rc);
+            return sched.getConditionWaitQueueLength(this, rc) + rc.realWaiterCount();
         }
         if (detachedHoldCount() > 0) {
             return 0;
@@ -590,10 +636,20 @@ public class RewindReentrantLock extends ReentrantLock {
     private static final class RewindCondition implements Condition {
         private final RewindReentrantLock lock;
         private final Condition fallback;
+        private final java.util.concurrent.atomic.AtomicInteger realWaiterCount =
+                new java.util.concurrent.atomic.AtomicInteger(0);
 
         RewindCondition(RewindReentrantLock lock, Condition fallback) {
             this.lock = lock;
             this.fallback = fallback;
+        }
+
+        boolean hasRealWaiters() {
+            return realWaiterCount.get() > 0;
+        }
+
+        int realWaiterCount() {
+            return realWaiterCount.get();
         }
 
         private RewindScheduler activeSchedForAwait(boolean interruptible) throws InterruptedException {
@@ -626,7 +682,13 @@ public class RewindReentrantLock extends ReentrantLock {
             RewindScheduler sched = activeSchedForAwait(true);
             if (sched == null) {
                 lock.checkDetachedAwait();
-                fallback.await();
+                realWaiterCount.incrementAndGet();
+                try {
+                    fallback.await();
+                } finally {
+                    realWaiterCount.decrementAndGet();
+                    lock.reacquireRealAfterFallbackAwait();
+                }
                 return;
             }
             if (sched.isThreadInterrupted(Thread.currentThread(), true)) throw new InterruptedException();
@@ -638,7 +700,13 @@ public class RewindReentrantLock extends ReentrantLock {
             RewindScheduler sched = activeSchedForAwaitUninterruptibly();
             if (sched == null) {
                 lock.checkDetachedAwait();
-                fallback.awaitUninterruptibly();
+                realWaiterCount.incrementAndGet();
+                try {
+                    fallback.awaitUninterruptibly();
+                } finally {
+                    realWaiterCount.decrementAndGet();
+                    lock.reacquireRealAfterFallbackAwait();
+                }
                 return;
             }
             try {
@@ -653,7 +721,13 @@ public class RewindReentrantLock extends ReentrantLock {
             RewindScheduler sched = activeSchedForAwait(true);
             if (sched == null) {
                 lock.checkDetachedAwait();
-                return fallback.awaitNanos(nanosTimeout);
+                realWaiterCount.incrementAndGet();
+                try {
+                    return fallback.awaitNanos(nanosTimeout);
+                } finally {
+                    realWaiterCount.decrementAndGet();
+                    lock.reacquireRealAfterFallbackAwait();
+                }
             }
             if (sched.isThreadInterrupted(Thread.currentThread(), true)) throw new InterruptedException();
             if (nanosTimeout <= 0L) {
@@ -675,7 +749,13 @@ public class RewindReentrantLock extends ReentrantLock {
             RewindScheduler sched = activeSchedForAwait(true);
             if (sched == null) {
                 lock.checkDetachedAwait();
-                return fallback.await(time, unit);
+                realWaiterCount.incrementAndGet();
+                try {
+                    return fallback.await(time, unit);
+                } finally {
+                    realWaiterCount.decrementAndGet();
+                    lock.reacquireRealAfterFallbackAwait();
+                }
             }
             if (sched.isThreadInterrupted(Thread.currentThread(), true)) throw new InterruptedException();
             return sched.conditionAwait(this, true, ns, callerLoc());
@@ -687,7 +767,13 @@ public class RewindReentrantLock extends ReentrantLock {
             RewindScheduler sched = activeSchedForAwait(true);
             if (sched == null) {
                 lock.checkDetachedAwait();
-                return fallback.awaitUntil(deadline);
+                realWaiterCount.incrementAndGet();
+                try {
+                    return fallback.awaitUntil(deadline);
+                } finally {
+                    realWaiterCount.decrementAndGet();
+                    lock.reacquireRealAfterFallbackAwait();
+                }
             }
             if (sched.isThreadInterrupted(Thread.currentThread(), true)) throw new InterruptedException();
             long nowMs = sched.currentTimeMillis();
@@ -701,13 +787,16 @@ public class RewindReentrantLock extends ReentrantLock {
             RewindScheduler sched = lock.managedSched();
             if (sched == null) {
                 // Held virtually after the session: there are no virtual waiters left to wake, and the AQS
-                // condition requires an AQS hold this thread does not have.
+                // condition requires an AQS hold this thread does not have; temporarily take AQS hold if
+                // pre-session real waiters remain.
                 if (lock.detachedHoldCount() == 0) {
                     if (all) {
                         fallback.signalAll();
                     } else {
                         fallback.signal();
                     }
+                } else if (hasRealWaiters()) {
+                    lock.signalFallbackFromVirtualHold(fallback, all);
                 }
                 return;
             }
@@ -722,6 +811,9 @@ public class RewindReentrantLock extends ReentrantLock {
             }
             sched.createCondition(this, lock);
             sched.conditionSignal(this, all, callerLoc());
+            if (hasRealWaiters()) {
+                lock.signalFallbackFromVirtualHold(fallback, all);
+            }
         }
 
         @Override

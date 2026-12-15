@@ -643,11 +643,23 @@ fn build_cache_init_script(cache_dir: &Path) -> String {
     )
 }
 
-fn normalize_rel_path(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .to_string()
+fn format_normal_rel_path(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn collect_normal_rel_segments(path: &Path) -> Vec<OsString> {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_os_string()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn validate_normal_rel_path(raw: &str, path: &Path) -> Result<PathBuf> {
@@ -715,11 +727,10 @@ fn canonicalize_with_nonexistent_tail(path: &Path) -> Result<PathBuf> {
 /// Relativize an explicit `--output-path` against `project_dir`, canonicalizing both
 /// and rejecting paths outside `project_dir` or containing `..` traversal.
 pub fn relativize_output_path(project_dir: &Path, raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         bail!("output path must not be empty");
     }
-    let raw_path = Path::new(trimmed);
+    let raw_path = Path::new(raw);
     if raw_path
         .components()
         .any(|c| matches!(c, Component::ParentDir))
@@ -746,12 +757,10 @@ pub fn relativize_output_path(project_dir: &Path, raw: &str) -> Result<String> {
             );
         };
         let clean = validate_normal_rel_path(raw, rel)?;
-        return Ok(normalize_rel_path(&clean.to_string_lossy()));
+        return Ok(format_normal_rel_path(&clean));
     }
 
-    let normalized_slash = trimmed.replace('\\', "/");
-    let slash_path = Path::new(&normalized_slash);
-    let clean = validate_normal_rel_path(raw, slash_path)?;
+    let clean = validate_normal_rel_path(raw, raw_path)?;
     let canon_joined = canonicalize_with_nonexistent_tail(&canon_project.join(&clean))?;
     if !canon_joined.starts_with(&canon_project) || canon_joined == canon_project {
         bail!(
@@ -760,7 +769,7 @@ pub fn relativize_output_path(project_dir: &Path, raw: &str) -> Result<String> {
             project_dir.display()
         );
     }
-    Ok(normalize_rel_path(&clean.to_string_lossy()))
+    Ok(format_normal_rel_path(&clean))
 }
 
 /// Relativize all explicit `--output-path` values against `project_dir`.
@@ -1013,18 +1022,12 @@ fn resolve_contained_symlink(
     ContainedSymlinkResolution::Directory(cur)
 }
 
-fn inspect_workspace_output(canon_clone: &Path, rel: &str) -> Result<WorkspaceOutput> {
-    let slash_rel = rel.trim().replace('\\', "/");
-    let clean = validate_normal_rel_path(rel, Path::new(&slash_rel))?;
-    let comps: Vec<OsString> = clean
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_os_string()),
-            _ => None,
-        })
-        .collect();
+fn inspect_workspace_output(canon_clone: &Path, rel: &Path) -> Result<WorkspaceOutput> {
+    let rel_display = format_normal_rel_path(rel);
+    let clean = validate_normal_rel_path(&rel_display, rel)?;
+    let comps = collect_normal_rel_segments(&clean);
     if comps.is_empty() {
-        bail!("output path '{}' must not be empty", rel);
+        bail!("output path '{}' must not be empty", rel_display);
     }
 
     let mut cur_dir = canon_clone.to_path_buf();
@@ -1096,7 +1099,7 @@ fn inspect_workspace_output(canon_clone: &Path, rel: &str) -> Result<WorkspaceOu
                                     logical_target: Some(logical_target),
                                     problem: SymlinkProblem::Unsupported(format!(
                                         "symlink '{}' resolves to directory '{}' rather than a regular file",
-                                        rel,
+                                        rel_display,
                                         dir.display()
                                     )),
                                 }
@@ -1117,7 +1120,7 @@ fn inspect_workspace_output(canon_clone: &Path, rel: &str) -> Result<WorkspaceOu
                     return Ok(WorkspaceOutput::UnsupportedEntry {
                         reason: format!(
                             "output '{}' has unsupported non-regular file type",
-                            rel
+                            rel_display
                         ),
                     });
                 }
@@ -1203,7 +1206,7 @@ fn is_build_output_rel_path(rel: &Path) -> bool {
         .any(|c| c == ".git" || c == ".gradle" || c.starts_with(".rewind"))
 }
 
-fn scan_build_outputs(root: &Path, out: &mut BTreeSet<String>) -> Result<()> {
+fn scan_build_outputs(root: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
     if !root.is_dir() {
         return Ok(());
     }
@@ -1222,7 +1225,13 @@ fn scan_build_outputs(root: &Path, out: &mut BTreeSet<String>) -> Result<()> {
             is_build_output_rel_path(rel)
         };
         if include {
-            out.insert(normalize_rel_path(&rel.to_string_lossy()));
+            let mut clean = PathBuf::new();
+            for part in collect_normal_rel_segments(rel) {
+                clean.push(part);
+            }
+            if !clean.as_os_str().is_empty() {
+                out.insert(clean);
+            }
         }
     }
     Ok(())
@@ -1233,24 +1242,22 @@ pub(crate) fn collect_output_paths(
     dir_a: &Path,
     dir_b: &Path,
     explicit: &[String],
-) -> Result<Vec<String>> {
+) -> Result<Vec<PathBuf>> {
     let mut paths = BTreeSet::new();
     if !explicit.is_empty() {
         for raw in explicit {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            if raw.trim().is_empty() {
                 bail!("output path must not be empty");
             }
-            let raw_path = Path::new(trimmed);
+            let raw_path = Path::new(raw);
             if raw_path.is_absolute() {
                 bail!(
                     "explicit output path '{}' must be relative to workspace",
                     raw
                 );
             }
-            let slash_rel = trimmed.replace('\\', "/");
-            let clean = validate_normal_rel_path(raw, Path::new(&slash_rel))?;
-            paths.insert(normalize_rel_path(&clean.to_string_lossy()));
+            let clean = validate_normal_rel_path(raw, raw_path)?;
+            paths.insert(clean);
         }
     } else {
         scan_build_outputs(dir_a, &mut paths)?;
@@ -1324,9 +1331,10 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
     let mut category_set = BTreeSet::new();
     let mut all_identical = true;
 
-    for rel in rel_paths {
-        let out_a = inspect_workspace_output(&canon_a, &rel)?;
-        let out_b = inspect_workspace_output(&canon_b, &rel)?;
+    for rel_path in rel_paths {
+        let rel = format_normal_rel_path(&rel_path);
+        let out_a = inspect_workspace_output(&canon_a, &rel_path)?;
+        let out_b = inspect_workspace_output(&canon_b, &rel_path)?;
 
         let collect_file_evidence = |path_a: &Path, path_b: &Path| -> Vec<String> {
             let mut evidence = Vec::new();
@@ -1566,7 +1574,7 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
                                    canon_ws: &Path,
                                    roots: &[&Path]|
                  -> Result<(
-                    BTreeMap<String, PathBuf>,
+                    BTreeMap<Vec<OsString>, PathBuf>,
                     Vec<String>,
                     Vec<String>,
                     Vec<String>,
@@ -1584,12 +1592,9 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
                         if ft.is_dir() || ft.is_file() {
                             continue;
                         }
-                        let rel_sub = entry
-                            .path()
-                            .strip_prefix(dir)
-                            .unwrap_or(entry.path())
-                            .to_string_lossy()
-                            .replace('\\', "/");
+                        let rel_sub_path = entry.path().strip_prefix(dir).unwrap_or(entry.path());
+                        let rel_sub_key = collect_normal_rel_segments(rel_sub_path);
+                        let rel_sub = format_normal_rel_path(rel_sub_path);
                         if ft.is_symlink() {
                             let logical_target = match fs::read_link(entry.path()) {
                                 Ok(t) => t,
@@ -1610,7 +1615,7 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
                             match resolve_contained_symlink(entry.path(), canon_ws, &logical_target)
                             {
                                 ContainedSymlinkResolution::RegularFile(resolved) => {
-                                    contained_files.insert(rel_sub, resolved);
+                                    contained_files.insert(rel_sub_key, resolved);
                                 }
                                 ContainedSymlinkResolution::Directory(target_dir) => {
                                     unverified_symlinks.push(format!(
@@ -1670,8 +1675,13 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
                     );
                 }
 
-                for (rel_sub, rf_a) in &contained_a {
-                    if let Some(rf_b) = contained_b.get(rel_sub) {
+                for (rel_sub_key, rf_a) in &contained_a {
+                    if let Some(rf_b) = contained_b.get(rel_sub_key) {
+                        let rel_sub = rel_sub_key
+                            .iter()
+                            .map(|s| s.to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/");
                         let target_report = diff_artifacts(rf_a, rf_b, max_entries)?;
                         let target_identical = target_report.bytes_identical
                             && target_report.kind == ArtifactDiffKind::Identical;
@@ -5019,5 +5029,123 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
         );
         assert_eq!(report.verdict, CacheRelocationVerdict::NotReproducible);
         assert!(report.categories.contains(&DiffCategory::Permissions));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x_stat_04_unix_backslash_and_whitespace_outputs_remain_distinct() {
+        // 1. Auto-discovered regular outputs: `build/libs/a\b` vs `build/libs/a/b` must NOT
+        //    collapse into a false Relocatable verdict.
+        let report_backslash = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            if run == 2 {
+                write_out(dir, "build/libs/a/b", b"same\n")
+            } else {
+                write_out(dir, "build/libs/a\\b", b"same\n")
+            }
+        });
+        assert!(
+            !report_backslash.relocatable,
+            "a\\b vs a/b must NOT report Relocatable: {report_backslash:?}"
+        );
+        assert_eq!(
+            report_backslash.verdict,
+            CacheRelocationVerdict::NotRelocatable
+        );
+        assert_eq!(report_backslash.compared_outputs, 2);
+        assert_eq!(report_backslash.identical_outputs, 0);
+
+        // 2. Auto-discovered regular outputs: `build/libs/result ` (trailing space) vs
+        //    `build/libs/result` must NOT be trimmed into a false Relocatable verdict.
+        let report_trailing_space = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            if run == 2 {
+                write_out(dir, "build/libs/result", b"same\n")
+            } else {
+                write_out(dir, "build/libs/result ", b"same\n")
+            }
+        });
+        assert!(
+            !report_trailing_space.relocatable,
+            "trailing-space filename vs trimmed filename must NOT report Relocatable: {report_trailing_space:?}"
+        );
+        assert_eq!(
+            report_trailing_space.verdict,
+            CacheRelocationVerdict::NotRelocatable
+        );
+        assert_eq!(report_trailing_space.compared_outputs, 2);
+
+        // 3. Extra output present in dirB (`result ` alongside identical `result`) must be caught.
+        let report_extra_space = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            write_out(dir, "build/libs/result", b"same\n")?;
+            if run != 2 {
+                write_out(dir, "build/libs/result ", b"same\n")?;
+            }
+            Ok(())
+        });
+        assert!(!report_extra_space.relocatable);
+        assert_eq!(
+            report_extra_space.verdict,
+            CacheRelocationVerdict::NotRelocatable
+        );
+        assert_eq!(report_extra_space.compared_outputs, 2);
+        assert_eq!(report_extra_space.identical_outputs, 1);
+
+        // 4. Directory output comparison via `--output-path build/dist`: `a\b` vs `a/b` must fail.
+        let report_dir = run_mock_verify_cache(
+            vec!["build/dist".to_string()],
+            true,
+            true,
+            |run, dir| {
+                if run == 2 {
+                    write_out(dir, "build/dist/a/b", b"same\n")
+                } else {
+                    write_out(dir, "build/dist/a\\b", b"same\n")
+                }
+            },
+        );
+        assert!(
+            !report_dir.relocatable,
+            "directory output a\\b vs a/b must NOT report Relocatable: {report_dir:?}"
+        );
+        assert_eq!(report_dir.verdict, CacheRelocationVerdict::NotReproducible);
+
+        // 5. relativize_output_path and collect_output_paths preserve backslashes & trailing spaces.
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        assert_eq!(
+            relativize_output_path(proj.path(), "build/libs/a\\b").unwrap(),
+            "build/libs/a\\b"
+        );
+        assert_eq!(
+            relativize_output_path(proj.path(), "build/libs/result ").unwrap(),
+            "build/libs/result "
+        );
+        assert_eq!(
+            relativize_output_path(
+                proj.path(),
+                &proj.path().join("build/libs/result ").to_string_lossy()
+            )
+            .unwrap(),
+            "build/libs/result "
+        );
+        let collected = collect_output_paths(
+            proj.path(),
+            proj.path(),
+            &[
+                "build/libs/a\\b".to_string(),
+                "build/libs/a/b".to_string(),
+                "build/libs/result".to_string(),
+                "build/libs/result ".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            collected,
+            vec![
+                PathBuf::from("build/libs/a/b"),
+                PathBuf::from("build/libs/a\\b"),
+                PathBuf::from("build/libs/result"),
+                PathBuf::from("build/libs/result "),
+            ]
+        );
     }
 }

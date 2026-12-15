@@ -92,9 +92,9 @@ rollback_python_transaction() {
   fi
   local rollback_ok=true
 
-  if [[ "$PY_HAD_PKG" == "true" ]]; then
-    if [[ -n "$PY_BACKUP" && -d "$PY_BACKUP/rewindpy" ]]; then
-      if [[ -e "$PY_PKG_DEST" && ! -L "$PY_PKG_DEST" && -d "$PY_PKG_DEST" && -n "$PY_SRC" && "$(canonical_path "$(dirname "$PY_PKG_DEST")")" == "$PY_SRC" ]]; then
+  if [[ -n "$PY_BACKUP" && -e "$PY_BACKUP/rewindpy" ]]; then
+    if [[ -d "$PY_BACKUP/rewindpy" && ! -L "$PY_BACKUP/rewindpy" ]]; then
+      if [[ -e "$PY_PKG_DEST" && ! -L "$PY_PKG_DEST" && -d "$PY_PKG_DEST" && -n "$PY_SRC" && "$(canonical_path "$(dirname "$PY_PKG_DEST")" 2>/dev/null || true)" == "$PY_SRC" ]]; then
         rm -rf "$PY_PKG_DEST" 2>/dev/null || rollback_ok=false
       fi
       if [[ ! -e "$PY_PKG_DEST" ]]; then
@@ -105,14 +105,18 @@ rollback_python_transaction() {
     else
       rollback_ok=false
     fi
+  elif [[ "$PY_HAD_PKG" == "true" ]]; then
+    if [[ ! -d "$PY_PKG_DEST" || -L "$PY_PKG_DEST" ]]; then
+      rollback_ok=false
+    fi
   else
-    if [[ -e "$PY_PKG_DEST" && ! -L "$PY_PKG_DEST" && -d "$PY_PKG_DEST" && -n "$PY_SRC" && "$(canonical_path "$(dirname "$PY_PKG_DEST")")" == "$PY_SRC" ]]; then
+    if [[ -e "$PY_PKG_DEST" && ! -L "$PY_PKG_DEST" && -d "$PY_PKG_DEST" && -n "$PY_SRC" && "$(canonical_path "$(dirname "$PY_PKG_DEST")" 2>/dev/null || true)" == "$PY_SRC" ]]; then
       rm -rf "$PY_PKG_DEST" 2>/dev/null || rollback_ok=false
     fi
   fi
 
-  if [[ "$PY_HAD_TOML" == "true" ]]; then
-    if [[ -n "$PY_BACKUP" && -f "$PY_BACKUP/pyproject.toml" ]]; then
+  if [[ -n "$PY_BACKUP" && -e "$PY_BACKUP/pyproject.toml" ]]; then
+    if [[ -f "$PY_BACKUP/pyproject.toml" && ! -L "$PY_BACKUP/pyproject.toml" ]]; then
       if [[ -f "$PY_TOML_DEST" && ! -L "$PY_TOML_DEST" ]] && cmp -s "$PY_BACKUP/pyproject.toml" "$PY_TOML_DEST" 2>/dev/null; then
         :
       else
@@ -121,18 +125,26 @@ rollback_python_transaction() {
     else
       rollback_ok=false
     fi
+  elif [[ "$PY_HAD_TOML" == "true" ]]; then
+    if [[ ! -f "$PY_TOML_DEST" || -L "$PY_TOML_DEST" ]]; then
+      rollback_ok=false
+    fi
   elif [[ -n "$PY_TOML_DEST" ]]; then
     rm -f "$PY_TOML_DEST" 2>/dev/null || rollback_ok=false
   fi
 
-  if [[ "$PY_HAD_MARKER" == "true" ]]; then
-    if [[ -n "$PY_BACKUP" && -f "$PY_BACKUP/.rewind-installed" ]]; then
+  if [[ -n "$PY_BACKUP" && -e "$PY_BACKUP/.rewind-installed" ]]; then
+    if [[ -f "$PY_BACKUP/.rewind-installed" && ! -L "$PY_BACKUP/.rewind-installed" ]]; then
       if [[ -f "$PY_MARKER" && ! -L "$PY_MARKER" ]] && cmp -s "$PY_BACKUP/.rewind-installed" "$PY_MARKER" 2>/dev/null; then
         :
       else
         mv -f "$PY_BACKUP/.rewind-installed" "$PY_MARKER" 2>/dev/null || rollback_ok=false
       fi
     else
+      rollback_ok=false
+    fi
+  elif [[ "$PY_HAD_MARKER" == "true" ]]; then
+    if [[ ! -f "$PY_MARKER" || -L "$PY_MARKER" ]]; then
       rollback_ok=false
     fi
   elif [[ -n "$PY_MARKER" ]]; then
@@ -173,7 +185,16 @@ cleanup() {
     rm -rf "$TMP_DIR"
   fi
 }
+
+on_signal_exit() {
+  local exit_code="$1"
+  trap - INT TERM HUP
+  exit "$exit_code"
+}
 trap cleanup EXIT
+trap 'on_signal_exit 130' INT
+trap 'on_signal_exit 143' TERM
+trap 'on_signal_exit 129' HUP
 
 canonical_path() {
   local target="$1"
@@ -687,22 +708,26 @@ PY_BACKUP="$(mktemp -d "$PY_ROOT/.python.backup.XXXXXX")"
 chmod 0755 "$PY_BACKUP"
 
 if [[ -e "$PY_TOML_DEST" ]]; then
-  PY_HAD_TOML=true
   cp -p "$PY_TOML_DEST" "$PY_BACKUP/pyproject.toml"
+  PY_HAD_TOML=true
 fi
 if [[ -e "$PY_MARKER" ]]; then
-  PY_HAD_MARKER=true
   cp -p "$PY_MARKER" "$PY_BACKUP/.rewind-installed"
+  PY_HAD_MARKER=true
 fi
 
-PY_TXN_ACTIVE=true
 if [[ -e "$PY_PKG_DEST" ]]; then
+  PY_HAD_PKG=true
+fi
+PY_TXN_ACTIVE=true
+if [[ "$PY_HAD_PKG" == "true" ]]; then
   if ! mv "$PY_PKG_DEST" "$PY_BACKUP/rewindpy"; then
-    PY_TXN_ACTIVE=false
+    if [[ ! -e "$PY_BACKUP/rewindpy" ]]; then
+      PY_TXN_ACTIVE=false
+    fi
     echo "Error: failed to back up $PY_PKG_DEST before replacement" >&2
     exit 1
   fi
-  PY_HAD_PKG=true
 fi
 
 if ! mv "$PY_STAGE/rewindpy" "$PY_PKG_DEST"; then

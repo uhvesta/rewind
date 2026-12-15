@@ -1475,8 +1475,8 @@ pub fn expand_rewind_argfiles_in_command(command: &[String]) -> Vec<String> {
 }
 
 /// Canonical digest of referenced `-javaagent:` / `-agentpath:` / `-Xbootclasspath*` /
-/// `@argfile` / `-Drewind.classSummaryFile=` files inside `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`,
-/// and `JDK_JAVA_OPTIONS`.
+/// `@argfile` / `-XX:VMOptionsFile=` / `-Drewind.classSummaryFile=` files inside
+/// `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, and `JDK_JAVA_OPTIONS`.
 ///
 /// Explicit values in `explicit_env` override inherited environment variables; inherited values are
 /// consulted only when `include_inherited` is `true` (i.e. `--scrub-env` is disabled).
@@ -12236,6 +12236,273 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
         assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
         assert!(execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
         fs::write(&env_dep, build_stored_test_jar(&[("E.class", b"e-v3")])).unwrap();
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert_eq!(adapter.1.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn x_rust_01_worker_command_fingerprint_and_env_track_vm_options_file_and_cache() {
+        let _no_cache_guard = lock_clear_no_cache();
+        struct RestoreEnv<'a> {
+            saved: Vec<(&'a str, Option<std::ffi::OsString>)>,
+        }
+        impl Drop for RestoreEnv<'_> {
+            fn drop(&mut self) {
+                for (k, v) in self.saved.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv {
+            saved: JVM_TOOL_OPTIONS_ENV_KEYS
+                .iter()
+                .map(|&k| (k, std::env::var_os(k)))
+                .collect(),
+        };
+        for &k in JVM_TOOL_OPTIONS_ENV_KEYS {
+            std::env::remove_var(k);
+        }
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(work_dir.join("conf")).unwrap();
+        fs::create_dir_all(work_dir.join("agents")).unwrap();
+
+        let vm_opts = work_dir.join("conf/app.vmopts");
+        let vm_agent = work_dir.join("agents/vm-agent.jar");
+        let env_vm_opts = work_dir.join("conf/env.vmopts");
+        let env_vm_agent = work_dir.join("agents/env-vm-agent.jar");
+        fs::write(&vm_agent, build_stored_test_jar(&[("A.class", b"a-v1")])).unwrap();
+        fs::write(&env_vm_agent, build_stored_test_jar(&[("E.class", b"e-v1")])).unwrap();
+        fs::write(&vm_opts, "-Xmx128m\n-javaagent:agents/vm-agent.jar\n").unwrap();
+        fs::write(
+            &env_vm_opts,
+            format!("-Xmx128m\n-javaagent:{}\n", env_vm_agent.display()),
+        )
+        .unwrap();
+
+        let cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec![
+                "-XX:VMOptionsFile=conf/app.vmopts".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: Some(work_dir.clone()),
+        };
+
+        let fp1 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&fp1));
+
+        fs::write(&vm_opts, "-Xmx256m\n-javaagent:agents/vm-agent.jar\n").unwrap();
+        let fp2 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp1, fp2);
+
+        fs::write(&vm_agent, build_stored_test_jar(&[("A.class", b"a-v2")])).unwrap();
+        let fp3 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp2, fp3);
+
+        std::env::set_var(
+            "JAVA_TOOL_OPTIONS",
+            format!("-XX:VMOptionsFile={}", env_vm_opts.display()),
+        );
+        let mut req = test_req(RunMode::Check, 1);
+        req.runtime = RuntimeKind::Jvm;
+        req.runtime_version = "21.0.5".to_string();
+        req.no_cache = false;
+
+        let d1 = effective_inherited_env_digest(&req);
+        let (efp1, unc1) = jvm_env_options_fingerprint(&[], None, true);
+        assert!(!unc1);
+        assert!(!efp1.is_empty());
+
+        fs::write(
+            &env_vm_opts,
+            format!("-Xmx256m\n-javaagent:{}\n", env_vm_agent.display()),
+        )
+        .unwrap();
+        let d2 = effective_inherited_env_digest(&req);
+        let (efp2, _) = jvm_env_options_fingerprint(&[], None, true);
+        assert_ne!(d1, d2);
+        assert_ne!(efp1, efp2);
+
+        fs::write(&env_vm_agent, build_stored_test_jar(&[("E.class", b"e-v2")])).unwrap();
+        let d3 = effective_inherited_env_digest(&req);
+        let (efp3, _) = jvm_env_options_fingerprint(&[], None, true);
+        assert_ne!(d2, d3);
+        assert_ne!(efp2, efp3);
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct SimpleVmOptsAdapter(WorkerCommand, AtomicUsize);
+        impl WorkerAdapter for SimpleVmOptsAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                let script = cache_test_script(Some(CACHE_TEST_EVENTS), true, CACHE_TEST_RESULT);
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+            fn launch_fingerprint(&self, req: &RunRequest) -> String {
+                let (efp, unc) = jvm_env_options_fingerprint(
+                    &self.0.env,
+                    self.0.cwd.as_deref(),
+                    !req.perturbations.scrub_env,
+                );
+                let fp = worker_command_fingerprint(&self.0, &["jvm", &efp]);
+                if unc && !crate::hash::is_uncacheable_inputs_hash(&fp) {
+                    format!("{}{fp}", crate::hash::UNCACHEABLE_INPUTS_HASH_PREFIX)
+                } else {
+                    fp
+                }
+            }
+        }
+        let store = RunStore::new(dir.path().join("store"));
+        let adapter = SimpleVmOptsAdapter(cmd, AtomicUsize::new(0));
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert!(execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        fs::write(&env_vm_agent, build_stored_test_jar(&[("E.class", b"e-v3")])).unwrap();
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert_eq!(adapter.1.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn x_rust_02_worker_command_fingerprint_and_env_track_javaagent_boot_class_path_and_cache() {
+        let _no_cache_guard = lock_clear_no_cache();
+        struct RestoreEnv<'a> {
+            saved: Vec<(&'a str, Option<std::ffi::OsString>)>,
+        }
+        impl Drop for RestoreEnv<'_> {
+            fn drop(&mut self) {
+                for (k, v) in self.saved.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv {
+            saved: JVM_TOOL_OPTIONS_ENV_KEYS
+                .iter()
+                .map(|&k| (k, std::env::var_os(k)))
+                .collect(),
+        };
+        for &k in JVM_TOOL_OPTIONS_ENV_KEYS {
+            std::env::remove_var(k);
+        }
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(work_dir.join("agents/boot")).unwrap();
+
+        let top_agent = work_dir.join("agents/top.jar");
+        let top_boot = work_dir.join("agents/boot/top-boot.jar");
+        let env_agent = work_dir.join("agents/env.jar");
+        let env_boot = work_dir.join("agents/boot/env-boot.jar");
+
+        fs::write(&top_boot, build_stored_test_jar(&[("TB.class", b"tb-v1")])).unwrap();
+        fs::write(
+            &top_agent,
+            build_stored_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nBoot-Class-Path: boot/top-boot.jar\r\n",
+            )]),
+        )
+        .unwrap();
+        fs::write(&env_boot, build_stored_test_jar(&[("EB.class", b"eb-v1")])).unwrap();
+        fs::write(
+            &env_agent,
+            build_stored_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nBoot-Class-Path: boot/env-boot.jar\r\n",
+            )]),
+        )
+        .unwrap();
+
+        let cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec![
+                "-javaagent:agents/top.jar=fast".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: Some(work_dir),
+        };
+
+        let fp1 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&fp1));
+
+        fs::write(&top_boot, build_stored_test_jar(&[("TB.class", b"tb-v2")])).unwrap();
+        let fp2 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp1, fp2);
+
+        std::env::set_var(
+            "JAVA_TOOL_OPTIONS",
+            format!("-javaagent:{}=opt", env_agent.display()),
+        );
+        let mut req = test_req(RunMode::Check, 1);
+        req.runtime = RuntimeKind::Jvm;
+        req.runtime_version = "21.0.5".to_string();
+        req.no_cache = false;
+
+        let d1 = effective_inherited_env_digest(&req);
+        let (efp1, unc1) = jvm_env_options_fingerprint(&[], None, true);
+        assert!(!unc1);
+
+        fs::write(&env_boot, build_stored_test_jar(&[("EB.class", b"eb-v2")])).unwrap();
+        let d2 = effective_inherited_env_digest(&req);
+        let (efp2, _) = jvm_env_options_fingerprint(&[], None, true);
+        assert_ne!(d1, d2);
+        assert_ne!(efp1, efp2);
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct SimpleBootAdapter(WorkerCommand, AtomicUsize);
+        impl WorkerAdapter for SimpleBootAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                let script = cache_test_script(Some(CACHE_TEST_EVENTS), true, CACHE_TEST_RESULT);
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+            fn launch_fingerprint(&self, req: &RunRequest) -> String {
+                let (efp, unc) = jvm_env_options_fingerprint(
+                    &self.0.env,
+                    self.0.cwd.as_deref(),
+                    !req.perturbations.scrub_env,
+                );
+                let fp = worker_command_fingerprint(&self.0, &["jvm", &efp]);
+                if unc && !crate::hash::is_uncacheable_inputs_hash(&fp) {
+                    format!("{}{fp}", crate::hash::UNCACHEABLE_INPUTS_HASH_PREFIX)
+                } else {
+                    fp
+                }
+            }
+        }
+        let store = RunStore::new(dir.path().join("store"));
+        let adapter = SimpleBootAdapter(cmd, AtomicUsize::new(0));
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert!(execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        fs::write(&env_boot, build_stored_test_jar(&[("EB.class", b"eb-v3")])).unwrap();
         assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
         assert_eq!(adapter.1.load(Ordering::SeqCst), 2);
     }

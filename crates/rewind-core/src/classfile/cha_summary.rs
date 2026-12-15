@@ -14,7 +14,7 @@ use super::zip_scan::{scan_classpath, ClasspathScanResult};
 /// Magic header for `.rewind/class-summary-v1.bin`.
 pub const SUMMARY_MAGIC: &[u8; 8] = b"RWCSUM01";
 /// Binary format version for `.rewind/class-summary-v1.bin`.
-pub const SUMMARY_VERSION: u32 = 8;
+pub const SUMMARY_VERSION: u32 = 9;
 
 pub const FLAG_READS_SHARED: u16 = 0x0001;
 pub const FLAG_WRITES_SHARED: u16 = 0x0002;
@@ -1108,6 +1108,38 @@ fn is_known_final_pure_jdk_value_type(cls: &str) -> bool {
             | "java/lang/Float"
             | "java/lang/Double"
     )
+}
+
+fn is_pure_string_concat_param_desc(desc: &str) -> bool {
+    !is_ref_type_desc(desc)
+        || desc
+            .strip_prefix('L')
+            .and_then(|s| s.strip_suffix(';'))
+            .is_some_and(is_known_final_pure_jdk_value_type)
+}
+
+fn record_callback_arg_flow(
+    cb_site_idx: usize,
+    arg_val: &AVal,
+    site_has_alloc_bit: &[bool],
+    call_site_visited: &mut [bool],
+    observed_obj_arg0_ty: &mut BTreeMap<usize, AType>,
+    call_sites: &mut [CallArgFlow],
+) {
+    call_site_visited[cb_site_idx] = true;
+    observed_obj_arg0_ty
+        .entry(cb_site_idx)
+        .or_default()
+        .join(&arg_val.ty);
+    let cb_site = &mut call_sites[cb_site_idx];
+    cb_site.receiver_param_bits |= arg_val.param_bits;
+    cb_site.receiver_has_this |= arg_val.is_this;
+    cb_site.receiver_alloc_ids |= arg_val.alloc_ids;
+    for &cs in &arg_val.return_call_sites {
+        if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
+            cb_site.receiver_call_sites.insert(cs);
+        }
+    }
 }
 
 fn superclass_reaches_root_cleanly(
@@ -3465,6 +3497,7 @@ fn simulate_method_body(
     let mut builder_cb_sites: BTreeMap<usize, usize> = BTreeMap::new();
     let mut cause_to_string_cb_sites: BTreeMap<usize, usize> = BTreeMap::new();
     let mut fill_in_stack_trace_cb_sites: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut string_concat_cb_sites: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
     let mut call_site_instr_idx: Vec<usize> = Vec::new();
     let mut indy_kinds: BTreeMap<usize, IndyKind> = BTreeMap::new();
     let mut call_sites: Vec<CallArgFlow> = Vec::new();
@@ -3956,20 +3989,42 @@ fn simulate_method_body(
                     let bsm_opt = cv
                         .bootstrap_methods
                         .get(indy.bootstrap_method_attr_index as usize);
-                    let bsm_owner = bsm_opt
+                    let bsm_target = bsm_opt
                         .and_then(|bsm| cv.cp.method_handle(bsm.method_ref).ok())
-                        .and_then(|mh| mh.target)
-                        .map(|t| t.owner.into_owned());
+                        .and_then(|mh| mh.target);
+                    let bsm_owner = bsm_target.as_ref().map(|t| t.owner.as_ref().to_owned());
+                    let bsm_name = bsm_target.as_ref().map(|t| t.name.as_ref().to_owned());
 
                     let mut resolved_targets = Vec::new();
                     let mut has_external_target = false;
                     let mut external_args_safe = false;
                     let mut is_object_method_indy = false;
+                    let mut concat_cb_param_positions: Vec<usize> = Vec::new();
 
                     let kind = match bsm_owner.as_deref() {
                         Some("java/lang/invoke/StringConcatFactory") => {
-                            external_args_safe = true;
-                            IndyKind::PureBuiltIn
+                            if matches!(
+                                bsm_name.as_deref(),
+                                Some("makeConcat" | "makeConcatWithConstants")
+                            ) {
+                                concat_cb_param_positions =
+                                    parse_descriptor_param_types(indy.descriptor.as_ref())
+                                        .into_iter()
+                                        .enumerate()
+                                        .filter_map(|(p_idx, pty)| {
+                                            (!is_pure_string_concat_param_desc(pty))
+                                                .then_some(p_idx)
+                                        })
+                                        .collect();
+                                external_args_safe = true;
+                                IndyKind::PureBuiltIn
+                            } else {
+                                local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
+                                has_non_field_reads_shared = true;
+                                has_non_field_writes_shared = true;
+                                has_external_target = true;
+                                IndyKind::Unknown
+                            }
                         }
                         Some("java/lang/runtime/ObjectMethods") => {
                             is_object_method_indy = true;
@@ -4171,9 +4226,10 @@ fn simulate_method_body(
                     call_sites_by_instr.insert(idx, site_idx);
                     call_site_instr_idx.push(idx);
                     indy_kinds.insert(idx, kind);
+                    let owner_str = bsm_owner.unwrap_or_default();
                     call_sites.push(CallArgFlow {
                         site_idx,
-                        owner: bsm_owner.unwrap_or_default(),
+                        owner: owner_str.clone(),
                         name: indy.name.as_ref().to_owned(),
                         desc: indy.descriptor.as_ref().to_owned(),
                         args: vec![ArgFlow::default(); arg_slots],
@@ -4192,6 +4248,36 @@ fn simulate_method_body(
                         builder_kind: None,
                         is_string_buffer_site: false,
                     });
+                    if !concat_cb_param_positions.is_empty() {
+                        let mut cb_sites = Vec::with_capacity(concat_cb_param_positions.len());
+                        for p_idx in concat_cb_param_positions {
+                            let cb_site_idx = call_sites.len();
+                            call_site_instr_idx.push(idx);
+                            call_sites.push(CallArgFlow {
+                                site_idx: cb_site_idx,
+                                owner: owner_str.clone(),
+                                name: indy.name.as_ref().to_owned(),
+                                desc: indy.descriptor.as_ref().to_owned(),
+                                args: Vec::new(),
+                                receiver_param_bits: 0,
+                                receiver_has_this: false,
+                                receiver_alloc_ids: 0,
+                                receiver_call_sites: BTreeSet::new(),
+                                return_alloc_bit: None,
+                                targets: Vec::new(),
+                                has_external_target: false,
+                                is_own_or_super_init: false,
+                                own_or_super_init_safe: false,
+                                external_args_safe: true,
+                                is_object_method_indy: false,
+                                objects_callback: Some(ObjectsCallbackKind::ToString),
+                                builder_kind: None,
+                                is_string_buffer_site: false,
+                            });
+                            cb_sites.push((p_idx, cb_site_idx));
+                        }
+                        string_concat_cb_sites.insert(idx, cb_sites);
+                    }
                 }
             }
             _ => {}
@@ -5062,19 +5148,14 @@ fn simulate_method_body(
                                 if let (Some(&cb_site_idx), Some(arg_val)) =
                                     (builder_cb_sites.get(&idx), popped_args.get(obj_pos))
                                 {
-                                    observed_obj_arg0_ty
-                                        .entry(cb_site_idx)
-                                        .or_default()
-                                        .join(&arg_val.ty);
-                                    let cb_site = &mut call_sites[cb_site_idx];
-                                    cb_site.receiver_param_bits |= arg_val.param_bits;
-                                    cb_site.receiver_has_this |= arg_val.is_this;
-                                    cb_site.receiver_alloc_ids |= arg_val.alloc_ids;
-                                    for &cs in &arg_val.return_call_sites {
-                                        if !site_has_alloc_bit.get(cs).copied().unwrap_or(false) {
-                                            cb_site.receiver_call_sites.insert(cs);
-                                        }
-                                    }
+                                    record_callback_arg_flow(
+                                        cb_site_idx,
+                                        arg_val,
+                                        &site_has_alloc_bit,
+                                        &mut call_site_visited,
+                                        &mut observed_obj_arg0_ty,
+                                        &mut call_sites,
+                                    );
                                 }
                             } else {
                                 let site = &mut call_sites[site_idx];
@@ -5297,46 +5378,28 @@ fn simulate_method_body(
                                 if let Some(&cb_site_idx) = cause_to_string_cb_sites.get(&idx) {
                                     call_site_visited[cb_site_idx] = true;
                                     if let Some(arg0) = popped_args.first() {
-                                        observed_obj_arg0_ty
-                                            .entry(cb_site_idx)
-                                            .or_default()
-                                            .join(&arg0.ty);
-                                        let cb_site = &mut call_sites[cb_site_idx];
-                                        cb_site.receiver_param_bits |= arg0.param_bits;
-                                        cb_site.receiver_has_this |= arg0.is_this;
-                                        cb_site.receiver_alloc_ids |= arg0.alloc_ids;
-                                        for &cs in &arg0.return_call_sites {
-                                            if !site_has_alloc_bit
-                                                .get(cs)
-                                                .copied()
-                                                .unwrap_or(false)
-                                            {
-                                                cb_site.receiver_call_sites.insert(cs);
-                                            }
-                                        }
+                                        record_callback_arg_flow(
+                                            cb_site_idx,
+                                            arg0,
+                                            &site_has_alloc_bit,
+                                            &mut call_site_visited,
+                                            &mut observed_obj_arg0_ty,
+                                            &mut call_sites,
+                                        );
                                     }
                                 }
                                 if let Some(&cb_site_idx) = fill_in_stack_trace_cb_sites.get(&idx)
                                 {
                                     call_site_visited[cb_site_idx] = true;
                                     if let Some(ref recv) = receiver {
-                                        observed_obj_arg0_ty
-                                            .entry(cb_site_idx)
-                                            .or_default()
-                                            .join(&recv.ty);
-                                        let cb_site = &mut call_sites[cb_site_idx];
-                                        cb_site.receiver_param_bits |= recv.param_bits;
-                                        cb_site.receiver_has_this |= recv.is_this;
-                                        cb_site.receiver_alloc_ids |= recv.alloc_ids;
-                                        for &cs in &recv.return_call_sites {
-                                            if !site_has_alloc_bit
-                                                .get(cs)
-                                                .copied()
-                                                .unwrap_or(false)
-                                            {
-                                                cb_site.receiver_call_sites.insert(cs);
-                                            }
-                                        }
+                                        record_callback_arg_flow(
+                                            cb_site_idx,
+                                            recv,
+                                            &site_has_alloc_bit,
+                                            &mut call_site_visited,
+                                            &mut observed_obj_arg0_ty,
+                                            &mut call_sites,
+                                        );
                                     }
                                 }
                             }
@@ -5485,9 +5548,26 @@ fn simulate_method_body(
                     }
                     let kind = indy_kinds.get(&idx).copied().unwrap_or(IndyKind::Unknown);
                     if let Some(&site_idx) = call_sites_by_instr.get(&idx) {
+                        call_site_visited[site_idx] = true;
                         let site = &mut call_sites[site_idx];
                         match kind {
-                            IndyKind::PureBuiltIn => {}
+                            IndyKind::PureBuiltIn => {
+                                if let Some(cb_sites) = string_concat_cb_sites.get(&idx) {
+                                    for &(p_idx, cb_site_idx) in cb_sites {
+                                        call_site_visited[cb_site_idx] = true;
+                                        if let Some(arg_val) = popped_args.get(p_idx) {
+                                            record_callback_arg_flow(
+                                                cb_site_idx,
+                                                arg_val,
+                                                &site_has_alloc_bit,
+                                                &mut call_site_visited,
+                                                &mut observed_obj_arg0_ty,
+                                                &mut call_sites,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             IndyKind::ObjectMethod { is_equals } => {
                                 if let Some(recv) = popped_args.first() {
                                     site.receiver_param_bits |= recv.param_bits;
@@ -13170,6 +13250,367 @@ mod tests {
         assert!(
             is_pure_method_flags(call_closed.flags),
             "closed-world interface with pure abstract/concrete hierarchy should remain pure: {call_closed:?}"
+        );
+    }
+
+    #[test]
+    fn x_stat_01_string_concat_factory_checks_to_string_purity_and_escapes() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+        const OP_LLOAD_1: u8 = 0x1F;
+        const OP_DLOAD_1: u8 = 0x27;
+
+        assert!(
+            SUMMARY_VERSION >= 9,
+            "SUMMARY_VERSION must be bumped to >= 9 for X-STAT-01 StringConcatFactory purity fix"
+        );
+
+        // 1. Final pure leaf with custom pure toString().
+        let mut pure_leaf = ClassBuilder::new("pkg/ConcatPureLeaf");
+        pure_leaf.access_flags(ACC_PUBLIC | ACC_FINAL);
+        pure_leaf.add_method(
+            ACC_PUBLIC,
+            "toString",
+            "()Ljava/lang/String;",
+            Some(vec![OP_ACONST_NULL, OP_ARETURN]),
+        );
+        let b_pure_leaf = pure_leaf.build();
+
+        // 2. Final impure leaf whose toString() reads clock and leaks `this`.
+        let mut impure_leaf = ClassBuilder::new("pkg/ConcatImpureLeaf");
+        impure_leaf.access_flags(ACC_PUBLIC | ACC_FINAL);
+        impure_leaf.add_field(ACC_PUBLIC | ACC_STATIC, "leaked", "Ljava/lang/Object;");
+        let f_imp_leaked =
+            impure_leaf.add_fieldref("pkg/ConcatImpureLeaf", "leaked", "Ljava/lang/Object;");
+        let m_imp_nano = impure_leaf.add_methodref("java/lang/System", "nanoTime", "()J");
+        let mut imp_ts = Vec::new();
+        emit_u16_op(&mut imp_ts, OP_INVOKESTATIC, m_imp_nano);
+        imp_ts.push(OP_POP2);
+        imp_ts.push(OP_ALOAD_0);
+        emit_u16_op(&mut imp_ts, OP_PUTSTATIC, f_imp_leaked);
+        imp_ts.push(OP_ACONST_NULL);
+        imp_ts.push(OP_ARETURN);
+        impure_leaf.add_method(ACC_PUBLIC, "toString", "()Ljava/lang/String;", Some(imp_ts));
+        let b_impure_leaf = impure_leaf.build();
+
+        // 3. Final class with `val` initialized in <init> while concatenating `this` when toString() leaks `this`.
+        let mut impure_ctor = ClassBuilder::new("pkg/ConcatImpureCtor");
+        impure_ctor.access_flags(ACC_PUBLIC | ACC_FINAL);
+        impure_ctor.add_field(ACC_PUBLIC, "val", "I");
+        impure_ctor.add_field(ACC_PUBLIC | ACC_STATIC, "leaked", "Ljava/lang/Object;");
+        let ic_obj_init = impure_ctor.add_methodref("java/lang/Object", "<init>", "()V");
+        let ic_val = impure_ctor.add_fieldref("pkg/ConcatImpureCtor", "val", "I");
+        let ic_leaked =
+            impure_ctor.add_fieldref("pkg/ConcatImpureCtor", "leaked", "Ljava/lang/Object;");
+        let ic_bsm_ref = impure_ctor.add_methodref(
+            "java/lang/invoke/StringConcatFactory",
+            "makeConcatWithConstants",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+        );
+        let ic_bsm_mh = impure_ctor.add_method_handle(6, ic_bsm_ref);
+        let ic_bsm_idx = impure_ctor.add_bootstrap_method(ic_bsm_mh, vec![]);
+        let ic_indy = impure_ctor.add_invoke_dynamic(
+            ic_bsm_idx,
+            "makeConcatWithConstants",
+            "(Lpkg/ConcatImpureCtor;)Ljava/lang/String;",
+        );
+        let mut ic_init = vec![OP_ALOAD_0];
+        emit_u16_op(&mut ic_init, OP_INVOKESPECIAL, ic_obj_init);
+        ic_init.push(OP_ALOAD_0);
+        ic_init.push(OP_ICONST_1);
+        emit_u16_op(&mut ic_init, OP_PUTFIELD, ic_val);
+        ic_init.push(OP_ALOAD_0);
+        ic_init.push(OP_INVOKEDYNAMIC);
+        ic_init.extend_from_slice(&ic_indy.to_be_bytes());
+        ic_init.extend_from_slice(&0u16.to_be_bytes());
+        ic_init.push(OP_POP);
+        ic_init.push(OP_RETURN);
+        impure_ctor.add_method(ACC_PUBLIC, "<init>", "()V", Some(ic_init));
+        let mut ic_ts = vec![OP_ALOAD_0];
+        emit_u16_op(&mut ic_ts, OP_PUTSTATIC, ic_leaked);
+        ic_ts.push(OP_ACONST_NULL);
+        ic_ts.push(OP_ARETURN);
+        impure_ctor.add_method(ACC_PUBLIC, "toString", "()Ljava/lang/String;", Some(ic_ts));
+        let b_impure_ctor = impure_ctor.build();
+
+        // 4. Non-final class inheriting Object.toString() calling StringConcatFactory on `this` in <init>.
+        let mut nonfinal_no_ts = ClassBuilder::new("pkg/ConcatNonFinalNoToString");
+        nonfinal_no_ts.access_flags(ACC_PUBLIC);
+        nonfinal_no_ts.add_field(ACC_PUBLIC, "k", "I");
+        let nf_obj_init = nonfinal_no_ts.add_methodref("java/lang/Object", "<init>", "()V");
+        let nf_k = nonfinal_no_ts.add_fieldref("pkg/ConcatNonFinalNoToString", "k", "I");
+        let nf_bsm_ref = nonfinal_no_ts.add_methodref(
+            "java/lang/invoke/StringConcatFactory",
+            "makeConcatWithConstants",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+        );
+        let nf_bsm_mh = nonfinal_no_ts.add_method_handle(6, nf_bsm_ref);
+        let nf_bsm_idx = nonfinal_no_ts.add_bootstrap_method(nf_bsm_mh, vec![]);
+        let nf_indy = nonfinal_no_ts.add_invoke_dynamic(
+            nf_bsm_idx,
+            "makeConcatWithConstants",
+            "(Lpkg/ConcatNonFinalNoToString;)Ljava/lang/String;",
+        );
+        let mut nf_init = vec![OP_ALOAD_0];
+        emit_u16_op(&mut nf_init, OP_INVOKESPECIAL, nf_obj_init);
+        nf_init.push(OP_ALOAD_0);
+        nf_init.push(OP_ICONST_1);
+        emit_u16_op(&mut nf_init, OP_PUTFIELD, nf_k);
+        nf_init.push(OP_ALOAD_0);
+        nf_init.push(OP_INVOKEDYNAMIC);
+        nf_init.extend_from_slice(&nf_indy.to_be_bytes());
+        nf_init.extend_from_slice(&0u16.to_be_bytes());
+        nf_init.push(OP_POP);
+        nf_init.push(OP_RETURN);
+        nonfinal_no_ts.add_method(ACC_PUBLIC, "<init>", "()V", Some(nf_init));
+        let b_nonfinal_no_ts = nonfinal_no_ts.build();
+
+        // 5. Non-final base with pure toString() + subclass overriding toString() impurely.
+        let mut poly_base = ClassBuilder::new("pkg/ConcatPolyBase");
+        poly_base.access_flags(ACC_PUBLIC);
+        poly_base.add_method(
+            ACC_PUBLIC,
+            "toString",
+            "()Ljava/lang/String;",
+            Some(vec![OP_ACONST_NULL, OP_ARETURN]),
+        );
+        let b_poly_base = poly_base.build();
+
+        let mut poly_sub = ClassBuilder::new("pkg/ConcatPolyImpureSub");
+        poly_sub
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("pkg/ConcatPolyBase"));
+        poly_sub.add_field(ACC_PUBLIC | ACC_STATIC, "count", "I");
+        let f_sub_count = poly_sub.add_fieldref("pkg/ConcatPolyImpureSub", "count", "I");
+        let mut sub_ts = vec![OP_ICONST_1];
+        emit_u16_op(&mut sub_ts, OP_PUTSTATIC, f_sub_count);
+        sub_ts.push(OP_ACONST_NULL);
+        sub_ts.push(OP_ARETURN);
+        poly_sub.add_method(ACC_PUBLIC, "toString", "()Ljava/lang/String;", Some(sub_ts));
+        let b_poly_sub = poly_sub.build();
+
+        // 6. Caller exercising StringConcatFactory variants.
+        let mut caller = ClassBuilder::new("pkg/ConcatCaller");
+        caller.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let bsm_cat_ref = caller.add_methodref(
+            "java/lang/invoke/StringConcatFactory",
+            "makeConcatWithConstants",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+        );
+        let bsm_cat_mh = caller.add_method_handle(6, bsm_cat_ref);
+        let bsm_cat_idx = caller.add_bootstrap_method(bsm_cat_mh, vec![]);
+        let bsm_make_ref = caller.add_methodref(
+            "java/lang/invoke/StringConcatFactory",
+            "makeConcat",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        );
+        let bsm_make_mh = caller.add_method_handle(6, bsm_make_ref);
+        let bsm_make_idx = caller.add_bootstrap_method(bsm_make_mh, vec![]);
+
+        let indy_prim_box = caller.add_invoke_dynamic(
+            bsm_cat_idx,
+            "makeConcatWithConstants",
+            "(IJLjava/lang/String;Ljava/lang/Integer;Ljava/lang/Boolean;)Ljava/lang/String;",
+        );
+        let indy_obj = caller.add_invoke_dynamic(
+            bsm_cat_idx,
+            "makeConcatWithConstants",
+            "(Ljava/lang/Object;)Ljava/lang/String;",
+        );
+        let indy_impure_with_double = caller.add_invoke_dynamic(
+            bsm_make_idx,
+            "makeConcat",
+            "(IDLjava/lang/String;Lpkg/ConcatImpureLeaf;)Ljava/lang/String;",
+        );
+        let indy_pure_with_double = caller.add_invoke_dynamic(
+            bsm_cat_idx,
+            "makeConcatWithConstants",
+            "(DLpkg/ConcatPureLeaf;)Ljava/lang/String;",
+        );
+        let indy_poly = caller.add_invoke_dynamic(
+            bsm_cat_idx,
+            "makeConcatWithConstants",
+            "(Lpkg/ConcatPolyBase;)Ljava/lang/String;",
+        );
+        let indy_external = caller.add_invoke_dynamic(
+            bsm_cat_idx,
+            "makeConcatWithConstants",
+            "(Lexternal/UnknownObj;)Ljava/lang/String;",
+        );
+        let s_const = caller.add_string("literal");
+
+        // purePrimAndBoxed(int [0], long [1,2], String [3], Integer [4], Boolean [5])
+        let mut c_pb = vec![OP_ILOAD_0, OP_LLOAD_1, OP_ALOAD_3, OP_ALOAD, 4, OP_ALOAD, 5, OP_INVOKEDYNAMIC];
+        c_pb.extend_from_slice(&indy_prim_box.to_be_bytes());
+        c_pb.extend_from_slice(&0u16.to_be_bytes());
+        c_pb.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "purePrimAndBoxed",
+            "(IJLjava/lang/String;Ljava/lang/Integer;Ljava/lang/Boolean;)Ljava/lang/String;",
+            Some(c_pb),
+        );
+
+        // concatObjectParam(Object [0])
+        let mut c_obj = vec![OP_ALOAD_0, OP_INVOKEDYNAMIC];
+        c_obj.extend_from_slice(&indy_obj.to_be_bytes());
+        c_obj.extend_from_slice(&0u16.to_be_bytes());
+        c_obj.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "concatObjectParam",
+            "(Ljava/lang/Object;)Ljava/lang/String;",
+            Some(c_obj),
+        );
+
+        // concatObjectConstString() -> Object is proven String literal on stack -> pure!
+        let mut c_obj_str = Vec::new();
+        emit_u16_op(&mut c_obj_str, OP_LDC_W, s_const);
+        c_obj_str.push(OP_INVOKEDYNAMIC);
+        c_obj_str.extend_from_slice(&indy_obj.to_be_bytes());
+        c_obj_str.extend_from_slice(&0u16.to_be_bytes());
+        c_obj_str.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "concatObjectConstString",
+            "()Ljava/lang/String;",
+            Some(c_obj_str),
+        );
+
+        // concatImpureAfterDouble(int [0], double [1,2], String [3], ConcatImpureLeaf [4])
+        let mut c_imp = vec![OP_ILOAD_0, OP_DLOAD_1, OP_ALOAD_3, OP_ALOAD, 4, OP_INVOKEDYNAMIC];
+        c_imp.extend_from_slice(&indy_impure_with_double.to_be_bytes());
+        c_imp.extend_from_slice(&0u16.to_be_bytes());
+        c_imp.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "concatImpureAfterDouble",
+            "(IDLjava/lang/String;Lpkg/ConcatImpureLeaf;)Ljava/lang/String;",
+            Some(c_imp),
+        );
+
+        // concatPureAfterDouble(double [0,1], ConcatPureLeaf [2])
+        let mut c_pure = vec![OP_DLOAD_0, OP_ALOAD_2, OP_INVOKEDYNAMIC];
+        c_pure.extend_from_slice(&indy_pure_with_double.to_be_bytes());
+        c_pure.extend_from_slice(&0u16.to_be_bytes());
+        c_pure.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "concatPureAfterDouble",
+            "(DLpkg/ConcatPureLeaf;)Ljava/lang/String;",
+            Some(c_pure),
+        );
+
+        // concatPoly(ConcatPolyBase [0])
+        let mut c_poly = vec![OP_ALOAD_0, OP_INVOKEDYNAMIC];
+        c_poly.extend_from_slice(&indy_poly.to_be_bytes());
+        c_poly.extend_from_slice(&0u16.to_be_bytes());
+        c_poly.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "concatPoly",
+            "(Lpkg/ConcatPolyBase;)Ljava/lang/String;",
+            Some(c_poly),
+        );
+
+        // concatExternal(external/UnknownObj [0])
+        let mut c_ext = vec![OP_ALOAD_0, OP_INVOKEDYNAMIC];
+        c_ext.extend_from_slice(&indy_external.to_be_bytes());
+        c_ext.extend_from_slice(&0u16.to_be_bytes());
+        c_ext.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "concatExternal",
+            "(Lexternal/UnknownObj;)Ljava/lang/String;",
+            Some(c_ext),
+        );
+
+        let b_caller = caller.build();
+        let views = vec![
+            parse_class(&b_pure_leaf).unwrap(),
+            parse_class(&b_impure_leaf).unwrap(),
+            parse_class(&b_impure_ctor).unwrap(),
+            parse_class(&b_nonfinal_no_ts).unwrap(),
+            parse_class(&b_poly_base).unwrap(),
+            parse_class(&b_poly_sub).unwrap(),
+            parse_class(&b_caller).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [91u8; 32]).unwrap();
+        let ef_set: BTreeSet<(String, String)> = summary
+            .effectively_final_fields
+            .iter()
+            .map(|f| (f.owner.clone(), f.name.clone()))
+            .collect();
+
+        let m_prim = find_method(&summary, "pkg/ConcatCaller", "purePrimAndBoxed");
+        assert!(
+            is_pure_method_flags(m_prim.flags),
+            "primitives + String + boxed primitives concat must be pure: {m_prim:?}"
+        );
+        assert_eq!(m_prim.flags & FLAG_ARG_ESCAPE_MASK, 0);
+
+        let m_obj = find_method(&summary, "pkg/ConcatCaller", "concatObjectParam");
+        assert!(
+            !is_pure_method_flags(m_obj.flags),
+            "Object parameter concat must not be pure: {m_obj:?}"
+        );
+        assert_ne!(m_obj.flags & FLAG_READS_SHARED, 0);
+        assert_ne!(m_obj.flags & FLAG_WRITES_SHARED, 0);
+        assert_ne!(m_obj.flags & (1u16 << 6), 0, "Object param must escape");
+
+        let m_obj_str = find_method(&summary, "pkg/ConcatCaller", "concatObjectConstString");
+        assert!(
+            is_pure_method_flags(m_obj_str.flags),
+            "Object-typed slot proven to be String constant must resolve pure: {m_obj_str:?}"
+        );
+
+        let m_imp = find_method(&summary, "pkg/ConcatCaller", "concatImpureAfterDouble");
+        assert!(
+            !is_pure_method_flags(m_imp.flags),
+            "ConcatImpureLeaf concat must not be pure: {m_imp:?}"
+        );
+        assert_ne!(m_imp.flags & FLAG_HAS_ENV_OR_CLOCK, 0);
+        assert_ne!(m_imp.flags & FLAG_WRITES_SHARED, 0);
+        assert_eq!(
+            m_imp.flags & (1u16 << (6 + 2)),
+            0,
+            "String arg2 must not be marked escaped"
+        );
+        assert_ne!(
+            m_imp.flags & (1u16 << (6 + 3)),
+            0,
+            "ConcatImpureLeaf arg3 (after double) must be marked escaped"
+        );
+
+        let m_pure = find_method(&summary, "pkg/ConcatCaller", "concatPureAfterDouble");
+        assert!(
+            is_pure_method_flags(m_pure.flags),
+            "ConcatPureLeaf concat must resolve pure: {m_pure:?}"
+        );
+        assert_eq!(m_pure.flags & FLAG_ARG_ESCAPE_MASK, 0);
+
+        let m_poly = find_method(&summary, "pkg/ConcatCaller", "concatPoly");
+        assert!(
+            !is_pure_method_flags(m_poly.flags),
+            "ConcatPolyBase with impure subclass toString() must not be pure: {m_poly:?}"
+        );
+        assert_ne!(m_poly.flags & FLAG_WRITES_SHARED, 0);
+
+        let m_ext = find_method(&summary, "pkg/ConcatCaller", "concatExternal");
+        assert!(
+            !is_pure_method_flags(m_ext.flags),
+            "unscanned external type concat must not be pure: {m_ext:?}"
+        );
+        assert_ne!(m_ext.flags & FLAG_READS_SHARED, 0);
+        assert_ne!(m_ext.flags & FLAG_WRITES_SHARED, 0);
+        assert_ne!(m_ext.flags & (1u16 << 6), 0);
+
+        assert!(
+            !ef_set.contains(&("pkg/ConcatImpureCtor".into(), "val".into())),
+            "ConcatImpureCtor.<init> leaks `this` via StringConcatFactory toString(), so `val` cannot be effectively final"
+        );
+        assert!(
+            !ef_set.contains(&("pkg/ConcatNonFinalNoToString".into(), "k".into())),
+            "non-final class concatenating `this` in <init> may dispatch to subclass toString()"
         );
     }
 }

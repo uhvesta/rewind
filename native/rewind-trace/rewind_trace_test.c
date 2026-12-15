@@ -4,7 +4,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 #define CHECK(cond)                                                           \
     do {                                                                      \
@@ -119,6 +121,9 @@ static void reset_trace_state_for_test(void) {
     atomic_store_explicit(&g_file_sink_configured, false, memory_order_release);
     g_dropped_during_fd_swap = false;
     g_trace_file_path[0] = '\0';
+    g_trace_file_env_raw[0] = '\0';
+    g_trace_file_env_abs[0] = '\0';
+    g_is_fork_child = false;
     atomic_store_explicit(&g_file_seq, 0u, memory_order_relaxed);
     for (uint32_t i = 0; i < REWIND_DEDUP_SIZE; i++) {
         atomic_store_explicit(&g_dedup_table[i], 0u, memory_order_relaxed);
@@ -700,6 +705,117 @@ static void test_symlink_resolution_and_dedup_on_repoint(const char *tmp_dir) {
     CHECK(rmdir(other_dir) == 0);
 }
 
+static void test_relative_trace_dest_across_fork_and_chdir(const char *tmp_dir) {
+    /* X-GBN-06: relative REWIND_TRACE_FILE must be absolutized/cached so forked
+     * children that chdir() still write into the original trace destination. */
+    char orig_cwd[4096];
+    CHECK(getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
+
+    char work_root[4096];
+    CHECK(snprintf(work_root, sizeof(work_root), "%s/xgbn06_rel", tmp_dir) > 0);
+    CHECK(mkdir(work_root, 0755) == 0);
+
+    char trace_dir[4096];
+    CHECK(snprintf(trace_dir, sizeof(trace_dir), "%s/traces", work_root) > 0);
+    CHECK(mkdir(trace_dir, 0755) == 0);
+
+    char other_cwd[4096];
+    CHECK(snprintf(other_cwd, sizeof(other_cwd), "%s/other_cwd", work_root) > 0);
+    CHECK(mkdir(other_cwd, 0755) == 0);
+
+    /* Case 1: relative trace directory ("./traces"). */
+    reset_trace_state_for_test();
+    CHECK(chdir(work_root) == 0);
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, "./traces", 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    CHECK(rewind_trace_sink_ready());
+    const char *updated_env = getenv(REWIND_TRACE_ENV_FILE);
+    CHECK(updated_env != NULL && updated_env[0] == '/');
+
+    int parent_sink = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    CHECK(parent_sink >= 0);
+
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        if (chdir(other_cwd) != 0) {
+            _exit(10);
+        }
+        if (!rewind_trace_sink_ready()) {
+            _exit(11);
+        }
+        rewind_trace_emit(REWIND_TRACE_OP_OPEN, "/tmp/xgbn06_child_dir_read.txt");
+        int child_sink = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+        if (child_sink < 0 || TEST_CLOSE(child_sink) != 0) {
+            _exit(12);
+        }
+        _exit(0);
+    }
+
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(TEST_CLOSE(parent_sink) == 0);
+
+    char child_trace_file[4096];
+    CHECK(snprintf(child_trace_file, sizeof(child_trace_file),
+                   "%s/rewind-trace.%u.bin", trace_dir, (unsigned)child) > 0);
+    uint32_t child_flags = 0u;
+    CHECK(trace_file_contains_path(child_trace_file,
+                                   "/tmp/xgbn06_child_dir_read.txt",
+                                   &child_flags));
+    CHECK(unlink(child_trace_file) == 0);
+    CHECK(unlink(g_trace_file_path) == 0);
+
+    /* Case 2: relative trace file base ("traces/sub_base.rwtr") + chdir before child emit. */
+    reset_trace_state_for_test();
+    CHECK(chdir(work_root) == 0);
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, "traces/sub_base.rwtr", 1) == 0);
+    CHECK(rewind_trace_sink_ready());
+    updated_env = getenv(REWIND_TRACE_ENV_FILE);
+    CHECK(updated_env != NULL && updated_env[0] == '/');
+
+    parent_sink = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    CHECK(parent_sink >= 0);
+
+    pid_t child2 = fork();
+    CHECK(child2 >= 0);
+    if (child2 == 0) {
+        if (chdir(other_cwd) != 0) {
+            _exit(20);
+        }
+        if (!rewind_trace_sink_ready()) {
+            _exit(21);
+        }
+        rewind_trace_emit(REWIND_TRACE_OP_OPEN, "/tmp/xgbn06_child_base_read.txt");
+        int child_sink = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+        if (child_sink < 0 || TEST_CLOSE(child_sink) != 0) {
+            _exit(22);
+        }
+        _exit(0);
+    }
+
+    status = 0;
+    CHECK(waitpid(child2, &status, 0) == child2);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(TEST_CLOSE(parent_sink) == 0);
+
+    char child2_trace_file[4096];
+    CHECK(snprintf(child2_trace_file, sizeof(child2_trace_file),
+                   "%s/sub_base.rwtr.%u", trace_dir, (unsigned)child2) > 0);
+    CHECK(trace_file_contains_path(child2_trace_file,
+                                   "/tmp/xgbn06_child_base_read.txt",
+                                   &child_flags));
+    CHECK(unlink(child2_trace_file) == 0);
+    CHECK(unlink(g_trace_file_path) == 0);
+
+    CHECK(chdir(orig_cwd) == 0);
+    CHECK(rmdir(other_cwd) == 0);
+    CHECK(rmdir(trace_dir) == 0);
+    CHECK(rmdir(work_root) == 0);
+}
+
 int main(void) {
     char tmp_dir[] = "/tmp/rewind-trace-test.XXXXXX";
     CHECK(mkdtemp(tmp_dir) != NULL);
@@ -790,6 +906,7 @@ int main(void) {
     test_ambiguous_close_failure_does_not_adopt_reused_fd(tmp_dir);
     test_shm_acquire_slots_exact_full_ring();
     test_symlink_resolution_and_dedup_on_repoint(tmp_dir);
+    test_relative_trace_dest_across_fork_and_chdir(tmp_dir);
 
     rmdir(tmp_dir);
     printf("PASS: rewind_trace_test\n");

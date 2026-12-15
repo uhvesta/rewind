@@ -49,6 +49,7 @@ public final class RewindIoReactor {
     /** Un-consumed bytes a tracked writer may have in flight before it waits virtually. */
     static final long WINDOW = 64L * 1024L;
     private static final long PROBE_BUDGET_NS = 20_000_000L;
+    private static final long WRITE_PROBE_BUDGET_NS = 250_000_000L;
     /** Global scheduler wait key woken whenever selector-relevant socket/channel state changes. */
     static final Object SELECTORS_KEY = new Object();
 
@@ -261,6 +262,8 @@ public final class RewindIoReactor {
         final Map<Socket, Endpoint> endpoints = new IdentityHashMap<>();
         final Map<SocketChannel, Endpoint> channelEndpoints = new IdentityHashMap<>();
         final Map<SocketChannel, ChannelWriteLock> channelWriteLocks = new IdentityHashMap<>();
+        final Map<SocketChannel, Integer> activeChannelReads = new IdentityHashMap<>();
+        final Map<SocketChannel, Integer> activeChannelWrites = new IdentityHashMap<>();
         final Map<SocketChannel, Integer> connectingChannels = new IdentityHashMap<>();
         final Map<String, Dir> dirs = new HashMap<>();
         final Map<Integer, Listener> listeners = new HashMap<>();
@@ -346,6 +349,38 @@ public final class RewindIoReactor {
                 channelWriteLocks.put(ch, lock);
             }
             return lock;
+        }
+
+        synchronized void channelReadDelta(SocketChannel ch, int delta) {
+            if (ch == null || delta == 0) {
+                return;
+            }
+            int next = (activeChannelReads.getOrDefault(ch, 0)) + delta;
+            if (next <= 0) {
+                activeChannelReads.remove(ch);
+            } else {
+                activeChannelReads.put(ch, next);
+            }
+        }
+
+        synchronized boolean hasActiveChannelRead(SocketChannel ch) {
+            return ch != null && activeChannelReads.getOrDefault(ch, 0) > 0;
+        }
+
+        synchronized void channelWriteDelta(SocketChannel ch, int delta) {
+            if (ch == null || delta == 0) {
+                return;
+            }
+            int next = (activeChannelWrites.getOrDefault(ch, 0)) + delta;
+            if (next <= 0) {
+                activeChannelWrites.remove(ch);
+            } else {
+                activeChannelWrites.put(ch, next);
+            }
+        }
+
+        synchronized boolean hasActiveChannelWrite(SocketChannel ch) {
+            return ch != null && activeChannelWrites.getOrDefault(ch, 0) > 0;
         }
 
         synchronized Listener listener(ServerSocket ss, boolean create) {
@@ -1469,7 +1504,17 @@ public final class RewindIoReactor {
             Endpoint ep = s != null ? s.endpointByChannel(ch) : null;
             Dir d = ep != null ? ep.in : null;
             if (sched == null || !sched.isIoManagedThread()) {
-                int n = ch.read(dst);
+                int n;
+                if (s != null) {
+                    s.channelReadDelta(ch, 1);
+                    try {
+                        n = ch.read(dst);
+                    } finally {
+                        s.channelReadDelta(ch, -1);
+                    }
+                } else {
+                    n = ch.read(dst);
+                }
                 if (d != null) {
                     if (n > 0) {
                         d.consumed(n);
@@ -1489,7 +1534,7 @@ public final class RewindIoReactor {
             if (!ch.isOpen()) {
                 return ch.read(dst);
             }
-            if (d == null || d.readerClosed || !d.readerTracked()) {
+            if (d == null || d.readerClosed || !d.readerTracked() || s.hasActiveChannelWrite(ch)) {
                 return untrackedChannelRead(sched, s, ch, d, dst, loc);
             }
             long pending = d.written - d.consumed;
@@ -1648,15 +1693,24 @@ public final class RewindIoReactor {
             }
         }
         int n;
-        Object tok = sched.suspendForExternalIo("socket.read", loc, ch);
+        if (s != null) {
+            s.channelReadDelta(ch, 1);
+        }
         try {
-            n = ch.read(dst);
-        } catch (ClosedByInterruptException e) {
-            onChannelClosed(ch);
-            throw e;
+            Object tok = sched.suspendForExternalIo("socket.read", loc, ch);
+            try {
+                n = ch.read(dst);
+            } catch (ClosedByInterruptException e) {
+                onChannelClosed(ch);
+                throw e;
+            } finally {
+                dst.limit(oldLimit);
+                sched.resumeFromExternalIo(tok);
+            }
         } finally {
-            dst.limit(oldLimit);
-            sched.resumeFromExternalIo(tok);
+            if (s != null) {
+                s.channelReadDelta(ch, -1);
+            }
         }
         if (d != null) {
             if (n > 0) {
@@ -1882,7 +1936,21 @@ public final class RewindIoReactor {
                     if (Thread.currentThread().isInterrupted()) {
                         throw closeByInterrupt(ch);
                     }
-                    int n = writeChannelNonBlockingOnce(ch, src, 0);
+                    Endpoint curEp = s.endpointByChannel(ch);
+                    int n;
+                    if (curEp == null || !curEp.in.readerTracked() || s.hasActiveChannelRead(ch)) {
+                        s.channelWriteDelta(ch, 1);
+                        try {
+                            n = ch.write(src);
+                        } catch (ClosedByInterruptException e) {
+                            onChannelClosed(ch);
+                            throw e;
+                        } finally {
+                            s.channelWriteDelta(ch, -1);
+                        }
+                    } else {
+                        n = writeChannelNonBlockingOnce(ch, src, 0);
+                    }
                     if (n > 0) {
                         wrote += n;
                         if (d != null) {
@@ -1932,7 +2000,13 @@ public final class RewindIoReactor {
             return n;
         }
         if (!sched.isIoManagedThread()) {
-            int n = ch.write(src);
+            int n;
+            s.channelWriteDelta(ch, 1);
+            try {
+                n = ch.write(src);
+            } finally {
+                s.channelWriteDelta(ch, -1);
+            }
             if (n > 0) {
                 Endpoint ep = s.endpointByChannel(ch);
                 Dir d = ep != null ? ep.out : null;
@@ -1995,6 +2069,52 @@ public final class RewindIoReactor {
                     continue;
                 }
                 maxChunk = (int) Math.min(src.remaining(), room);
+            }
+            boolean canToggleBlocking = flowControlled
+                    && ep != null
+                    && ep.in.readerTracked()
+                    && !s.hasActiveChannelRead(ch);
+            if (!canToggleBlocking) {
+                // Never call configureBlocking(false) on untracked or concurrently-reading channels:
+                // JDK SocketChannelImpl.implConfigureBlocking acquires readLock and deadlocks against
+                // an active blocking read in SocketDispatcher.read0 (X-JVM-01).
+                int oldLimit = src.limit();
+                if (maxChunk > 0 && src.remaining() > maxChunk) {
+                    src.limit(src.position() + maxChunk);
+                }
+                int n;
+                s.channelWriteDelta(ch, 1);
+                try {
+                    Object tok = sched.suspendForExternalIo("socket.write", loc, ch);
+                    try {
+                        n = ch.write(src);
+                    } catch (ClosedByInterruptException e) {
+                        onChannelClosed(ch);
+                        throw e;
+                    } finally {
+                        src.limit(oldLimit);
+                        sched.resumeFromExternalIo(tok);
+                    }
+                } finally {
+                    s.channelWriteDelta(ch, -1);
+                }
+                if (n > 0) {
+                    total += n;
+                    if (d != null) {
+                        d.produced(n);
+                        signal(sched, d, d.waiters);
+                        signalSelectors(sched, s);
+                    }
+                    if (!src.hasRemaining()) {
+                        break;
+                    }
+                    continue;
+                }
+                if (!ch.isOpen() || !ch.isBlocking() || !sched.isIoManagedThread()) {
+                    break;
+                }
+                sched.yieldForBlockingIo("socket.write", loc);
+                continue;
             }
             int n = writeChannelNonBlockingOnce(ch, src, maxChunk);
             if (n > 0) {
@@ -2067,7 +2187,17 @@ public final class RewindIoReactor {
         acquireWriteLock(sched, ch, wlock, loc);
         try {
             if (!ch.isBlocking() || !sched.isIoManagedThread()) {
-                long n = ch.write(srcs, offset, length);
+                long n;
+                if (ch.isBlocking()) {
+                    s.channelWriteDelta(ch, 1);
+                    try {
+                        n = ch.write(srcs, offset, length);
+                    } finally {
+                        s.channelWriteDelta(ch, -1);
+                    }
+                } else {
+                    n = ch.write(srcs, offset, length);
+                }
                 if (n > 0) {
                     Endpoint ep = s.endpointByChannel(ch);
                     Dir d = ep != null ? ep.out : null;
@@ -2361,7 +2491,11 @@ public final class RewindIoReactor {
      */
     static List<Object> probeRealReadiness(List<Object> keys) {
         List<Object> ready = new ArrayList<>();
-        long deadline = System.nanoTime() + PROBE_BUDGET_NS;
+        boolean suspect = anySuspect(keys);
+        boolean writeProbeWait = hasPendingWriteProbe(keys);
+        long budgetNs = writeProbeWait ? WRITE_PROBE_BUDGET_NS : PROBE_BUDGET_NS;
+        long deadline = System.nanoTime() + budgetNs;
+        int pass = 0;
         while (true) {
             for (int i = 0; i < keys.size(); i++) {
                 Object k = keys.get(i);
@@ -2370,9 +2504,14 @@ public final class RewindIoReactor {
                 }
             }
             // A fully hooked world needs one non-sleeping pass; the bounded wall wait (bytes or a connection
-            // still in flight) is only worth paying when some key has a peer the hooks did not see.
-            if (!ready.isEmpty() || System.nanoTime() >= deadline || !anySuspect(keys)) {
+            // still in flight, or Linux delayed ACK freeing OP_WRITE when model buffer is empty) is only paid
+            // when a key has an unhooked peer or a writer waiting on OP_WRITE with a reader waiting on the dir.
+            if (!ready.isEmpty() || System.nanoTime() >= deadline || (!suspect && !writeProbeWait)) {
                 return ready;
+            }
+            if (pass++ == 0 && !suspect) {
+                java.util.concurrent.locks.LockSupport.parkNanos(200_000L);
+                continue;
             }
             try {
                 Thread.sleep(1L);
@@ -2381,6 +2520,20 @@ public final class RewindIoReactor {
                 return ready;
             }
         }
+    }
+
+    private static boolean hasPendingWriteProbe(List<Object> keys) {
+        for (int i = 0; i < keys.size(); i++) {
+            Object k = keys.get(i);
+            if (k instanceof Dir) {
+                Dir d = (Dir) k;
+                if (d.writeWaiters > 0 && d.written - d.consumed < WINDOW
+                        && (d.written <= d.consumed || d.waiters > d.writeWaiters)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean anySuspect(List<Object> keys) {
@@ -2411,6 +2564,10 @@ public final class RewindIoReactor {
     }
 
     private static boolean probeChannelReady(SocketChannel ch, int ops) throws IOException {
+        Session cur = session;
+        if (cur != null && (cur.hasActiveChannelRead(ch) || cur.hasActiveChannelWrite(ch))) {
+            return false;
+        }
         synchronized (ch.blockingLock()) {
             if (ch.isBlocking()) {
                 Selector tempSel = null;

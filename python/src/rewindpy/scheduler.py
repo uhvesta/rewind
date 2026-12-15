@@ -1792,6 +1792,11 @@ class RewindScheduler:
         self._saw_multiple_asyncio_tasks: bool = False
         self._asyncio_task_nums: dict[int, int] = {}
         self._next_asyncio_task_num: int = 0
+        self._asyncio_future_nums: dict[int, int] = {}
+        self._next_asyncio_future_num: int = 0
+        self._asyncio_waitable_seqs: dict[int, int] = {}
+        self._next_asyncio_waitable_seq: int = 0
+        self._cf_future_nums: dict[int, int] = {}
         self._actor_vcs: dict[tuple[int, int], dict[tuple[int, int], int]] = {}
         self._actor_locks: dict[tuple[int, int], list[str]] = {}
         self._actor_lock_release_epoch: dict[tuple[int, int], int] = {}
@@ -4633,32 +4638,52 @@ class RewindScheduler:
                 return "tuple(...)"
             elem_sigs = [self._describe_asyncio_arg_locked(item, _depth=_depth + 1) for item in arg]
             return f"({self._format_asyncio_arg_sigs(elem_sigs)})"
-        asyncio_mod = sys.modules.get("asyncio")
-        if asyncio_mod is not None:
-            task_cls = getattr(asyncio_mod, "Task", None)
-            if task_cls is not None and isinstance(arg, task_cls):
-                return self._get_asyncio_task_label_locked(arg)
-            fut_cls = getattr(asyncio_mod, "Future", None)
-            if fut_cls is not None and isinstance(arg, fut_cls):
-                return "Future"
+        if self._is_asyncio_task_obj(arg):
+            return self._get_asyncio_task_label_locked(arg)
+        if self._is_asyncio_future_obj(arg):
+            return self._get_asyncio_future_label_locked(arg)
+        if self._is_cf_future_obj(arg):
+            return self._get_cf_future_label_locked(arg)
+        if callable(arg) and getattr(arg, "__self__", None) is not None and _depth < 4:
+            return self._describe_asyncio_callback_locked(None, arg, (), _depth=_depth + 1)
         return type(arg).__qualname__
+
+    def _describe_asyncio_receiver_locked(self, loop: Any, obj: Any) -> str:
+        """Return a deterministic label for a bound callback receiver."""
+        if self._is_asyncio_task_obj(obj):
+            return self._get_asyncio_task_label_locked(obj)
+        if self._is_asyncio_future_obj(obj):
+            return self._get_asyncio_future_label_locked(obj)
+        if self._is_cf_future_obj(obj):
+            return self._get_cf_future_label_locked(obj)
+        if loop is not None and obj is loop:
+            return "loop"
+        raw_id = id(obj)
+        sync_res = self._asyncio_sync_res_ids.get(raw_id)
+        if sync_res is not None:
+            return sync_res
+        for state_map in (
+            self._lock_states,
+            self._cond_states,
+            self._event_states,
+            self._sem_states,
+            self._barrier_states,
+        ):
+            st = state_map.get(raw_id)
+            if st is not None:
+                return st.res_id
+        return type(obj).__qualname__
 
     def _describe_asyncio_callback_locked(
         self, loop: Any, callback: Any, args: Sequence[Any] = (), *, _depth: int = 0
     ) -> str:
         cb_self = getattr(callback, "__self__", None)
-        asyncio_mod = sys.modules.get("asyncio")
-        task_cls = getattr(asyncio_mod, "Task", None) if asyncio_mod is not None else None
         if cb_self is not None:
-            if task_cls is not None and isinstance(cb_self, task_cls):
+            if self._is_asyncio_task_obj(cb_self):
                 fn = getattr(callback, "__name__", None) or "step"
-                base = f"{self._get_asyncio_task_label_locked(cb_self)}.{fn}"
-            elif loop is not None and cb_self is loop:
-                fn = getattr(callback, "__name__", None) or "call"
-                base = f"loop.{fn}"
             else:
                 fn = getattr(callback, "__name__", None) or "call"
-                base = f"{type(cb_self).__qualname__}.{fn}"
+            base = f"{self._describe_asyncio_receiver_locked(loop, cb_self)}.{fn}"
         elif isinstance(callback, functools.partial):
             inner = getattr(callback, "func", None)
             if _depth < 4 and inner is not None:
@@ -6494,17 +6519,114 @@ class RewindScheduler:
             num = 0
         return (num, label)
 
+    @staticmethod
+    def _cleanup_id_maps(raw_id: int, *maps: dict[int, Any]) -> None:
+        for m in maps:
+            m.pop(raw_id, None)
+
+    @staticmethod
+    def _is_asyncio_task_obj(obj: Any) -> bool:
+        asyncio_mod = sys.modules.get("asyncio")
+        task_cls = getattr(asyncio_mod, "Task", None) if asyncio_mod is not None else None
+        if task_cls is not None and isinstance(obj, task_cls):
+            return True
+        return _orig.orig_asyncio_Task is not None and isinstance(obj, _orig.orig_asyncio_Task)
+
+    @staticmethod
+    def _is_asyncio_future_obj(obj: Any) -> bool:
+        asyncio_mod = sys.modules.get("asyncio")
+        fut_cls = getattr(asyncio_mod, "Future", None) if asyncio_mod is not None else None
+        if fut_cls is not None and isinstance(obj, fut_cls):
+            return True
+        return _orig.orig_asyncio_Future is not None and isinstance(obj, _orig.orig_asyncio_Future)
+
+    @staticmethod
+    def _is_cf_future_obj(obj: Any) -> bool:
+        if _orig.orig_cf_Future is not None and isinstance(obj, _orig.orig_cf_Future):
+            return True
+        cf_mod = sys.modules.get("concurrent.futures")
+        cf_fut_cls = getattr(cf_mod, "Future", None) if cf_mod is not None else None
+        return cf_fut_cls is not None and isinstance(obj, cf_fut_cls)
+
+    def _get_or_alloc_asyncio_future_num_locked(self, fut: Any) -> int:
+        if self._is_asyncio_task_obj(fut):
+            return self._get_or_alloc_asyncio_task_num_locked(fut)
+        raw_id = id(fut)
+        num = self._asyncio_future_nums.get(raw_id)
+        if num is None:
+            self._next_asyncio_future_num += 1
+            num = self._next_asyncio_future_num
+            self._asyncio_future_nums[raw_id] = num
+            self._next_asyncio_waitable_seq += 1
+            self._asyncio_waitable_seqs[raw_id] = self._next_asyncio_waitable_seq
+            try:
+                _orig.orig_weakref_finalize(
+                    fut,
+                    self._cleanup_id_maps,
+                    raw_id,
+                    self._asyncio_future_nums,
+                    self._asyncio_waitable_seqs,
+                )
+            except TypeError:
+                pass
+        elif raw_id not in self._asyncio_waitable_seqs:
+            self._next_asyncio_waitable_seq += 1
+            self._asyncio_waitable_seqs[raw_id] = self._next_asyncio_waitable_seq
+        return num
+
+    def register_asyncio_future(self, fut: Any) -> int:
+        """Assign and return a deterministic creation sequence ID for an asyncio.Future."""
+        if fut is None or self._should_bypass_sync():
+            return 0
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return 0
+            return self._get_or_alloc_asyncio_future_num_locked(fut)
+
+    def _get_asyncio_future_label_locked(self, fut: Any) -> str:
+        if self._is_asyncio_task_obj(fut):
+            return self._get_asyncio_task_label_locked(fut)
+        return f"fut:{self._get_or_alloc_asyncio_future_num_locked(fut)}"
+
+    def _get_or_alloc_cf_future_num_locked(self, fut: Any) -> int:
+        raw_id = id(fut)
+        num = self._cf_future_nums.get(raw_id)
+        if num is None:
+            num = self._next_thread_hash
+            self._next_thread_hash += 1
+            self._cf_future_nums[raw_id] = num
+            try:
+                _orig.orig_weakref_finalize(
+                    fut,
+                    self._cleanup_id_maps,
+                    raw_id,
+                    self._cf_future_nums,
+                )
+            except TypeError:
+                pass
+        return num
+
+    def register_cf_future(self, fut: Any) -> int:
+        """Assign and return a deterministic creation ID for a concurrent.futures.Future."""
+        with self._sched_lock:
+            return self._get_or_alloc_cf_future_num_locked(fut)
+
+    def _get_cf_future_label_locked(self, fut: Any) -> str:
+        return f"cfut:{self._get_or_alloc_cf_future_num_locked(fut)}"
+
     def sort_asyncio_tasks(self, tasks: Iterable[Any]) -> list[Any]:
         with self._sched_lock:
             registered: list[tuple[int, Any]] = []
             unregistered: list[Any] = []
-            for task in tasks:
-                num = self._asyncio_task_nums.get(id(task))
-                if num is not None:
-                    registered.append((num, task))
+            for item in tasks:
+                seq = self._asyncio_waitable_seqs.get(id(item))
+                if seq is None:
+                    seq = self._asyncio_task_nums.get(id(item))
+                if seq is not None:
+                    registered.append((seq, item))
                 else:
-                    unregistered.append(task)
-            registered.sort(key=lambda item: item[0])
+                    unregistered.append(item)
+            registered.sort(key=lambda entry: entry[0])
             if unregistered:
                 unregistered.sort(
                     key=lambda t: (
@@ -6512,10 +6634,16 @@ class RewindScheduler:
                         self._asyncio_coro_name(t),
                     )
                 )
-                for task in unregistered:
-                    num = self._get_or_alloc_asyncio_task_num_locked(task)
-                    registered.append((num, task))
-            return [task for _, task in registered]
+                for item in unregistered:
+                    if self._is_asyncio_future_obj(item) and not self._is_asyncio_task_obj(item):
+                        self._get_or_alloc_asyncio_future_num_locked(item)
+                    else:
+                        self._get_or_alloc_asyncio_task_num_locked(item)
+                    seq = self._asyncio_waitable_seqs.get(id(item))
+                    if seq is None:
+                        seq = self._asyncio_task_nums[id(item)]
+                    registered.append((seq, item))
+            return [item for _, item in registered]
 
     def _get_asyncio_sync_res_id_locked(self, obj: Any, prefix: str) -> str:
         if obj is None:
@@ -6964,10 +7092,21 @@ class RewindScheduler:
             self._next_asyncio_task_num += 1
             num = self._next_asyncio_task_num
             self._asyncio_task_nums[raw_id] = num
+            self._next_asyncio_waitable_seq += 1
+            self._asyncio_waitable_seqs[raw_id] = self._next_asyncio_waitable_seq
             try:
-                _orig.orig_weakref_finalize(task, self._asyncio_task_nums.pop, raw_id, None)
+                _orig.orig_weakref_finalize(
+                    task,
+                    self._cleanup_id_maps,
+                    raw_id,
+                    self._asyncio_task_nums,
+                    self._asyncio_waitable_seqs,
+                )
             except TypeError:
                 pass
+        elif raw_id not in self._asyncio_waitable_seqs:
+            self._next_asyncio_waitable_seq += 1
+            self._asyncio_waitable_seqs[raw_id] = self._next_asyncio_waitable_seq
         return num
 
     def _current_asyncio_task_num_locked(self) -> int:

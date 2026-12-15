@@ -10014,6 +10014,14 @@ public final class RewindScheduler {
     }
 
     public void unpark(Thread target, String loc) {
+        unparkImpl(target, loc, true);
+    }
+
+    public void unparkWithoutHb(Thread target, String loc) {
+        unparkImpl(target, loc, false);
+    }
+
+    private void unparkImpl(Thread target, String loc, boolean publishHb) {
         if (!active || target == null) return;
         boolean fallbackRealUnpark = false;
         schedLock.lock();
@@ -10027,8 +10035,10 @@ public final class RewindScheduler {
                 if (targetState == null) {
                     java.util.concurrent.locks.LockSupport.unpark(target);
                 } else if (!targetState.exited) {
-                    targetState.unparkHb = vcMerge(targetState.unparkHb, me.hbClock);
-                    me.hbClock = vcBump(me.hbClock, me.id);
+                    if (publishHb) {
+                        targetState.unparkHb = vcMerge(targetState.unparkHb, me.hbClock);
+                        me.hbClock = vcBump(me.hbClock, me.id);
+                    }
                     targetState.unparkPermit = true;
                     targetState.tinyPollCount = 0;
                     if (targetState.status == ThreadStatus.BLOCKED
@@ -13628,6 +13638,7 @@ public final class RewindScheduler {
                 long maxWaitNs = (config.unmanagedBlockMs > 0L
                         ? (asyncOnly ? Math.min(config.unmanagedBlockMs, 250L) : config.unmanagedBlockMs)
                         : (asyncOnly ? 250L : 10_000L)) * 1_000_000L;
+                int externalIoProbeIter = 0;
                 while (runnable.isEmpty()
                         && !hasAnyTimedWaitersLocked()
                         && (hasPendingExternalIoWaitersLocked() || pendingExternalAsyncTasks > 0)
@@ -13643,6 +13654,9 @@ public final class RewindScheduler {
                     }
                     lastStepWallNs = System.nanoTime();
                     runnable = collectRunnableLocked();
+                    if (runnable.isEmpty() && (externalIoProbeIter++ % 25 == 0) && rescueIoWaitersLocked()) {
+                        runnable = collectRunnableLocked();
+                    }
                     if (runnable.isEmpty() && (System.nanoTime() - waitStartNs) > maxWaitNs) {
                         break;
                     }

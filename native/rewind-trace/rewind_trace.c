@@ -66,6 +66,9 @@ static _Atomic bool g_trace_sink_error = false;
 static _Atomic bool g_file_sink_configured = false;
 static bool g_dropped_during_fd_swap = false;
 static char g_trace_file_path[4096] = {0};
+static char g_trace_file_env_raw[4096] = {0};
+static char g_trace_file_env_abs[4096] = {0};
+static bool g_is_fork_child = false;
 
 static inline bool rewind_open_needs_mode(int oflag) {
     if ((oflag & O_CREAT) != 0) {
@@ -409,6 +412,7 @@ static void rewind_atfork_parent(void) {
 }
 
 static void rewind_atfork_child(void) {
+    g_is_fork_child = true;
     atomic_store_explicit(&g_cached_pid, 0u, memory_order_relaxed);
     for (uint32_t i = 0; i < REWIND_DEDUP_SIZE; i++) {
         atomic_store_explicit(&g_dedup_table[i], 0u, memory_order_relaxed);
@@ -1035,29 +1039,136 @@ static bool rewind_join_dir_path_internal(const char *dir_buf,
                                           size_t buf_cap,
                                           bool allow_truncation);
 
-static bool rewind_init_file(void) {
-    const char *file_env = getenv(REWIND_TRACE_ENV_FILE);
-    if (file_env == NULL || file_env[0] == '\0') {
+static bool rewind_absolutize_trace_env(const char *file_env,
+                                        char *out_buf,
+                                        size_t out_cap) {
+    if (file_env == NULL || file_env[0] == '\0' || out_buf == NULL || out_cap < 2u) {
         return false;
     }
 
-    char abs_env_buf[4096];
-    const char *resolved_file_env = file_env;
-    if (file_env[0] != '/') {
+    int saved_errno = errno;
+    char abs_buf[4096];
+    if (file_env[0] == '/') {
+        size_t len = strnlen(file_env, sizeof(abs_buf));
+        if (len == 0u || len >= sizeof(abs_buf)) {
+            errno = saved_errno;
+            return false;
+        }
+        memcpy(abs_buf, file_env, len + 1u);
+    } else {
         char cwd_buf[4096];
-        int saved_errno = errno;
         if (getcwd(cwd_buf, sizeof(cwd_buf)) == NULL || cwd_buf[0] != '/') {
             errno = saved_errno;
-            atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
             return false;
         }
+        if (!rewind_join_dir_path_internal(cwd_buf, file_env, abs_buf,
+                                           sizeof(abs_buf), false)) {
+            errno = saved_errno;
+            return false;
+        }
+    }
+
+    size_t abs_len = strlen(abs_buf);
+    while (abs_len > 1u && abs_buf[abs_len - 1u] == '/') {
+        abs_len--;
+        abs_buf[abs_len] = '\0';
+    }
+
+    bool resolved = false;
+    char rp[PATH_MAX > 4096 ? PATH_MAX : 4096];
+    if (realpath(abs_buf, rp) != NULL && rp[0] == '/') {
+        size_t rlen = strnlen(rp, out_cap);
+        if (rlen > 0u && rlen < out_cap) {
+            memcpy(out_buf, rp, rlen + 1u);
+            resolved = true;
+        }
+    } else {
+        const char *slash = strrchr(abs_buf, '/');
+        if (slash != NULL) {
+            size_t plen = (size_t)(slash - abs_buf);
+            const char *leaf = slash + 1;
+            if (leaf[0] != '\0' && strcmp(leaf, ".") != 0 && strcmp(leaf, "..") != 0) {
+                char parent_buf[4096];
+                if (plen == 0u) {
+                    parent_buf[0] = '/';
+                    parent_buf[1] = '\0';
+                } else if (plen < sizeof(parent_buf)) {
+                    memcpy(parent_buf, abs_buf, plen);
+                    parent_buf[plen] = '\0';
+                } else {
+                    parent_buf[0] = '\0';
+                }
+                if (parent_buf[0] != '\0' && realpath(parent_buf, rp) != NULL && rp[0] == '/') {
+                    resolved = rewind_join_dir_path_internal(rp, leaf, out_buf, out_cap, false);
+                }
+            }
+        }
+    }
+
+    if (!resolved) {
+        if (abs_len == 0u || abs_len >= out_cap) {
+            errno = saved_errno;
+            return false;
+        }
+        memcpy(out_buf, abs_buf, abs_len + 1u);
+    }
+
+    errno = saved_errno;
+    return true;
+}
+
+static bool rewind_cache_and_update_trace_file_env(const char *file_env) {
+    if (file_env == NULL || file_env[0] == '\0') {
+        return false;
+    }
+    char resolved_buf[4096];
+    if (!rewind_absolutize_trace_env(file_env, resolved_buf, sizeof(resolved_buf))) {
+        return false;
+    }
+    size_t raw_len = strnlen(file_env, sizeof(g_trace_file_env_raw));
+    if (raw_len < sizeof(g_trace_file_env_raw)) {
+        memcpy(g_trace_file_env_raw, file_env, raw_len + 1u);
+    } else {
+        g_trace_file_env_raw[0] = '\0';
+    }
+    size_t abs_len = strlen(resolved_buf);
+    if (abs_len >= sizeof(g_trace_file_env_abs)) {
+        return false;
+    }
+    memcpy(g_trace_file_env_abs, resolved_buf, abs_len + 1u);
+    if (!g_is_fork_child && strcmp(file_env, g_trace_file_env_abs) != 0) {
+        int saved_errno = errno;
+        (void)setenv(REWIND_TRACE_ENV_FILE, g_trace_file_env_abs, 1);
         errno = saved_errno;
-        if (!rewind_join_dir_path_internal(cwd_buf, file_env, abs_env_buf,
-                                           sizeof(abs_env_buf), false)) {
+    }
+    return true;
+}
+
+static bool rewind_init_file(void) {
+    const char *file_env = getenv(REWIND_TRACE_ENV_FILE);
+    const char *resolved_file_env = NULL;
+
+    if (file_env == NULL || file_env[0] == '\0') {
+        if (g_is_fork_child && g_trace_file_env_abs[0] != '\0') {
+            resolved_file_env = g_trace_file_env_abs;
+        } else {
+            return false;
+        }
+    } else if (g_trace_file_env_abs[0] != '\0' &&
+               (strcmp(file_env, g_trace_file_env_abs) == 0 ||
+                (g_trace_file_env_raw[0] != '\0' &&
+                 strcmp(file_env, g_trace_file_env_raw) == 0))) {
+        resolved_file_env = g_trace_file_env_abs;
+    } else {
+        int prev_in_hook = t_in_hook;
+        t_in_hook = 1;
+        bool cached = rewind_cache_and_update_trace_file_env(file_env);
+        t_in_hook = prev_in_hook;
+        if (!cached) {
             atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
             return false;
         }
-        resolved_file_env = abs_env_buf;
+        resolved_file_env = g_trace_file_env_abs;
     }
 
     uint32_t pid = rewind_get_pid();
@@ -1191,6 +1302,22 @@ static void rewind_ensure_init(void) {
         int unused_state = 0;
         pthread_setcancelstate(old_cancel_state, &unused_state);
     }
+}
+
+__attribute__((constructor)) static void rewind_trace_constructor(void) {
+    pthread_once(&g_atfork_once, rewind_register_atfork);
+    const char *shm_env = getenv(REWIND_TRACE_ENV_SHM);
+    if (shm_env != NULL && shm_env[0] != '\0') {
+        return;
+    }
+    const char *file_env = getenv(REWIND_TRACE_ENV_FILE);
+    if (file_env == NULL || file_env[0] == '\0') {
+        return;
+    }
+    int prev_in_hook = t_in_hook;
+    t_in_hook = 1;
+    (void)rewind_cache_and_update_trace_file_env(file_env);
+    t_in_hook = prev_in_hook;
 }
 
 static inline void rewind_populate_slot(RewindTraceSlot *slot,

@@ -18,6 +18,7 @@ import org.gradle.tooling.events.task.TaskFailureResult
 import org.gradle.tooling.events.task.TaskFinishEvent
 import org.gradle.workers.WorkAction
 import java.io.BufferedReader
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStreamReader
@@ -73,6 +74,8 @@ object RewindGradleTaskWorker {
     )
 
     private val URL_USERINFO_REGEX = Regex("([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\\s:]+:[^/@\\s]+)@")
+    private val UNCAUGHT_JVM_EXCEPTION_REGEX =
+        Regex("""^Exception in thread "[^"]+" ([^\s:]+)(?::\s*(.*))?$""")
 
     data class ReplayResult(
         val ok: Boolean,
@@ -443,20 +446,25 @@ object RewindGradleTaskWorker {
 
     /**
      * Safely clears and recreates declared [outputDirs], refusing to touch blank paths,
-     * filesystem roots, [projectDir] itself, any ancestor of [projectDir], or paths that
-     * traverse symlinks outside [projectDir] / under [projectDir]. If an output dir itself
-     * is a symlink, only the symlink itself is removed (or refused) without deleting its target.
+     * filesystem roots, missing/blank [projectDir], [projectDir] itself, the worker's CWD,
+     * any ancestor of [projectDir] or the worker's CWD, or paths that traverse symlinks
+     * outside [projectDir] / under [projectDir]. If an output dir itself is a symlink,
+     * only the symlink itself is removed (or refused) without deleting its target.
      */
     fun resetOutputDirs(outputDirs: List<String>, projectDir: String?) {
-        val nonEmptyProject = projectDir?.takeIf { it.isNotEmpty() }
-        val projectFile = nonEmptyProject?.let { File(it) }
-        val projectRaw = projectFile?.toPath()?.toAbsolutePath()?.normalize()
-        val projectPath = projectFile?.let { normalizePath(it) }
+        if (projectDir.isNullOrBlank()) return
+        val projectFile = File(projectDir)
+        val projectRaw = projectFile.toPath().toAbsolutePath().normalize()
+        val projectPath = normalizePath(projectFile)
+
+        val cwdFile = File(".")
+        val cwdRaw = cwdFile.toPath().toAbsolutePath().normalize()
+        val cwdPath = normalizePath(cwdFile)
 
         for (rawDir in outputDirs) {
             if (rawDir.isEmpty()) continue
             val rawFile = File(rawDir).let { f ->
-                if (f.isAbsolute || projectFile == null) f else File(projectFile, rawDir)
+                if (f.isAbsolute) f else File(projectFile, rawDir)
             }
             val rawPath = rawFile.toPath().toAbsolutePath()
             if (rawPath.nameCount == 0 || rawPath.parent == null) continue
@@ -464,31 +472,31 @@ object RewindGradleTaskWorker {
             val (safeRawPath, underProjectRoot) = resolveUnfollowedOutputPath(rawPath, projectRaw, projectPath)
                 ?: continue
             if (safeRawPath.nameCount == 0 || safeRawPath.parent == null) continue
-            if (projectRaw != null && projectRaw.startsWith(safeRawPath)) {
-                // Refuses raw projectDir itself and any ancestor of raw projectDir
+            if (projectRaw.startsWith(safeRawPath) || cwdRaw.startsWith(safeRawPath)) {
+                // Refuses raw projectDir, worker CWD, and any ancestor of either
                 continue
             }
 
             if (Files.isSymbolicLink(safeRawPath)) {
-                if (projectPath != null) {
-                    val symTargetCanon = normalizePath(safeRawPath.toFile())
-                    if (symTargetCanon.nameCount == 0 || symTargetCanon.parent == null || projectPath.startsWith(symTargetCanon)) {
-                        continue
-                    }
+                val symTargetCanon = normalizePath(safeRawPath.toFile())
+                if (symTargetCanon.nameCount == 0 ||
+                    symTargetCanon.parent == null ||
+                    projectPath.startsWith(symTargetCanon) ||
+                    cwdPath.startsWith(symTargetCanon)
+                ) {
+                    continue
                 }
-                if (underProjectRoot || projectPath == null) {
+                if (underProjectRoot) {
                     Files.deleteIfExists(safeRawPath)
-                    if (underProjectRoot) {
-                        Files.createDirectories(safeRawPath)
-                    }
+                    Files.createDirectories(safeRawPath)
                 }
                 continue
             }
 
             val normDir = normalizePath(safeRawPath.toFile())
             if (normDir.nameCount == 0 || normDir.parent == null) continue
-            if (projectPath != null && projectPath.startsWith(normDir)) {
-                // Refuses projectDir itself and any ancestor of projectDir
+            if (projectPath.startsWith(normDir) || cwdPath.startsWith(normDir)) {
+                // Refuses projectDir, worker CWD, and any ancestor of either
                 continue
             }
             if (Files.isDirectory(safeRawPath, LinkOption.NOFOLLOW_LINKS)) {
@@ -586,7 +594,7 @@ object RewindGradleTaskWorker {
         resetOutputs: Boolean = true,
         overrideArgs: List<String>? = null,
         overrideEnv: Map<String, String>? = null,
-        fork: Boolean = false
+        fork: Boolean = true
     ): ReplayResult {
         val startNs = System.nanoTime()
         fun elapsedMs(): Long = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
@@ -627,6 +635,8 @@ object RewindGradleTaskWorker {
             )
         }
 
+        validateRequiredBundleFields(bundleKind, obj, ::elapsedMs)?.let { return it }
+
         val projectDir = RewindJson.asString(obj["projectDir"])
         val outputDirs = RewindJson.asStringList(obj["outputDirs"])
         if (resetOutputs && outputDirs.isNotEmpty()) {
@@ -650,6 +660,76 @@ object RewindGradleTaskWorker {
             KIND_CUSTOM_TASK_ACTION -> replayCustomTaskAction(obj, ::elapsedMs)
             else -> throw AssertionError("Unreachable bundleKind: $bundleKind")
         }
+    }
+
+    private fun validateRequiredBundleFields(
+        bundleKind: String,
+        obj: Map<String, Any?>,
+        elapsedMs: () -> Long
+    ): ReplayResult? = when (bundleKind) {
+        KIND_JAVA_COMPILE -> {
+            val (sourceFiles, _) = resolveJavaCompileSourcesAndArgs(obj)
+            if (sourceFiles.isEmpty()) {
+                ReplayResult(
+                    ok = false,
+                    status = "error",
+                    exitCode = 2,
+                    durationMs = elapsedMs(),
+                    failureClass = "IllegalArgumentException",
+                    failureMessage = "No Java source files specified in bundle"
+                )
+            } else {
+                null
+            }
+        }
+
+        KIND_JAVA_EXEC -> {
+            val mainClassName = RewindJson.asString(obj["mainClass"])?.trim()?.takeIf { it.isNotEmpty() }
+            if (mainClassName == null) {
+                ReplayResult(
+                    ok = false,
+                    status = "error",
+                    exitCode = 2,
+                    durationMs = elapsedMs(),
+                    failureClass = "IllegalArgumentException",
+                    failureMessage = "Missing mainClass in java_exec bundle"
+                )
+            } else {
+                null
+            }
+        }
+
+        KIND_CUSTOM_TASK_ACTION -> {
+            val actionClassName = RewindJson.asString(obj["actionClass"])?.trim()?.takeIf { it.isNotEmpty() }
+            if (actionClassName == null) {
+                ReplayResult(
+                    ok = false,
+                    status = "error",
+                    exitCode = 2,
+                    durationMs = elapsedMs(),
+                    failureClass = "IllegalArgumentException",
+                    failureMessage = "Missing actionClass in custom_task_action bundle"
+                )
+            } else if (obj.containsKey("actionMethod") && obj["actionMethod"] != null) {
+                val explicitMethod = RewindJson.asString(obj["actionMethod"])?.trim()?.takeIf { it.isNotEmpty() }
+                if (explicitMethod == null) {
+                    ReplayResult(
+                        ok = false,
+                        status = "error",
+                        exitCode = 2,
+                        durationMs = elapsedMs(),
+                        failureClass = "IllegalArgumentException",
+                        failureMessage = "Invalid blank actionMethod in custom_task_action bundle"
+                    )
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        }
+
+        else -> null
     }
 
     fun serve(reader: BufferedReader, writer: PrintWriter) {
@@ -687,7 +767,7 @@ object RewindGradleTaskWorker {
                         } else {
                             null
                         }
-                        val fork = RewindJson.asBoolean(req["fork"], false)
+                        val fork = RewindJson.asBoolean(req["fork"], true)
                         replayBundle(
                             bundleFile = File(bundlePath),
                             resetOutputs = resetOutputs,
@@ -748,31 +828,9 @@ object RewindGradleTaskWorker {
             File(destinationDir).mkdirs()
         }
         val classpath = RewindJson.asStringList(obj["classpath"])
-        var sourceFiles = RewindJson.asStringList(obj["sourceFiles"])
-        var compilerArgs = RewindJson.asStringList(obj["compilerArgs"])
+        val (sourceFiles, compilerArgs) = resolveJavaCompileSourcesAndArgs(obj)
         val encoding = RewindJson.asString(obj["encoding"])?.trim()?.takeIf { it.isNotEmpty() }
         val release = obj["release"]?.let { RewindJson.asInt(it, -1) }?.takeIf { it > 0 }
-        val argfilePath = RewindJson.asString(obj["argfilePath"])?.takeIf { it.isNotEmpty() }
-
-        if (sourceFiles.isEmpty() && argfilePath != null) {
-            val argfile = File(argfilePath)
-            if (argfile.isFile) {
-                val tokens = parseArgfileTokens(argfile)
-                val parsedSources = mutableListOf<String>()
-                val parsedOpts = mutableListOf<String>()
-                for (tok in tokens) {
-                    if (!tok.startsWith("-") && tok.endsWith(".java")) {
-                        parsedSources.add(tok)
-                    } else {
-                        parsedOpts.add(tok)
-                    }
-                }
-                sourceFiles = parsedSources
-                if (compilerArgs.isEmpty()) {
-                    compilerArgs = parsedOpts
-                }
-            }
-        }
 
         if (sourceFiles.isEmpty()) {
             return ReplayResult(
@@ -879,8 +937,16 @@ object RewindGradleTaskWorker {
             if (overrideEnv != null) putAll(overrideEnv)
         }
         val sysProps = RewindJson.asStringMap(obj["systemProperties"])
+        val hasCustomWorkingDir = workingDirPath != null &&
+            normalizePath(File(workingDirPath)) != normalizePath(File(".")) &&
+            (projectDir.isNullOrBlank() || normalizePath(File(workingDirPath)) != normalizePath(File(projectDir)))
+        val useFork = fork ||
+            envMap.isNotEmpty() ||
+            executable != null ||
+            jvmArgs.isNotEmpty() ||
+            hasCustomWorkingDir
 
-        if (fork) {
+        if (useFork) {
             return try {
                 val cmd = ArrayList<String>()
                 cmd.add(executable ?: currentJavaBin())
@@ -907,19 +973,25 @@ object RewindGradleTaskWorker {
                     pb.environment().putAll(envMap)
                 }
                 pb.redirectErrorStream(true)
+                val nullDevice = nullInputDevice()
+                if (nullDevice != null) {
+                    pb.redirectInput(ProcessBuilder.Redirect.from(nullDevice))
+                }
                 val proc = pb.start()
+                runCatching { proc.outputStream.close() }
                 val output = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
                 val exit = proc.waitFor()
                 if (exit == 0) {
                     ReplayResult(ok = true, status = "pass", exitCode = 0, durationMs = elapsedMs())
                 } else {
+                    val (failureClass, failureMessage) = parseForkedFailure(output, exit)
                     ReplayResult(
                         ok = false,
                         status = "fail",
                         exitCode = exit,
                         durationMs = elapsedMs(),
-                        failureClass = "ProcessExitException",
-                        failureMessage = output.trim().take(2000).ifBlank { "Process exited with code $exit" }
+                        failureClass = failureClass,
+                        failureMessage = failureMessage
                     )
                 }
             } catch (t: Throwable) {
@@ -995,7 +1067,19 @@ object RewindGradleTaskWorker {
                 failureClass = "IllegalArgumentException",
                 failureMessage = "Missing actionClass in custom_task_action bundle"
             )
-        val actionMethodName = RewindJson.asString(obj["actionMethod"])?.trim()?.takeIf { it.isNotEmpty() }
+        val actionMethodName = if (obj.containsKey("actionMethod") && obj["actionMethod"] != null) {
+            RewindJson.asString(obj["actionMethod"])?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return ReplayResult(
+                    ok = false,
+                    status = "error",
+                    exitCode = 2,
+                    durationMs = elapsedMs(),
+                    failureClass = "IllegalArgumentException",
+                    failureMessage = "Invalid blank actionMethod in custom_task_action bundle"
+                )
+        } else {
+            null
+        }
         val actionClasspath = RewindJson.asStringList(obj["actionClasspath"])
         val inputProperties = RewindJson.asStringMap(obj["inputProperties"])
 
@@ -1019,7 +1103,11 @@ object RewindGradleTaskWorker {
                         exitCode = 2,
                         durationMs = elapsedMs(),
                         failureClass = "NoSuchMethodException",
-                        failureMessage = "No matching 0-arg @TaskAction / action method on $actionClassName"
+                        failureMessage = if (actionMethodName != null) {
+                            "Specified actionMethod '$actionMethodName()' (0-arg) not found on $actionClassName"
+                        } else {
+                            "No matching 0-arg @TaskAction / action method on $actionClassName"
+                        }
                     )
                 method.isAccessible = true
                 if (Modifier.isStatic(method.modifiers)) {
@@ -1068,27 +1156,77 @@ object RewindGradleTaskWorker {
     }
 
     private inline fun <T> withRedirectedStdio(block: () -> T): T {
+        val savedIn = System.`in`
         val savedOut = System.out
         val savedErr = System.err
+        val emptyIn = ByteArrayInputStream(ByteArray(0))
         val outBuf = ByteArrayOutputStream()
         val errBuf = ByteArrayOutputStream()
         val redirectOut = PrintStream(outBuf, true, StandardCharsets.UTF_8.name())
         val redirectErr = PrintStream(errBuf, true, StandardCharsets.UTF_8.name())
         return try {
+            System.setIn(emptyIn)
             System.setOut(redirectOut)
             System.setErr(redirectErr)
             block()
         } finally {
+            System.setIn(savedIn)
             System.setOut(savedOut)
             System.setErr(savedErr)
+            runCatching { emptyIn.close() }
             runCatching { redirectOut.close() }
             runCatching { redirectErr.close() }
         }
     }
 
+    private fun resolveJavaCompileSourcesAndArgs(obj: Map<String, Any?>): Pair<List<String>, List<String>> {
+        var sourceFiles = RewindJson.asStringList(obj["sourceFiles"])
+        var compilerArgs = RewindJson.asStringList(obj["compilerArgs"])
+        val argfilePath = RewindJson.asString(obj["argfilePath"])?.takeIf { it.isNotEmpty() }
+        if (sourceFiles.isEmpty() && argfilePath != null) {
+            val argfile = File(argfilePath)
+            if (argfile.isFile) {
+                val tokens = parseArgfileTokens(argfile)
+                val parsedSources = mutableListOf<String>()
+                val parsedOpts = mutableListOf<String>()
+                for (tok in tokens) {
+                    if (!tok.startsWith("-") && tok.endsWith(".java")) {
+                        parsedSources.add(tok)
+                    } else {
+                        parsedOpts.add(tok)
+                    }
+                }
+                sourceFiles = parsedSources
+                if (compilerArgs.isEmpty()) {
+                    compilerArgs = parsedOpts
+                }
+            }
+        }
+        return sourceFiles to compilerArgs
+    }
+
+    private fun parseForkedFailure(output: String, exitCode: Int): Pair<String, String> {
+        val trimmed = output.trim().take(2000)
+        for (line in output.lineSequence()) {
+            val match = UNCAUGHT_JVM_EXCEPTION_REGEX.matchEntire(line.trimEnd())
+            if (match != null) {
+                val exClass = match.groupValues[1]
+                val exMsg = match.groupValues[2].trim()
+                return exClass to exMsg.ifBlank { trimmed.ifBlank { exClass } }
+            }
+        }
+        return "ProcessExitException" to trimmed.ifBlank { "Process exited with code $exitCode" }
+    }
+
+    private fun nullInputDevice(): File? {
+        val isWin = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT).contains("win")
+        val f = File(if (isWin) "NUL" else "/dev/null")
+        return f.takeIf { it.exists() }
+    }
+
     private fun resolveCustomActionMethod(cls: Class<*>, requestedName: String?): Method? {
         if (requestedName != null) {
-            findZeroArgMethod(cls, requestedName)?.let { return it }
+            return findZeroArgMethod(cls, requestedName)
         }
         var cur: Class<*>? = cls
         while (cur != null && cur != Any::class.java) {
@@ -1106,6 +1244,10 @@ object RewindGradleTaskWorker {
     private fun findZeroArgMethod(cls: Class<*>, name: String): Method? {
         var cur: Class<*>? = cls
         while (cur != null && cur != Any::class.java) {
+            val direct = cur.declaredMethods.firstOrNull {
+                it.name == name && it.parameterCount == 0 && !it.isBridge && !it.isSynthetic
+            }
+            if (direct != null) return direct
             cur.declaredMethods.firstOrNull { it.name == name && it.parameterCount == 0 }?.let { return it }
             cur = cur.superclass
         }

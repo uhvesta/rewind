@@ -168,7 +168,14 @@ final class ElementHb {
         if (target == null) {
             return false;
         }
-        for (Iterator<E> it = items.iterator(); it.hasNext(); ) {
+        return removeFirstIdentity(items.iterator(), target);
+    }
+
+    static <E> boolean removeFirstIdentity(Iterator<E> it, Object target) {
+        if (target == null) {
+            return false;
+        }
+        while (it.hasNext()) {
             if (target == it.next()) {
                 it.remove();
                 return true;

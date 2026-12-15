@@ -3823,7 +3823,17 @@ pub fn configure_trace_command_env(
     }
     match trace_file {
         Some(file) => {
-            cmd.env("REWIND_TRACE_FILE", file);
+            let effective_file = if !file.as_os_str().is_empty()
+                && (file.is_relative()
+                    || file
+                        .components()
+                        .any(|c| matches!(c, Component::ParentDir | Component::CurDir)))
+            {
+                resolve_existing_or_lexical_path(file)
+            } else {
+                file.to_path_buf()
+            };
+            cmd.env("REWIND_TRACE_FILE", effective_file);
         }
         None => {
             cmd.env_remove("REWIND_TRACE_FILE");
@@ -8381,5 +8391,81 @@ mod tests {
             "{}",
             report.summary
         );
+    }
+
+    #[test]
+    fn x_gbn_06_configure_trace_command_env_absolutizes_relative_trace_file() {
+        let lib_path = Path::new("/opt/librewind_trace.so");
+        let other_dir = tempfile::tempdir().unwrap();
+
+        let rel_trace = Path::new("rel-traces/sub/trace.rwtr");
+        let mut rel_cmd = Command::new("echo");
+        rel_cmd.current_dir(other_dir.path());
+        configure_trace_command_env(&mut rel_cmd, lib_path, Some(rel_trace), None);
+        let rel_env = rel_cmd
+            .get_envs()
+            .find_map(|(k, v)| {
+                (k == "REWIND_TRACE_FILE")
+                    .then(|| v.and_then(|val| val.to_str().map(str::to_string)))
+                    .flatten()
+            })
+            .expect("REWIND_TRACE_FILE should be set");
+        let rel_env_path = Path::new(&rel_env);
+        assert!(
+            rel_env_path.is_absolute(),
+            "Expected absolute REWIND_TRACE_FILE, got '{rel_env}'"
+        );
+        assert_eq!(rel_env_path, resolve_existing_or_lexical_path(rel_trace));
+
+        let dotdot_rel = Path::new("./rel-traces/../traces/trace.rwtr");
+        let mut dotdot_cmd = Command::new("echo");
+        configure_trace_command_env(&mut dotdot_cmd, lib_path, Some(dotdot_rel), None);
+        let dotdot_env = dotdot_cmd
+            .get_envs()
+            .find_map(|(k, v)| {
+                (k == "REWIND_TRACE_FILE")
+                    .then(|| v.and_then(|val| val.to_str().map(str::to_string)))
+                    .flatten()
+            })
+            .expect("REWIND_TRACE_FILE should be set");
+        let dotdot_path = Path::new(&dotdot_env);
+        assert!(dotdot_path.is_absolute(), "got '{dotdot_env}'");
+        assert!(
+            !dotdot_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir)),
+            "Expected normalized REWIND_TRACE_FILE without '.' or '..', got '{dotdot_env}'"
+        );
+        assert_eq!(dotdot_path, resolve_existing_or_lexical_path(dotdot_rel));
+
+        let abs_dotdot = Path::new("/tmp/rewind_a/../rewind_b/trace.rwtr");
+        let mut abs_cmd = Command::new("echo");
+        configure_trace_command_env(&mut abs_cmd, lib_path, Some(abs_dotdot), None);
+        let abs_env = abs_cmd
+            .get_envs()
+            .find_map(|(k, v)| {
+                (k == "REWIND_TRACE_FILE")
+                    .then(|| v.and_then(|val| val.to_str().map(str::to_string)))
+                    .flatten()
+            })
+            .expect("REWIND_TRACE_FILE should be set");
+        assert!(
+            !Path::new(&abs_env)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir)),
+            "Expected normalized absolute path, got '{abs_env}'"
+        );
+
+        let mut empty_cmd = Command::new("echo");
+        configure_trace_command_env(&mut empty_cmd, lib_path, Some(Path::new("")), None);
+        let empty_env = empty_cmd
+            .get_envs()
+            .find_map(|(k, v)| {
+                (k == "REWIND_TRACE_FILE")
+                    .then(|| v.and_then(|val| val.to_str().map(str::to_string)))
+                    .flatten()
+            })
+            .expect("REWIND_TRACE_FILE should be set");
+        assert_eq!(empty_env, "");
     }
 }

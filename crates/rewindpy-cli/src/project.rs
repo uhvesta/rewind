@@ -225,6 +225,25 @@ fn has_task_runner_workspace_marker(dir: &Path) -> bool {
     dir.join("tox.ini").is_file() || dir.join("noxfile.py").is_file()
 }
 
+fn is_pytest_config_root(dir: &Path) -> bool {
+    dir.join("pytest.ini").is_file()
+        || dir.join(".pytest.ini").is_file()
+        || dir.join("pytest.toml").is_file()
+        || dir.join(".pytest.toml").is_file()
+        || dir.join("tox.ini").is_file()
+}
+
+fn walk_up_for_pytest_config_root(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        if is_pytest_config_root(dir) {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 fn walk_up_for_package_root(start: &Path) -> Option<PathBuf> {
     let mut cur = Some(start);
     while let Some(dir) = cur {
@@ -274,6 +293,8 @@ pub fn resolve_monorepo_roots(start_dir: &Path, target_hint: Option<&str>) -> (P
     let search_start = resolve_search_start(start_dir, target_hint);
     let package_root = walk_up_for_package_root(&search_start)
         .or_else(|| walk_up_for_package_root(start_dir))
+        .or_else(|| walk_up_for_pytest_config_root(&search_start))
+        .or_else(|| walk_up_for_pytest_config_root(start_dir))
         .unwrap_or_else(|| start_dir.to_path_buf());
 
     let mut task_runner_root: Option<PathBuf> = None;
@@ -383,18 +404,34 @@ pub fn infer_venv_dir_from_python(python_exe: &Path) -> Option<PathBuf> {
     None
 }
 
-fn lexical_normalize_abs(abs: PathBuf) -> PathBuf {
+fn lexical_normalize_path(path: PathBuf) -> PathBuf {
+    use std::path::Component;
     let mut out = PathBuf::new();
-    for comp in abs.components() {
+    let mut has_root = false;
+    for comp in path.components() {
         match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
             }
-            other => out.push(other),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !has_root {
+                    out.push("..");
+                }
+            }
+            Component::Normal(s) => out.push(s),
         }
     }
-    out
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
 }
 
 fn lexical_absolutize(path: &Path) -> Result<PathBuf> {
@@ -402,7 +439,7 @@ fn lexical_absolutize(path: &Path) -> Result<PathBuf> {
         return Ok(path.to_path_buf());
     }
     let cwd = env::current_dir().context("failed to determine current working directory")?;
-    Ok(lexical_normalize_abs(cwd.join(path)))
+    Ok(lexical_normalize_path(cwd.join(path)))
 }
 
 /// Resolve CWD-relative Python target path tokens to absolute paths when the caller invoked
@@ -454,7 +491,7 @@ pub fn resolve_target_tokens_for_project(
         if p.is_relative() && !project_root.join(p).exists() {
             let from_cwd = cwd.join(p);
             if from_cwd.exists() {
-                let abs = lexical_normalize_abs(from_cwd);
+                let abs = lexical_normalize_path(from_cwd);
                 let mut rebuilt = abs.to_string_lossy().into_owned();
                 for suffix in &parts[1..] {
                     rebuilt.push_str("::");
@@ -1220,6 +1257,164 @@ fn expand_workspace_members(
         .collect()
 }
 
+fn extract_toml_pythonpath_entries(val: Option<&toml::Value>) -> Vec<String> {
+    match val {
+        Some(toml::Value::String(s)) => split_cli_tokens(s),
+        Some(toml::Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                toml::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn strip_ini_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut prev_ws = true;
+    let mut chars = line.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == '\\' && q == '"' {
+                    chars.next();
+                } else if ch == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                } else if prev_ws && (ch == '#' || ch == ';') {
+                    return &line[..idx];
+                }
+            }
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    line
+}
+
+fn parse_ini_section_pythonpath(text: &str, target_section: &str) -> Vec<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut in_section = false;
+    let mut collecting = false;
+    let mut raw_value = String::new();
+
+    for raw_line in text.lines() {
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.is_empty()
+            || trimmed_start.starts_with('#')
+            || trimmed_start.starts_with(';')
+        {
+            continue;
+        }
+        if raw_line.starts_with([' ', '\t']) {
+            if in_section && collecting {
+                let cleaned = strip_ini_comment(trimmed_start).trim();
+                if !cleaned.is_empty() {
+                    if !raw_value.is_empty() {
+                        raw_value.push(' ');
+                    }
+                    raw_value.push_str(cleaned);
+                }
+            }
+            continue;
+        }
+        collecting = false;
+        if let Some(after_open) = trimmed_start.strip_prefix('[') {
+            in_section = after_open
+                .find(']')
+                .is_some_and(|close_idx| after_open[..close_idx].trim() == target_section);
+            continue;
+        }
+        if in_section {
+            if let Some(sep_idx) = raw_line.find(['=', ':']) {
+                let key = raw_line[..sep_idx].trim();
+                if key == "pythonpath" {
+                    collecting = true;
+                    raw_value.clear();
+                    let val = strip_ini_comment(&raw_line[sep_idx + 1..]).trim();
+                    if !val.is_empty() {
+                        raw_value.push_str(val);
+                    }
+                }
+            }
+        }
+    }
+
+    if raw_value.is_empty() {
+        Vec::new()
+    } else {
+        split_cli_tokens(&raw_value)
+    }
+}
+
+fn collect_pytest_pythonpath_roots(root: &Path, workspace_roots: &mut Vec<PathBuf>) {
+    let mut raw_entries: Vec<String> = Vec::new();
+
+    let pyproject = root.join("pyproject.toml");
+    if pyproject.is_file() {
+        if let Ok(text) = fs::read_to_string(&pyproject) {
+            if let Ok(doc) = toml::from_str::<toml::Value>(&text) {
+                if let Some(pytest_tbl) = doc.get("tool").and_then(|t| t.get("pytest")) {
+                    raw_entries.extend(extract_toml_pythonpath_entries(
+                        pytest_tbl.get("ini_options").and_then(|o| o.get("pythonpath")),
+                    ));
+                    raw_entries.extend(extract_toml_pythonpath_entries(
+                        pytest_tbl.get("pythonpath"),
+                    ));
+                }
+            }
+        }
+    }
+
+    for toml_name in ["pytest.toml", ".pytest.toml"] {
+        let path = root.join(toml_name);
+        if path.is_file() {
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(doc) = toml::from_str::<toml::Value>(&text) {
+                    raw_entries.extend(extract_toml_pythonpath_entries(
+                        doc.get("pytest").and_then(|p| p.get("pythonpath")),
+                    ));
+                }
+            }
+        }
+    }
+
+    for (ini_name, section) in [
+        ("pytest.ini", "pytest"),
+        (".pytest.ini", "pytest"),
+        ("tox.ini", "pytest"),
+        ("setup.cfg", "tool:pytest"),
+    ] {
+        let path = root.join(ini_name);
+        if path.is_file() {
+            if let Ok(text) = fs::read_to_string(&path) {
+                raw_entries.extend(parse_ini_section_pythonpath(&text, section));
+            }
+        }
+    }
+
+    for raw in raw_entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        let cand = lexical_normalize_path(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        });
+        if cand.is_dir() {
+            push_unique(workspace_roots, cand);
+        }
+    }
+}
+
 /// Derive `PYTHONPATH` entries for single-package, `src/`, PEP 420 namespace, and uv/setuptools monorepo layouts.
 pub fn derive_pythonpath_entries(package_root: &Path, workspace_root: &Path) -> Vec<PathBuf> {
     derive_pythonpath_and_workspace_roots(package_root, workspace_root).0
@@ -1254,6 +1449,8 @@ fn derive_pythonpath_and_workspace_roots(
     }
 
     for root in pyproject_roots {
+        collect_pytest_pythonpath_roots(root, &mut workspace_roots);
+
         let pyproject = root.join("pyproject.toml");
         if !pyproject.is_file() {
             continue;
@@ -2228,5 +2425,123 @@ where = ["extra_src"]
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn x_rust_05_derives_pytest_pythonpath_workspace_roots_from_pyproject_and_ini_configs() {
+        let base = make_temp_dir("x-rust-05-pytest-pythonpath");
+        let ext_pyproject_arr = base.join("ext_pyproject_arr");
+        let ext_pyproject_str = base.join("ext_pyproject_str");
+        let ext_pytest9 = base.join("ext_pytest9");
+        let ext_toml = base.join("ext_pytest_toml");
+        let ext_dot_toml = base.join("ext_dot_pytest_toml");
+        let ext_ini_1 = base.join("ext_ini_1");
+        let ext_ini_spaced = base.join("ext ini spaced");
+        let ext_dot_ini = base.join("ext_dot_ini");
+        let ext_tox = base.join("ext_tox");
+        let ext_setup = base.join("ext_setup");
+        let ext_ignored = base.join("ext_ignored");
+        let pkg = base.join("pkg");
+        for d in [
+            &ext_pyproject_arr,
+            &ext_pyproject_str,
+            &ext_pytest9,
+            &ext_toml,
+            &ext_dot_toml,
+            &ext_ini_1,
+            &ext_ini_spaced,
+            &ext_dot_ini,
+            &ext_tox,
+            &ext_setup,
+            &ext_ignored,
+            &pkg,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let pkg_tox_extra = pkg.join(".tox/extra");
+        fs::create_dir_all(&pkg_tox_extra).unwrap();
+
+        fs::write(
+            pkg.join("pyproject.toml"),
+            r#"
+[project]
+name = "demo"
+
+[tool.pytest.ini_options]
+pythonpath = ["../ext_pyproject_arr", ".tox/extra", "../missing_opt_dir"]
+
+[tool.pytest]
+pythonpath = "../ext_pytest9 ../ext_pyproject_str"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("pytest.toml"),
+            "[pytest]\npythonpath = [\"../ext_pytest_toml\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join(".pytest.toml"),
+            "[pytest]\npythonpath = \"../ext_dot_pytest_toml\"\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("pytest.ini"),
+            r#"
+[pytest]
+pythonpath =
+    ../ext_ini_1  # inline comment
+    "../ext ini spaced"
+[other]
+pythonpath = ../ext_ignored
+"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg.join(".pytest.ini"),
+            "[pytest]\npythonpath = ../ext_dot_ini\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("tox.ini"),
+            "[pytest]\npythonpath = ../ext_tox\n[testenv]\npythonpath = ../ext_ignored\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("setup.cfg"),
+            "[metadata]\nname = demo\n[tool:pytest]\npythonpath =\n    ../ext_setup\n",
+        )
+        .unwrap();
+
+        let (_, ws_roots) = derive_pythonpath_and_workspace_roots(&pkg, &pkg);
+        for expected in [
+            &ext_pyproject_arr,
+            &ext_pyproject_str,
+            &ext_pytest9,
+            &ext_toml,
+            &ext_dot_toml,
+            &ext_ini_1,
+            &ext_ini_spaced,
+            &ext_dot_ini,
+            &ext_tox,
+            &ext_setup,
+            &pkg_tox_extra,
+        ] {
+            assert!(
+                ws_roots.contains(expected),
+                "missing expected pytest pythonpath root {} in {ws_roots:?}",
+                expected.display()
+            );
+        }
+        assert!(
+            !ws_roots.contains(&ext_ignored),
+            "non-pytest section pythonpath must be ignored: {ws_roots:?}"
+        );
+        assert!(
+            !ws_roots.contains(&base.join("missing_opt_dir")),
+            "non-existent pythonpath entry must not be added: {ws_roots:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -2,6 +2,7 @@ package dev.rewind.gradle
 
 import dev.rewind.gradle.tracer.RewindTaskIoFileSystemProvider
 import org.gradle.api.tasks.JavaExec
+import org.gradle.api.tasks.TaskAction
 import org.gradle.process.CommandLineArgumentProvider
 import org.gradle.testfixtures.ProjectBuilder
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -9,22 +10,27 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertTimeoutPreemptively
 import org.junit.jupiter.api.io.TempDir
 import java.io.BufferedReader
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStreamWriter
 import java.io.PrintStream
 import java.io.PrintWriter
 import java.io.StringReader
+import java.io.StringWriter
 import java.nio.charset.StandardCharsets
 import java.nio.file.AccessMode
 import java.nio.file.DirectoryStream
 import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.Paths
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.time.Duration
 import java.util.Locale
 import javax.tools.DiagnosticCollector
 import javax.tools.JavaFileObject
@@ -755,5 +761,651 @@ class RewindTaskIoAndWorkerRedactionTest {
         assertEquals(false, RewindJson.asBoolean(parsed[2]["ok"]))
         assertEquals("noisy-boom", RewindJson.asString(parsed[2]["failureMessage"]))
         assertEquals("shutdown", RewindJson.asString(parsed[3]["status"]))
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Wave X Carbon regression tests (X-GBN-01 through X-GBN-05)
+    // -------------------------------------------------------------------------
+
+    private fun compileJavaSources(
+        classesDir: File,
+        sources: List<File>,
+        extraClasspath: List<String> = emptyList()
+    ) {
+        classesDir.mkdirs()
+        val compiler = ToolProvider.getSystemJavaCompiler()
+        assertNotNull(compiler, "JDK compiler must be available")
+        val diagnostics = DiagnosticCollector<JavaFileObject>()
+        val opts = buildList {
+            add("-d")
+            add(classesDir.absolutePath)
+            if (extraClasspath.isNotEmpty()) {
+                add("-cp")
+                add(extraClasspath.joinToString(File.pathSeparator))
+            }
+        }
+        val ok = compiler!!.getStandardFileManager(diagnostics, Locale.ROOT, StandardCharsets.UTF_8).use { fm ->
+            val units = fm.getJavaFileObjectsFromFiles(sources)
+            compiler.getTask(null, fm, diagnostics, opts, null, units).call() == true
+        }
+        assertTrue(ok) { diagnostics.diagnostics.joinToString("\n") { it.getMessage(Locale.ROOT) } }
+    }
+
+    private fun workerJvmClasspath(): String {
+        val cp = LinkedHashSet<String>()
+        fun addJarAndManifestClassPath(file: File) {
+            val absFile = file.absoluteFile
+            cp.add(absFile.absolutePath)
+            if (absFile.isFile && absFile.name.endsWith(".jar")) {
+                runCatching {
+                    java.util.jar.JarFile(absFile).use { jar ->
+                        val manifestCp = jar.manifest?.mainAttributes?.getValue("Class-Path")
+                        if (!manifestCp.isNullOrBlank()) {
+                            val baseUri = absFile.toURI()
+                            for (rel in manifestCp.split(' ').filter { it.isNotBlank() }) {
+                                runCatching {
+                                    cp.add(File(baseUri.resolve(rel)).absolutePath)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        System.getProperty("java.class.path")
+            ?.split(File.pathSeparatorChar)
+            ?.filter { it.isNotBlank() }
+            ?.forEach { addJarAndManifestClassPath(File(it)) }
+        var loader: ClassLoader? = RewindGradleTaskWorker::class.java.classLoader
+        while (loader != null) {
+            if (loader is java.net.URLClassLoader) {
+                for (url in loader.urLs) {
+                    runCatching { addJarAndManifestClassPath(File(url.toURI())) }
+                }
+            }
+            loader = loader.parent
+        }
+        for (cls in listOf(
+            RewindGradleTaskWorker::class.java,
+            RewindJson::class.java,
+            Unit::class.java,
+            org.gradle.api.Action::class.java
+        )) {
+            runCatching {
+                addJarAndManifestClassPath(File(cls.protectionDomain.codeSource.location.toURI()))
+            }
+        }
+        return cp.joinToString(File.pathSeparator)
+    }
+
+    private fun currentJavaExecutable(): String {
+        val javaHome = System.getProperty("java.home")
+        val isWin = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT).contains("win")
+        val bin = if (isWin) "java.exe" else "java"
+        return File(File(javaHome, "bin"), bin).absolutePath
+    }
+
+    @Test
+    fun `X-GBN-01 validates required bundle fields before resetOutputDirs and guards missing projectDir and CWD`(
+        @TempDir tempDir: File
+    ) {
+        val projectDir = File(tempDir, "proj").apply { mkdirs() }
+        val declaredOut = File(projectDir, "build/out").apply { mkdirs() }
+        val keepOut = File(declaredOut, "keep.txt").apply { writeText("must-survive") }
+
+        // 1. Bundle-specific required fields fail BEFORE resetOutputDirs()
+        val missingMainBundle = File(tempDir, "missing-main.json").apply {
+            writeText(
+                RewindJson.write(
+                    mapOf(
+                        "bundleKind" to RewindGradleTaskWorker.KIND_JAVA_EXEC,
+                        "projectDir" to projectDir.absolutePath,
+                        "outputDirs" to listOf(declaredOut.absolutePath)
+                    )
+                ),
+                StandardCharsets.UTF_8
+            )
+        }
+        val missingMainRes = RewindGradleTaskWorker.replayBundle(missingMainBundle)
+        assertFalse(missingMainRes.ok)
+        assertEquals("IllegalArgumentException", missingMainRes.failureClass)
+        assertTrue(keepOut.isFile, "java_exec missing mainClass must fail before resetOutputDirs")
+
+        val missingActionBundle = File(tempDir, "missing-action.json").apply {
+            writeText(
+                RewindJson.write(
+                    mapOf(
+                        "bundleKind" to RewindGradleTaskWorker.KIND_CUSTOM_TASK_ACTION,
+                        "projectDir" to projectDir.absolutePath,
+                        "outputDirs" to listOf(declaredOut.absolutePath)
+                    )
+                ),
+                StandardCharsets.UTF_8
+            )
+        }
+        val missingActionRes = RewindGradleTaskWorker.replayBundle(missingActionBundle)
+        assertFalse(missingActionRes.ok)
+        assertEquals("IllegalArgumentException", missingActionRes.failureClass)
+        assertTrue(keepOut.isFile, "custom_task_action missing actionClass must fail before resetOutputDirs")
+
+        val missingSourcesBundle = File(tempDir, "missing-sources.json").apply {
+            writeText(
+                RewindJson.write(
+                    mapOf(
+                        "bundleKind" to RewindGradleTaskWorker.KIND_JAVA_COMPILE,
+                        "projectDir" to projectDir.absolutePath,
+                        "outputDirs" to listOf(declaredOut.absolutePath),
+                        "sourceFiles" to emptyList<String>()
+                    )
+                ),
+                StandardCharsets.UTF_8
+            )
+        }
+        val missingSourcesRes = RewindGradleTaskWorker.replayBundle(missingSourcesBundle)
+        assertFalse(missingSourcesRes.ok)
+        assertEquals("IllegalArgumentException", missingSourcesRes.failureClass)
+        assertTrue(keepOut.isFile, "java_compile missing sourceFiles must fail before resetOutputDirs")
+
+        // 2. resetOutputDirs refuses missing/blank projectDir
+        for (badProjDir in listOf<String?>(null, "", "   ")) {
+            RewindGradleTaskWorker.resetOutputDirs(
+                listOf(declaredOut.absolutePath, "."),
+                badProjDir
+            )
+            assertTrue(keepOut.isFile, "resetOutputDirs must refuse deletion when projectDir='$badProjDir'")
+        }
+
+        // 3. resetOutputDirs refuses worker's CWD (in-process check + isolated subprocess CWD check)
+        val workerCwd = Paths.get("").toAbsolutePath().normalize()
+        val beforeCount = Files.list(workerCwd).use { it.count() }
+        RewindGradleTaskWorker.resetOutputDirs(
+            listOf(workerCwd.toString()),
+            projectDir.absolutePath
+        )
+        val afterCount = Files.list(workerCwd).use { it.count() }
+        assertEquals(beforeCount, afterCount, "Worker CWD must never be deleted")
+
+        val fakeCwd = File(tempDir, "worker-cwd").apply { mkdirs() }
+        val cwdSentinel = File(fakeCwd, "worker-sentinel.txt").apply { writeText("do-not-delete-cwd") }
+        val classesDir = File(tempDir, "classes")
+        val okSrc = File(tempDir, "src/demo/OkMain.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package demo;
+                public class OkMain {
+                    public static void main(String[] args) {}
+                }
+                """.trimIndent()
+            )
+        }
+        compileJavaSources(classesDir, listOf(okSrc))
+
+        val nullProjBundle = File(tempDir, "null-proj-dot-out.json").apply {
+            writeText(
+                RewindJson.write(
+                    mapOf(
+                        "bundleKind" to RewindGradleTaskWorker.KIND_JAVA_EXEC,
+                        "projectDir" to null,
+                        "mainClass" to "demo.OkMain",
+                        "classpath" to listOf(classesDir.absolutePath),
+                        "outputDirs" to listOf(".", fakeCwd.absolutePath)
+                    )
+                ),
+                StandardCharsets.UTF_8
+            )
+        }
+        val cwdTargetBundle = File(tempDir, "cwd-target-out.json").apply {
+            writeText(
+                RewindJson.write(
+                    mapOf(
+                        "bundleKind" to RewindGradleTaskWorker.KIND_JAVA_EXEC,
+                        "projectDir" to projectDir.absolutePath,
+                        "mainClass" to "demo.OkMain",
+                        "classpath" to listOf(classesDir.absolutePath),
+                        "outputDirs" to listOf(fakeCwd.absolutePath)
+                    )
+                ),
+                StandardCharsets.UTF_8
+            )
+        }
+        for (bundle in listOf(nullProjBundle, cwdTargetBundle)) {
+            val pb = ProcessBuilder(
+                currentJavaExecutable(),
+                "-cp",
+                workerJvmClasspath(),
+                RewindGradleTaskWorker::class.java.name,
+                "--once",
+                bundle.absolutePath
+            )
+            pb.directory(fakeCwd)
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            val out = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            val exit = proc.waitFor()
+            assertEquals(0, exit, "Worker --once failed for ${bundle.name}: $out")
+            assertTrue(cwdSentinel.isFile, "Worker CWD sentinel deleted by ${bundle.name}!")
+        }
+    }
+
+    @Test
+    fun `X-GBN-02 JavaExec forks and honors environment overrideEnv workingDir executable and jvmArgs`(
+        @TempDir tempDir: File
+    ) {
+        val projectDir = File(tempDir, "proj").apply { mkdirs() }
+        val customWd = File(tempDir, "custom-wd").apply { mkdirs() }
+        File(customWd, "wd-marker.txt").writeText("here")
+
+        val srcFile = File(projectDir, "src/demo/EnvProbeMain.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package demo;
+
+                import java.io.File;
+                import java.nio.charset.StandardCharsets;
+                import java.nio.file.Files;
+
+                public class EnvProbeMain {
+                    public static void main(String[] args) throws Exception {
+                        String bundleEnv = System.getenv("BUNDLE_ENV");
+                        String overrideEnv = System.getenv("OVERRIDE_ENV");
+                        boolean wdOk = new File("wd-marker.txt").isFile();
+                        String jvmProp = System.getProperty("custom.jvm.prop");
+                        String outPath = args[0];
+                        String summary = bundleEnv + "|" + overrideEnv + "|" + wdOk + "|" + jvmProp;
+                        Files.write(new File(outPath).toPath(), summary.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        val classesDir = File(projectDir, "classes")
+        compileJavaSources(classesDir, listOf(srcFile))
+
+        val reportFile = File(tempDir, "env-probe-report.txt")
+        val fullBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(tempDir, "bundles/env-full.json"),
+            taskPath = ":runEnvProbe",
+            projectDir = projectDir,
+            workingDir = customWd,
+            mainClass = "demo.EnvProbeMain",
+            args = listOf(reportFile.absolutePath),
+            classpath = listOf(classesDir.absolutePath),
+            environment = mapOf("BUNDLE_ENV" to "from-bundle", "OVERRIDE_ENV" to "stale-env"),
+            jvmArgs = listOf("-Dcustom.jvm.prop=from-jvm-arg")
+        )
+
+        // Default call (fork omitted -> defaults to true)
+        val defaultRes = RewindGradleTaskWorker.replayBundle(
+            bundleFile = fullBundle,
+            overrideEnv = mapOf("OVERRIDE_ENV" to "from-override")
+        )
+        assertTrue(defaultRes.ok, "Expected pass: $defaultRes")
+        assertEquals("from-bundle|from-override|true|from-jvm-arg", reportFile.readText(StandardCharsets.UTF_8))
+
+        // Even when fork=false is explicitly requested, custom env/workingDir/jvmArgs force fork=true
+        reportFile.delete()
+        val forcedForkRes = RewindGradleTaskWorker.replayBundle(
+            bundleFile = fullBundle,
+            overrideEnv = mapOf("OVERRIDE_ENV" to "from-override-2"),
+            fork = false
+        )
+        assertTrue(forcedForkRes.ok, "Expected auto-fork pass: $forcedForkRes")
+        assertEquals("from-bundle|from-override-2|true|from-jvm-arg", reportFile.readText(StandardCharsets.UTF_8))
+
+        // Individual triggers with serve(..., "fork": false)
+        val wdOnlyBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(tempDir, "bundles/wd-only.json"),
+            taskPath = ":runWdOnly",
+            projectDir = projectDir,
+            workingDir = customWd,
+            mainClass = "demo.EnvProbeMain",
+            args = listOf(reportFile.absolutePath),
+            classpath = listOf(classesDir.absolutePath)
+        )
+        val execBundleFile = File(tempDir, "bundles/exe-only.json").apply {
+            writeText(
+                RewindJson.write(
+                    mapOf(
+                        "schemaVersion" to RewindGradleTaskWorker.BUNDLE_SCHEMA_VERSION,
+                        "bundleKind" to RewindGradleTaskWorker.KIND_JAVA_EXEC,
+                        "taskPath" to ":runExeOnly",
+                        "projectDir" to projectDir.absolutePath,
+                        "workingDir" to projectDir.absolutePath,
+                        "outputDirs" to emptyList<String>(),
+                        "mainClass" to "demo.EnvProbeMain",
+                        "args" to listOf(reportFile.absolutePath),
+                        "jvmArgs" to emptyList<String>(),
+                        "classpath" to listOf(classesDir.absolutePath),
+                        "executable" to currentJavaExecutable(),
+                        "environment" to emptyMap<String, String>(),
+                        "systemProperties" to emptyMap<String, String>()
+                    )
+                ),
+                StandardCharsets.UTF_8
+            )
+        }
+        val overrideEnvBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(tempDir, "bundles/override-only.json"),
+            taskPath = ":runOverrideOnly",
+            projectDir = projectDir,
+            workingDir = projectDir,
+            mainClass = "demo.EnvProbeMain",
+            args = listOf(reportFile.absolutePath),
+            classpath = listOf(classesDir.absolutePath)
+        )
+
+        val ndjson = listOf(
+            """{"bundlePath":${RewindJson.quote(wdOnlyBundle.absolutePath)},"fork":false}""",
+            """{"bundlePath":${RewindJson.quote(execBundleFile.absolutePath)},"fork":false}""",
+            """{"bundlePath":${RewindJson.quote(overrideEnvBundle.absolutePath)},"overrideEnv":{"OVERRIDE_ENV":"serve-override"},"fork":false}""",
+            """{"cmd":"shutdown"}"""
+        ).joinToString("\n", postfix = "\n")
+
+        val outWriter = StringWriter()
+        RewindGradleTaskWorker.serve(BufferedReader(StringReader(ndjson)), PrintWriter(outWriter, true))
+        val responses = outWriter.toString().lines().filter { it.isNotBlank() }.map {
+            RewindJson.asObject(RewindJson.parse(it))
+        }
+        assertEquals(4, responses.size, outWriter.toString())
+        for (i in 0..2) {
+            assertEquals(true, RewindJson.asBoolean(responses[i]["ok"]), "Failed response $i: ${responses[i]}")
+        }
+        assertEquals("null|serve-override|false|null", reportFile.readText(StandardCharsets.UTF_8))
+    }
+
+    @Test
+    fun `X-GBN-03 JavaExec defaults to forked JVM so System_exit cannot kill persistent worker`(
+        @TempDir tempDir: File
+    ) {
+        val projectDir = File(tempDir, "proj").apply { mkdirs() }
+        val srcFile = File(projectDir, "src/demo/ExitMain.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package demo;
+                public class ExitMain {
+                    public static void main(String[] args) {
+                        if (args.length > 0 && "zero".equals(args[0])) {
+                            System.out.println("bye-zero");
+                            System.exit(0);
+                        }
+                        System.err.println("bye-42");
+                        System.exit(42);
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        val classesDir = File(projectDir, "classes")
+        compileJavaSources(classesDir, listOf(srcFile))
+
+        val zeroBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(projectDir, "bundles/exit-zero.json"),
+            taskPath = ":exitZero",
+            projectDir = projectDir,
+            workingDir = projectDir,
+            mainClass = "demo.ExitMain",
+            args = listOf("zero"),
+            classpath = listOf(classesDir.absolutePath)
+        )
+        val nonZeroBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(projectDir, "bundles/exit-nonzero.json"),
+            taskPath = ":exitNonZero",
+            projectDir = projectDir,
+            workingDir = projectDir,
+            mainClass = "demo.ExitMain",
+            args = listOf("nonzero"),
+            classpath = listOf(classesDir.absolutePath)
+        )
+
+        val ndjsonInput = listOf(
+            """{"cmd":"ping"}""",
+            """{"bundlePath":${RewindJson.quote(zeroBundle.absolutePath)}}""",
+            """{"bundlePath":${RewindJson.quote(nonZeroBundle.absolutePath)}}""",
+            """{"cmd":"ping"}""",
+            """{"cmd":"shutdown"}"""
+        ).joinToString("\n", postfix = "\n")
+
+        val outWriter = StringWriter()
+        RewindGradleTaskWorker.serve(
+            BufferedReader(StringReader(ndjsonInput)),
+            PrintWriter(outWriter, true)
+        )
+        val lines = outWriter.toString().lines().filter { it.isNotBlank() }
+        assertEquals(5, lines.size, "Worker must survive System.exit() calls:\n$outWriter")
+        val parsed = lines.map { RewindJson.asObject(RewindJson.parse(it)) }
+        assertEquals("pong", RewindJson.asString(parsed[0]["status"]))
+        assertEquals("pass", RewindJson.asString(parsed[1]["status"]))
+        assertEquals(0, RewindJson.asInt(parsed[1]["exitCode"]))
+        assertEquals("fail", RewindJson.asString(parsed[2]["status"]))
+        assertEquals(42, RewindJson.asInt(parsed[2]["exitCode"]))
+        assertEquals("ProcessExitException", RewindJson.asString(parsed[2]["failureClass"]))
+        assertTrue(RewindJson.asString(parsed[2]["failureMessage"])?.contains("bye-42") == true)
+        assertEquals("pong", RewindJson.asString(parsed[3]["status"]))
+        assertEquals("shutdown", RewindJson.asString(parsed[4]["status"]))
+    }
+
+    @Test
+    fun `X-GBN-04 JavaExec stdin receives immediate EOF in both forked and in-process modes`(
+        @TempDir tempDir: File
+    ) {
+        val projectDir = File(tempDir, "proj").apply { mkdirs() }
+        val srcFile = File(projectDir, "src/demo/StdinProbeMain.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package demo;
+
+                import java.io.File;
+                import java.nio.charset.StandardCharsets;
+                import java.nio.file.Files;
+
+                public class StdinProbeMain {
+                    public static void main(String[] args) throws Exception {
+                        int ch = System.in.read();
+                        if (ch != -1) {
+                            throw new IllegalStateException("Expected EOF (-1), got " + ch);
+                        }
+                        Files.write(new File(args[0]).toPath(), "eof-ok".getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        val classesDir = File(projectDir, "classes")
+        compileJavaSources(classesDir, listOf(srcFile))
+
+        val forkedOut = File(projectDir, "forked-eof.txt")
+        val inProcessOut = File(projectDir, "inproc-eof.txt")
+        val forkedBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(projectDir, "bundles/stdin-fork.json"),
+            taskPath = ":stdinFork",
+            projectDir = projectDir,
+            workingDir = projectDir,
+            mainClass = "demo.StdinProbeMain",
+            args = listOf(forkedOut.absolutePath),
+            classpath = listOf(classesDir.absolutePath)
+        )
+        val inProcessBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(projectDir, "bundles/stdin-inproc.json"),
+            taskPath = ":stdinInproc",
+            projectDir = projectDir,
+            workingDir = projectDir,
+            mainClass = "demo.StdinProbeMain",
+            args = listOf(inProcessOut.absolutePath),
+            classpath = listOf(classesDir.absolutePath)
+        )
+
+        // 1. Forked mode must not block on inherited/open stdin
+        val forkedRes = assertTimeoutPreemptively(Duration.ofSeconds(15)) {
+            RewindGradleTaskWorker.replayBundle(forkedBundle)
+        }
+        assertTrue(forkedRes.ok, "Expected forked stdin EOF pass: $forkedRes")
+        assertEquals("eof-ok", forkedOut.readText(StandardCharsets.UTF_8))
+
+        // 2. In-process mode (fork=false) redirects System.in to empty stream and restores it
+        val sentinelIn = ByteArrayInputStream("DO_NOT_CONSUME".toByteArray(StandardCharsets.UTF_8))
+        val savedIn = System.`in`
+        val ndjson = listOf(
+            """{"bundlePath":${RewindJson.quote(inProcessBundle.absolutePath)},"fork":false}""",
+            """{"cmd":"shutdown"}"""
+        ).joinToString("\n", postfix = "\n")
+        val outWriter = StringWriter()
+        try {
+            System.setIn(sentinelIn)
+            assertTimeoutPreemptively(Duration.ofSeconds(15)) {
+                RewindGradleTaskWorker.serve(
+                    BufferedReader(StringReader(ndjson)),
+                    PrintWriter(outWriter, true)
+                )
+            }
+            assertEquals(sentinelIn, System.`in`, "System.in must be restored after serve()")
+            assertEquals('D'.code, sentinelIn.read(), "In-process replay must not read original System.in")
+        } finally {
+            System.setIn(savedIn)
+        }
+        val lines = outWriter.toString().lines().filter { it.isNotBlank() }
+        assertEquals(2, lines.size, outWriter.toString())
+        val firstResp = RewindJson.asObject(RewindJson.parse(lines[0]))
+        val secondResp = RewindJson.asObject(RewindJson.parse(lines[1]))
+        assertEquals(true, RewindJson.asBoolean(firstResp["ok"]), "In-process stdin probe failed: $firstResp")
+        assertEquals("shutdown", RewindJson.asString(secondResp["status"]))
+        assertEquals("eof-ok", inProcessOut.readText(StandardCharsets.UTF_8))
+    }
+
+    @Test
+    fun `X-GBN-05 custom_task_action fails on unresolved explicit actionMethod without fallback`(
+        @TempDir tempDir: File
+    ) {
+        val projectDir = File(tempDir, "proj").apply { mkdirs() }
+        val markerFile = File(projectDir, "action-marker.txt")
+        val srcFile = File(projectDir, "src/demo/MultiMethodTask.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package demo;
+
+                import org.gradle.api.tasks.TaskAction;
+                import java.io.File;
+                import java.nio.charset.StandardCharsets;
+                import java.nio.file.Files;
+
+                public class MultiMethodTask {
+                    private String markerPath;
+
+                    public void setMarkerPath(String markerPath) {
+                        this.markerPath = markerPath;
+                    }
+
+                    @TaskAction
+                    public void execute() throws Exception {
+                        Files.write(new File(markerPath).toPath(), "EXECUTE".getBytes(StandardCharsets.UTF_8));
+                    }
+
+                    public void run() throws Exception {
+                        Files.write(new File(markerPath).toPath(), "RUN".getBytes(StandardCharsets.UTF_8));
+                    }
+
+                    public void targeted() throws Exception {
+                        Files.write(new File(markerPath).toPath(), "TARGETED".getBytes(StandardCharsets.UTF_8));
+                    }
+
+                    public void withArg(String ignored) throws Exception {
+                        Files.write(new File(markerPath).toPath(), "WITH_ARG".getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        val classesDir = File(projectDir, "classes")
+        val gradleApiCp = File(TaskAction::class.java.protectionDomain.codeSource.location.toURI()).absolutePath
+        compileJavaSources(classesDir, listOf(srcFile), listOf(gradleApiCp))
+
+        // 1. Missing explicit method name must fail instead of calling @TaskAction execute() or run()
+        val missingMethodBundle = RewindGradleTaskWorker.writeCustomActionBundle(
+            bundleFile = File(projectDir, "bundles/missing-method.json"),
+            taskPath = ":missingMethod",
+            projectDir = projectDir,
+            actionClass = "demo.MultiMethodTask",
+            actionMethod = "nonExistentMethod",
+            actionClasspath = listOf(classesDir.absolutePath),
+            inputProperties = mapOf("markerPath" to markerFile.absolutePath)
+        )
+        val missingRes = RewindGradleTaskWorker.replayBundle(missingMethodBundle)
+        assertFalse(missingRes.ok, "Missing explicit actionMethod must fail: $missingRes")
+        assertEquals("error", missingRes.status)
+        assertEquals("NoSuchMethodException", missingRes.failureClass)
+        assertTrue(missingRes.failureMessage?.contains("nonExistentMethod") == true, "${missingRes.failureMessage}")
+        assertFalse(markerFile.exists(), "Fallback method must NOT have been invoked")
+
+        // 2. Non-zero-arg method name must fail instead of falling back
+        val argMethodBundle = RewindGradleTaskWorker.writeCustomActionBundle(
+            bundleFile = File(projectDir, "bundles/arg-method.json"),
+            taskPath = ":argMethod",
+            projectDir = projectDir,
+            actionClass = "demo.MultiMethodTask",
+            actionMethod = "withArg",
+            actionClasspath = listOf(classesDir.absolutePath),
+            inputProperties = mapOf("markerPath" to markerFile.absolutePath)
+        )
+        val argRes = RewindGradleTaskWorker.replayBundle(argMethodBundle)
+        assertFalse(argRes.ok, "Non-0-arg explicit actionMethod must fail: $argRes")
+        assertEquals("NoSuchMethodException", argRes.failureClass)
+        assertFalse(markerFile.exists(), "Fallback method must NOT have been invoked")
+
+        // 3. Explicit blank actionMethod must fail instead of falling back
+        val blankMethodBundle = RewindGradleTaskWorker.writeCustomActionBundle(
+            bundleFile = File(projectDir, "bundles/blank-method.json"),
+            taskPath = ":blankMethod",
+            projectDir = projectDir,
+            actionClass = "demo.MultiMethodTask",
+            actionMethod = "",
+            actionClasspath = listOf(classesDir.absolutePath),
+            inputProperties = mapOf("markerPath" to markerFile.absolutePath)
+        )
+        val blankRes = RewindGradleTaskWorker.replayBundle(blankMethodBundle)
+        assertFalse(blankRes.ok, "Blank explicit actionMethod must fail: $blankRes")
+        assertEquals("IllegalArgumentException", blankRes.failureClass)
+        assertFalse(markerFile.exists(), "Fallback method must NOT have been invoked")
+
+        // 4. Explicit valid actionMethod invokes that exact method
+        val targetedBundle = RewindGradleTaskWorker.writeCustomActionBundle(
+            bundleFile = File(projectDir, "bundles/targeted.json"),
+            taskPath = ":targeted",
+            projectDir = projectDir,
+            actionClass = "demo.MultiMethodTask",
+            actionMethod = "targeted",
+            actionClasspath = listOf(classesDir.absolutePath),
+            inputProperties = mapOf("markerPath" to markerFile.absolutePath)
+        )
+        val targetedRes = RewindGradleTaskWorker.replayBundle(targetedBundle)
+        assertTrue(targetedRes.ok, "Targeted method should pass: $targetedRes")
+        assertEquals("TARGETED", markerFile.readText(StandardCharsets.UTF_8))
+
+        // 5. Omitted (null) actionMethod still discovers @TaskAction execute()
+        markerFile.delete()
+        val omittedMethodBundle = File(projectDir, "bundles/omitted.json").apply {
+            writeText(
+                RewindJson.write(
+                    mapOf(
+                        "schemaVersion" to RewindGradleTaskWorker.BUNDLE_SCHEMA_VERSION,
+                        "bundleKind" to RewindGradleTaskWorker.KIND_CUSTOM_TASK_ACTION,
+                        "taskPath" to ":omitted",
+                        "projectDir" to projectDir.absolutePath,
+                        "outputDirs" to emptyList<String>(),
+                        "actionClass" to "demo.MultiMethodTask",
+                        "actionMethod" to null,
+                        "actionClasspath" to listOf(classesDir.absolutePath),
+                        "inputProperties" to mapOf("markerPath" to markerFile.absolutePath)
+                    )
+                ),
+                StandardCharsets.UTF_8
+            )
+        }
+        val omittedRes = RewindGradleTaskWorker.replayBundle(omittedMethodBundle)
+        assertTrue(omittedRes.ok, "Omitted actionMethod should discover @TaskAction: $omittedRes")
+        assertEquals("EXECUTE", markerFile.readText(StandardCharsets.UTF_8))
     }
 }

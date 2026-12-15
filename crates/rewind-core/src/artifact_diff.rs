@@ -2,8 +2,9 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 use walkdir::WalkDir;
 
 /// Maximum inflated payload size per entry (128 MiB) to guard against malformed/zip-bomb streams.
@@ -1760,7 +1761,8 @@ pub fn find_root_occurrences(path: &Path, root: &str) -> Result<Vec<RootOccurren
     }
     if path.is_dir() {
         let (entries, _) = collect_directory_entries(path)?;
-        for (rel, item) in entries {
+        for (segments, item) in entries {
+            let rel = format_rel_segments(&segments);
             match item {
                 DirEntryValue::File { path: full, .. } => {
                     let bytes = fs::read(&full)
@@ -3096,9 +3098,26 @@ fn classify_symlink_pair_categories(target_a: &str, target_b: &str) -> Vec<DiffC
     out
 }
 
+fn collect_rel_segments(rel: &Path) -> Vec<OsString> {
+    rel.components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_os_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn format_rel_segments(segments: &[OsString]) -> String {
+    segments
+        .iter()
+        .map(|seg| seg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn collect_directory_entries(
     root: &Path,
-) -> Result<(BTreeMap<String, DirEntryValue>, String)> {
+) -> Result<(BTreeMap<Vec<OsString>, DirEntryValue>, String)> {
     let mut entries = BTreeMap::new();
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry.with_context(|| format!("failed walking '{}'", root.display()))?;
@@ -3110,8 +3129,8 @@ fn collect_directory_entries(
             .path()
             .strip_prefix(root)
             .with_context(|| format!("failed stripping prefix '{}'", root.display()))?;
-        let rel_posix = rel.to_string_lossy().replace('\\', "/");
-        if rel_posix.is_empty() {
+        let segments = collect_rel_segments(rel);
+        if segments.is_empty() {
             continue;
         }
         if ft.is_file() {
@@ -3120,7 +3139,7 @@ fn collect_directory_entries(
             let digest = sha256_prefixed(&bytes);
             let exec_mode = unix_exec_mode(entry.path());
             entries.insert(
-                rel_posix,
+                segments,
                 DirEntryValue::File {
                     path: entry.path().to_path_buf(),
                     sha256: digest,
@@ -3132,10 +3151,10 @@ fn collect_directory_entries(
                 .with_context(|| format!("failed to read symlink '{}'", entry.path().display()))?;
             let target_str = link_target.to_string_lossy().into_owned();
             let mut tagged = b"symlink\0".to_vec();
-            tagged.extend_from_slice(target_str.as_bytes());
+            tagged.extend_from_slice(link_target.as_os_str().as_encoded_bytes());
             let digest = sha256_prefixed(&tagged);
             entries.insert(
-                rel_posix,
+                segments,
                 DirEntryValue::Symlink {
                     target: target_str,
                     sha256: digest,
@@ -3147,7 +3166,7 @@ fn collect_directory_entries(
             tagged.extend_from_slice(kind.as_bytes());
             let digest = sha256_prefixed(&tagged);
             entries.insert(
-                rel_posix,
+                segments,
                 DirEntryValue::Special {
                     kind,
                     sha256: digest,
@@ -3157,8 +3176,13 @@ fn collect_directory_entries(
     }
 
     let mut tree_hasher = Sha256::new();
-    for (rel, item) in &entries {
-        tree_hasher.update(rel.as_bytes());
+    for (segments, item) in &entries {
+        tree_hasher.update((segments.len() as u64).to_le_bytes());
+        for seg in segments {
+            let bytes = seg.as_encoded_bytes();
+            tree_hasher.update((bytes.len() as u64).to_le_bytes());
+            tree_hasher.update(bytes);
+        }
         tree_hasher.update(b"\0");
         tree_hasher.update(item.kind_tag().as_bytes());
         tree_hasher.update(b"\0");
@@ -3186,17 +3210,18 @@ fn diff_directories(
     let (files_a, sha256_a) = collect_directory_entries(path_a)?;
     let (files_b, sha256_b) = collect_directory_entries(path_b)?;
 
-    let all_paths: BTreeSet<String> = files_a.keys().chain(files_b.keys()).cloned().collect();
+    let all_paths: BTreeSet<Vec<OsString>> = files_a.keys().chain(files_b.keys()).cloned().collect();
 
     let mut only_a_lambda_norm = BTreeSet::new();
     let mut only_b_lambda_norm = BTreeSet::new();
-    for rel in &all_paths {
-        match (files_a.get(rel), files_b.get(rel)) {
-            (Some(_), None) if has_lambda_token(rel) => {
-                only_a_lambda_norm.insert(normalize_lambda_str(rel));
+    for segments in &all_paths {
+        let rel = format_rel_segments(segments);
+        match (files_a.get(segments), files_b.get(segments)) {
+            (Some(_), None) if has_lambda_token(&rel) => {
+                only_a_lambda_norm.insert(normalize_lambda_str(&rel));
             }
-            (None, Some(_)) if has_lambda_token(rel) => {
-                only_b_lambda_norm.insert(normalize_lambda_str(rel));
+            (None, Some(_)) if has_lambda_token(&rel) => {
+                only_b_lambda_norm.insert(normalize_lambda_str(&rel));
             }
             _ => {}
         }
@@ -3210,8 +3235,9 @@ fn diff_directories(
     let mut order_changed = 0usize;
     let mut metadata_changed = 0usize;
 
-    for rel in all_paths {
-        match (files_a.get(&rel), files_b.get(&rel)) {
+    for segments in all_paths {
+        let rel = format_rel_segments(&segments);
+        match (files_a.get(&segments), files_b.get(&segments)) {
             (Some(item_a), None) => {
                 only_in_a += 1;
                 let is_lambda_pair = has_lambda_token(&rel)
@@ -4899,5 +4925,69 @@ mod tests {
         assert_eq!(rep_dir.kind, ArtifactDiffKind::MetadataOnly);
         assert_eq!(rep_dir.metadata_changed, 1);
         assert_eq!(rep_dir.timestamp_changed, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x_stat_04_directory_comparison_preserves_backslashes_and_trailing_spaces_on_unix() {
+        let dir = tempdir().unwrap();
+
+        // 1. `a\b` (single file with literal backslash) vs `a/b` (nested file) with identical bytes
+        //    must NOT collapse to Identical.
+        let da = dir.path().join("da");
+        let db = dir.path().join("db");
+        fs::create_dir_all(&da).unwrap();
+        fs::create_dir_all(db.join("a")).unwrap();
+        fs::write(da.join("a\\b"), b"same\n").unwrap();
+        fs::write(db.join("a/b"), b"same\n").unwrap();
+
+        let rep_bs = diff_artifacts(&da, &db, 50).unwrap();
+        assert!(!rep_bs.bytes_identical);
+        assert_eq!(rep_bs.kind, ArtifactDiffKind::ContentDiff);
+        assert_eq!(rep_bs.only_in_a, 1);
+        assert_eq!(rep_bs.only_in_b, 1);
+        assert_ne!(rep_bs.sha256_a, rep_bs.sha256_b);
+        assert!(rep_bs
+            .entry_diffs
+            .iter()
+            .any(|d| d.path == "a\\b" && d.kind == EntryDiffKind::OnlyInA));
+        assert!(rep_bs
+            .entry_diffs
+            .iter()
+            .any(|d| d.path == "a/b" && d.kind == EntryDiffKind::OnlyInB));
+
+        // 2. Same directory containing BOTH `a\b` and `a/b`: neither entry overwrites the other.
+        let dc = dir.path().join("dc");
+        let dd = dir.path().join("dd");
+        fs::create_dir_all(dc.join("a")).unwrap();
+        fs::create_dir_all(dd.join("a")).unwrap();
+        fs::write(dc.join("a\\b"), b"left\n").unwrap();
+        fs::write(dc.join("a/b"), b"nested\n").unwrap();
+        fs::write(dd.join("a\\b"), b"right\n").unwrap();
+        fs::write(dd.join("a/b"), b"nested\n").unwrap();
+
+        let rep_both = diff_artifacts(&dc, &dd, 50).unwrap();
+        assert!(!rep_both.bytes_identical);
+        assert_eq!(rep_both.entries_a, 2);
+        assert_eq!(rep_both.entries_b, 2);
+        assert_eq!(rep_both.content_changed, 1);
+        assert!(rep_both
+            .entry_diffs
+            .iter()
+            .any(|d| d.path == "a\\b" && d.kind == EntryDiffKind::ContentChanged));
+
+        // 3. `result` vs `result ` remain distinct.
+        let de = dir.path().join("de");
+        let df = dir.path().join("df");
+        fs::create_dir_all(&de).unwrap();
+        fs::create_dir_all(&df).unwrap();
+        fs::write(de.join("result"), b"same\n").unwrap();
+        fs::write(df.join("result "), b"same\n").unwrap();
+
+        let rep_ws = diff_artifacts(&de, &df, 50).unwrap();
+        assert!(!rep_ws.bytes_identical);
+        assert_eq!(rep_ws.kind, ArtifactDiffKind::ContentDiff);
+        assert_eq!(rep_ws.only_in_a, 1);
+        assert_eq!(rep_ws.only_in_b, 1);
     }
 }

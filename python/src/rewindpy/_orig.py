@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio as _asyncio
 import asyncio.base_events as _asyncio_base_events
+import asyncio.futures as _asyncio_futures
 import asyncio.locks as _asyncio_locks
 import asyncio.queues as _asyncio_queues
 import asyncio.runners as _asyncio_runners
@@ -225,6 +226,7 @@ orig_cf_thread_threading = concurrent.futures.thread.threading
 orig_cf_thread_queue = concurrent.futures.thread.queue
 orig_cf_base_threading = concurrent.futures._base.threading
 orig_cf_global_shutdown_lock = concurrent.futures.thread._global_shutdown_lock
+orig_cf_Future = concurrent.futures.Future
 orig_Future_init = concurrent.futures._base.Future.__init__
 orig_Future_hash = concurrent.futures._base.Future.__hash__
 orig_Future_invoke_callbacks = concurrent.futures._base.Future._invoke_callbacks
@@ -259,6 +261,7 @@ for _name in (
     "betavariate",
     "paretovariate",
     "weibullvariate",
+    "binomialvariate",
     "getstate",
     "setstate",
     "getrandbits",
@@ -284,6 +287,9 @@ orig_BaseEventLoop_create_task = _asyncio.BaseEventLoop.create_task
 orig_BaseEventLoop_set_task_factory = _asyncio.BaseEventLoop.set_task_factory
 orig_BaseEventLoop_get_task_factory = _asyncio.BaseEventLoop.get_task_factory
 orig_BaseEventLoop_create_future = _asyncio.BaseEventLoop.create_future
+orig_asyncio_Future = _asyncio.Future
+orig_asyncio_futures_Future = _asyncio_futures.Future
+orig_asyncio_Task = _asyncio.Task
 orig_BaseEventLoop_call_at = _asyncio.BaseEventLoop.call_at
 orig_BaseEventLoop_time = _asyncio.BaseEventLoop.time
 orig_BaseEventLoop_run_in_executor = _asyncio.BaseEventLoop.run_in_executor
@@ -300,6 +306,7 @@ orig_asyncio_wait_for = _asyncio.wait_for
 orig_asyncio_tasks_wait_for = _asyncio_tasks.wait_for
 orig_asyncio_wait = _asyncio.wait
 orig_asyncio_tasks_wait = _asyncio_tasks.wait
+orig_asyncio_tasks_wait_impl = getattr(_asyncio_tasks, "_wait", None)
 orig_asyncio_all_tasks = _asyncio.all_tasks
 orig_asyncio_tasks_all_tasks = _asyncio_tasks.all_tasks
 orig_asyncio_Lock_acquire = _asyncio_locks.Lock.acquire

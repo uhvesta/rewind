@@ -174,7 +174,11 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         sched.emitCfEvent("CF_CALLBACK_END", meta.chainId, meta.regLoc, "exec_tid=" + execTid, true);
     }
 
+    private final AtomicBoolean completionClaimed = new AtomicBoolean(false);
     private volatile RewindScheduler.ScopedHb completionHb;
+    private static final java.util.concurrent.atomic.AtomicReferenceFieldUpdater<RewindCompletableFuture, RewindScheduler.ScopedHb>
+            COMPLETION_HB = java.util.concurrent.atomic.AtomicReferenceFieldUpdater.newUpdater(
+                    RewindCompletableFuture.class, RewindScheduler.ScopedHb.class, "completionHb");
 
     long[] getCompletionHb() {
         return RewindScheduler.unwrapScopedHbForCurrentSession(completionHb);
@@ -188,24 +192,13 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         }
     }
 
-    /**
-     * complete/completeExceptionally/cancel: the clock is captured before the JDK CAS (dependents may run
-     * inside it), and withdrawn when the CAS lost, so readers only ever merge the winning completion
-     * (A2:JMM-15). Returns {@code changed}.
-     */
-    private boolean settleCompletionHb(boolean captured, boolean changed) {
-        if (captured && !changed) {
-            completionHb = null;
-        }
-        return changed;
-    }
-
     /** obtrude*: the obtrusion replaces the completion, so readers order after the obtruder (A2:JMM-15). */
     private void replaceCompletionHb() {
         completionHb = RewindScheduler.snapshotScopedHb();
     }
 
     private void signalDone() {
+        completionClaimed.set(true);
         captureCompletionHb();
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null && sched.isAborted()) {
@@ -297,11 +290,24 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
     @Override
     public boolean complete(T value) {
-        boolean captured = !isDone();
-        if (captured) captureCompletionHb();
-        boolean changed = settleCompletionHb(captured, super.complete(value));
+        if (isDone()) {
+            return false;
+        }
+        RewindScheduler.ScopedHb snap = RewindScheduler.snapshotScopedHb();
+        boolean claimed = completionClaimed.compareAndSet(false, true);
+        RewindScheduler.ScopedHb prev = completionHb;
+        if (claimed && snap != null) {
+            COMPLETION_HB.compareAndSet(this, prev, snap);
+        }
+        boolean changed = super.complete(value);
         if (changed) {
+            completionClaimed.set(true);
+            if (snap != null) {
+                completionHb = snap;
+            }
             signalDone();
+        } else if (claimed && snap != null) {
+            COMPLETION_HB.compareAndSet(this, snap, prev);
         }
         return changed;
     }
@@ -309,23 +315,47 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     @Override
     public boolean completeExceptionally(Throwable ex) {
         Objects.requireNonNull(ex);
-        boolean captured = !isDone();
-        if (captured) captureCompletionHb();
-        boolean changed = settleCompletionHb(captured, super.completeExceptionally(ex));
+        if (isDone()) {
+            return false;
+        }
+        RewindScheduler.ScopedHb snap = RewindScheduler.snapshotScopedHb();
+        boolean claimed = completionClaimed.compareAndSet(false, true);
+        RewindScheduler.ScopedHb prev = completionHb;
+        if (claimed && snap != null) {
+            COMPLETION_HB.compareAndSet(this, prev, snap);
+        }
+        boolean changed = super.completeExceptionally(ex);
         if (changed) {
+            completionClaimed.set(true);
+            if (snap != null) {
+                completionHb = snap;
+            }
             this.recordedEx = ex;
             signalDone();
+        } else if (claimed && snap != null) {
+            COMPLETION_HB.compareAndSet(this, snap, prev);
         }
         return changed;
     }
 
     @Override
     public boolean cancel(boolean mayInterruptIfRunning) {
-        boolean captured = !isDone();
-        if (captured) captureCompletionHb();
-        boolean changed = settleCompletionHb(captured, super.cancel(mayInterruptIfRunning));
+        // Completes with CancellationException only once; repeated cancel() on an already-done
+        // future still returns true in JDK if cancelled, so it must never re-run signalDone() or
+        // overwrite completionHb with a later session's HB clock (X-JVM-04).
+        if (isDone() || !completionClaimed.compareAndSet(false, true)) {
+            return super.cancel(mayInterruptIfRunning);
+        }
+        RewindScheduler.ScopedHb snap = RewindScheduler.snapshotScopedHb();
+        RewindScheduler.ScopedHb prev = completionHb;
+        if (snap != null) {
+            COMPLETION_HB.compareAndSet(this, prev, snap);
+        }
+        boolean changed = super.cancel(mayInterruptIfRunning);
         if (changed) {
             signalDone();
+        } else if (snap != null) {
+            COMPLETION_HB.compareAndSet(this, snap, prev);
         }
         return changed;
     }
@@ -335,6 +365,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         this.recordedEx = null;
         this.completeTid = null;
         completeEmitted.set(false);
+        completionClaimed.set(true);
         replaceCompletionHb();
         super.obtrudeValue(value);
         signalDone();
@@ -346,6 +377,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         this.recordedEx = ex;
         this.completeTid = null;
         completeEmitted.set(false);
+        completionClaimed.set(true);
         replaceCompletionHb();
         super.obtrudeException(ex);
         signalDone();

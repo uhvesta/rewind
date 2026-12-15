@@ -2332,10 +2332,26 @@ const GRADLE_BUILD_FILES: &[&str] = &[
 
 const GRADLE_BUILD_LOGIC_DIRS: &[&str] = &["buildSrc", "build-logic"];
 
+fn is_gradle_subproject_build_file(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    matches!(
+        s,
+        "build.gradle"
+            | "build.gradle.kts"
+            | "gradle.properties"
+            | "libs.versions.toml"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+    ) || s.ends_with(".versions.toml")
+}
+
 fn find_newer_file_in_tree(
     dir: &Path,
     since: std::time::SystemTime,
     ancestors: &mut BTreeSet<PathBuf>,
+    include_file: &dyn Fn(&std::ffi::OsStr) -> bool,
 ) -> Option<PathBuf> {
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir).ok()?.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
@@ -2353,20 +2369,20 @@ fn find_newer_file_in_tree(
             }
             if let Ok(canon) = fs::canonicalize(&path) {
                 if ancestors.insert(canon.clone()) {
-                    let hit = find_newer_file_in_tree(&path, since, ancestors);
+                    let hit = find_newer_file_in_tree(&path, since, ancestors, include_file);
                     ancestors.remove(&canon);
                     if hit.is_some() {
                         return hit;
                     }
                 }
             }
-        } else if ft.is_file() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_file())) {
-            if fs::metadata(&path)
+        } else if (ft.is_file() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_file())))
+            && include_file(&entry.file_name())
+            && fs::metadata(&path)
                 .and_then(|m| m.modified())
                 .is_ok_and(|m| m > since)
-            {
-                return Some(path);
-            }
+        {
+            return Some(path);
         }
     }
     None
@@ -2404,9 +2420,26 @@ fn find_newer_gradle_build_input(
             if let Ok(canon) = fs::canonicalize(&logic_dir) {
                 ancestors.insert(canon);
             }
-            if let Some(changed) = find_newer_file_in_tree(&logic_dir, since, &mut ancestors) {
+            if let Some(changed) =
+                find_newer_file_in_tree(&logic_dir, since, &mut ancestors, &|_| true)
+            {
                 return Some(changed);
             }
+        }
+    }
+
+    for dir in &search_roots {
+        if *dir != root && dir.starts_with(root) {
+            continue;
+        }
+        let mut ancestors = BTreeSet::new();
+        if let Ok(canon) = fs::canonicalize(dir) {
+            ancestors.insert(canon);
+        }
+        if let Some(changed) =
+            find_newer_file_in_tree(dir, since, &mut ancestors, &is_gradle_subproject_build_file)
+        {
+            return Some(changed);
         }
     }
 
@@ -4936,5 +4969,107 @@ mod tests {
             "expected build-logic staleness note, got {:?}",
             stale_build_logic.notes
         );
+    }
+
+    #[test]
+    fn x_stat_03_subproject_build_input_change_invalidates_cached_gradle_probe() {
+        let dir = tempdir().unwrap();
+        let root = canonical_or_self(dir.path());
+        let cache = root.join(".rewind-rt/cache/classpath");
+        fs::create_dir_all(&cache).unwrap();
+
+        let root_settings = root.join("settings.gradle.kts");
+        let root_build = root.join("build.gradle");
+        let lib_build = root.join("lib/build.gradle");
+        let auth_build = root.join("services/auth/build.gradle.kts");
+        let auth_props = root.join("services/auth/gradle.properties");
+        let auth_toml = root.join("services/auth/gradle/libs.versions.toml");
+        let ignored_files = [
+            root.join("lib/build/tmp/build.gradle"),
+            root.join("lib/.gradle/build.gradle"),
+            root.join(".git/build.gradle"),
+            root.join("target/build.gradle"),
+            root.join("node_modules/pkg/build.gradle"),
+            root.join("lib/src/main/java/Lib.java"),
+        ];
+
+        fs::write(&root_settings, "include(\":lib\", \":services:auth\")\n").unwrap();
+        fs::write(&root_build, "dependencies { implementation project(':lib') }\n").unwrap();
+        for p in [&lib_build, &auth_build, &auth_props, &auth_toml] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "// subproject input\n").unwrap();
+        }
+        for p in &ignored_files {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "// ignored\n").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, root.join("lib/root_loop")).unwrap();
+
+        let dep = root.join("deps/lib-1.0.jar");
+        let record = serde_json::json!([{
+            "classpath": [root.join("build/classes/java/test"), dep],
+            "task_path": ":test",
+            "project_dir": root,
+        }]);
+        let cached = cache.join("root-probe.json");
+        fs::write(&cached, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        let set_mtime = |path: &Path, t: std::time::SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+
+        let now = std::time::SystemTime::now();
+        let old = now - std::time::Duration::from_secs(3600);
+        let future = now + std::time::Duration::from_secs(3600);
+
+        for p in [
+            &root_settings,
+            &root_build,
+            &lib_build,
+            &auth_build,
+            &auth_props,
+            &auth_toml,
+        ] {
+            set_mtime(p, old);
+        }
+        // Newer files under build/, .gradle/, .git/, target/, node_modules/, and regular .java sources must NOT invalidate.
+        for p in &ignored_files {
+            set_mtime(p, future);
+        }
+
+        let (entries, valid_src) = resolve_project_classpath(&root);
+        assert_eq!(valid_src.kind, ClasspathSourceKind::CachedGradleProbe);
+        assert_eq!(entries, vec![root.join("build/classes/java/test"), dep]);
+
+        // Modifying each subproject build input invalidates the root project's cached Gradle probe.
+        for (changed_path, expected_name) in [
+            (&lib_build, "lib/build.gradle"),
+            (&auth_build, "services/auth/build.gradle.kts"),
+            (&auth_props, "services/auth/gradle.properties"),
+            (&auth_toml, "services/auth/gradle/libs.versions.toml"),
+        ] {
+            set_mtime(changed_path, future);
+            let (_, stale) = resolve_project_classpath(&root);
+            assert_eq!(
+                stale.kind,
+                ClasspathSourceKind::HeuristicDiscovery,
+                "expected stale probe after touching {expected_name}, got notes: {:?}",
+                stale.notes
+            );
+            assert!(
+                stale.notes.iter().any(|n| {
+                    n.contains("ignored cached Gradle probe") && n.contains(expected_name)
+                }),
+                "expected staleness note mentioning {expected_name}, got {:?}",
+                stale.notes
+            );
+            set_mtime(changed_path, old);
+        }
     }
 }

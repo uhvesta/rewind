@@ -3209,6 +3209,7 @@ def _wrap_future_wait(method: Any) -> Any:
     return wait
 
 
+@functools.wraps(_orig.orig_Future_set_result)
 def _patched_Future_set_result(self: Any, result: Any) -> Any:
     sched = get_active_scheduler()
     if (
@@ -3221,6 +3222,7 @@ def _patched_Future_set_result(self: Any, result: Any) -> Any:
     return _orig.orig_Future_set_result(self, result)
 
 
+@functools.wraps(_orig.orig_Future_set_exception)
 def _patched_Future_set_exception(self: Any, exception: Any) -> Any:
     sched = get_active_scheduler()
     if (
@@ -3233,17 +3235,25 @@ def _patched_Future_set_exception(self: Any, exception: Any) -> Any:
     return _orig.orig_Future_set_exception(self, exception)
 
 
+def _cf_future_sort_key(fut: Any) -> tuple[int, int]:
+    rid = getattr(fut, "_rewind_id", None)
+    return (0, int(rid)) if rid is not None else (1, id(fut))
+
+
 def _patched_Future_init(self: Any) -> None:
     _orig.orig_Future_init(self)
     if sys._getframe(1).f_globals.get("__name__") == "concurrent.futures.process":
         self._condition = _orig.orig_Condition(_orig.orig_raw_RLock())
         self._rewind_process_future = True
     sched = get_active_scheduler()
-    self._rewind_id = sched.next_thread_hash_id() if sched is not None else id(self)
+    if sched is not None and not sched._should_bypass_sync():
+        self._rewind_id = sched.register_cf_future(self)
+    else:
+        self._rewind_id = id(self)
 
 
 def _patched_AcquireFutures_init(self: Any, futures: Any) -> None:
-    self.futures = sorted(futures, key=lambda f: getattr(f, "_rewind_id", id(f)))
+    self.futures = sorted(futures, key=_cf_future_sort_key)
 
 
 def _patched_Future_invoke_callbacks(self: Any) -> None:
@@ -3326,14 +3336,48 @@ def _patched_cf_wait(
     sched = get_active_scheduler()
     if sched is None or sched._should_bypass_sync():
         return _orig.orig_cf_base_wait(fs, timeout=timeout, return_when=return_when)
-    fs_list = sorted(fs, key=lambda f: getattr(f, "_rewind_id", id(f)))
-    res = _orig.orig_cf_base_wait(fs_list, timeout=timeout, return_when=return_when)
-    sched.emit_futures_wait_event(
-        done_count=len(res.done),
-        total_count=len(res.done) + len(res.not_done),
-        loc=_external_caller_loc(sched),
-    )
-    return res
+    cf_base = concurrent.futures._base
+    fs_det = _DeterministicTaskSet(sorted(fs, key=_cf_future_sort_key))
+
+    def _finish(done_set: set[Any]) -> Any:
+        sorted_done = sorted(done_set, key=_cf_future_sort_key)
+        sorted_not_done = [f for f in fs_det if f not in done_set]
+        sched.emit_futures_wait_event(
+            done_count=len(sorted_done),
+            total_count=len(fs_det),
+            loc=_external_caller_loc(sched),
+        )
+        return cf_base.DoneAndNotDoneFutures(
+            _DeterministicTaskSet(sorted_done),
+            _DeterministicTaskSet(sorted_not_done),
+        )
+
+    with cf_base._AcquireFutures(fs_det):
+        done_set = _orig.orig_builtins_set(
+            f
+            for f in fs_det
+            if f._state in (cf_base.CANCELLED_AND_NOTIFIED, cf_base.FINISHED)
+        )
+        if return_when == cf_base.FIRST_COMPLETED and done_set:
+            return _finish(done_set)
+        if return_when == cf_base.FIRST_EXCEPTION and done_set:
+            done_ordered = sorted(done_set, key=_cf_future_sort_key)
+            if any(
+                not f.cancelled() and f.exception() is not None
+                for f in done_ordered
+            ):
+                return _finish(done_set)
+        if len(done_set) == len(fs_det):
+            return _finish(done_set)
+        waiter = cf_base._create_and_install_waiters(fs_det, return_when)
+
+    waiter.event.wait(timeout)
+    for f in fs_det:
+        with f._condition:
+            f._waiters.remove(waiter)
+
+    done_set.update(waiter.finished_futures)
+    return _finish(done_set)
 
 
 # ----------------------------------------------------------------------
@@ -6313,7 +6357,16 @@ def _run_asyncio_handle(loop: Any, handle: Any) -> None:
             sched.on_asyncio_task_completed(cb_self)
 
 
-class _RewindAsyncioFuture(asyncio.Future):
+class _RewindAsyncioFuture(
+    _orig.orig_asyncio_Future,  # type: ignore[misc]
+    metaclass=_make_delegating_meta(_orig.orig_asyncio_Future),
+):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        sched = get_active_scheduler()
+        if sched is not None and not sched._should_bypass_sync():
+            sched.register_asyncio_future(self)
+
     def set_result(self, result: Any) -> None:
         sched = get_active_scheduler()
         if (
@@ -6399,7 +6452,10 @@ def _patched_BaseEventLoop_create_future(self: Any) -> Any:
         and not sched._should_bypass_sync()
     ):
         return _RewindAsyncioFuture(loop=self)
-    return _orig.orig_BaseEventLoop_create_future(self)
+    fut = _orig.orig_BaseEventLoop_create_future(self)
+    if sched is not None and not sched._should_bypass_sync() and fut is not None:
+        sched.register_asyncio_future(fut)
+    return fut
 
 
 def _wrap_asyncio_task_factory(factory: Any) -> Any:
@@ -7024,6 +7080,8 @@ def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
         (_orig.orig_asyncio_tasks_shield, _patched_asyncio_shield),
         (_orig.orig_asyncio_all_tasks, _patched_asyncio_all_tasks),
         (_orig.orig_asyncio_tasks_all_tasks, _patched_asyncio_all_tasks),
+        (_orig.orig_asyncio_Future, _RewindAsyncioFuture),
+        (_orig.orig_asyncio_futures_Future, _RewindAsyncioFuture),
         (_orig.orig_os_urandom, _rewind_os_urandom),
         (_orig.orig_uuid4, _rewind_uuid4),
         (_orig.orig_secrets_token_bytes, _rewind_secrets_token_bytes),
@@ -7572,16 +7630,44 @@ async def _patched_asyncio_wait(
     return_when: str = asyncio.ALL_COMPLETED,
     **kwargs: Any,
 ) -> tuple[Any, Any]:
-    done, pending = await _orig.orig_asyncio_wait(
-        fs, timeout=timeout, return_when=return_when, **kwargs
-    )
     sched = get_active_scheduler()
+    if (
+        sched is not None
+        and not sched._should_bypass_sync()
+        and not kwargs
+        and _orig.orig_asyncio_tasks_wait_impl is not None
+    ):
+        if asyncio.isfuture(fs) or asyncio.iscoroutine(fs):
+            raise TypeError(f"expect a list of futures, not {type(fs).__name__}")
+        if not fs:
+            raise ValueError("Set of Tasks/Futures is empty.")
+        if return_when not in (
+            asyncio.FIRST_COMPLETED,
+            asyncio.FIRST_EXCEPTION,
+            asyncio.ALL_COMPLETED,
+        ):
+            raise ValueError(f"Invalid return_when value: {return_when}")
+        raw_fs = _orig.orig_builtins_list(fs)
+        if not raw_fs:
+            raise ValueError("Set of Tasks/Futures is empty.")
+        if any(asyncio.iscoroutine(f) for f in raw_fs):
+            raise TypeError("Passing coroutines is forbidden, use tasks explicitly.")
+        ordered_fs = _DeterministicTaskSet(sched.sort_asyncio_tasks(raw_fs))
+        loop = asyncio.get_running_loop()
+        done, pending = await _orig.orig_asyncio_tasks_wait_impl(
+            ordered_fs, timeout, return_when, loop
+        )
+    else:
+        done, pending = await _orig.orig_asyncio_wait(
+            fs, timeout=timeout, return_when=return_when, **kwargs
+        )
     if sched is not None and not sched._should_bypass_sync():
+        sorted_done = sched.sort_asyncio_tasks(done)
         if sched.detect_races or sched.detect_check_then_act:
-            for f in done:
+            for f in sorted_done:
                 sched.on_asyncio_future_observed(f)
         return (
-            _DeterministicTaskSet(sched.sort_asyncio_tasks(done)),
+            _DeterministicTaskSet(sorted_done),
             _DeterministicTaskSet(sched.sort_asyncio_tasks(pending)),
         )
     return done, pending
@@ -8238,6 +8324,8 @@ def install_patches(
     asyncio.BaseEventLoop.create_task = _patched_BaseEventLoop_create_task  # type: ignore[method-assign]
     asyncio.BaseEventLoop.set_task_factory = _patched_BaseEventLoop_set_task_factory  # type: ignore[method-assign]
     asyncio.BaseEventLoop.create_future = _patched_BaseEventLoop_create_future  # type: ignore[method-assign]
+    asyncio.Future = _RewindAsyncioFuture  # type: ignore[misc, assignment]
+    asyncio.futures.Future = _RewindAsyncioFuture  # type: ignore[misc, assignment]
     asyncio.BaseEventLoop.call_at = _patched_BaseEventLoop_call_at
     asyncio.BaseEventLoop.time = _patched_BaseEventLoop_time
     asyncio.BaseEventLoop.run_in_executor = _patched_BaseEventLoop_run_in_executor
@@ -8512,6 +8600,8 @@ def uninstall_patches() -> None:
     asyncio.BaseEventLoop.create_task = _orig.orig_BaseEventLoop_create_task  # type: ignore[method-assign]
     asyncio.BaseEventLoop.set_task_factory = _orig.orig_BaseEventLoop_set_task_factory  # type: ignore[method-assign]
     asyncio.BaseEventLoop.create_future = _orig.orig_BaseEventLoop_create_future  # type: ignore[method-assign]
+    asyncio.Future = _orig.orig_asyncio_Future  # type: ignore[misc]
+    asyncio.futures.Future = _orig.orig_asyncio_futures_Future  # type: ignore[misc]
     asyncio.BaseEventLoop.call_at = _orig.orig_BaseEventLoop_call_at
     asyncio.BaseEventLoop.time = _orig.orig_BaseEventLoop_time
     asyncio.BaseEventLoop.run_in_executor = _orig.orig_BaseEventLoop_run_in_executor

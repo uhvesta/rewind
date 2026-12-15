@@ -432,7 +432,7 @@ struct SnapshotCacheContext {
     turbo_prefix_until_step: Option<u64>,
     jdk_vendor: Option<String>,
     jdk_version: Option<u16>,
-    relevant_env: Vec<(String, String)>,
+    env_digest: [u8; 32],
 }
 
 fn normalize_snapshot_project_dir(project_dir: &Path) -> PathBuf {
@@ -770,21 +770,43 @@ fn compute_project_input_fingerprint(
     Ok(hasher.finalize().into())
 }
 
-fn collect_relevant_snapshot_env() -> Vec<(String, String)> {
-    let mut vars: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| {
-            matches!(
-                k.as_str(),
-                "JAVA_HOME"
-                    | "GRADLE_OPTS"
-                    | "GRADLE_USER_HOME"
-                    | "JAVA_TOOL_OPTIONS"
-                    | "JDK_JAVA_OPTIONS"
-            ) || k.starts_with("ORG_GRADLE_PROJECT_")
+fn is_ephemeral_snapshot_env_key(key: &std::ffi::OsStr) -> bool {
+    let Some(s) = key.to_str() else {
+        return false;
+    };
+    matches!(s, "PWD" | "OLDPWD" | "SHLVL" | "_")
+        || (cfg!(test)
+            && matches!(
+                s,
+                "REWIND_NO_CACHE"
+                    | "REWIND_KEEP_PROBES"
+                    | "REWIND_CACHE_TEST_API_SECRET"
+                    | "REWIND_IMPORT_TEST_SECRET"
+                    | "REWIND_TEST_AMBIENT_API_TOKEN"
+            ))
+}
+
+fn compute_snapshot_env_digest() -> [u8; 32] {
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
+        .filter(|(k, _)| !is_ephemeral_snapshot_env_key(k))
+        .map(|(k, v)| {
+            (
+                k.as_encoded_bytes().to_vec(),
+                v.as_encoded_bytes().to_vec(),
+            )
         })
         .collect();
-    vars.sort();
-    vars
+    entries.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(b"rewind-snapshot-env-v1\0");
+    hasher.update((entries.len() as u64).to_le_bytes());
+    for (k, v) in &entries {
+        hasher.update((k.len() as u64).to_le_bytes());
+        hasher.update(k);
+        hasher.update((v.len() as u64).to_le_bytes());
+        hasher.update(v);
+    }
+    hasher.finalize().into()
 }
 
 impl SnapshotCacheContext {
@@ -802,7 +824,7 @@ impl SnapshotCacheContext {
             turbo_prefix_until_step: req.snapshot.turbo_prefix_until_step,
             jdk_vendor: req.snapshot.jdk_vendor.clone(),
             jdk_version: req.snapshot.jdk_version,
-            relevant_env: collect_relevant_snapshot_env(),
+            env_digest: compute_snapshot_env_digest(),
         })
     }
 
@@ -832,7 +854,7 @@ impl SnapshotCacheContext {
             turbo_prefix_until_step: None,
             jdk_vendor: None,
             jdk_version: None,
-            relevant_env: collect_relevant_snapshot_env(),
+            env_digest: compute_snapshot_env_digest(),
         }
     }
 
@@ -864,7 +886,7 @@ impl SnapshotCacheContext {
             && self.turbo_prefix_until_step == req_ctx.turbo_prefix_until_step
             && self.jdk_vendor == req_ctx.jdk_vendor
             && self.jdk_version == req_ctx.jdk_version
-            && self.relevant_env == req_ctx.relevant_env
+            && self.env_digest == req_ctx.env_digest
     }
 }
 
@@ -3811,6 +3833,7 @@ mod tests {
 
     #[test]
     fn clone_dir_cow_and_prefix_snapshot_cache_skip_prefix_and_restore_build() {
+        let _env_lock = crate::runner::tests::lock_clear_no_cache();
         let src_tmp = tempdir().unwrap();
         let dst_tmp = tempdir().unwrap();
         fs::create_dir_all(src_tmp.path().join("nested/sub")).unwrap();
@@ -4098,6 +4121,7 @@ mod tests {
 
     #[test]
     fn evaluate_task_order_with_snapshot_cache_skips_uncached_short_prefixes() {
+        let _env_lock = crate::runner::tests::lock_clear_no_cache();
         let proj = tempdir().unwrap();
         fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
         let cache_dir = tempdir().unwrap();
@@ -5206,6 +5230,7 @@ mod tests {
 
     #[test]
     fn u_stat_03_snapshot_cache_separates_entries_by_full_request_context() {
+        let _env_lock = crate::runner::tests::lock_clear_no_cache();
         let proj_a = tempdir().unwrap();
         let proj_b = tempdir().unwrap();
         for p in [proj_a.path(), proj_b.path()] {
@@ -5405,7 +5430,7 @@ mod tests {
             vec![(vec![":s3".into(), ":s2".into(), ":s1".into()], false)]
         );
 
-        // 6. SnapshotCacheContext::matches rejects relevant_env mismatches (e.g. JAVA_HOME / GRADLE_OPTS).
+        // 6. SnapshotCacheContext::matches rejects env_digest mismatches.
         let ctx_a = SnapshotCacheContext {
             project_dir: Some(proj_a.path().to_path_buf()),
             project_input_fingerprint: None,
@@ -5416,10 +5441,10 @@ mod tests {
             turbo_prefix_until_step: None,
             jdk_vendor: Some("temurin".to_string()),
             jdk_version: Some(17),
-            relevant_env: vec![("JAVA_HOME".to_string(), "/jdks/17".to_string())],
+            env_digest: [1u8; 32],
         };
         let mut ctx_b = ctx_a.clone();
-        ctx_b.relevant_env = vec![("JAVA_HOME".to_string(), "/jdks/21".to_string())];
+        ctx_b.env_digest = [2u8; 32];
         assert!(ctx_a.matches(&ctx_a));
         assert!(!ctx_a.matches(&ctx_b));
     }
@@ -5570,6 +5595,7 @@ mod tests {
 
     #[test]
     fn v_stat_02_source_or_build_script_change_invalidates_snapshot_cache() {
+        let _env_lock = crate::runner::tests::lock_clear_no_cache();
         let proj = tempdir().unwrap();
         fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"v02\"\n").unwrap();
         fs::write(proj.path().join("build.gradle.kts"), "// v1\n").unwrap();
@@ -5719,6 +5745,7 @@ mod tests {
 
     #[test]
     fn v_stat_03_prefix_snapshot_captures_and_restores_extra_outputs_outside_build_dir() {
+        let _env_lock = crate::runner::tests::lock_clear_no_cache();
         let proj = tempdir().unwrap();
         fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"v03\"\n").unwrap();
         fs::write(proj.path().join("build.gradle.kts"), "").unwrap();
@@ -6049,6 +6076,7 @@ mod tests {
     #[test]
     fn w_stat_01_symlinked_input_file_and_dir_changes_invalidate_snapshot_cache() {
         use std::os::unix::fs::symlink;
+        let _env_lock = crate::runner::tests::lock_clear_no_cache();
 
         let outside = tempdir().unwrap();
         let ext_file = outside.path().join("rules.conf");
@@ -6201,5 +6229,154 @@ mod tests {
             "modifying file inside external symlinked dir must invalidate cached snapshot"
         );
         assert_eq!(calls, vec![(vec![":p1".into()], true)]);
+    }
+
+    #[test]
+    fn x_stat_02_env_var_change_invalidates_snapshot_cache_while_ignoring_ephemeral_vars() {
+        let _env_lock = crate::runner::tests::lock_clear_no_cache();
+
+        struct EnvRestoreGuard<'a> {
+            saved: Vec<(&'a str, Option<std::ffi::OsString>)>,
+        }
+        impl Drop for EnvRestoreGuard<'_> {
+            fn drop(&mut self) {
+                for (k, v) in self.saved.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let keys = ["BUILD_FLAVOR", "PWD", "OLDPWD", "SHLVL", "_"];
+        let _restore = EnvRestoreGuard {
+            saved: keys.iter().map(|&k| (k, std::env::var_os(k))).collect(),
+        };
+
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"x02\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "// ok\n").unwrap();
+
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+        let mut stats = BuildSnapshotStats::default();
+        let snap_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Vm,
+            threshold_steps: Some(1),
+            ..Default::default()
+        };
+
+        let run_eval = |proj_root: &Path, calls: &mut Vec<(Vec<String>, bool)>, tasks: &[String], clean: bool| -> Result<TaskOrderEval> {
+            calls.push((tasks.to_vec(), clean));
+            fs::create_dir_all(proj_root.join("build")).unwrap();
+            let flavor = std::env::var("BUILD_FLAVOR").unwrap_or_else(|_| "unset".to_string());
+            let passed = flavor != "pro";
+            fs::write(proj_root.join("build/flavor.txt"), &flavor).unwrap();
+            Ok(TaskOrderEval {
+                passed,
+                output_hashes: BTreeMap::new(),
+                excerpt: String::new(),
+            })
+        };
+
+        // 1. Seed prefix [:p1] under BUILD_FLAVOR=free -> passes and caches prefix.
+        std::env::set_var("BUILD_FLAVOR", "free");
+        let mut calls = Vec::new();
+        let order_1 = vec![":p1".to_string(), ":s1".to_string()];
+        let r1 = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_1,
+                gradle_args: &[],
+                output_files: &["build/flavor.txt".to_string()],
+                order: &order_1,
+                snapshot: &snap_cfg,
+            },
+            |t, c| run_eval(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(r1.passed);
+        assert_eq!(stats.prefix_hits, 0);
+        assert_eq!(calls, vec![(vec![":p1".into()], true), (vec![":s1".into()], false)]);
+
+        // 2. Changing benign ephemeral shell vars (PWD, OLDPWD, SHLVL, _) MUST still hit cache!
+        std::env::set_var("PWD", "/tmp/other-pwd");
+        std::env::set_var("OLDPWD", "/tmp/other-oldpwd");
+        std::env::set_var("SHLVL", "99");
+        std::env::set_var("_", "/usr/bin/env");
+        calls.clear();
+        let order_2 = vec![":p1".to_string(), ":s2".to_string()];
+        let r_ephemeral = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_2,
+                gradle_args: &[],
+                output_files: &["build/flavor.txt".to_string()],
+                order: &order_2,
+                snapshot: &snap_cfg,
+            },
+            |t, c| run_eval(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(r_ephemeral.passed);
+        assert_eq!(stats.prefix_hits, 1);
+        assert_eq!(calls, vec![(vec![":s2".into()], false)]);
+
+        // 3. Changing BUILD_FLAVOR=pro MUST invalidate BOTH suffix hits and exact cached prefix reuse!
+        std::env::set_var("BUILD_FLAVOR", "pro");
+        calls.clear();
+        let exact_prefix = vec![":p1".to_string()];
+        let r_exact_pro = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &exact_prefix,
+                gradle_args: &[],
+                output_files: &["build/flavor.txt".to_string()],
+                order: &exact_prefix,
+                snapshot: &snap_cfg,
+            },
+            |t, c| run_eval(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(
+            !r_exact_pro.passed,
+            "changing BUILD_FLAVOR must invalidate exact cached prefix outcome"
+        );
+        assert_eq!(stats.prefix_hits, 1);
+        assert_eq!(calls, vec![(vec![":p1".into()], true)]);
+
+        calls.clear();
+        let r_split_pro = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_2,
+                gradle_args: &[],
+                output_files: &["build/flavor.txt".to_string()],
+                order: &order_2,
+                snapshot: &snap_cfg,
+            },
+            |t, c| run_eval(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(
+            !r_split_pro.passed,
+            "changing BUILD_FLAVOR must invalidate split prefix restore"
+        );
+        assert_eq!(stats.prefix_hits, 1);
+        assert_eq!(calls, vec![(vec![":p1".into()], true)]);
+
+        // 4. Unsetting BUILD_FLAVOR also produces a distinct digest from BUILD_FLAVOR=free and pro.
+        let d_pro = compute_snapshot_env_digest();
+        std::env::remove_var("BUILD_FLAVOR");
+        let d_unset = compute_snapshot_env_digest();
+        assert_ne!(d_pro, d_unset);
     }
 }

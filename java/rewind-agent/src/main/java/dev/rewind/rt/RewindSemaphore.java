@@ -37,6 +37,7 @@ public class RewindSemaphore extends Semaphore {
     private final boolean fair;
     private int permits;
     private final Deque<Thread> waiters = new ArrayDeque<>();
+    private final Map<Thread, Integer> waiterPermits = new IdentityHashMap<>();
 
     public RewindSemaphore(int permits) {
         this(permits, false);
@@ -66,6 +67,7 @@ public class RewindSemaphore extends Semaphore {
             while (this.permits < permits || (fair && !waiters.isEmpty() && waiters.peekFirst() != me)) {
                 if (!enqueued) {
                     waiters.addLast(me);
+                    waiterPermits.put(me, permits);
                     enqueued = true;
                 }
                 cond.await();
@@ -75,9 +77,8 @@ public class RewindSemaphore extends Semaphore {
         } finally {
             if (enqueued && lock.isHeldByCurrentThread()) {
                 waiters.remove(me);
-                if (this.permits > 0 && !waiters.isEmpty()) {
-                    cond.signalAll();
-                }
+                waiterPermits.remove(me);
+                signalEligibleWaitersLocked();
             }
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
@@ -101,6 +102,7 @@ public class RewindSemaphore extends Semaphore {
             while (this.permits < permits || (fair && !waiters.isEmpty() && waiters.peekFirst() != me)) {
                 if (!enqueued) {
                     waiters.addLast(me);
+                    waiterPermits.put(me, permits);
                     enqueued = true;
                 }
                 try {
@@ -114,9 +116,8 @@ public class RewindSemaphore extends Semaphore {
         } finally {
             if (enqueued && lock.isHeldByCurrentThread()) {
                 waiters.remove(me);
-                if (this.permits > 0 && !waiters.isEmpty()) {
-                    cond.signalAll();
-                }
+                waiterPermits.remove(me);
+                signalEligibleWaitersLocked();
             }
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
@@ -170,6 +171,7 @@ public class RewindSemaphore extends Semaphore {
                 }
                 if (!enqueued) {
                     waiters.addLast(me);
+                    waiterPermits.put(me, permits);
                     enqueued = true;
                 }
                 nanos = cond.awaitNanos(nanos);
@@ -180,12 +182,36 @@ public class RewindSemaphore extends Semaphore {
         } finally {
             if (enqueued && lock.isHeldByCurrentThread()) {
                 waiters.remove(me);
-                if (this.permits > 0 && !waiters.isEmpty()) {
-                    cond.signalAll();
-                }
+                waiterPermits.remove(me);
+                signalEligibleWaitersLocked();
             }
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
+            }
+        }
+    }
+
+    private void signalEligibleWaitersLocked() {
+        if (waiters.isEmpty()) {
+            return;
+        }
+        if (this.permits > 0) {
+            cond.signalAll();
+            return;
+        }
+        if (fair) {
+            Thread head = waiters.peekFirst();
+            Integer headPermits = head != null ? waiterPermits.get(head) : null;
+            if (headPermits != null && headPermits <= this.permits) {
+                cond.signalAll();
+            }
+            return;
+        }
+        for (Thread w : waiters) {
+            Integer wPermits = waiterPermits.get(w);
+            if (wPermits != null && wPermits <= this.permits) {
+                cond.signalAll();
+                return;
             }
         }
     }

@@ -472,7 +472,7 @@ public final class RewindAqsHooks {
         Thread me = Thread.currentThread();
         for (Thread t : targets) {
             if (t != me) {
-                sched.unpark(t, loc);
+                sched.unparkWithoutHb(t, loc);
             }
         }
     }
@@ -516,7 +516,7 @@ public final class RewindAqsHooks {
         if (targets != null) {
             for (Thread w : targets) {
                 if (w != t) {
-                    sched.unpark(w, loc);
+                    sched.unparkWithoutHb(w, loc);
                 }
             }
         }

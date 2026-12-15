@@ -3,7 +3,6 @@ package dev.rewind.rt;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
@@ -441,12 +440,18 @@ public class RewindLinkedBlockingDeque<E> extends LinkedBlockingDeque<E> {
         lock.lock();
         try {
             int n = 0;
-            while (n < maxElements && !items.isEmpty()) {
-                c.add(items.pollFirst());
-                n++;
-            }
-            if (n > 0) {
-                notFull.signalAll();
+            boolean removedAny = false;
+            try {
+                while (n < maxElements && !items.isEmpty()) {
+                    E e = items.pollFirst();
+                    removedAny = true;
+                    c.add(e);
+                    n++;
+                }
+            } finally {
+                if (removedAny) {
+                    notFull.signalAll();
+                }
             }
             return n;
         } finally {
@@ -571,21 +576,43 @@ public class RewindLinkedBlockingDeque<E> extends LinkedBlockingDeque<E> {
 
     @Override
     public Iterator<E> iterator() {
+        return ElementHb.snapshotIterator(toArray(), this::removeFirstEq);
+    }
+
+    @Override
+    public Iterator<E> descendingIterator() {
+        Object[] snap = toArray();
+        for (int i = 0, j = snap.length - 1; i < j; i++, j--) {
+            Object tmp = snap[i];
+            snap[i] = snap[j];
+            snap[j] = tmp;
+        }
+        return ElementHb.snapshotIterator(snap, this::removeLastEq);
+    }
+
+    private void removeFirstEq(Object o) {
+        if (o == null) {
+            return;
+        }
         lock.lock();
         try {
-            return new ArrayList<>(items).iterator();
+            if (ElementHb.removeFirstIdentity(items.iterator(), o)) {
+                notFull.signal();
+            }
         } finally {
             unlockIfHeld();
         }
     }
 
-    @Override
-    public Iterator<E> descendingIterator() {
+    private void removeLastEq(Object o) {
+        if (o == null) {
+            return;
+        }
         lock.lock();
         try {
-            List<E> snapshot = new ArrayList<>(items);
-            Collections.reverse(snapshot);
-            return snapshot.iterator();
+            if (ElementHb.removeFirstIdentity(items.descendingIterator(), o)) {
+                notFull.signal();
+            }
         } finally {
             unlockIfHeld();
         }
