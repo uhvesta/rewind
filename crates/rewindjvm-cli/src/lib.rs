@@ -3600,4 +3600,124 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
         let fp4 = resolved.adapter.launch_fingerprint(&req);
         assert_ne!(fp3, fp4);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn y_rust_03_jvm_backend_tracks_xx_flags_file_end_to_end() {
+        use crate::agent::tests::{
+            write_executable_java_stub, write_fake_file, EnvVarGuard, TestTempDir,
+        };
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_cli_common::commands::detect_inputs_drift;
+        use rewind_core::runner::RunMode;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env = EnvVarGuard::acquire(&[
+            "JAVA_HOME",
+            "REWIND_SKIP_GRADLE_PROBE",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+        ]);
+        _env.remove("REWIND_SKIP_GRADLE_PROBE");
+        _env.remove("JAVA_TOOL_OPTIONS");
+        _env.remove("_JAVA_OPTIONS");
+        _env.remove("JDK_JAVA_OPTIONS");
+
+        let root = TestTempDir::new("y-rust-03-backend");
+        let root_canon = std::fs::canonicalize(root.path()).unwrap();
+        let sub_dir = root_canon.join("subproject");
+        let jdk_dir = root_canon.join("jdk");
+        let java_exe = jdk_dir.join("bin/java");
+        write_executable_java_stub(&java_exe, "21.0.5");
+        _env.set("JAVA_HOME", &jdk_dir);
+
+        let agent_jar = root_canon.join("agent.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+        let main_jar = sub_dir.join("main.jar");
+        write_fake_file(&main_jar, &build_stored_jar_for_lib_test(&[("A.class", b"a1")]));
+
+        let flags_file = sub_dir.join("conf/app.flags");
+        write_fake_file(&flags_file, b"+UseSerialGC\n-UsePerfData\n");
+
+        let gradlew = root_canon.join("gradlew");
+        std::fs::write(
+            &gradlew,
+            format!(
+                "#!/bin/sh\n\
+                 echo 'REWIND_TEST_TASK_PATH=:subproject:test'\n\
+                 echo 'REWIND_TEST_PROJECT_DIR={sub}'\n\
+                 echo 'REWIND_TEST_WORKING_DIR={sub}'\n\
+                 echo 'REWIND_TEST_CLASSES_DIRS=main.jar'\n\
+                 echo 'REWIND_TEST_CLASSPATH=main.jar'\n\
+                 echo 'REWIND_TEST_JVM_ARGS_JSON=[]'\n\
+                 echo 'REWIND_TEST_SYSPROPS_JSON={{}}'\n",
+                sub = sub_dir.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--no-cache",
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--gradle-task",
+            ":subproject:test",
+            "--jvm-arg",
+            "-XX:Flags=conf/app.flags",
+            "--",
+            "SubTest#m",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let resolved = (JvmBackend { extra: cli.extra })
+            .resolve_for_check_in(&check_args, 1_000_000, &root_canon)
+            .unwrap();
+        assert!(!is_uncacheable_inputs_hash(&resolved.inputs_hash));
+
+        let mut req = dummy_run_request("SubTest#m");
+        req.mode = RunMode::Check;
+        let cmd = resolved
+            .adapter
+            .build_command(&req, &root_canon, &root_canon.join(".worker_config.json"))
+            .unwrap();
+        let fp1 = resolved.adapter.launch_fingerprint(&req);
+        assert!(!is_uncacheable_inputs_hash(&fp1));
+
+        let mut rec = dummy_run_record(&java_exe, &agent_jar);
+        rec.runtime_version = resolved.runtime_version.clone();
+        rec.target = resolved.target.clone();
+        rec.max_steps = check_args.max_steps;
+        rec.timeout_virtual_ns = 1_000_000;
+        rec.timezone = resolved.timezone.clone();
+        rec.locale = resolved.locale.clone();
+        rec.inputs_hash = resolved.inputs_hash.clone();
+        rec.command = std::iter::once(cmd.program.clone())
+            .chain(cmd.args.clone())
+            .collect();
+
+        let plain = JvmBackend {
+            extra: JvmCliExtra::default(),
+        };
+
+        // Mutating relative -XX:Flags= file invalidates both inputs_hash and launch_fingerprint.
+        write_fake_file(&flags_file, b"+UseSerialGC\n+UsePerfData\n");
+        let m1 = plain.resolve_for_existing_detailed_in(&rec, &root_canon).unwrap();
+        assert_ne!(m1.inputs_hash.as_deref(), Some(resolved.inputs_hash.as_str()));
+        assert!(detect_inputs_drift(&resolved.inputs_hash, m1.inputs_hash.as_deref().unwrap()).is_some());
+        let fp2 = resolved.adapter.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        // Removing the referenced flags file marks both inputs_hash and launch_fingerprint uncacheable.
+        std::fs::remove_file(&flags_file).unwrap();
+        let m_missing = plain.resolve_for_existing_detailed_in(&rec, &root_canon).unwrap();
+        assert!(is_uncacheable_inputs_hash(m_missing.inputs_hash.as_deref().unwrap()));
+        assert!(is_uncacheable_inputs_hash(&resolved.adapter.launch_fingerprint(&req)));
+    }
 }

@@ -170,11 +170,18 @@ public final class RewindAqsHooks {
     }
 
     public static boolean release(Object sync, int arg, String file, int line) {
-        RewindScheduler sched = managedScheduler();
+        RewindScheduler sched = activeScheduler();
         if (sched == null) {
             return ((AbstractQueuedSynchronizer) sync).release(arg);
         }
         String loc = RewindLoc.fileLoc(file, line);
+        if (!sched.shouldControlCurrentThread()) {
+            boolean released = ((AbstractQueuedSynchronizer) sync).release(arg);
+            if (released) {
+                wakeWaiters(sched, sync, loc);
+            }
+            return released;
+        }
         sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "release", loc);
         boolean released = ((AbstractQueuedSynchronizer) sync).release(arg);
         if (released) {
@@ -217,13 +224,20 @@ public final class RewindAqsHooks {
     }
 
     public static boolean releaseShared(Object sync, int arg, String file, int line) {
-        RewindScheduler sched = managedScheduler();
+        RewindScheduler sched = activeScheduler();
         if (sched == null) {
             return ((AbstractQueuedSynchronizer) sync).releaseShared(arg);
         }
         String loc = RewindLoc.fileLoc(file, line);
-        sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "releaseShared", loc);
         AbstractQueuedSynchronizer aqs = (AbstractQueuedSynchronizer) sync;
+        if (!sched.shouldControlCurrentThread()) {
+            boolean released = aqs.releaseShared(arg);
+            if (released) {
+                wakeWaiters(sched, sync, loc);
+            }
+            return released;
+        }
+        sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "releaseShared", loc);
         boolean trackState = canReadIntState();
         int stateBefore = trackState ? readIntState(aqs, 0) : 0;
         boolean released = aqs.releaseShared(arg);
@@ -269,11 +283,18 @@ public final class RewindAqsHooks {
     }
 
     public static boolean release(Object sync, long arg, String file, int line) {
-        RewindScheduler sched = managedScheduler();
+        RewindScheduler sched = activeScheduler();
         if (sched == null) {
             return ((AbstractQueuedLongSynchronizer) sync).release(arg);
         }
         String loc = RewindLoc.fileLoc(file, line);
+        if (!sched.shouldControlCurrentThread()) {
+            boolean released = ((AbstractQueuedLongSynchronizer) sync).release(arg);
+            if (released) {
+                wakeWaiters(sched, sync, loc);
+            }
+            return released;
+        }
         sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "release", loc);
         boolean released = ((AbstractQueuedLongSynchronizer) sync).release(arg);
         if (released) {
@@ -316,13 +337,20 @@ public final class RewindAqsHooks {
     }
 
     public static boolean releaseShared(Object sync, long arg, String file, int line) {
-        RewindScheduler sched = managedScheduler();
+        RewindScheduler sched = activeScheduler();
         if (sched == null) {
             return ((AbstractQueuedLongSynchronizer) sync).releaseShared(arg);
         }
         String loc = RewindLoc.fileLoc(file, line);
-        sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "releaseShared", loc);
         AbstractQueuedLongSynchronizer aqs = (AbstractQueuedLongSynchronizer) sync;
+        if (!sched.shouldControlCurrentThread()) {
+            boolean released = aqs.releaseShared(arg);
+            if (released) {
+                wakeWaiters(sched, sync, loc);
+            }
+            return released;
+        }
+        sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "releaseShared", loc);
         boolean trackState = canReadLongState();
         long stateBefore = trackState ? readLongState(aqs, 0L) : 0L;
         boolean released = aqs.releaseShared(arg);
@@ -361,11 +389,15 @@ public final class RewindAqsHooks {
 
     // ---- implementation ----
 
-    private static RewindScheduler managedScheduler() {
+    private static RewindScheduler activeScheduler() {
         if (!RewindScheduler.isActive()) {
             return null;
         }
-        RewindScheduler sched = RewindScheduler.current();
+        return RewindScheduler.current();
+    }
+
+    private static RewindScheduler managedScheduler() {
+        RewindScheduler sched = activeScheduler();
         if (sched != null && sched.shouldControlCurrentThread()) {
             return sched;
         }

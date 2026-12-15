@@ -639,6 +639,48 @@ fn build_cache_init_script(cache_dir: &Path) -> String {
          \t\t\tpush = true\n\
          \t\t}}\n\
          \t}}\n\
+         }}\n\
+         def rewindCcRequested = false\n\
+         try {{\n\
+         \trewindCcRequested = gradle.startParameter.metaClass.respondsTo(gradle.startParameter, \"isConfigurationCacheRequested\") && gradle.startParameter.isConfigurationCacheRequested()\n\
+         }} catch (Throwable ignored) {{}}\n\
+         if (!rewindCcRequested) {{\n\
+         \tdef rewindTaskProvenance = java.util.Collections.synchronizedList(new java.util.ArrayList())\n\
+         \tdef rewindRootRef = [null]\n\
+         \tgradle.projectsLoaded {{ g ->\n\
+         \t\ttry {{ rewindRootRef[0] = g.rootProject.projectDir.canonicalFile }} catch (Throwable ignored) {{}}\n\
+         \t}}\n\
+         \tgradle.taskGraph.afterTask {{ task ->\n\
+         \t\ttry {{\n\
+         \t\t\tdef rootFile = rewindRootRef[0]\n\
+         \t\t\tif (rootFile == null) return\n\
+         \t\t\tdef rootPath = rootFile.toPath()\n\
+         \t\t\tdef outs = new java.util.LinkedHashSet<String>()\n\
+         \t\t\ttask.outputs.files.files.each {{ f ->\n\
+         \t\t\t\ttry {{\n\
+         \t\t\t\t\tdef p = f.canonicalFile.toPath()\n\
+         \t\t\t\t\tif (p.startsWith(rootPath)) {{\n\
+         \t\t\t\t\t\tdef rel = rootPath.relativize(p).toString().replace(File.separatorChar, (char)'/')\n\
+         \t\t\t\t\t\tif (!rel.isEmpty()) outs.add(rel)\n\
+         \t\t\t\t\t}}\n\
+         \t\t\t\t}} catch (Throwable ignored) {{}}\n\
+         \t\t\t}}\n\
+         \t\t\tdef st = task.state\n\
+         \t\t\tdef outcome = st.skipped ? (st.skipMessage ?: \"SKIPPED\") : (st.failure != null ? \"FAILED\" : (st.didWork ? \"EXECUTED\" : \"UP-TO-DATE\"))\n\
+         \t\t\trewindTaskProvenance.add([taskPath: task.path, outcome: outcome, outputs: outs.toList()])\n\
+         \t\t}} catch (Throwable ignored) {{}}\n\
+         \t}}\n\
+         \tgradle.buildFinished {{\n\
+         \t\ttry {{\n\
+         \t\t\tdef rootFile = rewindRootRef[0]\n\
+         \t\t\tif (rootFile != null && !rewindTaskProvenance.isEmpty()) {{\n\
+         \t\t\t\tdef outDir = new File(rootFile, \".rewind\")\n\
+         \t\t\t\toutDir.mkdirs()\n\
+         \t\t\t\tdef outFile = new File(outDir, \"verify-cache-task-outputs.json\")\n\
+         \t\t\t\toutFile.setText(groovy.json.JsonOutput.toJson([tasks: rewindTaskProvenance]), \"UTF-8\")\n\
+         \t\t\t}}\n\
+         \t\t}} catch (Throwable ignored) {{}}\n\
+         \t}}\n\
          }}\n"
     )
 }
@@ -1270,7 +1312,13 @@ impl OutputArtifactDiff {
     fn is_pure_timestamp_only(&self) -> bool {
         self.report.as_ref().is_some_and(|r| {
             r.kind == ArtifactDiffKind::TimestampOnly
+                && r.only_in_a == 0
+                && r.only_in_b == 0
+                && r.content_changed == 0
+                && r.order_changed == 0
+                && r.metadata_changed == 0
                 && !self.categories.iter().any(|c| *c != DiffCategory::Timestamp)
+                && !r.categories.iter().any(|c| *c != DiffCategory::Timestamp)
         })
     }
 }
@@ -2238,6 +2286,318 @@ pub(crate) fn assemble_gradle_args(
     args
 }
 
+#[derive(Default)]
+struct TaskOutputProvenance {
+    output_to_tasks: BTreeMap<String, BTreeSet<String>>,
+    dir_b_manifest_outcomes: BTreeMap<String, String>,
+}
+
+fn normalize_provenance_rel_path(raw: &str, roots: &[&Path]) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if cfg!(windows) {
+        trimmed.replace('\\', "/")
+    } else {
+        trimmed.to_string()
+    };
+    let p = Path::new(&candidate);
+    if p.is_absolute() {
+        for &root in roots {
+            if let Ok(rel) = p.strip_prefix(root) {
+                let norm = format_normal_rel_path(rel);
+                if !norm.is_empty() {
+                    return Some(norm);
+                }
+            }
+            if let Ok(canon_root) = fs::canonicalize(root) {
+                if let Ok(rel) = p.strip_prefix(&canon_root) {
+                    let norm = format_normal_rel_path(rel);
+                    if !norm.is_empty() {
+                        return Some(norm);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    let stripped = candidate.trim_start_matches("./").trim_end_matches('/');
+    if stripped.is_empty() || stripped == "." {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+fn collect_provenance_paths_from_value(
+    val: Option<&serde_json::Value>,
+    roots: &[&Path],
+    out: &mut Vec<String>,
+) {
+    let Some(val) = val else {
+        return;
+    };
+    match val {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                match item {
+                    serde_json::Value::String(s) => {
+                        if let Some(norm) = normalize_provenance_rel_path(s, roots) {
+                            out.push(norm);
+                        }
+                    }
+                    serde_json::Value::Object(obj) => {
+                        if let Some(s) = obj.get("path").and_then(|v| v.as_str()) {
+                            if let Some(norm) = normalize_provenance_rel_path(s, roots) {
+                                out.push(norm);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            for k in obj.keys() {
+                if let Some(norm) = normalize_provenance_rel_path(k, roots) {
+                    out.push(norm);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn load_provenance_file_into(
+    path: &Path,
+    roots: &[&Path],
+    record_outcomes: bool,
+    provenance: &mut TaskOutputProvenance,
+) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let mut loaded_any = false;
+    if let Some(map) = val.get("artifactWriters").and_then(|v| v.as_object()) {
+        for (out_path, task_val) in map {
+            if let (Some(task), Some(norm)) = (
+                task_val.as_str().map(str::trim).filter(|s| !s.is_empty()),
+                normalize_provenance_rel_path(out_path, roots),
+            ) {
+                provenance
+                    .output_to_tasks
+                    .entry(norm)
+                    .or_default()
+                    .insert(task.to_string());
+                loaded_any = true;
+            }
+        }
+    }
+    if let Some(tasks) = val.get("tasks").and_then(|v| v.as_array()) {
+        for task_val in tasks {
+            let Some(obj) = task_val.as_object() else {
+                continue;
+            };
+            let Some(task_path) = obj
+                .get("taskPath")
+                .or_else(|| obj.get("task_path"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if record_outcomes {
+                let manifest_outcome = obj
+                    .get("outcome")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .map(|s| if s == "EXECUTED" { "" } else { s })
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let did_work = obj.get("didWork").and_then(|v| v.as_bool())?;
+                        let skipped = obj.get("skipped").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if did_work && !skipped {
+                            Some(String::new())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(outcome) = manifest_outcome {
+                    provenance
+                        .dir_b_manifest_outcomes
+                        .entry(task_path.to_string())
+                        .or_insert(outcome);
+                }
+            }
+            let mut paths = Vec::new();
+            for key in [
+                "outputs",
+                "outputFiles",
+                "output_files",
+                "outputDirs",
+                "output_dirs",
+                "declaredOutputs",
+                "declared_outputs",
+                "outputPaths",
+                "output_paths",
+            ] {
+                collect_provenance_paths_from_value(obj.get(key), roots, &mut paths);
+            }
+            if !paths.is_empty() {
+                loaded_any = true;
+                for norm in paths {
+                    provenance
+                        .output_to_tasks
+                        .entry(norm)
+                        .or_default()
+                        .insert(task_path.to_string());
+                }
+            }
+        }
+    }
+    loaded_any
+}
+
+fn collect_verify_cache_provenance(
+    dir_b: &Path,
+    dir_b_clean: &Path,
+    project_dir: &Path,
+) -> TaskOutputProvenance {
+    const MANIFEST_RELS: &[&str] = &[
+        ".rewind/verify-cache-task-outputs.json",
+        "build/reports/rewind/task-io-manifest.json",
+        ".rewind/task-io-manifest.json",
+        "build/reports/rewind/cache-fingerprints.json",
+        "build/reports/rewind/artifact-writers.json",
+        ".rewind/artifact-writers.json",
+    ];
+    let roots = [dir_b, dir_b_clean, project_dir];
+    let mut provenance = TaskOutputProvenance::default();
+    let mut loaded_from_runs = false;
+
+    for rel in MANIFEST_RELS {
+        if load_provenance_file_into(&dir_b.join(rel), &roots, true, &mut provenance) {
+            loaded_from_runs = true;
+        }
+    }
+    for rel in MANIFEST_RELS {
+        if load_provenance_file_into(&dir_b_clean.join(rel), &roots, false, &mut provenance) {
+            loaded_from_runs = true;
+        }
+    }
+    if !loaded_from_runs {
+        for rel in MANIFEST_RELS {
+            load_provenance_file_into(&project_dir.join(rel), &roots, false, &mut provenance);
+        }
+    }
+    provenance
+}
+
+fn lookup_task_outcome<'a>(outcomes: &'a BTreeMap<String, String>, task: &str) -> Option<&'a str> {
+    if let Some(v) = outcomes.get(task) {
+        return Some(v.as_str());
+    }
+    let norm = task.trim_start_matches(':');
+    outcomes
+        .iter()
+        .find(|(k, _)| k.trim_start_matches(':') == norm)
+        .map(|(_, v)| v.as_str())
+}
+
+fn task_matches_set(tasks: &[String], candidate: &str) -> bool {
+    let norm = candidate.trim_start_matches(':');
+    tasks
+        .iter()
+        .any(|t| t == candidate || t.trim_start_matches(':') == norm)
+}
+
+fn resolve_output_owners(
+    rel_path: &str,
+    report: Option<&ArtifactDiffReport>,
+    provenance: &TaskOutputProvenance,
+) -> BTreeSet<String> {
+    let mut owners = BTreeSet::new();
+    for (manifest_path, tasks) in &provenance.output_to_tasks {
+        if manifest_path == rel_path
+            || rel_path.starts_with(&format!("{manifest_path}/"))
+            || manifest_path.starts_with(&format!("{rel_path}/"))
+        {
+            owners.extend(tasks.iter().cloned());
+        }
+    }
+    if let Some(rep) = report {
+        for task in rep.writer_attribution.values() {
+            let trimmed = task.trim();
+            if !trimmed.is_empty() {
+                owners.insert(trimmed.to_string());
+            }
+        }
+    }
+    owners
+}
+
+fn output_embeds_workspace_root(canon_ws: &Path, rel: &Path, target_root: &Path) -> bool {
+    match inspect_workspace_output(canon_ws, rel) {
+        Ok(WorkspaceOutput::RegularFile(path)) | Ok(WorkspaceOutput::Directory(path)) => {
+            !workspace_root_evidence(&path, target_root).is_empty()
+        }
+        Ok(WorkspaceOutput::ContainedFileSymlink {
+            logical_target,
+            resolved_file,
+        }) => {
+            !symlink_target_embeds_root(&logical_target.to_string_lossy(), &[target_root]).is_empty()
+                || !workspace_root_evidence(&resolved_file, target_root).is_empty()
+        }
+        _ => false,
+    }
+}
+
+fn is_explicitly_uncached_output(
+    diff: &OutputArtifactDiff,
+    canon_b: &Path,
+    dir_a: &Path,
+    provenance: &TaskOutputProvenance,
+    from_cache_tasks: &[String],
+    outcomes_b: &BTreeMap<String, String>,
+    outcomes_clean: &BTreeMap<String, String>,
+) -> bool {
+    if is_uncompared_status(&diff.status) {
+        return false;
+    }
+    let owners = resolve_output_owners(&diff.relative_path, diff.report.as_ref(), provenance);
+    if owners.is_empty() {
+        return false;
+    }
+    let all_owners_uncached_executed = owners.iter().all(|owner| {
+        if task_matches_set(from_cache_tasks, owner) {
+            return false;
+        }
+        let outcome_b = lookup_task_outcome(outcomes_b, owner)
+            .or_else(|| lookup_task_outcome(&provenance.dir_b_manifest_outcomes, owner));
+        let Some(ob) = outcome_b else {
+            return false;
+        };
+        if !ob.is_empty() {
+            return false;
+        }
+        if let Some(oc) = lookup_task_outcome(outcomes_clean, owner) {
+            if !oc.is_empty() {
+                return false;
+            }
+        }
+        true
+    });
+    if !all_owners_uncached_executed {
+        return false;
+    }
+    !output_embeds_workspace_root(canon_b, Path::new(&diff.relative_path), dir_a)
+}
+
 /// Run the 3-step build-cache relocatability proof using a custom/mock Gradle runner.
 ///
 /// Steps:
@@ -2519,15 +2879,72 @@ where
         &explicit_outputs,
         cfg.max_diff_entries,
     )?;
-    let (mismatched, timestamps) = cmp.relocation_counts();
-    let compared_outputs = cmp
+
+    let outcomes_a = parse_gradle_task_outcomes(&out_a.stdout, &out_a.stderr);
+    let outcomes_b = parse_gradle_task_outcomes(&out_b.stdout, &out_b.stderr);
+    let outcomes_clean = parse_gradle_task_outcomes(&out_clean.stdout, &out_clean.stderr);
+    let provenance = collect_verify_cache_provenance(&dir_b, &dir_b_clean, &cfg.project_dir);
+    let canon_b = fs::canonicalize(&dir_b).unwrap_or_else(|_| dir_b.to_path_buf());
+    let from_cache_list = &runs[1].from_cache_tasks;
+
+    let mut attributed_diffs = Vec::new();
+    let mut ignored_uncached_differing = Vec::new();
+    let mut ignored_uncached_total = 0usize;
+    for d in cmp.diffs {
+        if is_explicitly_uncached_output(
+            &d,
+            &canon_b,
+            &dir_a,
+            &provenance,
+            from_cache_list,
+            &outcomes_b,
+            &outcomes_clean,
+        ) {
+            ignored_uncached_total += 1;
+            if !d.identical {
+                ignored_uncached_differing.push(d.relative_path);
+            }
+        } else {
+            attributed_diffs.push(d);
+        }
+    }
+
+    let filtered_summary = OutputComparisonSummary {
+        all_identical: attributed_diffs.iter().all(|d| d.identical),
+        diffs: attributed_diffs,
+        categories: Vec::new(),
+        remediations: Vec::new(),
+        embedded_absolute_path: false,
+    };
+    let (mismatched, timestamps) = filtered_summary.relocation_counts();
+    let compared_outputs = filtered_summary
         .diffs
         .iter()
         .filter(|d| !is_uncompared_status(&d.status))
         .count();
-    let identical_outputs = cmp.diffs.iter().filter(|d| d.identical).count();
-    let differing: Vec<OutputArtifactDiff> =
-        cmp.diffs.into_iter().filter(|d| !d.identical).collect();
+    let identical_outputs = filtered_summary
+        .diffs
+        .iter()
+        .filter(|d| d.identical)
+        .count();
+    let differing: Vec<OutputArtifactDiff> = filtered_summary
+        .diffs
+        .into_iter()
+        .filter(|d| !d.identical)
+        .collect();
+    let mut filtered_cat_set = BTreeSet::new();
+    for d in &differing {
+        for &cat in &d.categories {
+            filtered_cat_set.insert(cat);
+        }
+    }
+    let categories: Vec<DiffCategory> = filtered_cat_set.into_iter().collect();
+    let remediations: Vec<String> = categories
+        .iter()
+        .map(|&c| remediation_for_category(c).to_string())
+        .collect();
+    let embedded_absolute_path = categories.contains(&DiffCategory::EmbeddedAbsolutePath);
+
     let is_timestamp_only = |d: &OutputArtifactDiff| d.is_pure_timestamp_only();
     let is_missing_in_both = |d: &OutputArtifactDiff| d.status == "missing_in_both";
     let is_unverified_symlink = |d: &OutputArtifactDiff| {
@@ -2577,8 +2994,6 @@ where
         "{compared_outputs} output(s) compared, {identical_outputs} identical, {timestamps} timestamp-only"
     );
 
-    let outcomes_a = parse_gradle_task_outcomes(&out_a.stdout, &out_a.stderr);
-    let outcomes_b = parse_gradle_task_outcomes(&out_b.stdout, &out_b.stderr);
     let reexecuted_in_b: Vec<String> = outcomes_b
         .iter()
         .filter(|(task, out_b_status)| {
@@ -2710,7 +3125,13 @@ where
             format!("Build-cache relocatability INCONCLUSIVE: {reason} ({checked})."),
         )
     } else if compared_outputs == 0 {
-        let reason = "FROM-CACHE hits were observed but no build outputs were discovered to compare (pass --output-path)".to_string();
+        let reason = if ignored_uncached_total > 0 {
+            format!(
+                "FROM-CACHE hits were observed, but all {ignored_uncached_total} discovered output(s) belonged to uncached task(s) with 0 cached outputs to compare (pass --output-path for cached outputs)"
+            )
+        } else {
+            "FROM-CACHE hits were observed but no build outputs were discovered to compare (pass --output-path)".to_string()
+        };
         (
             CacheRelocationVerdict::Inconclusive,
             Some(reason.clone()),
@@ -2725,11 +3146,20 @@ where
         } else {
             String::new()
         };
+        let uncached_note = if !ignored_uncached_differing.is_empty() {
+            format!(
+                "; excluded {} uncached task output(s): {}",
+                ignored_uncached_differing.len(),
+                ignored_uncached_differing.join(", ")
+            )
+        } else {
+            String::new()
+        };
         (
             CacheRelocationVerdict::Relocatable,
             None,
             format!(
-                "Build cache is relocatable across distinct workspace paths ({checked}, FROM-CACHE observed{ts_note})."
+                "Build cache is relocatable across distinct workspace paths ({checked}, FROM-CACHE observed{ts_note}{uncached_note})."
             ),
         )
     };
@@ -2743,15 +3173,15 @@ where
         identical_outputs,
         non_reproducible_outputs,
         from_cache_observed,
-        embedded_absolute_path: cmp.embedded_absolute_path,
+        embedded_absolute_path,
         cache_dir: cache_dir.to_string_lossy().into_owned(),
         dir_a: dir_a.to_string_lossy().into_owned(),
         dir_b: dir_b.to_string_lossy().into_owned(),
         dir_b_clean: dir_b_clean.to_string_lossy().into_owned(),
         runs,
         diffs: differing,
-        categories: cmp.categories,
-        remediations: cmp.remediations,
+        categories,
+        remediations,
         failure_detail: None,
         summary,
     })
@@ -5147,5 +5577,380 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
                 PathBuf::from("build/libs/result "),
             ]
         );
+    }
+
+    #[test]
+    fn y_stat_02_verify_cache_rejects_jar_with_reordered_local_headers_and_timestamp_diff() {
+        fn build_reordered_lfh_zip(manifest_first: bool, dos_time: u16) -> Vec<u8> {
+            let entries: [(&str, &[u8]); 2] = if manifest_first {
+                [
+                    ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\nMain-Class: App\r\n"),
+                    ("App.class", b"\xCA\xFE\xBA\xBEapp"),
+                ]
+            } else {
+                [
+                    ("App.class", b"\xCA\xFE\xBA\xBEapp"),
+                    ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\nMain-Class: App\r\n"),
+                ]
+            };
+            let mut out = Vec::new();
+            let mut offsets = [0u32; 2];
+            for (i, (name, data)) in entries.iter().enumerate() {
+                offsets[i] = out.len() as u32;
+                let crc = crate::artifact_diff::crc32_ieee(data);
+                let len = data.len() as u32;
+                let name_bytes = name.as_bytes();
+                out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&dos_time.to_le_bytes());
+                out.extend_from_slice(&33u16.to_le_bytes());
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(name_bytes);
+                out.extend_from_slice(data);
+            }
+            // Keep Central Directory sorted identically in both: [App.class, META-INF/MANIFEST.MF].
+            let cd_indices = if manifest_first { [1usize, 0usize] } else { [0usize, 1usize] };
+            let cd_offset = out.len() as u32;
+            let mut cd = Vec::new();
+            for idx in cd_indices {
+                let (name, data) = entries[idx];
+                let crc = crate::artifact_diff::crc32_ieee(data);
+                let len = data.len() as u32;
+                let name_bytes = name.as_bytes();
+                cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                cd.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&dos_time.to_le_bytes());
+                cd.extend_from_slice(&33u16.to_le_bytes());
+                cd.extend_from_slice(&crc.to_le_bytes());
+                cd.extend_from_slice(&len.to_le_bytes());
+                cd.extend_from_slice(&len.to_le_bytes());
+                cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
+                cd.extend_from_slice(&offsets[idx].to_le_bytes());
+                cd.extend_from_slice(name_bytes);
+            }
+            let cd_size = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_offset.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        let report = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            let bytes = if run == 2 {
+                build_reordered_lfh_zip(false, 2)
+            } else {
+                build_reordered_lfh_zip(true, 1)
+            };
+            write_out(dir, "build/libs/app.jar", &bytes)
+        });
+        assert!(
+            !report.relocatable,
+            "JAR with physically reordered local headers and timestamp diffs must NOT pass as Relocatable: {report:?}"
+        );
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotReproducible);
+        assert!(report.categories.contains(&DiffCategory::EntryOrder));
+        assert_ne!(
+            report.diffs[0].report.as_ref().map(|r| r.kind),
+            Some(ArtifactDiffKind::TimestampOnly)
+        );
+    }
+
+    #[test]
+    fn y_stat_04_uncached_task_workspace_outputs_do_not_falsely_invalidate_cache_relocatability() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+
+        let write_provenance = |work_dir: &Path, include_cached_jar: bool| -> Result<()> {
+            let mut tasks = vec![serde_json::json!({
+                "taskPath": ":writeEnvReport",
+                "outputFiles": ["build/generated/env-report.txt"]
+            })];
+            if include_cached_jar {
+                tasks.push(serde_json::json!({
+                    "taskPath": ":jar",
+                    "outputFiles": ["build/libs/app.jar"]
+                }));
+            }
+            let manifest = serde_json::json!({ "tasks": tasks });
+            write_out(
+                work_dir,
+                "build/reports/rewind/task-io-manifest.json",
+                serde_json::to_string(&manifest)?.as_bytes(),
+            )
+        };
+
+        // 1. `:jar` is FROM-CACHE (identical) while uncached `:writeEnvReport` runs independently
+        //    in dirB and dirB_clean, embedding each workspace's own path -> MUST be Relocatable!
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["build".to_string()],
+            output_paths: Vec::new(),
+            gradle_args: Vec::new(),
+            max_diff_entries: 32,
+        };
+        let valid_empty_zip: &[u8] =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let mut call = 0usize;
+        let report_relocatable = verify_build_cache_with_runner(&cfg, |inv| {
+            call += 1;
+            write_out(&inv.work_dir, "build/libs/app.jar", valid_empty_zip)?;
+            write_out(
+                &inv.work_dir,
+                "build/generated/env-report.txt",
+                format!("cwd={}\n", inv.work_dir.display()).as_bytes(),
+            )?;
+            write_provenance(&inv.work_dir, true)?;
+            if call == 1 {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-jar"), valid_empty_zip)?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else if call == 2 {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar FROM-CACHE\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n"
+                        .to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+
+        assert!(
+            report_relocatable.relocatable,
+            "uncached task output embedding its own workspace path must not invalidate cache relocatability: {report_relocatable:?}"
+        );
+        assert_eq!(report_relocatable.verdict, CacheRelocationVerdict::Relocatable);
+        assert!(!report_relocatable.embedded_absolute_path);
+        assert_eq!(report_relocatable.compared_outputs, 1);
+        assert_eq!(report_relocatable.identical_outputs, 1);
+        assert!(report_relocatable.diffs.is_empty());
+        assert!(report_relocatable
+            .summary
+            .contains("excluded 1 uncached task output(s): build/generated/env-report.txt"));
+
+        // 2. If the uncached task output leaks dirA's path (cross-workspace contamination),
+        //    it MUST still fail as NotRelocatable!
+        let mut call_leak = 0usize;
+        let dir_a_holder = std::sync::Mutex::new(None::<PathBuf>);
+        let report_dir_a_leak = verify_build_cache_with_runner(&cfg, |inv| {
+            call_leak += 1;
+            write_out(&inv.work_dir, "build/libs/app.jar", valid_empty_zip)?;
+            write_provenance(&inv.work_dir, true)?;
+            if call_leak == 1 {
+                *dir_a_holder.lock().unwrap() = Some(inv.work_dir.clone());
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-jar"), valid_empty_zip)?;
+                write_out(
+                    &inv.work_dir,
+                    "build/generated/env-report.txt",
+                    format!("cwd={}\n", inv.work_dir.display()).as_bytes(),
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else if call_leak == 2 {
+                let dir_a = dir_a_holder.lock().unwrap().clone().unwrap();
+                write_out(
+                    &inv.work_dir,
+                    "build/generated/env-report.txt",
+                    format!("leaked_from_a={}\n", dir_a.display()).as_bytes(),
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar FROM-CACHE\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n"
+                        .to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                write_out(
+                    &inv.work_dir,
+                    "build/generated/env-report.txt",
+                    format!("cwd={}\n", inv.work_dir.display()).as_bytes(),
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert!(!report_dir_a_leak.relocatable);
+        assert_eq!(
+            report_dir_a_leak.verdict,
+            CacheRelocationVerdict::NotRelocatable
+        );
+        assert!(report_dir_a_leak.embedded_absolute_path);
+
+        // 3. When ONLY uncached task outputs are compared (0 cached/unknown-owner outputs),
+        //    verdict must be Inconclusive rather than falsely certifying Relocatable.
+        let cfg_only_uncached = VerifyCacheConfig {
+            output_paths: vec!["build/generated/env-report.txt".to_string()],
+            ..cfg.clone()
+        };
+        let mut call_uncached_only = 0usize;
+        let report_inconclusive = verify_build_cache_with_runner(&cfg_only_uncached, |inv| {
+            call_uncached_only += 1;
+            write_out(
+                &inv.work_dir,
+                "build/generated/env-report.txt",
+                format!("cwd={}\n", inv.work_dir.display()).as_bytes(),
+            )?;
+            write_provenance(&inv.work_dir, false)?;
+            if call_uncached_only == 1 {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-jar"), valid_empty_zip)?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else if call_uncached_only == 2 {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar FROM-CACHE\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n"
+                        .to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert!(!report_inconclusive.relocatable);
+        assert_eq!(
+            report_inconclusive.verdict,
+            CacheRelocationVerdict::Inconclusive
+        );
+        assert_eq!(report_inconclusive.compared_outputs, 0);
+
+        // 4. Unknown-owner differing outputs (no provenance) still fail conservatively.
+        let mut call_unknown = 0usize;
+        let report_unknown_owner = verify_build_cache_with_runner(&cfg, |inv| {
+            call_unknown += 1;
+            write_out(&inv.work_dir, "build/libs/app.jar", valid_empty_zip)?;
+            write_out(
+                &inv.work_dir,
+                "build/generated/env-report.txt",
+                format!("cwd={}\n", inv.work_dir.display()).as_bytes(),
+            )?;
+            if call_unknown == 1 {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-jar"), valid_empty_zip)?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else if call_unknown == 2 {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar FROM-CACHE\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n"
+                        .to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert!(!report_unknown_owner.relocatable);
+        assert_eq!(
+            report_unknown_owner.verdict,
+            CacheRelocationVerdict::NotRelocatable
+        );
+
+        // 5. `.rewind/verify-cache-task-outputs.json` with `outputDirs` provenance (as emitted by
+        //    `build_cache_init_script`) also distinguishes uncached vs FROM-CACHE tasks.
+        assert!(build_cache_init_script(proj.path()).contains("verify-cache-task-outputs.json"));
+        let mut call_init_fmt = 0usize;
+        let report_init_fmt = verify_build_cache_with_runner(&cfg, |inv| {
+            call_init_fmt += 1;
+            write_out(&inv.work_dir, "build/libs/app.jar", valid_empty_zip)?;
+            write_out(
+                &inv.work_dir,
+                "build/generated/sub/info.txt",
+                format!("ws={}\n", inv.work_dir.display()).as_bytes(),
+            )?;
+            if call_init_fmt == 1 {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-jar"), valid_empty_zip)?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else if call_init_fmt == 2 {
+                let prov = serde_json::json!({
+                    "tasks": [
+                        { "taskPath": ":jar", "outcome": "FROM-CACHE", "outputs": ["build/libs/app.jar"] },
+                        { "taskPath": ":writeEnvReport", "outcome": "EXECUTED", "outputs": ["build/generated"] }
+                    ]
+                });
+                write_out(
+                    &inv.work_dir,
+                    ".rewind/verify-cache-task-outputs.json",
+                    serde_json::to_string(&prov)?.as_bytes(),
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar FROM-CACHE\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n"
+                        .to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :writeEnvReport\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert!(
+            report_init_fmt.relocatable,
+            "verify-cache-task-outputs.json outputDir provenance must pass Relocatable: {report_init_fmt:?}"
+        );
+        assert_eq!(report_init_fmt.compared_outputs, 1);
     }
 }

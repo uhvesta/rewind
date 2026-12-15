@@ -44,6 +44,7 @@ import java.util.concurrent.ConcurrentHashMap
 import javax.tools.Diagnostic
 import javax.tools.DiagnosticCollector
 import javax.tools.JavaFileObject
+import javax.tools.StandardLocation
 import javax.tools.ToolProvider
 
 /**
@@ -165,7 +166,9 @@ object RewindGradleTaskWorker {
                     compilerArgs = compilerArgs,
                     sourceFiles = sourceFiles,
                     release = release,
-                    encoding = encoding
+                    encoding = encoding,
+                    sourceCompatibility = sourceCompat,
+                    targetCompatibility = targetCompat
                 )
 
                 payload["bundleKind"] = KIND_JAVA_COMPILE
@@ -233,7 +236,7 @@ object RewindGradleTaskWorker {
                         }
                     }
                     out
-                }.getOrDefault(emptyMap())
+                }.getOrNull()
                 val systemProperties = runCatching {
                     val out = LinkedHashMap<String, String>()
                     for ((k, v) in task.systemProperties) {
@@ -311,7 +314,9 @@ object RewindGradleTaskWorker {
         sourceFiles: List<String>,
         compilerArgs: List<String> = emptyList(),
         release: Int? = null,
-        encoding: String? = null
+        encoding: String? = null,
+        sourceCompatibility: String? = null,
+        targetCompatibility: String? = null
     ): File {
         bundleFile.parentFile?.mkdirs()
         val argfile = File(bundleFile.parentFile, "${bundleFile.nameWithoutExtension}.argfile")
@@ -321,7 +326,9 @@ object RewindGradleTaskWorker {
             compilerArgs = compilerArgs,
             sourceFiles = sourceFiles,
             release = release,
-            encoding = encoding
+            encoding = encoding,
+            sourceCompatibility = sourceCompatibility,
+            targetCompatibility = targetCompatibility
         )
         atomicWriteText(argfile, argfileContent)
 
@@ -341,8 +348,8 @@ object RewindGradleTaskWorker {
             "compilerArgs" to compilerArgs,
             "encoding" to encoding,
             "release" to release,
-            "sourceCompatibility" to null,
-            "targetCompatibility" to null,
+            "sourceCompatibility" to sourceCompatibility,
+            "targetCompatibility" to targetCompatibility,
             "argfilePath" to argfile.absolutePath,
             "failureClass" to null,
             "failureMessage" to null,
@@ -360,17 +367,19 @@ object RewindGradleTaskWorker {
         mainClass: String,
         args: List<String>,
         classpath: List<String>,
-        environment: Map<String, String> = emptyMap(),
+        environment: Map<String, String>? = null,
         systemProperties: Map<String, String> = emptyMap(),
         outputDirs: List<String> = emptyList(),
         jvmArgs: List<String> = emptyList()
     ): File {
         bundleFile.parentFile?.mkdirs()
         val redactedJvmArgs = jvmArgs.map { redactSensitiveJvmArg(it) }
-        val filteredEnvironment = LinkedHashMap<String, String>().apply {
-            for ((k, v) in environment) {
-                if (!isSensitiveEnvKey(k)) {
-                    put(k, scrubUrlUserinfo(v))
+        val filteredEnvironment = environment?.let { env ->
+            LinkedHashMap<String, String>().apply {
+                for ((k, v) in env) {
+                    if (!isSensitiveEnvKey(k)) {
+                        put(k, scrubUrlUserinfo(v))
+                    }
                 }
             }
         }
@@ -831,6 +840,8 @@ object RewindGradleTaskWorker {
         val (sourceFiles, compilerArgs) = resolveJavaCompileSourcesAndArgs(obj)
         val encoding = RewindJson.asString(obj["encoding"])?.trim()?.takeIf { it.isNotEmpty() }
         val release = obj["release"]?.let { RewindJson.asInt(it, -1) }?.takeIf { it > 0 }
+        val sourceCompatibility = RewindJson.asString(obj["sourceCompatibility"])?.trim()?.takeIf { it.isNotEmpty() }
+        val targetCompatibility = RewindJson.asString(obj["targetCompatibility"])?.trim()?.takeIf { it.isNotEmpty() }
 
         if (sourceFiles.isEmpty()) {
             return ReplayResult(
@@ -843,36 +854,24 @@ object RewindGradleTaskWorker {
             )
         }
 
-        val options = ArrayList<String>()
-        if (destinationDir != null) {
-            options.add("-d")
-            options.add(destinationDir)
-        }
-        if (classpath.isNotEmpty()) {
-            options.add("-cp")
-            options.add(classpath.joinToString(File.pathSeparator))
-        }
-        if (release != null) {
-            options.add("--release")
-            options.add(release.toString())
-        }
-        if (encoding != null) {
-            options.add("-encoding")
-            options.add(encoding)
-        }
-        appendFilteredCompilerArgs(
-            target = options,
-            rawArgs = compilerArgs,
-            skipDest = destinationDir != null,
-            skipCp = classpath.isNotEmpty(),
-            skipRelease = release != null,
-            skipEncoding = encoding != null
+        val options = buildJavaCompileOptions(
+            destinationDir = destinationDir,
+            classpath = classpath,
+            compilerArgs = compilerArgs,
+            release = release,
+            encoding = encoding,
+            sourceCompatibility = sourceCompatibility,
+            targetCompatibility = targetCompatibility
         )
 
         val diagnostics = DiagnosticCollector<JavaFileObject>()
         val charset = encoding?.let { runCatching { Charset.forName(it) }.getOrNull() }
         return try {
             compiler.getStandardFileManager(diagnostics, Locale.ROOT, charset).use { fm ->
+                if (classpath.isEmpty() && !hasExplicitClasspathArg(compilerArgs)) {
+                    // Prevent javac from inheriting the worker JVM's application classpath or CWD.
+                    fm.setLocation(StandardLocation.CLASS_PATH, emptyList())
+                }
                 val units = fm.getJavaFileObjectsFromStrings(sourceFiles)
                 val ok = withRedirectedStdio {
                     val task = compiler.getTask(null, fm, diagnostics, options, null, units)
@@ -932,8 +931,10 @@ object RewindGradleTaskWorker {
         val jvmArgs = RewindJson.asStringList(obj["jvmArgs"])
         val workingDirPath = RewindJson.asString(obj["workingDir"])?.takeIf { it.isNotEmpty() } ?: projectDir
         val executable = RewindJson.asString(obj["executable"])?.takeIf { it.isNotEmpty() }
+        val rawEnvironment = obj["environment"]
+        val hasExplicitEnvironment = rawEnvironment is Map<*, *>
         val envMap = LinkedHashMap<String, String>().apply {
-            putAll(RewindJson.asStringMap(obj["environment"]))
+            putAll(RewindJson.asStringMap(rawEnvironment))
             if (overrideEnv != null) putAll(overrideEnv)
         }
         val sysProps = RewindJson.asStringMap(obj["systemProperties"])
@@ -941,6 +942,7 @@ object RewindGradleTaskWorker {
             normalizePath(File(workingDirPath)) != normalizePath(File(".")) &&
             (projectDir.isNullOrBlank() || normalizePath(File(workingDirPath)) != normalizePath(File(projectDir)))
         val useFork = fork ||
+            hasExplicitEnvironment ||
             envMap.isNotEmpty() ||
             executable != null ||
             jvmArgs.isNotEmpty() ||
@@ -968,6 +970,9 @@ object RewindGradleTaskWorker {
                 if (workingDirPath != null) {
                     val wd = File(workingDirPath)
                     if (wd.isDirectory) pb.directory(wd)
+                }
+                if (hasExplicitEnvironment) {
+                    pb.environment().clear()
                 }
                 if (envMap.isNotEmpty()) {
                     pb.environment().putAll(envMap)
@@ -1330,14 +1335,35 @@ object RewindGradleTaskWorker {
         else -> null
     }
 
-    private fun formatJavaCompileArgfile(
+    private fun hasExplicitLanguageLevelArg(compilerArgs: List<String>): Boolean =
+        compilerArgs.any { arg ->
+            arg == "--release" ||
+                arg.startsWith("--release=") ||
+                arg == "-source" ||
+                arg == "--source" ||
+                arg.startsWith("--source=") ||
+                arg == "-target" ||
+                arg == "--target" ||
+                arg.startsWith("--target=")
+        }
+
+    private fun hasExplicitClasspathArg(compilerArgs: List<String>): Boolean =
+        compilerArgs.any { arg ->
+            arg == "-cp" ||
+                arg == "-classpath" ||
+                arg == "--class-path" ||
+                arg.startsWith("--class-path=")
+        }
+
+    private fun buildJavaCompileOptions(
         destinationDir: String?,
         classpath: List<String>,
         compilerArgs: List<String>,
-        sourceFiles: List<String>,
         release: Int?,
-        encoding: String?
-    ): String {
+        encoding: String?,
+        sourceCompatibility: String?,
+        targetCompatibility: String?
+    ): MutableList<String> {
         val args = ArrayList<String>()
         if (!destinationDir.isNullOrBlank()) {
             args.add("-d")
@@ -1350,6 +1376,15 @@ object RewindGradleTaskWorker {
         if (release != null) {
             args.add("--release")
             args.add(release.toString())
+        } else if (!hasExplicitLanguageLevelArg(compilerArgs)) {
+            if (!sourceCompatibility.isNullOrBlank()) {
+                args.add("-source")
+                args.add(sourceCompatibility.trim())
+            }
+            if (!targetCompatibility.isNullOrBlank()) {
+                args.add("-target")
+                args.add(targetCompatibility.trim())
+            }
         }
         if (!encoding.isNullOrBlank()) {
             args.add("-encoding")
@@ -1362,6 +1397,28 @@ object RewindGradleTaskWorker {
             skipCp = classpath.isNotEmpty(),
             skipRelease = release != null,
             skipEncoding = !encoding.isNullOrBlank()
+        )
+        return args
+    }
+
+    private fun formatJavaCompileArgfile(
+        destinationDir: String?,
+        classpath: List<String>,
+        compilerArgs: List<String>,
+        sourceFiles: List<String>,
+        release: Int?,
+        encoding: String?,
+        sourceCompatibility: String? = null,
+        targetCompatibility: String? = null
+    ): String {
+        val args = buildJavaCompileOptions(
+            destinationDir = destinationDir,
+            classpath = classpath,
+            compilerArgs = compilerArgs,
+            release = release,
+            encoding = encoding,
+            sourceCompatibility = sourceCompatibility,
+            targetCompatibility = targetCompatibility
         )
         args.addAll(sourceFiles)
         return args.joinToString(separator = "\n", postfix = "\n") { escapeArgfileToken(it) }
@@ -1378,9 +1435,15 @@ object RewindGradleTaskWorker {
         var i = 0
         while (i < rawArgs.size) {
             val arg = rawArgs[i]
+            if ((skipRelease && arg.startsWith("--release=")) ||
+                (skipCp && arg.startsWith("--class-path="))
+            ) {
+                i++
+                continue
+            }
             val skipTwo = when (arg) {
                 "-d" -> skipDest
-                "-cp", "-classpath" -> skipCp
+                "-cp", "-classpath", "--class-path" -> skipCp
                 "--release" -> skipRelease
                 "-encoding" -> skipEncoding
                 else -> false

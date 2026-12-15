@@ -27,10 +27,17 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
         }
     }
 
+    private static final class ConsumerWaiter<E> {
+        E value;
+        long[] hb;
+        boolean fulfilled = false;
+        boolean cancelled = false;
+    }
+
     private final RewindReentrantLock lock;
     private final Condition cond;
     private final Deque<Slot<E>> pendingProducers = new ArrayDeque<>();
-    private int waitingConsumers = 0;
+    private final Deque<ConsumerWaiter<E>> waitingConsumers = new ArrayDeque<>();
 
     public RewindSynchronousQueue() {
         this(false);
@@ -42,9 +49,30 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
         this.cond = lock.newCondition();
     }
 
+    private static <E> E received(E value, long[] hb) {
+        RewindScheduler.mergeHbClock(hb);
+        return value;
+    }
+
     private static <E> E received(Slot<E> slot) {
-        RewindScheduler.mergeHbClock(slot.hb);
-        return slot.value;
+        return received(slot.value, slot.hb);
+    }
+
+    private ConsumerWaiter<E> pollActiveConsumerLocked() {
+        while (!waitingConsumers.isEmpty()) {
+            ConsumerWaiter<E> w = waitingConsumers.pollFirst();
+            if (!w.cancelled && !w.fulfilled) {
+                return w;
+            }
+        }
+        return null;
+    }
+
+    private void fulfillWaiterLocked(ConsumerWaiter<E> w, E value) {
+        w.value = value;
+        w.hb = RewindScheduler.snapshotAndBumpHbClock();
+        w.fulfilled = true;
+        cond.signalAll();
     }
 
     @Override
@@ -52,23 +80,36 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
         Objects.requireNonNull(e);
         if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         lock.lockInterruptibly();
-        Slot<E> slot = new Slot<>(e, cond);
-        pendingProducers.addLast(slot);
+        Slot<E> slot = null;
         try {
+            ConsumerWaiter<E> w = pollActiveConsumerLocked();
+            if (w != null) {
+                fulfillWaiterLocked(w, e);
+                return;
+            }
+            slot = new Slot<>(e, cond);
+            pendingProducers.addLast(slot);
             cond.signalAll();
-            while (!slot.taken) {
-                cond.await();
+            try {
+                while (!slot.taken) {
+                    cond.await();
+                }
+            } catch (InterruptedException ex) {
+                if (!slot.taken) {
+                    slot.cancelled = true;
+                    pendingProducers.remove(slot);
+                    throw ex;
+                }
+                Thread.currentThread().interrupt();
             }
-        } catch (InterruptedException ex) {
-            if (!slot.taken) {
-                slot.cancelled = true;
-                pendingProducers.remove(slot);
-                throw ex;
-            }
-            Thread.currentThread().interrupt();
         } finally {
             if (lock.isHeldByCurrentThread()) {
-                pendingProducers.remove(slot);
+                if (slot != null) {
+                    if (!slot.taken) {
+                        slot.cancelled = true;
+                    }
+                    pendingProducers.remove(slot);
+                }
                 lock.unlock();
             }
         }
@@ -77,33 +118,50 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
     @Override
     public boolean offer(E e, long timeout, TimeUnit unit) throws InterruptedException {
         Objects.requireNonNull(e);
+        Objects.requireNonNull(unit);
         if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         long nanos = unit.toNanos(timeout);
         lock.lockInterruptibly();
-        Slot<E> slot = new Slot<>(e, cond);
-        pendingProducers.addLast(slot);
+        Slot<E> slot = null;
         try {
+            ConsumerWaiter<E> w = pollActiveConsumerLocked();
+            if (w != null) {
+                fulfillWaiterLocked(w, e);
+                return true;
+            }
+            if (nanos <= 0L) {
+                return false;
+            }
+            slot = new Slot<>(e, cond);
+            pendingProducers.addLast(slot);
             cond.signalAll();
-            while (!slot.taken) {
-                if (nanos <= 0L) {
+            try {
+                while (!slot.taken) {
+                    if (nanos <= 0L) {
+                        slot.cancelled = true;
+                        pendingProducers.remove(slot);
+                        return false;
+                    }
+                    nanos = cond.awaitNanos(nanos);
+                }
+                return true;
+            } catch (InterruptedException ex) {
+                if (!slot.taken) {
                     slot.cancelled = true;
                     pendingProducers.remove(slot);
-                    return false;
+                    throw ex;
                 }
-                nanos = cond.awaitNanos(nanos);
+                Thread.currentThread().interrupt();
+                return true;
             }
-            return true;
-        } catch (InterruptedException ex) {
-            if (!slot.taken) {
-                slot.cancelled = true;
-                pendingProducers.remove(slot);
-                throw ex;
-            }
-            Thread.currentThread().interrupt();
-            return true;
         } finally {
             if (lock.isHeldByCurrentThread()) {
-                pendingProducers.remove(slot);
+                if (slot != null) {
+                    if (!slot.taken) {
+                        slot.cancelled = true;
+                    }
+                    pendingProducers.remove(slot);
+                }
                 lock.unlock();
             }
         }
@@ -114,12 +172,11 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
         Objects.requireNonNull(e);
         lock.lock();
         try {
-            if (waitingConsumers <= 0) {
+            ConsumerWaiter<E> w = pollActiveConsumerLocked();
+            if (w == null) {
                 return false;
             }
-            Slot<E> slot = new Slot<>(e, cond);
-            pendingProducers.addLast(slot);
-            cond.signalAll();
+            fulfillWaiterLocked(w, e);
             return true;
         } finally {
             if (lock.isHeldByCurrentThread()) {
@@ -132,20 +189,46 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
     public E take() throws InterruptedException {
         if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         lock.lockInterruptibly();
-        waitingConsumers++;
+        ConsumerWaiter<E> w = null;
         try {
-            while (true) {
-                Slot<E> slot = pollActiveProducerLocked();
-                if (slot != null) {
-                    slot.taken = true;
-                    cond.signalAll();
-                    return received(slot);
+            Slot<E> slot = pollActiveProducerLocked();
+            if (slot != null) {
+                slot.taken = true;
+                cond.signalAll();
+                return received(slot);
+            }
+            w = new ConsumerWaiter<>();
+            waitingConsumers.addLast(w);
+            try {
+                while (!w.fulfilled) {
+                    Slot<E> s = pollActiveProducerLocked();
+                    if (s != null) {
+                        s.taken = true;
+                        cond.signalAll();
+                        w.cancelled = true;
+                        waitingConsumers.remove(w);
+                        return received(s);
+                    }
+                    cond.await();
                 }
-                cond.await();
+                return received(w.value, w.hb);
+            } catch (InterruptedException ex) {
+                if (!w.fulfilled) {
+                    w.cancelled = true;
+                    waitingConsumers.remove(w);
+                    throw ex;
+                }
+                Thread.currentThread().interrupt();
+                return received(w.value, w.hb);
             }
         } finally {
             if (lock.isHeldByCurrentThread()) {
-                waitingConsumers--;
+                if (w != null) {
+                    if (!w.fulfilled) {
+                        w.cancelled = true;
+                    }
+                    waitingConsumers.remove(w);
+                }
                 lock.unlock();
             }
         }
@@ -153,29 +236,61 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
 
     @Override
     public E poll(long timeout, TimeUnit unit) throws InterruptedException {
+        Objects.requireNonNull(unit);
         if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         long nanos = unit.toNanos(timeout);
         lock.lockInterruptibly();
-        waitingConsumers++;
+        ConsumerWaiter<E> w = null;
         try {
-            while (true) {
-                Slot<E> slot = pollActiveProducerLocked();
-                if (slot != null) {
-                    slot.taken = true;
-                    cond.signalAll();
-                    return received(slot);
+            Slot<E> slot = pollActiveProducerLocked();
+            if (slot != null) {
+                slot.taken = true;
+                cond.signalAll();
+                return received(slot);
+            }
+            if (nanos <= 0L) {
+                return null;
+            }
+            if (RewindScheduler.shouldInjectTimeoutChaosIfActive("queue.poll", "")) {
+                return null;
+            }
+            w = new ConsumerWaiter<>();
+            waitingConsumers.addLast(w);
+            try {
+                while (!w.fulfilled) {
+                    Slot<E> s = pollActiveProducerLocked();
+                    if (s != null) {
+                        s.taken = true;
+                        cond.signalAll();
+                        w.cancelled = true;
+                        waitingConsumers.remove(w);
+                        return received(s);
+                    }
+                    if (nanos <= 0L) {
+                        w.cancelled = true;
+                        waitingConsumers.remove(w);
+                        return null;
+                    }
+                    nanos = cond.awaitNanos(nanos);
                 }
-                if (nanos <= 0L) {
-                    return null;
+                return received(w.value, w.hb);
+            } catch (InterruptedException ex) {
+                if (!w.fulfilled) {
+                    w.cancelled = true;
+                    waitingConsumers.remove(w);
+                    throw ex;
                 }
-                if (RewindScheduler.shouldInjectTimeoutChaosIfActive("queue.poll", "")) {
-                    return null;
-                }
-                nanos = cond.awaitNanos(nanos);
+                Thread.currentThread().interrupt();
+                return received(w.value, w.hb);
             }
         } finally {
             if (lock.isHeldByCurrentThread()) {
-                waitingConsumers--;
+                if (w != null) {
+                    if (!w.fulfilled) {
+                        w.cancelled = true;
+                    }
+                    waitingConsumers.remove(w);
+                }
                 lock.unlock();
             }
         }

@@ -8141,6 +8141,61 @@ public final class RewindScheduler {
         return !collectRunnableLocked().isEmpty();
     }
 
+    private boolean hasLiveIgnoredThreadLocked() {
+        if (ignoredThreads.isEmpty()) {
+            return false;
+        }
+        for (Thread t : ignoredThreads.keySet()) {
+            if (t != null && t.isAlive()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasBlockedUntimedParkWaiterLocked() {
+        for (ThreadState ts : threadsById.values()) {
+            if (!ts.exited && ts.status == ThreadStatus.BLOCKED && !ts.hasTimeout
+                    && ("park:" + ts.tid).equals(ts.waitingForResource)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean awaitLiveIgnoredParkWaitersLocked(boolean hasTimedWaiters) {
+        if (!hasLiveIgnoredThreadLocked() || !hasBlockedUntimedParkWaiterLocked()) {
+            return false;
+        }
+        long waitStartNs = System.nanoTime();
+        long maxWaitMs = config.unmanagedBlockMs > 0L ? config.unmanagedBlockMs : 10_000L;
+        long maxWaitNs = maxWaitMs * 1_000_000L;
+        if (hasTimedWaiters) {
+            long minWake = findCoalescedWakeTimeLocked();
+            long remVirtualNs = Math.max(1L, minWake - virtualTimeNs);
+            maxWaitNs = Math.min(maxWaitNs, remVirtualNs);
+        }
+        while (hasLiveIgnoredThreadLocked()
+                && hasBlockedUntimedParkWaiterLocked()
+                && collectRunnableLocked().isEmpty()
+                && !aborted
+                && !finished) {
+            try {
+                externalIoCond.await(1L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                if (aborted || finished) {
+                    break;
+                }
+            }
+            lastStepWallNs = System.nanoTime();
+            if ((System.nanoTime() - waitStartNs) >= maxWaitNs) {
+                break;
+            }
+        }
+        checkAbortedLocked();
+        return !collectRunnableLocked().isEmpty();
+    }
+
     public boolean isLockHeldByCurrentThread(Object lockObj) {
         schedLock.lock();
         try {
@@ -9366,6 +9421,24 @@ public final class RewindScheduler {
         }
     }
 
+    public void clearCurrentThreadInterruptWithoutHb() {
+        Thread.interrupted();
+        if (!active) {
+            return;
+        }
+        schedLock.lock();
+        try {
+            ThreadState me = threadMap.get(Thread.currentThread());
+            if (me != null && !me.exited) {
+                setSchedulerClearedInterruptLocked(me, false);
+                me.interruptHb = null;
+            }
+            abortInterruptedThreads.remove(Thread.currentThread());
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
     public void onThreadInterrupted(Thread target) {
         if (!active || target == null) return;
         schedLock.lock();
@@ -10028,7 +10101,26 @@ public final class RewindScheduler {
         try {
             ThreadState me = requireManagedThreadLocked();
             if (me == null) {
-                fallbackRealUnpark = !aborted && !finished;
+                if (!aborted && !finished) {
+                    ThreadState targetState = threadMap.get(target);
+                    if (targetState == null) {
+                        fallbackRealUnpark = true;
+                    } else if (!targetState.exited) {
+                        targetState.unparkPermit = true;
+                        targetState.tinyPollCount = 0;
+                        if (targetState.status == ThreadStatus.BLOCKED
+                                && ("park:" + targetState.tid).equals(targetState.waitingForResource)) {
+                            targetState.status = ThreadStatus.RUNNABLE;
+                            targetState.hasTimeout = false;
+                            targetState.waitingForResource = null;
+                            recordWakeupTargetLocked(targetState);
+                            if (activeTid == targetState.id) {
+                                targetState.turnCond.signal();
+                            }
+                            externalIoCond.signalAll();
+                        }
+                    }
+                }
             } else {
                 checkAbortedLocked();
                 ThreadState targetState = threadMap.get(target);
@@ -13371,7 +13463,9 @@ public final class RewindScheduler {
             if (!hasAnyLiveThreadsLocked()) {
                 return;
             }
-            if (!rescueIoWaitersLocked() && !awaitRealLockContentionLocked(false)) {
+            if (!rescueIoWaitersLocked()
+                    && !awaitRealLockContentionLocked(false)
+                    && !awaitLiveIgnoredParkWaitersLocked(false)) {
                 detectAndAbortDeadlockLocked(exiting.tid);
                 return;
             }
@@ -13619,7 +13713,8 @@ public final class RewindScheduler {
             }
         }
         if (runnable.isEmpty()) {
-            if (awaitRealLockContentionLocked(hasAnyTimedWaitersLocked())) {
+            if (awaitRealLockContentionLocked(hasAnyTimedWaitersLocked())
+                    || awaitLiveIgnoredParkWaitersLocked(hasAnyTimedWaitersLocked())) {
                 runnable = collectRunnableLocked();
             }
         }

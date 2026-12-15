@@ -2018,6 +2018,16 @@ pub fn vm_options_file_path(arg: &str) -> Option<&Path> {
     }
 }
 
+/// Returns `Some(path)` when `arg` is `-XX:Flags=<path>` with a non-empty path.
+pub fn xx_flags_file_path(arg: &str) -> Option<&Path> {
+    let raw = arg.strip_prefix("-XX:Flags=")?;
+    if raw.trim().is_empty() {
+        None
+    } else {
+        Some(Path::new(raw))
+    }
+}
+
 /// Returns `Some(entries)` when `arg` is `-Xbootclasspath:...`, `-Xbootclasspath/a:...`, or
 /// `-Xbootclasspath/p:...`. An empty path list returns `Some(Vec::new())` so callers can treat
 /// empty bootclasspath specs consistently with empty `-javaagent:` values.
@@ -2466,6 +2476,34 @@ fn inspect_jvm_tokens_recursive(
                 audit,
             );
             idx += 1;
+        } else if arg.starts_with("-XX:Flags=") {
+            let Some(flags_path) = xx_flags_file_path(arg) else {
+                if !allow_missing_without_uncacheable {
+                    audit.uncacheable = true;
+                }
+                audit.records.push((
+                    format!("{scope_prefix}:{idx}:xx_flags_file"),
+                    String::new(),
+                    JvmExternalFileHashState::Missing,
+                ));
+                idx += 1;
+                continue;
+            };
+            let resolved = resolve_jvm_token_path(flags_path, base_dir);
+            let path_str = resolved.to_string_lossy().into_owned();
+            let state = inspect_external_file_state(
+                &resolved,
+                format!("{scope_prefix}:{idx}:xx_flags_file:{path_str}"),
+                &mut audit.symlink_entries,
+                &mut audit.uncacheable,
+                allow_missing_without_uncacheable,
+            );
+            audit.records.push((
+                format!("{scope_prefix}:{idx}:xx_flags_file"),
+                path_str,
+                state,
+            ));
+            idx += 1;
         } else if arg.starts_with("-javaagent:") {
             let Some(jar_path) = crate::runner::javaagent_jar_path(arg) else {
                 if !allow_missing_without_uncacheable {
@@ -2910,8 +2948,8 @@ pub fn hash_jvm_inputs_with_config(
 }
 
 /// Same as [`hash_jvm_inputs_with_config`], resolving relative JVM input tokens (such as
-/// `-javaagent:`, `-agentpath:`, `-Xbootclasspath*`, and nested `@argfile` references) against
-/// `work_dir` when provided.
+/// `-javaagent:`, `-agentpath:`, `-Xbootclasspath*`, `-XX:VMOptionsFile=`, `-XX:Flags=`, and
+/// nested `@argfile` references) against `work_dir` when provided.
 #[allow(clippy::too_many_arguments)]
 pub fn hash_jvm_inputs_with_config_in(
     agent_jar: &Path,
@@ -3299,17 +3337,19 @@ fn decode_file_url_path(url: &str) -> Option<PathBuf> {
     Some(normalize_decoded_file_url_path(s))
 }
 
-fn is_skipped_venv_dir_name(name: &OsStr, include_venv_marker: bool) -> bool {
-    let Some(s) = name.to_str() else {
-        return false;
-    };
-    if matches!(
-        s,
-        "__pycache__" | ".git" | ".rewind" | ".rewind-rt" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
-    ) {
-        return true;
-    }
-    include_venv_marker && matches!(s, ".venv" | "venv" | "node_modules" | ".tox" | ".nox")
+fn is_skipped_venv_dir_name(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|s| {
+        matches!(
+            s,
+            "__pycache__"
+                | ".git"
+                | ".rewind"
+                | ".rewind-rt"
+                | ".pytest_cache"
+                | ".mypy_cache"
+                | ".ruff_cache"
+        )
+    })
 }
 
 fn is_skipped_venv_file(path: &Path) -> bool {
@@ -3327,7 +3367,7 @@ fn is_skipped_venv_file(path: &Path) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc") || ext.eq_ignore_ascii_case("pyo"))
 }
 
-fn is_editable_target_file(path: &Path) -> bool {
+fn is_editable_core_file(path: &Path) -> bool {
     if path.file_name().is_some_and(|n| n == OsStr::new(".DS_Store")) {
         return false;
     }
@@ -3362,6 +3402,27 @@ struct VenvWalkOutput {
     egg_link_files: Vec<PathBuf>,
     direct_url_files: Vec<PathBuf>,
     uncacheable: bool,
+    data_cap: Option<DataFileCap>,
+    data_files: usize,
+    data_bytes: u64,
+}
+
+impl VenvWalkOutput {
+    fn record_editable_file(&mut self, path: &Path, len: u64) -> bool {
+        let Some(cap) = self.data_cap else {
+            return true;
+        };
+        if is_editable_core_file(path) {
+            return true;
+        }
+        self.data_files = self.data_files.saturating_add(1);
+        self.data_bytes = self.data_bytes.saturating_add(len);
+        if self.data_files > cap.max_files || self.data_bytes > cap.max_bytes {
+            self.uncacheable = true;
+            return false;
+        }
+        true
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3419,6 +3480,14 @@ fn collect_venv_tree_recursive(
             }
         };
 
+        let skip_dir = |name: &OsStr, path: &Path| -> bool {
+            if editable_mode {
+                is_excluded_py_name(name) || should_skip_python_target_dir(path)
+            } else {
+                is_skipped_venv_dir_name(name)
+            }
+        };
+
         if ft.is_symlink() {
             let target_str = fs::read_link(&path)
                 .map(|p| p.to_string_lossy().into_owned())
@@ -3426,21 +3495,21 @@ fn collect_venv_tree_recursive(
             match fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
                     let include = if editable_mode {
-                        is_editable_target_file(&path)
+                        !is_ignored_python_project_file(&path)
                     } else {
                         !is_skipped_venv_file(&path)
                     };
                     if include {
                         out.symlink_entries
                             .push((labelled_rel.clone(), format!("file:{target_str}")));
-                        out.files.push((labelled_rel, path.clone()));
-                        record_special_meta(&path, out);
+                        if !editable_mode || out.record_editable_file(&path, meta.len()) {
+                            out.files.push((labelled_rel, path.clone()));
+                            record_special_meta(&path, out);
+                        }
                     }
                 }
                 Ok(meta) if meta.is_dir() => {
-                    if is_skipped_venv_dir_name(&name, editable_mode)
-                        || (editable_mode && should_skip_python_target_dir(&path))
-                    {
+                    if skip_dir(&name, &path) {
                         continue;
                     }
                     let Ok(canon) = fs::canonicalize(&path) else {
@@ -3482,15 +3551,16 @@ fn collect_venv_tree_recursive(
                     out.uncacheable = true;
                 }
                 Err(_) => {
+                    if editable_mode && is_excluded_py_name(&name) {
+                        continue;
+                    }
                     out.symlink_entries
                         .push((labelled_rel, format!("unresolved:{target_str}")));
                     out.uncacheable = true;
                 }
             }
         } else if ft.is_dir() {
-            if is_skipped_venv_dir_name(&name, editable_mode)
-                || (editable_mode && should_skip_python_target_dir(&path))
-            {
+            if skip_dir(&name, &path) {
                 continue;
             }
             let pushed = match fs::canonicalize(&path) {
@@ -3517,13 +3587,29 @@ fn collect_venv_tree_recursive(
             }
         } else if ft.is_file() {
             let include = if editable_mode {
-                is_editable_target_file(&path)
+                !is_ignored_python_project_file(&path)
             } else {
                 !is_skipped_venv_file(&path)
             };
             if include {
-                out.files.push((labelled_rel, path.clone()));
-                record_special_meta(&path, out);
+                let allowed = if editable_mode
+                    && out.data_cap.is_some()
+                    && !is_editable_core_file(&path)
+                {
+                    match entry.metadata() {
+                        Ok(meta) => out.record_editable_file(&path, meta.len()),
+                        Err(_) => {
+                            out.uncacheable = true;
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                if allowed {
+                    out.files.push((labelled_rel, path.clone()));
+                    record_special_meta(&path, out);
+                }
             }
         }
     }
@@ -3713,14 +3799,33 @@ pub fn hash_python_venv_site_packages_digest(
     hash_python_site_packages_digest(venv_dir, &[], project_root, excluded_roots)
 }
 
-/// Fast, deterministic digest of installed `site-packages` (venv and/or user-site) distributions,
-/// `.pth`/`.egg-link` files, `*.dist-info/{METADATA,RECORD,direct_url.json}`, and external
-/// editable install targets for invalidating Python worker pass-cache fingerprints.
+/// Fast, deterministic digest of installed `site-packages` (venv, system site-packages, and/or
+/// user-site) distributions, `.pth`/`.egg-link` files,
+/// `*.dist-info/{METADATA,RECORD,direct_url.json}`, and external editable install targets for
+/// invalidating Python worker pass-cache fingerprints.
 pub fn hash_python_site_packages_digest(
     venv_dir: Option<&Path>,
     extra_site_dirs: &[PathBuf],
     project_root: Option<&Path>,
     excluded_roots: &[PathBuf],
+) -> PythonVenvSitePackagesDigest {
+    hash_python_site_packages_digest_with_data_cap(
+        venv_dir,
+        extra_site_dirs,
+        project_root,
+        excluded_roots,
+        MAX_PYTHON_PROJECT_DATA_FILES,
+        MAX_PYTHON_PROJECT_DATA_BYTES,
+    )
+}
+
+fn hash_python_site_packages_digest_with_data_cap(
+    venv_dir: Option<&Path>,
+    extra_site_dirs: &[PathBuf],
+    project_root: Option<&Path>,
+    excluded_roots: &[PathBuf],
+    max_data_files: usize,
+    max_data_bytes: u64,
 ) -> PythonVenvSitePackagesDigest {
     let mut out = VenvWalkOutput::default();
     let mut sp_candidates: Vec<PathBuf> = Vec::new();
@@ -4042,7 +4147,13 @@ pub fn hash_python_site_packages_digest(
     }
 
     editable_dirs.sort();
+    out.data_cap = Some(DataFileCap {
+        max_files: max_data_files,
+        max_bytes: max_data_bytes,
+    });
     for (idx, ed_root) in editable_dirs.iter().enumerate() {
+        out.data_files = 0;
+        out.data_bytes = 0;
         let mut ancestors = vec![ed_root.clone()];
         let mut followed = 0usize;
         collect_venv_tree_recursive(
@@ -4055,6 +4166,7 @@ pub fn hash_python_site_packages_digest(
             &mut out,
         );
     }
+    out.data_cap = None;
     out.files.extend(editable_files);
 
     let mut files = out.files;
@@ -7503,6 +7615,227 @@ mod tests {
             fs::remove_file(&root_conftest).unwrap();
             symlink(ext_root.join("missing_conftest.py"), &root_conftest).unwrap();
             assert!(is_uncacheable_inputs_hash(&hash_of(&ext_target_rel)));
+        }
+    }
+
+    #[test]
+    fn y_rust_01_hash_python_site_packages_digest_tracks_editable_data_and_respects_caps() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let venv = proj.join(".venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let ed_pth_root = dir.path().join("ed_pth");
+        let ed_direct_root = dir.path().join("ed_direct");
+        let dist_info = sp.join("ed_direct-1.0.0.dist-info");
+
+        for d in [
+            proj.clone(),
+            dist_info.clone(),
+            ed_pth_root.join("pkg/data"),
+            ed_pth_root.join("pkg/__pycache__"),
+            ed_pth_root.join(".venv/lib"),
+            ed_pth_root.join(".git/objects"),
+            ed_pth_root.join(".hypothesis/cache"),
+            ed_pth_root.join("node_modules/x"),
+            ed_pth_root.join("cargo_sub/target/debug"),
+            ed_pth_root.join("pkg/target"),
+            ed_direct_root.join("dmod/assets"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(sp.join("ed.pth"), format!("{}\n", ed_pth_root.display())).unwrap();
+        fs::write(
+            dist_info.join("METADATA"),
+            "Name: ed-direct\nVersion: 1.0.0\n",
+        )
+        .unwrap();
+        fs::write(
+            dist_info.join("direct_url.json"),
+            format!(
+                "{{\"dir_info\": {{\"editable\": true}}, \"url\": \"file://{}\"}}",
+                ed_direct_root.display()
+            ),
+        )
+        .unwrap();
+
+        fs::write(ed_pth_root.join("pkg/__init__.py"), "V = 1\n").unwrap();
+        fs::write(ed_pth_root.join("pkg/a.py"), "A = 1\n").unwrap();
+        fs::write(ed_pth_root.join("pkg/b.py"), "B = 1\n").unwrap();
+        let value_json = ed_pth_root.join("pkg/data/value.json");
+        fs::write(&value_json, "{\"n\":1}\n").unwrap();
+        let target_json = ed_pth_root.join("pkg/target/cfg.json");
+        fs::write(&target_json, "{\"t\":1}\n").unwrap();
+
+        fs::write(ed_pth_root.join("pkg/__pycache__/x.pyc"), b"p1").unwrap();
+        fs::write(ed_pth_root.join(".venv/lib/x.json"), "v1").unwrap();
+        fs::write(ed_pth_root.join(".git/objects/x.json"), "g1").unwrap();
+        fs::write(ed_pth_root.join(".hypothesis/cache/x.json"), "h1").unwrap();
+        fs::write(ed_pth_root.join("node_modules/x/x.json"), "n1").unwrap();
+        fs::write(ed_pth_root.join("cargo_sub/Cargo.toml"), "[package]\nname=\"c\"\n").unwrap();
+        fs::write(
+            ed_pth_root.join("cargo_sub/target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(ed_pth_root.join("cargo_sub/target/debug/out.json"), "r1").unwrap();
+
+        let direct_json = ed_direct_root.join("dmod/assets/info.json");
+        fs::write(ed_direct_root.join("dmod/__init__.py"), "D = 1\n").unwrap();
+        fs::write(&direct_json, "{\"d\":1}\n").unwrap();
+
+        let digest_now = || hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        let d1 = digest_now();
+        assert!(!d1.uncacheable);
+
+        // Ignored dirs and .DS_Store inside editable target remain ignored.
+        fs::write(ed_pth_root.join("pkg/__pycache__/x.pyc"), b"p2").unwrap();
+        fs::write(ed_pth_root.join(".venv/lib/x.json"), "v2").unwrap();
+        fs::write(ed_pth_root.join(".git/objects/x.json"), "g2").unwrap();
+        fs::write(ed_pth_root.join(".hypothesis/cache/x.json"), "h2").unwrap();
+        fs::write(ed_pth_root.join("node_modules/x/x.json"), "n2").unwrap();
+        fs::write(ed_pth_root.join("cargo_sub/target/debug/out.json"), "r2").unwrap();
+        fs::write(ed_pth_root.join(".DS_Store"), b"junk").unwrap();
+        assert_eq!(d1, digest_now());
+
+        // Same-length mutation of value.json inside editable `.pth` package invalidates digest.
+        fs::write(&value_json, "{\"n\":2}\n").unwrap();
+        let d2 = digest_now();
+        assert_ne!(d1, d2);
+
+        // Python package directory named `target` inside editable package invalidates digest.
+        fs::write(&target_json, "{\"t\":2}\n").unwrap();
+        let d3 = digest_now();
+        assert_ne!(d2, d3);
+
+        // Package data inside editable `direct_url.json` target invalidates digest.
+        fs::write(&direct_json, "{\"d\":2}\n").unwrap();
+        let d4 = digest_now();
+        assert_ne!(d3, d4);
+
+        // Symlinked data file inside editable package invalidates digest.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_yaml = dir.path().join("real_cfg.yaml");
+            fs::write(&real_yaml, "mode: a\n").unwrap();
+            symlink(&real_yaml, ed_pth_root.join("pkg/data/linked.yaml")).unwrap();
+            let dl1 = digest_now();
+            assert!(!dl1.uncacheable);
+            fs::write(&real_yaml, "mode: b\n").unwrap();
+            let dl2 = digest_now();
+            assert_ne!(dl1, dl2);
+        }
+
+        // Data file count cap excludes core `.py` files and marks > max_files uncacheable.
+        let d_cap = hash_python_site_packages_digest_with_data_cap(
+            Some(&venv),
+            &[],
+            Some(&proj),
+            &[],
+            1,
+            MAX_PYTHON_PROJECT_DATA_BYTES,
+        );
+        assert!(d_cap.uncacheable);
+
+        // Sparse oversized data file exceeding size cap marks uncacheable without reading.
+        let huge = fs::File::create(ed_pth_root.join("pkg/data/huge.bin")).unwrap();
+        huge.set_len(MAX_PYTHON_PROJECT_DATA_BYTES + 1).unwrap();
+        assert!(digest_now().uncacheable);
+    }
+
+    #[test]
+    fn y_rust_03_hash_jvm_inputs_tracks_xx_flags_file() {
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        let classes = work_dir.join("classes");
+        let conf_dir = work_dir.join("conf");
+        for d in [&classes, &conf_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let agent = dir.path().join("rewind-agent.jar");
+        fs::write(&agent, b"PK\x03\x04agent").unwrap();
+        fs::write(classes.join("Main.class"), b"main").unwrap();
+
+        let direct_flags = conf_dir.join("app.flags");
+        let argfile_flags = conf_dir.join("arg.flags");
+        let vmopts_flags = conf_dir.join("vm.flags");
+        fs::write(&direct_flags, "+UseSerialGC\n-UsePerfData\n").unwrap();
+        fs::write(&argfile_flags, "TieredStopAtLevel=1\n").unwrap();
+        fs::write(&vmopts_flags, "+PrintGC\n").unwrap();
+
+        let argfile = work_dir.join("opts.args");
+        fs::write(&argfile, "-XX:Flags=conf/arg.flags\n").unwrap();
+        let vmopts = conf_dir.join("app.vmopts");
+        fs::write(&vmopts, "-XX:Flags=conf/vm.flags\n").unwrap();
+
+        let hash_now = |args: &[String]| {
+            hash_jvm_inputs_with_config_in(
+                &agent,
+                std::slice::from_ref(&classes),
+                "21.0.5",
+                "MainTest#t",
+                1000,
+                30_000,
+                args,
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+                Some(&work_dir),
+            )
+            .unwrap()
+        };
+
+        let jvm_args = vec![
+            "-XX:Flags=conf/app.flags".to_string(),
+            "@opts.args".to_string(),
+            "-XX:VMOptionsFile=conf/app.vmopts".to_string(),
+        ];
+        let h1 = hash_now(&jvm_args);
+        assert!(!is_uncacheable_inputs_hash(&h1));
+
+        // Same-length mutation of direct -XX:Flags= file invalidates inputs_hash.
+        fs::write(&direct_flags, "+UseSerialGC\n+UsePerfData\n").unwrap();
+        let h2 = hash_now(&jvm_args);
+        assert_ne!(h1, h2);
+
+        // Mutating -XX:Flags= inside @argfile invalidates inputs_hash.
+        fs::write(&argfile_flags, "TieredStopAtLevel=2\n").unwrap();
+        let h3 = hash_now(&jvm_args);
+        assert_ne!(h2, h3);
+
+        // Mutating -XX:Flags= inside -XX:VMOptionsFile= invalidates inputs_hash.
+        fs::write(&vmopts_flags, "-PrintGC\n").unwrap();
+        let h4 = hash_now(&jvm_args);
+        assert_ne!(h3, h4);
+
+        // Missing, empty, or directory -XX:Flags= marks uncacheable.
+        assert!(is_uncacheable_inputs_hash(&hash_now(&[
+            "-XX:Flags=conf/missing.flags".to_string()
+        ])));
+        assert!(is_uncacheable_inputs_hash(&hash_now(&[
+            "-XX:Flags=".to_string()
+        ])));
+        assert!(is_uncacheable_inputs_hash(&hash_now(&[
+            "-XX:Flags=conf".to_string()
+        ])));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_flags = dir.path().join("real.flags");
+            fs::write(&real_flags, "+UseG1GC\n").unwrap();
+            let linked_flags = conf_dir.join("linked.flags");
+            symlink(&real_flags, &linked_flags).unwrap();
+            let link_args = vec!["-XX:Flags=conf/linked.flags".to_string()];
+            let hl1 = hash_now(&link_args);
+            assert!(!is_uncacheable_inputs_hash(&hl1));
+            fs::write(&real_flags, "-UseG1GC\n").unwrap();
+            assert_ne!(hl1, hash_now(&link_args));
+
+            fs::remove_file(&real_flags).unwrap();
+            assert!(is_uncacheable_inputs_hash(&hash_now(&link_args)));
         }
     }
 }

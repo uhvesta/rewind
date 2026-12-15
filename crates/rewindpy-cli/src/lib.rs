@@ -2285,15 +2285,18 @@ EOF
         let prev_pythonpath = std::env::var_os("PYTHONPATH");
         let prev_userbase = std::env::var_os("PYTHONUSERBASE");
         let prev_nousersite = std::env::var_os("PYTHONNOUSERSITE");
+        let prev_pythonhome = std::env::var_os("PYTHONHOME");
         std::env::remove_var("REWIND_NO_CACHE");
         std::env::remove_var("PYTHONPATH");
         std::env::remove_var("PYTHONUSERBASE");
         std::env::remove_var("PYTHONNOUSERSITE");
+        std::env::remove_var("PYTHONHOME");
         struct RestoreEnv {
             no_cache: Option<std::ffi::OsString>,
             pythonpath: Option<std::ffi::OsString>,
             userbase: Option<std::ffi::OsString>,
             nousersite: Option<std::ffi::OsString>,
+            pythonhome: Option<std::ffi::OsString>,
         }
         impl Drop for RestoreEnv {
             fn drop(&mut self) {
@@ -2302,6 +2305,7 @@ EOF
                     ("PYTHONPATH", &self.pythonpath),
                     ("PYTHONUSERBASE", &self.userbase),
                     ("PYTHONNOUSERSITE", &self.nousersite),
+                    ("PYTHONHOME", &self.pythonhome),
                 ] {
                     match v {
                         Some(val) => std::env::set_var(k, val),
@@ -2315,6 +2319,7 @@ EOF
             pythonpath: prev_pythonpath,
             userbase: prev_userbase,
             nousersite: prev_nousersite,
+            pythonhome: prev_pythonhome,
         };
 
         let base = std::env::temp_dir().join(format!(
@@ -2331,12 +2336,14 @@ EOF
         let shared_dir = ws_dir.join("packages/shared");
         let venv_dir = proj_dir.join(".venv");
         let venv_bin = venv_dir.join("bin");
+        let fake_sys_bin = base.join("fake_sys/bin");
         let userbase = base.join("userbase");
         let user_sp = userbase.join("lib/python3.12/site-packages");
 
         std::fs::create_dir_all(proj_dir.join("tests")).unwrap();
         std::fs::create_dir_all(shared_dir.join("src/shared/data")).unwrap();
         std::fs::create_dir_all(&venv_bin).unwrap();
+        std::fs::create_dir_all(&fake_sys_bin).unwrap();
         std::fs::create_dir_all(&user_sp).unwrap();
 
         std::fs::write(
@@ -2361,7 +2368,10 @@ EOF
         std::fs::write(&ext_data, "{\"v\":1}\n").unwrap();
         std::fs::write(
             venv_dir.join("pyvenv.cfg"),
-            "home = /usr/bin\ninclude-system-site-packages = true\n",
+            format!(
+                "home = {}\ninclude-system-site-packages = true\n",
+                fake_sys_bin.display()
+            ),
         )
         .unwrap();
         let user_pkg = user_sp.join("user_dep.py");
@@ -2761,6 +2771,230 @@ EOF
 
         let execs = std::fs::read_to_string(&count_file).unwrap();
         assert_eq!(execs.lines().count(), 4);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn y_rust_01_y_rust_02_editable_data_and_system_site_cache_invalidation() {
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_core::runner::{execute_single_run_detailed, RunMode, RunRequest};
+        use rewind_core::schema::{
+            StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_WALL_TIMEOUT_MS,
+        };
+        use rewind_core::snapshot::SnapshotRunConfig;
+        use rewind_core::store::RunStore;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_lock = crate::worker::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_no_cache = std::env::var_os("REWIND_NO_CACHE");
+        let prev_pythonpath = std::env::var_os("PYTHONPATH");
+        let prev_userbase = std::env::var_os("PYTHONUSERBASE");
+        let prev_nousersite = std::env::var_os("PYTHONNOUSERSITE");
+        let prev_pythonhome = std::env::var_os("PYTHONHOME");
+        std::env::remove_var("REWIND_NO_CACHE");
+        std::env::remove_var("PYTHONPATH");
+        std::env::remove_var("PYTHONUSERBASE");
+        std::env::remove_var("PYTHONHOME");
+        std::env::set_var("PYTHONNOUSERSITE", "1");
+        struct RestoreEnv {
+            no_cache: Option<std::ffi::OsString>,
+            pythonpath: Option<std::ffi::OsString>,
+            userbase: Option<std::ffi::OsString>,
+            nousersite: Option<std::ffi::OsString>,
+            pythonhome: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (k, v) in [
+                    ("REWIND_NO_CACHE", &self.no_cache),
+                    ("PYTHONPATH", &self.pythonpath),
+                    ("PYTHONUSERBASE", &self.userbase),
+                    ("PYTHONNOUSERSITE", &self.nousersite),
+                    ("PYTHONHOME", &self.pythonhome),
+                ] {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _env_guard = RestoreEnv {
+            no_cache: prev_no_cache,
+            pythonpath: prev_pythonpath,
+            userbase: prev_userbase,
+            nousersite: prev_nousersite,
+            pythonhome: prev_pythonhome,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "rewindpy_y_rust_01_02_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let proj_dir = base.join("proj");
+        let venv_dir = proj_dir.join(".venv");
+        let venv_bin = venv_dir.join("bin");
+        let venv_sp = venv_dir.join("lib/python3.12/site-packages");
+        let ed_pkg_dir = base.join("editable_dep");
+        let sys_prefix = base.join("sys_py");
+        let sys_bin = sys_prefix.join("bin");
+        let sys_sp = sys_prefix.join("lib/python3.12/site-packages");
+
+        for d in [
+            proj_dir.join("tests"),
+            venv_bin.clone(),
+            venv_sp.clone(),
+            ed_pkg_dir.join("edpkg/data"),
+            sys_bin.clone(),
+            sys_sp.clone(),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(proj_dir.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        std::fs::write(proj_dir.join("tests/test_app.py"), "def test_ok(): pass\n").unwrap();
+        std::fs::write(
+            venv_dir.join("pyvenv.cfg"),
+            format!(
+                "home = {}\ninclude-system-site-packages = true\n",
+                sys_bin.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(venv_sp.join("ed.pth"), format!("{}\n", ed_pkg_dir.display())).unwrap();
+        std::fs::write(ed_pkg_dir.join("edpkg/__init__.py"), "ED = 1\n").unwrap();
+        let ed_value_json = ed_pkg_dir.join("edpkg/data/value.json");
+        std::fs::write(&ed_value_json, "{\"v\":1}\n").unwrap();
+
+        let sys_pkg = sys_sp.join("sys_dep.py");
+        std::fs::write(&sys_pkg, "SYS = 1\n").unwrap();
+
+        let count_file = base.join("worker_execs.txt");
+        let stub_script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo '3.12.0'
+  echo '0'
+  exit 0
+fi
+echo run >> "{count}"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$REWIND_CONFIG")
+cat > "$run_dir/events.jsonl" <<'EOF'
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+{{"step":1,"t":0,"tid":"T0","kind":"MEM_READ","op":"read","loc":"test_app.py:1","res":"x","detail":""}}
+EOF
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
+cat > "$run_dir/.worker_result.json" <<'EOF'
+{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null,"targetReached":true,"targetEntry":true,"validCompletion":true}}
+EOF
+"#,
+            count = count_file.display()
+        );
+        let fake_venv_py = venv_bin.join("python");
+        let fake_sys_py = sys_bin.join("python3");
+        for py in [&fake_venv_py, &fake_sys_py] {
+            std::fs::write(py, &stub_script).unwrap();
+            let mut perms = std::fs::metadata(py).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(py, perms).unwrap();
+        }
+
+        let store = RunStore::new(base.join("runs"));
+        let run_with_cli = |argv: &[&str]| {
+            let cli = RewindCli::<PythonCliExtra>::try_parse_from(argv).unwrap();
+            let CliCommand::Check(check_args) = cli.command else {
+                unreachable!();
+            };
+            let backend = PythonBackend { extra: cli.extra };
+            let resolved = backend
+                .resolve_for_check_in(&check_args, 30_000_000_000, &proj_dir)
+                .unwrap();
+            let req = RunRequest {
+                runtime: RuntimeKind::Python,
+                target: resolved.target.clone(),
+                mode: RunMode::Check,
+                strategy: StrategyKind::Pct,
+                seed: 0,
+                depth: 3,
+                max_steps: check_args.max_steps,
+                timeout_virtual_ns: 30_000_000_000,
+                debug: false,
+                inputs_hash: resolved.inputs_hash.clone(),
+                runtime_version: resolved.runtime_version.clone(),
+                unmanaged_block_ms: 2000,
+                target_kind: resolved.target_kind.clone(),
+                preempt_on: resolved.preempt_on.clone(),
+                detect_external_io: false,
+                fail_on_external_io: false,
+                fault_inject: Vec::new(),
+                granularity: "full".to_string(),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                perturbations: resolved.perturbations.clone(),
+                pct_horizon: None,
+                conflict_sites: Vec::new(),
+                first_concurrent_step: None,
+                last_concurrent_step: None,
+                pass_fast: false,
+                no_cache: false,
+                wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+                forced_step: None,
+                forced_tid: None,
+                record_branch_points: false,
+                port_isolation: false,
+                port_range_base: None,
+                port_range_size: None,
+                netns: false,
+                snapshot: SnapshotRunConfig::default(),
+                no_warm_pool: true,
+            };
+            execute_single_run_detailed(&store, resolved.adapter.as_ref(), &req).unwrap()
+        };
+
+        let venv_argv = ["rewindpy", "check", "--", "tests/test_app.py::test_ok"];
+        assert!(!run_with_cli(&venv_argv).cache_hit);
+        assert!(run_with_cli(&venv_argv).cache_hit);
+
+        // Y-RUST-01: editing value.json inside an editable `.pth` package invalidates ResultCache.
+        std::fs::write(&ed_value_json, "{\"v\":2}\n").unwrap();
+        assert!(!run_with_cli(&venv_argv).cache_hit);
+        assert!(run_with_cli(&venv_argv).cache_hit);
+
+        // Y-RUST-02 (with include-system-site-packages = true): editing system package invalidates ResultCache.
+        std::fs::write(&sys_pkg, "SYS = 2\n").unwrap();
+        assert!(!run_with_cli(&venv_argv).cache_hit);
+        assert!(run_with_cli(&venv_argv).cache_hit);
+
+        // Y-RUST-02 (without a venv, PYTHONNOUSERSITE=1): editing system package invalidates ResultCache.
+        let sys_py_str = fake_sys_py.to_string_lossy().into_owned();
+        let no_venv_argv = [
+            "rewindpy",
+            "--python",
+            sys_py_str.as_str(),
+            "check",
+            "--",
+            "tests/test_app.py::test_ok",
+        ];
+        assert!(!run_with_cli(&no_venv_argv).cache_hit);
+        assert!(run_with_cli(&no_venv_argv).cache_hit);
+
+        std::fs::write(&sys_pkg, "SYS = 3\n").unwrap();
+        assert!(!run_with_cli(&no_venv_argv).cache_hit);
+        assert!(run_with_cli(&no_venv_argv).cache_hit);
+
+        let execs = std::fs::read_to_string(&count_file).unwrap();
+        assert_eq!(execs.lines().count(), 5);
 
         let _ = std::fs::remove_dir_all(&base);
     }

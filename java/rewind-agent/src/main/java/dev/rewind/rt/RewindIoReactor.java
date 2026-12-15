@@ -1936,9 +1936,8 @@ public final class RewindIoReactor {
                     if (Thread.currentThread().isInterrupted()) {
                         throw closeByInterrupt(ch);
                     }
-                    Endpoint curEp = s.endpointByChannel(ch);
                     int n;
-                    if (curEp == null || !curEp.in.readerTracked() || s.hasActiveChannelRead(ch)) {
+                    if (s.hasActiveChannelRead(ch)) {
                         s.channelWriteDelta(ch, 1);
                         try {
                             n = ch.write(src);
@@ -2070,14 +2069,11 @@ public final class RewindIoReactor {
                 }
                 maxChunk = (int) Math.min(src.remaining(), room);
             }
-            boolean canToggleBlocking = flowControlled
-                    && ep != null
-                    && ep.in.readerTracked()
-                    && !s.hasActiveChannelRead(ch);
+            boolean canToggleBlocking = !s.hasActiveChannelRead(ch);
             if (!canToggleBlocking) {
-                // Never call configureBlocking(false) on untracked or concurrently-reading channels:
-                // JDK SocketChannelImpl.implConfigureBlocking acquires readLock and deadlocks against
-                // an active blocking read in SocketDispatcher.read0 (X-JVM-01).
+                // Never call configureBlocking(false) while another thread is actively in a blocking
+                // read on the same channel: JDK SocketChannelImpl.implConfigureBlocking acquires readLock
+                // and deadlocks against an active blocking read in SocketDispatcher.read0 (X-JVM-01).
                 int oldLimit = src.limit();
                 if (maxChunk > 0 && src.remaining() > maxChunk) {
                     src.limit(src.position() + maxChunk);

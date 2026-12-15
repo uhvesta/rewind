@@ -1,6 +1,8 @@
 package dev.rewind.rt;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
@@ -47,6 +49,58 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     private volatile String chainId;
     private volatile String completeTid;
     private final AtomicBoolean completeEmitted = new AtomicBoolean(false);
+
+    private static final ThreadLocal<TrampolineFrame> TRAMPOLINE = new ThreadLocal<TrampolineFrame>();
+
+    private static final class TrampolineFrame {
+        final Deque<Runnable> queue = new ArrayDeque<Runnable>();
+        boolean draining = false;
+        int userDepth = 0;
+    }
+
+    private static TrampolineFrame enterUserCallback() {
+        TrampolineFrame frame = TRAMPOLINE.get();
+        if (frame != null) {
+            frame.userDepth++;
+        }
+        return frame;
+    }
+
+    private static void exitUserCallback(TrampolineFrame frame) {
+        if (frame != null && frame.userDepth > 0) {
+            frame.userDepth--;
+        }
+    }
+
+    private static void dispatchCallbacks(List<Runnable> toRun) {
+        TrampolineFrame current = TRAMPOLINE.get();
+        if (current != null && current.draining && current.userDepth == 0) {
+            for (int i = toRun.size() - 1; i >= 0; i--) {
+                current.queue.addFirst(toRun.get(i));
+            }
+            return;
+        }
+        TrampolineFrame frame = new TrampolineFrame();
+        frame.draining = true;
+        for (int i = toRun.size() - 1; i >= 0; i--) {
+            frame.queue.addFirst(toRun.get(i));
+        }
+        TRAMPOLINE.set(frame);
+        try {
+            while (!frame.queue.isEmpty()) {
+                Runnable cb = frame.queue.pollFirst();
+                cb.run();
+            }
+        } finally {
+            frame.draining = false;
+            frame.queue.clear();
+            if (current != null) {
+                TRAMPOLINE.set(current);
+            } else {
+                TRAMPOLINE.remove();
+            }
+        }
+    }
 
     private static final class CallbackMeta {
         final String chainId;
@@ -175,6 +229,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     }
 
     private final AtomicBoolean completionClaimed = new AtomicBoolean(false);
+    private final AtomicBoolean doneSignaled = new AtomicBoolean(false);
     private volatile RewindScheduler.ScopedHb completionHb;
     private static final java.util.concurrent.atomic.AtomicReferenceFieldUpdater<RewindCompletableFuture, RewindScheduler.ScopedHb>
             COMPLETION_HB = java.util.concurrent.atomic.AtomicReferenceFieldUpdater.newUpdater(
@@ -241,19 +296,22 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             }
         }
         if (active || hasTimeoutFutures) {
-            lock.lock();
-            try {
-                if (active) {
-                    doneCond.signalAll();
-                }
-                if (timeoutFutures != null && !timeoutFutures.isEmpty()) {
-                    toCancel = timeoutFutures;
-                    timeoutFutures = null;
-                    hasTimeoutFutures = false;
-                }
-            } finally {
-                if (lock.isHeldByCurrentThread()) {
-                    lock.unlock();
+            boolean shouldSignalDone = active && doneSignaled.compareAndSet(false, true);
+            if (shouldSignalDone || hasTimeoutFutures) {
+                lock.lock();
+                try {
+                    if (shouldSignalDone) {
+                        doneCond.signalAll();
+                    }
+                    if (timeoutFutures != null && !timeoutFutures.isEmpty()) {
+                        toCancel = timeoutFutures;
+                        timeoutFutures = null;
+                        hasTimeoutFutures = false;
+                    }
+                } finally {
+                    if (lock.isHeldByCurrentThread()) {
+                        lock.unlock();
+                    }
                 }
             }
         }
@@ -269,9 +327,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             if (toRun.size() > 1 && active) {
                 sched.shuffleCompletionCallbacks(toRun);
             }
-            for (int i = 0; i < toRun.size(); i++) {
-                toRun.get(i).run();
-            }
+            dispatchCallbacks(toRun);
         }
     }
 
@@ -366,6 +422,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         this.completeTid = null;
         completeEmitted.set(false);
         completionClaimed.set(true);
+        doneSignaled.set(false);
         replaceCompletionHb();
         super.obtrudeValue(value);
         signalDone();
@@ -378,6 +435,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         this.completeTid = null;
         completeEmitted.set(false);
         completionClaimed.set(true);
+        doneSignaled.set(false);
         replaceCompletionHb();
         super.obtrudeException(ex);
         signalDone();
@@ -653,7 +711,14 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                     if (child.isDone()) {
                         return;
                     }
-                    child.complete(fn.apply(val));
+                    final U res;
+                    TrampolineFrame frame = enterUserCallback();
+                    try {
+                        res = fn.apply(val);
+                    } finally {
+                        exitUserCallback(frame);
+                    }
+                    child.complete(res);
                 }));
     }
 
@@ -671,7 +736,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             if (child.isDone()) {
                 return;
             }
-            action.accept(val);
+            TrampolineFrame frame = enterUserCallback();
+            try {
+                action.accept(val);
+            } finally {
+                exitUserCallback(frame);
+            }
             child.complete(null);
         }));
     }
@@ -690,7 +760,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             if (child.isDone()) {
                 return;
             }
-            action.run();
+            TrampolineFrame frame = enterUserCallback();
+            try {
+                action.run();
+            } finally {
+                exitUserCallback(frame);
+            }
             child.complete(null);
         }));
     }
@@ -717,7 +792,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                     return;
                 }
                 started = true;
-                action.accept(val, rawEx);
+                TrampolineFrame frame = enterUserCallback();
+                try {
+                    action.accept(val, rawEx);
+                } finally {
+                    exitUserCallback(frame);
+                }
                 if (failed) {
                     child.completeExceptionally(wrapCompletionException(rawEx));
                 } else {
@@ -752,7 +832,14 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                     if (child.isDone()) {
                         return;
                     }
-                    child.complete(fn.apply(val, rawEx));
+                    final U res;
+                    TrampolineFrame frame = enterUserCallback();
+                    try {
+                        res = fn.apply(val, rawEx);
+                    } finally {
+                        exitUserCallback(frame);
+                    }
+                    child.complete(res);
                 }));
     }
 
@@ -781,7 +868,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                     return;
                 }
                 started = true;
-                stage = fn.apply(val);
+                TrampolineFrame frame = enterUserCallback();
+                try {
+                    stage = fn.apply(val);
+                } finally {
+                    exitUserCallback(frame);
+                }
             } catch (RewindAbortError err) {
                 child.completeExceptionally(err);
                 throw err;
@@ -822,7 +914,14 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                     if (child.isDone()) {
                         return;
                     }
-                    child.complete(fn.apply(rawEx));
+                    final T res;
+                    TrampolineFrame frame = enterUserCallback();
+                    try {
+                        res = fn.apply(rawEx);
+                    } finally {
+                        exitUserCallback(frame);
+                    }
+                    child.complete(res);
                 }));
     }
 
@@ -851,7 +950,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                     return;
                 }
                 started = true;
-                stage = fn.apply(rawEx);
+                TrampolineFrame frame = enterUserCallback();
+                try {
+                    stage = fn.apply(rawEx);
+                } finally {
+                    exitUserCallback(frame);
+                }
             } catch (RewindAbortError err) {
                 child.completeExceptionally(err);
                 throw err;
@@ -1245,7 +1349,16 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(other);
             Objects.requireNonNull(fn);
-            return registerBothStage("thenCombine", other, null, (c, a, b) -> c.complete(fn.apply(a, b)));
+            return registerBothStage("thenCombine", other, null, (c, a, b) -> {
+                final V res;
+                TrampolineFrame frame = enterUserCallback();
+                try {
+                    res = fn.apply(a, b);
+                } finally {
+                    exitUserCallback(frame);
+                }
+                c.complete(res);
+            });
         }
         return super.thenCombine(other, fn);
     }
@@ -1271,7 +1384,16 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             Objects.requireNonNull(fn);
             Objects.requireNonNull(executor);
             return registerBothStage(
-                    "thenCombineAsync", other, executor, (c, a, b) -> c.complete(fn.apply(a, b)));
+                    "thenCombineAsync", other, executor, (c, a, b) -> {
+                        final V res;
+                        TrampolineFrame frame = enterUserCallback();
+                        try {
+                            res = fn.apply(a, b);
+                        } finally {
+                            exitUserCallback(frame);
+                        }
+                        c.complete(res);
+                    });
         }
         return super.thenCombineAsync(other, fn, executor);
     }
@@ -1283,7 +1405,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             Objects.requireNonNull(other);
             Objects.requireNonNull(action);
             return registerBothStage("thenAcceptBoth", other, null, (c, a, b) -> {
-                action.accept(a, b);
+                TrampolineFrame frame = enterUserCallback();
+                try {
+                    action.accept(a, b);
+                } finally {
+                    exitUserCallback(frame);
+                }
                 c.complete(null);
             });
         }
@@ -1311,7 +1438,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             Objects.requireNonNull(action);
             Objects.requireNonNull(executor);
             return registerBothStage("thenAcceptBothAsync", other, executor, (c, a, b) -> {
-                action.accept(a, b);
+                TrampolineFrame frame = enterUserCallback();
+                try {
+                    action.accept(a, b);
+                } finally {
+                    exitUserCallback(frame);
+                }
                 c.complete(null);
             });
         }
@@ -1324,7 +1456,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             Objects.requireNonNull(other);
             Objects.requireNonNull(action);
             return registerBothStage("runAfterBoth", other, null, (c, a, b) -> {
-                action.run();
+                TrampolineFrame frame = enterUserCallback();
+                try {
+                    action.run();
+                } finally {
+                    exitUserCallback(frame);
+                }
                 c.complete(null);
             });
         }
@@ -1349,7 +1486,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             Objects.requireNonNull(action);
             Objects.requireNonNull(executor);
             return registerBothStage("runAfterBothAsync", other, executor, (c, a, b) -> {
-                action.run();
+                TrampolineFrame frame = enterUserCallback();
+                try {
+                    action.run();
+                } finally {
+                    exitUserCallback(frame);
+                }
                 c.complete(null);
             });
         }
@@ -1363,7 +1505,16 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(other);
             Objects.requireNonNull(fn);
-            return registerEitherStage("applyToEither", other, null, (c, v) -> c.complete(fn.apply((T) v)));
+            return registerEitherStage("applyToEither", other, null, (c, v) -> {
+                final U res;
+                TrampolineFrame frame = enterUserCallback();
+                try {
+                    res = fn.apply((T) v);
+                } finally {
+                    exitUserCallback(frame);
+                }
+                c.complete(res);
+            });
         }
         return super.applyToEither(other, fn);
     }
@@ -1388,7 +1539,16 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             Objects.requireNonNull(fn);
             Objects.requireNonNull(executor);
             return registerEitherStage(
-                    "applyToEitherAsync", other, executor, (c, v) -> c.complete(fn.apply((T) v)));
+                    "applyToEitherAsync", other, executor, (c, v) -> {
+                        final U res;
+                        TrampolineFrame frame = enterUserCallback();
+                        try {
+                            res = fn.apply((T) v);
+                        } finally {
+                            exitUserCallback(frame);
+                        }
+                        c.complete(res);
+                    });
         }
         return super.applyToEitherAsync(other, fn, executor);
     }
@@ -1401,7 +1561,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             Objects.requireNonNull(other);
             Objects.requireNonNull(action);
             return registerEitherStage("acceptEither", other, null, (c, v) -> {
-                action.accept((T) v);
+                TrampolineFrame frame = enterUserCallback();
+                try {
+                    action.accept((T) v);
+                } finally {
+                    exitUserCallback(frame);
+                }
                 c.complete(null);
             });
         }
@@ -1428,7 +1593,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             Objects.requireNonNull(action);
             Objects.requireNonNull(executor);
             return registerEitherStage("acceptEitherAsync", other, executor, (c, v) -> {
-                action.accept((T) v);
+                TrampolineFrame frame = enterUserCallback();
+                try {
+                    action.accept((T) v);
+                } finally {
+                    exitUserCallback(frame);
+                }
                 c.complete(null);
             });
         }
@@ -1441,7 +1611,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             Objects.requireNonNull(other);
             Objects.requireNonNull(action);
             return registerEitherStage("runAfterEither", other, null, (c, v) -> {
-                action.run();
+                TrampolineFrame frame = enterUserCallback();
+                try {
+                    action.run();
+                } finally {
+                    exitUserCallback(frame);
+                }
                 c.complete(null);
             });
         }
@@ -1466,7 +1641,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             Objects.requireNonNull(action);
             Objects.requireNonNull(executor);
             return registerEitherStage("runAfterEitherAsync", other, executor, (c, v) -> {
-                action.run();
+                TrampolineFrame frame = enterUserCallback();
+                try {
+                    action.run();
+                } finally {
+                    exitUserCallback(frame);
+                }
                 c.complete(null);
             });
         }

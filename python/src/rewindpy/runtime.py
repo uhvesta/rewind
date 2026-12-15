@@ -22,7 +22,14 @@ from .manifest import (
     diff_static_mutation_snapshots,
 )
 from .monitor import RewindMonitor
-from .patch import apply_session_timezone, install_patches, restore_session_timezone
+from .patch import (
+    apply_session_timezone,
+    install_patches,
+    reset_tempfile_name_sequence,
+    restore_session_timezone,
+    restore_tempfile_state,
+    snapshot_tempfile_state,
+)
 from .protocol import (
     STARTUP_PYTHONHASHSEED,
     VALID_STRATEGIES,
@@ -546,6 +553,7 @@ class RewindSession:
         self.result: WorkerResult | None = None
         self.python_hash_seed: str | None = STARTUP_PYTHONHASHSEED
         self._tz_state: tuple[bool, str | None] | None = None
+        self._tempfile_state: tuple[Any, Any] | None = None
         self._tz_chaos_ctrl: Any = None
         self._locale_chaos_ctrl: Any = None
         self.effective_timezone: str = self.timezone
@@ -690,10 +698,20 @@ class RewindSession:
             try:
                 self._restore_chaos_controllers()
             finally:
-                if self._tz_state is not None:
-                    had_tz, prev_tz = self._tz_state
-                    self._tz_state = None
-                    restore_session_timezone(had_tz, prev_tz)
+                self._restore_session_runtime_state()
+
+    def _restore_session_runtime_state(self) -> None:
+        """Restore session-level timezone and tempfile RNG/dir state."""
+        try:
+            if self._tz_state is not None:
+                had_tz, prev_tz = self._tz_state
+                self._tz_state = None
+                restore_session_timezone(had_tz, prev_tz)
+        finally:
+            if self._tempfile_state is not None:
+                tf_state = self._tempfile_state
+                self._tempfile_state = None
+                restore_tempfile_state(tf_state)
 
     def __enter__(self) -> RewindSession:
         global _ENTERING_SESSION
@@ -719,12 +737,15 @@ class RewindSession:
                 eff_net_replay,
                 validated_net_frames,
             ) = self._resolve_initial_inputs()
+            prev_tempfile_state = snapshot_tempfile_state()
             install_patches(
                 virtual_cpus=self.virtual_cpus,
                 timezone=self.timezone,
                 locale=self.locale,
                 granularity=self.granularity,
             )
+            self._tempfile_state = prev_tempfile_state
+            reset_tempfile_name_sequence()
             self._tz_state = apply_session_timezone(self.timezone)
             if sota_needed:
                 from . import detectors_sota as _sota
@@ -1151,10 +1172,7 @@ class RewindSession:
                 try:
                     self._restore_chaos_controllers()
                 finally:
-                    if self._tz_state is not None:
-                        had_tz, prev_tz = self._tz_state
-                        self._tz_state = None
-                        restore_session_timezone(had_tz, prev_tz)
+                    self._restore_session_runtime_state()
         if leak_exc is not None and orig_exc is None and not self.suppress_exceptions:
             raise leak_exc
         if static_exc is not None and orig_exc is None and not self.suppress_exceptions:

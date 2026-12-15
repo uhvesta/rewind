@@ -1703,6 +1703,12 @@ fn run_sandboxed_gradlew(
     canonical_project: &Path,
     allowlisted_real_paths: &BTreeSet<PathBuf>,
 ) -> Result<GradleInvocationOutput> {
+    if let Some(flag) = find_sandbox_escape_gradle_flag(&inv.args, Some(&inv.work_dir)) {
+        bail!(
+            "refusing to execute gradlew with sandbox-escaping flag '{}'",
+            flag
+        );
+    }
     let gradlew = resolve_gradlew(&inv.work_dir)?;
     let output = match mode {
         SandboxMode::Symlink | SandboxMode::Auto => Command::new(&gradlew)
@@ -2147,16 +2153,31 @@ fn inspect_target_task_execution(
         .unwrap_or(TargetTaskExecution::Missing)
 }
 
+enum DisallowedVerifyGradleFlag {
+    ExecutionSuppressing(String),
+    SandboxEscape(String),
+}
+
 fn build_inconclusive_flag_report(
     cfg: &VerifyInputsConfig,
     mode_used: SandboxMode,
-    flag: &str,
+    flag: &DisallowedVerifyGradleFlag,
 ) -> VerifyInputsReport {
     let manifest_source = cfg
         .fingerprints_path
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let summary = match flag {
+        DisallowedVerifyGradleFlag::ExecutionSuppressing(flag_str) => format!(
+            "Inconclusive: execution-suppressing Gradle flag '{}' prevents task '{}' from executing its actions; remove it before verifying declared inputs.",
+            flag_str, cfg.task
+        ),
+        DisallowedVerifyGradleFlag::SandboxEscape(flag_str) => format!(
+            "Inconclusive: Gradle flag '{}' overrides the project/build/settings location outside the isolated sandbox for task '{}'; remove it before verifying declared inputs.",
+            flag_str, cfg.task
+        ),
+    };
     VerifyInputsReport {
         task: cfg.task.clone(),
         sandbox_mode_requested: cfg.sandbox_mode,
@@ -2172,10 +2193,7 @@ fn build_inconclusive_flag_report(
         suggested_fixes: Vec::new(),
         stdout_excerpt: String::new(),
         stderr_excerpt: String::new(),
-        summary: format!(
-            "Inconclusive: execution-suppressing Gradle flag '{}' prevents task '{}' from executing its actions; remove it before verifying declared inputs.",
-            flag, cfg.task
-        ),
+        summary,
         vm_isolation_note: None,
     }
 }
@@ -2341,6 +2359,170 @@ fn find_suppressing_gradle_flag(gradle_args: &[String], target_task: &str) -> Op
     None
 }
 
+fn build_or_settings_path_escapes_sandbox(raw: &str, sandbox_dir: Option<&Path>) -> bool {
+    if raw.trim().is_empty() {
+        return true;
+    }
+    let normalized = if !cfg!(windows) && raw.contains('\\') {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_string()
+    };
+    let p = Path::new(&normalized);
+    if p.components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        let Some(sb) = sandbox_dir else {
+            return true;
+        };
+        let canon_sb = resolve_existing_or_lexical_path(sb);
+        let resolved_p = resolve_existing_or_lexical_path(p);
+        return !resolved_p.starts_with(&canon_sb);
+    }
+
+    let mut depth: usize = 0;
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            Component::Prefix(_) | Component::RootDir => return true,
+        }
+    }
+    if let Some(sb) = sandbox_dir {
+        let canon_sb = resolve_existing_or_lexical_path(sb);
+        let resolved_p = resolve_existing_or_lexical_path(&sb.join(p));
+        if !resolved_p.starts_with(&canon_sb) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_gradle_value_taking_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-x" | "--exclude-task"
+            | "-I"
+            | "--init-script"
+            | "-g"
+            | "--gradle-user-home"
+            | "--project-cache-dir"
+            | "--include-build"
+    )
+}
+
+fn scan_forwarded_gradle_args(
+    args: &[String],
+    sandbox_dir: Option<&Path>,
+) -> (Option<String>, Vec<String>) {
+    let mut first_disallowed: Option<String> = None;
+    let mut sanitized = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let raw = &args[i];
+        let trimmed = raw.trim();
+
+        if trimmed == "-p" || trimmed == "--project-dir" {
+            let (step, desc) = if let Some(next) = args.get(i + 1) {
+                (2, format!("{trimmed} {next}"))
+            } else {
+                (1, trimmed.to_string())
+            };
+            if first_disallowed.is_none() {
+                first_disallowed = Some(desc);
+            }
+            i += step;
+            continue;
+        }
+        if (trimmed.starts_with("-p") && trimmed.len() > 2)
+            || trimmed.starts_with("--project-dir=")
+        {
+            if first_disallowed.is_none() {
+                first_disallowed = Some(trimmed.to_string());
+            }
+            i += 1;
+            continue;
+        }
+
+        if matches!(
+            trimmed,
+            "-b" | "--build-file" | "-c" | "--settings-file"
+        ) {
+            if let Some(next) = args.get(i + 1) {
+                if build_or_settings_path_escapes_sandbox(next, sandbox_dir) {
+                    if first_disallowed.is_none() {
+                        first_disallowed = Some(format!("{trimmed} {next}"));
+                    }
+                } else {
+                    sanitized.push(raw.clone());
+                    sanitized.push(next.clone());
+                }
+                i += 2;
+            } else {
+                if first_disallowed.is_none() {
+                    first_disallowed = Some(trimmed.to_string());
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        let inline_file_val = trimmed
+            .strip_prefix("--build-file=")
+            .or_else(|| trimmed.strip_prefix("--settings-file="))
+            .or_else(|| trimmed.strip_prefix("-b="))
+            .or_else(|| trimmed.strip_prefix("-c="))
+            .or_else(|| (trimmed.starts_with("-b") && trimmed.len() > 2).then(|| &trimmed[2..]))
+            .or_else(|| (trimmed.starts_with("-c") && trimmed.len() > 2).then(|| &trimmed[2..]));
+        if let Some(val) = inline_file_val {
+            if build_or_settings_path_escapes_sandbox(val, sandbox_dir) {
+                if first_disallowed.is_none() {
+                    first_disallowed = Some(trimmed.to_string());
+                }
+            } else {
+                sanitized.push(raw.clone());
+            }
+            i += 1;
+            continue;
+        }
+
+        if is_gradle_value_taking_flag(trimmed) {
+            sanitized.push(raw.clone());
+            if let Some(next) = args.get(i + 1) {
+                sanitized.push(next.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        sanitized.push(raw.clone());
+        i += 1;
+    }
+    (first_disallowed, sanitized)
+}
+
+fn find_sandbox_escape_gradle_flag(
+    gradle_args: &[String],
+    sandbox_dir: Option<&Path>,
+) -> Option<String> {
+    scan_forwarded_gradle_args(gradle_args, sandbox_dir).0
+}
+
+fn sanitize_forwarded_gradle_args(
+    gradle_args: &[String],
+    sandbox_dir: Option<&Path>,
+) -> Vec<String> {
+    scan_forwarded_gradle_args(gradle_args, sandbox_dir).1
+}
+
 fn find_suppressing_config_flag(cfg: &VerifyInputsConfig) -> Option<String> {
     if let Some(flag) = find_suppressing_gradle_flag(&cfg.gradle_args, &cfg.task) {
         return Some(flag);
@@ -2355,6 +2537,24 @@ fn find_suppressing_config_flag(cfg: &VerifyInputsConfig) -> Option<String> {
         if let Some(flag) = find_suppressing_gradle_flag(&tokens[1..], primary_task) {
             return Some(flag);
         }
+    }
+    None
+}
+
+fn find_disallowed_config_flag(cfg: &VerifyInputsConfig) -> Option<DisallowedVerifyGradleFlag> {
+    if let Some(flag) = find_suppressing_config_flag(cfg) {
+        return Some(DisallowedVerifyGradleFlag::ExecutionSuppressing(flag));
+    }
+    if let Some(flag) = find_sandbox_escape_gradle_flag(&cfg.gradle_args, None) {
+        return Some(DisallowedVerifyGradleFlag::SandboxEscape(flag));
+    }
+    let tokens: Vec<String> = cfg
+        .task
+        .split_whitespace()
+        .map(ToString::to_string)
+        .collect();
+    if let Some(flag) = find_sandbox_escape_gradle_flag(&tokens, None) {
+        return Some(DisallowedVerifyGradleFlag::SandboxEscape(flag));
     }
     None
 }
@@ -2385,19 +2585,20 @@ fn append_common_verify_gradle_args(
     upstream_tasks: &[String],
     extra_gradle_args: &[String],
 ) {
-    if !extra_gradle_args
+    let sanitized_extra = sanitize_forwarded_gradle_args(extra_gradle_args, None);
+    if !sanitized_extra
         .iter()
         .any(|a| a == "--console" || a.starts_with("--console="))
     {
         args.push("--console=plain".to_string());
     }
     for upstream in upstream_tasks {
-        if !gradle_args_excludes_task(extra_gradle_args, upstream) {
+        if !gradle_args_excludes_task(&sanitized_extra, upstream) {
             args.push("-x".to_string());
             args.push(upstream.clone());
         }
     }
-    args.extend(extra_gradle_args.iter().cloned());
+    args.extend(sanitized_extra);
 }
 
 struct StagedVerifySandbox {
@@ -2472,7 +2673,7 @@ where
             cfg.project_dir.display()
         );
     }
-    if let Some(flag) = find_suppressing_config_flag(cfg) {
+    if let Some(flag) = find_disallowed_config_flag(cfg) {
         return Ok(build_inconclusive_flag_report(
             cfg,
             resolve_sandbox_mode(cfg.sandbox_mode).unwrap_or(SandboxMode::Bwrap),
@@ -2796,7 +2997,7 @@ where
             cfg.project_dir.display()
         );
     }
-    if let Some(flag) = find_suppressing_config_flag(cfg) {
+    if let Some(flag) = find_disallowed_config_flag(cfg) {
         return Ok(build_inconclusive_flag_report(cfg, mode_used, &flag));
     }
 
@@ -8467,5 +8668,280 @@ mod tests {
             })
             .expect("REWIND_TRACE_FILE should be set");
         assert_eq!(empty_env, "");
+    }
+
+    #[test]
+    fn y_gbn_01_rejects_and_strips_project_dir_and_external_build_or_settings_overrides() {
+        let proj = tempfile::tempdir().unwrap();
+        write_test_project(proj.path());
+        let orig_str = proj.path().to_string_lossy().into_owned();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_str = outside.path().to_string_lossy().into_owned();
+
+        // 1. All project-dir and external build/settings override forms must fail as inconclusive
+        //    before staging or invoking the runner, across both non-VM and VM entry points.
+        let disallowed_cases = [
+            (
+                vec!["-p".to_string(), orig_str.clone()],
+                ":processCustom".to_string(),
+                "-p",
+            ),
+            (
+                vec![format!("-p{orig_str}")],
+                ":processCustom".to_string(),
+                "-p",
+            ),
+            (
+                vec![format!("-p={orig_str}")],
+                ":processCustom".to_string(),
+                "-p=",
+            ),
+            (
+                vec!["--project-dir".to_string(), orig_str.clone()],
+                ":processCustom".to_string(),
+                "--project-dir",
+            ),
+            (
+                vec![format!("--project-dir={orig_str}")],
+                ":processCustom".to_string(),
+                "--project-dir=",
+            ),
+            (
+                vec!["-p".to_string(), ".".to_string()],
+                ":processCustom".to_string(),
+                "-p",
+            ),
+            (
+                vec!["-p".to_string()],
+                ":processCustom".to_string(),
+                "-p",
+            ),
+            (
+                vec!["-b".to_string(), format!("{orig_str}/build.gradle")],
+                ":processCustom".to_string(),
+                "-b",
+            ),
+            (
+                vec![format!("--build-file={orig_str}/build.gradle")],
+                ":processCustom".to_string(),
+                "--build-file=",
+            ),
+            (
+                vec!["-b".to_string(), "../escape.gradle".to_string()],
+                ":processCustom".to_string(),
+                "-b",
+            ),
+            (
+                vec!["--build-file".to_string(), format!("{outside_str}/other.gradle")],
+                ":processCustom".to_string(),
+                "--build-file",
+            ),
+            (
+                vec!["-c".to_string(), format!("{orig_str}/settings.gradle")],
+                ":processCustom".to_string(),
+                "-c",
+            ),
+            (
+                vec![format!("--settings-file={orig_str}/settings.gradle")],
+                ":processCustom".to_string(),
+                "--settings-file=",
+            ),
+            (
+                vec!["--settings-file=../escape-settings.gradle".to_string()],
+                ":processCustom".to_string(),
+                "--settings-file=",
+            ),
+            (
+                vec![format!("-c{outside_str}/settings.gradle")],
+                ":processCustom".to_string(),
+                "-c",
+            ),
+            (
+                Vec::new(),
+                format!(":processCustom -p {orig_str}"),
+                "-p",
+            ),
+        ];
+
+        for (gradle_args, task, expected_substr) in disallowed_cases {
+            let cfg = VerifyInputsConfig {
+                project_dir: proj.path().to_path_buf(),
+                task: task.clone(),
+                sandbox_mode: SandboxMode::Symlink,
+                gradle_args: gradle_args.clone(),
+                ..Default::default()
+            };
+            let report = verify_task_inputs_with_runner(&cfg, |_| {
+                panic!("runner must not execute for sandbox-escaping args {gradle_args:?} / task '{task}'")
+            })
+            .unwrap();
+            assert!(!report.passed, "expected !passed for {gradle_args:?} / '{task}'");
+            assert!(report.inconclusive, "expected inconclusive for {gradle_args:?} / '{task}'");
+            assert!(
+                report.summary.starts_with("Inconclusive:")
+                    && report.summary.contains(expected_substr),
+                "unexpected summary for {gradle_args:?}: {}",
+                report.summary
+            );
+
+            // Also blocked in VM path before staging or invoking VM command runner.
+            let vm_cfg = VerifyInputsConfig {
+                use_vm: true,
+                ..cfg.clone()
+            };
+            let vm_report = verify_task_inputs_with_runner(&vm_cfg, |_| {
+                panic!("VM runner must not execute for sandbox-escaping args {gradle_args:?}")
+            })
+            .unwrap();
+            assert!(!vm_report.passed);
+            assert!(vm_report.inconclusive);
+
+            // Defense in depth: `append_common_verify_gradle_args` strips disallowed flags.
+            let mut assembled = vec![":processCustom".to_string()];
+            append_common_verify_gradle_args(&mut assembled, &[], &gradle_args);
+            assert!(
+                !assembled.iter().any(|a| a == "-p"
+                    || a.starts_with("-p")
+                    || a == "--project-dir"
+                    || a.starts_with("--project-dir=")
+                    || a == "-b"
+                    || a.starts_with("-b")
+                    || a == "--build-file"
+                    || a.starts_with("--build-file=")
+                    || a == "-c"
+                    || a.starts_with("-c")
+                    || a == "--settings-file"
+                    || a.starts_with("--settings-file=")
+                    || a.contains(&orig_str)
+                    || a.contains(&outside_str)),
+                "append_common_verify_gradle_args leaked disallowed flag in {assembled:?}"
+            );
+        }
+
+        // 2. Safe relative build/settings file flags inside the sandbox and benign Gradle flags
+        //    (like -P..., --parallel, --project-cache-dir, -I) remain allowed and forwarded.
+        fs::create_dir_all(proj.path().join("sub")).unwrap();
+        fs::write(proj.path().join("sub/alt.gradle"), "// alt\n").unwrap();
+        fs::write(proj.path().join("alt-settings.gradle"), "rootProject.name = 'alt'\n").unwrap();
+        let safe_args = vec![
+            "-b".to_string(),
+            "sub/alt.gradle".to_string(),
+            "--settings-file=alt-settings.gradle".to_string(),
+            "-Pprop=-p".to_string(),
+            "--parallel".to_string(),
+            "--project-cache-dir".to_string(),
+            "/tmp/pc".to_string(),
+        ];
+        let safe_cfg = VerifyInputsConfig {
+            project_dir: proj.path().to_path_buf(),
+            task: ":processCustom".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            gradle_args: safe_args.clone(),
+            ..Default::default()
+        };
+        let safe_report = verify_task_inputs_with_runner(&safe_cfg, |inv| {
+            assert!(inv.work_dir.join("sub/alt.gradle").is_file());
+            assert!(inv.work_dir.join("alt-settings.gradle").is_file());
+            for expected in &safe_args {
+                assert!(inv.args.contains(expected), "missing {expected} in {:?}", inv.args);
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :processCustom\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(safe_report.passed);
+        assert!(!safe_report.inconclusive);
+
+        // 3. Defense in depth in `run_sandboxed_gradlew` (Symlink mode): even direct invocation
+        //    with `-p` / `--project-dir` or out-of-sandbox `-b` / `-c` must fail before executing gradlew.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sandbox = tempfile::tempdir().unwrap();
+            let gw = sandbox.path().join("gradlew");
+            fs::write(
+                &gw,
+                "#!/bin/sh\necho '> Task :processCustom'\necho BUILD SUCCESSFUL\n",
+            )
+            .unwrap();
+            fs::set_permissions(&gw, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::create_dir_all(sandbox.path().join("sub")).unwrap();
+            fs::write(sandbox.path().join("sub/alt.gradle"), "// alt\n").unwrap();
+
+            for bad_direct in [
+                vec![":processCustom".to_string(), "-p".to_string(), orig_str.clone()],
+                vec![":processCustom".to_string(), format!("--project-dir={orig_str}")],
+                vec![":processCustom".to_string(), "-b".to_string(), format!("{orig_str}/build.gradle")],
+                vec![":processCustom".to_string(), "-c".to_string(), "../settings.gradle".to_string()],
+                vec![
+                    ":processCustom".to_string(),
+                    "--build-file".to_string(),
+                    format!("{}/../outside.gradle", sandbox.path().display()),
+                ],
+            ] {
+                let inv = GradleInvocation {
+                    work_dir: sandbox.path().to_path_buf(),
+                    args: bad_direct.clone(),
+                };
+                let err = run_sandboxed_gradlew(&inv, SandboxMode::Symlink, proj.path(), &BTreeSet::new())
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("sandbox-escaping"),
+                    "unexpected error for {bad_direct:?}: {err}"
+                );
+            }
+
+            // In-sandbox paths (both relative and explicitly inside sandbox) are permitted.
+            let in_sandbox_inv = GradleInvocation {
+                work_dir: sandbox.path().to_path_buf(),
+                args: vec![
+                    ":processCustom".to_string(),
+                    "-b".to_string(),
+                    sandbox.path().join("sub/alt.gradle").display().to_string(),
+                ],
+            };
+            let ok_out =
+                run_sandboxed_gradlew(&in_sandbox_inv, SandboxMode::Symlink, proj.path(), &BTreeSet::new())
+                    .unwrap();
+            assert_eq!(ok_out.exit_code, 0);
+
+            // End-to-end `verify_task_inputs` with a gradlew that would pass if `-p <orig>` reached it.
+            let orig_gw = proj.path().join("gradlew");
+            fs::write(
+                &orig_gw,
+                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -p) cd \"$2\" || exit 1; shift 2 ;;\n    --project-dir=*) cd \"${1#--project-dir=}\" || exit 1; shift ;;\n    *) shift ;;\n  esac\ndone\nif [ -f src/main/resources/undeclared.txt ]; then\n  echo '> Task :processCustom'\n  echo BUILD SUCCESSFUL\n  exit 0\nfi\necho 'NoSuchFileException: src/main/resources/undeclared.txt' >&2\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(&orig_gw, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let escape_cfg = VerifyInputsConfig {
+                project_dir: proj.path().to_path_buf(),
+                task: ":processCustom".to_string(),
+                sandbox_mode: SandboxMode::Symlink,
+                gradle_args: vec!["-p".to_string(), orig_str.clone()],
+                ..Default::default()
+            };
+            let escape_rep = verify_task_inputs(&escape_cfg).unwrap();
+            assert!(!escape_rep.passed);
+            assert!(escape_rep.inconclusive);
+
+            let baseline_cfg = VerifyInputsConfig {
+                project_dir: proj.path().to_path_buf(),
+                task: ":processCustom".to_string(),
+                sandbox_mode: SandboxMode::Symlink,
+                ..Default::default()
+            };
+            let baseline_rep = verify_task_inputs(&baseline_cfg).unwrap();
+            assert!(!baseline_rep.passed);
+            assert!(!baseline_rep.inconclusive);
+            assert_eq!(baseline_rep.missing_inputs.len(), 1);
+            assert_eq!(
+                baseline_rep.missing_inputs[0].missing_path,
+                "src/main/resources/undeclared.txt"
+            );
+        }
     }
 }

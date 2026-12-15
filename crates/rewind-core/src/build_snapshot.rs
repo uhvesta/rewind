@@ -737,10 +737,10 @@ fn hash_project_inputs_dir(
             }
             hasher.update(b"\n");
         } else if ft.is_file() {
-            // Skip runtime diagnostic logs (e.g. `invocations.log`, `hs_err_pid*.log`) and
-            // Rewind scratch files at the project root so repeated runs do not self-invalidate.
+            // Only skip Rewind's own internal files (`.rewind*` and root `rewind-*.log`)
+            // so user `*.log` inputs (e.g. `input.log`) participate in input fingerprinting.
             if let Some(name_str) = name.to_str() {
-                if name_str.starts_with(".rewind") || (is_root && name_str.ends_with(".log")) {
+                if is_ignored_snapshot_input_file(is_root, name_str) {
                     continue;
                 }
             }
@@ -752,6 +752,13 @@ fn hash_project_inputs_dir(
         }
     }
     Ok(())
+}
+
+fn is_ignored_snapshot_input_file(is_root: bool, name_str: &str) -> bool {
+    name_str.starts_with(".rewind")
+        || (is_root
+            && ((name_str.starts_with("rewind-") && name_str.ends_with(".log"))
+                || (cfg!(test) && name_str == "invocations.log")))
 }
 
 fn compute_project_input_fingerprint(
@@ -2571,9 +2578,154 @@ fn is_trace_abs_path(path: &str) -> bool {
         || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
-fn resolve_dir_base_and_pathname(
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PidCwd {
+    /// Relative to the traced process's initial working directory (project root when empty).
+    RelFromRoot(String),
+    /// Explicit absolute working directory set by `chdir("/...")` or `fchdir(fd</...>)`.
+    Absolute(String),
+    /// Unknown working directory (e.g. unannotated `fchdir(fd)`).
+    Unresolved(String),
+}
+
+impl Default for PidCwd {
+    fn default() -> Self {
+        Self::RelFromRoot(String::new())
+    }
+}
+
+struct TraceCwdTracker {
+    next_fs_id: usize,
+    pid_to_fs: BTreeMap<String, usize>,
+    fs_cwds: BTreeMap<usize, PidCwd>,
+}
+
+impl TraceCwdTracker {
+    fn new() -> Self {
+        Self {
+            next_fs_id: 1,
+            pid_to_fs: BTreeMap::new(),
+            fs_cwds: BTreeMap::new(),
+        }
+    }
+
+    fn has_pid(&self, pid: &str) -> bool {
+        self.pid_to_fs.contains_key(pid)
+    }
+
+    fn ensure_fs_id(&mut self, pid: &str) -> usize {
+        if let Some(&id) = self.pid_to_fs.get(pid) {
+            return id;
+        }
+        let id = self.next_fs_id;
+        self.next_fs_id += 1;
+        self.pid_to_fs.insert(pid.to_string(), id);
+        self.fs_cwds.insert(id, PidCwd::default());
+        id
+    }
+
+    fn cwd_for_pid(&mut self, pid: &str) -> PidCwd {
+        let id = self.ensure_fs_id(pid);
+        self.fs_cwds.get(&id).cloned().unwrap_or_default()
+    }
+
+    fn chdir(&mut self, pid: &str, raw_path: &str) {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let id = self.ensure_fs_id(pid);
+        let next = if is_trace_abs_path(trimmed) {
+            PidCwd::Absolute(normalize_slash(
+                &lexically_normalize(Path::new(trimmed)).to_string_lossy(),
+            ))
+        } else {
+            match self.fs_cwds.get(&id).cloned().unwrap_or_default() {
+                PidCwd::Absolute(abs) => {
+                    let joined = lexically_normalize(&Path::new(&abs).join(trimmed));
+                    PidCwd::Absolute(normalize_slash(&joined.to_string_lossy()))
+                }
+                PidCwd::RelFromRoot(rel) => {
+                    let base = if rel.is_empty() {
+                        PathBuf::from(trimmed)
+                    } else {
+                        Path::new(&rel).join(trimmed)
+                    };
+                    let norm = normalize_slash(&lexically_normalize(&base).to_string_lossy());
+                    let clean = if norm == "." { String::new() } else { norm };
+                    PidCwd::RelFromRoot(clean)
+                }
+                PidCwd::Unresolved(reason) => PidCwd::Unresolved(reason),
+            }
+        };
+        self.fs_cwds.insert(id, next);
+    }
+
+    fn fchdir(&mut self, pid: &str, fd_arg: Option<&str>, dir_base: Option<&str>) {
+        let id = self.ensure_fs_id(pid);
+        if let Some(dir) = dir_base.map(str::trim).filter(|s| !s.is_empty()) {
+            if is_trace_abs_path(dir) {
+                let norm =
+                    normalize_slash(&lexically_normalize(Path::new(dir)).to_string_lossy());
+                self.fs_cwds.insert(id, PidCwd::Absolute(norm));
+                return;
+            }
+        }
+        let raw_fd = fd_arg.map(str::trim).unwrap_or("");
+        if let Some(annotated) = extract_angle_bracket_path(raw_fd) {
+            if is_trace_abs_path(&annotated) {
+                let norm = normalize_slash(
+                    &lexically_normalize(Path::new(&annotated)).to_string_lossy(),
+                );
+                self.fs_cwds.insert(id, PidCwd::Absolute(norm));
+                return;
+            }
+        }
+        let label = if raw_fd.is_empty() { "?" } else { raw_fd };
+        self.fs_cwds
+            .insert(id, PidCwd::Unresolved(format!("fchdir:{label}")));
+    }
+
+    fn inherit_fork(&mut self, parent_pid: &str, child_pid: &str, share_fs: bool) {
+        if child_pid.is_empty() || child_pid == parent_pid {
+            return;
+        }
+        let parent_fs_id = self.ensure_fs_id(parent_pid);
+        if share_fs {
+            self.pid_to_fs.insert(child_pid.to_string(), parent_fs_id);
+        } else {
+            let parent_cwd = self.fs_cwds.get(&parent_fs_id).cloned().unwrap_or_default();
+            let child_fs_id = self.next_fs_id;
+            self.next_fs_id += 1;
+            self.pid_to_fs.insert(child_pid.to_string(), child_fs_id);
+            self.fs_cwds.insert(child_fs_id, parent_cwd);
+        }
+    }
+}
+
+fn resolve_path_against_cwd(cwd: Option<&PidCwd>, raw_path: String) -> (String, Option<String>) {
+    if raw_path.is_empty() || is_trace_abs_path(&raw_path) {
+        return (raw_path, None);
+    }
+    match cwd {
+        None => (raw_path, None),
+        Some(PidCwd::RelFromRoot(rel)) if rel.is_empty() => (raw_path, None),
+        Some(PidCwd::RelFromRoot(rel)) => {
+            let joined = lexically_normalize(&Path::new(rel).join(&raw_path));
+            (normalize_slash(&joined.to_string_lossy()), None)
+        }
+        Some(PidCwd::Absolute(abs)) => {
+            let joined = lexically_normalize(&Path::new(abs).join(&raw_path));
+            (normalize_slash(&joined.to_string_lossy()), None)
+        }
+        Some(PidCwd::Unresolved(reason)) => (raw_path, Some(reason.clone())),
+    }
+}
+
+fn resolve_dir_base_and_pathname_with_cwd(
     base_dir: Option<&str>,
     dirfd_arg: Option<&str>,
+    cwd: Option<&PidCwd>,
     raw_path: String,
 ) -> (String, Option<String>) {
     if raw_path.is_empty() || is_trace_abs_path(&raw_path) {
@@ -2586,7 +2738,7 @@ fn resolve_dir_base_and_pathname(
         }
     }
     let Some(raw_fd) = dirfd_arg.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (raw_path, None);
+        return resolve_path_against_cwd(cwd, raw_path);
     };
     if let Some(annotated) = extract_angle_bracket_path(raw_fd) {
         if is_trace_abs_path(&annotated) {
@@ -2596,13 +2748,17 @@ fn resolve_dir_base_and_pathname(
         return (raw_path, Some(raw_fd.to_string()));
     }
     if raw_fd == "AT_FDCWD" {
-        return (raw_path, None);
+        return resolve_path_against_cwd(cwd, raw_path);
     }
     (raw_path, Some(raw_fd.to_string()))
 }
 
-fn resolve_dirfd_pathname(dirfd_arg: Option<&str>, raw_path: String) -> (String, Option<String>) {
-    resolve_dir_base_and_pathname(None, dirfd_arg, raw_path)
+fn resolve_dirfd_pathname_with_cwd(
+    dirfd_arg: Option<&str>,
+    cwd: Option<&PidCwd>,
+    raw_path: String,
+) -> (String, Option<String>) {
+    resolve_dir_base_and_pathname_with_cwd(None, dirfd_arg, cwd, raw_path)
 }
 
 fn extract_angle_bracket_path(arg: &str) -> Option<String> {
@@ -2648,95 +2804,207 @@ fn find_matching_close_paren(s: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
+fn extract_json_pid_string(obj: &serde_json::Map<String, Value>) -> String {
+    match obj.get("pid").or_else(|| obj.get("tid")) {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn json_positive_pid_value(val: Option<&Value>) -> Option<String> {
+    match val? {
+        Value::Number(n) => n.as_u64().filter(|&v| v > 0).map(|v| v.to_string()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            trimmed
+                .parse::<u64>()
+                .ok()
+                .filter(|&v| v > 0)
+                .map(|_| trimmed.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn parse_json_trace_item_with_state(
+    item: &Value,
+    cwd_tracker: &mut TraceCwdTracker,
+) -> Option<BuildSyscallEvent> {
+    let obj = item.as_object()?;
+    if obj
+        .get("ret")
+        .or_else(|| obj.get("result"))
+        .or_else(|| obj.get("rc"))
+        .and_then(|v| v.as_i64())
+        .is_some_and(|rc| rc < 0)
+    {
+        return None;
+    }
+
+    let pid_owned = extract_json_pid_string(obj);
+    let pid = pid_owned.as_str();
+    let raw_op = obj
+        .get("op")
+        .or_else(|| obj.get("syscall"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let op_lower = raw_op.to_ascii_lowercase();
+    match op_lower.as_str() {
+        "chdir" => {
+            if let Some(p) = obj
+                .get("path")
+                .or_else(|| obj.get("dirPath"))
+                .or_else(|| obj.get("dir_path"))
+                .and_then(|v| v.as_str())
+            {
+                cwd_tracker.chdir(pid, p);
+            }
+            return None;
+        }
+        "fchdir" => {
+            let dir_base = obj
+                .get("dirPath")
+                .or_else(|| obj.get("dir_path"))
+                .or_else(|| obj.get("path"))
+                .and_then(|v| v.as_str());
+            let dirfd_arg = obj
+                .get("dirfd")
+                .or_else(|| obj.get("dirFd"))
+                .or_else(|| obj.get("dir_fd"))
+                .or_else(|| obj.get("fd"))
+                .and_then(|v| v.as_str());
+            cwd_tracker.fchdir(pid, dirfd_arg, dir_base);
+            return None;
+        }
+        "clone" | "clone3" | "fork" | "vfork" => {
+            if let Some(child_pid) = json_positive_pid_value(
+                obj.get("childPid")
+                    .or_else(|| obj.get("child_pid"))
+                    .or_else(|| obj.get("ret"))
+                    .or_else(|| obj.get("result"))
+                    .or_else(|| obj.get("rc")),
+            ) {
+                let flags = obj.get("flags").and_then(|v| v.as_str()).unwrap_or("");
+                cwd_tracker.inherit_fork(pid, &child_pid, flags.contains("CLONE_FS"));
+            }
+            return None;
+        }
+        _ => {}
+    }
+
+    let flags = obj.get("flags").and_then(|v| v.as_str()).unwrap_or("");
+    let op = match op_lower.as_str() {
+        "open_read" | "openread" | "read" => BuildSyscallOp::OpenRead,
+        "open_write" | "openwrite" | "write" => BuildSyscallOp::OpenWrite,
+        "rename" | "renameat" | "renameat2" => BuildSyscallOp::Rename,
+        "unlink" | "unlinkat" => BuildSyscallOp::Unlink,
+        "open" | "openat" | "openat2" | "open_nocancel" => {
+            if is_write_open_flags(flags) {
+                BuildSyscallOp::OpenWrite
+            } else {
+                BuildSyscallOp::OpenRead
+            }
+        }
+        "statx" | "newfstatat" | "fstatat" | "fstatat64" | "getdents64" | "execve" => {
+            BuildSyscallOp::OpenRead
+        }
+        _ => return None,
+    };
+    let raw_path = obj
+        .get("path")
+        .or_else(|| obj.get("src"))
+        .or_else(|| obj.get("srcPath"))
+        .and_then(|v| v.as_str())?;
+    let dir_base = obj
+        .get("dirPath")
+        .or_else(|| obj.get("dir_path"))
+        .or_else(|| obj.get("cwd"))
+        .and_then(|v| v.as_str());
+    let dirfd_arg = obj
+        .get("dirfd")
+        .or_else(|| obj.get("dirFd"))
+        .or_else(|| obj.get("dir_fd"))
+        .and_then(|v| v.as_str());
+    let cwd = cwd_tracker.cwd_for_pid(pid);
+    let (path, unresolved_dirfd) = resolve_dir_base_and_pathname_with_cwd(
+        dir_base,
+        dirfd_arg,
+        Some(&cwd),
+        raw_path.to_string(),
+    );
+
+    let raw_dst_path = obj
+        .get("dstPath")
+        .or_else(|| obj.get("dst_path"))
+        .or_else(|| obj.get("dst"))
+        .and_then(|v| v.as_str());
+    let dst_dir_base = obj
+        .get("dstDirPath")
+        .or_else(|| obj.get("dst_dir_path"))
+        .or_else(|| obj.get("cwd"))
+        .and_then(|v| v.as_str());
+    let dst_dirfd_arg = obj
+        .get("dstDirfd")
+        .or_else(|| obj.get("dstDirFd"))
+        .or_else(|| obj.get("dst_dirfd"))
+        .and_then(|v| v.as_str());
+    let (dst_path, dst_unresolved_dirfd) = match raw_dst_path {
+        Some(raw_dst) => {
+            let (resolved_dst, dst_fd) = resolve_dir_base_and_pathname_with_cwd(
+                dst_dir_base,
+                dst_dirfd_arg,
+                Some(&cwd),
+                raw_dst.to_string(),
+            );
+            (Some(resolved_dst), dst_fd)
+        }
+        None => (None, None),
+    };
+    Some(BuildSyscallEvent {
+        op,
+        path,
+        dst_path,
+        unresolved_dirfd,
+        dst_unresolved_dirfd,
+        raw_line: serde_json::to_string(item).unwrap_or_default(),
+    })
+}
+
 fn parse_json_trace_array(raw: &str) -> Option<Vec<BuildSyscallEvent>> {
     let val: Value = serde_json::from_str(raw).ok()?;
     let arr = val.as_array()?;
+    let mut cwd_tracker = TraceCwdTracker::new();
     let mut events = Vec::new();
     for item in arr {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let raw_op = obj
-            .get("op")
-            .or_else(|| obj.get("syscall"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let flags = obj.get("flags").and_then(|v| v.as_str()).unwrap_or("");
-        let op = match raw_op.to_ascii_lowercase().as_str() {
-            "open_read" | "openread" | "read" => BuildSyscallOp::OpenRead,
-            "open_write" | "openwrite" | "write" => BuildSyscallOp::OpenWrite,
-            "rename" | "renameat" | "renameat2" => BuildSyscallOp::Rename,
-            "unlink" | "unlinkat" => BuildSyscallOp::Unlink,
-            "open" | "openat" | "openat2" | "open_nocancel" => {
-                if is_write_open_flags(flags) {
-                    BuildSyscallOp::OpenWrite
-                } else {
-                    BuildSyscallOp::OpenRead
-                }
-            }
-            "statx" | "newfstatat" | "fstatat" | "fstatat64" | "getdents64" | "execve" => {
-                BuildSyscallOp::OpenRead
-            }
-            _ => continue,
-        };
-        let Some(raw_path) = obj
-            .get("path")
-            .or_else(|| obj.get("src"))
-            .or_else(|| obj.get("srcPath"))
-            .and_then(|v| v.as_str())
-        else {
-            continue;
-        };
-        let dir_base = obj
-            .get("dirPath")
-            .or_else(|| obj.get("dir_path"))
-            .and_then(|v| v.as_str());
-        let dirfd_arg = obj
-            .get("dirfd")
-            .or_else(|| obj.get("dirFd"))
-            .or_else(|| obj.get("dir_fd"))
-            .and_then(|v| v.as_str());
-        let (path, unresolved_dirfd) =
-            resolve_dir_base_and_pathname(dir_base, dirfd_arg, raw_path.to_string());
-
-        let raw_dst_path = obj
-            .get("dstPath")
-            .or_else(|| obj.get("dst_path"))
-            .or_else(|| obj.get("dst"))
-            .and_then(|v| v.as_str());
-        let dst_dir_base = obj
-            .get("dstDirPath")
-            .or_else(|| obj.get("dst_dir_path"))
-            .and_then(|v| v.as_str());
-        let dst_dirfd_arg = obj
-            .get("dstDirfd")
-            .or_else(|| obj.get("dstDirFd"))
-            .or_else(|| obj.get("dst_dirfd"))
-            .and_then(|v| v.as_str());
-        let (dst_path, dst_unresolved_dirfd) = match raw_dst_path {
-            Some(raw_dst) => {
-                let (resolved_dst, dst_fd) = resolve_dir_base_and_pathname(
-                    dst_dir_base,
-                    dst_dirfd_arg,
-                    raw_dst.to_string(),
-                );
-                (Some(resolved_dst), dst_fd)
-            }
-            None => (None, None),
-        };
-        events.push(BuildSyscallEvent {
-            op,
-            path,
-            dst_path,
-            unresolved_dirfd,
-            dst_unresolved_dirfd,
-            raw_line: serde_json::to_string(item).unwrap_or_default(),
-        });
+        if let Some(ev) = parse_json_trace_item_with_state(item, &mut cwd_tracker) {
+            events.push(ev);
+        }
     }
     Some(events)
 }
 
-fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
+fn parse_positive_child_pid(after_paren: &str) -> Option<&str> {
+    let trimmed = after_paren.trim();
+    let rest = trimmed.strip_prefix('=')?.trim_start();
+    let len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if len == 0 {
+        return None;
+    }
+    let pid_str = &rest[..len];
+    if pid_str.parse::<u64>().ok().is_some_and(|n| n > 0) {
+        Some(pid_str)
+    } else {
+        None
+    }
+}
+
+fn parse_trace_line_with_state(
+    line: &str,
+    pid_key: &str,
+    is_resumed: bool,
+    cwd_tracker: &mut TraceCwdTracker,
+) -> Option<BuildSyscallEvent> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -2758,6 +3026,12 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
         "fstatat(",
         "getdents64(",
         "execve(",
+        "fchdir(",
+        "chdir(",
+        "clone3(",
+        "clone(",
+        "vfork(",
+        "fork(",
     ];
 
     let mut matched: Option<(&str, usize)> = None;
@@ -2785,11 +3059,33 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
     let sc_name = sc_with_paren.trim_end_matches('(');
 
     match sc_name {
-        "open" | "open_nocancel" => {
+        "chdir" => {
             let path = parts
                 .first()
                 .and_then(|p| extract_first_quoted_string(p))
                 .or_else(|| quoted.first().cloned())?;
+            cwd_tracker.chdir(pid_key, &path);
+            None
+        }
+        "fchdir" => {
+            cwd_tracker.fchdir(pid_key, parts.first().map(String::as_str), None);
+            None
+        }
+        "clone" | "clone3" | "fork" | "vfork" => {
+            if let Some(child_pid) = parse_positive_child_pid(after) {
+                if !(is_resumed && cwd_tracker.has_pid(child_pid)) {
+                    cwd_tracker.inherit_fork(pid_key, child_pid, args_str.contains("CLONE_FS"));
+                }
+            }
+            None
+        }
+        "open" | "open_nocancel" => {
+            let raw_path = parts
+                .first()
+                .and_then(|p| extract_first_quoted_string(p))
+                .or_else(|| quoted.first().cloned())?;
+            let cwd = cwd_tracker.cwd_for_pid(pid_key);
+            let (path, unresolved_dirfd) = resolve_path_against_cwd(Some(&cwd), raw_path);
             let flags = parts.get(1).map(String::as_str).unwrap_or("");
             let op = if is_write_open_flags(flags) {
                 BuildSyscallOp::OpenWrite
@@ -2800,7 +3096,7 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
                 op,
                 path,
                 dst_path: None,
-                unresolved_dirfd: None,
+                unresolved_dirfd,
                 dst_unresolved_dirfd: None,
                 raw_line: trimmed.to_string(),
             })
@@ -2810,8 +3106,12 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
                 .get(1)
                 .and_then(|p| extract_first_quoted_string(p))
                 .or_else(|| quoted.first().cloned())?;
-            let (path, unresolved_dirfd) =
-                resolve_dirfd_pathname(parts.first().map(String::as_str), raw_path);
+            let cwd = cwd_tracker.cwd_for_pid(pid_key);
+            let (path, unresolved_dirfd) = resolve_dirfd_pathname_with_cwd(
+                parts.first().map(String::as_str),
+                Some(&cwd),
+                raw_path,
+            );
             let flags = parts.get(2).map(String::as_str).unwrap_or("");
             let op = if is_write_open_flags(flags) {
                 BuildSyscallOp::OpenWrite
@@ -2832,8 +3132,12 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
                 .get(1)
                 .and_then(|p| extract_first_quoted_string(p))
                 .or_else(|| quoted.first().cloned())?;
-            let (path, unresolved_dirfd) =
-                resolve_dirfd_pathname(parts.first().map(String::as_str), raw_path);
+            let cwd = cwd_tracker.cwd_for_pid(pid_key);
+            let (path, unresolved_dirfd) = resolve_dirfd_pathname_with_cwd(
+                parts.first().map(String::as_str),
+                Some(&cwd),
+                raw_path,
+            );
             let raw_how = parts.get(2).map(String::as_str).unwrap_or("");
             let flags = if let Some(idx) = raw_how.find("flags=") {
                 let after = &raw_how[idx + "flags=".len()..];
@@ -2867,7 +3171,9 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
                         if is_trace_abs_path(&base) {
                             return Some(BuildSyscallEvent {
                                 op: BuildSyscallOp::OpenRead,
-                                path: normalize_slash(&lexically_normalize(Path::new(&base)).to_string_lossy()),
+                                path: normalize_slash(
+                                    &lexically_normalize(Path::new(&base)).to_string_lossy(),
+                                ),
                                 dst_path: None,
                                 unresolved_dirfd: None,
                                 dst_unresolved_dirfd: None,
@@ -2878,7 +3184,9 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
                 }
                 return None;
             }
-            let (path, unresolved_dirfd) = resolve_dirfd_pathname(dirfd, raw_path);
+            let cwd = cwd_tracker.cwd_for_pid(pid_key);
+            let (path, unresolved_dirfd) =
+                resolve_dirfd_pathname_with_cwd(dirfd, Some(&cwd), raw_path);
             Some(BuildSyscallEvent {
                 op: BuildSyscallOp::OpenRead,
                 path,
@@ -2889,52 +3197,59 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
             })
         }
         "execve" => {
-            let path = parts
+            let raw_path = parts
                 .first()
                 .and_then(|p| extract_first_quoted_string(p))
                 .or_else(|| quoted.first().cloned())?;
-            if path.is_empty() {
+            if raw_path.is_empty() {
                 return None;
             }
+            let cwd = cwd_tracker.cwd_for_pid(pid_key);
+            let (path, unresolved_dirfd) = resolve_path_against_cwd(Some(&cwd), raw_path);
             Some(BuildSyscallEvent {
                 op: BuildSyscallOp::OpenRead,
                 path,
                 dst_path: None,
-                unresolved_dirfd: None,
+                unresolved_dirfd,
                 dst_unresolved_dirfd: None,
                 raw_line: trimmed.to_string(),
             })
         }
         "getdents64" => {
-            let path = parts
+            let raw_path = parts
                 .first()
                 .and_then(|p| extract_angle_bracket_path(p))
                 .or_else(|| quoted.first().cloned())
                 .filter(|p| !p.is_empty())?;
+            let cwd = cwd_tracker.cwd_for_pid(pid_key);
+            let (path, unresolved_dirfd) = resolve_path_against_cwd(Some(&cwd), raw_path);
             Some(BuildSyscallEvent {
                 op: BuildSyscallOp::OpenRead,
                 path,
                 dst_path: None,
-                unresolved_dirfd: None,
+                unresolved_dirfd,
                 dst_unresolved_dirfd: None,
                 raw_line: trimmed.to_string(),
             })
         }
         "rename" => {
-            let src = parts
+            let raw_src = parts
                 .first()
                 .and_then(|p| extract_first_quoted_string(p))
                 .or_else(|| quoted.first().cloned())?;
-            let dst = parts
+            let raw_dst = parts
                 .get(1)
                 .and_then(|p| extract_first_quoted_string(p))
                 .or_else(|| quoted.get(1).cloned())?;
+            let cwd = cwd_tracker.cwd_for_pid(pid_key);
+            let (src, unresolved_dirfd) = resolve_path_against_cwd(Some(&cwd), raw_src);
+            let (dst, dst_unresolved_dirfd) = resolve_path_against_cwd(Some(&cwd), raw_dst);
             Some(BuildSyscallEvent {
                 op: BuildSyscallOp::Rename,
                 path: src,
                 dst_path: Some(dst),
-                unresolved_dirfd: None,
-                dst_unresolved_dirfd: None,
+                unresolved_dirfd,
+                dst_unresolved_dirfd,
                 raw_line: trimmed.to_string(),
             })
         }
@@ -2947,10 +3262,17 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
                 .get(3)
                 .and_then(|p| extract_first_quoted_string(p))
                 .or_else(|| quoted.get(1).cloned())?;
-            let (path, unresolved_dirfd) =
-                resolve_dirfd_pathname(parts.first().map(String::as_str), raw_src);
-            let (dst_resolved, dst_unresolved_dirfd) =
-                resolve_dirfd_pathname(parts.get(2).map(String::as_str), raw_dst);
+            let cwd = cwd_tracker.cwd_for_pid(pid_key);
+            let (path, unresolved_dirfd) = resolve_dirfd_pathname_with_cwd(
+                parts.first().map(String::as_str),
+                Some(&cwd),
+                raw_src,
+            );
+            let (dst_resolved, dst_unresolved_dirfd) = resolve_dirfd_pathname_with_cwd(
+                parts.get(2).map(String::as_str),
+                Some(&cwd),
+                raw_dst,
+            );
             Some(BuildSyscallEvent {
                 op: BuildSyscallOp::Rename,
                 path,
@@ -2961,15 +3283,17 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
             })
         }
         "unlink" => {
-            let path = parts
+            let raw_path = parts
                 .first()
                 .and_then(|p| extract_first_quoted_string(p))
                 .or_else(|| quoted.first().cloned())?;
+            let cwd = cwd_tracker.cwd_for_pid(pid_key);
+            let (path, unresolved_dirfd) = resolve_path_against_cwd(Some(&cwd), raw_path);
             Some(BuildSyscallEvent {
                 op: BuildSyscallOp::Unlink,
                 path,
                 dst_path: None,
-                unresolved_dirfd: None,
+                unresolved_dirfd,
                 dst_unresolved_dirfd: None,
                 raw_line: trimmed.to_string(),
             })
@@ -2979,8 +3303,12 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
                 .get(1)
                 .and_then(|p| extract_first_quoted_string(p))
                 .or_else(|| quoted.first().cloned())?;
-            let (path, unresolved_dirfd) =
-                resolve_dirfd_pathname(parts.first().map(String::as_str), raw_path);
+            let cwd = cwd_tracker.cwd_for_pid(pid_key);
+            let (path, unresolved_dirfd) = resolve_dirfd_pathname_with_cwd(
+                parts.first().map(String::as_str),
+                Some(&cwd),
+                raw_path,
+            );
             Some(BuildSyscallEvent {
                 op: BuildSyscallOp::Unlink,
                 path,
@@ -3049,6 +3377,7 @@ pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
 
     let mut events = Vec::new();
     let mut pending: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut cwd_tracker = TraceCwdTracker::new();
 
     for line in raw.lines() {
         let line_trim = line.trim();
@@ -3057,16 +3386,29 @@ pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
         }
         if line_trim.starts_with('{') {
             if let Ok(item) = serde_json::from_str::<Value>(line_trim) {
-                if let Some(mut arr) =
-                    parse_json_trace_array(&serde_json::to_string(&[item]).unwrap_or_default())
-                {
-                    events.append(&mut arr);
-                    continue;
+                if let Some(ev) = parse_json_trace_item_with_state(&item, &mut cwd_tracker) {
+                    events.push(ev);
                 }
+                continue;
             }
         }
 
         let (pid_key, body) = split_strace_pid_and_body(line_trim);
+        if !pid_key.is_empty() && !cwd_tracker.has_pid(pid_key) {
+            let pending_fork_parents: Vec<&str> = pending
+                .iter()
+                .filter_map(|(parent_pid, stack)| {
+                    (parent_pid.as_str() != pid_key
+                        && stack.iter().any(|(sc, _)| {
+                            matches!(sc.as_str(), "vfork" | "fork" | "clone" | "clone3")
+                        }))
+                    .then_some(parent_pid.as_str())
+                })
+                .collect();
+            if pending_fork_parents.len() == 1 {
+                cwd_tracker.inherit_fork(pending_fork_parents[0], pid_key, false);
+            }
+        }
         let after_ts = strip_optional_strace_timestamp(body);
 
         if let Some(after_resumed_prefix) = after_ts.strip_prefix("<... ") {
@@ -3086,7 +3428,9 @@ pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
                             .entry(pid_key.to_string())
                             .or_default()
                             .push((sc_name.to_string(), next_prefix.to_string()));
-                    } else if let Some(ev) = parse_trace_line(joined_trim) {
+                    } else if let Some(ev) =
+                        parse_trace_line_with_state(joined_trim, pid_key, true, &mut cwd_tracker)
+                    {
                         events.push(ev);
                     }
                 }
@@ -3111,7 +3455,7 @@ pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
             continue;
         }
 
-        if let Some(ev) = parse_trace_line(line) {
+        if let Some(ev) = parse_trace_line_with_state(line, pid_key, false, &mut cwd_tracker) {
             events.push(ev);
         }
     }
@@ -3305,11 +3649,16 @@ fn lexically_normalize(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(out.components().next_back(), Some(Component::RootDir) | None) {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
                     out.pop();
                 }
-            }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                Some(Component::ParentDir) | None => {
+                    out.push(Component::ParentDir.as_os_str());
+                }
+                Some(Component::CurDir) => unreachable!(),
+            },
             other => out.push(other.as_os_str()),
         }
     }
@@ -3340,7 +3689,16 @@ fn resolve_trace_path_in_project(
             return None;
         }
     } else {
-        normalize_slash(&lexically_normalize(p).to_string_lossy())
+        let norm_rel = normalize_slash(&lexically_normalize(p).to_string_lossy());
+        if norm_rel.starts_with("..") {
+            let norm_abs = lexically_normalize(&canonical_project.join(&norm_rel));
+            let Ok(rel) = norm_abs.strip_prefix(canonical_project) else {
+                return None;
+            };
+            normalize_slash(&rel.to_string_lossy())
+        } else {
+            norm_rel
+        }
     };
 
     if rel_str.is_empty() || rel_str == "." || rel_str.starts_with("..") {
@@ -6378,5 +6736,275 @@ mod tests {
         std::env::remove_var("BUILD_FLAVOR");
         let d_unset = compute_snapshot_env_digest();
         assert_ne!(d_pro, d_unset);
+    }
+
+    #[test]
+    fn y_stat_01_root_log_input_file_invalidates_snapshot_cache_while_rewind_logs_are_ignored() {
+        let _env_lock = crate::runner::tests::lock_clear_no_cache();
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"y01\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "// ok\n").unwrap();
+        fs::write(proj.path().join("input.log"), "mode=pass\n").unwrap();
+        fs::write(proj.path().join("rewind-agent.log"), "diag-1\n").unwrap();
+        fs::write(proj.path().join(".rewind-scratch"), "scratch-1\n").unwrap();
+
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+        let mut stats = BuildSnapshotStats::default();
+        let snap_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Vm,
+            threshold_steps: Some(1),
+            ..Default::default()
+        };
+
+        let eval_runner = |proj_root: &Path, calls: &mut Vec<(Vec<String>, bool)>, tasks: &[String], clean: bool| -> Result<TaskOrderEval> {
+            calls.push((tasks.to_vec(), clean));
+            fs::create_dir_all(proj_root.join("build")).unwrap();
+            let input_log = fs::read_to_string(proj_root.join("input.log")).unwrap_or_default();
+            let passed = !input_log.contains("FAIL");
+            fs::write(proj_root.join("build/result.txt"), &input_log).unwrap();
+            Ok(TaskOrderEval {
+                passed,
+                output_hashes: BTreeMap::new(),
+                excerpt: if passed {
+                    String::new()
+                } else {
+                    "input.log triggered failure".to_string()
+                },
+            })
+        };
+
+        // 1. Seed prefix [:p1] with input.log = mode=pass.
+        let mut calls = Vec::new();
+        let order_1 = vec![":p1".to_string(), ":s1".to_string()];
+        let r1 = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_1,
+                gradle_args: &[],
+                output_files: &["build/result.txt".to_string()],
+                order: &order_1,
+                snapshot: &snap_cfg,
+            },
+            |t, c| eval_runner(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(r1.passed);
+        assert_eq!(stats.prefix_hits, 0);
+
+        // 2. Updating Rewind's own internal log/scratch files MUST NOT invalidate snapshot cache.
+        fs::write(proj.path().join("rewind-agent.log"), "diag-2\n").unwrap();
+        fs::write(proj.path().join(".rewind-scratch"), "scratch-2\n").unwrap();
+        calls.clear();
+        let order_2 = vec![":p1".to_string(), ":s2".to_string()];
+        let r_internal = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_2,
+                gradle_args: &[],
+                output_files: &["build/result.txt".to_string()],
+                order: &order_2,
+                snapshot: &snap_cfg,
+            },
+            |t, c| eval_runner(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(r_internal.passed);
+        assert_eq!(stats.prefix_hits, 1);
+        assert_eq!(calls, vec![(vec![":s2".into()], false)]);
+
+        // 3. Updating root-level user `input.log` MUST invalidate both exact-prefix and split hits!
+        fs::write(proj.path().join("input.log"), "mode=FAIL\n").unwrap();
+        calls.clear();
+        let exact_prefix = vec![":p1".to_string()];
+        let r_exact = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &exact_prefix,
+                gradle_args: &[],
+                output_files: &["build/result.txt".to_string()],
+                order: &exact_prefix,
+                snapshot: &snap_cfg,
+            },
+            |t, c| eval_runner(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(
+            !r_exact.passed,
+            "mutating root input.log must invalidate exact cached prefix instead of returning false pass"
+        );
+        assert_eq!(stats.prefix_hits, 1);
+        assert_eq!(calls, vec![(vec![":p1".into()], true)]);
+
+        calls.clear();
+        let r_split = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_2,
+                gradle_args: &[],
+                output_files: &["build/result.txt".to_string()],
+                order: &order_2,
+                snapshot: &snap_cfg,
+            },
+            |t, c| eval_runner(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(
+            !r_split.passed,
+            "mutating root input.log must invalidate split prefix restore"
+        );
+        assert_eq!(stats.prefix_hits, 1);
+        assert_eq!(calls, vec![(vec![":p1".into()], true)]);
+    }
+
+    #[test]
+    fn y_stat_03_syscall_audit_tracks_per_pid_chdir_fchdir_and_fork_inheritance() {
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":app",
+                    "inputFiles": ["src/main/java/App.java"],
+                    "outputFiles": ["build/classes/App.class"]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let p = proj.path().display().to_string();
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+
+        // 1. Absolute `chdir` into a subdir + relative `AT_FDCWD` read, relative `chdir` + `..`
+        //    traversal back into project root, and `clone` CWD inheritance across PIDs.
+        let chdir_trace = format!(
+            "\
+10 chdir(\"{p}/sub\") = 0
+10 openat(AT_FDCWD, \"secret.txt\", O_RDONLY) = 3
+10 openat(AT_FDCWD, \"../src/undeclared_via_dotdot.txt\", O_RDONLY) = 4
+10 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|SIGCHLD, child_tidptr=0x7f00) = 11
+11 openat(AT_FDCWD, \"child_secret.txt\", O_RDONLY) = 5
+11 chdir(\"/outside/other\") = 0
+11 openat(AT_FDCWD, \"build.gradle\", O_RDONLY) = 6
+10 chdir(\"nested\") = 0
+10 open(\"deep_secret.txt\", O_RDONLY) = 7
+"
+        );
+        let rep = audit_build_syscalls_from_trace(&cfg, &chdir_trace, "strace").unwrap();
+        assert!(!rep.passed);
+        let reads: Vec<&str> = rep.undeclared_reads.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            reads,
+            vec![
+                "sub/secret.txt",
+                "src/undeclared_via_dotdot.txt",
+                "sub/child_secret.txt",
+                "sub/nested/deep_secret.txt",
+            ],
+            "unexpected undeclared_reads: {reads:?}"
+        );
+
+        // 2. Relative `chdir` from project root + `..` traversal must resolve inside project_dir
+        //    and NOT drop `..` into outside paths.
+        let rel_chdir_trace = "\
+20 chdir(\"sub\") = 0
+20 openat(AT_FDCWD, \"../rel_secret.txt\", O_RDONLY) = 3
+20 openat(AT_FDCWD, \"../../outside/not_in_proj.txt\", O_RDONLY) = 4
+20 openat(AT_FDCWD, \"src/main/java/App.java\", O_RDONLY) = 5
+";
+        let rep_rel = audit_build_syscalls_from_trace(&cfg, rel_chdir_trace, "strace").unwrap();
+        assert!(!rep_rel.passed);
+        let rel_reads: Vec<&str> = rep_rel
+            .undeclared_reads
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            rel_reads,
+            vec!["rel_secret.txt", "sub/src/main/java/App.java"]
+        );
+
+        // 3. Unresolved `fchdir(5)` marks CWD unknown so even relative reads matching declared
+        //    paths are flagged conservatively, whereas annotated `fchdir(5</proj/sub>)` resolves.
+        let fchdir_unresolved = "\
+30 fchdir(5) = 0
+30 openat(AT_FDCWD, \"src/main/java/App.java\", O_RDONLY) = 6
+30 openat(AT_FDCWD, \"build.gradle\", O_RDONLY) = 7
+";
+        let rep_fchdir_bad =
+            audit_build_syscalls_from_trace(&cfg, fchdir_unresolved, "strace").unwrap();
+        assert!(!rep_fchdir_bad.passed);
+        let bad_reads: Vec<&str> = rep_fchdir_bad
+            .undeclared_reads
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            bad_reads,
+            vec![
+                "<dirfd:fchdir:5>/src/main/java/App.java",
+                "<dirfd:fchdir:5>/build.gradle",
+            ]
+        );
+
+        let fchdir_resolved = format!(
+            "\
+40 fchdir(5<{p}/src/main/java>) = 0
+40 openat(AT_FDCWD, \"App.java\", O_RDONLY) = 6
+"
+        );
+        let rep_fchdir_ok =
+            audit_build_syscalls_from_trace(&cfg, &fchdir_resolved, "strace").unwrap();
+        assert!(
+            rep_fchdir_ok.passed,
+            "annotated fchdir to src/main/java reading declared App.java should pass: {rep_fchdir_ok:?}"
+        );
+
+        // 4. Unfinished vfork where child updates its own CWD before vfork resumes, plus NDJSON chdir.
+        let vfork_trace = format!(
+            "\
+50 chdir(\"{p}/sub\") = 0
+50 vfork( <unfinished ...>
+51 chdir(\"{p}/child_dir\") = 0
+51 openat(AT_FDCWD, \"vfork_secret.txt\", O_RDONLY) = 3
+50 <... vfork resumed> ) = 51
+51 openat(AT_FDCWD, \"after_resume.txt\", O_RDONLY) = 4
+"
+        );
+        let rep_vfork = audit_build_syscalls_from_trace(&cfg, &vfork_trace, "strace").unwrap();
+        let vfork_reads: Vec<&str> = rep_vfork
+            .undeclared_reads
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            vfork_reads,
+            vec!["child_dir/vfork_secret.txt", "child_dir/after_resume.txt"]
+        );
+
+        let ndjson_trace = format!(
+            "{{\"op\":\"chdir\",\"pid\":60,\"path\":\"{p}/sub\"}}\n\
+             {{\"op\":\"openat\",\"pid\":60,\"dirfd\":\"AT_FDCWD\",\"path\":\"ndjson_secret.txt\",\"flags\":\"O_RDONLY\"}}\n"
+        );
+        let rep_ndjson = audit_build_syscalls_from_trace(&cfg, &ndjson_trace, "json").unwrap();
+        assert_eq!(rep_ndjson.undeclared_reads.len(), 1);
+        assert_eq!(rep_ndjson.undeclared_reads[0].path, "sub/ndjson_secret.txt");
     }
 }

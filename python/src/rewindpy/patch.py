@@ -17,6 +17,7 @@ import asyncio.tasks
 import base64
 import builtins
 import collections
+import collections.abc
 import concurrent.futures
 import concurrent.futures._base
 import concurrent.futures.thread
@@ -51,6 +52,7 @@ import socket
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import threading
 import time
 import types
@@ -125,6 +127,7 @@ _MONOTONIC_CLOCK_IDS: frozenset[int] = frozenset(
 )
 _ZERO_DELAY_TIMER_REFS: dict[int, weakref.ref[Any]] = {}
 _SENTINEL = object()
+_SAVED_TEMPFILE_NAME_SEQUENCE: Any = _SENTINEL
 _ORIG_UUID7 = getattr(uuid, "uuid7", None)
 _ORIG_RANDOM_SEED = _orig.orig_Random.seed
 _ORIG_RANDOM_URANDOM = getattr(random, "_urandom", None)
@@ -2563,11 +2566,38 @@ for _rand_name in _orig.orig_random_funcs:
 _rewind_random_inst = _RewindGlobalRandom()
 
 
+def snapshot_tempfile_state() -> tuple[Any, Any]:
+    """Return current (tempfile._name_sequence, tempfile.tempdir) without mutating them."""
+    return getattr(tempfile, "_name_sequence", None), getattr(tempfile, "tempdir", None)
+
+
+def reset_tempfile_name_sequence() -> None:
+    """Clear tempfile's cached _RandomNameSequence so the next call seeds deterministically."""
+    if hasattr(tempfile, "_name_sequence"):
+        tempfile._name_sequence = None
+
+
+def restore_tempfile_state(state: tuple[Any, Any] | None) -> None:
+    """Restore previously snapshotted (tempfile._name_sequence, tempfile.tempdir)."""
+    if state is None:
+        return
+    prev_seq, prev_dir = state
+    if hasattr(tempfile, "_name_sequence"):
+        tempfile._name_sequence = prev_seq
+    if hasattr(tempfile, "tempdir"):
+        tempfile.tempdir = prev_dir
+
+
 def _patched_Random_init(self: Any, x: Any = None) -> None:
     if type(self) is _RewindGlobalRandom:
         return
     sched = get_active_scheduler()
-    if sched is not None and x is None and not isinstance(self, random.SystemRandom):
+    if (
+        sched is not None
+        and not sched._should_bypass_sync()
+        and x is None
+        and not isinstance(self, random.SystemRandom)
+    ):
         ident = _orig.orig_get_ident()
         if ident not in _IN_ENTROPY_HOOK:
             _IN_ENTROPY_HOOK.add(ident)
@@ -2715,6 +2745,7 @@ def _rewind_secrets_randbelow(exclusive_upper_bound: int) -> int:
     if sched is not None:
         if exclusive_upper_bound <= 0:
             raise ValueError("Upper bound must be positive.")
+        exclusive_upper_bound.bit_length()
         _record_entropy_manifest(sched, start_depth=3)
         sched.emit_random_event("secrets.randbelow", loc=_caller_loc(sched))
         if sched.seed_entropy:
@@ -7076,6 +7107,8 @@ def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
         (_orig.orig_asyncio_tasks_wait_for, _patched_asyncio_wait_for),
         (_orig.orig_asyncio_wait, _patched_asyncio_wait),
         (_orig.orig_asyncio_tasks_wait, _patched_asyncio_wait),
+        (_orig.orig_asyncio_as_completed, _patched_asyncio_as_completed),
+        (_orig.orig_asyncio_tasks_as_completed, _patched_asyncio_as_completed),
         (_orig.orig_asyncio_shield, _patched_asyncio_shield),
         (_orig.orig_asyncio_tasks_shield, _patched_asyncio_shield),
         (_orig.orig_asyncio_all_tasks, _patched_asyncio_all_tasks),
@@ -7673,6 +7706,216 @@ async def _patched_asyncio_wait(
     return done, pending
 
 
+def _deterministic_awaitable_value_key(
+    val: Any,
+    sched: Any,
+    fut_rank: dict[int, int],
+    depth: int = 0,
+) -> tuple[Any, ...]:
+    """Address-independent comparison key for sorting unordered coroutine locals."""
+    if val is None:
+        return (0,)
+    if isinstance(val, bool):
+        return (1, int(val))
+    if isinstance(val, int):
+        return (2, val)
+    if isinstance(val, float):
+        return (3, repr(val))
+    if isinstance(val, str):
+        return (4, val)
+    if isinstance(val, bytes):
+        return (5, val)
+    if depth < 3:
+        if isinstance(val, tuple):
+            return (6, tuple(_deterministic_awaitable_value_key(x, sched, fut_rank, depth + 1) for x in val))
+        if isinstance(val, list):
+            return (7, tuple(_deterministic_awaitable_value_key(x, sched, fut_rank, depth + 1) for x in val))
+        if isinstance(val, collections.abc.Mapping):
+            items = sorted(
+                (
+                    (
+                        _deterministic_awaitable_value_key(k, sched, fut_rank, depth + 1),
+                        _deterministic_awaitable_value_key(v, sched, fut_rank, depth + 1),
+                    )
+                    for k, v in val.items()
+                )
+            )
+            return (10, tuple(items))
+        if isinstance(val, (_orig.orig_builtins_set, _orig.orig_builtins_frozenset)):
+            raw_elems = (
+                _orig.orig_builtins_set.__iter__(val)
+                if isinstance(val, _orig.orig_builtins_set)
+                else _orig.orig_builtins_frozenset.__iter__(val)
+            )
+            return (
+                11,
+                tuple(sorted(_deterministic_awaitable_value_key(x, sched, fut_rank, depth + 1) for x in raw_elems)),
+            )
+    rid = id(val)
+    if rid in fut_rank:
+        return (8, 0, fut_rank[rid])
+    if sched._is_asyncio_task_obj(val):
+        return (8, 1, sched.get_asyncio_task_label(val))
+    if sched._is_asyncio_future_obj(val):
+        return (8, 2, sched.get_asyncio_sync_label(val, "afut"))
+    cls = type(val)
+    return (9, f"{cls.__module__}.{cls.__qualname__}")
+
+
+def _sort_unordered_awaitables(raw_items: list[Any], sched: Any) -> list[Any]:
+    """Canonically sort awaitables extracted from an unordered set/frozenset."""
+    if len(raw_items) <= 1:
+        return raw_items
+    futs = [
+        x
+        for x in raw_items
+        if sched._is_asyncio_task_obj(x) or sched._is_asyncio_future_obj(x)
+    ]
+    ordered_futs = sched.sort_asyncio_tasks(futs) if futs else []
+    if len(ordered_futs) == len(raw_items):
+        return ordered_futs
+    fut_rank = {id(f): idx for idx, f in enumerate(ordered_futs)}
+
+    def _key(aw: Any) -> tuple[Any, ...]:
+        rid = id(aw)
+        if rid in fut_rank:
+            return (0, fut_rank[rid], "", 0, "", ())
+        if inspect.iscoroutine(aw):
+            code = getattr(aw, "cr_code", None)
+            filename = getattr(code, "co_filename", "") if code is not None else ""
+            lineno = getattr(code, "co_firstlineno", 0) if code is not None else 0
+            qualname = (
+                getattr(code, "co_qualname", getattr(code, "co_name", ""))
+                if code is not None
+                else ""
+            )
+            frame = getattr(aw, "cr_frame", None)
+            f_locals = getattr(frame, "f_locals", None) if frame is not None else None
+            if isinstance(f_locals, collections.abc.Mapping):
+                locals_key = tuple(
+                    (str(k), _deterministic_awaitable_value_key(v, sched, fut_rank))
+                    for k, v in sorted(f_locals.items(), key=lambda kv: str(kv[0]))
+                )
+            else:
+                locals_key = ()
+            return (1, 0, str(filename), int(lineno), str(qualname), locals_key)
+        cls = type(aw)
+        obj_dict = getattr(aw, "__dict__", None)
+        if isinstance(obj_dict, collections.abc.Mapping):
+            attrs_key = tuple(
+                (str(k), _deterministic_awaitable_value_key(v, sched, fut_rank))
+                for k, v in sorted(obj_dict.items(), key=lambda kv: str(kv[0]))
+            )
+        else:
+            attrs_key = ()
+        return (2, 0, cls.__module__, cls.__qualname__, "", attrs_key)
+
+    return sorted(raw_items, key=_key)
+
+
+def _materialize_deterministic_awaitables(fs: Any, sched: Any) -> list[Any]:
+    """Materialize and deduplicate awaitables for as_completed without hash-order sets."""
+    if isinstance(fs, (_orig.orig_builtins_set, _orig.orig_builtins_frozenset)) and not isinstance(
+        fs, _DeterministicTaskSet
+    ):
+        raw_iter = (
+            _orig.orig_builtins_set.__iter__(fs)
+            if isinstance(fs, _orig.orig_builtins_set)
+            else _orig.orig_builtins_frozenset.__iter__(fs)
+        )
+        return _sort_unordered_awaitables(_orig.orig_builtins_list(raw_iter), sched)
+    raw_items = _orig.orig_builtins_list(fs)
+    return _orig.orig_builtins_list(dict.fromkeys(raw_items))
+
+
+class _RewindAsCompletedIterator(
+    getattr(asyncio.tasks, "_AsCompletedIterator", object)  # type: ignore[misc]
+):
+    """Deterministic asyncio.as_completed iterator preserving task creation and completion order."""
+
+    def __init__(self, aws: Any, timeout: float | None, sched: Any) -> None:
+        self._sched = sched
+        self._done: asyncio.queues.Queue[Any] = asyncio.queues.Queue()
+        self._timeout_handle: Any = None
+        loop = asyncio.events.get_event_loop()
+        ordered_aws = _materialize_deterministic_awaitables(aws, sched)
+        todo_list: list[Any] = []
+        seen_futures: set[Any] = _orig.orig_builtins_set()
+        for aw in ordered_aws:
+            f = asyncio.ensure_future(aw, loop=loop)
+            if f not in seen_futures:
+                seen_futures.add(f)
+                todo_list.append(f)
+        todo = _DeterministicTaskSet(todo_list)
+        for f in todo:
+            f.add_done_callback(self._handle_completion)
+        if todo and timeout is not None:
+            self._timeout_handle = loop.call_later(timeout, self._handle_timeout)
+        self._todo = todo
+        self._todo_left = len(todo)
+
+    def __aiter__(self) -> _RewindAsCompletedIterator:
+        return self
+
+    def __iter__(self) -> _RewindAsCompletedIterator:
+        return self
+
+    async def __anext__(self) -> Any:
+        if not self._todo_left:
+            raise StopAsyncIteration
+        assert self._todo_left > 0
+        self._todo_left -= 1
+        return await self._wait_for_one()
+
+    def __next__(self) -> Any:
+        if not self._todo_left:
+            raise StopIteration
+        assert self._todo_left > 0
+        self._todo_left -= 1
+        return self._wait_for_one(resolve=True)
+
+    def _handle_timeout(self) -> None:
+        for f in self._todo:
+            f.remove_done_callback(self._handle_completion)
+            self._done.put_nowait(None)
+        self._todo.clear()
+
+    def _handle_completion(self, f: Any) -> None:
+        if not self._todo:
+            return
+        self._todo.remove(f)
+        self._done.put_nowait(f)
+        if not self._todo and self._timeout_handle is not None:
+            self._timeout_handle.cancel()
+
+    async def _wait_for_one(self, resolve: bool = False) -> Any:
+        f = await self._done.get()
+        if f is None:
+            raise asyncio.exceptions.TimeoutError
+        sched = self._sched
+        if (
+            sched is not None
+            and (sched.detect_races or sched.detect_check_then_act)
+            and not sched._should_bypass_sync()
+        ):
+            sched.on_asyncio_future_observed(f)
+        return f.result() if resolve else f
+
+
+def _patched_asyncio_as_completed(
+    fs: Any,
+    *,
+    timeout: float | None = None,
+    **kwargs: Any,
+) -> Any:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync() or kwargs:
+        return _orig.orig_asyncio_as_completed(fs, timeout=timeout, **kwargs)
+    if inspect.isawaitable(fs):
+        raise TypeError(f"expects an iterable of awaitables, not {type(fs).__name__}")
+    return _RewindAsCompletedIterator(fs, timeout, sched)
+
+
 def _patched_BaseEventLoop_close(self: Any) -> Any:
     sched = get_active_scheduler()
     if sched is not None and sched.cancel_chaos and not sched._should_bypass_sync():
@@ -8112,7 +8355,7 @@ def install_patches(
 ) -> None:
     """Idempotently install cooperative and deterministic stdlib patches."""
     del virtual_cpus, timezone, locale, granularity
-    global _PATCHED, _PATCHED_DATE, _PATCHED_DATETIME
+    global _PATCHED, _PATCHED_DATE, _PATCHED_DATETIME, _SAVED_TEMPFILE_NAME_SEQUENCE
     if _PATCHED:
         return
     _PATCHED = True
@@ -8204,6 +8447,8 @@ def install_patches(
         _PATCHED_DATE = False
 
     # random
+    _SAVED_TEMPFILE_NAME_SEQUENCE = getattr(tempfile, "_name_sequence", None)
+    reset_tempfile_name_sequence()
     random.Random.__init__ = _patched_Random_init  # type: ignore[method-assign]
     random.Random.seed = _patched_Random_seed  # type: ignore[method-assign]
     if _ORIG_RANDOM_URANDOM is not None:
@@ -8345,6 +8590,8 @@ def install_patches(
     asyncio.tasks.wait_for = _patched_asyncio_wait_for  # type: ignore[assignment]
     asyncio.wait = _patched_asyncio_wait  # type: ignore[assignment]
     asyncio.tasks.wait = _patched_asyncio_wait  # type: ignore[assignment]
+    asyncio.as_completed = _patched_asyncio_as_completed  # type: ignore[assignment]
+    asyncio.tasks.as_completed = _patched_asyncio_as_completed  # type: ignore[assignment]
     asyncio.all_tasks = _patched_asyncio_all_tasks  # type: ignore[assignment]
     asyncio.tasks.all_tasks = _patched_asyncio_all_tasks  # type: ignore[assignment]
     _PATCHED_ALL_TASKS_REFS.clear()
@@ -8394,7 +8641,7 @@ def install_patches(
 
 def uninstall_patches() -> None:
     """Restore original stdlib primitives previously patched by install_patches()."""
-    global _PATCHED, _PATCHED_DATE, _PATCHED_DATETIME
+    global _PATCHED, _PATCHED_DATE, _PATCHED_DATETIME, _SAVED_TEMPFILE_NAME_SEQUENCE
     if not _PATCHED:
         return
     _PATCHED = False
@@ -8486,6 +8733,10 @@ def uninstall_patches() -> None:
     random._inst = _orig.orig_random_inst  # type: ignore[attr-defined]
     for name, func in _orig.orig_random_funcs.items():
         setattr(random, name, func)
+    if _SAVED_TEMPFILE_NAME_SEQUENCE is not _SENTINEL:
+        if hasattr(tempfile, "_name_sequence"):
+            tempfile._name_sequence = _SAVED_TEMPFILE_NAME_SEQUENCE  # type: ignore[attr-defined]
+        _SAVED_TEMPFILE_NAME_SEQUENCE = _SENTINEL
 
     # uuid, secrets, & os.urandom
     os.urandom = _orig.orig_os_urandom
@@ -8621,6 +8872,8 @@ def uninstall_patches() -> None:
     asyncio.tasks.wait_for = _orig.orig_asyncio_tasks_wait_for  # type: ignore[assignment]
     asyncio.wait = _orig.orig_asyncio_wait  # type: ignore[assignment]
     asyncio.tasks.wait = _orig.orig_asyncio_tasks_wait  # type: ignore[assignment]
+    asyncio.as_completed = _orig.orig_asyncio_as_completed  # type: ignore[assignment]
+    asyncio.tasks.as_completed = _orig.orig_asyncio_tasks_as_completed  # type: ignore[assignment]
     asyncio.all_tasks = _orig.orig_asyncio_all_tasks  # type: ignore[assignment]
     asyncio.tasks.all_tasks = _orig.orig_asyncio_tasks_all_tasks  # type: ignore[assignment]
     for mod, orig_fn in _PATCHED_ALL_TASKS_REFS:

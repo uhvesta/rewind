@@ -3,6 +3,7 @@ package dev.rewind.gradle
 import dev.rewind.gradle.tracer.RewindTaskIoFileSystemProvider
 import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.TaskAction
+import org.gradle.api.tasks.compile.JavaCompile
 import org.gradle.process.CommandLineArgumentProvider
 import org.gradle.testfixtures.ProjectBuilder
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -1407,5 +1408,465 @@ class RewindTaskIoAndWorkerRedactionTest {
         val omittedRes = RewindGradleTaskWorker.replayBundle(omittedMethodBundle)
         assertTrue(omittedRes.ok, "Omitted actionMethod should discover @TaskAction: $omittedRes")
         assertEquals("EXECUTE", markerFile.readText(StandardCharsets.UTF_8))
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Wave Y Carbon regression tests (Y-GBN-02 through Y-GBN-04)
+    // -------------------------------------------------------------------------
+
+    private fun readClassMajorVersion(classFile: File): Int {
+        val bytes = classFile.readBytes()
+        assertTrue(bytes.size >= 8, "Invalid class file ${classFile.absolutePath}: ${bytes.size} bytes")
+        return ((bytes[6].toInt() and 0xFF) shl 8) or (bytes[7].toInt() and 0xFF)
+    }
+
+    @Test
+    fun `Y-GBN-02 replayJavaCompile honors sourceCompatibility and targetCompatibility when release and compilerArgs omit them`(
+        @TempDir tempDir: File
+    ) {
+        val projectDir = File(tempDir, "proj").apply { mkdirs() }
+        val srcDir = File(projectDir, "src/main/java/demo").apply { mkdirs() }
+
+        // 1. Java 10+ `var` must FAIL when captured sourceCompatibility/targetCompatibility is 8.
+        val varSrc = File(srcDir, "UsesVar.java").apply {
+            writeText(
+                """
+                package demo;
+                public class UsesVar {
+                    public String greet() {
+                        var msg = "hello";
+                        return msg;
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        val dest8 = File(projectDir, "build/classes8")
+        val fail8Bundle = RewindGradleTaskWorker.writeJavaCompileBundle(
+            bundleFile = File(projectDir, "bundles/compile8-fail.json"),
+            taskPath = ":compileJava",
+            projectDir = projectDir,
+            destinationDir = dest8,
+            classpath = emptyList(),
+            sourceFiles = listOf(varSrc.absolutePath),
+            sourceCompatibility = "8",
+            targetCompatibility = "8"
+        )
+        val fail8Res = RewindGradleTaskWorker.replayBundle(fail8Bundle)
+        assertFalse(fail8Res.ok, "Java 10 `var` must fail under -source 8 -target 8: $fail8Res")
+        assertEquals("fail", fail8Res.status)
+        assertEquals("CompilationFailedException", fail8Res.failureClass)
+
+        // 2. Valid Java 8 source compiles to classfile major version 52 (Java 8) and emits -source/-target in argfile.
+        val java8Src = File(srcDir, "Java8Ok.java").apply {
+            writeText(
+                """
+                package demo;
+                public class Java8Ok {
+                    public String greet() {
+                        return "java8";
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        val ok8Bundle = RewindGradleTaskWorker.writeJavaCompileBundle(
+            bundleFile = File(projectDir, "bundles/compile8-ok.json"),
+            taskPath = ":compileJava",
+            projectDir = projectDir,
+            destinationDir = dest8,
+            classpath = emptyList(),
+            sourceFiles = listOf(java8Src.absolutePath),
+            sourceCompatibility = "8",
+            targetCompatibility = "8"
+        )
+        val argfileText = File(projectDir, "bundles/compile8-ok.argfile").readText(StandardCharsets.UTF_8)
+        assertTrue(argfileText.contains("-source\n8\n"), "Expected -source 8 in argfile:\n$argfileText")
+        assertTrue(argfileText.contains("-target\n8\n"), "Expected -target 8 in argfile:\n$argfileText")
+
+        val ok8Res = RewindGradleTaskWorker.replayBundle(ok8Bundle)
+        assertTrue(ok8Res.ok, "Java 8 source should pass under -source 8 -target 8: $ok8Res")
+        assertEquals(52, readClassMajorVersion(File(dest8, "demo/Java8Ok.class")))
+
+        // 3. Real Gradle JavaCompile capture with sourceCompatibility=11, targetCompatibility=11.
+        val project = ProjectBuilder.builder().withProjectDir(projectDir).build()
+        val compileTask = project.tasks.register("compileJava", JavaCompile::class.java).get()
+        compileTask.sourceCompatibility = "11"
+        compileTask.targetCompatibility = "11"
+        compileTask.destinationDirectory.set(File(projectDir, "build/classes11"))
+        compileTask.source(varSrc)
+
+        val captured11Bundle = RewindGradleTaskWorker.captureTaskBundle(compileTask, File(projectDir, "bundles11"))
+        assertNotNull(captured11Bundle)
+        val cap11Res = RewindGradleTaskWorker.replayBundle(captured11Bundle!!)
+        assertTrue(cap11Res.ok, "Java 11 `var` should compile under captured compat=11: $cap11Res")
+        assertEquals(55, readClassMajorVersion(File(projectDir, "build/classes11/demo/UsesVar.class")))
+
+        // 4. Explicit --release or compilerArgs --release / -source / -target must NOT clash with sourceCompatibility=8.
+        val recordSrc = File(srcDir, "Java17Record.java").apply {
+            writeText(
+                """
+                package demo;
+                public record Java17Record(String value) {}
+                """.trimIndent()
+            )
+        }
+        val release17Bundle = RewindGradleTaskWorker.writeJavaCompileBundle(
+            bundleFile = File(projectDir, "bundles/release17.json"),
+            taskPath = ":compileJava",
+            projectDir = projectDir,
+            destinationDir = File(projectDir, "build/classes17a"),
+            classpath = emptyList(),
+            sourceFiles = listOf(recordSrc.absolutePath),
+            release = 17,
+            sourceCompatibility = "8",
+            targetCompatibility = "8"
+        )
+        val rel17Res = RewindGradleTaskWorker.replayBundle(release17Bundle)
+        assertTrue(rel17Res.ok, "Explicit release=17 must override source/targetCompatibility=8: $rel17Res")
+        assertEquals(61, readClassMajorVersion(File(projectDir, "build/classes17a/demo/Java17Record.class")))
+
+        val compilerArgsReleaseBundle = RewindGradleTaskWorker.writeJavaCompileBundle(
+            bundleFile = File(projectDir, "bundles/args-release17.json"),
+            taskPath = ":compileJava",
+            projectDir = projectDir,
+            destinationDir = File(projectDir, "build/classes17b"),
+            classpath = emptyList(),
+            sourceFiles = listOf(recordSrc.absolutePath),
+            compilerArgs = listOf("--release", "17"),
+            sourceCompatibility = "8",
+            targetCompatibility = "8"
+        )
+        val argsRel17Res = RewindGradleTaskWorker.replayBundle(compilerArgsReleaseBundle)
+        assertTrue(argsRel17Res.ok, "compilerArgs --release 17 must not collide with source/targetCompatibility=8: $argsRel17Res")
+        assertEquals(61, readClassMajorVersion(File(projectDir, "build/classes17b/demo/Java17Record.class")))
+
+        val compilerArgsSourceTargetBundle = RewindGradleTaskWorker.writeJavaCompileBundle(
+            bundleFile = File(projectDir, "bundles/args-src17.json"),
+            taskPath = ":compileJava",
+            projectDir = projectDir,
+            destinationDir = File(projectDir, "build/classes17c"),
+            classpath = emptyList(),
+            sourceFiles = listOf(recordSrc.absolutePath),
+            compilerArgs = listOf("-source", "17", "-target", "17"),
+            sourceCompatibility = "8",
+            targetCompatibility = "8"
+        )
+        val argsSrc17Res = RewindGradleTaskWorker.replayBundle(compilerArgsSourceTargetBundle)
+        assertTrue(argsSrc17Res.ok, "compilerArgs -source/-target 17 must take precedence: $argsSrc17Res")
+        assertEquals(61, readClassMajorVersion(File(projectDir, "build/classes17c/demo/Java17Record.class")))
+    }
+
+    @Test
+    fun `Y-GBN-03 replayJavaCompile with empty classpath does not inherit worker JVM classpath or CWD`(
+        @TempDir tempDir: File
+    ) {
+        val projectDir = File(tempDir, "proj").apply { mkdirs() }
+        val srcDir = File(projectDir, "src/main/java/demo").apply { mkdirs() }
+
+        // Compile a decoy dependency class directly into worker CWD and a separate jar/dir for CLASSPATH env.
+        val cwdDir = File(tempDir, "decoy-cwd").apply { mkdirs() }
+        val cwdDepSrc = File(tempDir, "decoy-src/decoy/CwdDecoyDep.java").apply {
+            parentFile.mkdirs()
+            writeText("package decoy;\npublic class CwdDecoyDep {}\n")
+        }
+        compileJavaSources(cwdDir, listOf(cwdDepSrc))
+
+        val envCpDir = File(tempDir, "env-cp").apply { mkdirs() }
+        val envDepSrc = File(tempDir, "env-src/decoy/EnvDecoyDep.java").apply {
+            parentFile.mkdirs()
+            writeText("package decoy;\npublic class EnvDecoyDep {}\n")
+        }
+        compileJavaSources(envCpDir, listOf(envDepSrc))
+
+        // Source referencing kotlin.Unit (present on worker JVM classpath) AND RewindJson.
+        val usesWorkerDep = File(srcDir, "UsesWorkerDep.java").apply {
+            writeText(
+                """
+                package demo;
+                import kotlin.Unit;
+                public class UsesWorkerDep {
+                    public Unit u() { return Unit.INSTANCE; }
+                }
+                """.trimIndent()
+            )
+        }
+        val usesCwdDep = File(srcDir, "UsesCwdDep.java").apply {
+            writeText(
+                """
+                package demo;
+                import decoy.CwdDecoyDep;
+                public class UsesCwdDep {
+                    CwdDecoyDep d;
+                }
+                """.trimIndent()
+            )
+        }
+        val usesEnvDep = File(srcDir, "UsesEnvDep.java").apply {
+            writeText(
+                """
+                package demo;
+                import decoy.EnvDecoyDep;
+                public class UsesEnvDep {
+                    EnvDecoyDep d;
+                }
+                """.trimIndent()
+            )
+        }
+
+        val workerEmptyCpBundle = RewindGradleTaskWorker.writeJavaCompileBundle(
+            bundleFile = File(projectDir, "bundles/empty-cp-worker.json"),
+            taskPath = ":compileJava",
+            projectDir = projectDir,
+            destinationDir = File(projectDir, "build/classes-worker"),
+            classpath = emptyList(),
+            sourceFiles = listOf(usesWorkerDep.absolutePath)
+        )
+        val cwdEmptyCpBundle = RewindGradleTaskWorker.writeJavaCompileBundle(
+            bundleFile = File(projectDir, "bundles/empty-cp-cwd.json"),
+            taskPath = ":compileJava",
+            projectDir = projectDir,
+            destinationDir = File(projectDir, "build/classes-cwd"),
+            classpath = emptyList(),
+            sourceFiles = listOf(usesCwdDep.absolutePath)
+        )
+        val envEmptyCpBundle = RewindGradleTaskWorker.writeJavaCompileBundle(
+            bundleFile = File(projectDir, "bundles/empty-cp-env.json"),
+            taskPath = ":compileJava",
+            projectDir = projectDir,
+            destinationDir = File(projectDir, "build/classes-env"),
+            classpath = emptyList(),
+            sourceFiles = listOf(usesEnvDep.absolutePath)
+        )
+
+        // 1. In-process check: kotlin.Unit is on current worker classpath, yet empty bundle classpath must fail.
+        val inProcRes = RewindGradleTaskWorker.replayBundle(workerEmptyCpBundle)
+        assertFalse(inProcRes.ok, "Empty classpath must NOT inherit kotlin.Unit from worker JVM: $inProcRes")
+        assertEquals("CompilationFailedException", inProcRes.failureClass)
+
+        // 2. Subprocess worker `--once` check with explicit `-cp <workerJvmClasspath>`, decoy CWD, and CLASSPATH env.
+        for (bundle in listOf(workerEmptyCpBundle, cwdEmptyCpBundle, envEmptyCpBundle)) {
+            val pb = ProcessBuilder(
+                currentJavaExecutable(),
+                "-cp",
+                workerJvmClasspath(),
+                RewindGradleTaskWorker::class.java.name,
+                "--once",
+                bundle.absolutePath
+            )
+            pb.directory(cwdDir)
+            pb.environment()["CLASSPATH"] = envCpDir.absolutePath
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            val out = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            val exit = proc.waitFor()
+            assertEquals(1, exit, "Expected compile failure for ${bundle.name}, output:\n$out")
+            val parsed = RewindJson.asObject(RewindJson.parse(out.trim().lines().last()))
+            assertEquals(false, RewindJson.asBoolean(parsed["ok"]))
+            assertEquals("CompilationFailedException", RewindJson.asString(parsed["failureClass"]))
+        }
+
+        // 3. Explicit kotlin stdlib on bundle classpath (or compilerArgs -cp) still compiles cleanly.
+        val kotlinJar = File(Unit::class.java.protectionDomain.codeSource.location.toURI()).absolutePath
+        val explicitCpBundle = RewindGradleTaskWorker.writeJavaCompileBundle(
+            bundleFile = File(projectDir, "bundles/explicit-cp.json"),
+            taskPath = ":compileJava",
+            projectDir = projectDir,
+            destinationDir = File(projectDir, "build/classes-explicit"),
+            classpath = listOf(kotlinJar),
+            sourceFiles = listOf(usesWorkerDep.absolutePath)
+        )
+        val explicitRes = RewindGradleTaskWorker.replayBundle(explicitCpBundle)
+        assertTrue(explicitRes.ok, "Declared kotlin classpath should compile: $explicitRes")
+
+        val compilerArgsCpBundle = RewindGradleTaskWorker.writeJavaCompileBundle(
+            bundleFile = File(projectDir, "bundles/args-cp.json"),
+            taskPath = ":compileJava",
+            projectDir = projectDir,
+            destinationDir = File(projectDir, "build/classes-args-cp"),
+            classpath = emptyList(),
+            sourceFiles = listOf(usesCwdDep.absolutePath),
+            compilerArgs = listOf("-cp", cwdDir.absolutePath)
+        )
+        val argsCpRes = RewindGradleTaskWorker.replayBundle(compilerArgsCpBundle)
+        assertTrue(argsCpRes.ok, "Explicit compilerArgs -cp should be honored: $argsCpRes")
+    }
+
+    @Test
+    fun `Y-GBN-04 JavaExec clears ambient environment when bundle environment is explicitly captured`(
+        @TempDir tempDir: File
+    ) {
+        val projectDir = File(tempDir, "proj").apply { mkdirs() }
+        val srcFile = File(projectDir, "src/demo/EnvDumpMain.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package demo;
+
+                import java.io.File;
+                import java.nio.charset.StandardCharsets;
+                import java.nio.file.Files;
+
+                public class EnvDumpMain {
+                    public static void main(String[] args) throws Exception {
+                        String removed = System.getenv("AMBIENT_REMOVED");
+                        String kept = System.getenv("KEPT_ENV");
+                        String over = System.getenv("OVERRIDE_TARGET");
+                        String out = removed + "|" + kept + "|" + over;
+                        Files.write(new File(args[0]).toPath(), out.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        val classesDir = File(projectDir, "classes")
+        compileJavaSources(classesDir, listOf(srcFile))
+
+        val outFile = File(projectDir, "env-out.txt")
+
+        fun runWorkerWithAmbientEnv(bundle: File, ndjsonOverrideLine: String? = null): String {
+            outFile.delete()
+            val pb = if (ndjsonOverrideLine == null) {
+                ProcessBuilder(
+                    currentJavaExecutable(),
+                    "-cp",
+                    workerJvmClasspath(),
+                    RewindGradleTaskWorker::class.java.name,
+                    "--once",
+                    bundle.absolutePath
+                )
+            } else {
+                ProcessBuilder(
+                    currentJavaExecutable(),
+                    "-cp",
+                    workerJvmClasspath(),
+                    RewindGradleTaskWorker::class.java.name
+                )
+            }
+            pb.environment()["AMBIENT_REMOVED"] = "leaked-from-worker"
+            pb.environment()["KEPT_ENV"] = "worker-kept"
+            pb.environment()["OVERRIDE_TARGET"] = "worker-over"
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            if (ndjsonOverrideLine != null) {
+                proc.outputStream.bufferedWriter(StandardCharsets.UTF_8).use { w ->
+                    w.write(ndjsonOverrideLine)
+                    w.newLine()
+                    w.write("""{"cmd":"shutdown"}""")
+                    w.newLine()
+                }
+            } else {
+                proc.outputStream.close()
+            }
+            val output = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            val exit = proc.waitFor()
+            assertEquals(0, exit, "Worker failed for ${bundle.name}:\n$output")
+            assertTrue(outFile.isFile, "Expected output file from EnvDumpMain")
+            return outFile.readText(StandardCharsets.UTF_8)
+        }
+
+        // 1. Bundle with explicit environment omitting AMBIENT_REMOVED must NOT inherit AMBIENT_REMOVED.
+        val capturedFilteredBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(projectDir, "bundles/explicit-env.json"),
+            taskPath = ":runFiltered",
+            projectDir = projectDir,
+            workingDir = projectDir,
+            mainClass = "demo.EnvDumpMain",
+            args = listOf(outFile.absolutePath),
+            classpath = listOf(classesDir.absolutePath),
+            environment = mapOf("KEPT_ENV" to "from-bundle", "OVERRIDE_TARGET" to "from-bundle")
+        )
+        assertEquals(
+            "null|from-bundle|from-bundle",
+            runWorkerWithAmbientEnv(capturedFilteredBundle)
+        )
+
+        // 2. overrideEnv applies on top of cleared explicit environment without restoring removed ambient vars.
+        assertEquals(
+            "null|from-bundle|from-override",
+            runWorkerWithAmbientEnv(
+                capturedFilteredBundle,
+                """{"bundlePath":${RewindJson.quote(capturedFilteredBundle.absolutePath)},"overrideEnv":{"OVERRIDE_TARGET":"from-override"}}"""
+            )
+        )
+
+        // 3. Explicit empty environment ({}) clears ALL ambient vars (even when fork=false is passed).
+        val emptyEnvBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(projectDir, "bundles/empty-env.json"),
+            taskPath = ":runEmptyEnv",
+            projectDir = projectDir,
+            workingDir = projectDir,
+            mainClass = "demo.EnvDumpMain",
+            args = listOf(outFile.absolutePath),
+            classpath = listOf(classesDir.absolutePath),
+            environment = emptyMap()
+        )
+        assertEquals(
+            "null|null|null",
+            runWorkerWithAmbientEnv(
+                emptyEnvBundle,
+                """{"bundlePath":${RewindJson.quote(emptyEnvBundle.absolutePath)},"fork":false}"""
+            )
+        )
+
+        // 4. Real Gradle ProjectBuilder JavaExec capture where an ambient variable is removed from task.environment.
+        val ambientEntry = System.getenv().entries.firstOrNull { (k, v) ->
+            k != "PATH" &&
+                k != "JAVA_HOME" &&
+                k != "TMPDIR" &&
+                !RewindGradleTaskWorker.isSensitivePropertyKey(k) &&
+                v.isNotEmpty()
+        }
+        if (ambientEntry != null) {
+            val probeKey = ambientEntry.key
+            val probeOut = File(projectDir, "probe-removed-key.txt")
+            val probeSrc = File(projectDir, "src/demo/ProbeKeyMain.java").apply {
+                parentFile.mkdirs()
+                writeText(
+                    """
+                    package demo;
+                    import java.io.File;
+                    import java.nio.charset.StandardCharsets;
+                    import java.nio.file.Files;
+                    public class ProbeKeyMain {
+                        public static void main(String[] args) throws Exception {
+                            String v = System.getenv(${RewindJson.quote(probeKey)});
+                            Files.write(new File(args[0]).toPath(), String.valueOf(v).getBytes(StandardCharsets.UTF_8));
+                        }
+                    }
+                    """.trimIndent()
+                )
+            }
+            val probeClasses = File(projectDir, "probe-classes")
+            compileJavaSources(probeClasses, listOf(probeSrc))
+
+            val gradleProj = ProjectBuilder.builder().withProjectDir(projectDir).build()
+            val execTask = gradleProj.tasks.register("runProbe", JavaExec::class.java).get()
+            execTask.mainClass.set("demo.ProbeKeyMain")
+            execTask.args(probeOut.absolutePath)
+            execTask.classpath(probeClasses)
+            execTask.environment.remove(probeKey)
+
+            val capturedExec = RewindGradleTaskWorker.captureTaskBundle(execTask, File(projectDir, "bundles-cap"))
+            assertNotNull(capturedExec)
+            val replayRes = RewindGradleTaskWorker.replayBundle(capturedExec!!)
+            assertTrue(replayRes.ok, "Captured JavaExec replay failed: $replayRes")
+            assertEquals("null", probeOut.readText(StandardCharsets.UTF_8))
+        }
+
+        // 5. Legacy bundle with environment=null (omitted) preserves ambient environment.
+        val omittedEnvBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(projectDir, "bundles/omitted-env.json"),
+            taskPath = ":runOmittedEnv",
+            projectDir = projectDir,
+            workingDir = projectDir,
+            mainClass = "demo.EnvDumpMain",
+            args = listOf(outFile.absolutePath),
+            classpath = listOf(classesDir.absolutePath)
+        )
+        assertEquals(
+            "leaked-from-worker|worker-kept|worker-over",
+            runWorkerWithAmbientEnv(omittedEnvBundle)
+        )
     }
 }

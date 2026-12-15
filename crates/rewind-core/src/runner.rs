@@ -1475,7 +1475,7 @@ pub fn expand_rewind_argfiles_in_command(command: &[String]) -> Vec<String> {
 }
 
 /// Canonical digest of referenced `-javaagent:` / `-agentpath:` / `-Xbootclasspath*` /
-/// `@argfile` / `-XX:VMOptionsFile=` / `-Drewind.classSummaryFile=` files inside
+/// `@argfile` / `-XX:VMOptionsFile=` / `-XX:Flags=` / `-Drewind.classSummaryFile=` files inside
 /// `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, and `JDK_JAVA_OPTIONS`.
 ///
 /// Explicit values in `explicit_env` override inherited environment variables; inherited values are
@@ -12505,5 +12505,136 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
         fs::write(&env_boot, build_stored_test_jar(&[("EB.class", b"eb-v3")])).unwrap();
         assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
         assert_eq!(adapter.1.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn y_rust_03_worker_command_fingerprint_and_env_track_xx_flags_file_and_cache() {
+        let _no_cache_guard = lock_clear_no_cache();
+        struct RestoreEnv<'a> {
+            saved: Vec<(&'a str, Option<std::ffi::OsString>)>,
+        }
+        impl Drop for RestoreEnv<'_> {
+            fn drop(&mut self) {
+                for (k, v) in self.saved.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv {
+            saved: JVM_TOOL_OPTIONS_ENV_KEYS
+                .iter()
+                .map(|&k| (k, std::env::var_os(k)))
+                .collect(),
+        };
+        for &k in JVM_TOOL_OPTIONS_ENV_KEYS {
+            std::env::remove_var(k);
+        }
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(work_dir.join("conf")).unwrap();
+
+        let app_flags = work_dir.join("conf/app.flags");
+        let env_flags = work_dir.join("conf/env.flags");
+        fs::write(&app_flags, "+UseSerialGC\n-UsePerfData\n").unwrap();
+        fs::write(&env_flags, "TieredStopAtLevel=1\n").unwrap();
+
+        let cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec![
+                "-XX:Flags=conf/app.flags".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: Some(work_dir.clone()),
+        };
+
+        let fp1 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&fp1));
+
+        // Same-length edit to `-XX:Flags=` file invalidates worker_command_fingerprint.
+        fs::write(&app_flags, "+UseSerialGC\n+UsePerfData\n").unwrap();
+        let fp2 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp1, fp2);
+
+        // Missing or empty `-XX:Flags=` marks worker_command_fingerprint uncacheable.
+        let missing_cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec![
+                "-XX:Flags=conf/missing.flags".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: Some(work_dir),
+        };
+        assert!(crate::hash::is_uncacheable_inputs_hash(
+            &worker_command_fingerprint(&missing_cmd, &["jvm"])
+        ));
+
+        // `JAVA_TOOL_OPTIONS` `-XX:Flags=` invalidates inherited env digest and env opts fingerprint.
+        std::env::set_var(
+            "JAVA_TOOL_OPTIONS",
+            format!("-XX:Flags={}", env_flags.display()),
+        );
+        let mut req = test_req(RunMode::Check, 1);
+        req.runtime = RuntimeKind::Jvm;
+        req.runtime_version = "21.0.5".to_string();
+        req.no_cache = false;
+
+        let d1 = effective_inherited_env_digest(&req);
+        let (efp1, unc1) = jvm_env_options_fingerprint(&[], None, true);
+        assert!(!unc1);
+        assert!(!efp1.is_empty());
+
+        fs::write(&env_flags, "TieredStopAtLevel=2\n").unwrap();
+        let d2 = effective_inherited_env_digest(&req);
+        let (efp2, _) = jvm_env_options_fingerprint(&[], None, true);
+        assert_ne!(d1, d2);
+        assert_ne!(efp1, efp2);
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct SimpleFlagsAdapter(WorkerCommand, AtomicUsize);
+        impl WorkerAdapter for SimpleFlagsAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                let script = cache_test_script(Some(CACHE_TEST_EVENTS), true, CACHE_TEST_RESULT);
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+            fn launch_fingerprint(&self, req: &RunRequest) -> String {
+                let (efp, unc) = jvm_env_options_fingerprint(
+                    &self.0.env,
+                    self.0.cwd.as_deref(),
+                    !req.perturbations.scrub_env,
+                );
+                let fp = worker_command_fingerprint(&self.0, &["jvm", &efp]);
+                if unc && !crate::hash::is_uncacheable_inputs_hash(&fp) {
+                    format!("{}{fp}", crate::hash::UNCACHEABLE_INPUTS_HASH_PREFIX)
+                } else {
+                    fp
+                }
+            }
+        }
+        let store = RunStore::new(dir.path().join("store"));
+        let adapter = SimpleFlagsAdapter(cmd, AtomicUsize::new(0));
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert!(execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        fs::write(&app_flags, "-UseSerialGC\n+UsePerfData\n").unwrap();
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        fs::write(&env_flags, "TieredStopAtLevel=3\n").unwrap();
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert_eq!(adapter.1.load(Ordering::SeqCst), 3);
     }
 }

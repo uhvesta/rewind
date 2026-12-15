@@ -286,7 +286,7 @@ public final class RewindExecutor extends AbstractExecutorService {
                         while (!queue.isEmpty()) {
                             QueueEntry peek = queue.peek();
                             if (peek.task instanceof RewindScheduledFuture<?>
-                                    && ((RewindScheduledFuture<?>) peek.task).cancelled) {
+                                    && ((RewindScheduledFuture<?>) peek.task).isCancelledFast()) {
                                 QueueEntry cancelledEntry = queue.poll();
                                 if (cancelledEntry != null) {
                                     cancelledEntry.resolveTimer();
@@ -1058,7 +1058,7 @@ public final class RewindExecutor extends AbstractExecutorService {
             if (entry.task instanceof RewindScheduledFuture<?>) {
                 RewindScheduledFuture<?> sf = (RewindScheduledFuture<?>) entry.task;
                 boolean scheduled = sf.periodic || owner != null;
-                if (sf.cancelled || (scheduled && !canRunInCurrentRunStateLocked(sf))) {
+                if (sf.isCancelledFast() || (scheduled && !canRunInCurrentRunStateLocked(sf))) {
                     entry.resolveTimer();
                     it.remove();
                     if (toCancel == null) {
@@ -1134,6 +1134,13 @@ public final class RewindExecutor extends AbstractExecutorService {
     }
 
     private static final class RewindScheduledFuture<V> implements RunnableScheduledFuture<V>, RewindCooperativeFuture {
+        private static final int NEW = 0;
+        private static final int NORMAL = 1;
+        private static final int EXCEPTIONAL = 2;
+        private static final int CANCELLED = 3;
+        private static final int INTERRUPTING = 4;
+        private static final int INTERRUPTED = 5;
+
         private final RewindExecutor owner;
         private final Runnable rawRunnable;
         private final Callable<V> callable;
@@ -1144,9 +1151,10 @@ public final class RewindExecutor extends AbstractExecutorService {
         // throws ExecutionException; isDone()/cancel/timeouts create no edge.
         private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
         private final Condition doneCond = lock.newCondition();
-        private boolean done = false;
-        private volatile boolean cancelled = false;
+        private final Condition interruptDoneCond = lock.newCondition();
+        private volatile int state = NEW;
         private Thread runner = null;
+        private Thread interruptTarget = null;
         private V value;
         private Throwable error;
         private final RewindScheduler.SessionHb doneHb = new RewindScheduler.SessionHb();
@@ -1165,44 +1173,83 @@ public final class RewindExecutor extends AbstractExecutorService {
             this.periodic = periodNs != 0L;
         }
 
-        @Override
-        public void run() {
+        boolean isCancelledFast() {
+            return state >= CANCELLED;
+        }
+
+        private void clearRunnerIfCurrent(Thread self) {
             lock.lock();
             try {
-                if (done || cancelled) return;
-                runner = Thread.currentThread();
+                if (runner == self) {
+                    runner = null;
+                }
             } finally {
                 if (lock.isHeldByCurrentThread()) {
                     lock.unlock();
                 }
             }
-            boolean wasCancelled = false;
+        }
+
+        private void handlePossibleCancellationInterrupt(Thread self) {
+            boolean clearInterrupt = false;
+            lock.lock();
+            try {
+                if (runner == self) {
+                    runner = null;
+                }
+                while (state == INTERRUPTING && interruptTarget == self) {
+                    interruptDoneCond.awaitUninterruptibly();
+                }
+                if (state >= CANCELLED && interruptTarget == self) {
+                    clearInterrupt = true;
+                }
+            } finally {
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
+            }
+            if (clearInterrupt) {
+                // Prevent cancellation interrupt from leaking to the next task on this worker thread.
+                clearCancellationInterrupt();
+            }
+        }
+
+        private static void clearCancellationInterrupt() {
+            if (RewindScheduler.isActive()) {
+                RewindScheduler sched = RewindScheduler.current();
+                if (sched != null) {
+                    sched.clearCurrentThreadInterruptWithoutHb();
+                    return;
+                }
+            }
+            Thread.interrupted();
+        }
+
+        @Override
+        public void run() {
+            Thread self = Thread.currentThread();
+            lock.lock();
+            try {
+                if (state != NEW) return;
+                runner = self;
+            } finally {
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
+            }
+            boolean aborted = false;
             try {
                 if (isCancelled()) return;
                 if ((periodic || owner.owner != null) && !owner.canRunInCurrentRunState(this)) {
                     // dequeued after a shutdown that no longer allows it (JDK ScheduledFutureTask#run)
-                    lock.lock();
-                    try {
-                        runner = null;
-                    } finally {
-                        if (lock.isHeldByCurrentThread()) {
-                            lock.unlock();
-                        }
-                    }
+                    clearRunnerIfCurrent(self);
                     cancel(false);
                     return;
                 }
                 V res = callable.call();
                 if (periodic) {
-                    lock.lock();
-                    try {
-                        runner = null;
-                    } finally {
-                        if (lock.isHeldByCurrentThread()) {
-                            lock.unlock();
-                        }
-                    }
-                    if (!isCancelled()) {
+                    clearRunnerIfCurrent(self);
+                    if (state == NEW) {
                         long nextDeadline = periodNs > 0L
                                 ? RewindScheduler.satAdd(deadlineNs, periodNs)
                                 : RewindScheduler.satAdd(RewindHooks.nanoTime(), -periodNs);
@@ -1216,11 +1263,13 @@ public final class RewindExecutor extends AbstractExecutorService {
                 }
                 lock.lock();
                 try {
-                    runner = null;
-                    if (!cancelled) {
+                    if (runner == self) {
+                        runner = null;
+                    }
+                    if (state == NEW) {
                         value = res;
                         doneHb.replace();
-                        done = true;
+                        state = NORMAL;
                         doneCond.signalAll();
                     }
                 } finally {
@@ -1230,23 +1279,19 @@ public final class RewindExecutor extends AbstractExecutorService {
                 }
             } catch (Throwable t) {
                 if (t instanceof RewindAbortError) {
-                    lock.lock();
-                    try {
-                        runner = null;
-                    } finally {
-                        if (lock.isHeldByCurrentThread()) {
-                            lock.unlock();
-                        }
-                    }
+                    aborted = true;
+                    clearRunnerIfCurrent(self);
                     throw (RewindAbortError) t;
                 }
                 lock.lock();
                 try {
-                    runner = null;
-                    if (!cancelled) {
+                    if (runner == self) {
+                        runner = null;
+                    }
+                    if (state == NEW) {
                         error = t;
                         doneHb.replace();
-                        done = true;
+                        state = EXCEPTIONAL;
                         doneCond.signalAll();
                     }
                 } finally {
@@ -1255,18 +1300,10 @@ public final class RewindExecutor extends AbstractExecutorService {
                     }
                 }
             } finally {
-                lock.lock();
-                try {
-                    runner = null;
-                    wasCancelled = cancelled;
-                } finally {
-                    if (lock.isHeldByCurrentThread()) {
-                        lock.unlock();
-                    }
-                }
-                if (wasCancelled) {
-                    // Prevent cancellation interrupt from leaking to the next task on this worker thread.
-                    Thread.interrupted();
+                if (!aborted) {
+                    handlePossibleCancellationInterrupt(self);
+                } else {
+                    clearRunnerIfCurrent(self);
                 }
             }
         }
@@ -1294,11 +1331,17 @@ public final class RewindExecutor extends AbstractExecutorService {
             Thread toInterrupt = null;
             lock.lock();
             try {
-                if (done) return false;
-                cancelled = true;
-                done = true;
+                if (state != NEW) return false;
                 if (mayInterruptIfRunning) {
                     toInterrupt = runner;
+                    if (toInterrupt != null) {
+                        interruptTarget = toInterrupt;
+                        state = INTERRUPTING;
+                    } else {
+                        state = INTERRUPTED;
+                    }
+                } else {
+                    state = CANCELLED;
                 }
                 doneCond.signalAll();
             } finally {
@@ -1307,7 +1350,19 @@ public final class RewindExecutor extends AbstractExecutorService {
                 }
             }
             if (toInterrupt != null) {
-                toInterrupt.interrupt();
+                try {
+                    RewindHooks.threadInterrupt(toInterrupt);
+                } finally {
+                    lock.lock();
+                    try {
+                        state = INTERRUPTED;
+                        interruptDoneCond.signalAll();
+                    } finally {
+                        if (lock.isHeldByCurrentThread()) {
+                            lock.unlock();
+                        }
+                    }
+                }
             }
             owner.onFutureCancelled(this);
             return true;
@@ -1317,7 +1372,7 @@ public final class RewindExecutor extends AbstractExecutorService {
         public boolean isCancelled() {
             lock.lock();
             try {
-                return cancelled;
+                return state >= CANCELLED;
             } finally {
                 if (lock.isHeldByCurrentThread()) {
                     lock.unlock();
@@ -1329,7 +1384,7 @@ public final class RewindExecutor extends AbstractExecutorService {
         public boolean isDone() {
             lock.lock();
             try {
-                return done;
+                return state != NEW;
             } finally {
                 if (lock.isHeldByCurrentThread()) {
                     lock.unlock();
@@ -1341,10 +1396,10 @@ public final class RewindExecutor extends AbstractExecutorService {
         public V get() throws InterruptedException, ExecutionException {
             lock.lock();
             try {
-                while (!done) {
+                while (state == NEW) {
                     doneCond.await();
                 }
-                if (cancelled) throw new CancellationException();
+                if (state >= CANCELLED) throw new CancellationException();
                 doneHb.mergeIntoCurrent();
                 if (error != null) throw new ExecutionException(error);
                 return value;
@@ -1360,11 +1415,11 @@ public final class RewindExecutor extends AbstractExecutorService {
             long nanos = unit.toNanos(timeout);
             lock.lock();
             try {
-                while (!done) {
+                while (state == NEW) {
                     if (nanos <= 0L) throw new TimeoutException();
                     nanos = doneCond.awaitNanos(nanos);
                 }
-                if (cancelled) throw new CancellationException();
+                if (state >= CANCELLED) throw new CancellationException();
                 doneHb.mergeIntoCurrent();
                 if (error != null) throw new ExecutionException(error);
                 return value;

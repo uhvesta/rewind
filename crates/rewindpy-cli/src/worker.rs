@@ -4,6 +4,7 @@ use rewind_core::runner::{RunMode, RunRequest, WorkerAdapter, WorkerCommand};
 use rewind_core::schema::{RunStatus, WorkerResult, DEFAULT_LOCALE, DEFAULT_TIMEZONE};
 use rewind_core::snapshot::SnapshotMode;
 use std::env;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -540,10 +541,10 @@ impl WorkerAdapter for PythonWorker {
         Ok(Some(cmd))
     }
 
-    /// Interpreter, module, env overrides (PYTHONPATH, venv, user-site, TZ/LC_ALL, stacklets,
-    /// surgical), active ambient execution overrides, cwd, plus digests of the rewindpy sources,
-    /// any installed venv/user-site `site-packages` distributions/editable targets, and any
-    /// sibling/external PYTHONPATH source/data trees or archive entries (`.zip`/`.whl`/`.egg`)
+    /// Interpreter, module, env overrides (PYTHONPATH, venv, system/user-site, TZ/LC_ALL,
+    /// stacklets, surgical), active ambient execution overrides, cwd, plus digests of the rewindpy
+    /// sources, any installed venv/system/user `site-packages` distributions/editable targets, and
+    /// any sibling/external PYTHONPATH source/data trees or archive entries (`.zip`/`.whl`/`.egg`)
     /// the worker can import or read.
     fn launch_fingerprint(&self, req: &RunRequest) -> String {
         let cmd = self.build_module_command(req, "rewindpy.worker");
@@ -554,18 +555,18 @@ impl WorkerAdapter for PythonWorker {
             .clone()
             .or_else(|| crate::project::infer_venv_dir_from_python(&self.python_exe));
         let pp_entries = self.resolved_pythonpath_entries();
-        let (user_site_enabled, user_site_candidates, user_site_uncacheable) =
-            resolve_user_site_inputs(
-                &self.project_root,
-                effective_venv.as_deref(),
-                &cmd.args,
-                &cmd.env,
-                req.perturbations.scrub_env,
-                &req.runtime_version,
-            );
+        let site_inputs = resolve_site_package_inputs(
+            &self.project_root,
+            &self.python_exe,
+            effective_venv.as_deref(),
+            &cmd.args,
+            &cmd.env,
+            req.perturbations.scrub_env,
+            &req.runtime_version,
+        );
         let venv_deps = rewind_core::hash::hash_python_site_packages_digest(
             effective_venv.as_deref(),
-            &user_site_candidates,
+            &site_inputs.extra_site_dirs,
             Some(&self.project_root),
             &pp_entries,
         );
@@ -573,13 +574,18 @@ impl WorkerAdapter for PythonWorker {
             .into_iter()
             .map(|(k, v)| format!("ambient:{k}={v}"))
             .collect();
-        let mut extra: Vec<&str> = Vec::with_capacity(6 + ambient.len());
+        let mut extra: Vec<&str> = Vec::with_capacity(7 + ambient.len());
         extra.push("python");
         extra.push(if self.has_rewindpy { "has" } else { "no" });
-        extra.push(if user_site_enabled {
+        extra.push(if site_inputs.user_site_enabled {
             "usersite:on"
         } else {
             "usersite:off"
+        });
+        extra.push(if site_inputs.sys_site_enabled {
+            "syssite:on"
+        } else {
+            "syssite:off"
         });
         extra.push(rewindpy.as_str());
         extra.push(pythonpath_deps.digest.as_str());
@@ -588,7 +594,7 @@ impl WorkerAdapter for PythonWorker {
             extra.push(entry.as_str());
         }
         let fp = rewind_core::runner::worker_command_fingerprint(&cmd, &extra);
-        if pythonpath_deps.uncacheable || venv_deps.uncacheable || user_site_uncacheable {
+        if pythonpath_deps.uncacheable || venv_deps.uncacheable || site_inputs.uncacheable {
             format!("{}{fp}", rewind_core::hash::UNCACHEABLE_INPUTS_HASH_PREFIX)
         } else {
             fp
@@ -596,26 +602,35 @@ impl WorkerAdapter for PythonWorker {
     }
 }
 
-fn python_args_disable_user_site(args: &[String]) -> bool {
+fn python_args_have_any_short_flag(args: &[String], targets: &[char]) -> bool {
     for arg in args {
         if arg == "--" || arg == "-m" || arg == "-c" || arg == "-" || !arg.starts_with('-') {
             break;
-        }
-        if arg == "-s" || arg == "-I" {
-            return true;
         }
         if !arg.starts_with("--") && !arg.contains('=') {
             for ch in arg[1..].chars() {
                 if matches!(ch, 'W' | 'X' | 'c' | 'm' | 'Q') {
                     break;
                 }
-                if ch == 's' || ch == 'I' {
+                if targets.contains(&ch) {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+fn python_args_disable_user_site(args: &[String]) -> bool {
+    python_args_have_any_short_flag(args, &['s', 'I', 'S'])
+}
+
+fn python_args_disable_site(args: &[String]) -> bool {
+    python_args_have_any_short_flag(args, &['S'])
+}
+
+fn python_args_ignore_env(args: &[String]) -> bool {
+    python_args_have_any_short_flag(args, &['E', 'I'])
 }
 
 fn effective_python_env_var(
@@ -637,27 +652,151 @@ fn python_no_usersite_active(cmd_env: &[(String, String)], scrub_env: bool) -> b
         .is_some_and(|v| !v.is_empty() && v != "0")
 }
 
-fn venv_allows_user_site(venv: &Path) -> (bool, bool) {
+fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if !out.contains(&path) {
+        out.push(path);
+    }
+}
+
+fn is_bin_dir_name(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| s == "bin" || s.eq_ignore_ascii_case("scripts"))
+}
+
+fn push_prefixes_from_exe_path(exe: &Path, out: &mut Vec<PathBuf>) {
+    let mut add_for = |p: &Path| {
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if parent.file_name().is_some_and(is_bin_dir_name) {
+                if let Some(prefix) = parent.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    push_unique_path(out, prefix.to_path_buf());
+                }
+            } else {
+                push_unique_path(out, parent.to_path_buf());
+            }
+        }
+    };
+    add_for(exe);
+    if let Ok(canon) = fs::canonicalize(exe) {
+        if canon != exe {
+            add_for(&canon);
+        }
+    }
+}
+
+fn push_prefixes_from_home_dir(home_dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut add_for = |dir: &Path| {
+        if dir.file_name().is_some_and(is_bin_dir_name) {
+            if let Some(prefix) = dir.parent().filter(|d| !d.as_os_str().is_empty()) {
+                push_unique_path(out, prefix.to_path_buf());
+            }
+        } else if !dir.as_os_str().is_empty() {
+            push_unique_path(out, dir.to_path_buf());
+        }
+    };
+    add_for(home_dir);
+    if let Ok(canon) = fs::canonicalize(home_dir) {
+        if canon != home_dir {
+            add_for(&canon);
+        }
+    }
+}
+
+fn resolve_python_exe_for_prefix(
+    project_root: &Path,
+    python_exe: &Path,
+    cmd_env: &[(String, String)],
+) -> Option<PathBuf> {
+    if python_exe.as_os_str().is_empty() {
+        return None;
+    }
+    if python_exe.components().count() == 1 {
+        // `PATH` is preserved even under `--scrub-env`.
+        let path_var = effective_python_env_var(cmd_env, false, "PATH")?;
+        for dir in env::split_paths(&path_var) {
+            let cand = dir.join(python_exe);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
+    if python_exe.is_relative() {
+        Some(resolve_pythonpath_entry(project_root, python_exe))
+    } else {
+        Some(python_exe.to_path_buf())
+    }
+}
+
+#[derive(Default)]
+struct VenvSiteConfig {
+    include_system_site_packages: bool,
+    user_site_allowed: bool,
+    base_prefixes: Vec<PathBuf>,
+    base_executables: Vec<PathBuf>,
+    uncacheable: bool,
+}
+
+fn parse_venv_site_config(venv: &Path) -> VenvSiteConfig {
     let cfg_path = venv.join("pyvenv.cfg");
     match fs::symlink_metadata(&cfg_path) {
         Ok(_) => match fs::read_to_string(&cfg_path) {
             Ok(text) => {
-                let mut include_system = false;
+                let mut cfg = VenvSiteConfig::default();
+                let resolve_cfg_path = |raw: &str| -> Option<PathBuf> {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let p = Path::new(trimmed);
+                    Some(if p.is_relative() {
+                        lexical_normalize_path(venv.join(p))
+                    } else {
+                        p.to_path_buf()
+                    })
+                };
                 for line in text.lines() {
-                    if let Some((k, v)) = line.split_once('=') {
-                        if k.trim().eq_ignore_ascii_case("include-system-site-packages") {
-                            include_system = v.trim().eq_ignore_ascii_case("true");
+                    let trimmed_line = line.trim();
+                    if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
+                        continue;
+                    }
+                    let Some((k, v)) = trimmed_line.split_once('=') else {
+                        continue;
+                    };
+                    let key = k.trim();
+                    if key.eq_ignore_ascii_case("include-system-site-packages") {
+                        cfg.include_system_site_packages = v.trim().eq_ignore_ascii_case("true");
+                    } else if key.eq_ignore_ascii_case("base-prefix")
+                        || key.eq_ignore_ascii_case("base-exec-prefix")
+                    {
+                        if let Some(p) = resolve_cfg_path(v) {
+                            push_unique_path(&mut cfg.base_prefixes, p);
+                        }
+                    } else if key.eq_ignore_ascii_case("home") {
+                        if let Some(home_dir) = resolve_cfg_path(v) {
+                            push_prefixes_from_home_dir(&home_dir, &mut cfg.base_prefixes);
+                        }
+                    } else if key.eq_ignore_ascii_case("base-executable") {
+                        if let Some(exe) = resolve_cfg_path(v) {
+                            push_unique_path(&mut cfg.base_executables, exe);
                         }
                     }
                 }
-                (include_system, false)
+                cfg.user_site_allowed = cfg.include_system_site_packages;
+                cfg
             }
-            Err(_) => (false, true),
+            Err(_) => VenvSiteConfig {
+                uncacheable: true,
+                ..VenvSiteConfig::default()
+            },
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            (venv.join("conda-meta").is_dir(), false)
-        }
-        Err(_) => (false, true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => VenvSiteConfig {
+            user_site_allowed: venv.join("conda-meta").is_dir(),
+            ..VenvSiteConfig::default()
+        },
+        Err(_) => VenvSiteConfig {
+            uncacheable: true,
+            ..VenvSiteConfig::default()
+        },
     }
 }
 
@@ -699,20 +838,20 @@ fn push_userbase_site_candidates(
             format!("lib/python{maj}.{min}t/site-packages"),
             format!("lib/pypy{maj}.{min}/site-packages"),
         ] {
-            out.push(base.join(sub));
+            push_unique_path(out, base.join(sub));
         }
         #[cfg(target_os = "macos")]
-        out.push(base.join("lib/python/site-packages"));
+        push_unique_path(out, base.join("lib/python/site-packages"));
         #[cfg(windows)]
         {
-            out.push(base.join(format!("Python{maj}{min}/site-packages")));
-            out.push(base.join(format!("Python{maj}{min}t/site-packages")));
+            push_unique_path(out, base.join(format!("Python{maj}{min}/site-packages")));
+            push_unique_path(out, base.join(format!("Python{maj}{min}t/site-packages")));
         }
         return;
     }
 
     #[cfg(target_os = "macos")]
-    out.push(base.join("lib/python/site-packages"));
+    push_unique_path(out, base.join("lib/python/site-packages"));
     let lib_dir = base.join("lib");
     match fs::read_dir(&lib_dir) {
         Ok(rd) => {
@@ -724,8 +863,8 @@ fn push_userbase_site_candidates(
                 let fname = entry.file_name();
                 let fname_str = fname.to_string_lossy();
                 if fname_str.starts_with("python") || fname_str.starts_with("pypy") {
-                    out.push(entry.path().join("site-packages"));
-                    out.push(entry.path().join("dist-packages"));
+                    push_unique_path(out, entry.path().join("site-packages"));
+                    push_unique_path(out, entry.path().join("dist-packages"));
                 }
             }
         }
@@ -734,97 +873,254 @@ fn push_userbase_site_candidates(
     }
 }
 
-fn resolve_user_site_inputs(
+fn push_system_site_candidates(
+    prefix: &Path,
+    ver: Option<(u32, u32)>,
+    out: &mut Vec<PathBuf>,
+    uncacheable: &mut bool,
+) {
+    if check_dir_readable_or_absent(prefix) {
+        *uncacheable = true;
+        return;
+    }
+    if let Some((maj, min)) = ver {
+        for sub in [
+            format!("lib/python{maj}.{min}/site-packages"),
+            format!("lib/python{maj}.{min}/dist-packages"),
+            format!("lib/python{maj}.{min}t/site-packages"),
+            format!("lib/python{maj}.{min}t/dist-packages"),
+            format!("lib/python{maj}/dist-packages"),
+            format!("lib/python{maj}/site-packages"),
+            format!("lib/pypy{maj}.{min}/site-packages"),
+            format!("lib/pypy{maj}.{min}/dist-packages"),
+            format!("lib64/python{maj}.{min}/site-packages"),
+            format!("lib64/python{maj}.{min}/dist-packages"),
+            format!("lib64/python{maj}.{min}t/site-packages"),
+            format!("lib64/python{maj}/dist-packages"),
+        ] {
+            push_unique_path(out, prefix.join(sub));
+        }
+        push_unique_path(out, prefix.join("Lib/site-packages"));
+        push_unique_path(out, prefix.join("site-packages"));
+        return;
+    }
+
+    push_unique_path(out, prefix.join("Lib/site-packages"));
+    push_unique_path(out, prefix.join("site-packages"));
+    for lib_name in ["lib", "lib64"] {
+        let lib_dir = prefix.join(lib_name);
+        match fs::read_dir(&lib_dir) {
+            Ok(rd) => {
+                for entry in rd {
+                    let Ok(entry) = entry else {
+                        *uncacheable = true;
+                        continue;
+                    };
+                    let fname = entry.file_name();
+                    let fname_str = fname.to_string_lossy();
+                    if fname_str.starts_with("python") || fname_str.starts_with("pypy") {
+                        push_unique_path(out, entry.path().join("site-packages"));
+                        push_unique_path(out, entry.path().join("dist-packages"));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => *uncacheable = true,
+        }
+    }
+}
+
+struct SitePackageInputs {
+    user_site_enabled: bool,
+    sys_site_enabled: bool,
+    extra_site_dirs: Vec<PathBuf>,
+    uncacheable: bool,
+}
+
+fn resolve_site_package_inputs(
     project_root: &Path,
+    python_exe: &Path,
     effective_venv: Option<&Path>,
     cmd_args: &[String],
     cmd_env: &[(String, String)],
     scrub_env: bool,
     runtime_version: &str,
-) -> (bool, Vec<PathBuf>, bool) {
-    if python_args_disable_user_site(cmd_args) || python_no_usersite_active(cmd_env, scrub_env) {
-        return (false, Vec::new(), false);
-    }
+) -> SitePackageInputs {
+    let ignore_env = python_args_ignore_env(cmd_args);
+    let disable_site = python_args_disable_site(cmd_args);
+    let disable_user_site_flag = python_args_disable_user_site(cmd_args);
+    let no_usersite_env = !ignore_env && python_no_usersite_active(cmd_env, scrub_env);
 
-    let (user_site_enabled, mut uncacheable) = if let Some(venv) = effective_venv {
-        venv_allows_user_site(venv)
+    let venv_cfg = if let Some(venv) = effective_venv {
+        parse_venv_site_config(venv)
     } else {
-        (true, false)
+        VenvSiteConfig {
+            include_system_site_packages: true,
+            user_site_allowed: true,
+            ..VenvSiteConfig::default()
+        }
     };
-    if !user_site_enabled {
-        return (false, Vec::new(), uncacheable);
+    let mut uncacheable = venv_cfg.uncacheable;
+    let sys_site_enabled = !disable_site && venv_cfg.include_system_site_packages;
+    let user_site_enabled =
+        !disable_site && !disable_user_site_flag && !no_usersite_env && venv_cfg.user_site_allowed;
+
+    if !sys_site_enabled && !user_site_enabled {
+        return SitePackageInputs {
+            user_site_enabled: false,
+            sys_site_enabled: false,
+            extra_site_dirs: Vec::new(),
+            uncacheable,
+        };
     }
 
     let ver = parse_python_major_minor(runtime_version);
     let mut candidates = Vec::new();
-    let explicit_userbase = effective_python_env_var(cmd_env, scrub_env, "PYTHONUSERBASE")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
 
-    if let Some(raw_ub) = explicit_userbase {
-        let ub = resolve_pythonpath_entry(project_root, Path::new(&raw_ub));
-        uncacheable |= check_dir_readable_or_absent(&ub);
-        uncacheable |= check_dir_readable_or_absent(&ub.join("lib"));
-        push_userbase_site_candidates(&ub, ver, &mut candidates, &mut uncacheable);
-        return (true, candidates, uncacheable);
+    if sys_site_enabled {
+        let mut sys_prefixes: Vec<PathBuf> = Vec::new();
+        let explicit_pyhome = if !ignore_env {
+            effective_python_env_var(cmd_env, scrub_env, "PYTHONHOME")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if let Some(ref raw_home) = explicit_pyhome {
+            for entry in env::split_paths(raw_home) {
+                if entry.as_os_str().is_empty() {
+                    continue;
+                }
+                let prefix = resolve_pythonpath_entry(project_root, &entry);
+                uncacheable |= check_dir_readable_or_absent(&prefix);
+                uncacheable |= check_dir_readable_or_absent(&prefix.join("lib"));
+                push_unique_path(&mut sys_prefixes, prefix);
+            }
+        }
+
+        if let Some(venv) = effective_venv {
+            let venv_canon = fs::canonicalize(venv).ok();
+            let mut add_non_venv_prefix = |p: PathBuf| {
+                let p_canon = fs::canonicalize(&p).ok();
+                let is_same_as_venv = p == venv
+                    || venv_canon
+                        .as_ref()
+                        .zip(p_canon.as_ref())
+                        .is_some_and(|(vc, pc)| vc == pc);
+                if !is_same_as_venv {
+                    push_unique_path(&mut sys_prefixes, p);
+                }
+            };
+            for p in &venv_cfg.base_prefixes {
+                add_non_venv_prefix(p.clone());
+                if let Ok(canon) = fs::canonicalize(p) {
+                    add_non_venv_prefix(canon);
+                }
+            }
+            let mut base_exe_prefixes = Vec::new();
+            for exe in &venv_cfg.base_executables {
+                push_prefixes_from_exe_path(exe, &mut base_exe_prefixes);
+            }
+            if let Some(exe) =
+                resolve_python_exe_for_prefix(project_root, python_exe, cmd_env)
+            {
+                if let Ok(canon_exe) = fs::canonicalize(&exe) {
+                    push_prefixes_from_exe_path(&canon_exe, &mut base_exe_prefixes);
+                }
+            }
+            for p in base_exe_prefixes {
+                add_non_venv_prefix(p);
+            }
+        } else if explicit_pyhome.is_none() {
+            if let Some(exe) =
+                resolve_python_exe_for_prefix(project_root, python_exe, cmd_env)
+            {
+                push_prefixes_from_exe_path(&exe, &mut sys_prefixes);
+            }
+        }
+
+        for prefix in &sys_prefixes {
+            push_system_site_candidates(prefix, ver, &mut candidates, &mut uncacheable);
+        }
     }
 
-    if scrub_env {
-        return (true, candidates, uncacheable);
-    }
+    if user_site_enabled {
+        let explicit_userbase = if !ignore_env {
+            effective_python_env_var(cmd_env, scrub_env, "PYTHONUSERBASE")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
 
-    #[cfg(unix)]
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
-        let local_base = home.join(".local");
-        uncacheable |= check_dir_readable_or_absent(&local_base.join("lib"));
-        push_userbase_site_candidates(&local_base, ver, &mut candidates, &mut uncacheable);
-        #[cfg(target_os = "macos")]
-        {
-            if let Some((maj, min)) = ver {
-                let fw_base = home.join("Library/Python").join(format!("{maj}.{min}"));
-                candidates.push(fw_base.join("lib/python/site-packages"));
-                candidates.push(fw_base.join(format!("lib/python{maj}.{min}/site-packages")));
-            } else {
-                let lib_py = home.join("Library/Python");
-                match fs::read_dir(&lib_py) {
-                    Ok(rd) => {
-                        for entry in rd.flatten() {
-                            let base = entry.path();
-                            if base.is_dir() {
-                                push_userbase_site_candidates(
-                                    &base,
-                                    None,
-                                    &mut candidates,
-                                    &mut uncacheable,
-                                );
+        if let Some(raw_ub) = explicit_userbase {
+            let ub = resolve_pythonpath_entry(project_root, Path::new(&raw_ub));
+            uncacheable |= check_dir_readable_or_absent(&ub);
+            uncacheable |= check_dir_readable_or_absent(&ub.join("lib"));
+            push_userbase_site_candidates(&ub, ver, &mut candidates, &mut uncacheable);
+        } else if !scrub_env {
+            #[cfg(unix)]
+            if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
+                let local_base = home.join(".local");
+                uncacheable |= check_dir_readable_or_absent(&local_base.join("lib"));
+                push_userbase_site_candidates(&local_base, ver, &mut candidates, &mut uncacheable);
+                #[cfg(target_os = "macos")]
+                {
+                    if let Some((maj, min)) = ver {
+                        let fw_base = home.join("Library/Python").join(format!("{maj}.{min}"));
+                        push_unique_path(&mut candidates, fw_base.join("lib/python/site-packages"));
+                        push_unique_path(
+                            &mut candidates,
+                            fw_base.join(format!("lib/python{maj}.{min}/site-packages")),
+                        );
+                    } else {
+                        let lib_py = home.join("Library/Python");
+                        match fs::read_dir(&lib_py) {
+                            Ok(rd) => {
+                                for entry in rd.flatten() {
+                                    let base = entry.path();
+                                    if base.is_dir() {
+                                        push_userbase_site_candidates(
+                                            &base,
+                                            None,
+                                            &mut candidates,
+                                            &mut uncacheable,
+                                        );
+                                    }
+                                }
                             }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => uncacheable = true,
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => uncacheable = true,
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                let appdata = env::var_os("APPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        env::var_os("USERPROFILE")
+                            .or_else(|| env::var_os("HOME"))
+                            .filter(|v| !v.is_empty())
+                            .map(|h| PathBuf::from(h).join("AppData").join("Roaming"))
+                    });
+                if let Some(base_dir) = appdata {
+                    let py_base = base_dir.join("Python");
+                    push_userbase_site_candidates(&py_base, ver, &mut candidates, &mut uncacheable);
                 }
             }
         }
     }
 
-    #[cfg(windows)]
-    {
-        let appdata = env::var_os("APPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                env::var_os("USERPROFILE")
-                    .or_else(|| env::var_os("HOME"))
-                    .filter(|v| !v.is_empty())
-                    .map(|h| PathBuf::from(h).join("AppData").join("Roaming"))
-            });
-        if let Some(base_dir) = appdata {
-            let py_base = base_dir.join("Python");
-            push_userbase_site_candidates(&py_base, ver, &mut candidates, &mut uncacheable);
-        }
+    SitePackageInputs {
+        user_site_enabled,
+        sys_site_enabled,
+        extra_site_dirs: candidates,
+        uncacheable,
     }
-
-    (true, candidates, uncacheable)
 }
 
 struct PythonpathSourcesDigest {
@@ -2547,18 +2843,28 @@ pub(crate) mod tests {
     #[test]
     fn w_rust_03_python_worker_launch_fingerprint_tracks_user_site_and_flags() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = EnvVarGuard::new(&["PYTHONPATH", "PYTHONUSERBASE", "PYTHONNOUSERSITE", "HOME"]);
+        let _guard = EnvVarGuard::new(&[
+            "PYTHONPATH",
+            "PYTHONUSERBASE",
+            "PYTHONNOUSERSITE",
+            "PYTHONHOME",
+            "HOME",
+        ]);
         env::remove_var("PYTHONPATH");
         env::remove_var("PYTHONUSERBASE");
         env::remove_var("PYTHONNOUSERSITE");
+        env::remove_var("PYTHONHOME");
 
         let ws = TempDirGuard::new("w_rust_03_user_site");
         let proj = ws.path.join("proj");
+        let fake_sys = ws.path.join("fake_sys");
+        let fake_sys_bin = fake_sys.join("bin");
         let fake_home = ws.path.join("home");
         let std_user_sp = fake_home.join(".local/lib/python3.12/site-packages");
         let custom_base = ws.path.join("custom_base");
         let custom_sp = custom_base.join("lib/python3.12/site-packages");
         fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&fake_sys_bin).unwrap();
         fs::create_dir_all(&std_user_sp).unwrap();
         fs::create_dir_all(&custom_sp).unwrap();
         fs::write(std_user_sp.join("home_mod.py"), "H = 1\n").unwrap();
@@ -2569,7 +2875,7 @@ pub(crate) mod tests {
         // 1. Running without a venv tracks standard HOME user-site.
         let mut no_venv_worker = sample_worker(vec![proj.clone()]);
         no_venv_worker.project_root = proj.clone();
-        no_venv_worker.python_exe = PathBuf::from("/usr/bin/python3");
+        no_venv_worker.python_exe = fake_sys_bin.join("python3");
         no_venv_worker.venv_dir = None;
         let req = sample_req();
 
@@ -2623,7 +2929,10 @@ pub(crate) mod tests {
         fs::write(venv_sp.join("vmod.py"), "V = 1\n").unwrap();
         fs::write(
             venv.join("pyvenv.cfg"),
-            "home = /usr/bin\ninclude-system-site-packages = false\n",
+            format!(
+                "home = {}\ninclude-system-site-packages = false\n",
+                fake_sys_bin.display()
+            ),
         )
         .unwrap();
 
@@ -2641,7 +2950,10 @@ pub(crate) mod tests {
 
         fs::write(
             venv.join("pyvenv.cfg"),
-            "home = /usr/bin\ninclude-system-site-packages = true\n",
+            format!(
+                "home = {}\ninclude-system-site-packages = true\n",
+                fake_sys_bin.display()
+            ),
         )
         .unwrap();
         let fp_sys1 = venv_worker.launch_fingerprint(&req);
@@ -2863,6 +3175,202 @@ pub(crate) mod tests {
             fs::write(tox_extra.join("tox_mod.py"), "TOX = 3\n").unwrap();
             let fp_sym2 = base_worker.launch_fingerprint(&req);
             assert_ne!(fp_sym1, fp_sym2);
+        }
+    }
+
+    #[test]
+    fn y_rust_01_python_worker_launch_fingerprint_tracks_editable_package_data() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH", "PYTHONHOME"]);
+        env::remove_var("PYTHONPATH");
+        env::remove_var("PYTHONHOME");
+
+        let ws = TempDirGuard::new("y_rust_01_editable_data");
+        let proj = ws.path.join("proj");
+        let venv = proj.join(".venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let ext_pkg = ws.path.join("ext_pkg");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(venv.join("bin")).unwrap();
+        fs::create_dir_all(&sp).unwrap();
+        fs::create_dir_all(ext_pkg.join("pkg/data")).unwrap();
+
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(sp.join("ext_pkg.pth"), format!("{}\n", ext_pkg.display())).unwrap();
+        fs::write(ext_pkg.join("pkg/__init__.py"), "VAL = 1\n").unwrap();
+        let data_json = ext_pkg.join("pkg/data/value.json");
+        fs::write(&data_json, "{\"v\":1}\n").unwrap();
+
+        let mut worker = sample_worker(vec![proj.clone()]);
+        worker.project_root = proj;
+        worker.python_exe = venv.join("bin/python");
+        worker.venv_dir = Some(venv);
+        let req = sample_req();
+
+        let fp1 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+
+        fs::write(&data_json, "{\"v\":2}\n").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp1, fp2,
+            "mutating value.json inside editable .pth package must invalidate launch_fingerprint"
+        );
+    }
+
+    #[test]
+    fn y_rust_02_python_worker_launch_fingerprint_tracks_system_site_packages() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&[
+            "PYTHONPATH",
+            "PYTHONUSERBASE",
+            "PYTHONNOUSERSITE",
+            "PYTHONHOME",
+            "HOME",
+        ]);
+        env::remove_var("PYTHONPATH");
+        env::remove_var("PYTHONUSERBASE");
+        env::remove_var("PYTHONHOME");
+
+        let ws = TempDirGuard::new("y_rust_02_system_site");
+        let proj = ws.path.join("proj");
+        let fake_home = ws.path.join("home");
+        let sys_prefix = ws.path.join("sys_py");
+        let sys_bin = sys_prefix.join("bin");
+        let sys_sp = sys_prefix.join("lib/python3.12/site-packages");
+        let home_prefix = ws.path.join("custom_pyhome");
+        let home_sp = home_prefix.join("lib/python3.12/site-packages");
+        for d in [&proj, &fake_home, &sys_bin, &sys_sp, &home_sp] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let sys_exe = sys_bin.join("python3");
+        fs::write(&sys_exe, "#!/bin/sh\n").unwrap();
+        let sys_mod = sys_sp.join("sysdep.py");
+        fs::write(&sys_mod, "SYS = 1\n").unwrap();
+        let home_mod = home_sp.join("homedep.py");
+        fs::write(&home_mod, "HOME_SYS = 1\n").unwrap();
+
+        env::set_var("HOME", &fake_home);
+        // Disable user-site to prove system site-packages is tracked independently of user-site!
+        env::set_var("PYTHONNOUSERSITE", "1");
+
+        // 1. Without a venv: discovers system site-packages from python_exe prefix, even with PYTHONNOUSERSITE=1 and scrub_env.
+        let mut no_venv_worker = sample_worker(vec![proj.clone()]);
+        no_venv_worker.project_root = proj.clone();
+        no_venv_worker.python_exe = sys_exe.clone();
+        no_venv_worker.venv_dir = None;
+        let req = sample_req();
+
+        let fp1 = no_venv_worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+        fs::write(&sys_mod, "SYS = 2\n").unwrap();
+        let fp2 = no_venv_worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp1, fp2,
+            "mutating system site-packages without a venv must invalidate launch_fingerprint"
+        );
+
+        let mut scrub_req = req.clone();
+        scrub_req.perturbations.scrub_env = true;
+        let fp_scrub1 = no_venv_worker.launch_fingerprint(&scrub_req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp_scrub1));
+        fs::write(&sys_mod, "SYS = 3\n").unwrap();
+        assert_ne!(
+            fp_scrub1,
+            no_venv_worker.launch_fingerprint(&scrub_req),
+            "scrub_env without a venv must still track system site-packages"
+        );
+
+        // 2. PYTHONHOME overrides python_exe prefix when running without a venv.
+        env::set_var("PYTHONHOME", &home_prefix);
+        let fp_ph1 = no_venv_worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp_ph1));
+        fs::write(&home_mod, "HOME_SYS = 2\n").unwrap();
+        let fp_ph2 = no_venv_worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp_ph1, fp_ph2,
+            "mutating PYTHONHOME site-packages must invalidate launch_fingerprint"
+        );
+        env::remove_var("PYTHONHOME");
+
+        // 3. Venv with `include-system-site-packages = true` tracks base system site-packages;
+        //    `include-system-site-packages = false` ignores system site-packages.
+        let venv = proj.join(".venv");
+        let venv_sp = venv.join("lib/python3.12/site-packages");
+        fs::create_dir_all(venv.join("bin")).unwrap();
+        fs::create_dir_all(&venv_sp).unwrap();
+        fs::write(venv_sp.join("vmod.py"), "V = 1\n").unwrap();
+        fs::write(
+            venv.join("pyvenv.cfg"),
+            format!(
+                "home = {}\ninclude-system-site-packages = false\n",
+                sys_bin.display()
+            ),
+        )
+        .unwrap();
+
+        let mut venv_worker = no_venv_worker.clone();
+        venv_worker.python_exe = venv.join("bin/python");
+        venv_worker.venv_dir = Some(venv.clone());
+
+        let fp_iso1 = venv_worker.launch_fingerprint(&req);
+        fs::write(&sys_mod, "SYS = 4\n").unwrap();
+        assert_eq!(
+            fp_iso1,
+            venv_worker.launch_fingerprint(&req),
+            "isolated venv must ignore system site-packages edits"
+        );
+
+        fs::write(
+            venv.join("pyvenv.cfg"),
+            format!(
+                "home = {}\ninclude-system-site-packages = true\n",
+                sys_bin.display()
+            ),
+        )
+        .unwrap();
+        let fp_inc1 = venv_worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp_inc1));
+        fs::write(&sys_mod, "SYS = 5\n").unwrap();
+        let fp_inc2 = venv_worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp_inc1, fp_inc2,
+            "venv with include-system-site-packages=true must track base system site-packages"
+        );
+
+        // 4. Symlinked python_exe (e.g. /opt/bin/python3 -> /cellar/prefix/bin/python3) tracks target prefix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_bin = ws.path.join("link_bin");
+            fs::create_dir_all(&link_bin).unwrap();
+            let linked_exe = link_bin.join("python3");
+            symlink(&sys_exe, &linked_exe).unwrap();
+            let mut link_worker = no_venv_worker.clone();
+            link_worker.python_exe = linked_exe;
+            let fp_link1 = link_worker.launch_fingerprint(&req);
+            fs::write(&sys_mod, "SYS = 6\n").unwrap();
+            assert_ne!(
+                fp_link1,
+                link_worker.launch_fingerprint(&req),
+                "symlinked python_exe must track canonical interpreter prefix site-packages"
+            );
+        }
+
+        // 5. Unreadable system site-packages marks launch_fingerprint uncacheable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sys_sp, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read_dir(&sys_sp).is_err() {
+                assert!(rewind_core::hash::is_uncacheable_inputs_hash(
+                    &no_venv_worker.launch_fingerprint(&req)
+                ));
+                assert!(rewind_core::hash::is_uncacheable_inputs_hash(
+                    &venv_worker.launch_fingerprint(&req)
+                ));
+            }
+            let _ = fs::set_permissions(&sys_sp, fs::Permissions::from_mode(0o755));
         }
     }
 }

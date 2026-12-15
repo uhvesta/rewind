@@ -2035,6 +2035,7 @@ struct RawZipEntryLayout {
     local_flags: u16,
     local_extra: Vec<u8>,
     local_header_offset: usize,
+    local_header_order: usize,
 }
 
 struct RawZipLayout {
@@ -2167,9 +2168,16 @@ fn raw_zip_layout(data: &[u8]) -> Option<RawZipLayout> {
                 local_flags,
                 local_extra: data.get(lfh_extra_start..lfh_extra_end)?.to_vec(),
                 local_header_offset: lfh,
+                local_header_order: 0,
             },
         ));
         pos = next;
+    }
+
+    let mut phys_indices: Vec<usize> = (0..entries.len()).collect();
+    phys_indices.sort_by_key(|&i| (entries[i].1.local_header_offset, i));
+    for (phys_rank, orig_idx) in phys_indices.into_iter().enumerate() {
+        entries[orig_idx].1.local_header_order = phys_rank;
     }
 
     let first_entry = entry_spans
@@ -2478,6 +2486,21 @@ fn diff_archive_bytes(
     let mut order_changed = 0usize;
     let mut metadata_changed = 0usize;
     let mut matched_same_content_keys: Vec<(String, usize)> = Vec::new();
+    let layouts = if !content_bytes_identical {
+        (raw_zip_layout(bytes_a), raw_zip_layout(bytes_b))
+    } else {
+        (None, None)
+    };
+    let raw_map_a: BTreeMap<(String, usize), &RawZipEntryLayout> = layouts
+        .0
+        .as_ref()
+        .map(|l| l.entries.iter().map(|(k, v)| (k.clone(), v)).collect())
+        .unwrap_or_default();
+    let raw_map_b: BTreeMap<(String, usize), &RawZipEntryLayout> = layouts
+        .1
+        .as_ref()
+        .map(|l| l.entries.iter().map(|(k, v)| (k.clone(), v)).collect())
+        .unwrap_or_default();
 
     for key in all_keys {
         match (map_a.get(&key), map_b.get(&key)) {
@@ -2572,7 +2595,7 @@ fn diff_archive_bytes(
                     continue;
                 }
 
-                matched_same_content_keys.push(key);
+                matched_same_content_keys.push(key.clone());
 
                 let extra_a = strip_timestamp_extra_fields(&ea.extra_field);
                 let extra_b = strip_timestamp_extra_fields(&eb.extra_field);
@@ -2646,19 +2669,55 @@ fn diff_archive_bytes(
                     });
                 }
 
+                let phys_order_diff = match (raw_map_a.get(&key), raw_map_b.get(&key)) {
+                    (Some(ra), Some(rb)) if ra.local_header_order != rb.local_header_order => {
+                        Some((ra.local_header_order, rb.local_header_order))
+                    }
+                    _ => None,
+                };
+
                 if ea.index != eb.index {
                     order_changed += 1;
                     let cat = DiffCategory::EntryOrder;
+                    let detail = match phys_order_diff {
+                        Some((pa, pb)) if pa != ea.index || pb != eb.index => format!(
+                            "entry index {} -> {} (physical local-header order {} -> {})",
+                            ea.index, eb.index, pa, pb
+                        ),
+                        _ => format!("entry index {} -> {}", ea.index, eb.index),
+                    };
                     diffs.push(ArtifactEntryDiff {
                         path: ea.name.clone(),
                         kind: EntryDiffKind::OrderChanged,
-                        detail: format!("entry index {} -> {}", ea.index, eb.index),
+                        detail,
                         sha256_a: ea.content_sha256.clone(),
                         sha256_b: eb.content_sha256.clone(),
                         timestamp_a: Some(ea.timestamp.clone()),
                         timestamp_b: Some(eb.timestamp.clone()),
                         index_a: Some(ea.index),
                         index_b: Some(eb.index),
+                        category: Some(cat),
+                        categories: Vec::new(),
+                        text_diffs: Vec::new(),
+                        remediation: Some(remediation_for_category(cat).to_string()),
+                        writer_task: None,
+                    });
+                } else if let Some((pa, pb)) = phys_order_diff {
+                    order_changed += 1;
+                    let cat = DiffCategory::EntryOrder;
+                    diffs.push(ArtifactEntryDiff {
+                        path: ea.name.clone(),
+                        kind: EntryDiffKind::OrderChanged,
+                        detail: format!(
+                            "physical local-header entry order {pa} -> {pb} (central directory index {})",
+                            ea.index
+                        ),
+                        sha256_a: ea.content_sha256.clone(),
+                        sha256_b: eb.content_sha256.clone(),
+                        timestamp_a: Some(ea.timestamp.clone()),
+                        timestamp_b: Some(eb.timestamp.clone()),
+                        index_a: Some(pa),
+                        index_b: Some(pb),
                         category: Some(cat),
                         categories: Vec::new(),
                         text_diffs: Vec::new(),
@@ -2690,7 +2749,6 @@ fn diff_archive_bytes(
     let mut container_remediations: Vec<String> = Vec::new();
     if !content_bytes_identical {
         const ARCHIVE: &str = "(archive)";
-        let layouts = (raw_zip_layout(bytes_a), raw_zip_layout(bytes_b));
         let mut prefix_changed = false;
 
         if let (Some(ref layout_a), Some(ref layout_b)) = layouts {
@@ -2763,17 +2821,6 @@ fn diff_archive_bytes(
                 );
             }
         }
-
-        let raw_map_a: BTreeMap<(String, usize), &RawZipEntryLayout> = layouts
-            .0
-            .as_ref()
-            .map(|l| l.entries.iter().map(|(k, v)| (k.clone(), v)).collect())
-            .unwrap_or_default();
-        let raw_map_b: BTreeMap<(String, usize), &RawZipEntryLayout> = layouts
-            .1
-            .as_ref()
-            .map(|l| l.entries.iter().map(|(k, v)| (k.clone(), v)).collect())
-            .unwrap_or_default();
 
         for key in &matched_same_content_keys {
             let (Some((ea, _)), Some((eb, _))) = (map_a.get(key), map_b.get(key)) else {
@@ -4989,5 +5036,146 @@ mod tests {
         assert_eq!(rep_ws.kind, ArtifactDiffKind::ContentDiff);
         assert_eq!(rep_ws.only_in_a, 1);
         assert_eq!(rep_ws.only_in_b, 1);
+    }
+
+    #[test]
+    fn y_stat_02_physical_local_header_reordering_with_matching_cd_and_timestamp_diff_is_not_timestamp_only() {
+        /// Build a stored ZIP where `lfh_specs` defines physical local-header order in the file
+        /// body while `cd_order` lists indices into `lfh_specs` for the Central Directory order.
+        fn build_zip_with_distinct_lfh_and_cd_order(
+            lfh_specs: &[ZipSpec<'_>],
+            cd_order: &[usize],
+        ) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut lfh_offsets = vec![0u32; lfh_specs.len()];
+            for (idx, spec) in lfh_specs.iter().enumerate() {
+                lfh_offsets[idx] = out.len() as u32;
+                let crc = crc32_ieee(spec.data);
+                let name_bytes = spec.name.as_bytes();
+                let len = spec.data.len() as u32;
+                out.extend_from_slice(&LFH_SIG.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&spec.dos_time.to_le_bytes());
+                out.extend_from_slice(&spec.dos_date.to_le_bytes());
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(name_bytes);
+                out.extend_from_slice(spec.data);
+            }
+
+            let cd_offset = out.len() as u32;
+            let mut cd = Vec::new();
+            for &idx in cd_order {
+                let spec = &lfh_specs[idx];
+                let crc = crc32_ieee(spec.data);
+                let name_bytes = spec.name.as_bytes();
+                let len = spec.data.len() as u32;
+                cd.extend_from_slice(&CD_SIG.to_le_bytes());
+                cd.extend_from_slice(&0x031Eu16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&spec.dos_time.to_le_bytes());
+                cd.extend_from_slice(&spec.dos_date.to_le_bytes());
+                cd.extend_from_slice(&crc.to_le_bytes());
+                cd.extend_from_slice(&len.to_le_bytes());
+                cd.extend_from_slice(&len.to_le_bytes());
+                cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&spec.external_attr.to_le_bytes());
+                cd.extend_from_slice(&lfh_offsets[idx].to_le_bytes());
+                cd.extend_from_slice(name_bytes);
+            }
+            let cd_size = cd.len() as u32;
+            out.extend_from_slice(&cd);
+
+            out.extend_from_slice(&EOCD_SIG.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(cd_order.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(cd_order.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_offset.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        let dir = tempdir().unwrap();
+        let manifest_a = ZipSpec {
+            name: "META-INF/MANIFEST.MF",
+            data: b"Manifest-Version: 1.0\r\nMain-Class: app.Main\r\n",
+            dos_time: 0x0800,
+            dos_date: 0x5821,
+            external_attr: 0o100644 << 16,
+            deflate: false,
+        };
+        let class_a = ZipSpec {
+            name: "app/Main.class",
+            data: b"\xCA\xFE\xBA\xBEmain",
+            dos_time: 0x0800,
+            dos_date: 0x5821,
+            external_attr: 0o100644 << 16,
+            deflate: false,
+        };
+
+        // Both archives have identical Central Directory order: [app/Main.class, META-INF/MANIFEST.MF].
+        // Archive A places MANIFEST.MF first physically (valid for JarInputStream.getManifest()).
+        // Archive B places app/Main.class first physically AND changes timestamps.
+        let jar_a = dir.path().join("a.jar");
+        let jar_b_ts = dir.path().join("b-ts.jar");
+        let jar_b_same_ts = dir.path().join("b-same-ts.jar");
+        fs::write(
+            &jar_a,
+            build_zip_with_distinct_lfh_and_cd_order(&[manifest_a, class_a], &[1, 0]),
+        )
+        .unwrap();
+        let manifest_b = ZipSpec {
+            dos_time: 0x1000,
+            ..manifest_a
+        };
+        let class_b = ZipSpec {
+            dos_time: 0x1000,
+            ..class_a
+        };
+        fs::write(
+            &jar_b_ts,
+            build_zip_with_distinct_lfh_and_cd_order(&[class_b, manifest_b], &[0, 1]),
+        )
+        .unwrap();
+        fs::write(
+            &jar_b_same_ts,
+            build_zip_with_distinct_lfh_and_cd_order(&[class_a, manifest_a], &[0, 1]),
+        )
+        .unwrap();
+
+        let rep_ts = diff_artifacts(&jar_a, &jar_b_ts, 50).unwrap();
+        assert_ne!(
+            rep_ts.kind,
+            ArtifactDiffKind::TimestampOnly,
+            "physical LFH reordering must never be masked as TimestampOnly: {rep_ts:?}"
+        );
+        assert_eq!(rep_ts.kind, ArtifactDiffKind::MetadataOnly);
+        assert_eq!(rep_ts.order_changed, 2);
+        assert_eq!(rep_ts.timestamp_changed, 2);
+        assert!(rep_ts.categories.contains(&DiffCategory::EntryOrder));
+        assert!(rep_ts
+            .entry_diffs
+            .iter()
+            .any(|d| d.path == "META-INF/MANIFEST.MF"
+                && d.kind == EntryDiffKind::OrderChanged
+                && d.detail.contains("physical local-header entry order")));
+
+        let rep_same_ts = diff_artifacts(&jar_a, &jar_b_same_ts, 50).unwrap();
+        assert_eq!(rep_same_ts.kind, ArtifactDiffKind::OrderOnly);
+        assert_eq!(rep_same_ts.order_changed, 2);
+        assert!(rep_same_ts.categories.contains(&DiffCategory::EntryOrder));
     }
 }
