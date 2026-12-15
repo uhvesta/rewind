@@ -23,20 +23,20 @@ public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> {
         final E value;
         final boolean transfer;
         // A2:JMM-11: producer's pre-insert clock, acquired by the consumer that receives this element.
-        final long[] hb;
+        final RewindScheduler.ScopedHb hb;
         boolean taken;
         boolean cancelled;
 
         Entry(E value, boolean transfer) {
             this.value = value;
             this.transfer = transfer;
-            this.hb = RewindScheduler.snapshotAndBumpHbClock();
+            this.hb = RewindScheduler.snapshotScopedHb();
         }
     }
 
     private static final class ConsumerWaiter<E> {
         E value;
-        long[] hb;
+        RewindScheduler.ScopedHb hb;
         boolean fulfilled;
         boolean cancelled;
     }
@@ -60,8 +60,8 @@ public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> {
         }
     }
 
-    private static <E> E mergeAndReturn(E value, long[] hb) {
-        RewindScheduler.mergeHbClock(hb);
+    private static <E> E mergeAndReturn(E value, RewindScheduler.ScopedHb hb) {
+        RewindScheduler.mergeScopedHb(hb);
         return value;
     }
 
@@ -99,7 +99,7 @@ public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> {
 
     private void fulfillWaiterLocked(ConsumerWaiter<E> w, E e) {
         w.value = e;
-        w.hb = RewindScheduler.snapshotAndBumpHbClock();
+        w.hb = RewindScheduler.snapshotScopedHb();
         w.fulfilled = true;
         cond.signalAll();
     }

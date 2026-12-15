@@ -7,6 +7,8 @@ import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -94,6 +96,41 @@ internal object RewindArtifactAuditor {
             digest.update(buffer, 0, read)
         }
         return "sha256:" + toLowerHex(digest.digest())
+    }
+
+    internal fun executableSignature(file: File): String {
+        val path = file.toPath()
+        val posix = runCatching { Files.getPosixFilePermissions(path) }.getOrNull()
+        if (posix != null) {
+            val owner = if (PosixFilePermission.OWNER_EXECUTE in posix) 'x' else '-'
+            val group = if (PosixFilePermission.GROUP_EXECUTE in posix) 'x' else '-'
+            val other = if (PosixFilePermission.OTHERS_EXECUTE in posix) 'x' else '-'
+            return "exec:$owner$group$other"
+        }
+        return if (Files.isExecutable(path)) "exec:x" else "exec:-"
+    }
+
+    internal fun artifactSignature(file: File): String {
+        return "${sha256(file)}|${executableSignature(file)}"
+    }
+
+    private fun describeExecutablePermission(file: File): String {
+        val path = file.toPath()
+        val posix = runCatching { Files.getPosixFilePermissions(path) }.getOrNull()
+        if (posix != null) {
+            var mode = 0
+            if (PosixFilePermission.OWNER_READ in posix) mode = mode or 0b100_000_000
+            if (PosixFilePermission.OWNER_WRITE in posix) mode = mode or 0b010_000_000
+            if (PosixFilePermission.OWNER_EXECUTE in posix) mode = mode or 0b001_000_000
+            if (PosixFilePermission.GROUP_READ in posix) mode = mode or 0b000_100_000
+            if (PosixFilePermission.GROUP_WRITE in posix) mode = mode or 0b000_010_000
+            if (PosixFilePermission.GROUP_EXECUTE in posix) mode = mode or 0b000_001_000
+            if (PosixFilePermission.OTHERS_READ in posix) mode = mode or 0b000_000_100
+            if (PosixFilePermission.OTHERS_WRITE in posix) mode = mode or 0b000_000_010
+            if (PosixFilePermission.OTHERS_EXECUTE in posix) mode = mode or 0b000_000_001
+            return "0${mode.toString(8).padStart(3, '0')} (${PosixFilePermissions.toString(posix)}, executable=${Files.isExecutable(path)})"
+        }
+        return "executable=${Files.isExecutable(path)}"
     }
 
     fun isZipArchive(file: File): Boolean {
@@ -339,15 +376,53 @@ internal object RewindArtifactAuditor {
 
         val hashA = sha256(baselineFile)
         val hashB = sha256(comparedFile)
-        if (hashA == hashB) {
+        val execSigA = executableSignature(baselineFile)
+        val execSigB = executableSignature(comparedFile)
+        val execDiffers = execSigA != execSigB
+        if (hashA == hashB && !execDiffers) {
             return null
+        }
+
+        val normPath = normalizeRelPath(artifactPath)
+        val permissionDiff = if (execDiffers) {
+            ArtifactEntryDiff(
+                kind = "permission_difference",
+                entryName = normPath,
+                detail = "File '$normPath' executable permissions differ: " +
+                    "$baselineLabel=${describeExecutablePermission(baselineFile)} vs " +
+                    "$comparedLabel=${describeExecutablePermission(comparedFile)}",
+                baselineSha256 = hashA,
+                comparedSha256 = hashB,
+                baselineSize = baselineFile.length(),
+                comparedSize = comparedFile.length()
+            )
+        } else {
+            null
+        }
+
+        if (hashA == hashB && permissionDiff != null) {
+            return NonReproducibleArtifactReport(
+                artifactPath = normPath,
+                taskPath = taskPath,
+                kind = "file_permission_diff",
+                baselineLabel = baselineLabel,
+                comparedLabel = comparedLabel,
+                baselineSha256 = hashA,
+                comparedSha256 = hashB,
+                baselineSize = baselineFile.length(),
+                comparedSize = comparedFile.length(),
+                summaryKinds = listOf("permission_difference"),
+                entryDiffs = listOf(permissionDiff),
+                remediation = "Preserve deterministic POSIX executable permissions on output '$normPath'" +
+                    (taskPath?.let { " ($it)" } ?: "") + "."
+            )
         }
 
         if (isZipArchive(baselineFile) && isZipArchive(comparedFile)) {
             val zipReport = tryDiffZipArchives(
                 baselineFile = baselineFile,
                 comparedFile = comparedFile,
-                artifactPath = normalizeRelPath(artifactPath),
+                artifactPath = normPath,
                 taskPath = taskPath,
                 baselineLabel = baselineLabel,
                 comparedLabel = comparedLabel,
@@ -355,19 +430,27 @@ internal object RewindArtifactAuditor {
                 hashB = hashB
             )
             if (zipReport != null) {
-                return zipReport
+                return if (permissionDiff != null) {
+                    zipReport.copy(
+                        summaryKinds = (zipReport.summaryKinds + "permission_difference").distinct(),
+                        entryDiffs = zipReport.entryDiffs + permissionDiff
+                    )
+                } else {
+                    zipReport
+                }
             }
         }
 
         return diffRegularFiles(
             baselineFile = baselineFile,
             comparedFile = comparedFile,
-            artifactPath = normalizeRelPath(artifactPath),
+            artifactPath = normPath,
             taskPath = taskPath,
             baselineLabel = baselineLabel,
             comparedLabel = comparedLabel,
             hashA = hashA,
-            hashB = hashB
+            hashB = hashB,
+            permissionDiff = permissionDiff
         )
     }
 
@@ -704,7 +787,8 @@ internal object RewindArtifactAuditor {
         baselineLabel: String,
         comparedLabel: String,
         hashA: String,
-        hashB: String
+        hashB: String,
+        permissionDiff: ArtifactEntryDiff? = null
     ): NonReproducibleArtifactReport {
         val sizeA = baselineFile.length()
         val sizeB = comparedFile.length()
@@ -734,6 +818,8 @@ internal object RewindArtifactAuditor {
             baselineSize = sizeA,
             comparedSize = sizeB
         )
+        val entryDiffs = if (permissionDiff != null) listOf(entryDiff, permissionDiff) else listOf(entryDiff)
+        val summaryKinds = entryDiffs.map { it.kind }.distinct()
         return NonReproducibleArtifactReport(
             artifactPath = artifactPath,
             taskPath = taskPath,
@@ -744,8 +830,8 @@ internal object RewindArtifactAuditor {
             comparedSha256 = hashB,
             baselineSize = sizeA,
             comparedSize = sizeB,
-            summaryKinds = listOf("file_content_difference"),
-            entryDiffs = listOf(entryDiff),
+            summaryKinds = summaryKinds,
+            entryDiffs = entryDiffs,
             remediation = "Output file '$artifactPath' has non-deterministic contents across runs. " +
                 "Remove wall-clock timestamps, unsorted map/set iteration, or random identifiers from the producing task" +
                 (taskPath?.let { " ($it)" } ?: "") + "."

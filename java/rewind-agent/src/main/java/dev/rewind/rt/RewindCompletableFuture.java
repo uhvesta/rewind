@@ -358,12 +358,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     private static final class CallbackEntry implements Runnable {
         private RewindCompletableFuture<?> owner;
         private Runnable action;
-        private long[] regHb;
+        private RewindScheduler.ScopedHb regHb;
         private CallbackEntry prev;
         private CallbackEntry next;
         private volatile boolean cancelled;
 
-        CallbackEntry(RewindCompletableFuture<?> owner, Runnable action, long[] regHb) {
+        CallbackEntry(RewindCompletableFuture<?> owner, Runnable action, RewindScheduler.ScopedHb regHb) {
             this.owner = owner;
             this.action = action;
             this.regHb = regHb;
@@ -375,7 +375,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 return;
             }
             Runnable act = this.action;
-            long[] hb = this.regHb;
+            RewindScheduler.ScopedHb hb = this.regHb;
             this.action = null;
             this.regHb = null;
             this.owner = null;
@@ -383,7 +383,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 return;
             }
             if (hb != null) {
-                RewindScheduler.mergeHbClock(hb);
+                RewindScheduler.mergeScopedHb(hb);
             }
             act.run();
         }
@@ -475,7 +475,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 runNow = true;
             } else {
                 // Registering a dependent happens-before its action, which runs on the completer.
-                long[] regHb = RewindScheduler.snapshotAndBumpHbClock();
+                RewindScheduler.ScopedHb regHb = RewindScheduler.snapshotScopedHb();
                 entry = new CallbackEntry(this, action, regHb);
                 addPendingCallbackLocked(entry);
             }
@@ -857,16 +857,16 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         // Each input's callback snapshots its thread (which merged that input's completion clock); the
         // last one merges both, so the action is ordered after BOTH completions (A2:JMM-16). The internal
         // atomics above are not instrumented and create no edge.
-        final AtomicReference<long[]> hbA = new AtomicReference<>();
-        final AtomicReference<long[]> hbB = new AtomicReference<>();
+        final AtomicReference<RewindScheduler.ScopedHb> hbA = new AtomicReference<>();
+        final AtomicReference<RewindScheduler.ScopedHb> hbB = new AtomicReference<>();
 
         Runnable onOneDone = () -> {
             if (remaining.decrementAndGet() == 0) {
                 if (child.isDone()) {
                     return;
                 }
-                RewindScheduler.mergeHbClock(hbA.get());
-                RewindScheduler.mergeHbClock(hbB.get());
+                RewindScheduler.mergeScopedHb(hbA.get());
+                RewindScheduler.mergeScopedHb(hbB.get());
                 Throwable exA = errA.get();
                 if (exA != null) {
                     child.completeExceptionally(wrapCompletionException(exA));
@@ -899,7 +899,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             } else {
                 valA.set(getNow(null));
             }
-            hbA.set(RewindScheduler.snapshotAndBumpHbClock());
+            hbA.set(RewindScheduler.snapshotScopedHb());
             onOneDone.run();
         });
 
@@ -912,7 +912,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             } else {
                 valB.set(u);
             }
-            hbB.set(RewindScheduler.snapshotAndBumpHbClock());
+            hbB.set(RewindScheduler.snapshotScopedHb());
             onOneDone.run();
         });
 
@@ -1762,17 +1762,17 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         final AtomicInteger remaining = new AtomicInteger(cfs.length);
         final AtomicReference<Throwable> firstError = new AtomicReference<>();
         // Per-input clocks: the last input's callback merges every input's completion (A2:JMM-16).
-        final long[][] inputHb = new long[cfs.length][];
+        final RewindScheduler.ScopedHb[] inputHb = new RewindScheduler.ScopedHb[cfs.length];
         for (int i = 0; i < cfs.length; i++) {
             final int idx = i;
             cfs[i].whenComplete((v, ex) -> {
                 if (ex != null) {
                     firstError.compareAndSet(null, wrapCompletionException(ex));
                 }
-                inputHb[idx] = RewindScheduler.snapshotAndBumpHbClock();
+                inputHb[idx] = RewindScheduler.snapshotScopedHb();
                 if (remaining.decrementAndGet() == 0) {
-                    for (long[] hb : inputHb) {
-                        RewindScheduler.mergeHbClock(hb);
+                    for (RewindScheduler.ScopedHb hb : inputHb) {
+                        RewindScheduler.mergeScopedHb(hb);
                     }
                     Throwable err = firstError.get();
                     if (err != null) {

@@ -1259,6 +1259,15 @@ pub(crate) fn collect_output_paths(
     Ok(paths.into_iter().collect())
 }
 
+impl OutputArtifactDiff {
+    fn is_pure_timestamp_only(&self) -> bool {
+        self.report.as_ref().is_some_and(|r| {
+            r.kind == ArtifactDiffKind::TimestampOnly
+                && !self.categories.iter().any(|c| *c != DiffCategory::Timestamp)
+        })
+    }
+}
+
 impl OutputComparisonSummary {
     fn relocation_counts(&self) -> (usize, usize) {
         let different = self
@@ -1267,11 +1276,7 @@ impl OutputComparisonSummary {
             .filter(|d| !d.identical && !is_uncompared_status(&d.status));
         let timestamps = different
             .clone()
-            .filter(|d| {
-                d.report
-                    .as_ref()
-                    .is_some_and(|r| r.kind == ArtifactDiffKind::TimestampOnly)
-            })
+            .filter(|d| d.is_pure_timestamp_only())
             .count();
         (different.count() - timestamps, timestamps)
     }
@@ -2513,11 +2518,7 @@ where
     let identical_outputs = cmp.diffs.iter().filter(|d| d.identical).count();
     let differing: Vec<OutputArtifactDiff> =
         cmp.diffs.into_iter().filter(|d| !d.identical).collect();
-    let is_timestamp_only = |d: &OutputArtifactDiff| {
-        d.report
-            .as_ref()
-            .is_some_and(|r| r.kind == ArtifactDiffKind::TimestampOnly)
-    };
+    let is_timestamp_only = |d: &OutputArtifactDiff| d.is_pure_timestamp_only();
     let is_missing_in_both = |d: &OutputArtifactDiff| d.status == "missing_in_both";
     let is_unverified_symlink = |d: &OutputArtifactDiff| {
         matches!(
@@ -4880,5 +4881,143 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
         );
         assert_eq!(dir_report.verdict, CacheRelocationVerdict::NotReproducible);
         assert!(dir_report.categories.contains(&DiffCategory::Permissions));
+    }
+
+    #[test]
+    fn w_stat_03_verify_cache_rejects_executable_jar_launcher_change_with_timestamp_diff() {
+        fn build_prefixed_stored_zip(prefix: &[u8], dos_time: u16) -> Vec<u8> {
+            let mut out = prefix.to_vec();
+            let data = b"\xCA\xFE\xBA\xBEapp";
+            let name = b"app/Main.class";
+            let crc = crate::artifact_diff::crc32_ieee(data);
+            let lfh_offset = out.len() as u32;
+            let len = data.len() as u32;
+            let name_len = name.len() as u16;
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&dos_time.to_le_bytes());
+            out.extend_from_slice(&33u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+
+            let cd_offset = out.len() as u32;
+            let mut cd = Vec::new();
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&dos_time.to_le_bytes());
+            cd.extend_from_slice(&33u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
+            cd.extend_from_slice(&lfh_offset.to_le_bytes());
+            cd.extend_from_slice(name);
+            let cd_size = cd.len() as u32;
+            out.extend_from_slice(&cd);
+
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_offset.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        // Restored executable JAR has both a ZIP timestamp diff AND a different launcher prefix.
+        let report = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            let (prefix, dos_time): (&[u8], u16) = if run == 2 {
+                (b"#!/bin/sh\nEXEC_MODE=clean\nexec java -jar \"$0\"\n", 2)
+            } else {
+                (b"#!/bin/sh\nEXEC_MODE=cached\nexec java -jar \"$0\"\n", 1)
+            };
+            write_out(dir, "build/libs/app.jar", &build_prefixed_stored_zip(prefix, dos_time))
+        });
+        assert!(
+            !report.relocatable,
+            "launcher prefix diff must not be masked by ZIP timestamp diff: {report:?}"
+        );
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotReproducible);
+        assert_eq!(
+            report.diffs[0].report.as_ref().map(|r| r.kind),
+            Some(ArtifactDiffKind::ContentDiff)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w_stat_04_verify_cache_rejects_non_executable_restored_jar_against_executable_clean_ref() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["bootJar".to_string()],
+            output_paths: Vec::new(),
+            gradle_args: Vec::new(),
+            max_diff_entries: 32,
+        };
+        let jar_bytes = build_test_stored_zip(&[("app/Main.class", b"\xCA\xFE\xBA\xBE", 0, 1, 33)]);
+        let run_idx = std::sync::atomic::AtomicUsize::new(0);
+        let report = verify_build_cache_with_runner(&cfg, |inv| {
+            let idx = run_idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let out_path = inv.work_dir.join("build/libs/app.jar");
+            fs::create_dir_all(out_path.parent().unwrap())?;
+            fs::write(&out_path, &jar_bytes)?;
+            // dirA (0) and clean dirB (2) produce executable JAR (0755); restored dirB (1) is 0644.
+            let mode = if idx == 1 { 0o644 } else { 0o755 };
+            fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))?;
+
+            if inv.args.contains(&"--build-cache".to_string()) {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                let marker = cache_dir.join("bootjar-entry.bin");
+                if inv.args.contains(&"--rerun-tasks".to_string()) {
+                    fs::write(&marker, b"cached")?;
+                    return Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :bootJar\nBUILD SUCCESSFUL\n".to_string(),
+                        stderr: String::new(),
+                    });
+                }
+                let _ = fs::read(&marker)?;
+                return Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :bootJar FROM-CACHE\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :bootJar\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert!(
+            !report.relocatable,
+            "0644 restored JAR vs 0755 clean executable JAR must NOT be relocatable: {report:?}"
+        );
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotReproducible);
+        assert!(report.categories.contains(&DiffCategory::Permissions));
     }
 }

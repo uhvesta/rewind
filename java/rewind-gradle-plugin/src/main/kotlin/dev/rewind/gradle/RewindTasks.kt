@@ -832,7 +832,7 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
                     }
                 }
                 for ((rel, file) in collected.sortedBy { it.first }) {
-                    filesMap[rel] = RewindArtifactAuditor.sha256(file)
+                    filesMap[rel] = RewindArtifactAuditor.artifactSignature(file)
                 }
             }
             val existing = variantsBySignature[filesMap]
@@ -2382,7 +2382,8 @@ abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
                                 java.nio.file.Files.copy(
                                     filePath,
                                     dest.toPath(),
-                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                    java.nio.file.StandardCopyOption.COPY_ATTRIBUTES
                                 )
                             }
                         }

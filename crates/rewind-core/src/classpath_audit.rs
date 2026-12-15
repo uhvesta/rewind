@@ -2327,7 +2327,91 @@ const GRADLE_BUILD_FILES: &[&str] = &[
     "build.gradle.kts",
     "gradle.properties",
     "gradle/libs.versions.toml",
+    "gradle/wrapper/gradle-wrapper.properties",
 ];
+
+const GRADLE_BUILD_LOGIC_DIRS: &[&str] = &["buildSrc", "build-logic"];
+
+fn find_newer_file_in_tree(
+    dir: &Path,
+    since: std::time::SystemTime,
+    ancestors: &mut BTreeSet<PathBuf>,
+) -> Option<PathBuf> {
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir).ok()?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_dir())) {
+            if matches!(
+                entry.file_name().to_str(),
+                Some("build" | "target" | ".git" | ".gradle" | ".rewind" | ".rewind-rt" | "node_modules")
+            ) {
+                continue;
+            }
+            if let Ok(canon) = fs::canonicalize(&path) {
+                if ancestors.insert(canon.clone()) {
+                    let hit = find_newer_file_in_tree(&path, since, ancestors);
+                    ancestors.remove(&canon);
+                    if hit.is_some() {
+                        return hit;
+                    }
+                }
+            }
+        } else if ft.is_file() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_file())) {
+            if fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|m| m > since)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn find_newer_gradle_build_input(
+    root: &Path,
+    project: &Path,
+    since: std::time::SystemTime,
+) -> Option<PathBuf> {
+    let mut search_roots = vec![root];
+    if project != root {
+        search_roots.push(project);
+    }
+
+    for dir in &search_roots {
+        for rel in GRADLE_BUILD_FILES {
+            let candidate = dir.join(rel);
+            if fs::metadata(&candidate)
+                .and_then(|m| m.modified())
+                .is_ok_and(|m| m > since)
+            {
+                return Some(candidate);
+            }
+        }
+    }
+
+    for dir in &search_roots {
+        for logic_name in GRADLE_BUILD_LOGIC_DIRS {
+            let logic_dir = dir.join(logic_name);
+            if !logic_dir.is_dir() {
+                continue;
+            }
+            let mut ancestors = BTreeSet::new();
+            if let Ok(canon) = fs::canonicalize(&logic_dir) {
+                ancestors.insert(canon);
+            }
+            if let Some(changed) = find_newer_file_in_tree(&logic_dir, since, &mut ancestors) {
+                return Some(changed);
+            }
+        }
+    }
+
+    None
+}
 
 fn canonical_or_self(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
@@ -2389,14 +2473,7 @@ fn find_cached_gradle_probe(
             if matching.is_empty() {
                 continue;
             }
-            let newer_build_file = [root, project.as_path()]
-                .iter()
-                .flat_map(|d| GRADLE_BUILD_FILES.iter().map(move |f| d.join(f)))
-                .find(|f| {
-                    fs::metadata(f)
-                        .and_then(|m| m.modified())
-                        .is_ok_and(|m| m > written)
-                });
+            let newer_build_file = find_newer_gradle_build_input(root, &project, written);
             if let Some(changed) = newer_build_file {
                 notes.push(format!(
                     "ignored cached Gradle probe {} because {} changed after it was written",
@@ -4765,5 +4842,99 @@ mod tests {
         let diff = &report.duplicates[0].abi_diff.as_ref().unwrap().diffs[0];
         assert_eq!(diff.missing_methods, vec!["op\u{1F601}()V"]);
         assert_eq!(diff.extra_methods, vec!["op\u{1F600}()V"]);
+    }
+
+    #[test]
+    fn w_stat_02_buildsrc_and_build_logic_changes_invalidate_cached_gradle_probe() {
+        let dir = tempdir().unwrap();
+        let root = canonical_or_self(dir.path());
+        let sub = root.join("sub-app");
+        let cache = root.join(".rewind-rt/cache/classpath");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(sub.join("build/classes/java/main")).unwrap();
+        fs::write(root.join("settings.gradle.kts"), "rootProject.name = \"w02\"\n").unwrap();
+        fs::write(root.join("build.gradle.kts"), "").unwrap();
+        fs::write(sub.join("build.gradle.kts"), "").unwrap();
+
+        let build_src_kt = root.join("buildSrc/src/main/kotlin/Conventions.kt");
+        let build_src_out = root.join("buildSrc/build/libs/buildSrc.jar");
+        let build_logic_kts = root.join("build-logic/conventions/src/main/kotlin/app.gradle.kts");
+        let build_logic_out = root.join("build-logic/conventions/build/classes/App.class");
+        for p in [&build_src_kt, &build_src_out, &build_logic_kts, &build_logic_out] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "// fixture\n").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            root.join("buildSrc"),
+            root.join("buildSrc/src/main/kotlin/loop"),
+        )
+        .unwrap();
+
+        let dep = root.join("deps/lib-1.0.jar");
+        let record = serde_json::json!([{
+            "classpath": [sub.join("build/classes/java/test"), dep],
+            "task_path": ":sub-app:test",
+            "project_dir": sub,
+        }]);
+        let cached = cache.join("probe.json");
+        fs::write(&cached, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        let set_mtime = |path: &Path, t: std::time::SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+
+        let now = std::time::SystemTime::now();
+        let old = now - std::time::Duration::from_secs(3600);
+        let future = now + std::time::Duration::from_secs(3600);
+
+        for p in [
+            root.join("settings.gradle.kts"),
+            root.join("build.gradle.kts"),
+            sub.join("build.gradle.kts"),
+            build_src_kt.clone(),
+            build_logic_kts.clone(),
+        ] {
+            set_mtime(&p, old);
+        }
+        // Build outputs inside `buildSrc/build` and `build-logic/*/build` being newer must NOT invalidate!
+        set_mtime(&build_src_out, future);
+        set_mtime(&build_logic_out, future);
+
+        let (entries, valid_src) = resolve_project_classpath(&sub);
+        assert_eq!(valid_src.kind, ClasspathSourceKind::CachedGradleProbe);
+        assert_eq!(entries, vec![sub.join("build/classes/java/test"), dep]);
+
+        // 1. Editing a `buildSrc/` convention plugin source invalidates the cached probe.
+        set_mtime(&build_src_kt, future);
+        let (_, stale_build_src) = resolve_project_classpath(&sub);
+        assert_eq!(stale_build_src.kind, ClasspathSourceKind::HeuristicDiscovery);
+        assert!(
+            stale_build_src
+                .notes
+                .iter()
+                .any(|n| n.contains("ignored cached Gradle probe") && n.contains("Conventions.kt")),
+            "expected buildSrc staleness note, got {:?}",
+            stale_build_src.notes
+        );
+
+        // 2. Restore `buildSrc/` mtime, then edit a `build-logic/` script -> also invalidates!
+        set_mtime(&build_src_kt, old);
+        set_mtime(&build_logic_kts, future);
+        let (_, stale_build_logic) = resolve_project_classpath(&sub);
+        assert_eq!(stale_build_logic.kind, ClasspathSourceKind::HeuristicDiscovery);
+        assert!(
+            stale_build_logic
+                .notes
+                .iter()
+                .any(|n| n.contains("ignored cached Gradle probe") && n.contains("app.gradle.kts")),
+            "expected build-logic staleness note, got {:?}",
+            stale_build_logic.notes
+        );
     }
 }

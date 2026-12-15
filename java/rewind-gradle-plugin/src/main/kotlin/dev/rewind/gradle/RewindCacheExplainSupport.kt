@@ -39,7 +39,8 @@ internal object RewindCacheExplainSupport {
         val dependencyHashes: Map<String, String> = emptyMap(),
         val outputFiles: List<String> = emptyList(),
         val outputDirs: List<String> = emptyList(),
-        val dependsOn: List<String> = emptyList()
+        val dependsOn: List<String> = emptyList(),
+        val inputDirs: List<String> = emptyList()
     )
 
     internal data class ChangedInputFile(
@@ -209,16 +210,18 @@ internal object RewindCacheExplainSupport {
         val outputsAndDeps = collectTaskOutputsAndDependencies(task, rootDir, precomputedDependsOn)
 
         val byPath = TreeMap<String, InputFileFingerprint>()
+        val inputDirs = TreeSet<String>()
         runCatching {
-            val files = RewindHermeticityAuditor.expandRegularFiles(task.inputs.files.files)
+            val rawInputRoots = task.inputs.files.files
+            val files = RewindHermeticityAuditor.expandRegularFiles(rawInputRoots)
             for (file in files) {
+                val (rawKeyPath, _) = RewindHermeticityAuditor.displayPathPreservingSymlinks(file, rootDir, rootPath)
                 val p = file.canonicalFile.toPath().normalize()
-                val keyPath = if (p.startsWith(rootPath)) {
+                val canonKeyPath = if (p.startsWith(rootPath)) {
                     RewindHermeticityAuditor.displayPath(p, rootPath)
                 } else {
                     p.toString().replace(File.separatorChar, '/')
                 }
-                if (byPath.containsKey(keyPath)) continue
                 val size = if (Files.isRegularFile(p)) file.length() else 0L
                 val mtime = if (Files.exists(p)) file.lastModified() else 0L
                 val hash = if (Files.isRegularFile(p)) {
@@ -226,7 +229,29 @@ internal object RewindCacheExplainSupport {
                 } else {
                     null
                 }
-                byPath[keyPath] = InputFileFingerprint(keyPath, size, mtime, hash)
+                if (!byPath.containsKey(rawKeyPath)) {
+                    byPath[rawKeyPath] = InputFileFingerprint(rawKeyPath, size, mtime, hash)
+                }
+                if (canonKeyPath != rawKeyPath && !byPath.containsKey(canonKeyPath)) {
+                    byPath[canonKeyPath] = InputFileFingerprint(canonKeyPath, size, mtime, hash)
+                }
+            }
+            for (dir in RewindHermeticityAuditor.expandDirectories(
+                RewindHermeticityAuditor.collectDeclaredInputDirectoryRoots(task)
+            )) {
+                val (rawKey, _) = RewindHermeticityAuditor.displayPathPreservingSymlinks(dir, rootDir, rootPath)
+                if (rawKey != "." && rawKey.isNotEmpty()) {
+                    inputDirs.add(rawKey)
+                }
+                val p = dir.canonicalFile.toPath().normalize()
+                val canonKey = if (p.startsWith(rootPath)) {
+                    RewindHermeticityAuditor.displayPath(p, rootPath)
+                } else {
+                    p.toString().replace(File.separatorChar, '/')
+                }
+                if (canonKey != "." && canonKey.isNotEmpty() && canonKey != rawKey) {
+                    inputDirs.add(canonKey)
+                }
             }
         }
 
@@ -243,7 +268,8 @@ internal object RewindCacheExplainSupport {
             dependencyHashes = depHashes,
             outputFiles = outputsAndDeps.outputFiles,
             outputDirs = outputsAndDeps.outputDirs,
-            dependsOn = outputsAndDeps.dependsOn
+            dependsOn = outputsAndDeps.dependsOn,
+            inputDirs = inputDirs.toList()
         )
     }
 
@@ -702,6 +728,7 @@ internal object RewindCacheExplainSupport {
                             "sha256" to f.sha256
                         )
                     },
+                    "inputDirs" to t.inputDirs,
                     "absolutePathLeaks" to t.absolutePathLeaks.map { l ->
                         linkedMapOf(
                             "propertyKey" to l.propertyKey,
@@ -741,7 +768,8 @@ internal object RewindCacheExplainSupport {
                 dependencyHashes = depHashes,
                 outputFiles = RewindJson.asStringList(obj["outputFiles"]),
                 outputDirs = RewindJson.asStringList(obj["outputDirs"]),
-                dependsOn = RewindJson.asStringList(obj["dependsOn"])
+                dependsOn = RewindJson.asStringList(obj["dependsOn"]),
+                inputDirs = RewindJson.asStringList(obj["inputDirs"])
             )
         }
     }

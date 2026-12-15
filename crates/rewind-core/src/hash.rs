@@ -22,8 +22,8 @@ pub fn is_uncacheable_inputs_hash(inputs_hash: &str) -> bool {
 }
 
 const MAX_SYMLINK_DIR_HOPS: usize = 256;
-const MAX_PYTHON_PROJECT_DATA_FILES: usize = 8192;
-const MAX_PYTHON_PROJECT_DATA_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_PYTHON_PROJECT_DATA_FILES: usize = 8192;
+pub const MAX_PYTHON_PROJECT_DATA_BYTES: u64 = 128 * 1024 * 1024;
 
 const PYTHON_EXCLUDED_DIRS: &[&str] = &[
     ".venv",
@@ -84,6 +84,10 @@ pub fn hash_file_sha256(path: &Path) -> Result<[u8; 32]> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().into())
+}
+
+pub fn hash_file_sha256_hex(path: &Path) -> Result<String> {
+    Ok(hex::encode(hash_file_sha256(path)?))
 }
 
 fn to_posix_relative(root: &Path, path: &Path) -> String {
@@ -353,6 +357,10 @@ fn is_excluded_py_name(name: &OsStr) -> bool {
         .is_some_and(|s| PYTHON_EXCLUDED_DIRS.contains(&s))
 }
 
+pub fn is_excluded_python_dir_name(name: &OsStr) -> bool {
+    is_excluded_py_name(name)
+}
+
 #[derive(Clone, Copy)]
 struct DataFileCap {
     max_files: usize,
@@ -441,7 +449,7 @@ pub fn is_python_source_or_native_extension(path: &Path) -> bool {
         })
 }
 
-fn is_python_core_project_file(path: &Path) -> bool {
+pub fn is_python_core_project_file(path: &Path) -> bool {
     is_python_source_or_native_extension(path)
         || is_python_config_filename(path)
         || path
@@ -450,7 +458,7 @@ fn is_python_core_project_file(path: &Path) -> bool {
             .is_some_and(|n| n == "pyproject.toml" || n == "uv.lock")
 }
 
-fn is_ignored_python_project_file(path: &Path) -> bool {
+pub fn is_ignored_python_project_file(path: &Path) -> bool {
     if path.file_name().is_some_and(|n| n == OsStr::new(".DS_Store")) {
         return true;
     }
@@ -467,8 +475,9 @@ fn is_ignored_python_project_file(path: &Path) -> bool {
 
 fn should_collect_file(path: &Path, filter: TreeWalkFilter) -> bool {
     match filter {
-        TreeWalkFilter::PythonProject => !is_ignored_python_project_file(path),
-        TreeWalkFilter::PythonExtraRoot => is_python_core_project_file(path),
+        TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot => {
+            !is_ignored_python_project_file(path)
+        }
         TreeWalkFilter::AllFiles => true,
     }
 }
@@ -1063,7 +1072,7 @@ fn hash_python_inputs_with_workspace_and_data_cap(
     if !filtered_extra_roots.is_empty() {
         let mut seen_extra_files: HashSet<PathBuf> = HashSet::new();
         for (idx, extra_root) in filtered_extra_roots.iter().enumerate() {
-            let mut sub_tree = TreeWalkOutput::default();
+            let mut sub_tree = TreeWalkOutput::with_python_project_cap(max_data_files, max_data_bytes);
             let mut sub_ancestors = vec![extra_root.clone()];
             let mut sub_followed = 0usize;
             let prefix = format!("ws:{idx}:");
@@ -1874,6 +1883,7 @@ pub fn bootclasspath_entries(arg: &str) -> Option<Vec<PathBuf>> {
 pub(crate) struct JvmTokensExternalAudit {
     pub records: Vec<(String, String, JvmExternalFileHashState)>,
     pub symlink_entries: Vec<(String, String)>,
+    pub javaagent_jars: Vec<PathBuf>,
     pub uncacheable: bool,
     pub saw_class_summary_arg: bool,
 }
@@ -2113,6 +2123,56 @@ fn two_token_module_path_kind(arg: &str) -> Option<&'static str> {
     }
 }
 
+fn split_patch_module_spec(spec: &str) -> Option<(&str, Vec<PathBuf>)> {
+    let (module, paths) = spec.split_once('=')?;
+    let module = module.trim();
+    if module.is_empty() {
+        return None;
+    }
+    Some((module, split_jvm_path_list(paths)))
+}
+
+fn inspect_patch_module_spec_into_audit(
+    spec: &str,
+    raw_token: &str,
+    label_prefix: &str,
+    base_dir: Option<&Path>,
+    allow_missing_without_uncacheable: bool,
+    audit: &mut JvmTokensExternalAudit,
+) {
+    let Some((module, pm_entries)) = split_patch_module_spec(spec) else {
+        if !allow_missing_without_uncacheable {
+            audit.uncacheable = true;
+        }
+        audit.records.push((
+            format!("{label_prefix}:invalid"),
+            raw_token.to_string(),
+            JvmExternalFileHashState::Missing,
+        ));
+        return;
+    };
+    if pm_entries.is_empty() {
+        if !allow_missing_without_uncacheable {
+            audit.uncacheable = true;
+        }
+        audit.records.push((
+            format!("{label_prefix}:empty"),
+            raw_token.to_string(),
+            JvmExternalFileHashState::Missing,
+        ));
+        return;
+    }
+    for (midx, raw_entry) in pm_entries.iter().enumerate() {
+        let resolved = resolve_jvm_token_path(raw_entry, base_dir);
+        inspect_file_or_dir_into_audit(
+            &resolved,
+            &format!("{label_prefix}:{module}:{midx}"),
+            !allow_missing_without_uncacheable,
+            audit,
+        );
+    }
+}
+
 fn inspect_jvm_tokens_recursive(
     tokens: &[String],
     scope_prefix: &str,
@@ -2220,9 +2280,13 @@ fn inspect_jvm_tokens_recursive(
                 &mut audit.uncacheable,
                 allow_missing_without_uncacheable,
             );
+            let is_hashed = matches!(state, JvmExternalFileHashState::Hashed(_));
             audit
                 .records
                 .push((format!("{scope_prefix}:{idx}:javaagent"), path_str, state));
+            if is_hashed {
+                audit.javaagent_jars.push(resolved);
+            }
             idx += 1;
         } else if arg.starts_with("-agentpath:") {
             let Some(lib_path) = agentpath_lib_path(arg) else {
@@ -2329,6 +2393,38 @@ fn inspect_jvm_tokens_recursive(
                 ));
                 idx += 1;
             }
+        } else if let Some(rest) = arg.strip_prefix("--patch-module=") {
+            inspect_patch_module_spec_into_audit(
+                rest,
+                arg,
+                &format!("{scope_prefix}:{idx}:patch_module"),
+                base_dir,
+                allow_missing_without_uncacheable,
+                audit,
+            );
+            idx += 1;
+        } else if arg == "--patch-module" {
+            if let Some(raw_val) = tokens.get(idx + 1) {
+                inspect_patch_module_spec_into_audit(
+                    raw_val,
+                    raw_val,
+                    &format!("{scope_prefix}:{idx}:patch_module"),
+                    base_dir,
+                    allow_missing_without_uncacheable,
+                    audit,
+                );
+                idx += 2;
+            } else {
+                if !allow_missing_without_uncacheable {
+                    audit.uncacheable = true;
+                }
+                audit.records.push((
+                    format!("{scope_prefix}:{idx}:patch_module:missing_value"),
+                    arg.clone(),
+                    JvmExternalFileHashState::Missing,
+                ));
+                idx += 1;
+            }
         } else if arg.starts_with("-Drewind.classSummaryFile=") {
             audit.saw_class_summary_arg = true;
             let Some(summary_path) = crate::runner::class_summary_file_path(arg) else {
@@ -2364,11 +2460,79 @@ fn inspect_jvm_tokens_recursive(
     }
 }
 
-pub(crate) fn inspect_jvm_tokens_external_inputs(
+fn expand_jar_manifest_classpath_into_audit(
+    mut jar_queue: VecDeque<PathBuf>,
+    label_prefix: &str,
+    audit: &mut JvmTokensExternalAudit,
+) {
+    let mut visited_manifest_jars: HashSet<PathBuf> = HashSet::new();
+    let mut seen_manifest_targets: HashSet<PathBuf> = HashSet::new();
+    let mut manifest_dep_seq = 0usize;
+    while let Some(jar_path) = jar_queue.pop_front() {
+        let jar_key = fs::canonicalize(&jar_path)
+            .unwrap_or_else(|_| lexical_normalize_path(jar_path.clone()));
+        if !visited_manifest_jars.insert(jar_key) {
+            continue;
+        }
+        if visited_manifest_jars.len() > 4096 {
+            audit.uncacheable = true;
+            break;
+        }
+        let manifest_bytes = match read_jar_manifest_bytes(&jar_path) {
+            Ok(JarManifestRead::Found(bytes)) => bytes,
+            Ok(JarManifestRead::Absent) => continue,
+            Ok(JarManifestRead::CorruptOrUnsupported) | Err(_) => {
+                audit.uncacheable = true;
+                continue;
+            }
+        };
+        let cp_tokens = parse_manifest_class_path_entries(&manifest_bytes);
+        for token in cp_tokens {
+            let seq = manifest_dep_seq;
+            manifest_dep_seq += 1;
+            match resolve_manifest_classpath_entry(&jar_path, &token) {
+                ManifestClasspathTarget::UncacheableRemoteOrInvalid => {
+                    audit.uncacheable = true;
+                    audit.records.push((
+                        format!("{label_prefix}:{seq}:invalid"),
+                        token,
+                        JvmExternalFileHashState::Unreadable,
+                    ));
+                }
+                ManifestClasspathTarget::Local(dep_path) => {
+                    let target_key =
+                        fs::canonicalize(&dep_path).unwrap_or_else(|_| dep_path.clone());
+                    if !seen_manifest_targets.insert(target_key) {
+                        continue;
+                    }
+                    let before = audit.records.len();
+                    inspect_file_or_dir_into_audit(
+                        &dep_path,
+                        &format!("{label_prefix}:{seq}"),
+                        false,
+                        audit,
+                    );
+                    let is_existing_file = audit.records[before..]
+                        .iter()
+                        .any(|(tag, _, state)| {
+                            tag.ends_with(":file")
+                                && !matches!(state, JvmExternalFileHashState::Missing)
+                        });
+                    if is_existing_file {
+                        jar_queue.push_back(dep_path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn inspect_jvm_tokens_external_inputs_inner(
     tokens: &[String],
     base_dir: Option<&Path>,
     ignore_rewind_cp_argfile: bool,
     allow_missing_without_uncacheable: bool,
+    expand_javaagent_manifests: bool,
 ) -> JvmTokensExternalAudit {
     let mut active = Vec::new();
     let mut expanded = HashSet::new();
@@ -2383,7 +2547,26 @@ pub(crate) fn inspect_jvm_tokens_external_inputs(
         &mut expanded,
         &mut audit,
     );
+    if expand_javaagent_manifests && !audit.javaagent_jars.is_empty() {
+        let queue: VecDeque<PathBuf> = audit.javaagent_jars.iter().cloned().collect();
+        expand_jar_manifest_classpath_into_audit(queue, "agent_manifest", &mut audit);
+    }
     audit
+}
+
+pub(crate) fn inspect_jvm_tokens_external_inputs(
+    tokens: &[String],
+    base_dir: Option<&Path>,
+    ignore_rewind_cp_argfile: bool,
+    allow_missing_without_uncacheable: bool,
+) -> JvmTokensExternalAudit {
+    inspect_jvm_tokens_external_inputs_inner(
+        tokens,
+        base_dir,
+        ignore_rewind_cp_argfile,
+        allow_missing_without_uncacheable,
+        true,
+    )
 }
 
 pub(crate) fn feed_jvm_audit_into_hasher(hasher: &mut Sha256, audit: &JvmTokensExternalAudit) {
@@ -2712,74 +2895,25 @@ pub fn hash_jvm_inputs_with_config_in(
         .collect();
     let hashed_items = hashed_items?;
 
-    // Recursively expand JAR `META-INF/MANIFEST.MF` `Class-Path` dependencies with cycle detection.
-    let mut visited_manifest_jars: HashSet<PathBuf> = HashSet::new();
-    let mut seen_manifest_targets: HashSet<PathBuf> = HashSet::new();
-    let mut manifest_audit = JvmTokensExternalAudit::default();
-    let mut manifest_dep_seq = 0usize;
-    while let Some(jar_path) = classpath_jar_queue.pop_front() {
-        let jar_key = fs::canonicalize(&jar_path)
-            .unwrap_or_else(|_| lexical_normalize_path(jar_path.clone()));
-        if !visited_manifest_jars.insert(jar_key) {
-            continue;
-        }
-        if visited_manifest_jars.len() > 4096 {
-            uncacheable = true;
-            break;
-        }
-        let manifest_bytes = match read_jar_manifest_bytes(&jar_path) {
-            Ok(JarManifestRead::Found(bytes)) => bytes,
-            Ok(JarManifestRead::Absent) => continue,
-            Ok(JarManifestRead::CorruptOrUnsupported) | Err(_) => {
-                uncacheable = true;
-                continue;
-            }
-        };
-        let cp_tokens = parse_manifest_class_path_entries(&manifest_bytes);
-        for token in cp_tokens {
-            let seq = manifest_dep_seq;
-            manifest_dep_seq += 1;
-            match resolve_manifest_classpath_entry(&jar_path, &token) {
-                ManifestClasspathTarget::UncacheableRemoteOrInvalid => {
-                    uncacheable = true;
-                    manifest_audit.records.push((
-                        format!("cp_manifest:{seq}:invalid"),
-                        token,
-                        JvmExternalFileHashState::Unreadable,
-                    ));
-                }
-                ManifestClasspathTarget::Local(dep_path) => {
-                    let target_key =
-                        fs::canonicalize(&dep_path).unwrap_or_else(|_| dep_path.clone());
-                    if !seen_manifest_targets.insert(target_key) {
-                        continue;
-                    }
-                    let before = manifest_audit.records.len();
-                    inspect_file_or_dir_into_audit(
-                        &dep_path,
-                        &format!("cp_manifest:{seq}"),
-                        false,
-                        &mut manifest_audit,
-                    );
-                    let is_existing_file = manifest_audit.records[before..]
-                        .iter()
-                        .any(|(tag, _, state)| {
-                            tag.ends_with(":file")
-                                && !matches!(state, JvmExternalFileHashState::Missing)
-                        });
-                    if is_existing_file {
-                        classpath_jar_queue.push_back(dep_path);
-                    }
-                }
-            }
-        }
-    }
-    uncacheable |= manifest_audit.uncacheable;
-    symlink_entries.extend(manifest_audit.symlink_entries.iter().cloned());
-
-    let jvm_audit = inspect_jvm_tokens_external_inputs(jvm_args, work_dir, true, false);
+    let jvm_audit =
+        inspect_jvm_tokens_external_inputs_inner(jvm_args, work_dir, true, false, false);
     uncacheable |= jvm_audit.uncacheable;
     symlink_entries.extend(jvm_audit.symlink_entries.iter().cloned());
+
+    // Recursively expand JAR `META-INF/MANIFEST.MF` `Class-Path` dependencies across classpath,
+    // primary agent JAR, and any `-javaagent:` JARs (including inside `@argfile`s).
+    classpath_jar_queue.push_back(agent_jar.to_path_buf());
+    for agent_dep in &jvm_audit.javaagent_jars {
+        classpath_jar_queue.push_back(agent_dep.clone());
+    }
+    let mut manifest_audit = JvmTokensExternalAudit::default();
+    expand_jar_manifest_classpath_into_audit(
+        classpath_jar_queue,
+        "cp_manifest",
+        &mut manifest_audit,
+    );
+    uncacheable |= manifest_audit.uncacheable;
+    symlink_entries.extend(manifest_audit.symlink_entries.iter().cloned());
 
     symlink_entries.sort();
     symlink_entries.dedup();
@@ -3350,93 +3484,115 @@ pub fn hash_python_venv_site_packages_digest(
     project_root: Option<&Path>,
     excluded_roots: &[PathBuf],
 ) -> PythonVenvSitePackagesDigest {
-    let Some(venv) = venv_dir else {
-        return PythonVenvSitePackagesDigest::default();
-    };
-    match fs::symlink_metadata(venv) {
-        Ok(lmeta) if lmeta.file_type().is_symlink() => {
-            if !fs::metadata(venv).is_ok_and(|m| m.is_dir()) {
+    hash_python_site_packages_digest(venv_dir, &[], project_root, excluded_roots)
+}
+
+/// Fast, deterministic digest of installed `site-packages` (venv and/or user-site) distributions,
+/// `.pth`/`.egg-link` files, `*.dist-info/{METADATA,RECORD,direct_url.json}`, and external
+/// editable install targets for invalidating Python worker pass-cache fingerprints.
+pub fn hash_python_site_packages_digest(
+    venv_dir: Option<&Path>,
+    extra_site_dirs: &[PathBuf],
+    project_root: Option<&Path>,
+    excluded_roots: &[PathBuf],
+) -> PythonVenvSitePackagesDigest {
+    let mut out = VenvWalkOutput::default();
+    let mut sp_candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(venv) = venv_dir {
+        let mut venv_exists = true;
+        match fs::symlink_metadata(venv) {
+            Ok(lmeta) if lmeta.file_type().is_symlink() => {
+                if !fs::metadata(venv).is_ok_and(|m| m.is_dir()) {
+                    return PythonVenvSitePackagesDigest {
+                        digest: "venv:broken".to_string(),
+                        uncacheable: true,
+                    };
+                }
+            }
+            Ok(lmeta) if lmeta.is_dir() => {}
+            Ok(_) => {
                 return PythonVenvSitePackagesDigest {
-                    digest: "venv:broken".to_string(),
+                    digest: "venv:nondir".to_string(),
+                    uncacheable: true,
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if extra_site_dirs.is_empty() {
+                    return PythonVenvSitePackagesDigest::default();
+                }
+                venv_exists = false;
+            }
+            Err(_) => {
+                return PythonVenvSitePackagesDigest {
+                    digest: "venv:unreadable".to_string(),
                     uncacheable: true,
                 };
             }
         }
-        Ok(lmeta) if lmeta.is_dir() => {}
-        Ok(_) => {
-            return PythonVenvSitePackagesDigest {
-                digest: "venv:nondir".to_string(),
-                uncacheable: true,
-            };
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return PythonVenvSitePackagesDigest::default();
-        }
-        Err(_) => {
-            return PythonVenvSitePackagesDigest {
-                digest: "venv:unreadable".to_string(),
-                uncacheable: true,
-            };
-        }
-    }
 
-    let mut out = VenvWalkOutput::default();
-    let cfg_path = venv.join("pyvenv.cfg");
-    match fs::symlink_metadata(&cfg_path) {
-        Ok(lmeta) if lmeta.file_type().is_symlink() => {
-            let target_str = fs::read_link(&cfg_path)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
-            if fs::metadata(&cfg_path).is_ok_and(|m| m.is_file()) {
-                out.symlink_entries
-                    .push(("pyvenv.cfg".to_string(), format!("file:{target_str}")));
-                out.files.push(("pyvenv.cfg".to_string(), cfg_path));
-            } else {
-                out.symlink_entries
-                    .push(("pyvenv.cfg".to_string(), format!("unresolved:{target_str}")));
-                out.uncacheable = true;
-            }
-        }
-        Ok(lmeta) if lmeta.is_file() => {
-            out.files.push(("pyvenv.cfg".to_string(), cfg_path));
-        }
-        Ok(_) => out.uncacheable = true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => out.uncacheable = true,
-    }
-
-    let mut sp_candidates: Vec<PathBuf> = Vec::new();
-    for sp_name in ["site-packages", "dist-packages"] {
-        sp_candidates.push(venv.join(sp_name));
-    }
-    for lib_name in ["lib", "lib64", "Lib"] {
-        let lib_dir = venv.join(lib_name);
-        for sp_name in ["site-packages", "dist-packages"] {
-            sp_candidates.push(lib_dir.join(sp_name));
-        }
-        match fs::symlink_metadata(&lib_dir) {
-            Ok(_) => match fs::read_dir(&lib_dir) {
-                Ok(rd) => {
-                    for entry in rd {
-                        let Ok(entry) = entry else {
-                            out.uncacheable = true;
-                            continue;
-                        };
-                        let fname = entry.file_name();
-                        let fname_str = fname.to_string_lossy();
-                        if fname_str.starts_with("python") || fname_str.starts_with("pypy") {
-                            for sp_name in ["site-packages", "dist-packages"] {
-                                sp_candidates.push(entry.path().join(sp_name));
-                            }
-                        }
+        if venv_exists {
+            let cfg_path = venv.join("pyvenv.cfg");
+            match fs::symlink_metadata(&cfg_path) {
+                Ok(lmeta) if lmeta.file_type().is_symlink() => {
+                    let target_str = fs::read_link(&cfg_path)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+                    if fs::metadata(&cfg_path).is_ok_and(|m| m.is_file()) {
+                        out.symlink_entries
+                            .push(("pyvenv.cfg".to_string(), format!("file:{target_str}")));
+                        out.files.push(("pyvenv.cfg".to_string(), cfg_path));
+                    } else {
+                        out.symlink_entries
+                            .push(("pyvenv.cfg".to_string(), format!("unresolved:{target_str}")));
+                        out.uncacheable = true;
                     }
                 }
+                Ok(lmeta) if lmeta.is_file() => {
+                    out.files.push(("pyvenv.cfg".to_string(), cfg_path));
+                }
+                Ok(_) => out.uncacheable = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => out.uncacheable = true,
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => out.uncacheable = true,
+            }
+
+            for sp_name in ["site-packages", "dist-packages"] {
+                sp_candidates.push(venv.join(sp_name));
+            }
+            for lib_name in ["lib", "lib64", "Lib"] {
+                let lib_dir = venv.join(lib_name);
+                for sp_name in ["site-packages", "dist-packages"] {
+                    sp_candidates.push(lib_dir.join(sp_name));
+                }
+                match fs::symlink_metadata(&lib_dir) {
+                    Ok(_) => match fs::read_dir(&lib_dir) {
+                        Ok(rd) => {
+                            for entry in rd {
+                                let Ok(entry) = entry else {
+                                    out.uncacheable = true;
+                                    continue;
+                                };
+                                let fname = entry.file_name();
+                                let fname_str = fname.to_string_lossy();
+                                if fname_str.starts_with("python") || fname_str.starts_with("pypy") {
+                                    for sp_name in ["site-packages", "dist-packages"] {
+                                        sp_candidates.push(entry.path().join(sp_name));
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => out.uncacheable = true,
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => out.uncacheable = true,
+                }
+            }
         }
+    } else if extra_site_dirs.is_empty() {
+        return PythonVenvSitePackagesDigest::default();
     }
+
+    sp_candidates.extend(extra_site_dirs.iter().cloned());
 
     let mut seen_sp: HashSet<PathBuf> = HashSet::new();
     let mut sp_roots: Vec<PathBuf> = Vec::new();
@@ -6263,5 +6419,443 @@ mod tests {
         .unwrap();
         let d_exec_tab = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
         assert!(d_exec_tab.uncacheable);
+    }
+
+    #[test]
+    fn w_rust_01_hash_jvm_inputs_tracks_patch_module_inline_two_token_and_argfile() {
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        let agent = dir.path().join("rewind-agent.jar");
+        let classes = work_dir.join("classes");
+        let patch_dir = work_dir.join("patches/dir");
+        let patch_jar1 = work_dir.join("patches/base.jar");
+        let patch_jar2 = work_dir.join("patches/sql.jar");
+        let patch_jar3 = work_dir.join("patches/xml.jar");
+        for p in [&classes, &patch_dir] {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(&agent, b"PK\x03\x04agent").unwrap();
+        fs::write(classes.join("Main.class"), b"main").unwrap();
+        let patch_dir_cls = patch_dir.join("java/lang/Helper.class");
+        fs::create_dir_all(patch_dir_cls.parent().unwrap()).unwrap();
+        fs::write(&patch_dir_cls, b"helper-v1").unwrap();
+        fs::write(&patch_jar1, b"PK\x03\x04base-v1").unwrap();
+        fs::write(&patch_jar2, b"PK\x03\x04sql-v1").unwrap();
+        fs::write(&patch_jar3, b"PK\x03\x04xml-v1").unwrap();
+
+        let argfile = work_dir.join("patch.args");
+        fs::write(&argfile, "--patch-module java.xml=patches/xml.jar\n").unwrap();
+
+        let base_pair = std::env::join_paths(["patches/base.jar", "patches/dir"])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let jvm_args = vec![
+            format!("--patch-module=java.base={base_pair}"),
+            "--patch-module".to_string(),
+            "java.sql=patches/sql.jar".to_string(),
+            "@patch.args".to_string(),
+        ];
+
+        let hash_now = |args: &[String]| {
+            hash_jvm_inputs_with_config_in(
+                &agent,
+                std::slice::from_ref(&classes),
+                "21.0.5",
+                "MainTest#t",
+                1000,
+                30_000,
+                args,
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+                Some(&work_dir),
+            )
+            .unwrap()
+        };
+
+        let h1 = hash_now(&jvm_args);
+        assert!(!is_uncacheable_inputs_hash(&h1));
+
+        fs::write(&patch_jar1, b"PK\x03\x04base-v2").unwrap();
+        let h2 = hash_now(&jvm_args);
+        assert_ne!(h1, h2);
+
+        fs::write(&patch_dir_cls, b"helper-v2").unwrap();
+        let h3 = hash_now(&jvm_args);
+        assert_ne!(h2, h3);
+
+        fs::write(&patch_jar2, b"PK\x03\x04sql-v2").unwrap();
+        let h4 = hash_now(&jvm_args);
+        assert_ne!(h3, h4);
+
+        fs::write(&patch_jar3, b"PK\x03\x04xml-v2").unwrap();
+        let h5 = hash_now(&jvm_args);
+        assert_ne!(h4, h5);
+
+        // Missing or malformed --patch-module target marks uncacheable.
+        fs::remove_file(&patch_jar2).unwrap();
+        let missing_args = vec![
+            "--patch-module".to_string(),
+            "java.sql=patches/sql.jar".to_string(),
+        ];
+        assert!(is_uncacheable_inputs_hash(&hash_now(&missing_args)));
+        assert!(is_uncacheable_inputs_hash(&hash_now(&[
+            "--patch-module=invalid_no_equals".to_string()
+        ])));
+        assert!(is_uncacheable_inputs_hash(&hash_now(&[
+            "--patch-module=java.base=".to_string()
+        ])));
+    }
+
+    #[test]
+    fn w_rust_02_hash_jvm_inputs_expands_javaagent_manifest_class_path_and_cycles() {
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        let agents_dir = work_dir.join("agents");
+        let libs_dir = agents_dir.join("libs");
+        let res_dir = agents_dir.join("res");
+        let classes = work_dir.join("classes");
+        for d in [&libs_dir, &res_dir, &classes] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(classes.join("Main.class"), b"main").unwrap();
+
+        let primary_agent = dir.path().join("rewind-agent.jar");
+        let primary_dep = dir.path().join("primary-dep.jar");
+        let top_agent = agents_dir.join("top-agent.jar");
+        let top_dep = libs_dir.join("top-dep.jar");
+        let top_trans = libs_dir.join("top-trans.jar");
+        let arg_agent = agents_dir.join("arg-agent.jar");
+        let arg_dep = libs_dir.join("arg-dep.jar");
+        let res_cfg = res_dir.join("agent.properties");
+        fs::write(&res_cfg, b"flag=1\n").unwrap();
+
+        fs::write(
+            &primary_dep,
+            build_test_jar(&[("P.class", b"p-v1", false)]),
+        )
+        .unwrap();
+        fs::write(
+            &primary_agent,
+            build_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: primary-dep.jar\r\n",
+                false,
+            )]),
+        )
+        .unwrap();
+        // Cycle: top-trans.jar -> ../top-agent.jar
+        fs::write(
+            &top_trans,
+            build_test_jar(&[
+                (
+                    "META-INF/MANIFEST.MF",
+                    b"Manifest-Version: 1.0\r\nClass-Path: ../top-agent.jar\r\n",
+                    false,
+                ),
+                ("T.class", b"t-v1", false),
+            ]),
+        )
+        .unwrap();
+        fs::write(
+            &top_dep,
+            build_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: top-trans.jar\r\n",
+                true,
+            )]),
+        )
+        .unwrap();
+        fs::write(
+            &top_agent,
+            build_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: libs/top-dep.jar res/\r\n",
+                true,
+            )]),
+        )
+        .unwrap();
+        fs::write(&arg_dep, build_test_jar(&[("A.class", b"a-v1", false)])).unwrap();
+        fs::write(
+            &arg_agent,
+            build_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: libs/arg-dep.jar\r\n",
+                false,
+            )]),
+        )
+        .unwrap();
+
+        let argfile = work_dir.join("agents.args");
+        fs::write(&argfile, "-javaagent:agents/arg-agent.jar=mode=1\n").unwrap();
+
+        let jvm_args = vec![
+            "-javaagent:agents/top-agent.jar=fast=true".to_string(),
+            "@agents.args".to_string(),
+        ];
+
+        let hash_now = || {
+            hash_jvm_inputs_with_config_in(
+                &primary_agent,
+                std::slice::from_ref(&classes),
+                "21.0.5",
+                "MainTest#t",
+                1000,
+                30_000,
+                &jvm_args,
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+                Some(&work_dir),
+            )
+            .unwrap()
+        };
+
+        let h1 = hash_now();
+        assert!(!is_uncacheable_inputs_hash(&h1));
+
+        // Transitive Class-Path JAR of top-level -javaagent invalidates inputs_hash.
+        fs::write(
+            &top_trans,
+            build_test_jar(&[
+                (
+                    "META-INF/MANIFEST.MF",
+                    b"Manifest-Version: 1.0\r\nClass-Path: ../top-agent.jar\r\n",
+                    false,
+                ),
+                ("T.class", b"t-v2", false),
+            ]),
+        )
+        .unwrap();
+        let h2 = hash_now();
+        assert_ne!(h1, h2);
+
+        // Directory Class-Path entry of top-level -javaagent invalidates inputs_hash.
+        fs::write(&res_cfg, b"flag=2\n").unwrap();
+        let h3 = hash_now();
+        assert_ne!(h2, h3);
+
+        // Class-Path JAR of @argfile -javaagent invalidates inputs_hash.
+        fs::write(&arg_dep, build_test_jar(&[("A.class", b"a-v2", false)])).unwrap();
+        let h4 = hash_now();
+        assert_ne!(h3, h4);
+
+        // Class-Path JAR of primary agent_jar invalidates inputs_hash.
+        fs::write(
+            &primary_dep,
+            build_test_jar(&[("P.class", b"p-v2", false)]),
+        )
+        .unwrap();
+        let h5 = hash_now();
+        assert_ne!(h4, h5);
+
+        // Unreadable agent Class-Path target marks uncacheable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&arg_dep, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&arg_dep).is_err() {
+                assert!(is_uncacheable_inputs_hash(&hash_now()));
+            }
+            let _ = fs::set_permissions(&arg_dep, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    #[test]
+    fn w_rust_03_hash_python_site_packages_digest_tracks_extra_user_site_and_unreadable() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let venv = proj.join(".venv");
+        let venv_sp = venv.join("lib/python3.12/site-packages");
+        let user_sp = dir.path().join("userbase/lib/python3.12/site-packages");
+        let user_pkg = user_sp.join("userpkg");
+        let ext_ed = dir.path().join("ext_editable");
+        for d in [&proj, &venv_sp, &user_pkg, &ext_ed] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            venv.join("pyvenv.cfg"),
+            "home = /usr/bin\ninclude-system-site-packages = true\n",
+        )
+        .unwrap();
+        fs::write(venv_sp.join("venv_mod.py"), "V = 1\n").unwrap();
+        fs::write(user_pkg.join("__init__.py"), "U = 1\n").unwrap();
+        fs::write(ext_ed.join("ed_mod.py"), "E = 1\n").unwrap();
+        fs::write(
+            user_sp.join("ed.pth"),
+            format!("{}\n", ext_ed.display()),
+        )
+        .unwrap();
+
+        // Without venv: user-site still produces deterministic digest and tracks edits & editable .pth.
+        let d1 = hash_python_site_packages_digest(
+            None,
+            std::slice::from_ref(&user_sp),
+            Some(&proj),
+            &[],
+        );
+        assert!(!d1.uncacheable);
+        assert!(!d1.digest.is_empty());
+
+        fs::write(user_pkg.join("__init__.py"), "U = 2\n").unwrap();
+        let d2 = hash_python_site_packages_digest(
+            None,
+            std::slice::from_ref(&user_sp),
+            Some(&proj),
+            &[],
+        );
+        assert_ne!(d1, d2);
+
+        fs::write(ext_ed.join("ed_mod.py"), "E = 2\n").unwrap();
+        let d3 = hash_python_site_packages_digest(
+            None,
+            std::slice::from_ref(&user_sp),
+            Some(&proj),
+            &[],
+        );
+        assert_ne!(d2, d3);
+
+        // With venv + user-site combined: mutating either invalidates.
+        let dv1 = hash_python_site_packages_digest(
+            Some(&venv),
+            std::slice::from_ref(&user_sp),
+            Some(&proj),
+            &[],
+        );
+        assert!(!dv1.uncacheable);
+        fs::write(venv_sp.join("venv_mod.py"), "V = 2\n").unwrap();
+        let dv2 = hash_python_site_packages_digest(
+            Some(&venv),
+            std::slice::from_ref(&user_sp),
+            Some(&proj),
+            &[],
+        );
+        assert_ne!(dv1, dv2);
+
+        // Non-directory / unreadable user-site marks uncacheable.
+        let bad_file_sp = dir.path().join("not_a_dir");
+        fs::write(&bad_file_sp, "x").unwrap();
+        let d_nondir = hash_python_site_packages_digest(None, &[bad_file_sp], Some(&proj), &[]);
+        assert!(d_nondir.uncacheable);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&user_sp, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read_dir(&user_sp).is_err() {
+                let d_locked = hash_python_site_packages_digest(
+                    None,
+                    std::slice::from_ref(&user_sp),
+                    Some(&proj),
+                    &[],
+                );
+                assert!(d_locked.uncacheable);
+            }
+            let _ = fs::set_permissions(&user_sp, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[test]
+    fn w_rust_04_hash_python_inputs_tracks_external_workspace_data_and_respects_caps() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let proj = ws.join("packages/app");
+        let shared = ws.join("packages/shared");
+        for d in [
+            proj.join("tests"),
+            shared.join("pkg/data"),
+            shared.join(".venv/lib"),
+            shared.join(".git/objects"),
+            shared.join("pkg/__pycache__"),
+            shared.join(".pytest_cache/v"),
+            shared.join("node_modules/x"),
+            shared.join("target/debug"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(proj.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        fs::write(proj.join("tests/test_app.py"), "def test_a(): pass\n").unwrap();
+        fs::write(shared.join("Cargo.toml"), "[package]\nname = \"s\"\n").unwrap();
+        fs::write(
+            shared.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(shared.join("pkg/__init__.py"), "V = 1\n").unwrap();
+        fs::write(shared.join("pkg/data/schema.json"), "{\"v\":1}\n").unwrap();
+        fs::write(shared.join("pkg/data/cfg.yaml"), "mode: a\n").unwrap();
+        fs::write(shared.join(".venv/lib/ignored.json"), "v1").unwrap();
+        fs::write(shared.join(".git/objects/obj.json"), "g1").unwrap();
+        fs::write(shared.join("pkg/__pycache__/m.pyc"), b"p1").unwrap();
+        fs::write(shared.join(".pytest_cache/v/state.json"), "c1").unwrap();
+        fs::write(shared.join("node_modules/x/pkg.json"), "n1").unwrap();
+        fs::write(shared.join("target/debug/out.json"), "r1").unwrap();
+
+        let extra_roots = vec![shared.clone()];
+        let hash_now = || {
+            hash_python_inputs_with_workspace(
+                &proj,
+                &extra_roots,
+                "3.12.0",
+                "tests/test_app.py",
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+            )
+            .unwrap()
+        };
+
+        let h1 = hash_now();
+        assert!(!is_uncacheable_inputs_hash(&h1));
+
+        // Excluded dirs and .DS_Store inside external workspace root remain ignored.
+        fs::write(shared.join(".venv/lib/ignored.json"), "v2").unwrap();
+        fs::write(shared.join(".git/objects/obj.json"), "g2").unwrap();
+        fs::write(shared.join("pkg/__pycache__/m.pyc"), b"p2").unwrap();
+        fs::write(shared.join(".pytest_cache/v/state.json"), "c2").unwrap();
+        fs::write(shared.join("node_modules/x/pkg.json"), "n2").unwrap();
+        fs::write(shared.join("target/debug/out.json"), "r2").unwrap();
+        fs::write(shared.join(".DS_Store"), b"junk").unwrap();
+        assert_eq!(h1, hash_now());
+
+        // Mutating package data inside external workspace root invalidates inputs_hash.
+        fs::write(shared.join("pkg/data/schema.json"), "{\"v\":2}\n").unwrap();
+        let h2 = hash_now();
+        assert_ne!(h1, h2);
+
+        fs::write(shared.join("pkg/data/cfg.yaml"), "mode: b\n").unwrap();
+        let h3 = hash_now();
+        assert_ne!(h2, h3);
+
+        // Count cap marks external workspace root uncacheable.
+        let h_count_cap = hash_python_inputs_with_workspace_and_data_cap(
+            &proj,
+            &extra_roots,
+            "3.12.0",
+            "tests/test_app.py",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+            1,
+            MAX_PYTHON_PROJECT_DATA_BYTES,
+        )
+        .unwrap();
+        assert!(is_uncacheable_inputs_hash(&h_count_cap));
+
+        // Sparse oversized data file exceeding size cap marks uncacheable without reading.
+        let huge = fs::File::create(shared.join("pkg/data/huge.bin")).unwrap();
+        huge.set_len(MAX_PYTHON_PROJECT_DATA_BYTES + 1).unwrap();
+        assert!(is_uncacheable_inputs_hash(&hash_now()));
     }
 }

@@ -95,7 +95,7 @@ internal object RewindNestedBuildSupport {
         task.withheldPropertyKeys.set(fwd.withheldKeys)
         if (task is Task) {
             val liveSp = resolveExecutionStartParameter(task)
-            if (liveSp != null && liveSp !== startParameter) {
+            if (liveSp !== null && liveSp !== startParameter) {
                 customConfiguredTasks.add(task)
             } else {
                 customConfiguredTasks.remove(task)
@@ -113,7 +113,7 @@ internal object RewindNestedBuildSupport {
     fun forwardedArgs(task: Task): List<String> {
         val nested = task as? RewindNestedBuildTask ?: return emptyList()
         val liveSp = if (task !in customConfiguredTasks) resolveExecutionStartParameter(task) else null
-        val fwd = if (liveSp != null) {
+        val fwd = if (liveSp !== null) {
             computeForwarding(
                 projectProperties = liveSp.projectProperties,
                 systemProperties = liveSp.systemPropertiesArgs,

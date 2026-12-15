@@ -2035,52 +2035,232 @@ struct RawZipEntryLayout {
     local_header_offset: usize,
 }
 
-/// Archive comment, bytes before the first entry, and per-entry raw header fields, in
-/// central-directory order. `None` when the layout cannot be read cheaply (e.g. ZIP64 offsets).
-fn raw_zip_layout(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<RawZipEntryLayout>)> {
+struct RawZipLayout {
+    comment: Vec<u8>,
+    prefix: Vec<u8>,
+    padding: Vec<(u8, Vec<u8>)>,
+    entries: Vec<((String, usize), RawZipEntryLayout)>,
+}
+
+fn data_descriptor_len(
+    data: &[u8],
+    payload_end: usize,
+    expected_crc: u32,
+    is_zip64: bool,
+) -> usize {
+    const DD_SIG: u32 = 0x0807_4b50;
+    let sizes_len = if is_zip64 { 16 } else { 8 };
+    if read_u32_le(data, payload_end).ok() == Some(DD_SIG) {
+        let with_sig = 4 + 4 + sizes_len;
+        if payload_end + with_sig <= data.len()
+            && read_u32_le(data, payload_end + 4).ok() == Some(expected_crc)
+        {
+            return with_sig;
+        }
+    }
+    let without_sig = 4 + sizes_len;
+    if payload_end + without_sig <= data.len()
+        && read_u32_le(data, payload_end).ok() == Some(expected_crc)
+    {
+        return without_sig;
+    }
+    0
+}
+
+/// Archive comment, bytes before the first entry, unreferenced gap/padding slices, and per-entry
+/// raw header fields, in central-directory order.
+fn raw_zip_layout(data: &[u8]) -> Option<RawZipLayout> {
     let eocd = find_eocd_offset(data).ok()?;
     let comment = data.get(eocd + 22..)?.to_vec();
-    let cd_size = read_u32_le(data, eocd + 12).ok()? as usize;
-    let cd_offset = read_u32_le(data, eocd + 16).ok()?;
-    if cd_offset == u32::MAX {
-        return None;
+    let mut cd_size = u64::from(read_u32_le(data, eocd + 12).ok()?);
+    let mut cd_offset = u64::from(read_u32_le(data, eocd + 16).ok()?);
+    let mut extra_container_spans: Vec<(usize, usize)> = Vec::new();
+
+    if eocd >= 20 && read_u32_le(data, eocd - 20).ok()? == ZIP64_EOCD_LOCATOR_SIG {
+        let z64_off = usize::try_from(read_u64_le(data, eocd - 12).ok()?).ok()?;
+        if z64_off.checked_add(56).is_some_and(|end| end <= data.len())
+            && read_u32_le(data, z64_off).ok()? == ZIP64_EOCD_SIG
+        {
+            let record_body_len = usize::try_from(read_u64_le(data, z64_off + 4).ok()?).ok()?;
+            let z64_end = z64_off.checked_add(12)?.checked_add(record_body_len)?.min(eocd);
+            if cd_size == u64::from(u32::MAX) {
+                cd_size = read_u64_le(data, z64_off + 40).ok()?;
+            }
+            if cd_offset == u64::from(u32::MAX) {
+                cd_offset = read_u64_le(data, z64_off + 48).ok()?;
+            }
+            extra_container_spans.push((z64_off, z64_end));
+            extra_container_spans.push((eocd - 20, eocd));
+        }
     }
-    let cd_start = cd_offset as usize;
-    let cd_end = cd_start.checked_add(cd_size)?.min(data.len());
+
+    let cd_start = usize::try_from(cd_offset).ok()?;
+    let cd_len = usize::try_from(cd_size).ok()?;
+    let cd_end = cd_start.checked_add(cd_len)?.min(data.len());
     let mut entries = Vec::new();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut entry_spans: Vec<(usize, usize)> = Vec::new();
     let mut pos = cd_start;
     while pos + 46 <= cd_end && read_u32_le(data, pos).ok()? == CD_SIG {
+        let cd_flags = read_u16_le(data, pos + 8).ok()?;
+        let crc32 = read_u32_le(data, pos + 16).ok()?;
+        let mut compressed_size = u64::from(read_u32_le(data, pos + 20).ok()?);
+        let mut uncompressed_size = u64::from(read_u32_le(data, pos + 24).ok()?);
         let name_len = read_u16_le(data, pos + 28).ok()? as usize;
         let extra_len = read_u16_le(data, pos + 30).ok()? as usize;
         let comment_len = read_u16_le(data, pos + 32).ok()? as usize;
-        let extra_start = pos + 46 + name_len;
-        let comment_start = extra_start + extra_len;
-        let next = comment_start + comment_len;
-        let lfh = read_u32_le(data, pos + 42).ok()? as usize;
-        let lfh_name_len = read_u16_le(data, lfh + 26).ok()? as usize;
-        let lfh_extra_len = read_u16_le(data, lfh + 28).ok()? as usize;
-        let lfh_extra_start = lfh + 30 + lfh_name_len;
-        entries.push(RawZipEntryLayout {
-            cd_version_made_by: read_u16_le(data, pos + 4).ok()?,
-            cd_version_needed: read_u16_le(data, pos + 6).ok()?,
-            cd_flags: read_u16_le(data, pos + 8).ok()?,
-            internal_attr: read_u16_le(data, pos + 36).ok()?,
-            cd_extra: data.get(extra_start..comment_start)?.to_vec(),
-            entry_comment: data.get(comment_start..next)?.to_vec(),
-            local_version_needed: read_u16_le(data, lfh + 4).ok()?,
-            local_flags: read_u16_le(data, lfh + 6).ok()?,
-            local_extra: data.get(lfh_extra_start..lfh_extra_start + lfh_extra_len)?.to_vec(),
-            local_header_offset: lfh,
-        });
+        let mut local_header_offset = u64::from(read_u32_le(data, pos + 42).ok()?);
+        let name_start = pos + 46;
+        let extra_start = name_start.checked_add(name_len)?;
+        let comment_start = extra_start.checked_add(extra_len)?;
+        let next = comment_start.checked_add(comment_len)?;
+        if next > cd_end {
+            return None;
+        }
+        let name = String::from_utf8_lossy(data.get(name_start..extra_start)?).into_owned();
+        let cd_extra = data.get(extra_start..comment_start)?.to_vec();
+        let raw_comp_is_max = compressed_size == u64::from(u32::MAX);
+        let raw_uncomp_is_max = uncompressed_size == u64::from(u32::MAX);
+        apply_zip64_extra(
+            &cd_extra,
+            &mut uncompressed_size,
+            &mut compressed_size,
+            &mut local_header_offset,
+        );
+        let lfh = usize::try_from(local_header_offset).ok()?;
+        let lfh_name_len = read_u16_le(data, lfh.checked_add(26)?).ok()? as usize;
+        let lfh_extra_len = read_u16_le(data, lfh.checked_add(28)?).ok()? as usize;
+        let lfh_extra_start = lfh.checked_add(30)?.checked_add(lfh_name_len)?;
+        let lfh_extra_end = lfh_extra_start.checked_add(lfh_extra_len)?;
+        let local_flags = read_u16_le(data, lfh.checked_add(6)?).ok()?;
+        let comp_len_usize = usize::try_from(compressed_size).ok()?;
+        let payload_end = lfh_extra_end.checked_add(comp_len_usize)?;
+        let dd_len = if ((cd_flags | local_flags) & 0x0008) != 0 {
+            data_descriptor_len(
+                data,
+                payload_end,
+                crc32,
+                raw_comp_is_max || raw_uncomp_is_max,
+            )
+        } else {
+            0
+        };
+        let entry_end = payload_end.checked_add(dd_len)?.min(eocd);
+        entry_spans.push((lfh, entry_end));
+
+        let occ = seen.entry(name.clone()).or_insert(0);
+        let key = (name, *occ);
+        *occ += 1;
+
+        entries.push((
+            key,
+            RawZipEntryLayout {
+                cd_version_made_by: read_u16_le(data, pos + 4).ok()?,
+                cd_version_needed: read_u16_le(data, pos + 6).ok()?,
+                cd_flags,
+                internal_attr: read_u16_le(data, pos + 36).ok()?,
+                cd_extra,
+                entry_comment: data.get(comment_start..next)?.to_vec(),
+                local_version_needed: read_u16_le(data, lfh + 4).ok()?,
+                local_flags,
+                local_extra: data.get(lfh_extra_start..lfh_extra_end)?.to_vec(),
+                local_header_offset: lfh,
+            },
+        ));
         pos = next;
     }
-    let first_entry = entries
+
+    let first_entry = entry_spans
         .iter()
-        .map(|e| e.local_header_offset)
+        .map(|&(s, _)| s)
         .min()
-        .unwrap_or(cd_start);
+        .unwrap_or(cd_start)
+        .min(cd_start);
     let prefix = data.get(..first_entry)?.to_vec();
-    Some((comment, prefix, entries))
+
+    let mut covered = entry_spans;
+    covered.push((cd_start.min(eocd), cd_end.min(eocd)));
+    covered.extend(extra_container_spans);
+    covered.sort_unstable();
+
+    let mut padding = Vec::new();
+    let mut cursor = first_entry;
+    for (start, end) in covered {
+        let s = start.max(first_entry).min(eocd);
+        let e = end.max(s).min(eocd);
+        if s > cursor {
+            let region_tag = if cursor < cd_start { 0 } else { 1 };
+            padding.push((region_tag, data.get(cursor..s)?.to_vec()));
+        }
+        cursor = cursor.max(e);
+    }
+    if cursor < eocd {
+        let region_tag = if cursor < cd_start { 0 } else { 1 };
+        padding.push((region_tag, data.get(cursor..eocd)?.to_vec()));
+    }
+
+    Some(RawZipLayout {
+        comment,
+        prefix,
+        padding,
+        entries,
+    })
+}
+
+fn push_matched_raw_entry_diff(
+    out: &mut Vec<(String, String, ContainerCause)>,
+    name: &str,
+    ra: &RawZipEntryLayout,
+    rb: &RawZipEntryLayout,
+    strip_local_extra_timestamps: bool,
+) {
+    let mut reasons = Vec::new();
+    if ra.cd_version_made_by != rb.cd_version_made_by {
+        reasons.push(format!(
+            "version_made_by={:#06x}->{:#06x}",
+            ra.cd_version_made_by, rb.cd_version_made_by
+        ));
+    }
+    if ra.cd_version_needed != rb.cd_version_needed
+        || ra.local_version_needed != rb.local_version_needed
+    {
+        reasons.push("version_needed differs".to_string());
+    }
+    if ra.cd_flags != rb.cd_flags || ra.local_flags != rb.local_flags {
+        let dd = |f: u16| f & 0x0008 != 0;
+        reasons.push(format!(
+            "general-purpose flags {:#06x}->{:#06x} (data descriptor {}->{})",
+            ra.local_flags,
+            rb.local_flags,
+            dd(ra.local_flags),
+            dd(rb.local_flags)
+        ));
+    }
+    if ra.internal_attr != rb.internal_attr {
+        reasons.push("internal_attr differs".to_string());
+    }
+    if ra.entry_comment != rb.entry_comment {
+        reasons.push("entry comment differs".to_string());
+    }
+    let local_extra_differs = if strip_local_extra_timestamps {
+        strip_timestamp_extra_fields(&ra.local_extra) != strip_timestamp_extra_fields(&rb.local_extra)
+    } else {
+        ra.local_extra != rb.local_extra
+    };
+    if local_extra_differs {
+        reasons.push(format!(
+            "local-header extra field {}B->{}B",
+            ra.local_extra.len(),
+            rb.local_extra.len()
+        ));
+    }
+    if !reasons.is_empty() {
+        out.push((name.to_string(), reasons.join(", "), ContainerCause::Container));
+    }
+}
+
+fn total_padding_bytes(padding: &[(u8, Vec<u8>)]) -> usize {
+    padding.iter().map(|(_, bytes)| bytes.len()).sum()
 }
 
 /// Explains why two archives whose entries all match (same names, order, content, timestamps and
@@ -2121,80 +2301,54 @@ fn archive_container_differences(
             ));
         }
     }
-    if let (Some((comment_a, prefix_a, raw_a)), Some((comment_b, prefix_b, raw_b))) =
-        (raw_zip_layout(bytes_a), raw_zip_layout(bytes_b))
-    {
+    if let (Some(layout_a), Some(layout_b)) = (raw_zip_layout(bytes_a), raw_zip_layout(bytes_b)) {
+        if layout_a.comment != layout_b.comment {
+            out.push((
+                ARCHIVE.to_string(),
+                format!(
+                    "archive comment differs ({} vs {} bytes)",
+                    layout_a.comment.len(),
+                    layout_b.comment.len()
+                ),
+                ContainerCause::Container,
+            ));
+        }
+        if layout_a.prefix != layout_b.prefix {
+            out.push((
+                ARCHIVE.to_string(),
+                format!(
+                    "bytes before the first entry differ ({} vs {} bytes, e.g. a launcher stub)",
+                    layout_a.prefix.len(),
+                    layout_b.prefix.len()
+                ),
+                ContainerCause::Container,
+            ));
+        }
+        if layout_a.padding != layout_b.padding {
+            out.push((
+                ARCHIVE.to_string(),
+                format!(
+                    "unreferenced container padding bytes differ ({} vs {} bytes)",
+                    total_padding_bytes(&layout_a.padding),
+                    total_padding_bytes(&layout_b.padding)
+                ),
+                ContainerCause::Container,
+            ));
+        }
+        for (i, ((_, ra), (_, rb))) in layout_a
+            .entries
+            .iter()
+            .zip(layout_b.entries.iter())
+            .enumerate()
         {
-            if comment_a != comment_b {
-                out.push((
-                    ARCHIVE.to_string(),
-                    format!(
-                        "archive comment differs ({} vs {} bytes)",
-                        comment_a.len(),
-                        comment_b.len()
-                    ),
-                    ContainerCause::Container,
-                ));
+            if ra == rb {
+                continue;
             }
-            if prefix_a != prefix_b {
-                out.push((
-                    ARCHIVE.to_string(),
-                    format!(
-                        "bytes before the first entry differ ({} vs {} bytes, e.g. a launcher stub)",
-                        prefix_a.len(),
-                        prefix_b.len()
-                    ),
-                    ContainerCause::Container,
-                ));
-            }
-            for (i, (ra, rb)) in raw_a.iter().zip(raw_b.iter()).enumerate() {
-                if ra == rb {
-                    continue;
-                }
-                let mut reasons = Vec::new();
-                if ra.cd_version_made_by != rb.cd_version_made_by {
-                    reasons.push(format!(
-                        "version_made_by={:#06x}->{:#06x}",
-                        ra.cd_version_made_by, rb.cd_version_made_by
-                    ));
-                }
-                if ra.cd_version_needed != rb.cd_version_needed
-                    || ra.local_version_needed != rb.local_version_needed
-                {
-                    reasons.push("version_needed differs".to_string());
-                }
-                if ra.cd_flags != rb.cd_flags || ra.local_flags != rb.local_flags {
-                    let dd = |f: u16| f & 0x0008 != 0;
-                    reasons.push(format!(
-                        "general-purpose flags {:#06x}->{:#06x} (data descriptor {}->{})",
-                        ra.local_flags,
-                        rb.local_flags,
-                        dd(ra.local_flags),
-                        dd(rb.local_flags)
-                    ));
-                }
-                if ra.internal_attr != rb.internal_attr {
-                    reasons.push("internal_attr differs".to_string());
-                }
-                if ra.entry_comment != rb.entry_comment {
-                    reasons.push("entry comment differs".to_string());
-                }
-                if ra.local_extra != rb.local_extra {
-                    reasons.push(format!(
-                        "local-header extra field {}B->{}B",
-                        ra.local_extra.len(),
-                        rb.local_extra.len()
-                    ));
-                }
-                if reasons.is_empty() {
-                    continue; // only offsets/central-directory extra (reported above) differ
-                }
-                let name = entries_a
-                    .get(i)
-                    .map(|(e, _)| e.name.clone())
-                    .unwrap_or_else(|| format!("entry #{i}"));
-                out.push((name, reasons.join(", "), ContainerCause::Container));
-            }
+            let name = entries_a
+                .get(i)
+                .map(|(e, _)| e.name.clone())
+                .unwrap_or_else(|| format!("entry #{i}"));
+            push_matched_raw_entry_diff(&mut out, &name, ra, rb, false);
         }
     }
     if out.is_empty() {
@@ -2207,6 +2361,74 @@ fn archive_container_differences(
     out
 }
 
+fn push_container_cause_diff(
+    diffs: &mut Vec<ArtifactEntryDiff>,
+    container_remediations: &mut Vec<String>,
+    timestamp_changed: &mut usize,
+    metadata_changed: &mut usize,
+    path: String,
+    detail: String,
+    cause: ContainerCause,
+) {
+    let kind = if cause == ContainerCause::Timestamp {
+        *timestamp_changed += 1;
+        EntryDiffKind::TimestampChanged
+    } else {
+        *metadata_changed += 1;
+        EntryDiffKind::MetadataChanged
+    };
+    let remediation = cause.remediation().to_string();
+    if !container_remediations.contains(&remediation) {
+        container_remediations.push(remediation.clone());
+    }
+    diffs.push(ArtifactEntryDiff {
+        path,
+        kind,
+        detail: format!("{}: {detail}", cause.label()),
+        sha256_a: None,
+        sha256_b: None,
+        timestamp_a: None,
+        timestamp_b: None,
+        index_a: None,
+        index_b: None,
+        category: Some(cause.category()),
+        categories: Vec::new(),
+        text_diffs: Vec::new(),
+        remediation: Some(remediation),
+        writer_task: None,
+    });
+}
+
+fn push_exec_mode_diff(
+    diffs: &mut Vec<ArtifactEntryDiff>,
+    rel: String,
+    sha256_a: &str,
+    sha256_b: &str,
+    exec_a: Option<u32>,
+    exec_b: Option<u32>,
+) {
+    diffs.push(ArtifactEntryDiff {
+        path: rel,
+        kind: EntryDiffKind::MetadataChanged,
+        detail: format!(
+            "executable permissions differ ({:#05o} vs {:#05o})",
+            exec_a.unwrap_or(0),
+            exec_b.unwrap_or(0)
+        ),
+        sha256_a: Some(sha256_a.to_string()),
+        sha256_b: Some(sha256_b.to_string()),
+        timestamp_a: None,
+        timestamp_b: None,
+        index_a: None,
+        index_b: None,
+        category: Some(DiffCategory::Permissions),
+        categories: vec![DiffCategory::Permissions],
+        text_diffs: Vec::new(),
+        remediation: Some(remediation_for_category(DiffCategory::Permissions).to_string()),
+        writer_task: None,
+    });
+}
+
 fn diff_archive_bytes(
     path_a: &str,
     bytes_a: &[u8],
@@ -2214,10 +2436,13 @@ fn diff_archive_bytes(
     bytes_b: &[u8],
     max_entries: usize,
     writers: Option<&BTreeMap<String, String>>,
+    exec_modes: Option<(Option<u32>, Option<u32>)>,
 ) -> Result<ArtifactDiffReport> {
     let sha256_a = sha256_prefixed(bytes_a);
     let sha256_b = sha256_prefixed(bytes_b);
-    let bytes_identical = bytes_a == bytes_b;
+    let exec_differs = matches!(exec_modes, Some((Some(a), Some(b))) if a != b);
+    let content_bytes_identical = bytes_a == bytes_b;
+    let bytes_identical = content_bytes_identical && !exec_differs;
 
     let entries_a = read_zip_entries_with_data(bytes_a)
         .with_context(|| format!("failed to parse ZIP/JAR archive '{path_a}'"))?;
@@ -2250,6 +2475,7 @@ fn diff_archive_bytes(
     let mut timestamp_changed = 0usize;
     let mut order_changed = 0usize;
     let mut metadata_changed = 0usize;
+    let mut matched_same_content_keys: Vec<(String, usize)> = Vec::new();
 
     for key in all_keys {
         match (map_a.get(&key), map_b.get(&key)) {
@@ -2343,6 +2569,8 @@ fn diff_archive_bytes(
                     });
                     continue;
                 }
+
+                matched_same_content_keys.push(key);
 
                 let extra_a = strip_timestamp_extra_fields(&ea.extra_field);
                 let extra_b = strip_timestamp_extra_fields(&eb.extra_field);
@@ -2441,40 +2669,168 @@ fn diff_archive_bytes(
         }
     }
 
-    // `identical` requires byte equality: when every entry matches but the bytes differ, report the
-    // container-level cause (or an explicit unexplained difference) instead.
+    if exec_differs {
+        if let Some((exec_a, exec_b)) = exec_modes {
+            metadata_changed += 1;
+            let rel = Path::new(path_a)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path_a.to_string());
+            push_exec_mode_diff(&mut diffs, rel, &sha256_a, &sha256_b, exec_a, exec_b);
+        }
+    }
+
+    // Always inspect container-level structure (executable prefix before first entry, archive comment,
+    // padding, and raw container headers on matched entries) even when entry-level diffs already
+    // exist (e.g. TimestampChanged), so launcher or container changes are never hidden behind
+    // `TimestampOnly` or `OrderOnly`.
+    let had_non_container_diffs = !diffs.is_empty();
     let mut container_remediations: Vec<String> = Vec::new();
-    if !bytes_identical && diffs.is_empty() {
-        for (path, detail, cause) in
-            archive_container_differences(bytes_a, bytes_b, &entries_a, &entries_b)
-        {
-            let kind = if cause == ContainerCause::Timestamp {
-                timestamp_changed += 1;
-                EntryDiffKind::TimestampChanged
-            } else {
-                metadata_changed += 1;
-                EntryDiffKind::MetadataChanged
-            };
-            let remediation = cause.remediation().to_string();
-            if !container_remediations.contains(&remediation) {
-                container_remediations.push(remediation.clone());
+    if !content_bytes_identical {
+        const ARCHIVE: &str = "(archive)";
+        let layouts = (raw_zip_layout(bytes_a), raw_zip_layout(bytes_b));
+        let mut prefix_changed = false;
+
+        if let (Some(ref layout_a), Some(ref layout_b)) = layouts {
+            if layout_a.prefix != layout_b.prefix {
+                prefix_changed = true;
+                content_changed += 1;
+                let cats =
+                    classify_content_categories(ARCHIVE, &layout_a.prefix, &layout_b.prefix);
+                let cat = primary_category(&cats);
+                let base_detail = format!(
+                    "bytes before the first entry differ ({} vs {} bytes, e.g. a launcher stub)",
+                    layout_a.prefix.len(),
+                    layout_b.prefix.len()
+                );
+                let (detail, text_diffs, remediation) =
+                    build_content_changed_detail_and_remediation(
+                        ARCHIVE,
+                        &layout_a.prefix,
+                        &layout_b.prefix,
+                        base_detail,
+                        cat,
+                    );
+                diffs.push(ArtifactEntryDiff {
+                    path: ARCHIVE.to_string(),
+                    kind: EntryDiffKind::ContentChanged,
+                    detail,
+                    sha256_a: Some(sha256_prefixed(&layout_a.prefix)),
+                    sha256_b: Some(sha256_prefixed(&layout_b.prefix)),
+                    timestamp_a: None,
+                    timestamp_b: None,
+                    index_a: None,
+                    index_b: None,
+                    category: Some(cat),
+                    categories: cats,
+                    text_diffs,
+                    remediation: Some(remediation),
+                    writer_task: None,
+                });
             }
-            diffs.push(ArtifactEntryDiff {
-                path,
-                kind,
-                detail: format!("{}: {detail}", cause.label()),
-                sha256_a: None,
-                sha256_b: None,
-                timestamp_a: None,
-                timestamp_b: None,
-                index_a: None,
-                index_b: None,
-                category: Some(cause.category()),
-                categories: Vec::new(),
-                text_diffs: Vec::new(),
-                remediation: Some(remediation),
-                writer_task: None,
-            });
+
+            if layout_a.comment != layout_b.comment {
+                push_container_cause_diff(
+                    &mut diffs,
+                    &mut container_remediations,
+                    &mut timestamp_changed,
+                    &mut metadata_changed,
+                    ARCHIVE.to_string(),
+                    format!(
+                        "archive comment differs ({} vs {} bytes)",
+                        layout_a.comment.len(),
+                        layout_b.comment.len()
+                    ),
+                    ContainerCause::Container,
+                );
+            }
+
+            if layout_a.padding != layout_b.padding {
+                push_container_cause_diff(
+                    &mut diffs,
+                    &mut container_remediations,
+                    &mut timestamp_changed,
+                    &mut metadata_changed,
+                    ARCHIVE.to_string(),
+                    format!(
+                        "unreferenced container padding bytes differ ({} vs {} bytes)",
+                        total_padding_bytes(&layout_a.padding),
+                        total_padding_bytes(&layout_b.padding)
+                    ),
+                    ContainerCause::Container,
+                );
+            }
+        }
+
+        let raw_map_a: BTreeMap<(String, usize), &RawZipEntryLayout> = layouts
+            .0
+            .as_ref()
+            .map(|l| l.entries.iter().map(|(k, v)| (k.clone(), v)).collect())
+            .unwrap_or_default();
+        let raw_map_b: BTreeMap<(String, usize), &RawZipEntryLayout> = layouts
+            .1
+            .as_ref()
+            .map(|l| l.entries.iter().map(|(k, v)| (k.clone(), v)).collect())
+            .unwrap_or_default();
+
+        for key in &matched_same_content_keys {
+            let (Some((ea, _)), Some((eb, _))) = (map_a.get(key), map_b.get(key)) else {
+                continue;
+            };
+            if ea.compression_method == eb.compression_method
+                && ea.compressed_sha256 != eb.compressed_sha256
+            {
+                push_container_cause_diff(
+                    &mut diffs,
+                    &mut container_remediations,
+                    &mut timestamp_changed,
+                    &mut metadata_changed,
+                    ea.name.clone(),
+                    format!(
+                        "compressed stream differs with identical content (method {}, {} vs {} compressed bytes): different compression level or deflater",
+                        ea.compression_method, ea.compressed_size, eb.compressed_size
+                    ),
+                    ContainerCause::Container,
+                );
+            }
+            if let (Some(ra), Some(rb)) = (raw_map_a.get(key), raw_map_b.get(key)) {
+                let mut raw_diffs = Vec::new();
+                push_matched_raw_entry_diff(&mut raw_diffs, &ea.name, ra, rb, true);
+                for (p, d, c) in raw_diffs {
+                    push_container_cause_diff(
+                        &mut diffs,
+                        &mut container_remediations,
+                        &mut timestamp_changed,
+                        &mut metadata_changed,
+                        p,
+                        d,
+                        c,
+                    );
+                }
+            }
+        }
+
+        // Fallback when no entry-level, prefix, or non-timestamp container diff explained the
+        // byte mismatch (e.g. timestamp extra fields with identical DOS time, or ZIP64/unexplained).
+        if diffs.is_empty() {
+            for (path, detail, cause) in
+                archive_container_differences(bytes_a, bytes_b, &entries_a, &entries_b)
+            {
+                push_container_cause_diff(
+                    &mut diffs,
+                    &mut container_remediations,
+                    &mut timestamp_changed,
+                    &mut metadata_changed,
+                    path,
+                    detail,
+                    cause,
+                );
+            }
+        }
+
+        if had_non_container_diffs || prefix_changed {
+            // Preserve entry/prefix remediations alongside any container-level ones.
+            container_remediations.clear();
         }
     }
 
@@ -2626,26 +2982,7 @@ fn diff_regular_files(
 
     if exec_differs {
         metadata_changed = 1;
-        diffs.push(ArtifactEntryDiff {
-            path: rel,
-            kind: EntryDiffKind::MetadataChanged,
-            detail: format!(
-                "executable permissions differ ({:#05o} vs {:#05o})",
-                exec_a.unwrap_or(0),
-                exec_b.unwrap_or(0)
-            ),
-            sha256_a: Some(sha256_a.clone()),
-            sha256_b: Some(sha256_b.clone()),
-            timestamp_a: None,
-            timestamp_b: None,
-            index_a: None,
-            index_b: None,
-            category: Some(DiffCategory::Permissions),
-            categories: vec![DiffCategory::Permissions],
-            text_diffs: Vec::new(),
-            remediation: Some(remediation_for_category(DiffCategory::Permissions).to_string()),
-            writer_task: None,
-        });
+        push_exec_mode_diff(&mut diffs, rel, &sha256_a, &sha256_b, exec_a, exec_b);
     }
 
     let kind = classify_diff_kind(0, 0, content_changed, 0, 0, metadata_changed);
@@ -3030,6 +3367,7 @@ fn diff_directories(
                         &bytes_b,
                         usize::MAX,
                         writers,
+                        None,
                     )?;
                     only_in_a += sub.only_in_a;
                     only_in_b += sub.only_in_b;
@@ -3263,6 +3601,7 @@ pub fn diff_artifacts_with_writers(
             &bytes_b,
             max_entries,
             writers.as_ref(),
+            Some((unix_exec_mode(path_a), unix_exec_mode(path_b))),
         )
     } else {
         Ok(diff_regular_files(
@@ -4366,5 +4705,199 @@ mod tests {
                 && d.kind == EntryDiffKind::MetadataChanged
                 && d.detail.contains("executable permissions differ")
         }));
+    }
+
+    #[test]
+    fn w_stat_03_archive_timestamp_diffs_do_not_hide_prefix_comment_or_padding_changes() {
+        fn build_prefixed_zip(prefix: &[u8], specs: &[ZipSpec<'_>], comment: &[u8]) -> Vec<u8> {
+            let mut out = prefix.to_vec();
+            let mut cd = Vec::new();
+            for spec in specs {
+                let crc = crc32_ieee(spec.data);
+                let (method, payload) = if spec.deflate {
+                    (8u16, deflate_fixed_huffman(spec.data))
+                } else {
+                    (0u16, spec.data.to_vec())
+                };
+                let lfh_offset = out.len() as u32;
+                let name_bytes = spec.name.as_bytes();
+
+                out.extend_from_slice(&LFH_SIG.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&method.to_le_bytes());
+                out.extend_from_slice(&spec.dos_time.to_le_bytes());
+                out.extend_from_slice(&spec.dos_date.to_le_bytes());
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(spec.data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(name_bytes);
+                out.extend_from_slice(&payload);
+
+                cd.extend_from_slice(&CD_SIG.to_le_bytes());
+                cd.extend_from_slice(&0x031Eu16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&method.to_le_bytes());
+                cd.extend_from_slice(&spec.dos_time.to_le_bytes());
+                cd.extend_from_slice(&spec.dos_date.to_le_bytes());
+                cd.extend_from_slice(&crc.to_le_bytes());
+                cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(spec.data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&spec.external_attr.to_le_bytes());
+                cd.extend_from_slice(&lfh_offset.to_le_bytes());
+                cd.extend_from_slice(name_bytes);
+            }
+            let cd_offset = out.len() as u32;
+            let cd_size = cd.len() as u32;
+            out.extend_from_slice(&cd);
+
+            out.extend_from_slice(&EOCD_SIG.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(specs.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(specs.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_offset.to_le_bytes());
+            out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+            out.extend_from_slice(comment);
+            out
+        }
+
+        let dir = tempdir().unwrap();
+        let entry_t1 = ZipSpec {
+            name: "app/Main.class",
+            data: b"\xCA\xFE\xBA\xBEhello",
+            dos_time: 0x0800,
+            dos_date: 0x5821,
+            external_attr: 0o100644 << 16,
+            deflate: true,
+        };
+        let entry_t2 = ZipSpec {
+            dos_time: 0x1000,
+            ..entry_t1
+        };
+
+        // 1. Launcher script prefix change combined with entry timestamp diff MUST be ContentDiff,
+        //    never hidden behind TimestampOnly!
+        let jar_a = dir.path().join("exec-a.jar");
+        let jar_b = dir.path().join("exec-b.jar");
+        fs::write(
+            &jar_a,
+            build_prefixed_zip(b"#!/bin/sh\nAPP_ENV=prod\nexec java -jar \"$0\"\n", &[entry_t1], b""),
+        )
+        .unwrap();
+        fs::write(
+            &jar_b,
+            build_prefixed_zip(b"#!/bin/sh\nAPP_ENV=dev\nexec java -jar \"$0\"\n", &[entry_t2], b""),
+        )
+        .unwrap();
+        let rep_prefix = diff_artifacts(&jar_a, &jar_b, 50).unwrap();
+        assert!(!rep_prefix.bytes_identical);
+        assert_eq!(rep_prefix.kind, ArtifactDiffKind::ContentDiff);
+        assert_eq!(rep_prefix.content_changed, 1);
+        assert_eq!(rep_prefix.timestamp_changed, 1);
+        assert!(rep_prefix
+            .entry_diffs
+            .iter()
+            .any(|d| d.path == "(archive)" && d.kind == EntryDiffKind::ContentChanged && d.detail.contains("bytes before the first entry differ")));
+
+        // 2. Archive comment change combined with entry timestamp diff MUST NOT be TimestampOnly.
+        let jar_c1 = dir.path().join("comment-a.jar");
+        let jar_c2 = dir.path().join("comment-b.jar");
+        fs::write(&jar_c1, build_prefixed_zip(b"", &[entry_t1], b"built-1")).unwrap();
+        fs::write(&jar_c2, build_prefixed_zip(b"", &[entry_t2], b"built-2")).unwrap();
+        let rep_comment = diff_artifacts(&jar_c1, &jar_c2, 50).unwrap();
+        assert_eq!(rep_comment.kind, ArtifactDiffKind::MetadataOnly);
+        assert_eq!(rep_comment.metadata_changed, 1);
+        assert_eq!(rep_comment.timestamp_changed, 1);
+        assert!(rep_comment
+            .entry_diffs
+            .iter()
+            .any(|d| d.detail.contains("archive comment differs")));
+
+        // 3. Unreferenced padding bytes between entry and CD combined with entry timestamp diff
+        //    MUST NOT be TimestampOnly.
+        let jar_p1 = dir.path().join("pad-a.jar");
+        let jar_p2 = dir.path().join("pad-b.jar");
+        let plain_t1 = build_zip(&[entry_t1]);
+        let mut padded_t2 = build_zip(&[entry_t2]);
+        // Insert 8 padding bytes right before the Central Directory and update EOCD cd_offset.
+        let eocd = find_eocd_offset(&padded_t2).unwrap();
+        let cd_off = read_u32_le(&padded_t2, eocd + 16).unwrap() as usize;
+        let pad = b"PADDING!";
+        padded_t2.splice(cd_off..cd_off, pad.iter().copied());
+        let new_eocd = eocd + pad.len();
+        let new_cd_off = (cd_off + pad.len()) as u32;
+        padded_t2[new_eocd + 16..new_eocd + 20].copy_from_slice(&new_cd_off.to_le_bytes());
+        fs::write(&jar_p1, &plain_t1).unwrap();
+        fs::write(&jar_p2, &padded_t2).unwrap();
+        let rep_pad = diff_artifacts(&jar_p1, &jar_p2, 50).unwrap();
+        assert_eq!(rep_pad.kind, ArtifactDiffKind::MetadataOnly);
+        assert_eq!(rep_pad.metadata_changed, 1);
+        assert_eq!(rep_pad.timestamp_changed, 1);
+        assert!(rep_pad
+            .entry_diffs
+            .iter()
+            .any(|d| d.detail.contains("unreferenced container padding bytes differ")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w_stat_04_archive_unix_executable_bit_mismatch_is_detected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let jar_bytes = build_zip(&[single_entry_spec(true)]);
+        let jar_exec = dir.path().join("exec.jar");
+        let jar_non_exec = dir.path().join("nonexec.jar");
+        let jar_exec_copy = dir.path().join("exec-copy.jar");
+        fs::write(&jar_exec, &jar_bytes).unwrap();
+        fs::write(&jar_non_exec, &jar_bytes).unwrap();
+        fs::write(&jar_exec_copy, &jar_bytes).unwrap();
+        fs::set_permissions(&jar_exec, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&jar_non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&jar_exec_copy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rep = diff_artifacts(&jar_exec, &jar_non_exec, 50).unwrap();
+        assert!(!rep.bytes_identical);
+        assert_eq!(rep.kind, ArtifactDiffKind::MetadataOnly);
+        assert_eq!(rep.metadata_changed, 1);
+        assert_eq!(rep.content_changed, 0);
+        assert!(rep.categories.contains(&DiffCategory::Permissions));
+        assert!(rep.entry_diffs.iter().any(|d| {
+            d.kind == EntryDiffKind::MetadataChanged
+                && d.detail.contains("executable permissions differ")
+        }));
+
+        let rep_same = diff_artifacts(&jar_exec, &jar_exec_copy, 50).unwrap();
+        assert!(rep_same.bytes_identical);
+        assert_eq!(rep_same.kind, ArtifactDiffKind::Identical);
+
+        // Also check when nested in directories (no duplicate permissions entries).
+        let dir_a = dir.path().join("da");
+        let dir_b = dir.path().join("db");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let ts_bytes = build_zip(&[ZipSpec {
+            dos_time: 0x1000,
+            ..single_entry_spec(true)
+        }]);
+        fs::write(dir_a.join("app.jar"), &jar_bytes).unwrap();
+        fs::write(dir_b.join("app.jar"), &ts_bytes).unwrap();
+        fs::set_permissions(dir_a.join("app.jar"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(dir_b.join("app.jar"), fs::Permissions::from_mode(0o644)).unwrap();
+        let rep_dir = diff_artifacts(&dir_a, &dir_b, 50).unwrap();
+        assert!(!rep_dir.bytes_identical);
+        assert_eq!(rep_dir.kind, ArtifactDiffKind::MetadataOnly);
+        assert_eq!(rep_dir.metadata_changed, 1);
+        assert_eq!(rep_dir.timestamp_changed, 1);
     }
 }

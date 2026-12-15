@@ -11918,4 +11918,325 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
             &worker_command_fingerprint(&cmd, &["jvm"])
         ));
     }
+
+    fn build_stored_test_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in entries {
+            let lfh_offset = u32::try_from(out.len()).unwrap();
+            let crc = crate::artifact_diff::crc32_ieee(data);
+            let name_bytes = name.as_bytes();
+            let name_len = u16::try_from(name_bytes.len()).unwrap();
+            let size = u32::try_from(data.len()).unwrap();
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lfh_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = u32::try_from(out.len()).unwrap();
+        let cd_size = u32::try_from(cd.len()).unwrap();
+        let count = u16::try_from(entries.len()).unwrap();
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn w_rust_01_worker_command_fingerprint_tracks_patch_module_and_java_tool_options() {
+        let _no_cache_guard = lock_clear_no_cache();
+        struct RestoreEnv<'a> {
+            saved: Vec<(&'a str, Option<std::ffi::OsString>)>,
+        }
+        impl Drop for RestoreEnv<'_> {
+            fn drop(&mut self) {
+                for (k, v) in self.saved.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv {
+            saved: JVM_TOOL_OPTIONS_ENV_KEYS
+                .iter()
+                .map(|&k| (k, std::env::var_os(k)))
+                .collect(),
+        };
+        for &k in JVM_TOOL_OPTIONS_ENV_KEYS {
+            std::env::remove_var(k);
+        }
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(work_dir.join("patches/dir/java/lang")).unwrap();
+
+        let p1 = work_dir.join("patches/base.jar");
+        let p_dir_cls = work_dir.join("patches/dir/java/lang/H.class");
+        let p2 = work_dir.join("patches/sql.jar");
+        let p3 = work_dir.join("patches/arg.jar");
+        let env_p = work_dir.join("patches/env.jar");
+        fs::write(&p1, b"PK\x03\x04p1-v1").unwrap();
+        fs::write(&p_dir_cls, b"H-v1").unwrap();
+        fs::write(&p2, b"PK\x03\x04p2-v1").unwrap();
+        fs::write(&p3, b"PK\x03\x04p3-v1").unwrap();
+        fs::write(&env_p, b"PK\x03\x04env-v1").unwrap();
+
+        let argfile = work_dir.join("patch.args");
+        fs::write(&argfile, "--patch-module java.xml=patches/arg.jar\n").unwrap();
+
+        let pair = std::env::join_paths(["patches/base.jar", "patches/dir"])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec![
+                format!("--patch-module=java.base={pair}"),
+                "--patch-module".to_string(),
+                "java.sql=patches/sql.jar".to_string(),
+                "@patch.args".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: Some(work_dir.clone()),
+        };
+
+        let fp1 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&fp1));
+
+        fs::write(&p1, b"PK\x03\x04p1-v2").unwrap();
+        let fp2 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp1, fp2);
+
+        fs::write(&p_dir_cls, b"H-v2").unwrap();
+        let fp3 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp2, fp3);
+
+        fs::write(&p2, b"PK\x03\x04p2-v2").unwrap();
+        let fp4 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp3, fp4);
+
+        fs::write(&p3, b"PK\x03\x04p3-v2").unwrap();
+        let fp5 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp4, fp5);
+
+        std::env::set_var(
+            "JAVA_TOOL_OPTIONS",
+            format!("--patch-module=java.logging={}", env_p.display()),
+        );
+        let mut req = test_req(RunMode::Check, 1);
+        req.runtime = RuntimeKind::Jvm;
+        req.runtime_version = "21.0.5".to_string();
+        req.no_cache = false;
+        let d1 = effective_inherited_env_digest(&req);
+        let (efp1, unc1) = jvm_env_options_fingerprint(&[], None, true);
+        assert!(!unc1);
+        fs::write(&env_p, b"PK\x03\x04env-v2").unwrap();
+        let d2 = effective_inherited_env_digest(&req);
+        let (efp2, _) = jvm_env_options_fingerprint(&[], None, true);
+        assert_ne!(d1, d2);
+        assert_ne!(efp1, efp2);
+
+        fs::remove_file(&p2).unwrap();
+        assert!(crate::hash::is_uncacheable_inputs_hash(
+            &worker_command_fingerprint(&cmd, &["jvm"])
+        ));
+    }
+
+    #[test]
+    fn w_rust_02_worker_command_fingerprint_tracks_javaagent_manifest_class_path_and_java_tool_options(
+    ) {
+        let _no_cache_guard = lock_clear_no_cache();
+        struct RestoreEnv<'a> {
+            saved: Vec<(&'a str, Option<std::ffi::OsString>)>,
+        }
+        impl Drop for RestoreEnv<'_> {
+            fn drop(&mut self) {
+                for (k, v) in self.saved.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv {
+            saved: JVM_TOOL_OPTIONS_ENV_KEYS
+                .iter()
+                .map(|&k| (k, std::env::var_os(k)))
+                .collect(),
+        };
+        for &k in JVM_TOOL_OPTIONS_ENV_KEYS {
+            std::env::remove_var(k);
+        }
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(work_dir.join("agents/libs")).unwrap();
+
+        let top_agent = work_dir.join("agents/top.jar");
+        let top_dep = work_dir.join("agents/libs/top-dep.jar");
+        let top_trans = work_dir.join("agents/libs/top-trans.jar");
+        let arg_agent = work_dir.join("agents/arg.jar");
+        let arg_dep = work_dir.join("agents/libs/arg-dep.jar");
+        let env_agent = work_dir.join("agents/env.jar");
+        let env_dep = work_dir.join("agents/libs/env-dep.jar");
+
+        fs::write(&top_trans, build_stored_test_jar(&[("T.class", b"t-v1")])).unwrap();
+        fs::write(
+            &top_dep,
+            build_stored_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: top-trans.jar\r\n",
+            )]),
+        )
+        .unwrap();
+        fs::write(
+            &top_agent,
+            build_stored_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: libs/top-dep.jar\r\n",
+            )]),
+        )
+        .unwrap();
+        fs::write(&arg_dep, build_stored_test_jar(&[("A.class", b"a-v1")])).unwrap();
+        fs::write(
+            &arg_agent,
+            build_stored_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: libs/arg-dep.jar\r\n",
+            )]),
+        )
+        .unwrap();
+        fs::write(&env_dep, build_stored_test_jar(&[("E.class", b"e-v1")])).unwrap();
+        fs::write(
+            &env_agent,
+            build_stored_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: libs/env-dep.jar\r\n",
+            )]),
+        )
+        .unwrap();
+
+        let argfile = work_dir.join("agent.args");
+        fs::write(&argfile, "-javaagent:agents/arg.jar=k=v\n").unwrap();
+
+        let cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec![
+                "-javaagent:agents/top.jar=fast".to_string(),
+                "@agent.args".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: Some(work_dir.clone()),
+        };
+
+        let fp1 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&fp1));
+
+        fs::write(&top_trans, build_stored_test_jar(&[("T.class", b"t-v2")])).unwrap();
+        let fp2 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp1, fp2);
+
+        fs::write(&arg_dep, build_stored_test_jar(&[("A.class", b"a-v2")])).unwrap();
+        let fp3 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp2, fp3);
+
+        std::env::set_var(
+            "JAVA_TOOL_OPTIONS",
+            format!("-javaagent:{}=opt", env_agent.display()),
+        );
+        let mut req = test_req(RunMode::Check, 1);
+        req.runtime = RuntimeKind::Jvm;
+        req.runtime_version = "21.0.5".to_string();
+        req.no_cache = false;
+        let d1 = effective_inherited_env_digest(&req);
+        let (efp1, unc1) = jvm_env_options_fingerprint(&[], None, true);
+        assert!(!unc1);
+
+        fs::write(&env_dep, build_stored_test_jar(&[("E.class", b"e-v2")])).unwrap();
+        let d2 = effective_inherited_env_digest(&req);
+        let (efp2, _) = jvm_env_options_fingerprint(&[], None, true);
+        assert_ne!(d1, d2);
+        assert_ne!(efp1, efp2);
+
+        // End-to-end ResultCache invalidation when JAVA_TOOL_OPTIONS agent Class-Path dep changes.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct SimpleAgentAdapter(WorkerCommand, AtomicUsize);
+        impl WorkerAdapter for SimpleAgentAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                let script = cache_test_script(Some(CACHE_TEST_EVENTS), true, CACHE_TEST_RESULT);
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+            fn launch_fingerprint(&self, req: &RunRequest) -> String {
+                let (efp, unc) = jvm_env_options_fingerprint(
+                    &self.0.env,
+                    self.0.cwd.as_deref(),
+                    !req.perturbations.scrub_env,
+                );
+                let fp = worker_command_fingerprint(&self.0, &["jvm", &efp]);
+                if unc && !crate::hash::is_uncacheable_inputs_hash(&fp) {
+                    format!("{}{fp}", crate::hash::UNCACHEABLE_INPUTS_HASH_PREFIX)
+                } else {
+                    fp
+                }
+            }
+        }
+        let store = RunStore::new(dir.path().join("store"));
+        let adapter = SimpleAgentAdapter(cmd.clone(), AtomicUsize::new(0));
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert!(execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        fs::write(&env_dep, build_stored_test_jar(&[("E.class", b"e-v3")])).unwrap();
+        assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+        assert_eq!(adapter.1.load(Ordering::SeqCst), 2);
+    }
 }

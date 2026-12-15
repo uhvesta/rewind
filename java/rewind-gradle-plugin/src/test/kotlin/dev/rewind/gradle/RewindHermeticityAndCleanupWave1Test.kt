@@ -379,4 +379,114 @@ class RewindHermeticityAndCleanupWave1Test {
             "Symlink traversal to hidden/data must not count declared 'data' as read"
         )
     }
+
+    @Test fun `W-GBN-04 declared symlink inputs preserve un-canonicalized paths alongside targets`() {
+        val internalTarget = write("shared/real.txt")
+        val externalTarget = temp.resolve("outside/ext.txt").apply {
+            parentFile.mkdirs()
+            writeText("external-content")
+        }
+        val symDirTargetFile = write("shared/dir/nested.txt")
+        val symDirTarget = symDirTargetFile.parentFile
+
+        val internalLink = root.resolve("src/data/internal-link.txt").apply { parentFile.mkdirs() }
+        val externalLink = root.resolve("src/data/external-link.txt").apply { parentFile.mkdirs() }
+        val symDir = root.resolve("src/symdir").apply { parentFile.mkdirs() }
+        Files.createSymbolicLink(internalLink.toPath(), internalTarget.toPath())
+        Files.createSymbolicLink(externalLink.toPath(), externalTarget.toPath())
+        Files.createSymbolicLink(symDir.toPath(), symDirTarget.toPath())
+
+        val task = project.tasks.register("symConsumer").get().apply {
+            inputs.files(internalLink, externalLink)
+            inputs.dir(symDir)
+            doLast {}
+        }
+
+        val fp = RewindCacheExplainSupport.captureTaskFingerprint(task, root, root)
+        val fpFile = root.resolve("build/reports/rewind/cache-fingerprints.json").apply {
+            parentFile.mkdirs()
+            writeText(RewindCacheExplainSupport.serializeFingerprintsJson(root, listOf(task.path), listOf(fp)))
+        }
+        val parsedFp = RewindCacheExplainSupport.readFingerprintsFile(fpFile).single()
+        val fpInputPaths = parsedFp.inputFiles.map { it.path }.toSet()
+        assertTrue("src/data/internal-link.txt" in fpInputPaths, "$fpInputPaths")
+        assertTrue("src/data/external-link.txt" in fpInputPaths, "$fpInputPaths")
+        assertTrue("src/symdir/nested.txt" in fpInputPaths, "$fpInputPaths")
+        assertTrue("shared/real.txt" in fpInputPaths, "$fpInputPaths")
+        assertTrue("shared/dir/nested.txt" in fpInputPaths, "$fpInputPaths")
+        assertTrue("src/symdir" in parsedFp.inputDirs, "${parsedFp.inputDirs}")
+        assertTrue("shared/dir" in parsedFp.inputDirs, "${parsedFp.inputDirs}")
+
+        val entry = auditor.collectTaskManifestEntry(task, task.state, root, includeTestReports = false)
+        val roundtrip = auditor.deserializeTaskManifest(auditor.serializeTaskManifest(listOf(entry))).single()
+        assertTrue("src/data/internal-link.txt" in roundtrip.inputFiles.keys, "${roundtrip.inputFiles.keys}")
+        assertTrue("src/data/external-link.txt" in roundtrip.inputFiles.keys, "${roundtrip.inputFiles.keys}")
+        assertTrue("src/symdir/nested.txt" in roundtrip.inputFiles.keys, "${roundtrip.inputFiles.keys}")
+        assertTrue("shared/real.txt" in roundtrip.inputFiles.keys, "${roundtrip.inputFiles.keys}")
+        assertTrue("shared/dir/nested.txt" in roundtrip.inputFiles.keys, "${roundtrip.inputFiles.keys}")
+        assertTrue("src/symdir" in roundtrip.inputDirs, "${roundtrip.inputDirs}")
+        assertTrue("shared/dir" in roundtrip.inputDirs, "${roundtrip.inputDirs}")
+    }
+
+    @Test fun `W-GBN-05 empty declared input directories are recorded in fingerprints and manifests`() {
+        val emptyDir = root.resolve("src/empty-inputs").apply { mkdirs() }
+        val nestedDir = root.resolve("src/nested-inputs").apply { mkdirs() }
+        root.resolve("src/nested-inputs/sub-empty").mkdirs()
+        val emptyTarget = root.resolve("shared/empty-target").apply { mkdirs() }
+        val symEmpty = root.resolve("src/sym-empty").apply { parentFile.mkdirs() }
+        Files.createSymbolicLink(symEmpty.toPath(), emptyTarget.toPath())
+
+        val task = project.tasks.register("emptyDirConsumer").get().apply {
+            inputs.dir(emptyDir)
+            inputs.dir(nestedDir)
+            inputs.dir(symEmpty)
+            doLast {}
+        }
+        val rootInputTask = project.tasks.register("rootInputConsumer").get().apply {
+            inputs.dir(root)
+            doLast {}
+        }
+
+        val fp = RewindCacheExplainSupport.captureTaskFingerprint(task, root, root)
+        val fpRoot = RewindCacheExplainSupport.captureTaskFingerprint(rootInputTask, root, root)
+        val fpFile = root.resolve("build/reports/rewind/cache-fingerprints.json").apply {
+            parentFile.mkdirs()
+            writeText(
+                RewindCacheExplainSupport.serializeFingerprintsJson(
+                    root,
+                    listOf(task.path, rootInputTask.path),
+                    listOf(fp, fpRoot)
+                )
+            )
+        }
+        val parsedByPath = RewindCacheExplainSupport.readFingerprintsFile(fpFile).associateBy { it.taskPath }
+        val parsedFp = parsedByPath.getValue(task.path)
+        assertTrue(parsedFp.inputFiles.isEmpty(), "Expected no regular files, got ${parsedFp.inputFiles}")
+        for (expectedDir in listOf(
+            "src/empty-inputs",
+            "src/nested-inputs",
+            "src/nested-inputs/sub-empty",
+            "src/sym-empty",
+            "shared/empty-target"
+        )) {
+            assertTrue(expectedDir in parsedFp.inputDirs, "Missing '$expectedDir' in ${parsedFp.inputDirs}")
+        }
+        assertFalse("." in parsedByPath.getValue(rootInputTask.path).inputDirs, "Root '.' must never be recorded")
+
+        val entry = auditor.collectTaskManifestEntry(task, task.state, root, includeTestReports = false)
+        val rootEntry = auditor.collectTaskManifestEntry(rootInputTask, rootInputTask.state, root, includeTestReports = false)
+        val roundtripByPath = auditor.deserializeTaskManifest(auditor.serializeTaskManifest(listOf(entry, rootEntry)))
+            .associateBy { it.taskPath }
+        val roundtrip = roundtripByPath.getValue(task.path)
+        for (expectedDir in listOf(
+            "src/empty-inputs",
+            "src/nested-inputs",
+            "src/nested-inputs/sub-empty",
+            "src/sym-empty",
+            "shared/empty-target"
+        )) {
+            assertTrue(expectedDir in roundtrip.inputDirs, "Missing '$expectedDir' in ${roundtrip.inputDirs}")
+        }
+        assertFalse("." in roundtripByPath.getValue(rootInputTask.path).inputDirs, "Root '.' must never be recorded")
+    }
 }

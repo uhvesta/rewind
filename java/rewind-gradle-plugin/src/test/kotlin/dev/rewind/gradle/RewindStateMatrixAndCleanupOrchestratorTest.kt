@@ -4,7 +4,9 @@ import org.gradle.api.GradleException
 import org.gradle.testkit.runner.GradleRunner
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -12,6 +14,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.attribute.PosixFilePermission
 
 class RewindStateMatrixAndCleanupOrchestratorTest {
 
@@ -859,5 +862,179 @@ class RewindStateMatrixAndCleanupOrchestratorTest {
         assertEquals(1, RewindJson.asInt(report["successfulComparisons"]), reportFile.readText())
         assertEquals(0, RewindJson.asInt(report["examinedArtifacts"]), reportFile.readText())
         assertNotNull(RewindJson.asString(report["inconclusiveReason"]), reportFile.readText())
+    }
+
+    @Test
+    fun `W-GBN-07 artifact reproducibility checks and state matrix detect POSIX executable permission parity`(
+        @TempDir tempDir: File
+    ) {
+        // 1. RewindArtifactAuditor.diffArtifacts / diffDirectories / diffRoots detect 0755 vs 0644 parity
+        val dirA = File(tempDir, "perm-a").apply { mkdirs() }
+        val dirB = File(tempDir, "perm-b").apply { mkdirs() }
+        val scriptA = File(dirA, "bin/run.sh").apply {
+            parentFile.mkdirs()
+            writeText("#!/bin/sh\necho ok\n")
+        }
+        val scriptB = File(dirB, "bin/run.sh").apply {
+            parentFile.mkdirs()
+            writeText("#!/bin/sh\necho ok\n")
+        }
+        Files.setPosixFilePermissions(
+            scriptA.toPath(),
+            setOf(
+                PosixFilePermission.OWNER_READ,
+                PosixFilePermission.OWNER_WRITE,
+                PosixFilePermission.OWNER_EXECUTE,
+                PosixFilePermission.GROUP_READ,
+                PosixFilePermission.GROUP_EXECUTE,
+                PosixFilePermission.OTHERS_READ,
+                PosixFilePermission.OTHERS_EXECUTE
+            )
+        )
+        Files.setPosixFilePermissions(
+            scriptB.toPath(),
+            setOf(
+                PosixFilePermission.OWNER_READ,
+                PosixFilePermission.OWNER_WRITE,
+                PosixFilePermission.GROUP_READ,
+                PosixFilePermission.OTHERS_READ
+            )
+        )
+
+        val singleDiff = RewindArtifactAuditor.diffArtifacts(
+            scriptA, scriptB, "bin/run.sh", ":makeScript", "run-0", "run-1"
+        )
+        assertNotNull(singleDiff, "Expected permission diff for 0755 vs 0644")
+        assertEquals("file_permission_diff", singleDiff!!.kind)
+        assertEquals(listOf("permission_difference"), singleDiff.summaryKinds)
+        assertTrue(
+            singleDiff.entryDiffs.single().detail.contains("0755") &&
+                singleDiff.entryDiffs.single().detail.contains("0644"),
+            singleDiff.entryDiffs.single().detail
+        )
+
+        val dirDiff = RewindArtifactAuditor.diffDirectories(dirA, dirB, "A", "B")
+        assertEquals(1, dirDiff.examinedArtifacts)
+        assertEquals(1, dirDiff.differences.size)
+        assertEquals("bin/run.sh", dirDiff.differences.single().artifactPath)
+
+        val rootsDiff = RewindArtifactAuditor.diffRoots(scriptA, scriptB, "A", "B")
+        assertEquals(1, rootsDiff.differences.size)
+        assertEquals(listOf("permission_difference"), rootsDiff.differences.single().summaryKinds)
+
+        // Matching 0755 vs 0755 or umask-only non-exec 0644 vs 0664 must NOT flag a diff
+        Files.setPosixFilePermissions(scriptB.toPath(), Files.getPosixFilePermissions(scriptA.toPath()))
+        assertNull(
+            RewindArtifactAuditor.diffArtifacts(scriptA, scriptB, "bin/run.sh", ":makeScript", "run-0", "run-1")
+        )
+        Files.setPosixFilePermissions(
+            scriptA.toPath(),
+            setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.GROUP_READ, PosixFilePermission.OTHERS_READ)
+        )
+        Files.setPosixFilePermissions(
+            scriptB.toPath(),
+            setOf(
+                PosixFilePermission.OWNER_READ,
+                PosixFilePermission.OWNER_WRITE,
+                PosixFilePermission.GROUP_READ,
+                PosixFilePermission.GROUP_WRITE,
+                PosixFilePermission.OTHERS_READ
+            )
+        )
+        assertNull(
+            RewindArtifactAuditor.diffArtifacts(scriptA, scriptB, "bin/run.sh", ":makeScript", "run-0", "run-1")
+        )
+
+        // 2. RewindMatrixAndCleanupSupport.hashBuildOutputs & snapshotBuildOutputs reflect executable parity
+        val wsExec = File(tempDir, "ws-exec").apply { mkdirs() }
+        val wsNonExec = File(tempDir, "ws-nonexec").apply { mkdirs() }
+        val outExec = File(wsExec, "build/bin/tool.sh").apply {
+            parentFile.mkdirs()
+            writeText("#!/bin/sh\necho tool\n")
+            setExecutable(true, false)
+        }
+        val outNonExec = File(wsNonExec, "build/bin/tool.sh").apply {
+            parentFile.mkdirs()
+            writeText("#!/bin/sh\necho tool\n")
+            setExecutable(false, false)
+        }
+        assertTrue(outExec.canExecute())
+        assertFalse(outNonExec.canExecute())
+        val mapExec = RewindMatrixAndCleanupSupport.hashBuildOutputs(wsExec, emptyList())
+        val mapNonExec = RewindMatrixAndCleanupSupport.hashBuildOutputs(wsNonExec, emptyList())
+        assertNotEquals(mapExec["build/bin/tool.sh"], mapNonExec["build/bin/tool.sh"])
+        assertNotEquals(
+            RewindMatrixAndCleanupSupport.signatureSha256(mapExec),
+            RewindMatrixAndCleanupSupport.signatureSha256(mapNonExec)
+        )
+
+        val snapExec = File(tempDir, "snap-exec")
+        RewindMatrixAndCleanupSupport.snapshotBuildOutputs(wsExec, snapExec)
+        assertTrue(Files.isExecutable(File(snapExec, "build/bin/tool.sh").toPath()))
+
+        // 3. End-to-end rewindDiffArtifacts & rewindStateMatrix fail when executable permissions drift
+        val (initScriptFile, pluginJar) = RewindBuildOrchestratorsTestSupport.prepareInitAndPluginJar(tempDir)
+        val diffProj = File(tempDir, "diff-perm-proj").apply { mkdirs() }
+        File(diffProj, "settings.gradle.kts").writeText("rootProject.name = \"diff-perm\"\n")
+        File(diffProj, "build.gradle.kts").writeText("")
+        val diffFailResult = GradleRunner.create()
+            .withProjectDir(diffProj)
+            .withArguments(
+                "rewindDiffArtifacts",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.artifactA=${outExec.absolutePath}",
+                "-Prewind.artifactB=${outNonExec.absolutePath}",
+                "--max-workers=2",
+                "-Dorg.gradle.daemon=false"
+            )
+            .buildAndFail()
+        assertTrue(diffFailResult.output.contains("permission_difference"), diffFailResult.output)
+
+        val matrixProj = File(tempDir, "matrix-perm-proj").apply { mkdirs() }
+        File(matrixProj, "settings.gradle.kts").writeText("rootProject.name = \"matrix-perm\"\n")
+        File(matrixProj, "build.gradle.kts").writeText(
+            """
+            plugins {
+                base
+            }
+
+            val genScript by tasks.registering {
+                val outFile = layout.buildDirectory.file("bin/run.sh")
+                outputs.file(outFile)
+                outputs.upToDateWhen { false }
+                doLast {
+                    val f = outFile.get().asFile
+                    val existed = f.exists()
+                    f.parentFile.mkdirs()
+                    f.writeText("#!/bin/sh\necho identical-bytes\n")
+                    f.setExecutable(!existed, false)
+                }
+            }
+            """.trimIndent()
+        )
+        val matrixResult = GradleRunner.create()
+            .withProjectDir(matrixProj)
+            .withArguments(
+                "rewindStateMatrix",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.buildTasks=genScript",
+                "-Prewind.outputFiles=build/bin/*.sh",
+                "--max-workers=2",
+                "-Dorg.gradle.daemon=false"
+            )
+            .buildAndFail()
+        val matrixReportFile = File(matrixProj, "build/reports/rewind/state-matrix.json")
+        assertTrue(matrixReportFile.isFile, matrixResult.output)
+        val matrixReport = RewindJson.asObject(RewindJson.parse(matrixReportFile.readText()))
+        assertEquals("state_matrix_drift", RewindJson.asString(matrixReport["status"]), matrixReportFile.readText())
+        val flips = RewindJson.asArray(matrixReport["axisFlips"]).map { RewindJson.asObject(it) }
+        val cleanVsInc = flips.first { RewindJson.asString(it["axis"]) == "clean_vs_incremental" }
+        assertTrue(RewindJson.asBoolean(cleanVsInc["outputHashFlipped"]), matrixReportFile.readText())
+        assertTrue(
+            "build/bin/run.sh" in RewindJson.asStringList(cleanVsInc["differingArtifacts"]),
+            matrixReportFile.readText()
+        )
     }
 }

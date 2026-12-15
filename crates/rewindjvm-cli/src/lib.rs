@@ -3448,4 +3448,156 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
         let fp4 = resolved.adapter.launch_fingerprint(&req);
         assert_ne!(fp3, fp4);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn w_rust_01_w_rust_02_jvm_backend_tracks_patch_module_and_agent_manifest_classpath() {
+        use crate::agent::tests::{
+            write_executable_java_stub, write_fake_file, EnvVarGuard, TestTempDir,
+        };
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_cli_common::commands::detect_inputs_drift;
+        use rewind_core::runner::RunMode;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env = EnvVarGuard::acquire(&[
+            "JAVA_HOME",
+            "REWIND_SKIP_GRADLE_PROBE",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+        ]);
+        _env.remove("REWIND_SKIP_GRADLE_PROBE");
+        _env.remove("JAVA_TOOL_OPTIONS");
+        _env.remove("_JAVA_OPTIONS");
+        _env.remove("JDK_JAVA_OPTIONS");
+
+        let root = TestTempDir::new("w-rust-01-02-backend");
+        let root_canon = std::fs::canonicalize(root.path()).unwrap();
+        let sub_dir = root_canon.join("subproject");
+        let jdk_dir = root_canon.join("jdk");
+        let java_exe = jdk_dir.join("bin/java");
+        write_executable_java_stub(&java_exe, "21.0.5");
+        _env.set("JAVA_HOME", &jdk_dir);
+
+        let agent_jar = root_canon.join("agent.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+        let main_jar = sub_dir.join("main.jar");
+        write_fake_file(&main_jar, &build_stored_jar_for_lib_test(&[("A.class", b"a1")]));
+
+        let patch_jar = sub_dir.join("patches/base.jar");
+        let patch_dir_cls = sub_dir.join("patches/dir/java/sql/Extra.class");
+        let extra_agent = sub_dir.join("agents/custom.jar");
+        let extra_agent_dep = sub_dir.join("agents/libs/agent-dep.jar");
+        write_fake_file(&patch_jar, b"PK\x03\x04patch-v1");
+        write_fake_file(&patch_dir_cls, b"extra-v1");
+        write_fake_file(
+            &extra_agent_dep,
+            &build_stored_jar_for_lib_test(&[("D.class", b"dep-v1")]),
+        );
+        write_fake_file(
+            &extra_agent,
+            &build_stored_jar_for_lib_test(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: libs/agent-dep.jar\r\n",
+            )]),
+        );
+
+        let gradlew = root_canon.join("gradlew");
+        std::fs::write(
+            &gradlew,
+            format!(
+                "#!/bin/sh\n\
+                 echo 'REWIND_TEST_TASK_PATH=:subproject:test'\n\
+                 echo 'REWIND_TEST_PROJECT_DIR={sub}'\n\
+                 echo 'REWIND_TEST_WORKING_DIR={sub}'\n\
+                 echo 'REWIND_TEST_CLASSES_DIRS=main.jar'\n\
+                 echo 'REWIND_TEST_CLASSPATH=main.jar'\n\
+                 echo 'REWIND_TEST_JVM_ARGS_JSON=[]'\n\
+                 echo 'REWIND_TEST_SYSPROPS_JSON={{}}'\n",
+                sub = sub_dir.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--no-cache",
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--gradle-task",
+            ":subproject:test",
+            "--jvm-arg",
+            "--patch-module=java.base=patches/base.jar",
+            "--jvm-arg",
+            "--patch-module",
+            "--jvm-arg",
+            "java.sql=patches/dir",
+            "--jvm-arg",
+            "-javaagent:agents/custom.jar=mode=1",
+            "--",
+            "SubTest#m",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let resolved = (JvmBackend { extra: cli.extra })
+            .resolve_for_check_in(&check_args, 1_000_000, &root_canon)
+            .unwrap();
+        assert!(!is_uncacheable_inputs_hash(&resolved.inputs_hash));
+
+        let mut req = dummy_run_request("SubTest#m");
+        req.mode = RunMode::Check;
+        let cmd = resolved
+            .adapter
+            .build_command(&req, &root_canon, &root_canon.join(".worker_config.json"))
+            .unwrap();
+        let fp1 = resolved.adapter.launch_fingerprint(&req);
+        assert!(!is_uncacheable_inputs_hash(&fp1));
+
+        let mut rec = dummy_run_record(&java_exe, &agent_jar);
+        rec.runtime_version = resolved.runtime_version.clone();
+        rec.target = resolved.target.clone();
+        rec.max_steps = check_args.max_steps;
+        rec.timeout_virtual_ns = 1_000_000;
+        rec.timezone = resolved.timezone.clone();
+        rec.locale = resolved.locale.clone();
+        rec.inputs_hash = resolved.inputs_hash.clone();
+        rec.command = std::iter::once(cmd.program.clone())
+            .chain(cmd.args.clone())
+            .collect();
+
+        let plain = JvmBackend {
+            extra: JvmCliExtra::default(),
+        };
+
+        // W-RUST-01: mutating inline --patch-module JAR invalidates inputs_hash and launch_fingerprint.
+        write_fake_file(&patch_jar, b"PK\x03\x04patch-v2");
+        let m1 = plain.resolve_for_existing_detailed_in(&rec, &root_canon).unwrap();
+        assert_ne!(m1.inputs_hash.as_deref(), Some(resolved.inputs_hash.as_str()));
+        assert!(detect_inputs_drift(&resolved.inputs_hash, m1.inputs_hash.as_deref().unwrap()).is_some());
+        let fp2 = resolved.adapter.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        // W-RUST-01: mutating two-token --patch-module dir invalidates inputs_hash and launch_fingerprint.
+        write_fake_file(&patch_dir_cls, b"extra-v2");
+        let m2 = plain.resolve_for_existing_detailed_in(&rec, &root_canon).unwrap();
+        assert_ne!(m2.inputs_hash, m1.inputs_hash);
+        let fp3 = resolved.adapter.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3);
+
+        // W-RUST-02: mutating -javaagent manifest Class-Path dep invalidates inputs_hash and launch_fingerprint.
+        write_fake_file(
+            &extra_agent_dep,
+            &build_stored_jar_for_lib_test(&[("D.class", b"dep-v2")]),
+        );
+        let m3 = plain.resolve_for_existing_detailed_in(&rec, &root_canon).unwrap();
+        assert_ne!(m3.inputs_hash, m2.inputs_hash);
+        let fp4 = resolved.adapter.launch_fingerprint(&req);
+        assert_ne!(fp3, fp4);
+    }
 }

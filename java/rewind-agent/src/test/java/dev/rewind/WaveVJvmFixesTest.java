@@ -1171,9 +1171,9 @@ public class WaveVJvmFixesTest {
                 drvCls.getMethod("readIntData").invoke(drv);
                 RewindHooks.threadJoin(t1Int, "V06.java", 2);
 
-                // Long AQS: count=2 initially, T1 writes longData, calls releaseShared(1) -> returns FALSE (2->1);
-                // another thread finishes countDown(1)->true, then T2 awaits and reads longData: NO HB from T1!
-                Object longLatch = longLatchCls.getConstructor(long.class).newInstance(2L);
+                // Long AQS: count=0 initially, T1 writes longData, calls releaseShared(1) -> returns FALSE (no-op);
+                // T2 calls await() (succeeds because count==0) and reads longData -> MUST be a data race!
+                Object longLatch = longLatchCls.getConstructor(long.class).newInstance(0L);
                 AtomicBoolean t1LongDone = new AtomicBoolean(false);
                 RewindThread t1Long = spawn(() -> {
                     drvCls.getMethod("writeLongData", int.class).invoke(drv, 22);
@@ -1184,7 +1184,6 @@ public class WaveVJvmFixesTest {
                 while (!t1LongDone.get()) {
                     RewindHooks.threadYield("V06.java", 3);
                 }
-                assertTrue((Boolean) longLatchCls.getMethod("countDown", long.class).invoke(longLatch, 1L));
                 longLatchCls.getMethod("await").invoke(longLatch);
                 drvCls.getMethod("readLongData").invoke(drv);
                 RewindHooks.threadJoin(t1Long, "V06.java", 4);

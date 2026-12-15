@@ -24,6 +24,10 @@ import contextlib
 import contextvars
 import datetime
 import errno
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 import gc
 import glob
 import heapq
@@ -94,6 +98,31 @@ _SHIELDED_TASKS: weakref.WeakSet[Any] = weakref.WeakSet()
 _IN_REAL_WAIT_THREADS: dict[int, int] = {}
 _REAL_WAIT_DEADLINES: dict[int, list[tuple[Any, float | None]]] = {}
 _MP_POOL_INIT_LOCK = _orig.orig_Lock()
+_TRACKED_FD_LOCK = _orig.orig_Lock()
+_TRACKED_OPEN_FD_PATHS: dict[int, str] = {}
+_AT_FDCWD: int | None = getattr(os, "AT_FDCWD", None)
+_WALL_CLOCK_IDS: frozenset[int] = frozenset(
+    val
+    for name in ("CLOCK_REALTIME", "CLOCK_REALTIME_COARSE", "CLOCK_REALTIME_ALARM", "CLOCK_TAI")
+    for val in (getattr(time, name, None),)
+    if isinstance(val, int)
+)
+_MONOTONIC_CLOCK_IDS: frozenset[int] = frozenset(
+    val
+    for name in (
+        "CLOCK_MONOTONIC",
+        "CLOCK_MONOTONIC_RAW",
+        "CLOCK_MONOTONIC_RAW_APPROX",
+        "CLOCK_MONOTONIC_COARSE",
+        "CLOCK_BOOTTIME",
+        "CLOCK_BOOTTIME_ALARM",
+        "CLOCK_UPTIME",
+        "CLOCK_UPTIME_RAW",
+        "CLOCK_UPTIME_RAW_APPROX",
+    )
+    for val in (getattr(time, name, None),)
+    if isinstance(val, int)
+)
 _ZERO_DELAY_TIMER_REFS: dict[int, weakref.ref[Any]] = {}
 _SENTINEL = object()
 _ORIG_UUID7 = getattr(uuid, "uuid7", None)
@@ -2256,6 +2285,58 @@ def _rewind_ctime(secs: float | None = None) -> str:
             _record_clock_manifest_only(sched, "time.ctime", start_depth=3)
             return _orig.orig_ctime(sched.read_time_ns(loc=loc) / 1_000_000_000.0)
     return _orig.orig_ctime(secs)
+
+
+def _rewind_clock_gettime_ns(clk_id: int, /) -> int:
+    if isinstance(clk_id, int) and not isinstance(clk_id, bool):
+        sched = get_active_scheduler()
+        if sched is not None:
+            if clk_id in _WALL_CLOCK_IDS:
+                loc = _caller_loc(sched) if sched.clock_chaos else ""
+                return _handle_clock_read(
+                    sched, "time.clock_gettime_ns", sched.read_time_ns(loc=loc), is_int=True
+                )  # type: ignore[return-value]
+            if clk_id in _MONOTONIC_CLOCK_IDS:
+                return _handle_clock_read(
+                    sched, "time.clock_gettime_ns", sched.read_monotonic_ns(), is_int=True
+                )  # type: ignore[return-value]
+    assert _orig.orig_clock_gettime_ns is not None
+    return _orig.orig_clock_gettime_ns(clk_id)
+
+
+def _rewind_clock_gettime(clk_id: int, /) -> float:
+    if isinstance(clk_id, int) and not isinstance(clk_id, bool):
+        sched = get_active_scheduler()
+        if sched is not None:
+            if clk_id in _WALL_CLOCK_IDS:
+                loc = _caller_loc(sched) if sched.clock_chaos else ""
+                return _handle_clock_read(
+                    sched,
+                    "time.clock_gettime",
+                    sched.read_time_ns(loc=loc) / 1_000_000_000.0,
+                    is_int=False,
+                )
+            if clk_id in _MONOTONIC_CLOCK_IDS:
+                return _handle_clock_read(
+                    sched,
+                    "time.clock_gettime",
+                    sched.read_monotonic_ns() / 1_000_000_000.0,
+                    is_int=False,
+                )
+    assert _orig.orig_clock_gettime is not None
+    return _orig.orig_clock_gettime(clk_id)
+
+
+def _rewind_strftime(format: str, t: Any = _SENTINEL, /) -> str:
+    if t is _SENTINEL:
+        sched = get_active_scheduler()
+        if sched is not None and isinstance(format, str):
+            loc = _caller_loc(sched) if sched.clock_chaos else ""
+            _record_clock_manifest_only(sched, "time.strftime", start_depth=3)
+            local_t = _orig.orig_localtime(sched.read_time_ns(loc=loc) / 1_000_000_000.0)
+            return _orig.orig_strftime(format, local_t)
+        return _orig.orig_strftime(format)
+    return _orig.orig_strftime(format, t)
 
 
 def _patched_os_stat(*args: Any, **kwargs: Any) -> Any:
@@ -5012,6 +5093,65 @@ def _patched_Path_rglob(self: Any, *args: Any, **kwargs: Any) -> Any:
     )
 
 
+def _run_pre_fs_checks(
+    sched: Any,
+    path: Any,
+    op: str,
+    loc: str,
+    ident: int,
+    *,
+    need_hermetic: bool,
+    need_temp: bool,
+) -> None:
+    if need_hermetic:
+        _IN_HERMETIC_FS_HOOK.add(ident)
+        try:
+            with _orig.suspend_blockbuster():
+                sched.check_hermetic_fs(path, op=op, loc=loc)
+        finally:
+            _IN_HERMETIC_FS_HOOK.discard(ident)
+    if need_temp:
+        rec_temp = getattr(sched, "record_temp_access", None)
+        if rec_temp is not None:
+            _IN_MANIFEST_HOOK.add(ident)
+            try:
+                with _orig.suspend_blockbuster():
+                    rec_temp(path, op, loc=loc)
+            finally:
+                _IN_MANIFEST_HOOK.discard(ident)
+
+
+def _resolve_dir_fd_path(dir_fd: int) -> str | None:
+    if isinstance(dir_fd, bool) or not isinstance(dir_fd, int) or dir_fd < 0:
+        return None
+    with _orig.suspend_blockbuster():
+        if fcntl is not None and hasattr(fcntl, "F_GETPATH"):
+            try:
+                raw = fcntl.fcntl(dir_fd, fcntl.F_GETPATH, b"\x00" * 1024)
+                raw_path = raw.split(b"\x00", 1)[0]
+                if raw_path:
+                    return os.fsdecode(raw_path)
+            except OSError as exc:
+                if exc.errno == errno.EBADF:
+                    with _TRACKED_FD_LOCK:
+                        _TRACKED_OPEN_FD_PATHS.pop(dir_fd, None)
+                    return None
+        try:
+            target = os.readlink(f"/proc/self/fd/{dir_fd}")
+            if target and os.path.isabs(target):
+                return target
+        except OSError:
+            pass
+        try:
+            _orig.orig_os_fstat(dir_fd)
+        except OSError:
+            with _TRACKED_FD_LOCK:
+                _TRACKED_OPEN_FD_PATHS.pop(dir_fd, None)
+            return None
+        with _TRACKED_FD_LOCK:
+            return _TRACKED_OPEN_FD_PATHS.get(dir_fd)
+
+
 def _before_fs_op(path: Any, op: str, *, start_depth: int = 3) -> tuple[Any, bool]:
     if isinstance(path, int):
         return None, True
@@ -5031,23 +5171,61 @@ def _before_fs_op(path: Any, op: str, *, start_depth: int = 3) -> tuple[Any, boo
     )
     if skip:
         return None, True
-    if need_hermetic:
-        _IN_HERMETIC_FS_HOOK.add(ident)
-        try:
-            with _orig.suspend_blockbuster():
-                sched.check_hermetic_fs(path, op=op, loc=loc)
-        finally:
-            _IN_HERMETIC_FS_HOOK.discard(ident)
-    if need_temp:
-        rec_temp = getattr(sched, "record_temp_access", None)
-        if rec_temp is not None:
-            _IN_MANIFEST_HOOK.add(ident)
+    _run_pre_fs_checks(sched, path, op, loc, ident, need_hermetic=need_hermetic, need_temp=need_temp)
+    return sched, False
+
+
+def _before_dir_fd_fs_op(
+    path: Any,
+    op: str,
+    *,
+    dir_fd: int | None = None,
+    start_depth: int = 4,
+) -> tuple[Any, Any, str | None, bool]:
+    if isinstance(path, int):
+        return None, path, None, True
+    try:
+        raw_p = os.fspath(path)
+    except TypeError:
+        return None, path, None, True
+    uses_dir_fd = dir_fd is not None and (_AT_FDCWD is None or dir_fd != _AT_FDCWD)
+    if not uses_dir_fd or os.path.isabs(raw_p):
+        sched, skip = _before_fs_op(path, op, start_depth=start_depth)
+        return sched, path, None, skip
+
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        return None, path, None, True
+    ident = _orig.orig_get_ident()
+    if ident in _IN_HERMETIC_FS_HOOK or ident in _IN_MANIFEST_HOOK:
+        return None, path, None, True
+    need_hermetic = bool(sched.hermetic_fs_active)
+    need_temp = getattr(sched, "temp_tracker", None) is not None
+    need_manifest = bool(getattr(sched, "record_manifest", False))
+    if not (need_hermetic or need_temp or need_manifest):
+        return None, path, None, True
+    skip, loc = _inspect_fs_caller(
+        sched, _HERMETIC_WRAPPER_MODULES, _HERMETIC_INTERNAL_SKIP_PREFIXES, start_depth=start_depth
+    )
+    if skip:
+        return None, path, None, True
+
+    resolved_dir = _resolve_dir_fd_path(dir_fd)  # type: ignore[arg-type]
+    if resolved_dir is None:
+        if need_hermetic:
+            _IN_HERMETIC_FS_HOOK.add(ident)
             try:
                 with _orig.suspend_blockbuster():
-                    rec_temp(path, op, loc=loc)
+                    sched.check_unresolvable_dir_fd_fs(dir_fd, raw_p, op=op, loc=loc)  # type: ignore[arg-type]
             finally:
-                _IN_MANIFEST_HOOK.discard(ident)
-    return sched, False
+                _IN_HERMETIC_FS_HOOK.discard(ident)
+        return sched, None, None, True
+
+    effective_path = _orig.orig_path_join(resolved_dir, os.fsdecode(raw_p))
+    _run_pre_fs_checks(
+        sched, effective_path, op, loc, ident, need_hermetic=need_hermetic, need_temp=need_temp
+    )
+    return sched, effective_path, resolved_dir, False
 
 
 def _after_fs_manifest(
@@ -5161,23 +5339,50 @@ def _patched_io_open(
     return fp
 
 
+def _track_opened_fd_path(fd: int, path: Any, dir_fd: int | None, resolved_dir: str | None) -> None:
+    tracked_path: str | None = None
+    if not isinstance(path, int):
+        try:
+            raw_p = os.fspath(path)
+        except TypeError:
+            raw_p = None
+        if raw_p is not None:
+            uses_dir_fd = dir_fd is not None and (_AT_FDCWD is None or dir_fd != _AT_FDCWD)
+            if not uses_dir_fd or os.path.isabs(raw_p):
+                tracked_path = _orig.safe_abspath(raw_p)
+            else:
+                if resolved_dir is None:
+                    resolved_dir = _resolve_dir_fd_path(dir_fd)  # type: ignore[arg-type]
+                if resolved_dir is not None:
+                    tracked_path = _orig.orig_path_normpath(
+                        _orig.orig_path_join(resolved_dir, os.fsdecode(raw_p))
+                    )
+    with _TRACKED_FD_LOCK:
+        if tracked_path is not None:
+            _TRACKED_OPEN_FD_PATHS[fd] = tracked_path
+        else:
+            _TRACKED_OPEN_FD_PATHS.pop(fd, None)
+
+
 def _patched_os_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
-    sched: Any = None
-    skip = True
-    is_write = False
-    is_read = False
-    if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
-        write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
-        is_write = bool(flags & write_flags)
-        is_read = (flags & os.O_ACCMODE) in (os.O_RDONLY, os.O_RDWR)
-        op = "fs.write" if is_write else "fs.read"
-        sched, skip = _before_fs_op(path, op)
-        if is_sota_enabled():
-            _check_sota_fs_case_mismatch(path, sched, get_sota_config())
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+    is_write = bool(flags & write_flags)
+    is_read = (flags & os.O_ACCMODE) in (os.O_RDONLY, os.O_RDWR)
+    op = "fs.write" if is_write else "fs.read"
+    sched, effective_path, resolved_dir, skip = _before_dir_fd_fs_op(path, op, dir_fd=dir_fd)
+    if effective_path is not None and not isinstance(effective_path, int) and is_sota_enabled():
+        _check_sota_fs_case_mismatch(effective_path, sched, get_sota_config())
     fd = _orig.orig_os_open(path, flags, mode, dir_fd=dir_fd)
-    if not skip:
-        _after_fs_manifest(sched, path, record_read=is_read, record_write=is_write)
+    _track_opened_fd_path(fd, path, dir_fd, resolved_dir)
+    if not skip and effective_path is not None:
+        _after_fs_manifest(sched, effective_path, record_read=is_read, record_write=is_write)
     return fd
+
+
+def _patched_os_close(fd: int) -> None:
+    with _TRACKED_FD_LOCK:
+        _TRACKED_OPEN_FD_PATHS.pop(fd, None)
+    _orig.orig_os_close(fd)
 
 
 def _patched_os_read(fd: int, n: int) -> bytes:
@@ -5197,43 +5402,31 @@ def _patched_os_write(fd: int, data: Any) -> int:
 
 
 def _patched_os_remove(path: Any, *, dir_fd: int | None = None) -> None:
-    sched: Any = None
-    skip = True
-    if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
-        sched, skip = _before_fs_op(path, "fs.delete")
+    sched, effective_path, _resolved_dir, skip = _before_dir_fd_fs_op(path, "fs.delete", dir_fd=dir_fd)
     _orig.orig_os_remove(path, dir_fd=dir_fd)
-    if not skip:
-        _after_fs_manifest(sched, path, record_write=True)
+    if not skip and effective_path is not None:
+        _after_fs_manifest(sched, effective_path, record_write=True)
 
 
 def _patched_os_unlink(path: Any, *, dir_fd: int | None = None) -> None:
-    sched: Any = None
-    skip = True
-    if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
-        sched, skip = _before_fs_op(path, "fs.delete")
+    sched, effective_path, _resolved_dir, skip = _before_dir_fd_fs_op(path, "fs.delete", dir_fd=dir_fd)
     _orig.orig_os_unlink(path, dir_fd=dir_fd)
-    if not skip:
-        _after_fs_manifest(sched, path, record_write=True)
+    if not skip and effective_path is not None:
+        _after_fs_manifest(sched, effective_path, record_write=True)
 
 
 def _patched_os_rmdir(path: Any, *, dir_fd: int | None = None) -> None:
-    sched: Any = None
-    skip = True
-    if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
-        sched, skip = _before_fs_op(path, "fs.delete")
+    sched, effective_path, _resolved_dir, skip = _before_dir_fd_fs_op(path, "fs.delete", dir_fd=dir_fd)
     _orig.orig_os_rmdir(path, dir_fd=dir_fd)
-    if not skip:
-        _after_fs_manifest(sched, path, record_write=True)
+    if not skip and effective_path is not None:
+        _after_fs_manifest(sched, effective_path, record_write=True)
 
 
 def _patched_os_mkdir(path: Any, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
-    sched: Any = None
-    skip = True
-    if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
-        sched, skip = _before_fs_op(path, "fs.mkdir")
+    sched, effective_path, _resolved_dir, skip = _before_dir_fd_fs_op(path, "fs.mkdir", dir_fd=dir_fd)
     _orig.orig_os_mkdir(path, mode, dir_fd=dir_fd)
-    if not skip:
-        _after_fs_manifest(sched, path, record_write=True)
+    if not skip and effective_path is not None:
+        _after_fs_manifest(sched, effective_path, record_write=True)
 
 
 def _patched_os_makedirs(name: Any, mode: int = 0o777, exist_ok: bool = False) -> None:
@@ -5256,37 +5449,25 @@ def _patched_os_makedirs(name: Any, mode: int = 0o777, exist_ok: bool = False) -
 def _patched_os_rename(
     src: Any, dst: Any, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None
 ) -> None:
-    sched1: Any = None
-    skip1 = True
-    sched2: Any = None
-    skip2 = True
-    if not isinstance(src, int) and (src_dir_fd is None or os.path.isabs(src)):
-        sched1, skip1 = _before_fs_op(src, "fs.write")
-    if not isinstance(dst, int) and (dst_dir_fd is None or os.path.isabs(dst)):
-        sched2, skip2 = _before_fs_op(dst, "fs.write")
+    sched1, eff_src, _dir1, skip1 = _before_dir_fd_fs_op(src, "fs.write", dir_fd=src_dir_fd)
+    sched2, eff_dst, _dir2, skip2 = _before_dir_fd_fs_op(dst, "fs.write", dir_fd=dst_dir_fd)
     _orig.orig_os_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
-    if not skip1:
-        _after_fs_manifest(sched1, src, record_write=True)
-    if not skip2:
-        _after_fs_manifest(sched2, dst, record_write=True)
+    if not skip1 and eff_src is not None:
+        _after_fs_manifest(sched1, eff_src, record_write=True)
+    if not skip2 and eff_dst is not None:
+        _after_fs_manifest(sched2, eff_dst, record_write=True)
 
 
 def _patched_os_replace(
     src: Any, dst: Any, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None
 ) -> None:
-    sched1: Any = None
-    skip1 = True
-    sched2: Any = None
-    skip2 = True
-    if not isinstance(src, int) and (src_dir_fd is None or os.path.isabs(src)):
-        sched1, skip1 = _before_fs_op(src, "fs.write")
-    if not isinstance(dst, int) and (dst_dir_fd is None or os.path.isabs(dst)):
-        sched2, skip2 = _before_fs_op(dst, "fs.write")
+    sched1, eff_src, _dir1, skip1 = _before_dir_fd_fs_op(src, "fs.write", dir_fd=src_dir_fd)
+    sched2, eff_dst, _dir2, skip2 = _before_dir_fd_fs_op(dst, "fs.write", dir_fd=dst_dir_fd)
     _orig.orig_os_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
-    if not skip1:
-        _after_fs_manifest(sched1, src, record_write=True)
-    if not skip2:
-        _after_fs_manifest(sched2, dst, record_write=True)
+    if not skip1 and eff_src is not None:
+        _after_fs_manifest(sched1, eff_src, record_write=True)
+    if not skip2 and eff_dst is not None:
+        _after_fs_manifest(sched2, eff_dst, record_write=True)
 
 
 # ----------------------------------------------------------------------
@@ -6815,6 +6996,7 @@ def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
         (_orig.orig_localtime, _rewind_localtime),
         (_orig.orig_gmtime, _rewind_gmtime),
         (_orig.orig_ctime, _rewind_ctime),
+        (_orig.orig_strftime, _rewind_strftime),
         (_orig.orig_Thread, RewindThread),
         (_orig.orig_Timer, RewindTimer),
         (_orig.orig_stdlib_Lock, RewindLock),
@@ -6859,6 +7041,10 @@ def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
         (_orig.orig_datetime, dt_cls),
         (_orig.orig_date, date_cls),
     ]
+    if _orig.orig_clock_gettime is not None:
+        pairs.append((_orig.orig_clock_gettime, _rewind_clock_gettime))
+    if _orig.orig_clock_gettime_ns is not None:
+        pairs.append((_orig.orig_clock_gettime_ns, _rewind_clock_gettime_ns))
     if _orig.orig_asyncio_timeout is not None:
         pairs.append((_orig.orig_asyncio_timeout, _patched_asyncio_timeout))
     if _orig.orig_asyncio_timeout_at is not None:
@@ -7912,6 +8098,11 @@ def install_patches(
     time.localtime = _rewind_localtime
     time.gmtime = _rewind_gmtime
     time.ctime = _rewind_ctime
+    if _orig.orig_clock_gettime is not None:
+        time.clock_gettime = _rewind_clock_gettime
+    if _orig.orig_clock_gettime_ns is not None:
+        time.clock_gettime_ns = _rewind_clock_gettime_ns
+    time.strftime = _rewind_strftime
     use_plain_dt = _should_use_plain_datetime()
     cur_dt = datetime.datetime
     if type(cur_dt) is type or cur_dt in _REWIND_DATETIME_CLASSES:
@@ -8009,6 +8200,7 @@ def install_patches(
     builtins.open = _patched_builtins_open  # type: ignore[assignment]
     io.open = _patched_io_open  # type: ignore[assignment]
     os.open = _patched_os_open  # type: ignore[assignment]
+    os.close = _patched_os_close  # type: ignore[assignment]
     os.read = _patched_os_read  # type: ignore[assignment]
     os.write = _patched_os_write  # type: ignore[assignment]
     os.remove = _patched_os_remove  # type: ignore[assignment]
@@ -8186,6 +8378,11 @@ def uninstall_patches() -> None:
     time.localtime = _orig.orig_localtime
     time.gmtime = _orig.orig_gmtime
     time.ctime = _orig.orig_ctime
+    if _orig.orig_clock_gettime is not None:
+        time.clock_gettime = _orig.orig_clock_gettime
+    if _orig.orig_clock_gettime_ns is not None:
+        time.clock_gettime_ns = _orig.orig_clock_gettime_ns
+    time.strftime = _orig.orig_strftime
     if _PATCHED_DATETIME:
         datetime.datetime = _orig.orig_datetime  # type: ignore[misc]
         _PATCHED_DATETIME = False
@@ -8275,6 +8472,9 @@ def uninstall_patches() -> None:
     builtins.open = _orig.orig_builtins_open  # type: ignore[assignment]
     io.open = _orig.orig_io_open  # type: ignore[assignment]
     os.open = _orig.orig_os_open  # type: ignore[assignment]
+    os.close = _orig.orig_os_close  # type: ignore[assignment]
+    with _TRACKED_FD_LOCK:
+        _TRACKED_OPEN_FD_PATHS.clear()
     os.read = _orig.orig_os_read  # type: ignore[assignment]
     os.write = _ORIG_OS_WRITE  # type: ignore[assignment]
     os.remove = _orig.orig_os_remove  # type: ignore[assignment]

@@ -574,4 +574,29 @@ class RewindNestedBuildForwardingTest {
         assertFalse(args4.contains("--offline"), "Run 4 must NOT forward removed --offline: $args4")
         assertTrue(args4.contains("-Pinj=envinput"), "Run 4 child args: $args4")
     }
+
+    @Test
+    fun `W-GBN-01 configure and forwardedArgs handle live and custom StartParameter references cleanly`(
+        @TempDir projectDir: File
+    ) {
+        val project = org.gradle.testfixtures.ProjectBuilder.builder().withProjectDir(projectDir).build()
+        val task = project.tasks.register("nestedCheck", RewindCheckBuildTask::class.java).get()
+
+        project.gradle.startParameter.projectProperties = mapOf("projProp" to "fromProj")
+        project.gradle.startParameter.systemPropertiesArgs = mapOf("sysProp" to "fromSys")
+        project.gradle.startParameter.isOffline = true
+        RewindNestedBuildSupport.configure(task, project.gradle.startParameter)
+
+        val liveArgs = RewindNestedBuildSupport.forwardedArgs(task)
+        assertEquals(listOf("-DsysProp=fromSys", "-PprojProp=fromProj", "--offline"), liveArgs)
+
+        val customSp = org.gradle.StartParameter().apply {
+            projectProperties = mapOf("customProp" to "customVal")
+            systemPropertiesArgs = mapOf("customSys" to "sysVal")
+            isOffline = false
+        }
+        RewindNestedBuildSupport.configure(task, customSp)
+        val customArgs = RewindNestedBuildSupport.forwardedArgs(task)
+        assertEquals(listOf("-DcustomSys=sysVal", "-PcustomProp=customVal"), customArgs)
+    }
 }

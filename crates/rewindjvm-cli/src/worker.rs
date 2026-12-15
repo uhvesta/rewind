@@ -2234,4 +2234,162 @@ mod tests {
         let fp_missing = worker.launch_fingerprint(&req);
         assert!(rewind_core::hash::is_uncacheable_inputs_hash(&fp_missing));
     }
+
+    #[test]
+    fn w_rust_01_jvm_worker_tracks_patch_module_in_fingerprint() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"]);
+        for k in ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"] {
+            env::remove_var(k);
+        }
+
+        let dir = crate::agent::tests::TestTempDir::new("worker-w-rust-01");
+        let work_dir = dir.path().join("subproject");
+        let agent_jar = dir.path().join("rewind-agent-all.jar");
+        let p_jar1 = work_dir.join("patches/base.jar");
+        let p_dir_cls = work_dir.join("patches/dir/java/lang/H.class");
+        let p_jar2 = work_dir.join("patches/sql.jar");
+        let p_arg_jar = work_dir.join("patches/arg.jar");
+        let p_env_jar = work_dir.join("patches/env.jar");
+        for p in [&p_jar1, &p_dir_cls, &p_jar2, &p_arg_jar, &p_env_jar] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&agent_jar, b"PK\x03\x04rewind").unwrap();
+        std::fs::write(&p_jar1, b"PK\x03\x04p1-v1").unwrap();
+        std::fs::write(&p_dir_cls, b"H-v1").unwrap();
+        std::fs::write(&p_jar2, b"PK\x03\x04p2-v1").unwrap();
+        std::fs::write(&p_arg_jar, b"PK\x03\x04arg-v1").unwrap();
+        std::fs::write(&p_env_jar, b"PK\x03\x04env-v1").unwrap();
+
+        let argfile = work_dir.join("patch.args");
+        std::fs::write(&argfile, "--patch-module java.xml=patches/arg.jar\n").unwrap();
+
+        let pair = env::join_paths(["patches/base.jar", "patches/dir"])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let inline_flag = format!("--patch-module=java.base={pair}");
+        let mut worker = sample_worker(vec![
+            inline_flag.as_str(),
+            "--patch-module",
+            "java.sql=patches/sql.jar",
+            "@patch.args",
+        ]);
+        worker.agent_jar = agent_jar;
+        worker.work_dir = work_dir.clone();
+
+        env::set_var("JAVA_TOOL_OPTIONS", "--patch-module=java.logging=patches/env.jar");
+
+        let req = sample_req();
+        let cmd = worker
+            .build_command(&req, dir.path(), &dir.path().join(".worker_config.json"))
+            .unwrap();
+        assert!(cmd.args.windows(2).any(|w| {
+            w[0] == "--patch-module" && w[1] == format!("java.sql={}", p_jar2.display())
+        }));
+
+        let fp1 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+
+        std::fs::write(&p_jar1, b"PK\x03\x04p1-v2").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        std::fs::write(&p_dir_cls, b"H-v2").unwrap();
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3);
+
+        std::fs::write(&p_jar2, b"PK\x03\x04p2-v2").unwrap();
+        let fp4 = worker.launch_fingerprint(&req);
+        assert_ne!(fp3, fp4);
+
+        std::fs::write(&p_arg_jar, b"PK\x03\x04arg-v2").unwrap();
+        let fp5 = worker.launch_fingerprint(&req);
+        assert_ne!(fp4, fp5);
+
+        std::fs::write(&p_env_jar, b"PK\x03\x04env-v2").unwrap();
+        let fp6 = worker.launch_fingerprint(&req);
+        assert_ne!(fp5, fp6);
+
+        std::fs::remove_file(&p_jar2).unwrap();
+        assert!(rewind_core::hash::is_uncacheable_inputs_hash(
+            &worker.launch_fingerprint(&req)
+        ));
+    }
+
+    #[test]
+    fn w_rust_02_jvm_worker_tracks_javaagent_manifest_classpath_in_fingerprint() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"]);
+        for k in ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"] {
+            env::remove_var(k);
+        }
+
+        let dir = crate::agent::tests::TestTempDir::new("worker-w-rust-02");
+        let work_dir = dir.path().join("subproject");
+        let libs_dir = work_dir.join("agents/libs");
+        std::fs::create_dir_all(&libs_dir).unwrap();
+
+        let agent_jar = dir.path().join("rewind-agent-all.jar");
+        let top_agent = work_dir.join("agents/top.jar");
+        let top_dep = libs_dir.join("top-dep.jar");
+        let arg_agent = work_dir.join("agents/arg.jar");
+        let arg_dep = libs_dir.join("arg-dep.jar");
+        let env_agent = work_dir.join("agents/env.jar");
+        let env_dep = libs_dir.join("env-dep.jar");
+
+        std::fs::write(&agent_jar, b"PK\x03\x04rewind").unwrap();
+        std::fs::write(&top_dep, build_stored_jar(&[("T.class", b"t-v1")])).unwrap();
+        std::fs::write(
+            &top_agent,
+            build_stored_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: libs/top-dep.jar\r\n",
+            )]),
+        )
+        .unwrap();
+        std::fs::write(&arg_dep, build_stored_jar(&[("A.class", b"a-v1")])).unwrap();
+        std::fs::write(
+            &arg_agent,
+            build_stored_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: libs/arg-dep.jar\r\n",
+            )]),
+        )
+        .unwrap();
+        std::fs::write(&env_dep, build_stored_jar(&[("E.class", b"e-v1")])).unwrap();
+        std::fs::write(
+            &env_agent,
+            build_stored_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: libs/env-dep.jar\r\n",
+            )]),
+        )
+        .unwrap();
+
+        let argfile = work_dir.join("agents.args");
+        std::fs::write(&argfile, "-javaagent:agents/arg.jar\n").unwrap();
+
+        let mut worker = sample_worker(vec!["-javaagent:agents/top.jar=k=v", "@agents.args"]);
+        worker.agent_jar = agent_jar;
+        worker.work_dir = work_dir;
+
+        env::set_var("JAVA_TOOL_OPTIONS", "-javaagent:agents/env.jar=dbg");
+        let req = sample_req();
+
+        let fp1 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+
+        std::fs::write(&top_dep, build_stored_jar(&[("T.class", b"t-v2")])).unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        std::fs::write(&arg_dep, build_stored_jar(&[("A.class", b"a-v2")])).unwrap();
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3);
+
+        std::fs::write(&env_dep, build_stored_jar(&[("E.class", b"e-v2")])).unwrap();
+        let fp4 = worker.launch_fingerprint(&req);
+        assert_ne!(fp3, fp4);
+    }
 }

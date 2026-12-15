@@ -36,7 +36,106 @@ public final class RewindAqsHooks {
 
     private static final int MAX_STALLED_TIMED_PARKS = 3;
 
+    private static final Object UNSAFE;
+    private static final java.lang.reflect.Method UNSAFE_GET_INT_VOLATILE;
+    private static final java.lang.reflect.Method UNSAFE_GET_LONG_VOLATILE;
+    private static final long AQS_STATE_OFFSET;
+    private static final long AQLS_STATE_OFFSET;
+    private static final java.lang.reflect.Method AQS_GET_STATE;
+    private static final java.lang.reflect.Method AQLS_GET_STATE;
+
+    static {
+        Object unsafe = null;
+        java.lang.reflect.Method getIntVol = null;
+        java.lang.reflect.Method getLongVol = null;
+        long aqsOff = -1L;
+        long aqlsOff = -1L;
+        try {
+            Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+            java.lang.reflect.Field f = unsafeCls.getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            unsafe = f.get(null);
+            java.lang.reflect.Method offsetMethod = unsafeCls.getMethod(
+                    "objectFieldOffset", java.lang.reflect.Field.class);
+            getIntVol = unsafeCls.getMethod("getIntVolatile", Object.class, long.class);
+            getLongVol = unsafeCls.getMethod("getLongVolatile", Object.class, long.class);
+            aqsOff = ((Long) offsetMethod.invoke(
+                    unsafe, AbstractQueuedSynchronizer.class.getDeclaredField("state"))).longValue();
+            aqlsOff = ((Long) offsetMethod.invoke(
+                    unsafe, AbstractQueuedLongSynchronizer.class.getDeclaredField("state"))).longValue();
+        } catch (Throwable ignored) {
+            unsafe = null;
+            getIntVol = null;
+            getLongVol = null;
+            aqsOff = -1L;
+            aqlsOff = -1L;
+        }
+        UNSAFE = unsafe;
+        UNSAFE_GET_INT_VOLATILE = getIntVol;
+        UNSAFE_GET_LONG_VOLATILE = getLongVol;
+        AQS_STATE_OFFSET = aqsOff;
+        AQLS_STATE_OFFSET = aqlsOff;
+
+        java.lang.reflect.Method aqsGet = null;
+        if (aqsOff < 0L) {
+            try {
+                aqsGet = AbstractQueuedSynchronizer.class.getDeclaredMethod("getState");
+                aqsGet.setAccessible(true);
+            } catch (Throwable ignored) {
+                aqsGet = null;
+            }
+        }
+        AQS_GET_STATE = aqsGet;
+
+        java.lang.reflect.Method aqlsGet = null;
+        if (aqlsOff < 0L) {
+            try {
+                aqlsGet = AbstractQueuedLongSynchronizer.class.getDeclaredMethod("getState");
+                aqlsGet.setAccessible(true);
+            } catch (Throwable ignored) {
+                aqlsGet = null;
+            }
+        }
+        AQLS_GET_STATE = aqlsGet;
+    }
+
     private RewindAqsHooks() {
+    }
+
+    private static boolean canReadIntState() {
+        return (UNSAFE != null && UNSAFE_GET_INT_VOLATILE != null && AQS_STATE_OFFSET >= 0L)
+                || AQS_GET_STATE != null;
+    }
+
+    private static int readIntState(AbstractQueuedSynchronizer sync, int fallback) {
+        try {
+            if (UNSAFE != null && UNSAFE_GET_INT_VOLATILE != null && AQS_STATE_OFFSET >= 0L) {
+                return ((Integer) UNSAFE_GET_INT_VOLATILE.invoke(UNSAFE, sync, AQS_STATE_OFFSET)).intValue();
+            }
+            if (AQS_GET_STATE != null) {
+                return ((Integer) AQS_GET_STATE.invoke(sync)).intValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        return fallback;
+    }
+
+    private static boolean canReadLongState() {
+        return (UNSAFE != null && UNSAFE_GET_LONG_VOLATILE != null && AQLS_STATE_OFFSET >= 0L)
+                || AQLS_GET_STATE != null;
+    }
+
+    private static long readLongState(AbstractQueuedLongSynchronizer sync, long fallback) {
+        try {
+            if (UNSAFE != null && UNSAFE_GET_LONG_VOLATILE != null && AQLS_STATE_OFFSET >= 0L) {
+                return ((Long) UNSAFE_GET_LONG_VOLATILE.invoke(UNSAFE, sync, AQLS_STATE_OFFSET)).longValue();
+            }
+            if (AQLS_GET_STATE != null) {
+                return ((Long) AQLS_GET_STATE.invoke(sync)).longValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        return fallback;
     }
 
     // ---- exclusive, int ----
@@ -124,9 +223,15 @@ public final class RewindAqsHooks {
         }
         String loc = RewindLoc.fileLoc(file, line);
         sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "releaseShared", loc);
-        boolean released = ((AbstractQueuedSynchronizer) sync).releaseShared(arg);
-        if (released) {
+        AbstractQueuedSynchronizer aqs = (AbstractQueuedSynchronizer) sync;
+        boolean trackState = canReadIntState();
+        int stateBefore = trackState ? readIntState(aqs, 0) : 0;
+        boolean released = aqs.releaseShared(arg);
+        boolean stateChanged = trackState && readIntState(aqs, stateBefore) != stateBefore;
+        if (released || stateChanged) {
             sched.onAqsRelease(sync);
+        }
+        if (released) {
             wakeWaiters(sched, sync, loc);
         }
         return released;
@@ -217,9 +322,15 @@ public final class RewindAqsHooks {
         }
         String loc = RewindLoc.fileLoc(file, line);
         sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "releaseShared", loc);
-        boolean released = ((AbstractQueuedLongSynchronizer) sync).releaseShared(arg);
-        if (released) {
+        AbstractQueuedLongSynchronizer aqs = (AbstractQueuedLongSynchronizer) sync;
+        boolean trackState = canReadLongState();
+        long stateBefore = trackState ? readLongState(aqs, 0L) : 0L;
+        boolean released = aqs.releaseShared(arg);
+        boolean stateChanged = trackState && readLongState(aqs, stateBefore) != stateBefore;
+        if (released || stateChanged) {
             sched.onAqsRelease(sync);
+        }
+        if (released) {
             wakeWaiters(sched, sync, loc);
         }
         return released;

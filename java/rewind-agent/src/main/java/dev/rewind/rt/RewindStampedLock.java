@@ -26,16 +26,26 @@ public class RewindStampedLock extends StampedLock {
     private final String resourceBaseId = "stamped@" + Integer.toHexString(System.identityHashCode(this));
     private final RewindScheduler.SessionHb writeReleaseHb = new RewindScheduler.SessionHb();
     private final RewindScheduler.SessionHb readReleaseHb = new RewindScheduler.SessionHb();
+    private int writeOwnerTid = -1;
+    private long writeOwnerEpoch = 0L;
 
     private void acquiredWrite() {
         writeReleaseHb.mergeIntoCurrent();
         readReleaseHb.mergeIntoCurrent();
+        writeOwnerTid = RewindScheduler.currentThreadId();
+        writeOwnerEpoch = RewindScheduler.currentSessionEpoch();
         RewindScheduler.recordHeldResourceAcquired(resourceBaseId + ":W");
     }
 
     private void releasedWrite() {
         writeReleaseHb.replace();
-        RewindScheduler.recordHeldResourceReleased(resourceBaseId + ":W");
+        int ownerTid = writeOwnerTid;
+        long ownerEpoch = writeOwnerEpoch;
+        writeOwnerTid = -1;
+        writeOwnerEpoch = 0L;
+        if (ownerTid >= 0 && ownerEpoch != 0L) {
+            RewindScheduler.recordHeldResourceReleased(ownerTid, ownerEpoch, resourceBaseId + ":W");
+        }
     }
 
     private String readResource() {

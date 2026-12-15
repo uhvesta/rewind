@@ -196,9 +196,12 @@ orig_monotonic = _time.monotonic
 orig_monotonic_ns = _time.monotonic_ns
 orig_perf_counter = _time.perf_counter
 orig_perf_counter_ns = _time.perf_counter_ns
+orig_clock_gettime = getattr(_time, "clock_gettime", None)
+orig_clock_gettime_ns = getattr(_time, "clock_gettime_ns", None)
 orig_localtime = _time.localtime
 orig_gmtime = _time.gmtime
 orig_ctime = _time.ctime
+orig_strftime = _time.strftime
 
 # Original queue classes
 orig_Queue = _queue.Queue

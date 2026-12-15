@@ -4766,6 +4766,28 @@ public final class RewindScheduler {
         if (resourceId != null) withManagedThread(null, me -> me.heldResources.remove(resourceId));
     }
 
+    public static void recordHeldResourceReleased(int tid, long sessionEpoch, String resourceId) {
+        if (resourceId == null || tid < 0 || sessionEpoch == 0L) {
+            return;
+        }
+        RewindScheduler sched = currentInstance;
+        if (sched == null) {
+            return;
+        }
+        sched.schedLock.lock();
+        try {
+            if (!isActive() || sched != currentInstance || sched.sessionEpoch != sessionEpoch) {
+                return;
+            }
+            ThreadState owner = sched.threadsById.get(tid);
+            if (owner != null) {
+                owner.heldResources.remove(resourceId);
+            }
+        } finally {
+            sched.schedLock.unlock();
+        }
+    }
+
     public static int currentThreadId() {
         return withManagedThread(-1, me -> me.id);
     }
@@ -8020,8 +8042,26 @@ public final class RewindScheduler {
             if (aborted || finished) {
                 return;
             }
-            VirtualLock lock = locks.get(lockObj);
-            if (lock != null && lock.owner == null && !lock.isRealLockHeldByOther()) {
+            boolean fair = lockObj instanceof RewindReentrantLock && ((RewindReentrantLock) lockObj).isFair();
+            VirtualLock lock = fromManagedUnlock
+                    ? getOrCreateVirtualLockLocked(lockObj, fair)
+                    : locks.get(lockObj);
+            if (lock == null) {
+                return;
+            }
+            if (fromManagedUnlock) {
+                ThreadState me = threadMap.get(Thread.currentThread());
+                if (me != null && !me.exited) {
+                    if (lock.owner == null && lock.transferHb) {
+                        lock.releaseHb = vcClone(me.hbClock);
+                    }
+                    me.hbClock = vcBump(me.hbClock, me.id);
+                    if (!aborted) {
+                        emitEventLocked(step, me.tid, EventKind.SYNC_RELEASE, "lock.unlock", loc, lock.id, "");
+                    }
+                }
+            }
+            if (lock.owner == null && !lock.isRealLockHeldByOther()) {
                 List<ThreadState> woken = wakeLockWaitersLocked(lock);
                 if (!woken.isEmpty()) {
                     recordWakeupTargetsLocked(woken);
@@ -8426,6 +8466,92 @@ public final class RewindScheduler {
                 }
             }
             return result;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public boolean adoptRealLockHold(Object lockObj, boolean fair, int holdCount, String loc) {
+        if (!active || lockObj == null || holdCount <= 0) {
+            return false;
+        }
+        schedLock.lock();
+        try {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null || me.exited) {
+                return false;
+            }
+            checkAbortedLocked();
+            VirtualLock lock = getOrCreateVirtualLockLocked(lockObj, fair);
+            if (lock.owner != null && lock.owner != me) {
+                return false;
+            }
+            if (lock.owner == me) {
+                lock.holdCount += holdCount;
+            } else {
+                lock.owner = me;
+                lock.holdCount = holdCount;
+                me.heldResources.add(lock.id);
+                if (!lock.internal) {
+                    onLockAcquiredForCycleLocked(me, lock.id, false, loc);
+                }
+            }
+            return true;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public boolean hasVirtualConditionWaitersIfHeld(Object condObj) {
+        schedLock.lock();
+        try {
+            VirtualCondition vc = conditions.get(condObj);
+            return vc != null && !vc.waiters.isEmpty();
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public int getVirtualConditionWaitQueueLengthIfHeld(Object condObj) {
+        schedLock.lock();
+        try {
+            VirtualCondition vc = conditions.get(condObj);
+            return vc != null ? vc.waiters.size() : 0;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public java.util.Collection<Thread> getVirtualConditionWaitingThreadsIfHeld(Object condObj) {
+        schedLock.lock();
+        try {
+            VirtualCondition vc = conditions.get(condObj);
+            if (vc == null || vc.waiters.isEmpty()) {
+                return Collections.emptyList();
+            }
+            List<Thread> result = new ArrayList<>(vc.waiters.size());
+            for (ThreadState ts : vc.waiters) {
+                if (ts.javaThread != null) {
+                    result.add(ts.javaThread);
+                }
+            }
+            return result;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void signalVirtualConditionIfWaiters(Object condObj, boolean all, String loc) {
+        schedLock.lock();
+        try {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            VirtualCondition vc = conditions.get(condObj);
+            if (vc != null && !vc.waiters.isEmpty()) {
+                signalWaitersLocked(vc.waiters, all, false);
+                yieldPointLocked(me, EventKind.STEP, all ? "cond.signalAll" : "cond.signal", loc, vc.id, "", ScheduleCodec.KIND_YIELD);
+            }
         } finally {
             schedLock.unlock();
         }
@@ -9507,6 +9633,10 @@ public final class RewindScheduler {
         } finally {
             schedLock.unlock();
         }
+    }
+
+    boolean isExternalIoHandedOff(Object token) {
+        return token instanceof IoSuspendToken && ((IoSuspendToken) token).handedOff;
     }
 
     /** Re-entry gate after {@link #suspendForExternalIo}: waits for the turn again if it was given up. */

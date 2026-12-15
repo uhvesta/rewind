@@ -763,7 +763,8 @@ internal object RewindHermeticityAuditor {
         val inputFiles: Map<String, String>,
         val outputFiles: Map<String, String>,
         val dependsOn: List<String> = emptyList(),
-        val outputDirs: List<String> = emptyList()
+        val outputDirs: List<String> = emptyList(),
+        val inputDirs: List<String> = emptyList()
     )
 
     internal data class FileStamp(
@@ -1095,6 +1096,72 @@ internal object RewindHermeticityAuditor {
             n2.startsWith(n1) -> n2
             else -> n1
         }
+    }
+
+    private fun lexicalizePreservingSymlinks(path: Path): Path {
+        val abs = path.toAbsolutePath()
+        if (!hasParentSegment(abs)) {
+            return abs.normalize()
+        }
+        val root = abs.root ?: return abs
+        var cur = root
+        var unresolved = false
+        val suffix = mutableListOf<String>()
+        for (i in 0 until abs.nameCount) {
+            val part = abs.getName(i).toString()
+            if (part.isEmpty() || part == ".") continue
+            if (unresolved) {
+                suffix.add(part)
+                continue
+            }
+            if (part == "..") {
+                if (Files.isSymbolicLink(cur)) {
+                    val realParent = runCatching { cur.toRealPath().parent }.getOrNull()
+                    if (realParent != null) {
+                        cur = realParent
+                    } else {
+                        unresolved = true
+                        suffix.add(part)
+                    }
+                } else {
+                    cur = cur.parent ?: root
+                }
+            } else {
+                cur = cur.resolve(part)
+            }
+        }
+        for (part in suffix) {
+            cur = cur.resolve(part)
+        }
+        return cur
+    }
+
+    internal fun displayPathPreservingSymlinks(
+        file: File,
+        rootDir: File,
+        rootPath: Path
+    ): Pair<String, Boolean> {
+        val lex = lexicalizePreservingSymlinks(file.toPath())
+        if (lex.startsWith(rootPath)) {
+            return displayPath(lex, rootPath) to true
+        }
+        val rootLex = lexicalizePreservingSymlinks(rootDir.toPath())
+        if (lex.startsWith(rootLex)) {
+            return displayPath(lex, rootLex) to true
+        }
+        var anc: Path? = lex
+        val trailing = mutableListOf<String>()
+        while (anc != null && anc.nameCount > 0) {
+            val curAnc = anc
+            val realAnc = runCatching { curAnc.toRealPath() }.getOrNull()
+            if (realAnc == rootPath) {
+                val rel = if (trailing.isEmpty()) "." else trailing.asReversed().joinToString("/")
+                return rel to true
+            }
+            curAnc.fileName?.let { trailing.add(it.toString()) }
+            anc = curAnc.parent
+        }
+        return lex.toString().replace(File.separatorChar, '/') to false
     }
 
     internal fun displayPath(path: Path, rootPath: Path): String {
@@ -1795,6 +1862,7 @@ internal object RewindHermeticityAuditor {
                 "hasActions" to e.hasActions,
                 "inputProperties" to e.inputProperties,
                 "inputFiles" to e.inputFiles,
+                "inputDirs" to e.inputDirs,
                 "outputFiles" to e.outputFiles,
                 "outputDirs" to e.outputDirs,
                 "dependsOn" to e.dependsOn
@@ -1814,7 +1882,8 @@ internal object RewindHermeticityAuditor {
                 inputFiles = RewindJson.asStringMap(obj["inputFiles"]),
                 outputFiles = RewindJson.asStringMap(obj["outputFiles"]),
                 dependsOn = RewindJson.asStringList(obj["dependsOn"]),
-                outputDirs = RewindJson.asStringList(obj["outputDirs"])
+                outputDirs = RewindJson.asStringList(obj["outputDirs"]),
+                inputDirs = RewindJson.asStringList(obj["inputDirs"])
             )
         }
 
@@ -2096,20 +2165,55 @@ internal object RewindHermeticityAuditor {
         }
 
         val inputFiles = LinkedHashMap<String, String>()
+        val inputDirs = java.util.TreeSet<String>()
         runCatching {
-            val files = expandRegularFiles(task.inputs.files.files)
-            for (file in files.sortedBy { it.canonicalFile.toPath().normalize().toString() }) {
-                val p = file.canonicalFile.toPath().normalize()
-                if (p.startsWith(rootPath)) {
-                    val rel = displayPath(p, rootPath)
-                    inputFiles[rel] = runCatching { RewindArtifactAuditor.sha256(p.toFile()) }.getOrElse { "unreadable" }
+            val rawInputRoots = task.inputs.files.files
+            val files = expandRegularFiles(rawInputRoots)
+            val sortedEntries = java.util.TreeMap<String, String>()
+            for (file in files) {
+                val (rawKey, rawInside) = displayPathPreservingSymlinks(file, rootDir, rootPath)
+                val rawVal = if (rawInside) {
+                    runCatching { RewindArtifactAuditor.sha256(file) }.getOrElse { "unreadable" }
+                } else if (file.isFile) {
+                    "${file.length()}:${file.lastModified()}"
                 } else {
-                    val key = p.toString().replace(File.separatorChar, '/')
-                    inputFiles[key] = if (Files.isRegularFile(p)) {
+                    "missing"
+                }
+                sortedEntries.putIfAbsent(rawKey, rawVal)
+
+                val p = file.canonicalFile.toPath().normalize()
+                val canonInside = p.startsWith(rootPath)
+                val canonKey = if (canonInside) {
+                    displayPath(p, rootPath)
+                } else {
+                    p.toString().replace(File.separatorChar, '/')
+                }
+                if (canonKey != rawKey) {
+                    val canonVal = if (canonInside) {
+                        runCatching { RewindArtifactAuditor.sha256(p.toFile()) }.getOrElse { "unreadable" }
+                    } else if (Files.isRegularFile(p)) {
                         "${file.length()}:${file.lastModified()}"
                     } else {
                         "missing"
                     }
+                    sortedEntries.putIfAbsent(canonKey, canonVal)
+                }
+            }
+            inputFiles.putAll(sortedEntries)
+
+            for (dir in expandDirectories(collectDeclaredInputDirectoryRoots(task))) {
+                val (rawKey, _) = displayPathPreservingSymlinks(dir, rootDir, rootPath)
+                if (rawKey != "." && rawKey.isNotEmpty()) {
+                    inputDirs.add(rawKey)
+                }
+                val p = dir.canonicalFile.toPath().normalize()
+                val canonKey = if (p.startsWith(rootPath)) {
+                    displayPath(p, rootPath)
+                } else {
+                    p.toString().replace(File.separatorChar, '/')
+                }
+                if (canonKey != "." && canonKey.isNotEmpty() && canonKey != rawKey) {
+                    inputDirs.add(canonKey)
                 }
             }
         }
@@ -2124,7 +2228,7 @@ internal object RewindHermeticityAuditor {
                 if (p.startsWith(rootPath)) {
                     val rel = displayPath(p, rootPath)
                     if (!RewindArtifactAuditor.isExcludedArtifactPath(rel, includeTestReports)) {
-                        outputFiles[rel] = runCatching { RewindArtifactAuditor.sha256(p.toFile()) }.getOrElse { "unreadable" }
+                        outputFiles[rel] = runCatching { RewindArtifactAuditor.artifactSignature(p.toFile()) }.getOrElse { "unreadable" }
                     }
                 }
             }
@@ -2149,19 +2253,127 @@ internal object RewindHermeticityAuditor {
             inputFiles = inputFiles,
             outputFiles = outputFiles,
             dependsOn = outputsAndDeps.dependsOn,
-            outputDirs = filteredOutputDirs
+            outputDirs = filteredOutputDirs,
+            inputDirs = inputDirs.toList()
         )
     }
 
     internal fun expandRegularFiles(roots: Set<File>): List<File> {
         val out = LinkedHashSet<File>()
+        fun walkFiles(dir: File, activeAncestors: MutableSet<Path>) {
+            val canon = runCatching { dir.canonicalFile.toPath().normalize() }.getOrNull()
+            if (canon != null && !activeAncestors.add(canon)) return
+            try {
+                val children = dir.listFiles() ?: return
+                children.sortBy { it.name }
+                for (child in children) {
+                    if (child.isFile) {
+                        out.add(child)
+                    } else if (child.isDirectory) {
+                        walkFiles(child, activeAncestors)
+                    }
+                }
+            } finally {
+                if (canon != null) activeAncestors.remove(canon)
+            }
+        }
         for (f in roots) {
             if (!f.exists()) continue
             if (f.isFile) {
                 out.add(f)
             } else if (f.isDirectory) {
-                f.walkTopDown().filter { it.isFile }.forEach { out.add(it) }
+                walkFiles(f, HashSet())
             }
+        }
+        return out.toList()
+    }
+
+    private fun extractDirectoryRootsFromPropertyValue(
+        raw: Any?,
+        out: MutableSet<File>,
+        depth: Int = 0
+    ) {
+        if (raw == null || depth > 4) return
+        val unwrapped = unwrapProviderValue(raw) ?: return
+        when (unwrapped) {
+            is org.gradle.api.file.DirectoryTree -> out.add(unwrapped.dir)
+            is Directory -> out.add(unwrapped.asFile)
+            is File -> if (unwrapped.isDirectory) out.add(unwrapped)
+            is Path -> unwrapped.toFile().takeIf { it.isDirectory }?.let { out.add(it) }
+            is org.gradle.api.file.ConfigurableFileCollection -> {
+                runCatching {
+                    for (elem in unwrapped.from) {
+                        extractDirectoryRootsFromPropertyValue(elem, out, depth + 1)
+                    }
+                }
+                runCatching {
+                    for (f in unwrapped.files) {
+                        if (f.isDirectory) out.add(f)
+                    }
+                }
+            }
+            is FileCollection -> runCatching {
+                for (f in unwrapped.files) {
+                    if (f.isDirectory) out.add(f)
+                }
+            }
+            is Iterable<*> -> for (elem in unwrapped) {
+                extractDirectoryRootsFromPropertyValue(elem, out, depth + 1)
+            }
+        }
+    }
+
+    internal fun collectDeclaredInputDirectoryRoots(task: Task): Set<File> {
+        val out = LinkedHashSet<File>()
+        runCatching {
+            for (f in task.inputs.files.files) {
+                if (f.isDirectory) out.add(f)
+            }
+        }
+        if (task.inputs is TaskInputsInternal) {
+            runCatching {
+                visitAllTaskProperties(task, object : PropertyVisitor {
+                    override fun visitInputFileProperty(
+                        propertyName: String,
+                        optional: Boolean,
+                        behavior: InputBehavior,
+                        directorySensitivity: DirectorySensitivity,
+                        lineEndingSensitivity: LineEndingSensitivity,
+                        fileNormalizer: FileNormalizer?,
+                        value: PropertyValue,
+                        filePropertyType: InputFilePropertyType
+                    ) {
+                        val rawVal = runCatching { value.call() }.getOrNull() ?: return
+                        if (optional && unwrapProviderValue(rawVal) == null) return
+                        extractDirectoryRootsFromPropertyValue(rawVal, out)
+                    }
+                })
+            }
+        }
+        return out
+    }
+
+    internal fun expandDirectories(roots: Set<File>): List<File> {
+        val out = LinkedHashSet<File>()
+        fun walkDirs(dir: File, activeAncestors: MutableSet<Path>) {
+            val canon = runCatching { dir.canonicalFile.toPath().normalize() }.getOrNull()
+            if (canon != null && !activeAncestors.add(canon)) return
+            try {
+                out.add(dir)
+                val children = dir.listFiles() ?: return
+                children.sortBy { it.name }
+                for (child in children) {
+                    if (child.isDirectory) {
+                        walkDirs(child, activeAncestors)
+                    }
+                }
+            } finally {
+                if (canon != null) activeAncestors.remove(canon)
+            }
+        }
+        for (f in roots) {
+            if (!f.exists() || !f.isDirectory) continue
+            walkDirs(f, HashSet())
         }
         return out.toList()
     }
@@ -4625,7 +4837,12 @@ abstract class RewindAuditService :
                 if (captureDirPath != null) {
                     val dest = File(File(captureDirPath, "outputs"), relPath)
                     dest.parentFile.mkdirs()
-                    Files.copy(file.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    Files.copy(
+                        file.toPath(),
+                        dest.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.COPY_ATTRIBUTES
+                    )
                 }
             }
         }

@@ -34,11 +34,22 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
         return resourceBaseId + ":R#" + RewindScheduler.currentThreadId();
     }
 
+    private final boolean fair;
     private final RewindReentrantLock lock;
     private final Condition readCond;
     private final Condition writeCond;
     private final RewindReadLock readerLock;
     private final RewindWriteLock writerLock;
+
+    private static final class Waiter {
+        final Thread thread;
+        final boolean write;
+
+        Waiter(Thread thread, boolean write) {
+            this.thread = thread;
+            this.write = write;
+        }
+    }
 
     private final Map<Thread, Integer> readHolds = new IdentityHashMap<>();
     private int totalReadHolds = 0;
@@ -47,6 +58,7 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
     private int waitingWriters = 0;
     private final List<Thread> queuedReaders = new ArrayList<>();
     private final List<Thread> queuedWriters = new ArrayList<>();
+    private final List<Waiter> fairWaiters = new ArrayList<>();
 
     public RewindReentrantReadWriteLock() {
         this(false);
@@ -54,6 +66,7 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
 
     public RewindReentrantReadWriteLock(boolean fair) {
         super(fair);
+        this.fair = fair;
         this.lock = new RewindReentrantLock(fair, true, false);
         this.readCond = this.lock.newCondition();
         this.writeCond = this.lock.newCondition();
@@ -67,7 +80,20 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
         }
     }
 
-    private boolean canAcquireReadLocked(Thread me) {
+    private boolean hasWaitingWriterBefore(Waiter target) {
+        for (int i = 0; i < fairWaiters.size(); i++) {
+            Waiter w = fairWaiters.get(i);
+            if (w == target) {
+                return false;
+            }
+            if (w.write) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean canAcquireReadLocked(Thread me, Waiter myWaiter) {
         if (writeOwner != null) {
             return writeOwner == me;
         }
@@ -75,14 +101,98 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
         if (myReads > 0) {
             return true;
         }
+        if (fair) {
+            return !hasWaitingWriterBefore(myWaiter);
+        }
         return waitingWriters == 0;
     }
 
-    private boolean canAcquireWriteLocked(Thread me) {
+    private boolean canAcquireWriteLocked(Thread me, Waiter myWaiter) {
         if (writeOwner == me) {
             return true;
         }
-        return writeOwner == null && totalReadHolds == 0;
+        if (writeOwner != null || totalReadHolds != 0) {
+            return false;
+        }
+        if (fair) {
+            if (myWaiter == null) {
+                return fairWaiters.isEmpty();
+            }
+            return !fairWaiters.isEmpty() && fairWaiters.get(0) == myWaiter;
+        }
+        return true;
+    }
+
+    private Waiter enqueueReadWaiterLocked(Thread me) {
+        queuedReaders.add(me);
+        if (!fair) {
+            return null;
+        }
+        Waiter w = new Waiter(me, false);
+        fairWaiters.add(w);
+        return w;
+    }
+
+    private void dequeueReadWaiterLocked(Thread me, Waiter w, boolean acquired) {
+        queuedReaders.remove(me);
+        if (fair && w != null) {
+            fairWaiters.remove(w);
+        }
+        if (!acquired && writeOwner == null) {
+            signalNextWaitersLocked(false);
+        }
+    }
+
+    private Waiter enqueueWriteWaiterLocked(Thread me) {
+        waitingWriters++;
+        queuedWriters.add(me);
+        if (!fair) {
+            return null;
+        }
+        Waiter w = new Waiter(me, true);
+        fairWaiters.add(w);
+        return w;
+    }
+
+    private void dequeueWriteWaiterLocked(Thread me, Waiter w, boolean acquired) {
+        queuedWriters.remove(me);
+        waitingWriters--;
+        if (fair && w != null) {
+            fairWaiters.remove(w);
+        }
+        if (!acquired && writeOwner == null) {
+            signalNextWaitersLocked(false);
+        }
+    }
+
+    private static boolean isCurrentSchedulerAborted() {
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null && sched.isAborted();
+    }
+
+    private void signalNextWaitersLocked(boolean fromWriteRelease) {
+        if (isCurrentSchedulerAborted() || writeOwner != null) {
+            return;
+        }
+        if (fair) {
+            if (fairWaiters.isEmpty()) {
+                return;
+            }
+            Waiter head = fairWaiters.get(0);
+            if (head.write) {
+                if (totalReadHolds == 0) {
+                    writeCond.signalAll();
+                }
+            } else {
+                readCond.signalAll();
+            }
+            return;
+        }
+        if (totalReadHolds == 0 && waitingWriters > 0) {
+            writeCond.signal();
+        } else if (fromWriteRelease || waitingWriters == 0) {
+            readCond.signalAll();
+        }
     }
 
     private void grantReadLocked(Thread me) {
@@ -101,17 +211,11 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
     }
 
     private void signalAfterWriteReleaseLocked() {
-        if (totalReadHolds == 0 && waitingWriters > 0) {
-            writeCond.signal();
-        } else {
-            readCond.signalAll();
-        }
+        signalNextWaitersLocked(true);
     }
 
     private void signalReadersIfNoWaitingWritersLocked() {
-        if (waitingWriters == 0 && writeOwner == null) {
-            readCond.signalAll();
-        }
+        signalNextWaitersLocked(false);
     }
 
     @Override
@@ -208,6 +312,13 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
     protected Collection<Thread> getQueuedThreads() {
         lock.lock();
         try {
+            if (fair) {
+                List<Thread> all = new ArrayList<>(fairWaiters.size());
+                for (int i = 0; i < fairWaiters.size(); i++) {
+                    all.add(fairWaiters.get(i).thread);
+                }
+                return all;
+            }
             List<Thread> all = new ArrayList<>(queuedWriters.size() + queuedReaders.size());
             all.addAll(queuedWriters);
             all.addAll(queuedReaders);
@@ -274,14 +385,16 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             Thread me = Thread.currentThread();
             lock.lock();
             try {
-                if (!canAcquireReadLocked(me)) {
-                    queuedReaders.add(me);
+                if (!canAcquireReadLocked(me, null)) {
+                    Waiter w = enqueueReadWaiterLocked(me);
+                    boolean acquired = false;
                     try {
-                        while (!canAcquireReadLocked(me)) {
+                        while (!canAcquireReadLocked(me, w)) {
                             readCond.awaitUninterruptibly();
                         }
+                        acquired = true;
                     } finally {
-                        queuedReaders.remove(me);
+                        dequeueReadWaiterLocked(me, w, acquired);
                     }
                 }
                 grantReadLocked(me);
@@ -295,14 +408,16 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             Thread me = Thread.currentThread();
             lock.lockInterruptibly();
             try {
-                if (!canAcquireReadLocked(me)) {
-                    queuedReaders.add(me);
+                if (!canAcquireReadLocked(me, null)) {
+                    Waiter w = enqueueReadWaiterLocked(me);
+                    boolean acquired = false;
                     try {
-                        while (!canAcquireReadLocked(me)) {
+                        while (!canAcquireReadLocked(me, w)) {
                             readCond.await();
                         }
+                        acquired = true;
                     } finally {
-                        queuedReaders.remove(me);
+                        dequeueReadWaiterLocked(me, w, acquired);
                     }
                 }
                 grantReadLocked(me);
@@ -332,20 +447,22 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             Thread me = Thread.currentThread();
             lock.lockInterruptibly();
             try {
-                if (!canAcquireReadLocked(me)) {
+                if (!canAcquireReadLocked(me, null)) {
                     if (nanos <= 0L) {
                         return false;
                     }
-                    queuedReaders.add(me);
+                    Waiter w = enqueueReadWaiterLocked(me);
+                    boolean acquired = false;
                     try {
-                        while (!canAcquireReadLocked(me)) {
+                        while (!canAcquireReadLocked(me, w)) {
                             if (nanos <= 0L) {
                                 return false;
                             }
                             nanos = readCond.awaitNanos(nanos);
                         }
+                        acquired = true;
                     } finally {
-                        queuedReaders.remove(me);
+                        dequeueReadWaiterLocked(me, w, acquired);
                     }
                 }
                 grantReadLocked(me);
@@ -372,11 +489,7 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
                     readHolds.put(me, myReads - 1);
                 }
                 totalReadHolds--;
-                if (totalReadHolds == 0 && waitingWriters > 0) {
-                    writeCond.signal();
-                } else {
-                    signalReadersIfNoWaitingWritersLocked();
-                }
+                signalNextWaitersLocked(false);
             } finally {
                 unlockIfHeld();
             }
@@ -393,16 +506,16 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             Thread me = Thread.currentThread();
             lock.lock();
             try {
-                if (!canAcquireWriteLocked(me)) {
-                    waitingWriters++;
-                    queuedWriters.add(me);
+                if (!canAcquireWriteLocked(me, null)) {
+                    Waiter w = enqueueWriteWaiterLocked(me);
+                    boolean acquired = false;
                     try {
-                        while (!canAcquireWriteLocked(me)) {
+                        while (!canAcquireWriteLocked(me, w)) {
                             writeCond.awaitUninterruptibly();
                         }
+                        acquired = true;
                     } finally {
-                        queuedWriters.remove(me);
-                        waitingWriters--;
+                        dequeueWriteWaiterLocked(me, w, acquired);
                     }
                 }
                 grantWriteLocked(me);
@@ -416,21 +529,16 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             Thread me = Thread.currentThread();
             lock.lockInterruptibly();
             try {
-                if (!canAcquireWriteLocked(me)) {
-                    waitingWriters++;
-                    queuedWriters.add(me);
+                if (!canAcquireWriteLocked(me, null)) {
+                    Waiter w = enqueueWriteWaiterLocked(me);
                     boolean acquired = false;
                     try {
-                        while (!canAcquireWriteLocked(me)) {
+                        while (!canAcquireWriteLocked(me, w)) {
                             writeCond.await();
                         }
                         acquired = true;
                     } finally {
-                        queuedWriters.remove(me);
-                        waitingWriters--;
-                        if (!acquired) {
-                            signalReadersIfNoWaitingWritersLocked();
-                        }
+                        dequeueWriteWaiterLocked(me, w, acquired);
                     }
                 }
                 grantWriteLocked(me);
@@ -444,7 +552,7 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             Thread me = Thread.currentThread();
             lock.lock();
             try {
-                if (canAcquireWriteLocked(me)) {
+                if (writeOwner == me || (writeOwner == null && totalReadHolds == 0)) {
                     grantWriteLocked(me);
                     return true;
                 }
@@ -460,15 +568,14 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             Thread me = Thread.currentThread();
             lock.lockInterruptibly();
             try {
-                if (!canAcquireWriteLocked(me)) {
+                if (!canAcquireWriteLocked(me, null)) {
                     if (nanos <= 0L) {
                         return false;
                     }
-                    waitingWriters++;
-                    queuedWriters.add(me);
+                    Waiter w = enqueueWriteWaiterLocked(me);
                     boolean acquired = false;
                     try {
-                        while (!canAcquireWriteLocked(me)) {
+                        while (!canAcquireWriteLocked(me, w)) {
                             if (nanos <= 0L) {
                                 return false;
                             }
@@ -476,11 +583,7 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
                         }
                         acquired = true;
                     } finally {
-                        queuedWriters.remove(me);
-                        waitingWriters--;
-                        if (!acquired) {
-                            signalReadersIfNoWaitingWritersLocked();
-                        }
+                        dequeueWriteWaiterLocked(me, w, acquired);
                     }
                 }
                 grantWriteLocked(me);
@@ -557,15 +660,15 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
         private void reacquireWriteLockAfterAwaitLocked(Thread me, long savedHolds) {
             int savedWriteHolds = (int) (savedHolds >>> 32);
             int savedReadHolds = (int) savedHolds;
-            waitingWriters++;
-            queuedWriters.add(me);
+            Waiter w = enqueueWriteWaiterLocked(me);
+            boolean acquired = false;
             try {
-                while (writeOwner != null || totalReadHolds != 0) {
+                while (!canAcquireWriteLocked(me, w)) {
                     writeCond.awaitUninterruptibly();
                 }
+                acquired = true;
             } finally {
-                queuedWriters.remove(me);
-                waitingWriters--;
+                dequeueWriteWaiterLocked(me, w, acquired);
             }
             writeOwner = me;
             writeHolds = savedWriteHolds;

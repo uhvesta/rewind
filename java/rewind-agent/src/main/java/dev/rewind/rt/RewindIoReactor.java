@@ -13,6 +13,7 @@ import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channel;
 import java.nio.channels.ClosedByInterruptException;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.SelectableChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
@@ -75,6 +76,8 @@ public final class RewindIoReactor {
         volatile Endpoint writerEp;
         volatile Endpoint readerEp;
         volatile int waiters;
+        volatile int writeWaiters;
+        volatile long writeProbeSeq;
         final BooleanSupplier readReady = () -> written > consumed || writerClosed || readerClosed || drifted;
         final BooleanSupplier writeReady = () -> written - consumed < WINDOW || readerClosed || writerClosed || drifted;
 
@@ -100,6 +103,14 @@ public final class RewindIoReactor {
 
         synchronized void waiterDelta(int d) {
             waiters += d;
+        }
+
+        synchronized void writeWaiterDelta(int d) {
+            writeWaiters += d;
+        }
+
+        synchronized void markWriteProbeReady() {
+            writeProbeSeq++;
         }
     }
 
@@ -1828,6 +1839,83 @@ public final class RewindIoReactor {
         }
     }
 
+    private static int writeChannelNonBlockingOnce(
+            SocketChannel ch, ByteBuffer src, int maxChunk) throws IOException {
+        synchronized (ch.blockingLock()) {
+            if (!ch.isOpen()) {
+                return ch.write(src);
+            }
+            boolean wasBlocking = ch.isBlocking();
+            if (wasBlocking) {
+                ch.configureBlocking(false);
+            }
+            int oldLimit = src.limit();
+            if (maxChunk > 0 && src.remaining() > maxChunk) {
+                src.limit(src.position() + maxChunk);
+            }
+            try {
+                return ch.write(src);
+            } catch (ClosedByInterruptException e) {
+                onChannelClosed(ch);
+                throw e;
+            } finally {
+                src.limit(oldLimit);
+                if (wasBlocking && ch.isOpen()) {
+                    try {
+                        ch.configureBlocking(true);
+                    } catch (ClosedChannelException ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    private static int waitUntrackedChannelWrite(
+            RewindScheduler sched, Session s, SocketChannel ch, Dir d, ByteBuffer src, String loc)
+            throws IOException {
+        Object tok = sched.suspendForExternalIo("socket.write", loc, ch);
+        boolean handedOff = sched.isExternalIoHandedOff(tok);
+        int wrote = 0;
+        try {
+            if (handedOff) {
+                while (src.hasRemaining() && ch.isOpen() && !sched.isAbortedOrFinished()) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw closeByInterrupt(ch);
+                    }
+                    int n = writeChannelNonBlockingOnce(ch, src, 0);
+                    if (n > 0) {
+                        wrote += n;
+                        if (d != null) {
+                            d.produced(n);
+                            signal(sched, d, d.waiters);
+                            signalSelectors(sched, s);
+                        }
+                        break;
+                    }
+                    if (!ch.isBlocking()) {
+                        break;
+                    }
+                    try {
+                        Thread.sleep(1L);
+                    } catch (InterruptedException ie) {
+                        throw closeByInterrupt(ch);
+                    }
+                }
+            }
+        } finally {
+            sched.resumeFromExternalIo(tok);
+        }
+        if (!handedOff && src.hasRemaining() && ch.isOpen() && ch.isBlocking() && sched.isIoManagedThread()) {
+            try {
+                Thread.sleep(1L);
+            } catch (InterruptedException ie) {
+                throw closeByInterrupt(ch);
+            }
+            sched.yieldForBlockingIo("socket.write", loc);
+        }
+        return wrote;
+    }
+
     private static int writeSingleBufferLocked(
             RewindScheduler sched, Session s, SocketChannel ch, ByteBuffer src, String loc) throws IOException {
         if (!ch.isBlocking()) {
@@ -1866,31 +1954,15 @@ public final class RewindIoReactor {
         }
         int total = 0;
         while (src.hasRemaining()) {
-            if (d == null || !ch.isOpen() || d.writerClosed || !d.writerFlowControlled()) {
-                int n;
-                if (src.remaining() > WINDOW) {
-                    Object tok = sched.suspendForExternalIo("socket.write", loc, ch);
-                    try {
-                        n = ch.write(src);
-                    } catch (ClosedByInterruptException e) {
-                        onChannelClosed(ch);
-                        throw e;
-                    } finally {
-                        sched.resumeFromExternalIo(tok);
-                    }
-                } else {
-                    Object cancel = sched.registerIoCancel(ch);
-                    try {
-                        n = ch.write(src);
-                    } catch (ClosedByInterruptException e) {
-                        onChannelClosed(ch);
-                        throw e;
-                    } finally {
-                        if (cancel != null) {
-                            sched.unregisterIoCancel(cancel);
-                        }
-                    }
+            if (!ch.isOpen()) {
+                int n = ch.write(src);
+                if (n > 0) {
+                    total += n;
                 }
+                break;
+            }
+            if (!ch.isBlocking() || !sched.isIoManagedThread()) {
+                int n = ch.write(src);
                 if (n > 0) {
                     total += n;
                     if (d != null) {
@@ -1899,57 +1971,68 @@ public final class RewindIoReactor {
                         signalSelectors(sched, s);
                     }
                 }
-                break;
-            }
-            long room = WINDOW - (d.written - d.consumed);
-            if (room <= 0) {
-                if (Thread.currentThread().isInterrupted()) {
-                    throw closeByInterrupt(ch);
+                if (!ch.isBlocking() || n <= 0) {
+                    break;
                 }
+                continue;
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                throw closeByInterrupt(ch);
+            }
+            boolean flowControlled = d != null && !d.writerClosed && d.writerFlowControlled();
+            int maxChunk = 0;
+            if (flowControlled) {
+                long room = WINDOW - (d.written - d.consumed);
+                if (room <= 0) {
+                    d.waiterDelta(1);
+                    try {
+                        sched.awaitIoReadyInterruptible(d, d.writeReady, 0L, "socket.write.window", loc);
+                    } catch (InterruptedException ie) {
+                        throw closeByInterrupt(ch);
+                    } finally {
+                        d.waiterDelta(-1);
+                    }
+                    continue;
+                }
+                maxChunk = (int) Math.min(src.remaining(), room);
+            }
+            int n = writeChannelNonBlockingOnce(ch, src, maxChunk);
+            if (n > 0) {
+                total += n;
+                if (d != null) {
+                    d.produced(n);
+                    signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
+                }
+                continue;
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                throw closeByInterrupt(ch);
+            }
+            if (!ch.isOpen() || !ch.isBlocking() || !sched.isIoManagedThread()) {
+                continue;
+            }
+            if (d != null && d.readerEp != null && !d.writerClosed && !d.readerClosed) {
+                final long prevConsumed = d.consumed;
+                final long prevProbeSeq = d.writeProbeSeq;
+                BooleanSupplier spaceReady = d.drifted
+                        ? () -> d.consumed > prevConsumed || d.writeProbeSeq != prevProbeSeq
+                                || d.readerClosed || d.writerClosed
+                        : () -> d.consumed > prevConsumed || d.writeProbeSeq != prevProbeSeq
+                                || d.readerClosed || d.writerClosed || d.drifted;
+                d.writeWaiterDelta(1);
                 d.waiterDelta(1);
                 try {
-                    sched.awaitIoReadyInterruptible(d, d.writeReady, 0L, "socket.write.window", loc);
+                    sched.awaitIoReadyInterruptible(d, spaceReady, 0L, "socket.write.window", loc);
                 } catch (InterruptedException ie) {
                     throw closeByInterrupt(ch);
                 } finally {
                     d.waiterDelta(-1);
-                }
-                if (!sched.isIoManagedThread()) {
-                    int n = ch.write(src);
-                    if (n > 0) {
-                        total += n;
-                        d.produced(n);
-                        signal(sched, d, d.waiters);
-                        signalSelectors(sched, s);
-                    }
-                    return total;
+                    d.writeWaiterDelta(-1);
                 }
                 continue;
             }
-            int chunk = (int) Math.min(src.remaining(), room);
-            int oldLimit = src.limit();
-            src.limit(src.position() + chunk);
-            Object cancel = sched.registerIoCancel(ch);
-            int n;
-            try {
-                n = ch.write(src);
-            } catch (ClosedByInterruptException e) {
-                onChannelClosed(ch);
-                throw e;
-            } finally {
-                src.limit(oldLimit);
-                if (cancel != null) {
-                    sched.unregisterIoCancel(cancel);
-                }
-            }
-            if (n > 0) {
-                total += n;
-                d.produced(n);
-                signal(sched, d, d.waiters);
-                signalSelectors(sched, s);
-            } else {
-                break;
-            }
+            total += waitUntrackedChannelWrite(sched, s, ch, d, src, loc);
         }
         sched.checkStep(loc, "socket.write");
         return total;
@@ -2327,6 +2410,38 @@ public final class RewindIoReactor {
         return false;
     }
 
+    private static boolean probeChannelReady(SocketChannel ch, int ops) throws IOException {
+        synchronized (ch.blockingLock()) {
+            if (ch.isBlocking()) {
+                Selector tempSel = null;
+                SelectionKey key = null;
+                ch.configureBlocking(false);
+                try {
+                    tempSel = Selector.open();
+                    key = ch.register(tempSel, ops);
+                    return tempSel.selectNow() > 0;
+                } finally {
+                    if (key != null) {
+                        key.cancel();
+                    }
+                    if (tempSel != null) {
+                        try {
+                            tempSel.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                    if (ch.isOpen()) {
+                        try {
+                            ch.configureBlocking(true);
+                        } catch (ClosedChannelException ignored) {
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean probeDir(Dir d) throws IOException {
         Endpoint w = d.writerEp;
         Endpoint r = d.readerEp;
@@ -2343,6 +2458,13 @@ public final class RewindIoReactor {
             d.drifted = true;
             return true;
         }
+        if (d.writeWaiters > 0 && d.written - d.consumed < WINDOW && w != null) {
+            SocketChannel wch = w.channel != null ? w.channel : (w.socket != null ? w.socket.getChannel() : null);
+            if (wch != null && wch.isOpen() && probeChannelReady(wch, SelectionKey.OP_WRITE)) {
+                d.markWriteProbeReady();
+                return true;
+            }
+        }
         if (d.written - d.consumed <= 0) {
             if (r.socket != null && r.socket.getChannel() == null && rawInputOf(r).available() > 0) {
                 // Bytes arrived that no hooked writer accounted for.
@@ -2350,35 +2472,9 @@ public final class RewindIoReactor {
                 return true;
             }
             SocketChannel ch = r.channel != null ? r.channel : (r.socket != null ? r.socket.getChannel() : null);
-            if (ch != null && ch.isOpen()) {
-                synchronized (ch.blockingLock()) {
-                    if (ch.isBlocking()) {
-                        Selector tempSel = null;
-                        SelectionKey key = null;
-                        ch.configureBlocking(false);
-                        try {
-                            tempSel = Selector.open();
-                            key = ch.register(tempSel, SelectionKey.OP_READ);
-                            if (tempSel.selectNow() > 0) {
-                                d.drifted = true;
-                                return true;
-                            }
-                        } finally {
-                            if (key != null) {
-                                key.cancel();
-                            }
-                            if (tempSel != null) {
-                                try {
-                                    tempSel.close();
-                                } catch (IOException ignored) {
-                                }
-                            }
-                            if (ch.isOpen()) {
-                                ch.configureBlocking(true);
-                            }
-                        }
-                    }
-                }
+            if (ch != null && ch.isOpen() && probeChannelReady(ch, SelectionKey.OP_READ)) {
+                d.drifted = true;
+                return true;
             }
         }
         return false;

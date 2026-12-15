@@ -458,10 +458,30 @@ fn is_two_token_module_path_flag(arg: &str) -> bool {
     matches!(arg, "--module-path" | "-p" | "--upgrade-module-path")
 }
 
+fn resolve_patch_module_value_against_base(val: &str, base_dir: &Path) -> Option<String> {
+    let (module, raw_list) = val.split_once('=')?;
+    if module.trim().is_empty() {
+        return None;
+    }
+    let resolved_list = resolve_jvm_path_list_against_base(raw_list, base_dir)?;
+    Some(format!("{module}={resolved_list}"))
+}
+
+fn resolve_two_token_jvm_flag_value(flag: &str, val: &str, base_dir: &Path) -> Option<String> {
+    if is_two_token_module_path_flag(flag) {
+        resolve_jvm_path_list_against_base(val, base_dir)
+    } else if flag == "--patch-module" {
+        resolve_patch_module_value_against_base(val, base_dir)
+    } else {
+        None
+    }
+}
+
 /// Resolve relative `@argfile`, `-javaagent:<jar>[=opts]`, `-agentpath:<lib>[=opts]`,
 /// `-Xbootclasspath[/a|/p]:<paths>`, `--module-path=<paths>`, `--upgrade-module-path=<paths>`,
-/// and `-Drewind.classSummaryFile=<path>` JVM argument tokens against `base_dir` so downstream
-/// hashing and worker launch inspect the exact same files regardless of CLI working directory.
+/// `--patch-module=<module>=<paths>`, and `-Drewind.classSummaryFile=<path>` JVM argument tokens
+/// against `base_dir` so downstream hashing and worker launch inspect the exact same files
+/// regardless of CLI working directory.
 pub(crate) fn resolve_jvm_input_token_against_base(arg: &str, base_dir: &Path) -> String {
     if arg.starts_with('@') {
         return resolve_jvm_argfile_token_against_base(arg, base_dir);
@@ -499,6 +519,12 @@ pub(crate) fn resolve_jvm_input_token_against_base(arg: &str, base_dir: &Path) -
             return arg.to_string();
         }
     }
+    if let Some(rest) = arg.strip_prefix("--patch-module=") {
+        if let Some(resolved_val) = resolve_patch_module_value_against_base(rest, base_dir) {
+            return format!("--patch-module={resolved_val}");
+        }
+        return arg.to_string();
+    }
     if let Some(raw_path) = arg.strip_prefix("-Drewind.classSummaryFile=") {
         let trimmed = raw_path.trim();
         if !trimmed.is_empty() {
@@ -515,7 +541,8 @@ pub(crate) fn resolve_jvm_input_token_against_base(arg: &str, base_dir: &Path) -
 }
 
 /// Resolve a sequence of JVM argument tokens against `base_dir`, including two-token
-/// module-path flags (`--module-path <val>`, `-p <val>`, `--upgrade-module-path <val>`).
+/// module-path and patch-module flags (`--module-path <val>`, `-p <val>`,
+/// `--upgrade-module-path <val>`, `--patch-module <module>=<val>`).
 pub(crate) fn resolve_jvm_input_tokens_against_base(
     args: &[String],
     base_dir: &Path,
@@ -524,10 +551,13 @@ pub(crate) fn resolve_jvm_input_tokens_against_base(
     let mut idx = 0usize;
     while idx < args.len() {
         let arg = &args[idx];
-        if is_two_token_module_path_flag(arg) && idx + 1 < args.len() {
+        if (is_two_token_module_path_flag(arg) || arg == "--patch-module") && idx + 1 < args.len() {
             out.push(arg.clone());
             let val = &args[idx + 1];
-            out.push(resolve_jvm_path_list_against_base(val, base_dir).unwrap_or_else(|| val.clone()));
+            out.push(
+                resolve_two_token_jvm_flag_value(arg, val, base_dir)
+                    .unwrap_or_else(|| val.clone()),
+            );
             idx += 2;
             continue;
         }
@@ -1054,11 +1084,13 @@ pub(crate) fn resolve_launch(
                 continue;
             }
         }
-        if is_two_token_module_path_flag(arg) && idx + 1 < meta.jvm_args.len() {
+        if (is_two_token_module_path_flag(arg) || arg == "--patch-module")
+            && idx + 1 < meta.jvm_args.len()
+        {
             let val = &meta.jvm_args[idx + 1];
             sanitized_jvm_args.push(arg.clone());
             sanitized_jvm_args.push(
-                resolve_jvm_path_list_against_base(val, &effective_work_dir)
+                resolve_two_token_jvm_flag_value(arg, val, &effective_work_dir)
                     .unwrap_or_else(|| val.clone()),
             );
             idx += 2;
@@ -1089,12 +1121,8 @@ pub(crate) fn resolve_launch(
         let arg = &args[arg_idx];
         if is_two_token_jvm_flag(arg) && arg_idx + 1 < args.len() {
             let raw_val = &args[arg_idx + 1];
-            let val = if is_two_token_module_path_flag(arg) {
-                resolve_jvm_path_list_against_base(raw_val, &effective_work_dir)
-                    .unwrap_or_else(|| raw_val.clone())
-            } else {
-                raw_val.clone()
-            };
+            let val = resolve_two_token_jvm_flag_value(arg, raw_val, &effective_work_dir)
+                .unwrap_or_else(|| raw_val.clone());
             if !meta
                 .jvm_args
                 .windows(2)
@@ -2741,6 +2769,53 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
                 format!("--upgrade-module-path={}", sub.join("up/u1.jar").display()),
                 "--upgrade-module-path".to_string(),
                 sub.join("up/u2.jar").to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn w_rust_01_resolve_jvm_input_tokens_resolves_patch_module_forms() {
+        let dir = TestTempDir::new("w-rust-01-token");
+        let sub = dir.path().join("subproject");
+        let abs_dir = dir.path().join("abs_patch");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&abs_dir).unwrap();
+
+        let joined_rel = env::join_paths(["patches/a.jar", "patches/dir"])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let expected_joined = env::join_paths([sub.join("patches/a.jar"), sub.join("patches/dir")])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mixed_rel_abs = env::join_paths([Path::new("patches/c.jar"), abs_dir.as_path()])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let expected_mixed = env::join_paths([sub.join("patches/c.jar"), abs_dir.clone()])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let tokens = vec![
+            format!("--patch-module=java.base={joined_rel}"),
+            "--patch-module".to_string(),
+            "java.sql=patches/b.jar".to_string(),
+            "--patch-module".to_string(),
+            format!("java.xml={mixed_rel_abs}"),
+            "--patch-module=malformed".to_string(),
+        ];
+        let resolved = resolve_jvm_input_tokens_against_base(&tokens, &sub);
+        assert_eq!(
+            resolved,
+            vec![
+                format!("--patch-module=java.base={expected_joined}"),
+                "--patch-module".to_string(),
+                format!("java.sql={}", sub.join("patches/b.jar").display()),
+                "--patch-module".to_string(),
+                format!("java.xml={expected_mixed}"),
+                "--patch-module=malformed".to_string(),
             ]
         );
     }

@@ -294,6 +294,7 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
 
 struct TaskManifestContext {
     manifest_path: PathBuf,
+    resolved_task_path: String,
     declared_inputs: Vec<String>,
     upstream_tasks: Vec<String>,
     upstream_output_files: Vec<String>,
@@ -421,6 +422,7 @@ fn load_declared_inputs_for_task(
             manifest_path.display()
         );
     };
+    let resolved_task_path = matched_task_name.clone();
 
     let canonical_project =
         fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
@@ -486,6 +488,7 @@ fn load_declared_inputs_for_task(
 
     Ok(TaskManifestContext {
         manifest_path,
+        resolved_task_path,
         declared_inputs,
         upstream_tasks,
         upstream_output_files: upstream_output_set.into_iter().collect(),
@@ -970,28 +973,48 @@ fn stage_allowed_input_path(
     if let Some(rel) = to_project_relative(project_dir, canonical_project, raw)? {
         let src = canonical_project.join(&rel);
         if src.exists() {
-            let real_src = fs::canonicalize(&src).unwrap_or(src);
-            let covered_by_staged_dir = staged_dirs.iter().any(|(dir_rel, dir_real)| {
-                if let Ok(sub) = rel.strip_prefix(dir_rel) {
-                    !sub.as_os_str().is_empty()
-                        && fs::canonicalize(dir_real.join(sub)).ok().as_ref() == Some(&real_src)
-                } else {
-                    false
-                }
-            });
-            if !covered_by_staged_dir {
-                stage_private_copy(&real_src, sandbox_dir, canonical_sandbox, &rel)?;
-                if real_src.is_dir() {
-                    staged_dirs.push((rel.clone(), real_src.clone()));
+            let real_src = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+            let mut targets_to_stage = vec![rel.clone()];
+            if real_src != src {
+                if let Ok(target_rel) = real_src.strip_prefix(canonical_project) {
+                    if !target_rel.as_os_str().is_empty() {
+                        if let Ok(clean_target_rel) = validate_sandbox_rel_path(target_rel) {
+                            if clean_target_rel != rel {
+                                targets_to_stage.push(clean_target_rel);
+                            }
+                        }
+                    }
                 }
             }
-            recorded.insert(normalize_slash_path(&rel.to_string_lossy()));
+            for stage_rel in targets_to_stage {
+                let covered_by_staged_dir = staged_dirs.iter().any(|(dir_rel, dir_real)| {
+                    if let Ok(sub) = stage_rel.strip_prefix(dir_rel) {
+                        !sub.as_os_str().is_empty()
+                            && fs::canonicalize(dir_real.join(sub)).ok().as_ref() == Some(&real_src)
+                    } else {
+                        false
+                    }
+                });
+                if !covered_by_staged_dir {
+                    stage_private_copy(&real_src, sandbox_dir, canonical_sandbox, &stage_rel)?;
+                    if real_src.is_dir() {
+                        staged_dirs.push((stage_rel.clone(), real_src.clone()));
+                    }
+                }
+                recorded.insert(normalize_slash_path(&stage_rel.to_string_lossy()));
+            }
+            let raw_path = Path::new(raw);
+            if raw_path.is_absolute() && raw_path.exists() {
+                allowlisted_real_paths.insert(raw_path.to_path_buf());
+            }
+            allowlisted_real_paths.insert(src);
             allowlisted_real_paths.insert(real_src);
         }
     } else {
         let p = PathBuf::from(raw);
         if p.exists() {
-            let real_src = fs::canonicalize(&p).unwrap_or(p);
+            let real_src = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            allowlisted_real_paths.insert(p);
             allowlisted_real_paths.insert(real_src);
         }
     }
@@ -1792,12 +1815,48 @@ fn run_sandboxed_gradlew(
 }
 
 fn strip_path_delimiters(token: &str) -> &str {
-    token.trim_matches(|c: char| {
+    let trimmed = token.trim_matches(|c: char| {
         matches!(
             c,
             '\'' | '"' | ',' | ';' | ')' | ']' | '}' | '(' | '[' | '{' | '`'
         )
-    })
+    });
+    if trimmed.ends_with(':') && !(trimmed.len() == 2 && trimmed.as_bytes()[0].is_ascii_alphabetic()) {
+        trimmed.trim_end_matches(':')
+    } else {
+        trimmed
+    }
+}
+
+fn usable_workspace_prefix(path: &Path) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let s = path.to_string_lossy();
+    if s.is_empty() || s == "/" || s == "." || s == ".." {
+        return None;
+    }
+    Some(s.into_owned())
+}
+
+fn is_missing_file_error_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("cannot find symbol") {
+        return false;
+    }
+    line.contains("NoSuchFileException")
+        || line.contains("FileNotFoundException")
+        || line.contains("FileNotFoundError")
+        || line.contains("ENOENT")
+        || line.contains("No such file")
+        || lower.contains("does not exist")
+        || lower.contains("doesn't exist")
+        || lower.contains("missing file:")
+        || lower.contains("could not read")
+        || lower.contains("failed to read")
+        || lower.contains("cannot find")
+        || lower.contains("file not found")
+        || lower.contains("not found:")
 }
 
 fn normalize_missing_candidate(
@@ -1809,35 +1868,49 @@ fn normalize_missing_candidate(
     extra_sandbox_prefix: Option<&Path>,
 ) -> Option<String> {
     let cleaned = strip_path_delimiters(raw_token).trim();
-    if cleaned.is_empty() {
+    if cleaned.is_empty() || cleaned.contains("://") {
         return None;
     }
 
-    let sandbox_str = sandbox_dir.to_string_lossy();
-    let canon_sandbox_str = canonical_sandbox.to_string_lossy();
-    let proj_str = project_dir.to_string_lossy();
-    let canon_proj_str = canonical_project.to_string_lossy();
-    let extra_str = extra_sandbox_prefix.map(|p| p.to_string_lossy());
-
-    let stripped = if let Some(rest) = cleaned.strip_prefix(canon_sandbox_str.as_ref()) {
-        rest
-    } else if let Some(rest) = cleaned.strip_prefix(sandbox_str.as_ref()) {
-        rest
-    } else if let Some(rest) = extra_str
-        .as_deref()
-        .and_then(|prefix| cleaned.strip_prefix(prefix))
-    {
-        rest
-    } else if let Some(rest) = cleaned.strip_prefix(canon_proj_str.as_ref()) {
-        rest
-    } else if let Some(rest) = cleaned.strip_prefix(proj_str.as_ref()) {
-        rest
+    let resolved_canon_project = if canonical_project.is_absolute() {
+        canonical_project.to_path_buf()
     } else {
-        cleaned
+        fs::canonicalize(project_dir).unwrap_or_else(|_| canonical_project.to_path_buf())
     };
+    let prefixes: Vec<String> = [
+        usable_workspace_prefix(canonical_sandbox),
+        usable_workspace_prefix(sandbox_dir),
+        extra_sandbox_prefix.and_then(usable_workspace_prefix),
+        usable_workspace_prefix(&resolved_canon_project),
+        usable_workspace_prefix(project_dir),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let mut matched_prefix = false;
+    let mut stripped = cleaned;
+    for prefix in &prefixes {
+        if let Some(rest) = cleaned.strip_prefix(prefix.as_str()) {
+            stripped = rest;
+            matched_prefix = true;
+            break;
+        }
+    }
+
+    if !matched_prefix {
+        let is_abs_or_drive = cleaned.starts_with('/')
+            || cleaned.starts_with('\\')
+            || (cleaned.len() >= 2
+                && cleaned.as_bytes()[0].is_ascii_alphabetic()
+                && cleaned.as_bytes()[1] == b':');
+        if is_abs_or_drive {
+            return None;
+        }
+    }
 
     let rel = normalize_slash_path(stripped.trim_start_matches(['/', '\\']));
-    if rel.is_empty() || rel.starts_with('/') {
+    if rel.is_empty() || rel.starts_with('/') || rel == "." || rel == ".." {
         return None;
     }
     Some(rel)
@@ -1855,75 +1928,69 @@ fn extract_missing_file_candidates(
     let mut found = BTreeSet::new();
     let combined = format!("{stdout}\n{stderr}");
 
-    let markers = [
-        "NoSuchFileException:",
-        "FileNotFoundException:",
-        "does not exist:",
-        "not found:",
-        "Could not read",
-        "Failed to read",
-        "cannot find",
-        "missing file:",
-        "ENOENT",
-    ];
+    let resolved_canon_project = if canonical_project.is_absolute() {
+        canonical_project.to_path_buf()
+    } else {
+        fs::canonicalize(project_dir).unwrap_or_else(|_| canonical_project.to_path_buf())
+    };
+    let workspace_prefixes: Vec<String> = [
+        usable_workspace_prefix(sandbox_dir),
+        usable_workspace_prefix(canonical_sandbox),
+        usable_workspace_prefix(project_dir),
+        usable_workspace_prefix(&resolved_canon_project),
+        extra_sandbox_prefix.and_then(usable_workspace_prefix),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
 
-    let extra_str = extra_sandbox_prefix.map(|p| p.to_string_lossy());
     for line in combined.lines() {
-        // 1. Extract explicit quoted substrings on lines mentioning missing/read errors.
-        let line_mentions_missing = markers.iter().any(|m| line.contains(m))
-            || line.contains("does not exist")
-            || line.contains("No such file");
+        if !is_missing_file_error_line(line) {
+            continue;
+        }
 
-        if line_mentions_missing {
-            for quote in ['\'', '"'] {
-                let mut rest = line;
-                while let Some(start) = rest.find(quote) {
-                    let after_start = &rest[start + 1..];
-                    let Some(end) = after_start.find(quote) else {
-                        break;
-                    };
-                    let inner = &after_start[..end];
-                    if let Some(rel) = normalize_missing_candidate(
-                        inner,
-                        sandbox_dir,
-                        canonical_sandbox,
-                        project_dir,
-                        canonical_project,
-                        extra_sandbox_prefix,
-                    ) {
-                        if rel.contains('/') || rel.contains('.') {
-                            found.insert(rel);
-                        }
+        // 1. Extract explicit quoted substrings on lines mentioning missing/read errors.
+        for quote in ['\'', '"'] {
+            let mut rest = line;
+            while let Some(start) = rest.find(quote) {
+                let after_start = &rest[start + 1..];
+                let Some(end) = after_start.find(quote) else {
+                    break;
+                };
+                let inner = &after_start[..end];
+                if let Some(rel) = normalize_missing_candidate(
+                    inner,
+                    sandbox_dir,
+                    canonical_sandbox,
+                    project_dir,
+                    &resolved_canon_project,
+                    extra_sandbox_prefix,
+                ) {
+                    if rel.contains('/') || rel.contains('.') {
+                        found.insert(rel);
                     }
-                    rest = &after_start[end + 1..];
                 }
+                rest = &after_start[end + 1..];
             }
         }
 
-        // 2. Extract whitespace-delimited tokens that reference sandbox_dir, project_dir, or appear after a marker.
+        // 2. Extract whitespace-delimited tokens that reference sandbox_dir, project_dir, or relative paths.
         for tok in line.split_whitespace() {
             let trimmed = strip_path_delimiters(tok);
-            let touches_workspace = trimmed.contains(sandbox_dir.to_string_lossy().as_ref())
-                || trimmed.contains(canonical_sandbox.to_string_lossy().as_ref())
-                || trimmed.contains(project_dir.to_string_lossy().as_ref())
-                || trimmed.contains(canonical_project.to_string_lossy().as_ref())
-                || extra_str
-                    .as_deref()
-                    .is_some_and(|prefix| trimmed.contains(prefix));
-            let looks_like_rel_path =
-                line_mentions_missing && (trimmed.contains('/') || trimmed.contains('\\'));
+            let touches_workspace = workspace_prefixes
+                .iter()
+                .any(|prefix| trimmed.contains(prefix.as_str()));
+            let looks_like_rel_path = trimmed.contains('/') || trimmed.contains('\\');
             if touches_workspace || looks_like_rel_path {
                 if let Some(rel) = normalize_missing_candidate(
                     trimmed,
                     sandbox_dir,
                     canonical_sandbox,
                     project_dir,
-                    canonical_project,
+                    &resolved_canon_project,
                     extra_sandbox_prefix,
                 ) {
-                    if !rel.is_empty() && rel != "." && rel != ".." {
-                        found.insert(rel);
-                    }
+                    found.insert(rel);
                 }
             }
         }
@@ -1947,13 +2014,18 @@ fn map_missing_inputs(
     stdout: &str,
     stderr: &str,
 ) -> Vec<MissingInputFinding> {
+    let resolved_canon_project = if canonical_project.is_absolute() {
+        canonical_project.to_path_buf()
+    } else {
+        fs::canonicalize(project_dir).unwrap_or_else(|_| canonical_project.to_path_buf())
+    };
     let candidates = extract_missing_file_candidates(
         stdout,
         stderr,
         sandbox_dir,
         canonical_sandbox,
         project_dir,
-        canonical_project,
+        &resolved_canon_project,
         extra_sandbox_prefix,
     );
     let task_name = task_short_name(task);
@@ -1961,7 +2033,7 @@ fn map_missing_inputs(
     candidates
         .into_iter()
         .map(|rel| {
-            let candidate_in_proj = project_dir.join(&rel);
+            let candidate_in_proj = resolved_canon_project.join(&rel);
             let exists = candidate_in_proj.exists();
             let resolved_project_path = if exists {
                 Some(normalize_slash_path(&candidate_in_proj.to_string_lossy()))
@@ -2024,13 +2096,15 @@ enum TargetTaskExecution {
 
 fn inspect_target_task_execution(
     target_task: &str,
+    resolved_manifest_task: Option<&str>,
     stdout: &str,
     stderr: &str,
 ) -> TargetTaskExecution {
     let mut exact_status: Option<TargetTaskExecution> = None;
     let mut short_status: Option<TargetTaskExecution> = None;
-    let target_trimmed = target_task.trim();
-    let target_is_unqualified = !target_trimmed.contains(':');
+    let effective_target = resolved_manifest_task.unwrap_or(target_task).trim();
+    let allow_short_fallback =
+        resolved_manifest_task.is_none() && !effective_target.contains(':');
 
     for raw_line in stdout.lines().chain(stderr.lines()) {
         let cleaned = strip_ansi_escapes(raw_line);
@@ -2056,9 +2130,9 @@ fn inspect_target_task_execution(
             TargetTaskExecution::NotExecuted(outcome_tokens.join(" "))
         };
 
-        if task_matches(task_path, target_trimmed) {
+        if task_matches(task_path, effective_target) {
             exact_status = Some(status);
-        } else if target_is_unqualified && task_short_name(task_path) == target_trimmed {
+        } else if allow_short_fallback && task_short_name(task_path) == effective_target {
             short_status = Some(match short_status {
                 Some(TargetTaskExecution::NotExecuted(prev)) => {
                     TargetTaskExecution::NotExecuted(prev)
@@ -2114,6 +2188,7 @@ fn build_verify_inputs_report(
     canonical_sandbox: &Path,
     mode_used: SandboxMode,
     manifest_path: &Path,
+    resolved_task_path: &str,
     declared_inputs: Vec<String>,
     symlinked_inputs: Vec<String>,
     symlinked_scaffolding: Vec<String>,
@@ -2123,7 +2198,12 @@ fn build_verify_inputs_report(
     let (passed, inconclusive, execution_status) = if out.exit_code != 0 {
         (false, false, TargetTaskExecution::Missing)
     } else {
-        let status = inspect_target_task_execution(&cfg.task, &out.stdout, &out.stderr);
+        let status = inspect_target_task_execution(
+            &cfg.task,
+            Some(resolved_task_path),
+            &out.stdout,
+            &out.stderr,
+        );
         match status {
             TargetTaskExecution::Executed => (true, false, status),
             TargetTaskExecution::NotExecuted(_) | TargetTaskExecution::Missing => {
@@ -2141,7 +2221,7 @@ fn build_verify_inputs_report(
             sandbox_dir,
             canonical_sandbox,
             vm_workspace,
-            &cfg.task,
+            resolved_task_path,
             &out.stdout,
             &out.stderr,
         )
@@ -2166,7 +2246,7 @@ fn build_verify_inputs_report(
             ),
             TargetTaskExecution::Missing => format!(
                 "Inconclusive: task '{}' exited 0 without positive execution evidence (`> Task {}`) in Gradle output; cannot verify declared inputs.",
-                cfg.task, cfg.task
+                cfg.task, resolved_task_path
             ),
             TargetTaskExecution::Executed => unreachable!(),
         }
@@ -2417,6 +2497,7 @@ where
                 &sandbox.canonical_sandbox,
                 SandboxMode::Bwrap,
                 &manifest_ctx.manifest_path,
+                &manifest_ctx.resolved_task_path,
                 manifest_ctx.declared_inputs.clone(),
                 sandbox.symlinked_inputs.into_iter().collect(),
                 sandbox.symlinked_scaffolding.into_iter().collect(),
@@ -2752,6 +2833,7 @@ where
         &sandbox.canonical_sandbox,
         mode_used,
         &manifest_ctx.manifest_path,
+        &manifest_ctx.resolved_task_path,
         manifest_ctx.declared_inputs,
         sandbox.symlinked_inputs.into_iter().collect(),
         sandbox.symlinked_scaffolding.into_iter().collect(),
@@ -3785,6 +3867,8 @@ pub const LANDLOCK_ACCESS_FS_FILE_ONLY_MASK: u64 = LANDLOCK_ACCESS_FS_EXECUTE
     | LANDLOCK_ACCESS_FS_WRITE_FILE
     | LANDLOCK_ACCESS_FS_READ_FILE
     | LANDLOCK_ACCESS_FS_TRUNCATE;
+pub const LANDLOCK_ACCESS_FS_RW_DEVICE_MASK: u64 =
+    LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE;
 pub const LANDLOCK_ACCESS_FS_READ_DIR_MASK: u64 =
     LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
 pub const LANDLOCK_ACCESS_FS_READ_FILE_MASK: u64 =
@@ -3934,6 +4018,12 @@ impl LandlockRulesetBuilder {
             let p = Path::new(sys_dir);
             if !overlaps_project(p) {
                 builder.allow_read_dir(p);
+            }
+        }
+        for dev_rw in ["/dev/null", "/dev/zero", "/dev/tty"] {
+            let p = Path::new(dev_rw);
+            if !overlaps_project(p) && (dev_rw == "/dev/null" || p.exists()) {
+                builder.insert_entry(p.to_path_buf(), LANDLOCK_ACCESS_FS_RW_DEVICE_MASK, false);
             }
         }
 
@@ -7785,5 +7875,511 @@ mod tests {
         let allow = BTreeSet::from([fs::canonicalize(&declared_ok).unwrap()]);
         let undeclared = find_undeclared_traced_reads(&events, &proj, &allow).unwrap();
         assert_eq!(undeclared, vec!["ordinary.txt".to_string()]);
+    }
+
+    #[test]
+    fn w_gbn_02_requires_manifest_resolved_task_path_to_execute() {
+        let proj = tempfile::tempdir().unwrap();
+        let root = proj.path();
+        write_test_project(root);
+
+        let manifest = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":probe",
+                    "hasActions": true,
+                    "inputFiles": [
+                        { "path": "src/main/resources/declared.txt" }
+                    ],
+                    "outputFiles": [],
+                    "dependsOn": []
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: "probe".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        // 1. Subproject task ':sub:probe' executing alone must NOT satisfy manifest task ':probe'.
+        let wrong_subproject = verify_task_inputs_with_runner(&cfg, |_| {
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :sub:probe\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(!wrong_subproject.passed);
+        assert!(wrong_subproject.inconclusive);
+        assert!(
+            wrong_subproject.summary.contains("> Task :probe"),
+            "{}",
+            wrong_subproject.summary
+        );
+
+        // 2. ':probe UP-TO-DATE' alongside executed ':sub:probe' must still be inconclusive.
+        let skipped_root = verify_task_inputs_with_runner(&cfg, |_| {
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :probe UP-TO-DATE\n> Task :sub:probe\nBUILD SUCCESSFUL\n"
+                    .to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(!skipped_root.passed);
+        assert!(skipped_root.inconclusive);
+
+        // 3. Exact ':probe' execution passes.
+        let exact_exec = verify_task_inputs_with_runner(&cfg, |_| {
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :probe\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(exact_exec.passed);
+        assert!(!exact_exec.inconclusive);
+
+        // 4. Even an unqualified manifest taskPath ("probe") must not accept ':sub:probe'.
+        let unqual_manifest = serde_json::json!({
+            "tasks": [
+                {
+                    "taskPath": "probe",
+                    "inputFiles": ["src/main/resources/declared.txt"]
+                }
+            ]
+        });
+        let unqual_path = root.join("unqual-manifest.json");
+        fs::write(&unqual_path, serde_json::to_string(&unqual_manifest).unwrap()).unwrap();
+        let unqual_cfg = VerifyInputsConfig {
+            fingerprints_path: Some(unqual_path),
+            ..cfg
+        };
+        let wrong_unqual = verify_task_inputs_with_runner(&unqual_cfg, |_| {
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :sub:probe\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(!wrong_unqual.passed);
+        assert!(wrong_unqual.inconclusive);
+    }
+
+    #[test]
+    fn w_gbn_03_landlock_plan_grants_write_access_to_dev_null_and_stdio_devices() {
+        let proj = Path::new("/workspace/proj");
+        let sbx = Path::new("/var/sandbox/run1");
+        let ghome = Path::new("/var/gradle-home");
+
+        let plan_v3 = LandlockRulesetBuilder::for_task_input_allowlist(
+            3,
+            proj,
+            sbx,
+            ghome,
+            &BTreeSet::new(),
+            &[],
+        );
+        let dev_dir_rule = plan_v3
+            .rules
+            .iter()
+            .find(|r| r.path == Path::new("/dev"))
+            .expect("expected /dev read rule");
+        assert!(dev_dir_rule.is_dir);
+        assert_eq!(dev_dir_rule.access_mask & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+
+        let dev_null_rule = plan_v3
+            .rules
+            .iter()
+            .find(|r| r.path == Path::new("/dev/null"))
+            .expect("expected /dev/null write rule");
+        assert!(!dev_null_rule.is_dir);
+        assert_ne!(dev_null_rule.access_mask & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        assert_ne!(dev_null_rule.access_mask & LANDLOCK_ACCESS_FS_READ_FILE, 0);
+        assert_ne!(dev_null_rule.access_mask & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+        assert_eq!(dev_null_rule.access_mask & LANDLOCK_ACCESS_FS_EXECUTE, 0);
+
+        for optional_dev in ["/dev/zero", "/dev/tty"] {
+            let p = Path::new(optional_dev);
+            if p.exists() {
+                let r = plan_v3
+                    .rules
+                    .iter()
+                    .find(|rule| rule.path == p)
+                    .unwrap_or_else(|| panic!("expected rule for {optional_dev}"));
+                assert!(!r.is_dir);
+                assert_ne!(r.access_mask & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+                assert_ne!(r.access_mask & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+            }
+        }
+
+        // ABI v1 clamps out TRUNCATE while retaining READ_FILE | WRITE_FILE on /dev/null.
+        let plan_v1 = LandlockRulesetBuilder::for_task_input_allowlist(
+            1,
+            proj,
+            sbx,
+            ghome,
+            &BTreeSet::new(),
+            &[],
+        );
+        let dev_null_v1 = plan_v1
+            .rules
+            .iter()
+            .find(|r| r.path == Path::new("/dev/null"))
+            .expect("expected /dev/null rule on ABI v1");
+        assert_ne!(dev_null_v1.access_mask & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        assert_eq!(dev_null_v1.access_mask & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w_gbn_04_stages_and_allowlists_declared_symlink_paths_and_targets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj = fs::canonicalize(dir.path().join("proj")).unwrap_or_else(|_| {
+            fs::create_dir_all(dir.path().join("proj")).unwrap();
+            fs::canonicalize(dir.path().join("proj")).unwrap()
+        });
+        let outside_dir = dir.path().join("outside");
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::create_dir_all(proj.join("shared/dir_target")).unwrap();
+        fs::create_dir_all(proj.join("build/reports/rewind")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(proj.join("settings.gradle"), "rootProject.name = 'sym'\n").unwrap();
+        fs::write(proj.join("build.gradle"), "// sym\n").unwrap();
+        fs::write(proj.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+
+        let internal_target = proj.join("shared/internal_target.txt");
+        let dir_target = proj.join("shared/dir_target");
+        let dir_item = dir_target.join("item.txt");
+        let secret = proj.join("shared/secret.txt");
+        let external_target = outside_dir.join("ext_target.txt");
+        fs::write(&internal_target, "internal-ok\n").unwrap();
+        fs::write(&dir_item, "dir-item\n").unwrap();
+        fs::write(&secret, "secret\n").unwrap();
+        fs::write(&external_target, "external-ok\n").unwrap();
+
+        let internal_link = proj.join("src/internal_link.txt");
+        let external_link = proj.join("src/external_link.txt");
+        let sym_dir = proj.join("src/sym_dir");
+        symlink(&internal_target, &internal_link).unwrap();
+        symlink(&external_target, &external_link).unwrap();
+        symlink(&dir_target, &sym_dir).unwrap();
+
+        // Manifest declares ONLY the un-canonicalized symlink paths.
+        let manifest = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":symTask",
+                    "inputFiles": [
+                        { "path": "src/internal_link.txt" },
+                        { "path": "src/external_link.txt" }
+                    ],
+                    "inputDirs": [
+                        "src/sym_dir"
+                    ]
+                }
+            ]
+        });
+        fs::write(
+            proj.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: proj.clone(),
+            task: ":symTask".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            assert_eq!(
+                fs::read_to_string(inv.work_dir.join("src/internal_link.txt")).unwrap(),
+                "internal-ok\n"
+            );
+            assert_eq!(
+                fs::read_to_string(inv.work_dir.join("shared/internal_target.txt")).unwrap(),
+                "internal-ok\n"
+            );
+            assert_eq!(
+                fs::read_to_string(inv.work_dir.join("src/external_link.txt")).unwrap(),
+                "external-ok\n"
+            );
+            assert_eq!(
+                fs::read_to_string(inv.work_dir.join("src/sym_dir/item.txt")).unwrap(),
+                "dir-item\n"
+            );
+            assert_eq!(
+                fs::read_to_string(inv.work_dir.join("shared/dir_target/item.txt")).unwrap(),
+                "dir-item\n"
+            );
+            assert!(!inv.work_dir.join("shared/secret.txt").exists());
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :symTask\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report.passed);
+        for expected in [
+            "src/internal_link.txt",
+            "shared/internal_target.txt",
+            "src/external_link.txt",
+            "src/sym_dir",
+            "shared/dir_target",
+        ] {
+            assert!(
+                report.symlinked_inputs.contains(&expected.to_string()),
+                "expected '{expected}' in {:?}",
+                report.symlinked_inputs
+            );
+        }
+
+        // Direct sandbox staging & allowlist verification (for Seatbelt/bwrap/Landlock/trace reads).
+        let manifest_ctx = load_declared_inputs_for_task(&proj, ":symTask", None).unwrap();
+        let staged = stage_verify_inputs_sandbox(&cfg, &proj, &manifest_ctx).unwrap();
+        assert!(staged.allowlisted_real_paths.contains(&internal_link));
+        assert!(staged
+            .allowlisted_real_paths
+            .contains(&fs::canonicalize(&internal_target).unwrap()));
+        assert!(staged.allowlisted_real_paths.contains(&external_link));
+        assert!(staged
+            .allowlisted_real_paths
+            .contains(&fs::canonicalize(&external_target).unwrap()));
+        assert!(staged.allowlisted_real_paths.contains(&sym_dir));
+        assert!(staged
+            .allowlisted_real_paths
+            .contains(&fs::canonicalize(&dir_target).unwrap()));
+
+        let events = vec![
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 1,
+                path: internal_link.to_string_lossy().into_owned(),
+                resolved_path: Some(
+                    fs::canonicalize(&internal_target)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 2,
+                path: dir_item.to_string_lossy().into_owned(),
+                resolved_path: Some(
+                    fs::canonicalize(&dir_item)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 3,
+                path: secret.to_string_lossy().into_owned(),
+                resolved_path: Some(
+                    fs::canonicalize(&secret)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                truncated: false,
+            },
+        ];
+        let undeclared =
+            find_undeclared_traced_reads(&events, &proj, &staged.allowlisted_real_paths).unwrap();
+        assert_eq!(undeclared, vec!["shared/secret.txt".to_string()]);
+    }
+
+    #[test]
+    fn w_gbn_05_parses_and_stages_empty_declared_input_directories() {
+        let proj = tempfile::tempdir().unwrap();
+        let root = proj.path();
+        fs::create_dir_all(root.join("src/empty_inputs")).unwrap();
+        fs::create_dir_all(root.join("src/nested/empty_sub")).unwrap();
+        fs::create_dir_all(root.join("build/reports/rewind")).unwrap();
+        fs::write(root.join("settings.gradle"), "rootProject.name = 'empty'\n").unwrap();
+        fs::write(root.join("build.gradle"), "// empty\n").unwrap();
+        fs::write(root.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+
+        let fingerprints = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":consumeEmptyDirs",
+                    "hasActions": true,
+                    "inputFiles": [],
+                    "inputDirs": [
+                        "src/empty_inputs",
+                        "src/nested/empty_sub"
+                    ],
+                    "outputFiles": [],
+                    "dependsOn": []
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&fingerprints).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":consumeEmptyDirs".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            assert!(inv.work_dir.join("src/empty_inputs").is_dir());
+            assert!(inv.work_dir.join("src/nested/empty_sub").is_dir());
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :consumeEmptyDirs\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report.passed);
+        assert!(report
+            .declared_inputs
+            .contains(&"src/empty_inputs".to_string()));
+        assert!(report
+            .declared_inputs
+            .contains(&"src/nested/empty_sub".to_string()));
+        assert!(report
+            .symlinked_inputs
+            .contains(&"src/empty_inputs".to_string()));
+        assert!(report
+            .symlinked_inputs
+            .contains(&"src/nested/empty_sub".to_string()));
+    }
+
+    #[test]
+    fn w_gbn_06_ordinary_failures_do_not_fabricate_missing_inputs_with_relative_project_dir() {
+        let proj = tempfile::tempdir().unwrap();
+        let root = proj.path();
+        write_test_project(root);
+        let canon_root = fs::canonicalize(root).unwrap();
+        let sbx = tempfile::tempdir().unwrap();
+        let canon_sbx = fs::canonicalize(sbx.path()).unwrap();
+
+        // 1. Even with project_dir = ".", ordinary Gradle/javac failures must NOT match '.'
+        //    or report build scripts, URLs, or exception classes as missing inputs.
+        let ordinary_stdout = "> Task :fail FAILED\n";
+        let ordinary_stderr = format!(
+            "FAILURE: Build failed with an exception.\n\n\
+             * Where:\n\
+             Build file '{}/build.gradle' line: 5\n\n\
+             * What went wrong:\n\
+             Execution failed for task ':fail'.\n\
+             > java.lang.IllegalStateException: intentional failure in 1.2s (see build.gradle)\n\n\
+             /abs/proj/src/main/java/App.java:8: error: cannot find symbol\n\
+               symbol: class MissingType\n\n\
+             * Try:\n\
+             > Run with --stacktrace option to get the stack trace.\n\
+             > Get more help at https://help.gradle.org.\n",
+            canon_sbx.display()
+        );
+        let ordinary_findings = map_missing_inputs(
+            Path::new("."),
+            &canon_root,
+            sbx.path(),
+            &canon_sbx,
+            None,
+            ":fail",
+            ordinary_stdout,
+            &ordinary_stderr,
+        );
+        assert!(
+            ordinary_findings.is_empty(),
+            "Expected zero missing inputs for ordinary failure, got: {ordinary_findings:?}"
+        );
+
+        // 2. Real missing-file errors still extract cleanly when project_dir = ".".
+        let missing_stderr = format!(
+            "Execution failed for task ':processCustom'.\n\
+             > java.nio.file.NoSuchFileException: {}/src/main/resources/undeclared.txt\n\
+             cat: {}/src/main/resources/declared.txt: No such file or directory\n",
+            canon_sbx.display(),
+            canon_sbx.display()
+        );
+        let real_findings = map_missing_inputs(
+            Path::new("."),
+            &canon_root,
+            sbx.path(),
+            &canon_sbx,
+            None,
+            ":processCustom",
+            "",
+            &missing_stderr,
+        );
+        let paths: Vec<&str> = real_findings
+            .iter()
+            .map(|f| f.missing_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "src/main/resources/declared.txt",
+                "src/main/resources/undeclared.txt"
+            ]
+        );
+        assert!(real_findings.iter().all(|f| f.exists_in_project));
+        assert!(real_findings
+            .iter()
+            .all(|f| f.resolved_project_path.as_deref().is_some_and(|p| Path::new(p).is_absolute())));
+
+        // 3. End-to-end runner test: ordinary task failure reports missing_inputs=[] and clear summary.
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":processCustom".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            Ok(GradleInvocationOutput {
+                exit_code: 1,
+                stdout: "> Task :processCustom FAILED\n".to_string(),
+                stderr: format!(
+                    "* Where:\nBuild file '{}/build.gradle' line: 3\n\n* What went wrong:\nExecution failed for task ':processCustom'.\n> boom.v1\n",
+                    inv.work_dir.display()
+                ),
+            })
+        })
+        .unwrap();
+        assert!(!report.passed);
+        assert!(!report.inconclusive);
+        assert!(report.missing_inputs.is_empty(), "{:?}", report.missing_inputs);
+        assert!(
+            report.summary.contains("no specific missing path matched"),
+            "{}",
+            report.summary
+        );
     }
 }

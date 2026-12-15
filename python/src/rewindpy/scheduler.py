@@ -7,6 +7,7 @@ import ctypes
 import fcntl
 import functools
 import gc
+import hashlib
 import inspect
 import io
 import json
@@ -2788,11 +2789,16 @@ class RewindScheduler:
                 else:
                     self.result_status = "pass"
                     self.failure_info = None
-            if (
-                self._prefix_validator is not None
-                and self.result_status in ("pass", "fail", "deadlock")
-            ):
-                div = self._prefix_validator.check_complete()
+            if self._prefix_validator is not None:
+                div: tuple[int, str, str] | None = None
+                if self.result_status in ("pass", "fail", "deadlock"):
+                    div = self._prefix_validator.check_complete()
+                elif (
+                    self.result_status == "timeout"
+                    and not self._counterfactual_diverged
+                    and self._prefix_validator.mismatch is not None
+                ):
+                    div = self._prefix_validator.mismatch
                 if div is not None:
                     div_step, expected, actual = div
                     self.result_status = "divergence"
@@ -4079,6 +4085,7 @@ class RewindScheduler:
             if self._abort_requested or self._finished:
                 raise RewindAbortError()
 
+            self._check_prefix_mismatch_locked()
             if self._step_budget_exhausted_locked():
                 self._abort_max_steps_locked(caller, caller.loc)
 
@@ -4101,13 +4108,7 @@ class RewindScheduler:
             ):
                 self._snapshot_handshake_locked(step)
 
-            if (
-                self._in_prefix
-                and not self._counterfactual_diverged
-                and self._prefix_validator is not None
-                and self._prefix_validator.mismatch is not None
-            ):
-                self._abort_divergence_locked(*self._prefix_validator.mismatch)
+            self._check_prefix_mismatch_locked()
 
             if self._in_prefix:
                 idx = step - 1
@@ -4143,13 +4144,7 @@ class RewindScheduler:
                 detail="",
             )
 
-            if (
-                self._in_prefix
-                and not self._counterfactual_diverged
-                and self._prefix_validator is not None
-                and self._prefix_validator.mismatch is not None
-            ):
-                self._abort_divergence_locked(*self._prefix_validator.mismatch)
+            self._check_prefix_mismatch_locked()
 
             if self._in_prefix and self.mode == "fork" and self.fork_from_step is not None and step >= self.fork_from_step:
                 self._perform_fork_handoff_locked(self.fork_from_step)
@@ -4605,13 +4600,39 @@ class RewindScheduler:
             )
             return out
 
-    def _describe_asyncio_arg_locked(self, arg: Any) -> str:
+    @staticmethod
+    def _format_asyncio_arg_sigs(sigs: Sequence[str]) -> str:
+        if len(sigs) <= 4:
+            return ",".join(sigs)
+        tail_digest = hashlib.sha256("\x00".join(sigs[4:]).encode("utf-8", errors="surrogatepass")).hexdigest()[:12]
+        return f"{','.join(sigs[:4])},...+{len(sigs) - 4}:{tail_digest}"
+
+    def _describe_asyncio_arg_locked(self, arg: Any, *, _depth: int = 0) -> str:
         if arg is None or isinstance(arg, (bool, int, float)):
             return repr(arg)
         if isinstance(arg, str):
-            return repr(arg[:32])
-        if isinstance(arg, bytes):
-            return f"bytes({len(arg)})"
+            if len(arg) <= 32:
+                return repr(arg)
+            digest = hashlib.sha256(arg.encode("utf-8", errors="surrogatepass")).hexdigest()[:12]
+            return f"{repr(arg[:24])}..{digest}"
+        if isinstance(arg, (bytes, bytearray, memoryview)):
+            type_name = type(arg).__qualname__
+            try:
+                raw = arg.tobytes() if isinstance(arg, memoryview) else arg
+                digest = hashlib.sha256(raw).hexdigest()[:12]
+                nbytes = len(raw) if isinstance(arg, memoryview) else len(arg)
+                return f"{type_name}({nbytes}:{digest})"
+            except (ValueError, BufferError, TypeError):
+                return f"{type_name}(released)"
+        if isinstance(arg, functools.partial):
+            if _depth >= 4:
+                return "partial(...)"
+            return self._describe_asyncio_callback_locked(None, arg, (), _depth=_depth + 1)
+        if isinstance(arg, tuple):
+            if _depth >= 4:
+                return "tuple(...)"
+            elem_sigs = [self._describe_asyncio_arg_locked(item, _depth=_depth + 1) for item in arg]
+            return f"({self._format_asyncio_arg_sigs(elem_sigs)})"
         asyncio_mod = sys.modules.get("asyncio")
         if asyncio_mod is not None:
             task_cls = getattr(asyncio_mod, "Task", None)
@@ -4623,7 +4644,7 @@ class RewindScheduler:
         return type(arg).__qualname__
 
     def _describe_asyncio_callback_locked(
-        self, loop: Any, callback: Any, args: Sequence[Any] = ()
+        self, loop: Any, callback: Any, args: Sequence[Any] = (), *, _depth: int = 0
     ) -> str:
         cb_self = getattr(callback, "__self__", None)
         asyncio_mod = sys.modules.get("asyncio")
@@ -4632,7 +4653,7 @@ class RewindScheduler:
             if task_cls is not None and isinstance(cb_self, task_cls):
                 fn = getattr(callback, "__name__", None) or "step"
                 base = f"{self._get_asyncio_task_label_locked(cb_self)}.{fn}"
-            elif cb_self is loop:
+            elif loop is not None and cb_self is loop:
                 fn = getattr(callback, "__name__", None) or "call"
                 base = f"loop.{fn}"
             else:
@@ -4640,12 +4661,27 @@ class RewindScheduler:
                 base = f"{type(cb_self).__qualname__}.{fn}"
         elif isinstance(callback, functools.partial):
             inner = getattr(callback, "func", None)
-            inner_name = (
-                getattr(inner, "__qualname__", None)
-                or getattr(inner, "__name__", None)
-                or type(inner).__qualname__
-            )
-            base = f"partial({inner_name})"
+            if _depth < 4 and inner is not None:
+                inner_sig = self._describe_asyncio_callback_locked(loop, inner, (), _depth=_depth + 1)
+            else:
+                inner_sig = str(
+                    getattr(inner, "__qualname__", None)
+                    or getattr(inner, "__name__", None)
+                    or type(inner).__qualname__
+                )
+            p_args = getattr(callback, "args", ()) or ()
+            p_kw = getattr(callback, "keywords", None) or {}
+            bound_sigs = [
+                self._describe_asyncio_arg_locked(a, _depth=_depth + 1) for a in p_args
+            ]
+            for k in sorted(p_kw.keys(), key=lambda key: str(key)):
+                k_str = k if isinstance(k, str) else repr(k)
+                v_sig = self._describe_asyncio_arg_locked(p_kw[k], _depth=_depth + 1)
+                bound_sigs.append(f"{k_str}={v_sig}")
+            if bound_sigs:
+                base = f"partial({inner_sig},{self._format_asyncio_arg_sigs(bound_sigs)})"
+            else:
+                base = f"partial({inner_sig})"
         else:
             cb_name = getattr(callback, "__qualname__", None) or getattr(callback, "__name__", None)
             if cb_name and str(cb_name).endswith("<lambda>"):
@@ -4660,10 +4696,8 @@ class RewindScheduler:
                     cb_name = f"{cb_name}@L{code.co_firstlineno}{const_suffix}"
             base = str(cb_name) if cb_name else type(callback).__qualname__
         if args:
-            arg_sig = ",".join(self._describe_asyncio_arg_locked(a) for a in args[:4])
-            if len(args) > 4:
-                arg_sig += ",..."
-            return f"{base}({arg_sig})"
+            arg_sigs = [self._describe_asyncio_arg_locked(a, _depth=_depth + 1) for a in args]
+            return f"{base}({self._format_asyncio_arg_sigs(arg_sigs)})"
         return base
 
     def _tag_asyncio_timer_locked(
@@ -5019,6 +5053,36 @@ class RewindScheduler:
                 )
             return entries
 
+    def _emit_unhermetic_fs_locked(self, op: str, loc: str, detail: str, err_target: str) -> None:
+        caller = self.get_managed_thread()
+        tid_name = caller.name if caller is not None else "T0"
+        eff_loc = self._turbo_eff_loc_locked(loc, caller.loc if caller is not None else "")
+        self._emit_event_locked(
+            step=self.current_step,
+            t=self.virtual_time_ns,
+            tid=tid_name,
+            kind="EXTERNAL_IO",
+            op=op,
+            loc=eff_loc,
+            res="fs",
+            detail=detail,
+        )
+        if self.fail_on_unhermetic_fs:
+            raise RuntimeError(
+                f"rewind: unhermetic filesystem {op} outside workspace/temp: {err_target}"
+            )
+
+    def check_unresolvable_dir_fd_fs(self, dir_fd: int, raw_path: Any, op: str, loc: str = "") -> None:
+        """Audit/block relative dir_fd operations whose directory descriptor cannot be resolved."""
+        path_str = os.fsdecode(os.fspath(raw_path))
+        with self._sched_lock:
+            self._emit_unhermetic_fs_locked(
+                op,
+                loc,
+                detail=f"dir_fd={dir_fd} path={normalize_fs_path(path_str)}",
+                err_target=f"dir_fd={dir_fd} path={path_str}",
+            )
+
     def check_hermetic_fs(self, raw_path: Any, op: str, loc: str = "") -> None:
         """Audit filesystem access against workspace/temp boundaries and optionally fail."""
         path_str = os.fsdecode(os.fspath(raw_path))
@@ -5039,23 +5103,12 @@ class RewindScheduler:
                 if _is_within_root(real_path, root):
                     return
         with self._sched_lock:
-            caller = self.get_managed_thread()
-            tid_name = caller.name if caller is not None else "T0"
-            eff_loc = self._turbo_eff_loc_locked(loc, caller.loc if caller is not None else "")
-            self._emit_event_locked(
-                step=self.current_step,
-                t=self.virtual_time_ns,
-                tid=tid_name,
-                kind="EXTERNAL_IO",
-                op=op,
-                loc=eff_loc,
-                res="fs",
+            self._emit_unhermetic_fs_locked(
+                op,
+                loc,
                 detail=f"path={normalize_fs_path(real_path)}",
+                err_target=real_path,
             )
-            if self.fail_on_unhermetic_fs:
-                raise RuntimeError(
-                    f"rewind: unhermetic filesystem {op} outside workspace/temp: {real_path}"
-                )
 
     def maybe_run_gc_chaos(self, loc: str = "") -> None:
         """Sparsely and deterministically trigger gc.collect() OUTSIDE _sched_lock."""
@@ -9814,6 +9867,7 @@ class RewindScheduler:
         if self._abort_requested or self._finished:
             raise RewindAbortError()
 
+        self._check_prefix_mismatch_locked()
         if self._step_budget_exhausted_locked():
             self._abort_max_steps_locked(caller, loc)
 
@@ -9863,13 +9917,7 @@ class RewindScheduler:
         chosen: ManagedThread | None = None
         runnable: list[ManagedThread] = []
 
-        if (
-            self._in_prefix
-            and not self._counterfactual_diverged
-            and self._prefix_validator is not None
-            and self._prefix_validator.mismatch is not None
-        ):
-            self._abort_divergence_locked(*self._prefix_validator.mismatch)
+        self._check_prefix_mismatch_locked()
 
         idx = step - 1
         if (
@@ -10134,13 +10182,7 @@ class RewindScheduler:
                 detail="",
             )
 
-        if (
-            self._in_prefix
-            and not self._counterfactual_diverged
-            and self._prefix_validator is not None
-            and self._prefix_validator.mismatch is not None
-        ):
-            self._abort_divergence_locked(*self._prefix_validator.mismatch)
+        self._check_prefix_mismatch_locked()
 
         # If in fork mode and we just executed step K, perform handoff for step K + 1
         if self._in_prefix and self.mode == "fork" and self.fork_from_step is not None and step >= self.fork_from_step:
@@ -10253,7 +10295,17 @@ class RewindScheduler:
             self._cleanup_only_ident = _orig.orig_get_ident()
             return True
 
+    def _check_prefix_mismatch_locked(self) -> None:
+        if (
+            self._in_prefix
+            and not self._counterfactual_diverged
+            and self._prefix_validator is not None
+            and self._prefix_validator.mismatch is not None
+        ):
+            self._abort_divergence_locked(*self._prefix_validator.mismatch)
+
     def _abort_max_steps_locked(self, caller: ManagedThread, loc: str, detail: str = "") -> None:
+        self._check_prefix_mismatch_locked()
         self._in_turbo_prefix = False
         self._emit_event_locked(
             step=self.current_step,
@@ -10265,6 +10317,7 @@ class RewindScheduler:
             res="",
             detail=f"max_steps={self.max_steps}" + (f" {detail}" if detail else ""),
         )
+        self._check_prefix_mismatch_locked()
         self.result_status = "timeout"
         self.failure_info = FailureInfo(
             kind="step_budget_exhausted",
@@ -10298,6 +10351,7 @@ class RewindScheduler:
         return woken_sleep, woken_timed
 
     def _abort_virtual_timeout_locked(self, step: int, caller: ManagedThread, loc: str) -> None:
+        self._check_prefix_mismatch_locked()
         self._in_turbo_prefix = False
         self._emit_event_locked(
             step=step,
@@ -10309,6 +10363,7 @@ class RewindScheduler:
             res="",
             detail=f"vtime_ns={self.virtual_time_ns} limit_ns={self._virtual_deadline_ns_locked()}",
         )
+        self._check_prefix_mismatch_locked()
         self.result_status = "timeout"
         self.failure_info = FailureInfo(
             kind="timeout",
@@ -10632,8 +10687,7 @@ class RewindScheduler:
             cycle_threads = sorted(blocked, key=lambda x: x.tid)
 
         if self._in_prefix and not self._counterfactual_diverged:
-            if self._prefix_validator is not None and self._prefix_validator.mismatch is not None:
-                self._abort_divergence_locked(*self._prefix_validator.mismatch)
+            self._check_prefix_mismatch_locked()
             idx = step - 1
             if idx < len(self._parent_decisions) and (
                 self.mode == "replay"
@@ -10664,13 +10718,7 @@ class RewindScheduler:
             res=cycle_threads[0].blocked_res,
             detail=f"cycle={summary}",
         )
-        if (
-            self._in_prefix
-            and not self._counterfactual_diverged
-            and self._prefix_validator is not None
-            and self._prefix_validator.mismatch is not None
-        ):
-            self._abort_divergence_locked(*self._prefix_validator.mismatch)
+        self._check_prefix_mismatch_locked()
         self._in_turbo_prefix = False
         self.result_status = "deadlock"
         self.failure_info = FailureInfo(

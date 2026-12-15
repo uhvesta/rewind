@@ -1374,7 +1374,7 @@ internal object RewindMatrixAndCleanupSupport {
 
         val out = LinkedHashMap<String, String>()
         for ((rel, file) in collected.sortedBy { it.first }) {
-            out[rel] = RewindArtifactAuditor.sha256(file)
+            out[rel] = RewindArtifactAuditor.artifactSignature(file)
         }
         return out
     }
@@ -1413,7 +1413,12 @@ internal object RewindMatrixAndCleanupSupport {
                 }
                 val dest = File(destSnapDir, rel)
                 dest.parentFile.mkdirs()
-                Files.copy(file, dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                Files.copy(
+                    file,
+                    dest.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.COPY_ATTRIBUTES
+                )
                 copiedArtifacts++
                 return FileVisitResult.CONTINUE
             }

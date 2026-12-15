@@ -594,10 +594,36 @@ fn collect_tracked_extra_outputs(
     Ok(tracked)
 }
 
+fn hash_file_payload(
+    path: &Path,
+    meta: Option<&fs::Metadata>,
+    hasher: &mut Sha256,
+) -> Result<()> {
+    let bytes = fs::read(path)
+        .with_context(|| format!("failed to read project input '{}'", path.display()))?;
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(&bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let exec_mode = meta
+            .map(|m| m.permissions().mode() & 0o111)
+            .or_else(|| fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o111))
+            .unwrap_or(0);
+        hasher.update(b"\0");
+        hasher.update(exec_mode.to_le_bytes());
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    Ok(())
+}
+
 fn hash_project_inputs_dir(
     root: &Path,
     dir: &Path,
     excluded_outputs: &BTreeSet<String>,
+    active_dirs: &mut BTreeSet<PathBuf>,
     hasher: &mut Sha256,
 ) -> Result<()> {
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
@@ -639,7 +665,21 @@ fn hash_project_inputs_dir(
             {
                 continue;
             }
-            hash_project_inputs_dir(root, &path, excluded_outputs, hasher)?;
+            let canon_dir = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if active_dirs.insert(canon_dir.clone()) {
+                hasher.update(b"D\0");
+                hasher.update(rel_posix.as_bytes());
+                hasher.update(b"\n");
+                let res = hash_project_inputs_dir(
+                    root,
+                    &path,
+                    excluded_outputs,
+                    active_dirs,
+                    hasher,
+                );
+                active_dirs.remove(&canon_dir);
+                res?;
+            }
         } else if ft.is_symlink() {
             let target = fs::read_link(&path)
                 .with_context(|| format!("failed to read symlink '{}'", path.display()))?;
@@ -647,6 +687,54 @@ fn hash_project_inputs_dir(
             hasher.update(rel_posix.as_bytes());
             hasher.update(b"\0");
             hasher.update(target.to_string_lossy().as_bytes());
+            hasher.update(b"\0");
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    hasher.update(b"F\0");
+                    hash_file_payload(&path, Some(&meta), hasher)?;
+                }
+                Ok(meta) if meta.is_dir() => {
+                    if matches!(
+                        name.to_str(),
+                        Some(".git" | ".gradle" | ".rewind" | ".rewind-rt")
+                    ) {
+                        hasher.update(b"SKIPPED_DIR\0");
+                    } else if name == std::ffi::OsStr::new("build")
+                        && can_clean_here
+                        && !crate::bisect_tasks::try_is_protected_build_dir(&path)?
+                    {
+                        hasher.update(b"SKIPPED_BUILD_DIR\0");
+                    } else {
+                        match fs::canonicalize(&path) {
+                            Ok(canon_dir) => {
+                                if active_dirs.insert(canon_dir.clone()) {
+                                    hasher.update(b"D\0");
+                                    let res = hash_project_inputs_dir(
+                                        root,
+                                        &path,
+                                        excluded_outputs,
+                                        active_dirs,
+                                        hasher,
+                                    );
+                                    active_dirs.remove(&canon_dir);
+                                    res?;
+                                } else {
+                                    hasher.update(b"CYCLE\0");
+                                }
+                            }
+                            Err(_) => {
+                                hasher.update(b"UNRESOLVED_DIR\0");
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {
+                    hasher.update(b"SPECIAL\0");
+                }
+                Err(_) => {
+                    hasher.update(b"BROKEN\0");
+                }
+            }
             hasher.update(b"\n");
         } else if ft.is_file() {
             // Skip runtime diagnostic logs (e.g. `invocations.log`, `hs_err_pid*.log`) and
@@ -656,23 +744,10 @@ fn hash_project_inputs_dir(
                     continue;
                 }
             }
-            let bytes = fs::read(&path)
-                .with_context(|| format!("failed to read project input '{}'", path.display()))?;
             hasher.update(b"F\0");
             hasher.update(rel_posix.as_bytes());
             hasher.update(b"\0");
-            hasher.update((bytes.len() as u64).to_le_bytes());
-            hasher.update(b"\0");
-            hasher.update(&bytes);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let exec_mode = fs::metadata(&path)
-                    .map(|m| m.permissions().mode() & 0o111)
-                    .unwrap_or(0);
-                hasher.update(b"\0");
-                hasher.update(exec_mode.to_le_bytes());
-            }
+            hash_file_payload(&path, None, hasher)?;
             hasher.update(b"\n");
         }
     }
@@ -686,7 +761,9 @@ fn compute_project_input_fingerprint(
     let mut hasher = Sha256::new();
     if project_dir.is_dir() {
         let canon = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
-        hash_project_inputs_dir(&canon, &canon, excluded_outputs, &mut hasher)?;
+        let mut active_dirs = BTreeSet::new();
+        active_dirs.insert(canon.clone());
+        hash_project_inputs_dir(&canon, &canon, excluded_outputs, &mut active_dirs, &mut hasher)?;
     } else {
         hasher.update(b"MISSING_PROJECT_DIR\0");
     }
@@ -5966,5 +6043,163 @@ mod tests {
             .map(|f| f.path.as_str())
             .collect();
         assert_eq!(json_reads, vec!["sub/hidden.txt", "<dirfd:8>/src/main/java/App.java"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w_stat_01_symlinked_input_file_and_dir_changes_invalidate_snapshot_cache() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempdir().unwrap();
+        let ext_file = outside.path().join("rules.conf");
+        let ext_dir_a = outside.path().join("ext_a");
+        let ext_dir_b = outside.path().join("ext_b");
+        fs::create_dir_all(ext_dir_a.join("nested")).unwrap();
+        fs::create_dir_all(&ext_dir_b).unwrap();
+        fs::write(&ext_file, "mode=safe\n").unwrap();
+        fs::write(ext_dir_a.join("nested/policy.toml"), "allow=true\n").unwrap();
+        fs::write(ext_dir_b.join("extra.toml"), "x=1\n").unwrap();
+        // Mutual directory cycle + self-cycle inside external symlinked dir, plus dangling link.
+        symlink(&ext_dir_b, ext_dir_a.join("to_b")).unwrap();
+        symlink(&ext_dir_a, ext_dir_b.join("to_a")).unwrap();
+        symlink(&ext_dir_a, ext_dir_a.join("self_loop")).unwrap();
+
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"w01\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "// ok\n").unwrap();
+        fs::create_dir_all(proj.path().join("config")).unwrap();
+        symlink(&ext_file, proj.path().join("config/rules.conf")).unwrap();
+        symlink(&ext_dir_a, proj.path().join("ext_conf")).unwrap();
+        symlink(outside.path().join("missing.conf"), proj.path().join("dangling.conf")).unwrap();
+        symlink(proj.path(), proj.path().join("config/root_loop")).unwrap();
+
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+        let mut stats = BuildSnapshotStats::default();
+        let snap_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Vm,
+            threshold_steps: Some(1),
+            ..Default::default()
+        };
+
+        let run_eval = |proj_root: &Path, calls: &mut Vec<(Vec<String>, bool)>, tasks: &[String], clean: bool| -> Result<TaskOrderEval> {
+            calls.push((tasks.to_vec(), clean));
+            fs::create_dir_all(proj_root.join("build")).unwrap();
+            let rules = fs::read_to_string(proj_root.join("config/rules.conf")).unwrap();
+            let policy = fs::read_to_string(proj_root.join("ext_conf/nested/policy.toml")).unwrap();
+            let passed = !rules.contains("BROKEN") && !policy.contains("BROKEN");
+            fs::write(proj_root.join("build/out.txt"), format!("{rules}|{policy}")).unwrap();
+            Ok(TaskOrderEval {
+                passed,
+                output_hashes: BTreeMap::new(),
+                excerpt: String::new(),
+            })
+        };
+
+        // 1. Seed snapshot cache with [:p1, :s1].
+        let mut calls = Vec::new();
+        let order_1 = vec![":p1".to_string(), ":s1".to_string()];
+        let r1 = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_1,
+                gradle_args: &[],
+                output_files: &["build/out.txt".to_string()],
+                order: &order_1,
+                snapshot: &snap_cfg,
+            },
+            |t, c| run_eval(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(r1.passed);
+        assert_eq!(calls, vec![(vec![":p1".into()], true), (vec![":s1".into()], false)]);
+
+        // 2. Unchanged external symlink targets -> prefix [:p1] hits cache cleanly.
+        calls.clear();
+        let order_2 = vec![":p1".to_string(), ":s2".to_string()];
+        let r2 = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_2,
+                gradle_args: &[],
+                output_files: &["build/out.txt".to_string()],
+                order: &order_2,
+                snapshot: &snap_cfg,
+            },
+            |t, c| run_eval(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(r2.passed);
+        assert_eq!(stats.prefix_hits, 1);
+        assert_eq!(calls, vec![(vec![":s2".into()], false)]);
+
+        // 3. Mutate the external symlinked file WITHOUT changing the symlink path -> MUST invalidate!
+        fs::write(&ext_file, "mode=BROKEN\n").unwrap();
+        calls.clear();
+        let exact_prefix = vec![":p1".to_string()];
+        let r_file_edit = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &exact_prefix,
+                gradle_args: &[],
+                output_files: &["build/out.txt".to_string()],
+                order: &exact_prefix,
+                snapshot: &snap_cfg,
+            },
+            |t, c| run_eval(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(
+            !r_file_edit.passed,
+            "modifying external symlinked file must invalidate cached snapshot"
+        );
+        assert_eq!(stats.prefix_hits, 1);
+        assert_eq!(calls, vec![(vec![":p1".into()], true)]);
+
+        // 4. Restore file, re-seed v2, then mutate file inside symlinked external directory -> MUST invalidate!
+        fs::write(&ext_file, "mode=safe\n").unwrap();
+        let r_reseed = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_1,
+                gradle_args: &[],
+                output_files: &["build/out.txt".to_string()],
+                order: &order_1,
+                snapshot: &snap_cfg,
+            },
+            |t, c| run_eval(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(r_reseed.passed);
+
+        fs::write(ext_dir_a.join("nested/policy.toml"), "allow=BROKEN\n").unwrap();
+        calls.clear();
+        let r_dir_edit = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &exact_prefix,
+                gradle_args: &[],
+                output_files: &["build/out.txt".to_string()],
+                order: &exact_prefix,
+                snapshot: &snap_cfg,
+            },
+            |t, c| run_eval(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(
+            !r_dir_edit.passed,
+            "modifying file inside external symlinked dir must invalidate cached snapshot"
+        );
+        assert_eq!(calls, vec![(vec![":p1".into()], true)]);
     }
 }
