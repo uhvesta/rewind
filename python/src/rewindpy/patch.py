@@ -128,6 +128,8 @@ _MONOTONIC_CLOCK_IDS: frozenset[int] = frozenset(
 _ZERO_DELAY_TIMER_REFS: dict[int, weakref.ref[Any]] = {}
 _SENTINEL = object()
 _SAVED_TEMPFILE_NAME_SEQUENCE: Any = _SENTINEL
+_SAVED_UUID_LAST_TIMESTAMP: Any = _SENTINEL
+_UUID1_LOCK = _orig.orig_Lock()
 _ORIG_UUID7 = getattr(uuid, "uuid7", None)
 _ORIG_RANDOM_SEED = _orig.orig_Random.seed
 _ORIG_RANDOM_URANDOM = getattr(random, "_urandom", None)
@@ -2342,6 +2344,18 @@ def _rewind_strftime(format: str, t: Any = _SENTINEL, /) -> str:
     return _orig.orig_strftime(format, t)
 
 
+def _rewind_asctime(t: Any = _SENTINEL, /) -> str:
+    if t is _SENTINEL:
+        sched = get_active_scheduler()
+        if sched is not None:
+            loc = _caller_loc(sched) if sched.clock_chaos else ""
+            _record_clock_manifest_only(sched, "time.asctime", start_depth=3)
+            local_t = _orig.orig_localtime(sched.read_time_ns(loc=loc) / 1_000_000_000.0)
+            return _orig.orig_asctime(local_t)
+        return _orig.orig_asctime()
+    return _orig.orig_asctime(t)
+
+
 def _patched_os_stat(*args: Any, **kwargs: Any) -> Any:
     ident = _orig.orig_get_ident()
     if ident in _IN_MANIFEST_HOOK:
@@ -2588,6 +2602,32 @@ def restore_tempfile_state(state: tuple[Any, Any] | None) -> None:
         tempfile.tempdir = prev_dir
 
 
+def snapshot_uuid_state() -> tuple[bool, Any]:
+    """Return (has_last_timestamp, uuid._last_timestamp) without mutating it."""
+    with _UUID1_LOCK:
+        return hasattr(uuid, "_last_timestamp"), getattr(uuid, "_last_timestamp", None)
+
+
+def reset_uuid_state() -> None:
+    """Clear uuid._last_timestamp so virtual UUIDv1 timestamps start clean per session."""
+    with _UUID1_LOCK:
+        if hasattr(uuid, "_last_timestamp"):
+            uuid._last_timestamp = None  # type: ignore[attr-defined]
+
+
+def restore_uuid_state(state: tuple[bool, Any] | None) -> None:
+    """Restore previously snapshotted uuid._last_timestamp."""
+    global _SAVED_UUID_LAST_TIMESTAMP
+    if state is None:
+        return
+    had_ts, prev_ts = state
+    with _UUID1_LOCK:
+        if had_ts:
+            uuid._last_timestamp = prev_ts  # type: ignore[attr-defined]
+            if _PATCHED and _SAVED_UUID_LAST_TIMESTAMP is not _SENTINEL:
+                _SAVED_UUID_LAST_TIMESTAMP = prev_ts
+
+
 def _patched_Random_init(self: Any, x: Any = None) -> None:
     if type(self) is _RewindGlobalRandom:
         return
@@ -2647,6 +2687,38 @@ def _rewind_os_urandom(size: int) -> bytes:
             sched.emit_random_event("os.urandom", loc=_caller_loc(sched), detail=f"size={size}")
             return data
     return _orig.orig_os_urandom(size)
+
+
+def _rewind_uuid1(node: int | None = None, clock_seq: int | None = None) -> uuid.UUID:
+    sched = get_active_scheduler()
+    if sched is not None:
+        loc = _caller_loc(sched) if sched.clock_chaos else ""
+        _record_clock_manifest_only(sched, "uuid.uuid1", start_depth=3)
+        nanoseconds = sched.read_time_ns(loc=loc)
+        timestamp = nanoseconds // 100 + 0x01B21DD213814000
+        with _UUID1_LOCK:
+            last_ts = getattr(uuid, "_last_timestamp", None)
+            if last_ts is not None and timestamp <= last_ts:
+                timestamp = last_ts + 1
+            uuid._last_timestamp = timestamp  # type: ignore[attr-defined]
+        if node is None or clock_seq is None:
+            _record_entropy_manifest(sched, start_depth=3)
+            draw_u64 = sched.next_entropy_u64 if sched.seed_entropy else sched.next_user_u64
+            if clock_seq is None:
+                clock_seq = draw_u64() & 0x3FFF
+            if node is None:
+                node = (draw_u64() & 0xFFFFFFFFFFFF) | (1 << 40)
+            sched.emit_random_event("uuid.uuid1", loc=_caller_loc(sched))
+        time_low = timestamp & 0xFFFFFFFF
+        time_mid = (timestamp >> 32) & 0xFFFF
+        time_hi_version = (timestamp >> 48) & 0x0FFF
+        clock_seq_low = clock_seq & 0xFF
+        clock_seq_hi_variant = (clock_seq >> 8) & 0x3F
+        return uuid.UUID(
+            fields=(time_low, time_mid, time_hi_version, clock_seq_hi_variant, clock_seq_low, node),
+            version=1,
+        )
+    return _orig.orig_uuid1(node=node, clock_seq=clock_seq)
 
 
 def _rewind_uuid4() -> uuid.UUID:
@@ -6489,6 +6561,22 @@ def _patched_BaseEventLoop_create_future(self: Any) -> Any:
     return fut
 
 
+def _patched_asyncio_GatheringFuture_init(self: Any, *args: Any, **kwargs: Any) -> None:
+    assert _orig.orig_asyncio_GatheringFuture_init is not None
+    _orig.orig_asyncio_GatheringFuture_init(self, *args, **kwargs)
+    sched = get_active_scheduler()
+    if sched is not None and not sched._should_bypass_sync():
+        sched.register_asyncio_future(self)
+
+
+def _patched_asyncio_gather(*coros_or_futures: Any, **kwargs: Any) -> Any:
+    fut = _orig.orig_asyncio_gather(*coros_or_futures, **kwargs)
+    sched = get_active_scheduler()
+    if sched is not None and not sched._should_bypass_sync() and fut is not None:
+        sched.register_asyncio_future(fut)
+    return fut
+
+
 def _wrap_asyncio_task_factory(factory: Any) -> Any:
     if factory is None:
         return None
@@ -7083,6 +7171,7 @@ def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
         (_orig.orig_localtime, _rewind_localtime),
         (_orig.orig_gmtime, _rewind_gmtime),
         (_orig.orig_ctime, _rewind_ctime),
+        (_orig.orig_asctime, _rewind_asctime),
         (_orig.orig_strftime, _rewind_strftime),
         (_orig.orig_Thread, RewindThread),
         (_orig.orig_Timer, RewindTimer),
@@ -7113,9 +7202,12 @@ def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
         (_orig.orig_asyncio_tasks_shield, _patched_asyncio_shield),
         (_orig.orig_asyncio_all_tasks, _patched_asyncio_all_tasks),
         (_orig.orig_asyncio_tasks_all_tasks, _patched_asyncio_all_tasks),
+        (_orig.orig_asyncio_gather, _patched_asyncio_gather),
+        (_orig.orig_asyncio_tasks_gather, _patched_asyncio_gather),
         (_orig.orig_asyncio_Future, _RewindAsyncioFuture),
         (_orig.orig_asyncio_futures_Future, _RewindAsyncioFuture),
         (_orig.orig_os_urandom, _rewind_os_urandom),
+        (_orig.orig_uuid1, _rewind_uuid1),
         (_orig.orig_uuid4, _rewind_uuid4),
         (_orig.orig_secrets_token_bytes, _rewind_secrets_token_bytes),
         (_orig.orig_secrets_token_hex, _rewind_secrets_token_hex),
@@ -7706,51 +7798,105 @@ async def _patched_asyncio_wait(
     return done, pending
 
 
+_AWAITABLE_KEY_MAX_DEPTH = 4
+_AWAITABLE_KEY_MAX_ITEMS = 64
+_AWAITABLE_KEY_MAX_BUDGET = 256
+_UNSET_SLOT_SENTINEL = object()
+_UNREADABLE_ATTR_SENTINEL = object()
+_NON_ORDINARY_KEY_TYPES = (
+    type,
+    types.ModuleType,
+    types.FunctionType,
+    types.BuiltinFunctionType,
+    types.CodeType,
+    types.FrameType,
+    asyncio.AbstractEventLoop,
+)
+
+
+def _extract_deterministic_instance_attrs(obj: Any) -> list[tuple[str, Any]] | None:
+    """Extract sorted (attr_name, value) pairs from __slots__ and __dict__ on ordinary instances."""
+    if isinstance(obj, _NON_ORDINARY_KEY_TYPES):
+        return None
+    if inspect.iscoroutine(obj) or inspect.isgenerator(obj) or inspect.isasyncgen(obj):
+        return None
+    cls = type(obj)
+    attrs: dict[str, Any] = {}
+    found_storage = False
+    for base in cls.__mro__:
+        base_dict = base.__dict__
+        if "__slots__" not in base_dict:
+            continue
+        found_storage = True
+        slots_spec = base_dict["__slots__"]
+        if isinstance(slots_spec, str):
+            slot_names: Iterable[Any] = (slots_spec,)
+        elif isinstance(slots_spec, Iterable):
+            slot_names = slots_spec
+        else:
+            continue
+        for slot_name in slot_names:
+            if not isinstance(slot_name, str) or slot_name in ("__dict__", "__weakref__"):
+                continue
+            if slot_name.startswith("__") and not slot_name.endswith("__"):
+                stripped = base.__name__.lstrip("_")
+                attr_name = f"_{stripped}{slot_name}" if stripped else slot_name
+            else:
+                attr_name = slot_name
+            if attr_name in attrs:
+                continue
+            descr = base_dict.get(attr_name)
+            if isinstance(descr, types.MemberDescriptorType):
+                try:
+                    attrs[attr_name] = descr.__get__(obj, cls)
+                except AttributeError:
+                    attrs[attr_name] = _UNSET_SLOT_SENTINEL
+                except Exception:
+                    attrs[attr_name] = _UNREADABLE_ATTR_SENTINEL
+    try:
+        obj_dict = object.__getattribute__(obj, "__dict__")
+    except Exception:
+        obj_dict = None
+    if isinstance(obj_dict, collections.abc.Mapping):
+        found_storage = True
+        for k, v in obj_dict.items():
+            sk = str(k)
+            if sk not in attrs:
+                attrs[sk] = v
+    if not found_storage:
+        return None
+    return sorted(attrs.items(), key=lambda kv: kv[0])
+
+
 def _deterministic_awaitable_value_key(
     val: Any,
     sched: Any,
     fut_rank: dict[int, int],
     depth: int = 0,
+    *,
+    _seen: dict[int, int] | None = None,
+    _budget: list[int] | None = None,
 ) -> tuple[Any, ...]:
-    """Address-independent comparison key for sorting unordered coroutine locals."""
+    """Address-independent, cycle-safe, bounded key for sorting unordered awaitables."""
     if val is None:
         return (0,)
+    if val is _UNSET_SLOT_SENTINEL:
+        return (16, "unset")
+    if val is _UNREADABLE_ATTR_SENTINEL:
+        return (16, "error")
     if isinstance(val, bool):
         return (1, int(val))
     if isinstance(val, int):
-        return (2, val)
+        return (2, int(val))
     if isinstance(val, float):
         return (3, repr(val))
     if isinstance(val, str):
-        return (4, val)
+        return (4, str(val))
     if isinstance(val, bytes):
-        return (5, val)
-    if depth < 3:
-        if isinstance(val, tuple):
-            return (6, tuple(_deterministic_awaitable_value_key(x, sched, fut_rank, depth + 1) for x in val))
-        if isinstance(val, list):
-            return (7, tuple(_deterministic_awaitable_value_key(x, sched, fut_rank, depth + 1) for x in val))
-        if isinstance(val, collections.abc.Mapping):
-            items = sorted(
-                (
-                    (
-                        _deterministic_awaitable_value_key(k, sched, fut_rank, depth + 1),
-                        _deterministic_awaitable_value_key(v, sched, fut_rank, depth + 1),
-                    )
-                    for k, v in val.items()
-                )
-            )
-            return (10, tuple(items))
-        if isinstance(val, (_orig.orig_builtins_set, _orig.orig_builtins_frozenset)):
-            raw_elems = (
-                _orig.orig_builtins_set.__iter__(val)
-                if isinstance(val, _orig.orig_builtins_set)
-                else _orig.orig_builtins_frozenset.__iter__(val)
-            )
-            return (
-                11,
-                tuple(sorted(_deterministic_awaitable_value_key(x, sched, fut_rank, depth + 1) for x in raw_elems)),
-            )
+        return (5, bytes(val))
+    if isinstance(val, (datetime.datetime, datetime.date, datetime.time, datetime.timedelta)):
+        cls = type(val)
+        return (17, f"{cls.__module__}.{cls.__qualname__}", repr(val))
     rid = id(val)
     if rid in fut_rank:
         return (8, 0, fut_rank[rid])
@@ -7758,8 +7904,163 @@ def _deterministic_awaitable_value_key(
         return (8, 1, sched.get_asyncio_task_label(val))
     if sched._is_asyncio_future_obj(val):
         return (8, 2, sched.get_asyncio_sync_label(val, "afut"))
+    if _seen is not None and rid in _seen:
+        return (12, _seen[rid])
+    if isinstance(val, type):
+        return (9, 2, "type", f"{val.__module__}.{val.__qualname__}")
+    if isinstance(val, types.ModuleType):
+        return (9, 2, "module", str(getattr(val, "__name__", "")))
+    if isinstance(val, (types.FunctionType, types.BuiltinFunctionType)):
+        return (
+            9,
+            2,
+            "func",
+            f"{getattr(val, '__module__', '')}.{getattr(val, '__qualname__', getattr(val, '__name__', ''))}",
+        )
+    if isinstance(val, _orig.orig_environ_cls):
+        return (9, 2, "environ", "os.environ")
+    if isinstance(val, _NON_ORDINARY_KEY_TYPES) or inspect.isgenerator(val) or inspect.isasyncgen(val):
+        cls = type(val)
+        return (9, 0, f"{cls.__module__}.{cls.__qualname__}")
+
+    if _seen is None:
+        _seen = {}
+    if _budget is None:
+        _budget = [_AWAITABLE_KEY_MAX_BUDGET]
     cls = type(val)
-    return (9, f"{cls.__module__}.{cls.__qualname__}")
+    if depth >= _AWAITABLE_KEY_MAX_DEPTH or _budget[0] <= 0:
+        return (9, 0, f"{cls.__module__}.{cls.__qualname__}")
+
+    _budget[0] -= 1
+    _seen[rid] = depth
+    try:
+        if isinstance(val, tuple):
+            items = tuple(
+                _deterministic_awaitable_value_key(
+                    x, sched, fut_rank, depth + 1, _seen=_seen, _budget=_budget
+                )
+                for x in val[:_AWAITABLE_KEY_MAX_ITEMS]
+            )
+            return (6, items, len(val))
+        if isinstance(val, list):
+            items = tuple(
+                _deterministic_awaitable_value_key(
+                    x, sched, fut_rank, depth + 1, _seen=_seen, _budget=_budget
+                )
+                for x in val[:_AWAITABLE_KEY_MAX_ITEMS]
+            )
+            return (7, items, len(val))
+        if isinstance(val, collections.abc.Mapping):
+            raw_entries: list[tuple[tuple[Any, ...], Any, Any]] = []
+            for k, v in val.items():
+                k_sig = _deterministic_awaitable_value_key(
+                    k, sched, fut_rank, depth + 1, _seen=_seen, _budget=[32]
+                )
+                raw_entries.append((k_sig, k, v))
+            raw_entries.sort(key=lambda entry: entry[0])
+            resolved: list[tuple[tuple[Any, ...], tuple[Any, ...]]] = []
+            idx = 0
+            n_entries = len(raw_entries)
+            while idx < n_entries and len(resolved) < _AWAITABLE_KEY_MAX_ITEMS:
+                j = idx + 1
+                k_sig = raw_entries[idx][0]
+                while j < n_entries and raw_entries[j][0] == k_sig:
+                    j += 1
+                if j - idx == 1:
+                    v_sig = _deterministic_awaitable_value_key(
+                        raw_entries[idx][2], sched, fut_rank, depth + 1, _seen=_seen, _budget=_budget
+                    )
+                    resolved.append((k_sig, v_sig))
+                else:
+                    tied = sorted(
+                        (
+                            k_sig,
+                            _deterministic_awaitable_value_key(
+                                raw_entries[t][2], sched, fut_rank, depth + 1, _seen=_seen, _budget=[32]
+                            ),
+                        )
+                        for t in range(idx, j)
+                    )
+                    for entry in tied[: _AWAITABLE_KEY_MAX_ITEMS - len(resolved)]:
+                        resolved.append(entry)
+                idx = j
+            return (10, tuple(resolved), n_entries)
+        if isinstance(val, (_orig.orig_builtins_set, _orig.orig_builtins_frozenset)):
+            raw_elems = (
+                _orig.orig_builtins_set.__iter__(val)
+                if isinstance(val, _orig.orig_builtins_set)
+                else _orig.orig_builtins_frozenset.__iter__(val)
+            )
+            elem_sigs = sorted(
+                _deterministic_awaitable_value_key(
+                    x, sched, fut_rank, depth + 1, _seen=_seen, _budget=[32]
+                )
+                for x in raw_elems
+            )
+            return (11, tuple(elem_sigs[:_AWAITABLE_KEY_MAX_ITEMS]), len(elem_sigs))
+        if isinstance(val, types.MethodType):
+            fn = getattr(val, "__func__", None)
+            fn_name = (
+                f"{getattr(fn, '__module__', '')}."
+                f"{getattr(fn, '__qualname__', getattr(fn, '__name__', ''))}"
+            )
+            self_key = _deterministic_awaitable_value_key(
+                val.__self__, sched, fut_rank, depth + 1, _seen=_seen, _budget=_budget
+            )
+            return (13, fn_name, self_key)
+        if isinstance(val, functools.partial):
+            fn_key = _deterministic_awaitable_value_key(
+                val.func, sched, fut_rank, depth + 1, _seen=_seen, _budget=_budget
+            )
+            args_key = _deterministic_awaitable_value_key(
+                val.args, sched, fut_rank, depth + 1, _seen=_seen, _budget=_budget
+            )
+            kw_key = _deterministic_awaitable_value_key(
+                val.keywords or {}, sched, fut_rank, depth + 1, _seen=_seen, _budget=_budget
+            )
+            return (14, fn_key, args_key, kw_key)
+        if inspect.iscoroutine(val):
+            code = getattr(val, "cr_code", None)
+            filename = str(getattr(code, "co_filename", "")) if code is not None else ""
+            lineno = int(getattr(code, "co_firstlineno", 0)) if code is not None else 0
+            qualname = (
+                str(getattr(code, "co_qualname", getattr(code, "co_name", "")))
+                if code is not None
+                else ""
+            )
+            frame = getattr(val, "cr_frame", None)
+            f_locals = getattr(frame, "f_locals", None) if frame is not None else None
+            if isinstance(f_locals, collections.abc.Mapping):
+                local_items = sorted(f_locals.items(), key=lambda kv: str(kv[0]))
+                locals_key = tuple(
+                    (
+                        str(k),
+                        _deterministic_awaitable_value_key(
+                            v, sched, fut_rank, depth + 1, _seen=_seen, _budget=_budget
+                        ),
+                    )
+                    for k, v in local_items[:_AWAITABLE_KEY_MAX_ITEMS]
+                )
+            else:
+                locals_key = ()
+            return (15, filename, lineno, qualname, locals_key)
+
+        attrs = _extract_deterministic_instance_attrs(val)
+        if attrs is not None:
+            attr_entries = tuple(
+                (
+                    k,
+                    _deterministic_awaitable_value_key(
+                        v, sched, fut_rank, depth + 1, _seen=_seen, _budget=_budget
+                    ),
+                )
+                for k, v in attrs[:_AWAITABLE_KEY_MAX_ITEMS]
+            )
+            return (9, 1, f"{cls.__module__}.{cls.__qualname__}", attr_entries, len(attrs))
+    finally:
+        _seen.pop(rid, None)
+
+    return (9, 0, f"{cls.__module__}.{cls.__qualname__}")
 
 
 def _sort_unordered_awaitables(raw_items: list[Any], sched: Any) -> list[Any]:
@@ -7792,19 +8093,39 @@ def _sort_unordered_awaitables(raw_items: list[Any], sched: Any) -> list[Any]:
             frame = getattr(aw, "cr_frame", None)
             f_locals = getattr(frame, "f_locals", None) if frame is not None else None
             if isinstance(f_locals, collections.abc.Mapping):
+                local_items = sorted(f_locals.items(), key=lambda kv: str(kv[0]))
                 locals_key = tuple(
-                    (str(k), _deterministic_awaitable_value_key(v, sched, fut_rank))
-                    for k, v in sorted(f_locals.items(), key=lambda kv: str(kv[0]))
+                    (
+                        str(k),
+                        _deterministic_awaitable_value_key(
+                            v,
+                            sched,
+                            fut_rank,
+                            _seen={rid: 0},
+                            _budget=[_AWAITABLE_KEY_MAX_BUDGET],
+                        ),
+                    )
+                    for k, v in local_items[:_AWAITABLE_KEY_MAX_ITEMS]
                 )
             else:
                 locals_key = ()
             return (1, 0, str(filename), int(lineno), str(qualname), locals_key)
         cls = type(aw)
-        obj_dict = getattr(aw, "__dict__", None)
-        if isinstance(obj_dict, collections.abc.Mapping):
+        attrs = _extract_deterministic_instance_attrs(aw)
+        if attrs is not None:
             attrs_key = tuple(
-                (str(k), _deterministic_awaitable_value_key(v, sched, fut_rank))
-                for k, v in sorted(obj_dict.items(), key=lambda kv: str(kv[0]))
+                (
+                    k,
+                    _deterministic_awaitable_value_key(
+                        v,
+                        sched,
+                        fut_rank,
+                        depth=1,
+                        _seen={rid: 0},
+                        _budget=[_AWAITABLE_KEY_MAX_BUDGET],
+                    ),
+                )
+                for k, v in attrs[:_AWAITABLE_KEY_MAX_ITEMS]
             )
         else:
             attrs_key = ()
@@ -8355,7 +8676,7 @@ def install_patches(
 ) -> None:
     """Idempotently install cooperative and deterministic stdlib patches."""
     del virtual_cpus, timezone, locale, granularity
-    global _PATCHED, _PATCHED_DATE, _PATCHED_DATETIME, _SAVED_TEMPFILE_NAME_SEQUENCE
+    global _PATCHED, _PATCHED_DATE, _PATCHED_DATETIME, _SAVED_TEMPFILE_NAME_SEQUENCE, _SAVED_UUID_LAST_TIMESTAMP
     if _PATCHED:
         return
     _PATCHED = True
@@ -8431,6 +8752,7 @@ def install_patches(
         time.clock_gettime = _rewind_clock_gettime
     if _orig.orig_clock_gettime_ns is not None:
         time.clock_gettime_ns = _rewind_clock_gettime_ns
+    time.asctime = _rewind_asctime
     time.strftime = _rewind_strftime
     use_plain_dt = _should_use_plain_datetime()
     cur_dt = datetime.datetime
@@ -8459,7 +8781,10 @@ def install_patches(
             setattr(random, name, getattr(_rewind_random_inst, name))
 
     # uuid, secrets, & os.urandom
+    _SAVED_UUID_LAST_TIMESTAMP = getattr(uuid, "_last_timestamp", _SENTINEL)
+    reset_uuid_state()
     os.urandom = _rewind_os_urandom
+    uuid.uuid1 = _rewind_uuid1
     uuid.uuid4 = _rewind_uuid4
     if _ORIG_UUID7 is not None:
         uuid.uuid7 = _rewind_uuid7  # type: ignore[attr-defined]
@@ -8594,6 +8919,10 @@ def install_patches(
     asyncio.tasks.as_completed = _patched_asyncio_as_completed  # type: ignore[assignment]
     asyncio.all_tasks = _patched_asyncio_all_tasks  # type: ignore[assignment]
     asyncio.tasks.all_tasks = _patched_asyncio_all_tasks  # type: ignore[assignment]
+    asyncio.gather = _patched_asyncio_gather  # type: ignore[assignment]
+    asyncio.tasks.gather = _patched_asyncio_gather  # type: ignore[assignment]
+    if _orig.orig_asyncio_GatheringFuture is not None and _orig.orig_asyncio_GatheringFuture_init is not None:
+        _orig.orig_asyncio_GatheringFuture.__init__ = _patched_asyncio_GatheringFuture_init  # type: ignore[method-assign]
     _PATCHED_ALL_TASKS_REFS.clear()
     for mod_name, mod in list(sys.modules.items()):
         if mod is None or mod_name in ("asyncio", "asyncio.tasks", "rewindpy._orig", "rewindpy.patch"):
@@ -8641,7 +8970,7 @@ def install_patches(
 
 def uninstall_patches() -> None:
     """Restore original stdlib primitives previously patched by install_patches()."""
-    global _PATCHED, _PATCHED_DATE, _PATCHED_DATETIME, _SAVED_TEMPFILE_NAME_SEQUENCE
+    global _PATCHED, _PATCHED_DATE, _PATCHED_DATETIME, _SAVED_TEMPFILE_NAME_SEQUENCE, _SAVED_UUID_LAST_TIMESTAMP
     if not _PATCHED:
         return
     _PATCHED = False
@@ -8717,6 +9046,7 @@ def uninstall_patches() -> None:
         time.clock_gettime = _orig.orig_clock_gettime
     if _orig.orig_clock_gettime_ns is not None:
         time.clock_gettime_ns = _orig.orig_clock_gettime_ns
+    time.asctime = _orig.orig_asctime
     time.strftime = _orig.orig_strftime
     if _PATCHED_DATETIME:
         datetime.datetime = _orig.orig_datetime  # type: ignore[misc]
@@ -8740,9 +9070,15 @@ def uninstall_patches() -> None:
 
     # uuid, secrets, & os.urandom
     os.urandom = _orig.orig_os_urandom
+    uuid.uuid1 = _orig.orig_uuid1
     uuid.uuid4 = _orig.orig_uuid4
     if _ORIG_UUID7 is not None:
         uuid.uuid7 = _ORIG_UUID7  # type: ignore[attr-defined]
+    if _SAVED_UUID_LAST_TIMESTAMP is not _SENTINEL:
+        with _UUID1_LOCK:
+            if hasattr(uuid, "_last_timestamp"):
+                uuid._last_timestamp = _SAVED_UUID_LAST_TIMESTAMP  # type: ignore[attr-defined]
+        _SAVED_UUID_LAST_TIMESTAMP = _SENTINEL
     secrets.token_bytes = _orig.orig_secrets_token_bytes
     secrets.token_hex = _orig.orig_secrets_token_hex
     secrets.token_urlsafe = _orig.orig_secrets_token_urlsafe
@@ -8876,6 +9212,10 @@ def uninstall_patches() -> None:
     asyncio.tasks.as_completed = _orig.orig_asyncio_tasks_as_completed  # type: ignore[assignment]
     asyncio.all_tasks = _orig.orig_asyncio_all_tasks  # type: ignore[assignment]
     asyncio.tasks.all_tasks = _orig.orig_asyncio_tasks_all_tasks  # type: ignore[assignment]
+    asyncio.gather = _orig.orig_asyncio_gather  # type: ignore[assignment]
+    asyncio.tasks.gather = _orig.orig_asyncio_tasks_gather  # type: ignore[assignment]
+    if _orig.orig_asyncio_GatheringFuture is not None and _orig.orig_asyncio_GatheringFuture_init is not None:
+        _orig.orig_asyncio_GatheringFuture.__init__ = _orig.orig_asyncio_GatheringFuture_init  # type: ignore[method-assign]
     for mod, orig_fn in _PATCHED_ALL_TASKS_REFS:
         try:
             if getattr(mod, "all_tasks", None) is _patched_asyncio_all_tasks:

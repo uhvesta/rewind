@@ -4234,7 +4234,7 @@ public final class RewindHooks {
     }
 
     static void recordFutureCompletionHb(Object future) {
-        if (future instanceof RewindCompletableFuture<?>) return;
+        if (future instanceof RewindCompletableFuture<?> || future instanceof RewindCooperativeFuture) return;
         RewindScheduler.ScopedHb clock = RewindScheduler.snapshotScopedHb();
         if (clock == null) return;
         synchronized (FUTURE_COMPLETION_HB) {
@@ -4248,7 +4248,7 @@ public final class RewindHooks {
     }
 
     static void mergeFutureCompletionHb(Object future) {
-        if (!RewindScheduler.isActive()) return;
+        if (!RewindScheduler.isActive() || future instanceof RewindCooperativeFuture) return;
         long[] clock;
         if (future instanceof RewindCompletableFuture<?>) {
             clock = ((RewindCompletableFuture<?>) future).getCompletionHb();

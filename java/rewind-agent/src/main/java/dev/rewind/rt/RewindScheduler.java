@@ -1029,6 +1029,7 @@ public final class RewindScheduler {
             "dev.rewind.rt.RewindVarHandles",
             "dev.rewind.rt.RewindAsyncBoundary",
             "dev.rewind.rt.RewindExecutor",
+            "dev.rewind.rt.RewindFutureTask",
             "dev.rewind.rt.RewindThreadPoolExecutor",
             "dev.rewind.rt.RewindIoReactor",
             "dev.rewind.rt.StateSnapshot"
@@ -9649,8 +9650,9 @@ public final class RewindScheduler {
     }
 
     /**
-     * Before a real blocking call on an untracked socket: when another managed thread is runnable, gives up the
-     * turn (BLOCKED {@code external.io}, counted in {@code pendingExternalIoCount}); otherwise keeps it (no step,
+     * Before a real blocking call on an untracked socket: when another managed thread is runnable or has a
+     * pending virtual timer/sleep deadline within the session horizon, gives up the turn (BLOCKED
+     * {@code external.io}, counted in {@code pendingExternalIoCount}); otherwise keeps it (no step,
      * deterministic). Either way {@code cancelOnAbort} is closed if the run aborts meanwhile. Returns null when
      * the thread is not managed. Pair with {@link #resumeFromExternalIo(Object)} in a finally block.
      */
@@ -9663,7 +9665,7 @@ public final class RewindScheduler {
             if (me == null || me.clinitDepth > 0 || finished) return null;
             checkAbortedLocked();
             me.ioCancel = cancelOnAbort;
-            if (activeTid != me.id || countRunnableLocked() <= 1) {
+            if (activeTid != me.id || (countRunnableLocked() <= 1 && !hasPendingTimerLocked(me))) {
                 return new IoSuspendToken(me, false);
             }
             commitPendingLeaseLocked(activeThreadState);
@@ -14669,6 +14671,16 @@ public final class RewindScheduler {
     private boolean hasAnyTimedWaitersLocked() {
         for (ThreadState ts : liveThreadsById.values()) {
             if (ts.status == ThreadStatus.BLOCKED && ts.hasTimeout && !ts.exited) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasPendingTimerLocked(ThreadState exclude) {
+        for (ThreadState ts : liveThreadsById.values()) {
+            if (ts != exclude && !ts.exited && ts.status == ThreadStatus.BLOCKED && ts.hasTimeout
+                    && ts.wakeTimeNs <= config.timeoutVirtualNs) {
                 return true;
             }
         }

@@ -463,8 +463,10 @@ object RewindGradleTaskWorker {
     fun resetOutputDirs(outputDirs: List<String>, projectDir: String?) {
         if (projectDir.isNullOrBlank()) return
         val projectFile = File(projectDir)
-        val projectRaw = projectFile.toPath().toAbsolutePath().normalize()
         val projectPath = normalizePath(projectFile)
+        if (!Files.isDirectory(projectPath)) return
+        val projectRaw = projectFile.toPath().toAbsolutePath().normalize()
+        val projectCanonFile = projectPath.toFile()
 
         val cwdFile = File(".")
         val cwdRaw = cwdFile.toPath().toAbsolutePath().normalize()
@@ -473,16 +475,21 @@ object RewindGradleTaskWorker {
         for (rawDir in outputDirs) {
             if (rawDir.isEmpty()) continue
             val rawFile = File(rawDir).let { f ->
-                if (f.isAbsolute) f else File(projectFile, rawDir)
+                if (f.isAbsolute) f else File(projectCanonFile, rawDir)
             }
             val rawPath = rawFile.toPath().toAbsolutePath()
             if (rawPath.nameCount == 0 || rawPath.parent == null) continue
 
             val (safeRawPath, underProjectRoot) = resolveUnfollowedOutputPath(rawPath, projectRaw, projectPath)
                 ?: continue
+            if (!underProjectRoot) continue
             if (safeRawPath.nameCount == 0 || safeRawPath.parent == null) continue
-            if (projectRaw.startsWith(safeRawPath) || cwdRaw.startsWith(safeRawPath)) {
-                // Refuses raw projectDir, worker CWD, and any ancestor of either
+            if (projectRaw.startsWith(safeRawPath) ||
+                projectPath.startsWith(safeRawPath) ||
+                cwdRaw.startsWith(safeRawPath) ||
+                cwdPath.startsWith(safeRawPath)
+            ) {
+                // Refuses raw/canonical projectDir, worker CWD, and any ancestor of either
                 continue
             }
 
@@ -495,17 +502,18 @@ object RewindGradleTaskWorker {
                 ) {
                     continue
                 }
-                if (underProjectRoot) {
-                    Files.deleteIfExists(safeRawPath)
-                    Files.createDirectories(safeRawPath)
-                }
+                Files.deleteIfExists(safeRawPath)
+                Files.createDirectories(safeRawPath)
                 continue
             }
 
             val normDir = normalizePath(safeRawPath.toFile())
             if (normDir.nameCount == 0 || normDir.parent == null) continue
-            if (projectPath.startsWith(normDir) || cwdPath.startsWith(normDir)) {
-                // Refuses projectDir, worker CWD, and any ancestor of either
+            if (projectPath.startsWith(normDir) ||
+                cwdPath.startsWith(normDir) ||
+                !normDir.startsWith(projectPath)
+            ) {
+                // Refuses projectDir, worker CWD, any ancestor of either, and paths outside canonical projectDir
                 continue
             }
             if (Files.isDirectory(safeRawPath, LinkOption.NOFOLLOW_LINKS)) {
@@ -530,8 +538,8 @@ object RewindGradleTaskWorker {
     }
 
     private fun isAllowedAncestorSymlink(path: Path, projectRaw: Path?, projectCanon: Path?): Boolean {
-        if (projectRaw != null && projectRaw.startsWith(path)) return true
-        if (projectCanon != null && projectCanon.startsWith(path)) return true
+        if (projectRaw != null && path != projectRaw && projectRaw.startsWith(path)) return true
+        if (projectCanon != null && path != projectCanon && projectCanon.startsWith(path)) return true
         return isKnownSystemSymlinkPrefix(path)
     }
 
@@ -556,14 +564,14 @@ object RewindGradleTaskWorker {
             val part = parts[i]
             val isLast = (i == parts.lastIndex)
             if (part == "..") {
-                if (Files.isSymbolicLink(cur) && !isAllowedAncestorSymlink(cur, projectRaw, projectCanon)) {
+                if (Files.isSymbolicLink(cur)) {
+                    return null
+                }
+                if (underProjectRoot && ((projectRaw != null && cur == projectRaw) ||
+                        (projectCanon != null && normalizePath(cur.toFile()) == projectCanon))) {
                     return null
                 }
                 val parent = cur.parent ?: return null
-                if (underProjectRoot && ((projectRaw != null && cur == projectRaw) ||
-                        (projectCanon != null && normalizePath(cur.toFile()) == projectCanon))) {
-                    underProjectRoot = false
-                }
                 cur = parent
                 continue
             }
@@ -575,6 +583,9 @@ object RewindGradleTaskWorker {
                 if (!matchesRawProject && Files.isSymbolicLink(cur)) {
                     // External symlink pointing to projectDir itself
                     return null
+                }
+                if (matchesRawProject && projectCanon != null) {
+                    cur = projectCanon
                 }
                 underProjectRoot = true
                 if (isLast) {
@@ -590,7 +601,8 @@ object RewindGradleTaskWorker {
                 }
             }
         }
-        return cur to underProjectRoot
+        if (!underProjectRoot) return null
+        return cur to true
     }
 
     private fun isSupportedBundleKind(bundleKind: String): Boolean =
@@ -929,7 +941,36 @@ object RewindGradleTaskWorker {
         val classpath = RewindJson.asStringList(obj["classpath"])
         val execArgs = (overrideArgs ?: RewindJson.asStringList(obj["args"])).toTypedArray()
         val jvmArgs = RewindJson.asStringList(obj["jvmArgs"])
-        val workingDirPath = RewindJson.asString(obj["workingDir"])?.takeIf { it.isNotEmpty() } ?: projectDir
+        val hasWorkingDirField = obj.containsKey("workingDir") && obj["workingDir"] != null
+        val explicitWorkingDir = if (hasWorkingDirField) {
+            RewindJson.asString(obj["workingDir"])?.takeIf { it.isNotEmpty() }
+                ?: return ReplayResult(
+                    ok = false,
+                    status = "error",
+                    exitCode = 2,
+                    durationMs = elapsedMs(),
+                    failureClass = "IllegalArgumentException",
+                    failureMessage = "Invalid or empty workingDir in java_exec bundle"
+                )
+        } else {
+            null
+        }
+        val rawWorkingDir = explicitWorkingDir ?: projectDir?.takeIf { it.isNotBlank() }
+        val workingDirFile = rawWorkingDir?.let { wdPath ->
+            File(wdPath).let { f ->
+                if (f.isAbsolute || projectDir.isNullOrBlank()) f else File(File(projectDir), wdPath)
+            }
+        }
+        if (workingDirFile != null && !workingDirFile.isDirectory) {
+            return ReplayResult(
+                ok = false,
+                status = "error",
+                exitCode = 2,
+                durationMs = elapsedMs(),
+                failureClass = "IllegalArgumentException",
+                failureMessage = "JavaExec workingDir does not exist or is not a directory: ${workingDirFile.absolutePath}"
+            )
+        }
         val executable = RewindJson.asString(obj["executable"])?.takeIf { it.isNotEmpty() }
         val rawEnvironment = obj["environment"]
         val hasExplicitEnvironment = rawEnvironment is Map<*, *>
@@ -938,9 +979,9 @@ object RewindGradleTaskWorker {
             if (overrideEnv != null) putAll(overrideEnv)
         }
         val sysProps = RewindJson.asStringMap(obj["systemProperties"])
-        val hasCustomWorkingDir = workingDirPath != null &&
-            normalizePath(File(workingDirPath)) != normalizePath(File(".")) &&
-            (projectDir.isNullOrBlank() || normalizePath(File(workingDirPath)) != normalizePath(File(projectDir)))
+        val hasCustomWorkingDir = workingDirFile != null &&
+            normalizePath(workingDirFile) != normalizePath(File(".")) &&
+            (projectDir.isNullOrBlank() || normalizePath(workingDirFile) != normalizePath(File(projectDir)))
         val useFork = fork ||
             hasExplicitEnvironment ||
             envMap.isNotEmpty() ||
@@ -967,9 +1008,8 @@ object RewindGradleTaskWorker {
                 cmd.addAll(execArgs)
 
                 val pb = ProcessBuilder(cmd)
-                if (workingDirPath != null) {
-                    val wd = File(workingDirPath)
-                    if (wd.isDirectory) pb.directory(wd)
+                if (workingDirFile != null) {
+                    pb.directory(workingDirFile)
                 }
                 if (hasExplicitEnvironment) {
                     pb.environment().clear()

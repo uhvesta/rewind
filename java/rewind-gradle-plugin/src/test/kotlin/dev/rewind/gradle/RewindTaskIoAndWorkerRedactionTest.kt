@@ -1869,4 +1869,224 @@ class RewindTaskIoAndWorkerRedactionTest {
             runWorkerWithAmbientEnv(omittedEnvBundle)
         )
     }
+
+    // -------------------------------------------------------------------------
+    // 8. Wave Z Carbon regression tests (Z-GBN-01, Z-GBN-03)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `Z-GBN-01 resetOutputDirs resolves symlinked projectDir canonically and rejects escaping output paths`(
+        @TempDir tempDir: File
+    ) {
+        val realDir = File(tempDir, "real").apply { mkdirs() }
+        val realProject = File(realDir, "project").apply { mkdirs() }
+        val realOut = File(realDir, "out").apply { mkdirs() }
+        val realOutKeep = File(realOut, "keep-real.txt").apply { writeText("real-out-must-survive") }
+
+        val aliasDir = File(tempDir, "alias").apply { mkdirs() }
+        val aliasProject = aliasDir.toPath().resolve("project")
+        Files.createSymbolicLink(aliasProject, realProject.toPath())
+        val aliasOut = File(aliasDir, "out").apply { mkdirs() }
+        val aliasOutKeep = File(aliasOut, "keep-alias.txt").apply { writeText("alias-out-must-survive") }
+
+        val validRelOut = File(realProject, "build/rel-out").apply { mkdirs() }
+        val validRelStale = File(validRelOut, "stale-rel.txt").apply { writeText("stale") }
+        val validAbsOut = File(realProject, "build/abs-out").apply { mkdirs() }
+        val validAbsStale = File(validAbsOut, "stale-abs.txt").apply { writeText("stale") }
+
+        RewindGradleTaskWorker.resetOutputDirs(
+            listOf(
+                "../out",
+                "${aliasProject.toAbsolutePath()}/../out",
+                "${realProject.absolutePath}/../out",
+                aliasOut.absolutePath,
+                realOut.absolutePath,
+                "${aliasProject.toAbsolutePath()}/build/../../out",
+                "build/rel-out",
+                "${aliasProject.toAbsolutePath()}/build/abs-out"
+            ),
+            aliasProject.toAbsolutePath().toString()
+        )
+
+        assertTrue(aliasOutKeep.isFile, "Unrelated alias/out file must NEVER be deleted: $aliasOutKeep")
+        assertTrue(realOutKeep.isFile, "Unrelated real/out file must NEVER be deleted: $realOutKeep")
+        assertFalse(validRelStale.exists(), "Valid relative output inside real project should be cleaned")
+        assertTrue(validRelOut.isDirectory, "Valid relative output dir should still exist")
+        assertFalse(validAbsStale.exists(), "Valid absolute output via projectDir symlink should be cleaned")
+        assertTrue(validAbsOut.isDirectory, "Valid absolute output dir should still exist")
+
+        // Ancestor symlink case: ancAlias -> realDir, projectDir = ancAlias/project
+        val ancAlias = tempDir.toPath().resolve("anc-alias")
+        Files.createSymbolicLink(ancAlias, realDir.toPath())
+        val ancProject = ancAlias.resolve("project")
+        val tempRootOut = File(tempDir, "out").apply { mkdirs() }
+        val tempRootKeep = File(tempRootOut, "keep-temp-out.txt").apply { writeText("temp-out-must-survive") }
+
+        RewindGradleTaskWorker.resetOutputDirs(
+            listOf(
+                "../out",
+                ancAlias.resolve("../out").toAbsolutePath().toString(),
+                ancProject.resolve("../../out").toAbsolutePath().toString()
+            ),
+            ancProject.toAbsolutePath().toString()
+        )
+
+        assertTrue(realOutKeep.isFile, "real/out must survive ancestor symlink traversal")
+        assertTrue(tempRootKeep.isFile, "tempDir/out must survive ancestor symlink traversal")
+    }
+
+    @Test
+    fun `Z-GBN-03 JavaExec replay fails cleanly when workingDir does not exist without falling back to worker CWD`(
+        @TempDir tempDir: File
+    ) {
+        val projectDir = File(tempDir, "proj").apply { mkdirs() }
+        val srcFile = File(projectDir, "src/demo/RelWriterMain.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package demo;
+
+                import java.io.File;
+                import java.nio.charset.StandardCharsets;
+                import java.nio.file.Files;
+
+                public class RelWriterMain {
+                    public static void main(String[] args) throws Exception {
+                        Files.write(new File("marker.txt").toPath(), "overwritten".getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        val classesDir = File(projectDir, "classes")
+        compileJavaSources(classesDir, listOf(srcFile))
+
+        val workerCwd = File(tempDir, "worker-cwd").apply { mkdirs() }
+        val workerMarker = File(workerCwd, "marker.txt").apply { writeText("worker-original") }
+
+        val missingAbsWd = File(tempDir, "missing-abs-wd")
+        assertFalse(missingAbsWd.exists())
+        val missingAbsBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(projectDir, "bundles/missing-abs-wd.json"),
+            taskPath = ":execMissingAbsWd",
+            projectDir = projectDir,
+            workingDir = missingAbsWd,
+            mainClass = "demo.RelWriterMain",
+            args = emptyList(),
+            classpath = listOf(classesDir.absolutePath)
+        )
+
+        val missingRelBundle = File(projectDir, "bundles/missing-rel-wd.json").apply {
+            writeText(
+                RewindJson.write(
+                    mapOf(
+                        "schemaVersion" to RewindGradleTaskWorker.BUNDLE_SCHEMA_VERSION,
+                        "bundleKind" to RewindGradleTaskWorker.KIND_JAVA_EXEC,
+                        "taskPath" to ":execMissingRelWd",
+                        "projectDir" to projectDir.absolutePath,
+                        "workingDir" to "missing-rel-wd",
+                        "outputDirs" to emptyList<String>(),
+                        "mainClass" to "demo.RelWriterMain",
+                        "args" to emptyList<String>(),
+                        "jvmArgs" to emptyList<String>(),
+                        "classpath" to listOf(classesDir.absolutePath)
+                    )
+                ),
+                StandardCharsets.UTF_8
+            )
+        }
+
+        val regularFileWd = File(tempDir, "not-a-dir.txt").apply { writeText("file") }
+        val fileWdBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(projectDir, "bundles/file-wd.json"),
+            taskPath = ":execFileWd",
+            projectDir = projectDir,
+            workingDir = regularFileWd,
+            mainClass = "demo.RelWriterMain",
+            args = emptyList(),
+            classpath = listOf(classesDir.absolutePath)
+        )
+
+        val emptyWdBundle = File(projectDir, "bundles/empty-wd.json").apply {
+            writeText(
+                RewindJson.write(
+                    mapOf(
+                        "schemaVersion" to RewindGradleTaskWorker.BUNDLE_SCHEMA_VERSION,
+                        "bundleKind" to RewindGradleTaskWorker.KIND_JAVA_EXEC,
+                        "taskPath" to ":execEmptyWd",
+                        "projectDir" to projectDir.absolutePath,
+                        "workingDir" to "",
+                        "outputDirs" to emptyList<String>(),
+                        "mainClass" to "demo.RelWriterMain",
+                        "args" to emptyList<String>(),
+                        "jvmArgs" to emptyList<String>(),
+                        "classpath" to listOf(classesDir.absolutePath)
+                    )
+                ),
+                StandardCharsets.UTF_8
+            )
+        }
+
+        // 1. Subprocess worker `--once` with explicit CWD must fail cleanly and never touch workerMarker
+        for (bundle in listOf(missingAbsBundle, missingRelBundle, fileWdBundle, emptyWdBundle)) {
+            val pb = ProcessBuilder(
+                currentJavaExecutable(),
+                "-cp",
+                workerJvmClasspath(),
+                RewindGradleTaskWorker::class.java.name,
+                "--once",
+                bundle.absolutePath
+            )
+            pb.directory(workerCwd)
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            val out = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            val exit = proc.waitFor()
+            assertEquals(2, exit, "Expected exitCode=2 for ${bundle.name}, output:\n$out")
+            val resp = RewindJson.asObject(RewindJson.parse(out.trim().lines().last()))
+            assertEquals(false, RewindJson.asBoolean(resp["ok"]))
+            assertEquals("error", RewindJson.asString(resp["status"]))
+            assertEquals("IllegalArgumentException", RewindJson.asString(resp["failureClass"]))
+            assertTrue(
+                RewindJson.asString(resp["failureMessage"])?.contains("workingDir") == true,
+                "Expected clear workingDir error in $resp"
+            )
+            assertEquals(
+                "worker-original",
+                workerMarker.readText(StandardCharsets.UTF_8),
+                "JavaExec with missing workingDir overwrote worker CWD for ${bundle.name}"
+            )
+        }
+
+        // 2. Also verify in-process / serve() with fork=false fails cleanly
+        val ndjson = listOf(
+            """{"bundlePath":${RewindJson.quote(missingAbsBundle.absolutePath)},"fork":false}""",
+            """{"cmd":"shutdown"}"""
+        ).joinToString("\n", postfix = "\n")
+        val outWriter = StringWriter()
+        RewindGradleTaskWorker.serve(BufferedReader(StringReader(ndjson)), PrintWriter(outWriter, true))
+        val lines = outWriter.toString().lines().filter { it.isNotBlank() }
+        assertEquals(2, lines.size, outWriter.toString())
+        val resp = RewindJson.asObject(RewindJson.parse(lines[0]))
+        assertEquals(false, RewindJson.asBoolean(resp["ok"]))
+        assertEquals("error", RewindJson.asString(resp["status"]))
+        assertEquals(2, RewindJson.asInt(resp["exitCode"]))
+        assertTrue(RewindJson.asString(resp["failureMessage"])?.contains("workingDir") == true)
+
+        // 3. Valid existing workingDir executes cleanly in that directory without touching workerCwd
+        val validWd = File(tempDir, "valid-wd").apply { mkdirs() }
+        val validBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(projectDir, "bundles/valid-wd.json"),
+            taskPath = ":execValidWd",
+            projectDir = projectDir,
+            workingDir = validWd,
+            mainClass = "demo.RelWriterMain",
+            args = emptyList(),
+            classpath = listOf(classesDir.absolutePath)
+        )
+        val validRes = RewindGradleTaskWorker.replayBundle(validBundle)
+        assertTrue(validRes.ok, "Expected pass for existing workingDir: $validRes")
+        assertEquals("overwritten", File(validWd, "marker.txt").readText(StandardCharsets.UTF_8))
+        assertEquals("worker-original", workerMarker.readText(StandardCharsets.UTF_8))
+    }
 }

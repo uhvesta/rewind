@@ -15,9 +15,11 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.RunnableFuture;
 import java.util.concurrent.RunnableScheduledFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
@@ -283,6 +285,8 @@ public final class RewindExecutor extends AbstractExecutorService {
                 lock.lock();
                 try {
                     while (!shutdownNow) {
+                        // Clear any residual interrupt left by a prior task before checking the queue or awaiting (Z-JVM-05).
+                        clearCurrentThreadInterruptWithoutHb();
                         while (!queue.isEmpty()) {
                             QueueEntry peek = queue.peek();
                             if (peek.task instanceof RewindScheduledFuture<?>
@@ -361,11 +365,22 @@ public final class RewindExecutor extends AbstractExecutorService {
                                     throw t;
                                 } finally {
                                     if (!(thrown instanceof RewindAbortError)) {
+                                        recordNonCooperativeFutureHbBeforeAfterExecute(task);
                                         owner.invokeAfterExecute(task, thrown);
                                     }
                                 }
                             } else {
-                                task.run();
+                                boolean abortedTask = false;
+                                try {
+                                    task.run();
+                                } catch (RewindAbortError err) {
+                                    abortedTask = true;
+                                    throw err;
+                                } finally {
+                                    if (!abortedTask) {
+                                        recordNonCooperativeFutureHbBeforeAfterExecute(task);
+                                    }
+                                }
                             }
                         } finally {
                             RewindHooks.onWorkerTaskEnd();
@@ -395,8 +410,11 @@ public final class RewindExecutor extends AbstractExecutorService {
                     ((RewindThread) currWorker).markExiting();
                 }
                 if (!aborted && !shutdownNow
-                        && ((!queue.isEmpty() && workers.isEmpty())
-                        || (completedAbruptly && !shutdown && !virtualThreads && !threadPerTask && workers.size() < maxPoolSize))) {
+                        && ((!queue.isEmpty() && (workers.isEmpty()
+                        || (completedAbruptly && !virtualThreads && !threadPerTask
+                                && workers.size() - joinBlockedWorkers < maxPoolSize)))
+                        || (completedAbruptly && !shutdown && !virtualThreads && !threadPerTask
+                                && workers.size() < maxPoolSize))) {
                     spawnWorkerLocked();
                 }
                 terminatedNow = checkTerminatedLocked();
@@ -834,6 +852,136 @@ public final class RewindExecutor extends AbstractExecutorService {
         }
     }
 
+    @FunctionalInterface
+    interface TaskFactory<T> {
+        RunnableFuture<T> create(Callable<T> task);
+    }
+
+    @Override
+    public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks)
+            throws InterruptedException {
+        return doInvokeAll(this, this::newTaskFor, tasks);
+    }
+
+    @Override
+    public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit)
+            throws InterruptedException {
+        return doInvokeAll(this, this::newTaskFor, tasks, timeout, unit);
+    }
+
+    static <T> List<Future<T>> doInvokeAll(
+            Executor executor,
+            TaskFactory<T> newTaskFor,
+            Collection<? extends Callable<T>> tasks) throws InterruptedException {
+        if (tasks == null) {
+            throw new NullPointerException();
+        }
+        ArrayList<Future<T>> futures = new ArrayList<>(tasks.size());
+        boolean done = false;
+        try {
+            for (Callable<T> t : tasks) {
+                RunnableFuture<T> f = newTaskFor.create(t);
+                futures.add(f);
+                executor.execute(f);
+            }
+            for (int i = 0, size = futures.size(); i < size; i++) {
+                Future<T> f = futures.get(i);
+                if (!f.isDone()) {
+                    try {
+                        f.get();
+                    } catch (CancellationException | ExecutionException ignore) {
+                    }
+                } else {
+                    mergeCompletedFutureHb(f);
+                }
+            }
+            done = true;
+            return futures;
+        } finally {
+            if (!done) {
+                for (int i = 0, size = futures.size(); i < size; i++) {
+                    futures.get(i).cancel(true);
+                }
+            }
+        }
+    }
+
+    static <T> List<Future<T>> doInvokeAll(
+            Executor executor,
+            TaskFactory<T> newTaskFor,
+            Collection<? extends Callable<T>> tasks,
+            long timeout,
+            TimeUnit unit) throws InterruptedException {
+        if (tasks == null) {
+            throw new NullPointerException();
+        }
+        long nanos = unit.toNanos(timeout);
+        ArrayList<Future<T>> futures = new ArrayList<>(tasks.size());
+        boolean done = false;
+        try {
+            for (Callable<T> t : tasks) {
+                futures.add(newTaskFor.create(t));
+            }
+            final long deadline = RewindScheduler.satAdd(RewindHooks.nanoTime(), nanos);
+            final int size = futures.size();
+
+            for (int i = 0; i < size; i++) {
+                executor.execute((Runnable) futures.get(i));
+                nanos = deadline - RewindHooks.nanoTime();
+                if (nanos <= 0L) {
+                    return futures;
+                }
+            }
+
+            for (int i = 0; i < size; i++) {
+                Future<T> f = futures.get(i);
+                if (!f.isDone()) {
+                    if (nanos <= 0L) {
+                        return futures;
+                    }
+                    try {
+                        f.get(nanos, TimeUnit.NANOSECONDS);
+                    } catch (CancellationException | ExecutionException ignore) {
+                    } catch (TimeoutException toe) {
+                        return futures;
+                    }
+                    nanos = deadline - RewindHooks.nanoTime();
+                } else {
+                    mergeCompletedFutureHb(f);
+                }
+            }
+            done = true;
+            return futures;
+        } finally {
+            if (!done) {
+                for (int i = 0, size = futures.size(); i < size; i++) {
+                    futures.get(i).cancel(true);
+                }
+            }
+        }
+    }
+
+    private static void mergeCompletedFutureHb(Future<?> f) {
+        if (f instanceof RewindFutureTask<?>) {
+            ((RewindFutureTask<?>) f).mergeCompletionHb();
+        } else if (f instanceof RewindScheduledFuture<?>) {
+            ((RewindScheduledFuture<?>) f).mergeCompletionHb();
+        } else if (!f.isCancelled()) {
+            RewindHooks.mergeFutureCompletionHb(f);
+        }
+    }
+
+    static void recordNonCooperativeFutureHbBeforeAfterExecute(Runnable task) {
+        if (task instanceof Future<?>
+                && !(task instanceof RewindCooperativeFuture)
+                && !(task instanceof RewindCompletableFuture<?>)) {
+            Future<?> f = (Future<?>) task;
+            if (f.isDone() && !f.isCancelled()) {
+                RewindHooks.recordFutureCompletionHb(f);
+            }
+        }
+    }
+
     @Override
     public <T> T invokeAny(Collection<? extends Callable<T>> tasks)
             throws InterruptedException, ExecutionException {
@@ -896,7 +1044,9 @@ public final class RewindExecutor extends AbstractExecutorService {
                 if (f != null) {
                     --active;
                     try {
-                        return f.get();
+                        T result = f.get();
+                        RewindHooks.mergeFutureCompletionHb(f);
+                        return result;
                     } catch (ExecutionException eex) {
                         ee = eex;
                     } catch (RuntimeException rex) {
@@ -1133,6 +1283,17 @@ public final class RewindExecutor extends AbstractExecutorService {
         }
     }
 
+    static void clearCurrentThreadInterruptWithoutHb() {
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.clearCurrentThreadInterruptWithoutHb();
+                return;
+            }
+        }
+        Thread.interrupted();
+    }
+
     private static final class RewindScheduledFuture<V> implements RunnableScheduledFuture<V>, RewindCooperativeFuture {
         private static final int NEW = 0;
         private static final int NORMAL = 1;
@@ -1210,19 +1371,15 @@ public final class RewindExecutor extends AbstractExecutorService {
             }
             if (clearInterrupt) {
                 // Prevent cancellation interrupt from leaking to the next task on this worker thread.
-                clearCancellationInterrupt();
+                clearCurrentThreadInterruptWithoutHb();
             }
         }
 
-        private static void clearCancellationInterrupt() {
-            if (RewindScheduler.isActive()) {
-                RewindScheduler sched = RewindScheduler.current();
-                if (sched != null) {
-                    sched.clearCurrentThreadInterruptWithoutHb();
-                    return;
-                }
+        void mergeCompletionHb() {
+            int s = state;
+            if (s == NORMAL || s == EXCEPTIONAL) {
+                doneHb.mergeIntoCurrent();
             }
-            Thread.interrupted();
         }
 
         @Override

@@ -1693,6 +1693,30 @@ where
         .map(|opt| opt.expect("unbudgeted snapshot evaluation always yields an outcome"))
 }
 
+fn maybe_confirm_unsplit_turbo_pass<F>(
+    req: &AcceleratedEvalRequest<'_>,
+    stats: &mut BuildSnapshotStats,
+    remaining_runs: &mut Option<&mut usize>,
+    split_eval: TaskOrderEval,
+    runner: &mut F,
+) -> Result<Option<TaskOrderEval>>
+where
+    F: FnMut(&[String], bool) -> Result<TaskOrderEval>,
+{
+    // Turbo snapshots only copy build/.gradle filesystem state across separate Gradle invocations,
+    // so invocation-local JVM/Gradle state between prefix and suffix tasks is lost when split.
+    // Never accept a passing split or suffix-only evaluation under Turbo without confirming the
+    // full unsplit order cleanly so a real failure cannot be concealed as `failing_order_passed`.
+    if req.snapshot.mode != SnapshotMode::Turbo || !split_eval.passed {
+        return Ok(Some(split_eval));
+    }
+    if !try_consume_run(remaining_runs) {
+        return Ok(None);
+    }
+    stats.full_runs += 1;
+    runner(req.order, true).map(Some)
+}
+
 fn evaluate_task_order_with_snapshot_cache_inner<F>(
     cache: &mut BuildPrefixSnapshotCache,
     stats: &mut BuildSnapshotStats,
@@ -1717,6 +1741,9 @@ where
     let min_prefix_len = req.snapshot.threshold_steps.unwrap_or(3).max(1) as usize;
     let cache_lookup_min_len = req.snapshot.threshold_steps.unwrap_or(1).max(1) as usize;
     let req_ctx = SnapshotCacheContext::from_request(req)?;
+    let requires_unsplit_pass_confirm = req.snapshot.mode == SnapshotMode::Turbo;
+    let min_cache_hit_suffix_budget = if requires_unsplit_pass_confirm { 2 } else { 1 };
+    let min_split_budget = 2usize;
 
     if let Some((entry, k)) = cache.find_longest_entry(req.order, cache_lookup_min_len, Some(&req_ctx)) {
         let snap = entry.snapshot.clone();
@@ -1730,35 +1757,49 @@ where
             stats.full_runs += 1;
             return runner(req.order, true).map(Some);
         }
-        if k < req.order.len() && !try_consume_run(&mut remaining_runs) {
-            return Ok(None);
-        }
-        let outcome = cache.restore_prefix_snapshot(&snap, req.project_dir)?;
-        stats.prefix_hits += 1;
-        stats.cow_clones += 1;
-        stats.suffix_only_runs += 1;
-        stats.total_clone_ms += outcome.duration_ms;
+        let can_afford_cache_hit_suffix = remaining_runs
+            .as_ref()
+            .is_none_or(|rem| **rem >= min_cache_hit_suffix_budget);
+        if k == req.order.len() || can_afford_cache_hit_suffix {
+            if k < req.order.len() && !try_consume_run(&mut remaining_runs) {
+                return Ok(None);
+            }
+            let outcome = cache.restore_prefix_snapshot(&snap, req.project_dir)?;
+            stats.prefix_hits += 1;
+            stats.cow_clones += 1;
+            stats.suffix_only_runs += 1;
+            stats.total_clone_ms += outcome.duration_ms;
 
-        if k == req.order.len() {
-            let output_hashes = if !req.output_files.is_empty() {
-                hash_output_files(req.project_dir, req.output_files)?
-            } else {
-                cached_eval
-                    .as_ref()
-                    .map(|e| e.output_hashes.clone())
-                    .unwrap_or_default()
-            };
-            return Ok(Some(TaskOrderEval {
-                passed: cached_eval.as_ref().is_some_and(|e| e.passed),
-                output_hashes,
-                excerpt: String::new(),
-            }));
-        }
+            if k == req.order.len() {
+                let output_hashes = if !req.output_files.is_empty() {
+                    hash_output_files(req.project_dir, req.output_files)?
+                } else {
+                    cached_eval
+                        .as_ref()
+                        .map(|e| e.output_hashes.clone())
+                        .unwrap_or_default()
+                };
+                return Ok(Some(TaskOrderEval {
+                    passed: cached_eval.as_ref().is_some_and(|e| e.passed),
+                    output_hashes,
+                    excerpt: String::new(),
+                }));
+            }
 
-        return runner(&req.order[k..], false).map(Some);
+            let suffix_eval = runner(&req.order[k..], false)?;
+            return maybe_confirm_unsplit_turbo_pass(
+                req,
+                stats,
+                &mut remaining_runs,
+                suffix_eval,
+                &mut runner,
+            );
+        }
     }
 
-    let can_afford_split = remaining_runs.as_ref().is_none_or(|rem| **rem >= 2);
+    let can_afford_split = remaining_runs
+        .as_ref()
+        .is_none_or(|rem| **rem >= min_split_budget);
     if req.order.len() >= 2 && can_afford_split {
         let k = (req.order.len() / 2).max(1);
         if k >= min_prefix_len {
@@ -1793,7 +1834,14 @@ where
             if !try_consume_run(&mut remaining_runs) {
                 return Ok(None);
             }
-            return runner(&req.order[k..], false).map(Some);
+            let suffix_eval = runner(&req.order[k..], false)?;
+            return maybe_confirm_unsplit_turbo_pass(
+                req,
+                stats,
+                &mut remaining_runs,
+                suffix_eval,
+                &mut runner,
+            );
         }
     }
 
@@ -2594,19 +2642,61 @@ impl Default for PidCwd {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct FsCwdState {
+    cwd: PidCwd,
+    explicitly_set_seq: u64,
+    orphan_created: bool,
+}
+
+fn compose_orphan_cwd(parent: &PidCwd, child: &PidCwd) -> PidCwd {
+    match child {
+        PidCwd::Absolute(_) | PidCwd::Unresolved(_) => child.clone(),
+        PidCwd::RelFromRoot(rel) if rel.is_empty() => parent.clone(),
+        PidCwd::RelFromRoot(rel) => match parent {
+            PidCwd::Absolute(abs) => {
+                let joined = lexically_normalize(&Path::new(abs).join(rel));
+                PidCwd::Absolute(normalize_slash(&joined.to_string_lossy()))
+            }
+            PidCwd::RelFromRoot(p_rel) => {
+                let base = if p_rel.is_empty() {
+                    PathBuf::from(rel)
+                } else {
+                    Path::new(p_rel).join(rel)
+                };
+                let norm = normalize_slash(&lexically_normalize(&base).to_string_lossy());
+                let clean = if norm == "." { String::new() } else { norm };
+                PidCwd::RelFromRoot(clean)
+            }
+            PidCwd::Unresolved(reason) => PidCwd::Unresolved(reason.clone()),
+        },
+    }
+}
+
 struct TraceCwdTracker {
     next_fs_id: usize,
+    next_seq: u64,
     pid_to_fs: BTreeMap<String, usize>,
-    fs_cwds: BTreeMap<usize, PidCwd>,
+    fs_cwds: BTreeMap<usize, FsCwdState>,
 }
 
 impl TraceCwdTracker {
     fn new() -> Self {
         Self {
             next_fs_id: 1,
+            next_seq: 0,
             pid_to_fs: BTreeMap::new(),
             fs_cwds: BTreeMap::new(),
         }
+    }
+
+    fn current_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
     }
 
     fn has_pid(&self, pid: &str) -> bool {
@@ -2620,13 +2710,33 @@ impl TraceCwdTracker {
         let id = self.next_fs_id;
         self.next_fs_id += 1;
         self.pid_to_fs.insert(pid.to_string(), id);
-        self.fs_cwds.insert(id, PidCwd::default());
+        self.fs_cwds.insert(
+            id,
+            FsCwdState {
+                cwd: PidCwd::default(),
+                explicitly_set_seq: 0,
+                orphan_created: true,
+            },
+        );
         id
     }
 
     fn cwd_for_pid(&mut self, pid: &str) -> PidCwd {
         let id = self.ensure_fs_id(pid);
-        self.fs_cwds.get(&id).cloned().unwrap_or_default()
+        self.fs_cwds.get(&id).map(|s| s.cwd.clone()).unwrap_or_default()
+    }
+
+    fn set_cwd_for_id(&mut self, id: usize, cwd: PidCwd) {
+        let seq = self.bump_seq();
+        let orphan_created = self.fs_cwds.get(&id).is_some_and(|s| s.orphan_created);
+        self.fs_cwds.insert(
+            id,
+            FsCwdState {
+                cwd,
+                explicitly_set_seq: seq,
+                orphan_created,
+            },
+        );
     }
 
     fn chdir(&mut self, pid: &str, raw_path: &str) {
@@ -2640,7 +2750,12 @@ impl TraceCwdTracker {
                 &lexically_normalize(Path::new(trimmed)).to_string_lossy(),
             ))
         } else {
-            match self.fs_cwds.get(&id).cloned().unwrap_or_default() {
+            match self
+                .fs_cwds
+                .get(&id)
+                .map(|s| s.cwd.clone())
+                .unwrap_or_default()
+            {
                 PidCwd::Absolute(abs) => {
                     let joined = lexically_normalize(&Path::new(&abs).join(trimmed));
                     PidCwd::Absolute(normalize_slash(&joined.to_string_lossy()))
@@ -2658,7 +2773,7 @@ impl TraceCwdTracker {
                 PidCwd::Unresolved(reason) => PidCwd::Unresolved(reason),
             }
         };
-        self.fs_cwds.insert(id, next);
+        self.set_cwd_for_id(id, next);
     }
 
     fn fchdir(&mut self, pid: &str, fd_arg: Option<&str>, dir_base: Option<&str>) {
@@ -2667,7 +2782,7 @@ impl TraceCwdTracker {
             if is_trace_abs_path(dir) {
                 let norm =
                     normalize_slash(&lexically_normalize(Path::new(dir)).to_string_lossy());
-                self.fs_cwds.insert(id, PidCwd::Absolute(norm));
+                self.set_cwd_for_id(id, PidCwd::Absolute(norm));
                 return;
             }
         }
@@ -2677,13 +2792,12 @@ impl TraceCwdTracker {
                 let norm = normalize_slash(
                     &lexically_normalize(Path::new(&annotated)).to_string_lossy(),
                 );
-                self.fs_cwds.insert(id, PidCwd::Absolute(norm));
+                self.set_cwd_for_id(id, PidCwd::Absolute(norm));
                 return;
             }
         }
         let label = if raw_fd.is_empty() { "?" } else { raw_fd };
-        self.fs_cwds
-            .insert(id, PidCwd::Unresolved(format!("fchdir:{label}")));
+        self.set_cwd_for_id(id, PidCwd::Unresolved(format!("fchdir:{label}")));
     }
 
     fn inherit_fork(&mut self, parent_pid: &str, child_pid: &str, share_fs: bool) {
@@ -2694,11 +2808,100 @@ impl TraceCwdTracker {
         if share_fs {
             self.pid_to_fs.insert(child_pid.to_string(), parent_fs_id);
         } else {
-            let parent_cwd = self.fs_cwds.get(&parent_fs_id).cloned().unwrap_or_default();
+            let parent_cwd = self
+                .fs_cwds
+                .get(&parent_fs_id)
+                .map(|s| s.cwd.clone())
+                .unwrap_or_default();
             let child_fs_id = self.next_fs_id;
             self.next_fs_id += 1;
             self.pid_to_fs.insert(child_pid.to_string(), child_fs_id);
-            self.fs_cwds.insert(child_fs_id, parent_cwd);
+            self.fs_cwds.insert(
+                child_fs_id,
+                FsCwdState {
+                    cwd: parent_cwd,
+                    explicitly_set_seq: 0,
+                    orphan_created: false,
+                },
+            );
+        }
+    }
+
+    fn unify_resumed_clone_fs(&mut self, parent_pid: &str, child_pid: &str, clone_start_seq: u64) {
+        if child_pid.is_empty() || child_pid == parent_pid {
+            return;
+        }
+        let parent_fs_id = self.ensure_fs_id(parent_pid);
+        let Some(&child_fs_id) = self.pid_to_fs.get(child_pid) else {
+            self.pid_to_fs.insert(child_pid.to_string(), parent_fs_id);
+            return;
+        };
+        if child_fs_id == parent_fs_id {
+            return;
+        }
+
+        let parent_state = self.fs_cwds.get(&parent_fs_id).cloned().unwrap_or_default();
+        let child_state = self.fs_cwds.get(&child_fs_id).cloned().unwrap_or_default();
+        if child_state.explicitly_set_seq > clone_start_seq
+            && child_state.explicitly_set_seq > parent_state.explicitly_set_seq
+        {
+            let resolved_child = if child_state.orphan_created {
+                compose_orphan_cwd(&parent_state.cwd, &child_state.cwd)
+            } else {
+                child_state.cwd
+            };
+            self.fs_cwds.insert(
+                parent_fs_id,
+                FsCwdState {
+                    cwd: resolved_child,
+                    explicitly_set_seq: child_state.explicitly_set_seq,
+                    orphan_created: parent_state.orphan_created,
+                },
+            );
+        }
+
+        for fs_id in self.pid_to_fs.values_mut() {
+            if *fs_id == child_fs_id {
+                *fs_id = parent_fs_id;
+            }
+        }
+        self.fs_cwds.remove(&child_fs_id);
+    }
+
+    fn finalize_resumed_fork_without_clone_fs(
+        &mut self,
+        parent_pid: &str,
+        child_pid: &str,
+        fork_start_seq: u64,
+    ) {
+        if child_pid.is_empty() || child_pid == parent_pid {
+            return;
+        }
+        let parent_fs_id = self.ensure_fs_id(parent_pid);
+        let Some(&child_fs_id) = self.pid_to_fs.get(child_pid) else {
+            self.inherit_fork(parent_pid, child_pid, false);
+            return;
+        };
+        if child_fs_id == parent_fs_id {
+            return;
+        }
+        let child_state = self.fs_cwds.get(&child_fs_id).cloned().unwrap_or_default();
+        if !child_state.orphan_created {
+            return;
+        }
+        let parent_cwd = self
+            .fs_cwds
+            .get(&parent_fs_id)
+            .map(|s| s.cwd.clone())
+            .unwrap_or_default();
+        let next_cwd = if child_state.explicitly_set_seq > fork_start_seq {
+            compose_orphan_cwd(&parent_cwd, &child_state.cwd)
+        } else {
+            parent_cwd
+        };
+        if let Some(st) = self.fs_cwds.get_mut(&child_fs_id) {
+            st.cwd = next_cwd;
+            st.orphan_created = false;
         }
     }
 }
@@ -3002,7 +3205,7 @@ fn parse_positive_child_pid(after_paren: &str) -> Option<&str> {
 fn parse_trace_line_with_state(
     line: &str,
     pid_key: &str,
-    is_resumed: bool,
+    resumed_start_seq: Option<u64>,
     cwd_tracker: &mut TraceCwdTracker,
 ) -> Option<BuildSyscallEvent> {
     let trimmed = line.trim();
@@ -3073,8 +3276,18 @@ fn parse_trace_line_with_state(
         }
         "clone" | "clone3" | "fork" | "vfork" => {
             if let Some(child_pid) = parse_positive_child_pid(after) {
-                if !(is_resumed && cwd_tracker.has_pid(child_pid)) {
-                    cwd_tracker.inherit_fork(pid_key, child_pid, args_str.contains("CLONE_FS"));
+                let share_fs = args_str.contains("CLONE_FS");
+                if let Some(start_seq) = resumed_start_seq.filter(|_| cwd_tracker.has_pid(child_pid))
+                {
+                    if share_fs {
+                        cwd_tracker.unify_resumed_clone_fs(pid_key, child_pid, start_seq);
+                    } else {
+                        cwd_tracker.finalize_resumed_fork_without_clone_fs(
+                            pid_key, child_pid, start_seq,
+                        );
+                    }
+                } else {
+                    cwd_tracker.inherit_fork(pid_key, child_pid, share_fs);
                 }
             }
             None
@@ -3365,8 +3578,8 @@ fn strip_optional_strace_timestamp(body: &str) -> &str {
 }
 
 /// Parse `strace` (`openat`, `openat2`, `open`, `rename`, `renameat`, `renameat2`, `unlink`,
-/// `unlinkat`, `statx`, `newfstatat`, `getdents64`, `execve`), `dtruss`, or JSON syscall trace
-/// arrays into [`BuildSyscallEvent`]s.
+/// `unlinkat`, `statx`, `newfstatat`, `getdents64`, `execve`, `chdir`, `fchdir`, `fork`, `vfork`,
+/// `clone`, `clone3`), `dtruss`, or JSON syscall trace arrays into [`BuildSyscallEvent`]s.
 pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
     let trimmed = raw.trim();
     if trimmed.starts_with('[') {
@@ -3376,7 +3589,7 @@ pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
     }
 
     let mut events = Vec::new();
-    let mut pending: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut pending: BTreeMap<String, Vec<(String, String, u64)>> = BTreeMap::new();
     let mut cwd_tracker = TraceCwdTracker::new();
 
     for line in raw.lines() {
@@ -3394,12 +3607,20 @@ pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
         }
 
         let (pid_key, body) = split_strace_pid_and_body(line_trim);
+        let after_ts = strip_optional_strace_timestamp(body);
+        if after_ts.starts_with("+++ exited") || after_ts.starts_with("+++ killed") {
+            if !pid_key.is_empty() {
+                pending.remove(pid_key);
+            }
+            continue;
+        }
+
         if !pid_key.is_empty() && !cwd_tracker.has_pid(pid_key) {
             let pending_fork_parents: Vec<&str> = pending
                 .iter()
                 .filter_map(|(parent_pid, stack)| {
                     (parent_pid.as_str() != pid_key
-                        && stack.iter().any(|(sc, _)| {
+                        && stack.iter().any(|(sc, _, _)| {
                             matches!(sc.as_str(), "vfork" | "fork" | "clone" | "clone3")
                         }))
                     .then_some(parent_pid.as_str())
@@ -3409,7 +3630,6 @@ pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
                 cwd_tracker.inherit_fork(pending_fork_parents[0], pid_key, false);
             }
         }
-        let after_ts = strip_optional_strace_timestamp(body);
 
         if let Some(after_resumed_prefix) = after_ts.strip_prefix("<... ") {
             if let Some((sc_raw, tail)) = after_resumed_prefix.split_once(" resumed>") {
@@ -3417,20 +3637,23 @@ pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
                 let popped = pending.get_mut(pid_key).and_then(|stack| {
                     stack
                         .iter()
-                        .rposition(|(pending_sc, _)| pending_sc == sc_name)
+                        .rposition(|(pending_sc, _, _)| pending_sc == sc_name)
                         .map(|idx| stack.remove(idx))
                 });
-                if let Some((_, mut joined)) = popped {
+                if let Some((_, mut joined, start_seq)) = popped {
                     joined.push_str(tail);
                     let joined_trim = joined.trim();
                     if let Some(next_prefix) = joined_trim.strip_suffix("<unfinished ...>") {
                         pending
                             .entry(pid_key.to_string())
                             .or_default()
-                            .push((sc_name.to_string(), next_prefix.to_string()));
-                    } else if let Some(ev) =
-                        parse_trace_line_with_state(joined_trim, pid_key, true, &mut cwd_tracker)
-                    {
+                            .push((sc_name.to_string(), next_prefix.to_string(), start_seq));
+                    } else if let Some(ev) = parse_trace_line_with_state(
+                        joined_trim,
+                        pid_key,
+                        Some(start_seq),
+                        &mut cwd_tracker,
+                    ) {
                         events.push(ev);
                     }
                 }
@@ -3448,14 +3671,15 @@ pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("")
                 .to_string();
-            pending
-                .entry(pid_key.to_string())
-                .or_default()
-                .push((sc_name, prefix.to_string()));
+            pending.entry(pid_key.to_string()).or_default().push((
+                sc_name,
+                prefix.to_string(),
+                cwd_tracker.current_seq(),
+            ));
             continue;
         }
 
-        if let Some(ev) = parse_trace_line_with_state(line, pid_key, false, &mut cwd_tracker) {
+        if let Some(ev) = parse_trace_line_with_state(line, pid_key, None, &mut cwd_tracker) {
             events.push(ev);
         }
     }
@@ -3961,8 +4185,83 @@ fn finalize_live_syscall_audit(
     Ok(report)
 }
 
+const AUDIT_SYSCALL_TRACE_FILTER: &str = "trace=openat,openat2,open,rename,renameat,renameat2,unlink,unlinkat,statx,newfstatat,getdents64,execve,chdir,fchdir,fork,vfork,clone,clone3";
+
+fn build_audit_strace_args(
+    trace_output: &Path,
+    gradlew_program: &Path,
+    gradle_cmd_args: &[String],
+) -> Vec<String> {
+    let mut strace_args = vec![
+        "-f".to_string(),
+        "-y".to_string(),
+        "-e".to_string(),
+        AUDIT_SYSCALL_TRACE_FILTER.to_string(),
+        "-o".to_string(),
+        trace_output.display().to_string(),
+        gradlew_program.display().to_string(),
+    ];
+    strace_args.extend(gradle_cmd_args.iter().cloned());
+    strace_args
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_live_audit_strace_command_for_host(
+    cfg: &AuditBuildSyscallsConfig,
+    gradlew: &Path,
+    gradle_cmd_args: &[String],
+    trace_rel: &str,
+    host_trace_path: &Path,
+    prober: &dyn CapabilityProber,
+    toolchains_root: &Path,
+    host_os: &str,
+    host_arch: JdkArch,
+) -> Result<SnapshotCommandSpec> {
+    if is_macos_label(host_os) {
+        let cap = probe_capability_snapshot(prober, host_os, host_arch);
+        let runtime = select_macos_vm_runtime_from_probe(&cap).ok_or_else(|| {
+            anyhow!(
+                "live syscall tracing on macOS requires a Linux VM runtime (Lima); pass `--syscall-log` or install Lima (`brew install lima`)"
+            )
+        })?;
+        let linux_jdk = select_linux_jdk_for_vm(toolchains_root, host_arch, None, None)?;
+        let vm_name = cfg
+            .criu_vm
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_CRIU_VM_NAME);
+        let vm_trace = Path::new(DEFAULT_VM_WORKSPACE).join(trace_rel);
+        let vm_gradlew = Path::new(DEFAULT_VM_WORKSPACE).join("gradlew");
+        let inner = SnapshotCommandSpec {
+            program: "strace".to_string(),
+            args: build_audit_strace_args(&vm_trace, &vm_gradlew, gradle_cmd_args),
+            env: Vec::new(),
+            cwd: Some(cfg.project_dir.clone()),
+        };
+        return Ok(build_vm_bridge_command(
+            runtime,
+            vm_name,
+            &inner,
+            &cfg.project_dir,
+            Path::new(DEFAULT_VM_WORKSPACE),
+            &linux_jdk,
+        ));
+    }
+
+    if !prober.probe_tool("strace").available {
+        bail!("`strace` binary not found on Linux host; install `strace` or pass `--syscall-log`");
+    }
+
+    Ok(SnapshotCommandSpec {
+        program: "strace".to_string(),
+        args: build_audit_strace_args(host_trace_path, gradlew, gradle_cmd_args),
+        env: Vec::new(),
+        cwd: Some(cfg.project_dir.clone()),
+    })
+}
+
 /// Run `audit-build-syscalls`: reads `cfg.syscall_log` if provided, otherwise
-/// invokes `strace -f -y -e trace=openat,openat2,open,rename,renameat,renameat2,unlink,unlinkat,statx,newfstatat,getdents64,execve`
+/// invokes `strace -f -y -e trace=openat,openat2,open,rename,renameat,renameat2,unlink,unlinkat,statx,newfstatat,getdents64,execve,chdir,fchdir,fork,vfork,clone,clone3`
 /// natively on Linux or inside a bridged Linux VM on macOS.
 pub fn audit_build_syscalls(cfg: &AuditBuildSyscallsConfig) -> Result<AuditBuildSyscallsReport> {
     if let Some(log_path) = &cfg.syscall_log {
@@ -3983,29 +4282,16 @@ pub fn audit_build_syscalls(cfg: &AuditBuildSyscallsConfig) -> Result<AuditBuild
     }
 
     let gradlew = resolve_gradlew(&cfg.project_dir)?;
-    let trace_filter = "trace=openat,openat2,open,rename,renameat,renameat2,unlink,unlinkat,statx,newfstatat,getdents64,execve";
     let prober = HostCapabilityProber;
+    let host_os = host_os_label();
+    let host_arch = JdkArch::host_default();
 
     let mut gradle_cmd_args = cfg.tasks.clone();
     gradle_cmd_args.extend(["--no-daemon".to_string(), "--max-workers=2".to_string()]);
     gradle_cmd_args.extend(cfg.gradle_args.iter().cloned());
 
-    if cfg!(target_os = "macos") {
-        let cap = probe_capability_snapshot(&prober, "macos", JdkArch::host_default());
-        let runtime = select_macos_vm_runtime_from_probe(&cap).ok_or_else(|| {
-            anyhow!(
-                "live syscall tracing on macOS requires a Linux VM runtime (Lima); pass `--syscall-log` or install Lima (`brew install lima`)"
-            )
-        })?;
+    if is_macos_label(host_os) {
         let toolchains_root = crate::jdk_toolchain::default_toolchains_root();
-        let linux_jdk =
-            select_linux_jdk_for_vm(&toolchains_root, JdkArch::host_default(), None, None)?;
-        let vm_name = cfg
-            .criu_vm
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(DEFAULT_CRIU_VM_NAME);
-
         let trace_rel = format!(".rewind-syscalls-{}.strace", std::process::id());
         let host_trace = cfg.project_dir.join(&trace_rel);
         struct TraceCleanup(PathBuf);
@@ -4016,33 +4302,17 @@ pub fn audit_build_syscalls(cfg: &AuditBuildSyscallsConfig) -> Result<AuditBuild
         }
         let _cleanup = TraceCleanup(host_trace.clone());
 
-        let vm_trace = Path::new(DEFAULT_VM_WORKSPACE).join(&trace_rel);
-        let vm_gradlew = Path::new(DEFAULT_VM_WORKSPACE).join("gradlew");
-        let mut strace_args = vec![
-            "-f".to_string(),
-            "-y".to_string(),
-            "-e".to_string(),
-            trace_filter.to_string(),
-            "-o".to_string(),
-            vm_trace.display().to_string(),
-            vm_gradlew.display().to_string(),
-        ];
-        strace_args.extend(gradle_cmd_args);
-
-        let inner = SnapshotCommandSpec {
-            program: "strace".to_string(),
-            args: strace_args,
-            env: Vec::new(),
-            cwd: Some(cfg.project_dir.clone()),
-        };
-        let bridged = build_vm_bridge_command(
-            runtime,
-            vm_name,
-            &inner,
-            &cfg.project_dir,
-            Path::new(DEFAULT_VM_WORKSPACE),
-            &linux_jdk,
-        );
+        let bridged = build_live_audit_strace_command_for_host(
+            cfg,
+            &gradlew,
+            &gradle_cmd_args,
+            &trace_rel,
+            &host_trace,
+            &prober,
+            &toolchains_root,
+            host_os,
+            host_arch,
+        )?;
         let out = run_snapshot_command(&bridged)?;
         if !host_trace.is_file() {
             bail!(
@@ -4056,29 +4326,19 @@ pub fn audit_build_syscalls(cfg: &AuditBuildSyscallsConfig) -> Result<AuditBuild
         return finalize_live_syscall_audit(cfg, &out, &raw, "vm_strace");
     }
 
-    if !prober.probe_tool("strace").available {
-        bail!("`strace` binary not found on Linux host; install `strace` or pass `--syscall-log`");
-    }
-
     let temp = TempDirGuard::new("syscall-trace")?;
     let trace_file = temp.path().join("build.strace");
-    let mut strace_args = vec![
-        "-f".to_string(),
-        "-y".to_string(),
-        "-e".to_string(),
-        trace_filter.to_string(),
-        "-o".to_string(),
-        trace_file.display().to_string(),
-        gradlew.display().to_string(),
-    ];
-    strace_args.extend(gradle_cmd_args);
-
-    let spec = SnapshotCommandSpec {
-        program: "strace".to_string(),
-        args: strace_args,
-        env: Vec::new(),
-        cwd: Some(cfg.project_dir.clone()),
-    };
+    let spec = build_live_audit_strace_command_for_host(
+        cfg,
+        &gradlew,
+        &gradle_cmd_args,
+        "",
+        &trace_file,
+        &prober,
+        Path::new(""),
+        host_os,
+        host_arch,
+    )?;
     let out = run_snapshot_command(&spec)?;
     if !trace_file.is_file() {
         bail!(
@@ -7006,5 +7266,452 @@ mod tests {
         let rep_ndjson = audit_build_syscalls_from_trace(&cfg, &ndjson_trace, "json").unwrap();
         assert_eq!(rep_ndjson.undeclared_reads.len(), 1);
         assert_eq!(rep_ndjson.undeclared_reads[0].path, "sub/ndjson_secret.txt");
+    }
+
+    #[test]
+    fn z_stat_01_turbo_split_and_cache_hit_confirm_unsplit_before_accepting_pass() {
+        let _env_lock = crate::runner::tests::lock_clear_no_cache();
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"z01\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "// ok\n").unwrap();
+
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+        let mut stats = BuildSnapshotStats::default();
+        let turbo_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Turbo,
+            threshold_steps: Some(1),
+            ..Default::default()
+        };
+
+        // Invocation-local failure: `:setBad` only breaks `:check` when both run in the same
+        // Gradle invocation (no files in `build/` carry the failure across split invocations).
+        let eval_invocation_local = |proj_root: &Path, calls: &mut Vec<(Vec<String>, bool)>, tasks: &[String], clean: bool| -> Result<TaskOrderEval> {
+            calls.push((tasks.to_vec(), clean));
+            fs::create_dir_all(proj_root.join("build")).unwrap();
+            let sb = tasks.iter().position(|t| t == ":setBad");
+            let ck = tasks.iter().position(|t| t == ":check");
+            let failed_in_same_invocation =
+                matches!((sb, ck), (Some(si), Some(ci)) if si < ci);
+            Ok(TaskOrderEval {
+                passed: !failed_in_same_invocation,
+                output_hashes: BTreeMap::new(),
+                excerpt: if failed_in_same_invocation {
+                    "Execution failed for task ':check': invocation-local state poisoned".to_string()
+                } else {
+                    String::new()
+                },
+            })
+        };
+
+        // 1. Uncached split: `:setBad` is in prefix and `:check` is in suffix, so split passes,
+        //    but Turbo must confirm the full unsplit order and catch the genuine failure.
+        let uncached_fail_order = vec![
+            ":setBad".to_string(),
+            ":mid".to_string(),
+            ":other".to_string(),
+            ":check".to_string(),
+        ];
+        let mut calls = Vec::new();
+        let res_uncached = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &uncached_fail_order,
+                gradle_args: &[],
+                output_files: &[],
+                order: &uncached_fail_order,
+                snapshot: &turbo_cfg,
+            },
+            |t, c| eval_invocation_local(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(
+            !res_uncached.passed,
+            "uncached Turbo split pass must be confirmed unsplit and catch invocation-local failure"
+        );
+        assert_eq!(
+            calls,
+            vec![
+                (vec![":setBad".into(), ":mid".into()], true),
+                (vec![":other".into(), ":check".into()], false),
+                (uncached_fail_order.clone(), true),
+            ]
+        );
+
+        // 2. Cache-hit suffix: seed prefix `[":setBad", ":mid"]` via a passing order, then run a
+        //    failing order sharing that prefix; suffix `[":check", ":other"]` passes alone, so
+        //    Turbo must confirm unsplit and catch `:setBad` -> `:check` failure.
+        let cached_hit_fail_order = vec![
+            ":setBad".to_string(),
+            ":mid".to_string(),
+            ":check".to_string(),
+            ":other".to_string(),
+        ];
+        calls.clear();
+        let res_cached = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &cached_hit_fail_order,
+                gradle_args: &[],
+                output_files: &[],
+                order: &cached_hit_fail_order,
+                snapshot: &turbo_cfg,
+            },
+            |t, c| eval_invocation_local(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(
+            !res_cached.passed,
+            "cache-hit suffix pass under Turbo must be confirmed unsplit and catch failure"
+        );
+        assert_eq!(
+            calls,
+            vec![
+                (vec![":check".into(), ":other".into()], false),
+                (cached_hit_fail_order.clone(), true),
+            ]
+        );
+
+        // 3. Budget edge case: with only 1 run remaining on a cache-hit, Turbo skips the split
+        //    suffix and spends that 1 run on an authoritative unsplit full-order evaluation.
+        let mut rem_one = 1usize;
+        calls.clear();
+        let res_budget_one = evaluate_task_order_with_snapshot_cache_budgeted(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &cached_hit_fail_order,
+                gradle_args: &[],
+                output_files: &[],
+                order: &cached_hit_fail_order,
+                snapshot: &turbo_cfg,
+            },
+            &mut rem_one,
+            |t, c| eval_invocation_local(proj.path(), &mut calls, t, c),
+        )
+        .unwrap()
+        .expect("1 remaining run should perform unsplit evaluation");
+        assert!(!res_budget_one.passed);
+        assert_eq!(rem_one, 0);
+        assert_eq!(calls, vec![(cached_hit_fail_order.clone(), true)]);
+
+        // 4. Bisection under Turbo must NOT return `failing_order_passed` when prefix+suffix
+        //    splitting hides invocation-local state between `:setBad` and `:check`.
+        let passing_order = vec![
+            ":check".to_string(),
+            ":mid".to_string(),
+            ":other".to_string(),
+            ":setBad".to_string(),
+        ];
+        let failing_order = vec![
+            ":setBad".to_string(),
+            ":mid".to_string(),
+            ":other".to_string(),
+            ":check".to_string(),
+        ];
+        let bisect_cfg = crate::bisect_tasks::BisectTasksConfig {
+            project_dir: proj.path().display().to_string(),
+            tasks: passing_order.clone(),
+            passing_order: Some(passing_order.clone()),
+            failing_order: Some(failing_order.clone()),
+            max_runs: 40,
+            snapshot: turbo_cfg,
+            ..Default::default()
+        };
+        let report = crate::bisect_tasks::run_bisect_tasks_with_eval_and_snapshots(
+            proj.path(),
+            &passing_order,
+            &failing_order,
+            &bisect_cfg,
+            |tasks, _clean| {
+                fs::create_dir_all(proj.path().join("build")).unwrap();
+                let sb = tasks.iter().position(|t| t == ":setBad");
+                let ck = tasks.iter().position(|t| t == ":check");
+                let failed = matches!((sb, ck), (Some(si), Some(ci)) if si < ci);
+                Ok(TaskOrderEval {
+                    passed: !failed,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if failed {
+                        "Execution failed for task ':check': invocation-local state".to_string()
+                    } else {
+                        String::new()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert_ne!(
+            report.status, "failing_order_passed",
+            "bisection must not conceal invocation-local failure as failing_order_passed: {report:?}"
+        );
+        assert_eq!(report.status, "found_critical_pair");
+        let pair = report.critical_pair.expect("expected isolated critical pair");
+        assert_eq!(pair.producer_before_in_pass, ":check");
+        assert_eq!(pair.consumer_after_in_pass, ":setBad");
+    }
+
+    #[test]
+    fn z_stat_02_live_syscall_audit_filters_include_chdir_fchdir_and_fork_family() {
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"z02\"\n").unwrap();
+        let gradlew = proj.path().join("gradlew");
+        fs::write(&gradlew, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":app",
+                    "inputFiles": ["src/main/java/App.java"],
+                    "outputFiles": ["build/classes/App.class"]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let tc_root = tempdir().unwrap();
+        create_mock_cached_jdk(
+            tc_root.path(),
+            JdkVendor::Temurin,
+            17,
+            JdkOs::Linux,
+            JdkArch::Arm64,
+        );
+        let prober = MockProber::empty()
+            .with_tool("strace")
+            .with_tool("limactl")
+            .with_lima_instances(vec![DEFAULT_CRIU_VM_NAME]);
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: true,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+        let gradle_cmd_args = vec![
+            ":app".to_string(),
+            "--no-daemon".to_string(),
+            "--max-workers=2".to_string(),
+        ];
+
+        // 1. Both Linux native strace and macOS/VM bridged strace must include chdir/fchdir/fork/vfork/clone/clone3.
+        let linux_cmd = build_live_audit_strace_command_for_host(
+            &cfg,
+            &gradlew,
+            &gradle_cmd_args,
+            "",
+            &proj.path().join("linux.strace"),
+            &prober,
+            tc_root.path(),
+            "linux",
+            JdkArch::Arm64,
+        )
+        .unwrap();
+        assert_eq!(linux_cmd.program, "strace");
+        let linux_trace_arg = linux_cmd
+            .args
+            .iter()
+            .find(|a| a.starts_with("trace="))
+            .expect("expected trace= filter on Linux strace command");
+
+        let mac_cmd = build_live_audit_strace_command_for_host(
+            &cfg,
+            &gradlew,
+            &gradle_cmd_args,
+            ".rewind-syscalls-test.strace",
+            &proj.path().join(".rewind-syscalls-test.strace"),
+            &prober,
+            tc_root.path(),
+            "macos",
+            JdkArch::Arm64,
+        )
+        .unwrap();
+        assert_eq!(mac_cmd.program, "limactl");
+        let mac_joined = mac_cmd.args.join(" ");
+        assert!(
+            mac_joined.contains("strace") && mac_joined.contains("trace="),
+            "expected strace trace= filter inside macOS VM bridge command: {mac_joined}"
+        );
+
+        for sc in ["chdir", "fchdir", "fork", "vfork", "clone", "clone3"] {
+            assert!(
+                linux_trace_arg.split(',').any(|entry| entry.trim_start_matches("trace=") == sc),
+                "Linux trace filter missing `{sc}`: {linux_trace_arg}"
+            );
+            assert!(
+                mac_joined.contains(sc),
+                "macOS/VM bridged trace filter missing `{sc}`: {mac_joined}"
+            );
+        }
+
+        // 2. Verify traces containing fork/vfork/clone/clone3 + chdir/fchdir resolve relative I/O.
+        let p = proj.path().display().to_string();
+        let trace = format!(
+            "\
+100 chdir(\"{p}/sub\") = 0
+100 fork() = 101
+101 openat(AT_FDCWD, \"fork_read.txt\", O_RDONLY) = 3
+100 vfork() = 102
+102 openat(AT_FDCWD, \"vfork_read.txt\", O_RDONLY) = 3
+100 clone3({{flags=CLONE_VM|CLONE_FS|CLONE_FILES, exit_signal=0}}, 88) = 103
+103 fchdir(4<{p}/sub/deep>) = 0
+100 openat(AT_FDCWD, \"clone3_shared.txt\", O_RDONLY) = 3
+"
+        );
+        let rep = audit_build_syscalls_from_trace(&cfg, &trace, "strace").unwrap();
+        assert!(!rep.passed);
+        let reads: Vec<&str> = rep.undeclared_reads.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            reads,
+            vec![
+                "sub/fork_read.txt",
+                "sub/vfork_read.txt",
+                "sub/deep/clone3_shared.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn z_stat_03_resumed_clone_with_clone_fs_unifies_shared_cwd_with_provisional_child() {
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":app",
+                    "inputFiles": ["src/main/java/App.java"],
+                    "outputFiles": ["build/classes/App.class"]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let p = proj.path().display().to_string();
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+
+        // 1. Parent 10 starts `clone(..., CLONE_FS) <unfinished ...>`, child 11 provisionally appears
+        //    and runs `chdir` BEFORE `10 <... clone resumed> ) = 11`. Resuming must unify 10 & 11's
+        //    CWD cell, propagating 11's chdir to 10 AND linking future chdirs in both directions.
+        let clone_fs_trace = format!(
+            "\
+10 chdir(\"{p}/initial\") = 0
+10 clone(child_stack=0x7f00, flags=CLONE_VM|CLONE_FS|CLONE_FILES|SIGCHLD <unfinished ...>
+11 chdir(\"{p}/child_shared\") = 0
+11 openat(AT_FDCWD, \"from_child_before_resume.txt\", O_RDONLY) = 3
+10 <... clone resumed> ) = 11
+10 openat(AT_FDCWD, \"from_parent_after_resume.txt\", O_RDONLY) = 4
+10 chdir(\"{p}/parent_updated\") = 0
+11 openat(AT_FDCWD, \"from_child_after_parent_chdir.txt\", O_RDONLY) = 5
+"
+        );
+        let rep = audit_build_syscalls_from_trace(&cfg, &clone_fs_trace, "strace").unwrap();
+        assert!(!rep.passed);
+        let reads: Vec<&str> = rep.undeclared_reads.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            reads,
+            vec![
+                "child_shared/from_child_before_resume.txt",
+                "child_shared/from_parent_after_resume.txt",
+                "parent_updated/from_child_after_parent_chdir.txt",
+            ],
+            "unexpected undeclared_reads: {reads:?}"
+        );
+
+        // 2. Concurrent pending fork (`pending_fork_parents.len() == 2`) + `clone3` where `CLONE_FS`
+        //    only appears on the `resumed` line and child executes a relative `chdir` + grandchild `CLONE_FS`.
+        let split_flags_clone3 = format!(
+            "\
+20 chdir(\"{p}/base\") = 0
+30 chdir(\"{p}/other_dir\") = 0
+20 clone3( <unfinished ...>
+30 fork( <unfinished ...>
+21 chdir(\"rel_sub\") = 0
+21 clone(child_stack=0x7f10, flags=CLONE_VM|CLONE_FS) = 22
+20 <... clone3 resumed> {{flags=CLONE_VM|CLONE_FS|CLONE_FILES}}, 88) = 21
+30 <... fork resumed> ) = 31
+20 openat(AT_FDCWD, \"parent_sees_rel_sub.txt\", O_RDONLY) = 3
+20 chdir(\"deeper\") = 0
+22 openat(AT_FDCWD, \"grandchild_sees_deeper.txt\", O_RDONLY) = 4
+30 openat(AT_FDCWD, \"other_parent_file.txt\", O_RDONLY) = 5
+"
+        );
+        let rep_clone3 =
+            audit_build_syscalls_from_trace(&cfg, &split_flags_clone3, "strace").unwrap();
+        let reads_clone3: Vec<&str> = rep_clone3
+            .undeclared_reads
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            reads_clone3,
+            vec![
+                "base/rel_sub/parent_sees_rel_sub.txt",
+                "base/rel_sub/deeper/grandchild_sees_deeper.txt",
+                "other_dir/other_parent_file.txt",
+            ],
+            "unexpected clone3 reads: {reads_clone3:?}"
+        );
+
+        // 3. Resumed clone WITHOUT `CLONE_FS` must keep parent and child CWDs isolated.
+        let no_clone_fs = format!(
+            "\
+40 chdir(\"{p}/parent_only\") = 0
+40 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|SIGCHLD <unfinished ...>
+41 chdir(\"{p}/child_only\") = 0
+40 <... clone resumed> ) = 41
+40 openat(AT_FDCWD, \"p.txt\", O_RDONLY) = 3
+41 openat(AT_FDCWD, \"c.txt\", O_RDONLY) = 4
+"
+        );
+        let rep_isolated = audit_build_syscalls_from_trace(&cfg, &no_clone_fs, "strace").unwrap();
+        let reads_isolated: Vec<&str> = rep_isolated
+            .undeclared_reads
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            reads_isolated,
+            vec!["parent_only/p.txt", "child_only/c.txt"]
+        );
+
+        // 4. Existing CLONE_FS sibling updates parent's shared cell MORE RECENTLY than child 51's
+        //    chdir -> parent's shared cell keeps the newer sibling CWD and child 51 gets it too.
+        let sibling_newer = format!(
+            "\
+50 clone(child_stack=0x7f00, flags=CLONE_VM|CLONE_FS) = 49
+50 clone(child_stack=0x7f20, flags=CLONE_VM|CLONE_FS <unfinished ...>
+51 chdir(\"{p}/older_child\") = 0
+49 chdir(\"{p}/newer_sibling\") = 0
+50 <... clone resumed> ) = 51
+50 openat(AT_FDCWD, \"p_newer.txt\", O_RDONLY) = 3
+51 openat(AT_FDCWD, \"c_newer.txt\", O_RDONLY) = 4
+"
+        );
+        let rep_sibling = audit_build_syscalls_from_trace(&cfg, &sibling_newer, "strace").unwrap();
+        let reads_sibling: Vec<&str> = rep_sibling
+            .undeclared_reads
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            reads_sibling,
+            vec!["newer_sibling/p_newer.txt", "newer_sibling/c_newer.txt"]
+        );
     }
 }

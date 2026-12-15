@@ -10,7 +10,9 @@ import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.RunnableFuture;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -172,6 +174,28 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
     }
 
     @Override
+    protected <T> RunnableFuture<T> newTaskFor(Runnable runnable, T value) {
+        return new RewindFutureTask<>(runnable, value);
+    }
+
+    @Override
+    protected <T> RunnableFuture<T> newTaskFor(Callable<T> callable) {
+        return new RewindFutureTask<>(callable);
+    }
+
+    @Override
+    public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks)
+            throws InterruptedException {
+        return RewindExecutor.doInvokeAll(this, this::newTaskFor, tasks);
+    }
+
+    @Override
+    public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit)
+            throws InterruptedException {
+        return RewindExecutor.doInvokeAll(this, this::newTaskFor, tasks, timeout, unit);
+    }
+
+    @Override
     public <T> T invokeAny(Collection<? extends Callable<T>> tasks)
             throws InterruptedException, ExecutionException {
         try {
@@ -199,7 +223,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             } else if (workers.size() < corePoolSize) {
                 spawnWorkerLocked(command);
             } else if (workQueue instanceof SynchronousQueue) {
-                if (idleWorkers > 0) {
+                // Only hand off when at least one idle waiter has not already been claimed by handoffQueue (Z-JVM-02).
+                if (idleWorkers > handoffQueue.size()) {
                     handoffQueue.addLast(command);
                     taskAvailable.signal();
                 } else if (workers.size() < maximumPoolSize) {
@@ -272,6 +297,10 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                         long remainingNanos = -1L;
                         boolean timedWait = false;
                         while (true) {
+                            if (shutdownNow) {
+                                return;
+                            }
+                            RewindExecutor.clearCurrentThreadInterruptWithoutHb();
                             task = pollTaskLocked();
                             if (task != null) {
                                 taskHb.take(task);
@@ -279,7 +308,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                                 countedActive = true;
                                 break;
                             }
-                            if (shutdownNow || (shutdown && isQueuesEmptyLocked())) {
+                            if (shutdown && isQueuesEmptyLocked()) {
                                 return;
                             }
                             long ka = keepAliveTimeNs;
@@ -321,6 +350,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                         taskHb.take(task);
                         activeCount++;
                         countedActive = true;
+                        if (!shutdownNow) {
+                            RewindExecutor.clearCurrentThreadInterruptWithoutHb();
+                        }
                     } finally {
                         if (lock.isHeldByCurrentThread()) {
                             lock.unlock();
@@ -343,6 +375,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                             throw t;
                         } finally {
                             if (!(thrown instanceof RewindAbortError)) {
+                                RewindExecutor.recordNonCooperativeFutureHbBeforeAfterExecute(task);
                                 afterExecute(task, thrown);
                             }
                         }
@@ -350,15 +383,13 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                         RewindHooks.onWorkerTaskEnd();
                     }
                 } finally {
-                    // JDK FutureTask completes inside task.run(); publish it for Future.get() (A2:JMM-11).
-                    if (task instanceof java.util.concurrent.Future<?>) {
-                        java.util.concurrent.Future<?> f = (java.util.concurrent.Future<?>) task;
-                        if (f.isDone() && !f.isCancelled()) RewindHooks.recordFutureCompletionHb(f);
-                    }
                     task = null;
                     lock.lock();
                     try {
                         completedTaskCount++;
+                        if (!shutdownNow) {
+                            RewindExecutor.clearCurrentThreadInterruptWithoutHb();
+                        }
                     } finally {
                         if (lock.isHeldByCurrentThread()) {
                             lock.unlock();
@@ -386,7 +417,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     ((RewindThread) currWorker).markExiting();
                 }
                 if (!aborted && !shutdownNow && maximumPoolSize > 0
-                        && ((!isQueuesEmptyLocked() && workers.isEmpty())
+                        && ((!isQueuesEmptyLocked() && (workers.isEmpty()
+                        || (completedAbruptly && workers.size() < maximumPoolSize)))
                         || (completedAbruptly && !shutdown && workers.size() < corePoolSize))) {
                     spawnWorkerLocked(null);
                 }
@@ -614,9 +646,18 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
     @Override
     public void setCorePoolSize(int corePoolSize) {
         if (corePoolSize < 0) throw new IllegalArgumentException();
-        this.corePoolSize = corePoolSize;
         lock.lock();
         try {
+            this.corePoolSize = corePoolSize;
+            if (!shutdown) {
+                int queued = handoffQueue.size() + workQueue.size();
+                if (corePoolSize > workers.size() && queued > 0) {
+                    int target = Math.min(corePoolSize, workers.size() + queued);
+                    while (workers.size() < target) {
+                        spawnWorkerLocked(null);
+                    }
+                }
+            }
             taskAvailable.signalAll();
         } finally {
             if (lock.isHeldByCurrentThread()) {

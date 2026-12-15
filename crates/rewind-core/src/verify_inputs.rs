@@ -385,28 +385,27 @@ fn load_declared_inputs_for_task(
                 .position(|(_, tmap)| tmap.keys().any(|k| task_matches(k, task)));
             let primary_idx = rich_idx.or(first_match_idx).unwrap_or(0);
 
-            let (primary_path, mut primary_tasks) = parsed_candidates.swap_remove(primary_idx);
-            if !manifest_has_dep_or_output_metadata(&primary_tasks) {
-                // Supplement dependency and output metadata from richer sibling manifests
-                // (e.g. task-io-manifest.json) when cache-fingerprints.json lacks it.
-                for (_, sibling_tasks) in parsed_candidates {
-                    if !manifest_has_dep_or_output_metadata(&sibling_tasks) {
-                        continue;
-                    }
-                    for (sib_task, sib_fp) in sibling_tasks {
-                        if let Some((_, existing_fp)) = primary_tasks
-                            .iter_mut()
-                            .find(|(k, _)| task_matches(k, &sib_task))
-                        {
-                            existing_fp.output_files.extend(sib_fp.output_files);
-                            for dep in sib_fp.depends_on {
-                                if !existing_fp.depends_on.iter().any(|d| task_matches(d, &dep)) {
-                                    existing_fp.depends_on.push(dep);
-                                }
+            let (primary_path, mut primary_tasks) = parsed_candidates.remove(primary_idx);
+            // Always merge dependency and producer output metadata from all sibling manifests
+            // (e.g. task-io-manifest.json) so partial cache-fingerprints.json entries (such as an
+            // output declared only on the target task) never skip upstream producer exclusions.
+            for (_, sibling_tasks) in parsed_candidates {
+                if !manifest_has_dep_or_output_metadata(&sibling_tasks) {
+                    continue;
+                }
+                for (sib_task, sib_fp) in sibling_tasks {
+                    if let Some((_, existing_fp)) = primary_tasks
+                        .iter_mut()
+                        .find(|(k, _)| task_matches(k, &sib_task))
+                    {
+                        existing_fp.output_files.extend(sib_fp.output_files);
+                        for dep in sib_fp.depends_on {
+                            if !existing_fp.depends_on.iter().any(|d| task_matches(d, &dep)) {
+                                existing_fp.depends_on.push(dep);
                             }
-                        } else if !sib_fp.output_files.is_empty() || !sib_fp.depends_on.is_empty() {
-                            primary_tasks.insert(sib_task, sib_fp);
                         }
+                    } else if !sib_fp.output_files.is_empty() || !sib_fp.depends_on.is_empty() {
+                        primary_tasks.insert(sib_task, sib_fp);
                     }
                 }
             }
@@ -8943,5 +8942,195 @@ mod tests {
                 "src/main/resources/undeclared.txt"
             );
         }
+    }
+
+    #[test]
+    fn z_gbn_02_partial_cache_fingerprints_merges_sibling_manifest_producer_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("build/gen")).unwrap();
+        fs::create_dir_all(root.join("build/consumer")).unwrap();
+        fs::create_dir_all(root.join("build/reports/rewind")).unwrap();
+        fs::create_dir_all(root.join(".rewind")).unwrap();
+        fs::write(root.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(root.join("settings.gradle"), "rootProject.name = 'demo'\n").unwrap();
+        fs::write(root.join("build.gradle"), "// root\n").unwrap();
+        fs::write(root.join("src/in.txt"), "src-input\n").unwrap();
+        fs::write(root.join("build/gen/generated.txt"), "generated-output\n").unwrap();
+
+        // Partial cache-fingerprints.json: `:consumer` declares an output file (so
+        // manifest_has_dep_or_output_metadata is true!) and omits `build/gen/generated.txt`
+        // as well as `:producer` / `dependsOn`.
+        let partial_fingerprints = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":consumer",
+                    "inputFiles": [
+                        { "path": "src/in.txt" }
+                    ],
+                    "outputFiles": ["build/consumer/out.txt"],
+                    "dependsOn": []
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&partial_fingerprints).unwrap(),
+        )
+        .unwrap();
+
+        // Full task-io-manifest.json has `:producer` output, `:sideEffectProducer`, and `:consumer` dependsOn.
+        let full_manifest = serde_json::json!({
+            "tasks": [
+                {
+                    "taskPath": ":producer",
+                    "declaredInputs": [],
+                    "declaredOutputs": ["build/gen/generated.txt"],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":sideEffectProducer",
+                    "declaredInputs": [],
+                    "declaredOutputs": [],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":consumer",
+                    "declaredInputs": ["src/in.txt", "build/gen/generated.txt"],
+                    "declaredOutputs": ["build/consumer/out.txt"],
+                    "dependsOn": [":producer", ":sideEffectProducer"]
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/task-io-manifest.json"),
+            serde_json::to_string_pretty(&full_manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Additional sibling manifest `.rewind/task-io-manifest.json` adds a transitive dependency.
+        let dot_rewind_manifest = serde_json::json!({
+            "tasks": [
+                {
+                    "taskPath": ":sideEffectProducer",
+                    "declaredInputs": [],
+                    "declaredOutputs": [],
+                    "dependsOn": [":transitivePrep"]
+                }
+            ]
+        });
+        fs::write(
+            root.join(".rewind/task-io-manifest.json"),
+            serde_json::to_string_pretty(&dot_rewind_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":consumer".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        // Runner simulates Gradle: if `-x :producer` is missing, `:producer` would regenerate
+        // `build/gen/generated.txt` and falsely pass! With sibling merge, `-x :producer`,
+        // `-x :sideEffectProducer`, and `-x :transitivePrep` are all passed so it fails cleanly.
+        let mut seen_args: Vec<String> = Vec::new();
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            seen_args = inv.args.clone();
+            let producer_excluded = inv.args.windows(2).any(|w| w == ["-x", ":producer"]);
+            if !producer_excluded {
+                return Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :producer\n> Task :consumer\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                });
+            }
+            assert!(!inv.work_dir.join("build/gen/generated.txt").exists());
+            Ok(GradleInvocationOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!(
+                    "Execution failed for task ':consumer'.\n> java.nio.file.NoSuchFileException: {}",
+                    inv.work_dir.join("build/gen/generated.txt").display()
+                ),
+            })
+        })
+        .unwrap();
+
+        assert!(
+            !report.passed,
+            "Incomplete cache-fingerprints.json must NOT falsely pass when sibling manifest has producer exclusions"
+        );
+        assert!(
+            seen_args.windows(2).any(|w| w == ["-x", ":producer"]),
+            "Expected -x :producer in {seen_args:?}"
+        );
+        assert!(
+            seen_args
+                .windows(2)
+                .any(|w| w == ["-x", ":sideEffectProducer"]),
+            "Expected -x :sideEffectProducer in {seen_args:?}"
+        );
+        assert!(
+            seen_args
+                .windows(2)
+                .any(|w| w == ["-x", ":transitivePrep"]),
+            "Expected -x :transitivePrep in {seen_args:?}"
+        );
+        assert_eq!(report.missing_inputs.len(), 1);
+        assert_eq!(
+            report.missing_inputs[0].missing_path,
+            "build/gen/generated.txt"
+        );
+
+        // Now declare `build/gen/generated.txt` in cache-fingerprints.json (still keeping `:producer`
+        // and `dependsOn` omitted from cache-fingerprints.json) and verify upstream exclusions +
+        // staged upstream output still work cleanly.
+        let declared_fingerprints = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":consumer",
+                    "inputFiles": [
+                        { "path": "src/in.txt" },
+                        { "path": "build/gen/generated.txt" }
+                    ],
+                    "outputFiles": ["build/consumer/out.txt"],
+                    "dependsOn": []
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&declared_fingerprints).unwrap(),
+        )
+        .unwrap();
+
+        let mut seen_args_declared: Vec<String> = Vec::new();
+        let report_declared = verify_task_inputs_with_runner(&cfg, |inv| {
+            seen_args_declared = inv.args.clone();
+            assert!(inv.work_dir.join("src/in.txt").is_file());
+            assert!(inv.work_dir.join("build/gen/generated.txt").is_file());
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :consumer\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report_declared.passed);
+        assert!(seen_args_declared
+            .windows(2)
+            .any(|w| w == ["-x", ":producer"]));
+        assert!(seen_args_declared
+            .windows(2)
+            .any(|w| w == ["-x", ":sideEffectProducer"]));
+        assert!(seen_args_declared
+            .windows(2)
+            .any(|w| w == ["-x", ":transitivePrep"]));
     }
 }

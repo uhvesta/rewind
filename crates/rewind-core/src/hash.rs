@@ -70,9 +70,7 @@ pub fn should_skip_python_target_dir(dir: &Path) -> bool {
             .is_some_and(|parent| parent.join("Cargo.toml").is_file())
 }
 
-pub fn hash_file_sha256(path: &Path) -> Result<[u8; 32]> {
-    let file =
-        File::open(path).with_context(|| format!("failed to open {} for hashing", path.display()))?;
+fn hash_open_file_sha256(file: File) -> Result<[u8; 32]> {
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -84,6 +82,42 @@ pub fn hash_file_sha256(path: &Path) -> Result<[u8; 32]> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().into())
+}
+
+pub fn hash_file_sha256(path: &Path) -> Result<[u8; 32]> {
+    let file =
+        File::open(path).with_context(|| format!("failed to open {} for hashing", path.display()))?;
+    hash_open_file_sha256(file)
+}
+
+fn hash_file_sha256_and_exec_bits(path: &Path) -> Result<([u8; 32], u32)> {
+    let file =
+        File::open(path).with_context(|| format!("failed to open {} for hashing", path.display()))?;
+    #[cfg(unix)]
+    let exec_bits = {
+        use std::os::unix::fs::PermissionsExt;
+        file.metadata()
+            .with_context(|| format!("failed to stat {} for hashing", path.display()))?
+            .permissions()
+            .mode()
+            & 0o111
+    };
+    #[cfg(not(unix))]
+    let exec_bits = 0u32;
+    let digest = hash_open_file_sha256(file)?;
+    Ok((digest, exec_bits))
+}
+
+fn hash_python_manifest_files(
+    entries: Vec<(String, PathBuf)>,
+) -> Result<Vec<(String, [u8; 32], u32)>> {
+    entries
+        .into_par_iter()
+        .map(|(rel, path)| {
+            let (digest, exec_bits) = hash_file_sha256_and_exec_bits(&path)?;
+            Ok((rel, digest, exec_bits))
+        })
+        .collect()
 }
 
 pub fn hash_file_sha256_hex(path: &Path) -> Result<String> {
@@ -390,6 +424,7 @@ struct DataFileCap {
 #[derive(Default)]
 struct TreeWalkOutput {
     files: Vec<(String, PathBuf)>,
+    dirs: Vec<String>,
     symlink_entries: Vec<(String, String)>,
     uncacheable: bool,
     data_cap: Option<DataFileCap>,
@@ -630,6 +665,12 @@ fn collect_tree_recursive(
                         continue;
                     }
                 }
+            }
+            if matches!(
+                filter,
+                TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
+            ) {
+                out.dirs.push(labelled_rel);
             }
             let pushed = if let Ok(canon) = fs::canonicalize(&path) {
                 ancestors.push(canon);
@@ -1107,6 +1148,7 @@ fn hash_python_inputs_with_workspace_and_data_cap(
                 &mut sub_tree,
             )?;
             extra_tree.uncacheable |= sub_tree.uncacheable;
+            extra_tree.dirs.extend(sub_tree.dirs);
             extra_tree.symlink_entries.extend(sub_tree.symlink_entries);
             for (rel, path) in sub_tree.files {
                 let canon_file = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -1186,6 +1228,7 @@ fn hash_python_inputs_with_workspace_and_data_cap(
                             &mut sub_tree,
                         )?;
                         target_tree.uncacheable |= sub_tree.uncacheable;
+                        target_tree.dirs.extend(sub_tree.dirs);
                         target_tree.symlink_entries.extend(sub_tree.symlink_entries);
                         for (rel, path) in sub_tree.files {
                             let canon_file =
@@ -1234,6 +1277,7 @@ fn hash_python_inputs_with_workspace_and_data_cap(
                     &mut sub_tree,
                 )?;
                 target_tree.uncacheable |= sub_tree.uncacheable;
+                target_tree.dirs.extend(sub_tree.dirs);
                 target_tree.symlink_entries.extend(sub_tree.symlink_entries);
                 for (rel, path) in sub_tree.files {
                     let canon_file = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -1260,13 +1304,25 @@ fn hash_python_inputs_with_workspace_and_data_cap(
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files.dedup_by(|a, b| a.0 == b.0);
 
+    let mut dirs = tree.dirs;
+    dirs.sort();
+    dirs.dedup();
+
     let mut extra_files = extra_tree.files;
     extra_files.sort_by(|a, b| a.0.cmp(&b.0));
     extra_files.dedup_by(|a, b| a.0 == b.0);
 
+    let mut extra_dirs = extra_tree.dirs;
+    extra_dirs.sort();
+    extra_dirs.dedup();
+
     let mut target_files = target_tree.files;
     target_files.sort_by(|a, b| a.0.cmp(&b.0));
     target_files.dedup_by(|a, b| a.0 == b.0);
+
+    let mut target_dirs = target_tree.dirs;
+    target_dirs.sort();
+    target_dirs.dedup();
 
     let mut symlink_entries = tree.symlink_entries;
     symlink_entries.extend(extra_tree.symlink_entries);
@@ -1276,32 +1332,9 @@ fn hash_python_inputs_with_workspace_and_data_cap(
 
     let uncacheable = tree.uncacheable || extra_tree.uncacheable || target_tree.uncacheable;
 
-    let hashed_files: Result<Vec<(String, [u8; 32])>> = files
-        .into_par_iter()
-        .map(|(rel, path)| {
-            let digest = hash_file_sha256(&path)?;
-            Ok((rel, digest))
-        })
-        .collect();
-    let hashed_files = hashed_files?;
-
-    let hashed_extra_files: Result<Vec<(String, [u8; 32])>> = extra_files
-        .into_par_iter()
-        .map(|(rel, path)| {
-            let digest = hash_file_sha256(&path)?;
-            Ok((rel, digest))
-        })
-        .collect();
-    let hashed_extra_files = hashed_extra_files?;
-
-    let hashed_target_files: Result<Vec<(String, [u8; 32])>> = target_files
-        .into_par_iter()
-        .map(|(rel, path)| {
-            let digest = hash_file_sha256(&path)?;
-            Ok((rel, digest))
-        })
-        .collect();
-    let hashed_target_files = hashed_target_files?;
+    let hashed_files = hash_python_manifest_files(files)?;
+    let hashed_extra_files = hash_python_manifest_files(extra_files)?;
+    let hashed_target_files = hash_python_manifest_files(target_files)?;
 
     let mut hasher = Sha256::new();
     feed_common_header(
@@ -1322,23 +1355,29 @@ fn hash_python_inputs_with_workspace_and_data_cap(
     }
     feed_perturbations(&mut hasher, perturbations);
     feed_executor_descriptors_file(&mut hasher, perturbations)?;
-    for (rel, digest) in hashed_files {
-        hasher.update(b"file\0");
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(digest);
+    for (tag, entries) in [
+        (&b"file\0"[..], hashed_files),
+        (&b"wsfile\0"[..], hashed_extra_files),
+        (&b"targetfile\0"[..], hashed_target_files),
+    ] {
+        for (rel, digest, exec_bits) in entries {
+            hasher.update(tag);
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(digest);
+            hasher.update(exec_bits.to_le_bytes());
+        }
     }
-    for (rel, digest) in hashed_extra_files {
-        hasher.update(b"wsfile\0");
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(digest);
-    }
-    for (rel, digest) in hashed_target_files {
-        hasher.update(b"targetfile\0");
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(digest);
+    for (tag, dir_entries) in [
+        (&b"dir\0"[..], dirs),
+        (&b"wsdir\0"[..], extra_dirs),
+        (&b"targetdir\0"[..], target_dirs),
+    ] {
+        for rel in dir_entries {
+            hasher.update(tag);
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+        }
     }
     for (rel, target_info) in symlink_entries {
         hasher.update(b"symlink\0");
@@ -1807,11 +1846,44 @@ enum ManifestClasspathTarget {
     UncacheableRemoteOrInvalid,
 }
 
-fn resolve_manifest_classpath_entry(jar_path: &Path, raw_token: &str) -> ManifestClasspathTarget {
-    let jar_parent = jar_path
+fn manifest_jar_parent_dir(jar_path: &Path) -> &Path {
+    jar_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn resolve_manifest_classpath_targets(
+    jar_path: &Path,
+    canon_jar_path: &Path,
+    raw_token: &str,
+) -> Vec<ManifestClasspathTarget> {
+    let canon_target = resolve_manifest_classpath_entry(canon_jar_path, raw_token);
+    let raw_parent = manifest_jar_parent_dir(jar_path);
+    let canon_parent = manifest_jar_parent_dir(canon_jar_path);
+    let resolved_raw_parent = fs::canonicalize(raw_parent)
+        .unwrap_or_else(|_| lexical_normalize_path(raw_parent.to_path_buf()));
+    let resolved_canon_parent = fs::canonicalize(canon_parent)
+        .unwrap_or_else(|_| lexical_normalize_path(canon_parent.to_path_buf()));
+    if resolved_raw_parent == resolved_canon_parent {
+        return vec![canon_target];
+    }
+
+    let link_target = resolve_manifest_classpath_entry(jar_path, raw_token);
+    match (&canon_target, &link_target) {
+        (ManifestClasspathTarget::Local(a), ManifestClasspathTarget::Local(b)) if a == b => {
+            vec![canon_target]
+        }
+        (
+            ManifestClasspathTarget::UncacheableRemoteOrInvalid,
+            ManifestClasspathTarget::UncacheableRemoteOrInvalid,
+        ) => vec![canon_target],
+        _ => vec![canon_target, link_target],
+    }
+}
+
+fn resolve_manifest_classpath_entry(jar_path: &Path, raw_token: &str) -> ManifestClasspathTarget {
+    let jar_parent = manifest_jar_parent_dir(jar_path);
 
     if raw_token
         .get(..5)
@@ -2725,7 +2797,7 @@ fn expand_jar_manifest_classpath_into_audit(
         }
         visited_cp_jars.insert(jar_key.clone());
         if need_boot {
-            visited_boot_jars.insert(jar_key);
+            visited_boot_jars.insert(jar_key.clone());
         }
         if visited_cp_jars.len() > 4096 {
             audit.uncacheable = true;
@@ -2742,38 +2814,40 @@ fn expand_jar_manifest_classpath_into_audit(
         let cp_tokens =
             parse_manifest_classpath_entries(&manifest_bytes, need_cp, need_boot);
         for token in cp_tokens {
-            let seq = manifest_dep_seq;
-            manifest_dep_seq += 1;
-            match resolve_manifest_classpath_entry(&jar_path, &token) {
-                ManifestClasspathTarget::UncacheableRemoteOrInvalid => {
-                    audit.uncacheable = true;
-                    audit.records.push((
-                        format!("{label_prefix}:{seq}:invalid"),
-                        token,
-                        JvmExternalFileHashState::Unreadable,
-                    ));
-                }
-                ManifestClasspathTarget::Local(dep_path) => {
-                    let target_key =
-                        fs::canonicalize(&dep_path).unwrap_or_else(|_| dep_path.clone());
-                    if !seen_manifest_targets.insert(target_key) {
-                        continue;
+            for target in resolve_manifest_classpath_targets(&jar_path, &jar_key, &token) {
+                let seq = manifest_dep_seq;
+                manifest_dep_seq += 1;
+                match target {
+                    ManifestClasspathTarget::UncacheableRemoteOrInvalid => {
+                        audit.uncacheable = true;
+                        audit.records.push((
+                            format!("{label_prefix}:{seq}:invalid"),
+                            token.clone(),
+                            JvmExternalFileHashState::Unreadable,
+                        ));
                     }
-                    let before = audit.records.len();
-                    inspect_file_or_dir_into_audit(
-                        &dep_path,
-                        &format!("{label_prefix}:{seq}"),
-                        false,
-                        audit,
-                    );
-                    let is_existing_file = audit.records[before..]
-                        .iter()
-                        .any(|(tag, _, state)| {
-                            tag.ends_with(":file")
-                                && !matches!(state, JvmExternalFileHashState::Missing)
-                        });
-                    if is_existing_file {
-                        jar_queue.push_back((dep_path, false));
+                    ManifestClasspathTarget::Local(dep_path) => {
+                        let target_key =
+                            fs::canonicalize(&dep_path).unwrap_or_else(|_| dep_path.clone());
+                        if !seen_manifest_targets.insert(target_key) {
+                            continue;
+                        }
+                        let before = audit.records.len();
+                        inspect_file_or_dir_into_audit(
+                            &dep_path,
+                            &format!("{label_prefix}:{seq}"),
+                            false,
+                            audit,
+                        );
+                        let is_existing_file = audit.records[before..]
+                            .iter()
+                            .any(|(tag, _, state)| {
+                                tag.ends_with(":file")
+                                    && !matches!(state, JvmExternalFileHashState::Missing)
+                            });
+                        if is_existing_file {
+                            jar_queue.push_back((dep_path, false));
+                        }
                     }
                 }
             }
@@ -3255,6 +3329,8 @@ struct VenvFileStatKey {
     ctime_nsec: i64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(unix)]
+    exec_bits: u32,
 }
 
 const VENV_RACY_WINDOW: Duration = Duration::from_secs(3);
@@ -3268,7 +3344,7 @@ fn racy_clean_venv_stat_key(meta: &fs::Metadata, now: SystemTime) -> Option<Venv
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let ctime_sec = meta.ctime();
         let ctime_nsec = meta.ctime_nsec();
         if ctime_sec < 0 || ctime_nsec < 0 {
@@ -3286,6 +3362,7 @@ fn racy_clean_venv_stat_key(meta: &fs::Metadata, now: SystemTime) -> Option<Venv
             ctime_sec,
             ctime_nsec,
             ino: meta.ino(),
+            exec_bits: meta.permissions().mode() & 0o111,
         })
     }
     #[cfg(not(unix))]
@@ -3295,24 +3372,29 @@ fn racy_clean_venv_stat_key(meta: &fs::Metadata, now: SystemTime) -> Option<Venv
     }
 }
 
-fn hash_file_sha256_racy_clean(path: &Path) -> Result<[u8; 32]> {
+fn hash_venv_file_racy_clean(path: &Path) -> Result<([u8; 32], u32)> {
     static VENV_FILE_HASH_CACHE: OnceLock<Mutex<HashMap<PathBuf, (VenvFileStatKey, [u8; 32])>>> =
         OnceLock::new();
 
-    let cache_key = fs::metadata(path)
-        .ok()
-        .and_then(|meta| racy_clean_venv_stat_key(&meta, SystemTime::now()));
+    let meta_opt = fs::metadata(path).ok();
+    let cache_key = meta_opt
+        .as_ref()
+        .and_then(|meta| racy_clean_venv_stat_key(meta, SystemTime::now()));
     if let Some(ref key) = cache_key {
         let cache = VENV_FILE_HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_key, digest)) = guard.get(path) {
             if cached_key == key {
-                return Ok(*digest);
+                #[cfg(unix)]
+                let exec_bits = key.exec_bits;
+                #[cfg(not(unix))]
+                let exec_bits = 0u32;
+                return Ok((*digest, exec_bits));
             }
         }
     }
 
-    let digest = hash_file_sha256(path)?;
+    let (digest, exec_bits) = hash_file_sha256_and_exec_bits(path)?;
 
     if let Some(key) = cache_key {
         let cache = VENV_FILE_HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -3322,7 +3404,7 @@ fn hash_file_sha256_racy_clean(path: &Path) -> Result<[u8; 32]> {
         }
         guard.insert(path.to_path_buf(), (key, digest));
     }
-    Ok(digest)
+    Ok((digest, exec_bits))
 }
 
 fn decode_file_url_path(url: &str) -> Option<PathBuf> {
@@ -3397,6 +3479,7 @@ fn is_editable_core_file(path: &Path) -> bool {
 #[derive(Default)]
 struct VenvWalkOutput {
     files: Vec<(String, PathBuf)>,
+    dirs: Vec<String>,
     symlink_entries: Vec<(String, String)>,
     pth_files: Vec<PathBuf>,
     egg_link_files: Vec<PathBuf>,
@@ -3563,6 +3646,7 @@ fn collect_venv_tree_recursive(
             if skip_dir(&name, &path) {
                 continue;
             }
+            out.dirs.push(labelled_rel);
             let pushed = match fs::canonicalize(&path) {
                 Ok(canon) => {
                     ancestors.push(canon);
@@ -3754,6 +3838,7 @@ fn resolve_static_editable_finder_targets(sp_root: &Path, trimmed_line: &str) ->
         return None;
     }
     let finder_src = fs::read_to_string(&finder_path).ok()?;
+    let finder_src = finder_src.strip_prefix('\u{FEFF}').unwrap_or(&finder_src);
     if finder_src.contains("sys.path.")
         || finder_src.contains("addsitedir")
         || finder_src.contains("exec(")
@@ -3998,6 +4083,7 @@ fn hash_python_site_packages_digest_with_data_cap(
             out.uncacheable = true;
             continue;
         };
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
         let is_egg_link = pth_path.extension().and_then(|e| e.to_str()) == Some("egg-link");
         for line in text.lines() {
             let trimmed = line.trim();
@@ -4173,13 +4259,17 @@ fn hash_python_site_packages_digest_with_data_cap(
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files.dedup_by(|a, b| a.0 == b.0);
 
+    let mut dirs = out.dirs;
+    dirs.sort();
+    dirs.dedup();
+
     let mut symlink_entries = out.symlink_entries;
     symlink_entries.sort();
     symlink_entries.dedup();
 
-    let hashed_files: Vec<(String, Option<[u8; 32]>)> = files
+    let hashed_files: Vec<(String, Option<([u8; 32], u32)>)> = files
         .into_par_iter()
-        .map(|(label, path)| match hash_file_sha256_racy_clean(&path) {
+        .map(|(label, path)| match hash_venv_file_racy_clean(&path) {
             Ok(d) => (label, Some(d)),
             Err(_) => (label, None),
         })
@@ -4202,13 +4292,19 @@ fn hash_python_site_packages_digest_with_data_cap(
         hasher.update(b"f\0");
         hasher.update(label.as_bytes());
         hasher.update(b"\0");
-        if let Some(d) = digest_opt {
+        if let Some((d, exec_bits)) = digest_opt {
             hasher.update(b"1:");
             hasher.update(d);
+            hasher.update(exec_bits.to_le_bytes());
         } else {
             uncacheable = true;
             hasher.update(b"0:unreadable");
         }
+        hasher.update(b"\0");
+    }
+    for dir_rel in dirs {
+        hasher.update(b"d\0");
+        hasher.update(dir_rel.as_bytes());
         hasher.update(b"\0");
     }
     for (label, info) in symlink_entries {
@@ -7837,5 +7933,513 @@ mod tests {
             fs::remove_file(&real_flags).unwrap();
             assert!(is_uncacheable_inputs_hash(&hash_now(&link_args)));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn z_rust_01_hash_jvm_inputs_resolves_symlinked_jar_manifest_against_canonical_parent() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        let classes = work_dir.join("classes");
+        let real_dir = dir.path().join("store/real_libs");
+        let real_res = real_dir.join("res");
+        let link_dir = work_dir.join("links");
+        let real_agent_dir = dir.path().join("store/real_agents");
+        let link_agent_dir = work_dir.join("agent_links");
+        let nested_real_dir = dir.path().join("store/nested_real");
+        let nested_link_dir = work_dir.join("nested_links");
+
+        for d in [
+            &classes,
+            &real_res,
+            &link_dir,
+            &real_agent_dir,
+            &link_agent_dir,
+            &nested_real_dir,
+            &nested_link_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(classes.join("Main.class"), b"main").unwrap();
+
+        let primary_agent = dir.path().join("rewind-agent.jar");
+        fs::write(&primary_agent, b"PK\x03\x04agent").unwrap();
+
+        // Real classpath JAR referenced via symlink in `link_dir/app.jar`, with cycle back to symlink.
+        let real_app = real_dir.join("real-app.jar");
+        let link_app = link_dir.join("app.jar");
+        let real_dep = real_dir.join("dep.jar");
+        let real_trans = real_dir.join("trans.jar");
+        let real_cfg = real_res.join("cfg.properties");
+        fs::write(&real_cfg, b"mode=v1\n").unwrap();
+        fs::write(
+            &real_trans,
+            build_test_jar(&[
+                (
+                    "META-INF/MANIFEST.MF",
+                    format!("Manifest-Version: 1.0\r\nClass-Path: {}\r\n", link_app.display())
+                        .as_bytes(),
+                    false,
+                ),
+                ("Trans.class", b"trans-v1", false),
+            ]),
+        )
+        .unwrap();
+        fs::write(
+            &real_dep,
+            build_test_jar(&[
+                (
+                    "META-INF/MANIFEST.MF",
+                    b"Manifest-Version: 1.0\r\nClass-Path: trans.jar\r\n",
+                    false,
+                ),
+                ("Dep.class", b"dep-v1", false),
+            ]),
+        )
+        .unwrap();
+
+        // Also test nested symlinked Class-Path JAR: top.jar -> nested_links/mid.jar -> nested_real/mid.jar.
+        let real_mid = nested_real_dir.join("mid.jar");
+        let link_mid = nested_link_dir.join("mid.jar");
+        let real_leaf = nested_real_dir.join("leaf.jar");
+        let link_leaf = nested_link_dir.join("leaf.jar");
+        fs::write(&real_leaf, build_test_jar(&[("RL.class", b"rl-v1", false)])).unwrap();
+        fs::write(&link_leaf, build_test_jar(&[("LL.class", b"ll-v1", false)])).unwrap();
+        fs::write(
+            &real_mid,
+            build_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: leaf.jar\r\n",
+                false,
+            )]),
+        )
+        .unwrap();
+        symlink(&real_mid, &link_mid).unwrap();
+
+        let top_jar = work_dir.join("top.jar");
+        fs::write(
+            &top_jar,
+            build_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: nested_links/mid.jar\r\n",
+                false,
+            )]),
+        )
+        .unwrap();
+
+        fs::write(
+            &real_app,
+            build_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: dep.jar res/\r\n",
+                true,
+            )]),
+        )
+        .unwrap();
+        symlink(&real_app, &link_app).unwrap();
+
+        // Symlinked -javaagent JAR with Boot-Class-Path and Class-Path relative to physical agent JAR.
+        let real_agent = real_agent_dir.join("real-agent.jar");
+        let link_agent = link_agent_dir.join("agent.jar");
+        let real_boot_dep = real_agent_dir.join("boot-dep.jar");
+        let real_agent_cp = real_agent_dir.join("agent-cp.jar");
+        fs::write(&real_boot_dep, build_test_jar(&[("BD.class", b"bd-v1", false)])).unwrap();
+        fs::write(&real_agent_cp, build_test_jar(&[("AC.class", b"ac-v1", false)])).unwrap();
+        fs::write(
+            &real_agent,
+            build_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nBoot-Class-Path: boot-dep.jar\r\nClass-Path: agent-cp.jar\r\n",
+                false,
+            )]),
+        )
+        .unwrap();
+        symlink(&real_agent, &link_agent).unwrap();
+
+        let cp = vec![classes.clone(), link_app.clone(), top_jar.clone()];
+        let jvm_args = vec!["-javaagent:agent_links/agent.jar=opt=1".to_string()];
+
+        let hash_now = || {
+            hash_jvm_inputs_with_config_in(
+                &primary_agent,
+                &cp,
+                "21.0.5",
+                "MainTest#t",
+                1000,
+                30_000,
+                &jvm_args,
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+                Some(&work_dir),
+            )
+            .unwrap()
+        };
+
+        let h1 = hash_now();
+        assert!(!is_uncacheable_inputs_hash(&h1));
+
+        // Direct Class-Path JAR resolved against physical JAR parent invalidates.
+        fs::write(
+            &real_dep,
+            build_test_jar(&[
+                (
+                    "META-INF/MANIFEST.MF",
+                    b"Manifest-Version: 1.0\r\nClass-Path: trans.jar\r\n",
+                    false,
+                ),
+                ("Dep.class", b"dep-v2", false),
+            ]),
+        )
+        .unwrap();
+        let h2 = hash_now();
+        assert_ne!(h1, h2);
+
+        // Transitive Class-Path JAR off symlinked JAR invalidates.
+        fs::write(
+            &real_trans,
+            build_test_jar(&[
+                (
+                    "META-INF/MANIFEST.MF",
+                    format!("Manifest-Version: 1.0\r\nClass-Path: {}\r\n", link_app.display())
+                        .as_bytes(),
+                    false,
+                ),
+                ("Trans.class", b"trans-v2", false),
+            ]),
+        )
+        .unwrap();
+        let h3 = hash_now();
+        assert_ne!(h2, h3);
+
+        // Directory Class-Path entry resolved against physical JAR parent invalidates.
+        fs::write(&real_cfg, b"mode=v2\n").unwrap();
+        let h4 = hash_now();
+        assert_ne!(h3, h4);
+
+        // Symlinked -javaagent Boot-Class-Path and Class-Path resolved against physical JAR parent invalidate.
+        fs::write(&real_boot_dep, build_test_jar(&[("BD.class", b"bd-v2", false)])).unwrap();
+        let h5 = hash_now();
+        assert_ne!(h4, h5);
+
+        fs::write(&real_agent_cp, build_test_jar(&[("AC.class", b"ac-v2", false)])).unwrap();
+        let h6 = hash_now();
+        assert_ne!(h5, h6);
+
+        // Nested symlinked Class-Path JAR invalidates on both physical and symlink parent targets.
+        fs::write(&real_leaf, build_test_jar(&[("RL.class", b"rl-v2", false)])).unwrap();
+        let h7 = hash_now();
+        assert_ne!(h6, h7);
+
+        fs::write(&link_leaf, build_test_jar(&[("LL.class", b"ll-v2", false)])).unwrap();
+        let h8 = hash_now();
+        assert_ne!(h7, h8);
+    }
+
+    #[test]
+    fn z_rust_02_hash_python_site_packages_digest_handles_utf8_bom_in_pth_files() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let venv = proj.join(".venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let ext_abs = dir.path().join("ext_bom_abs");
+        let ext_comment = dir.path().join("ext_bom_comment");
+        let ext_finder = dir.path().join("ext_bom_finder/bompkg");
+        let rel_pkg = sp.join("rel_bom_pkg");
+        for d in [&proj, &ext_abs, &ext_comment, &ext_finder, &rel_pkg] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(ext_abs.join("mod_abs.py"), "ABS = 1\n").unwrap();
+        fs::write(ext_comment.join("mod_cmt.py"), "CMT = 1\n").unwrap();
+        fs::write(ext_finder.join("__init__.py"), "FINDER = 1\n").unwrap();
+        fs::write(rel_pkg.join("mod_rel.py"), "REL = 1\n").unwrap();
+
+        // 1. UTF-8 BOM before an absolute path in `.pth`.
+        fs::write(
+            sp.join("bom_abs.pth"),
+            format!("\u{FEFF}{}\n", ext_abs.display()),
+        )
+        .unwrap();
+        // 2. UTF-8 BOM before a relative path in `.pth`.
+        fs::write(sp.join("bom_rel.pth"), "\u{FEFF}rel_bom_pkg\n").unwrap();
+        // 3. UTF-8 BOM before a `#` comment followed by an absolute path.
+        fs::write(
+            sp.join("bom_comment.pth"),
+            format!("\u{FEFF}# comment on BOM line\n{}\n", ext_comment.display()),
+        )
+        .unwrap();
+        // 4. UTF-8 BOM before a static setuptools editable finder `import ` line.
+        fs::write(
+            sp.join("__editable__.bompkg-1.0.pth"),
+            "\u{FEFF}import __editable___bompkg_1_0_finder; __editable___bompkg_1_0_finder.install()\n",
+        )
+        .unwrap();
+        fs::write(
+            sp.join("__editable___bompkg_1_0_finder.py"),
+            format!(
+                "\u{FEFF}import sys\nMAPPING = {{\"bompkg\": \"{}\"}}\nNAMESPACES = {{}}\ndef install():\n    sys.meta_path.append(None)\n",
+                ext_finder.join("__init__.py").display()
+            ),
+        )
+        .unwrap();
+
+        let digest_now = || hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        let d1 = digest_now();
+        assert!(!d1.uncacheable);
+
+        fs::write(ext_abs.join("mod_abs.py"), "ABS = 2\n").unwrap();
+        let d2 = digest_now();
+        assert_ne!(d1, d2, "BOM-prefixed absolute .pth path must be tracked");
+
+        fs::write(rel_pkg.join("mod_rel.py"), "REL = 2\n").unwrap();
+        let d3 = digest_now();
+        assert_ne!(d2, d3, "BOM-prefixed relative .pth path must be tracked");
+
+        fs::write(ext_comment.join("mod_cmt.py"), "CMT = 2\n").unwrap();
+        let d4 = digest_now();
+        assert_ne!(d3, d4, "BOM-prefixed comment line must not swallow following path");
+
+        fs::write(ext_finder.join("__init__.py"), "FINDER = 2\n").unwrap();
+        let d5 = digest_now();
+        assert_ne!(d4, d5, "BOM-prefixed static editable finder must resolve");
+
+        // 5. UTF-8 BOM before an arbitrary executable `import ` line must mark uncacheable.
+        fs::write(
+            sp.join("bom_exec.pth"),
+            "\u{FEFF}import sys; sys.path.insert(0, '/tmp/bom_injected')\n",
+        )
+        .unwrap();
+        assert!(
+            digest_now().uncacheable,
+            "BOM-prefixed arbitrary `import ` .pth line must mark uncacheable"
+        );
+    }
+
+    #[test]
+    fn z_rust_03_hash_python_inputs_tracks_empty_namespace_package_directories() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let ws = dir.path().join("ws");
+        let ext_target = dir.path().join("ext_target");
+        let venv = proj.join(".venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let ed_root = dir.path().join("editable_ns");
+        for d in [
+            proj.join("tests"),
+            ws.clone(),
+            ext_target.clone(),
+            sp.clone(),
+            ed_root.clone(),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(proj.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        fs::write(proj.join("tests/test_ns.py"), "def test_ns(): pass\n").unwrap();
+        fs::write(proj.join("Cargo.toml"), "[package]\nname = \"c\"\n").unwrap();
+        fs::write(ext_target.join("test_ext.py"), "def test_e(): pass\n").unwrap();
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(sp.join("ed.pth"), format!("{}\n", ed_root.display())).unwrap();
+
+        let hash_now = || {
+            hash_python_inputs_with_workspace(
+                &proj,
+                std::slice::from_ref(&ws),
+                "3.12.0",
+                ext_target.to_str().unwrap(),
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+            )
+            .unwrap()
+        };
+
+        let h0 = hash_now();
+        assert!(!is_uncacheable_inputs_hash(&h0));
+
+        // Empty dirs inside excluded dirs (.venv, __pycache__, .git, Cargo target) stay ignored.
+        fs::create_dir_all(proj.join(".venv/empty_ignored")).unwrap();
+        fs::create_dir_all(proj.join("tests/__pycache__/empty_ignored")).unwrap();
+        fs::create_dir_all(proj.join(".git/empty_ignored")).unwrap();
+        fs::create_dir_all(proj.join("target/empty_ignored")).unwrap();
+        assert_eq!(h0, hash_now());
+
+        // Creating and removing an empty namespace package directory in project_root invalidates.
+        let proj_ns = proj.join("empty_ns");
+        let proj_sub_ns = proj_ns.join("sub_ns");
+        fs::create_dir(&proj_ns).unwrap();
+        let h1 = hash_now();
+        assert_ne!(h0, h1);
+
+        fs::create_dir(&proj_sub_ns).unwrap();
+        let h2 = hash_now();
+        assert_ne!(h1, h2);
+
+        fs::remove_dir(&proj_sub_ns).unwrap();
+        fs::remove_dir(&proj_ns).unwrap();
+        assert_eq!(h0, hash_now());
+
+        // Creating and removing an empty namespace package directory in extra_roots invalidates.
+        let ws_ns = ws.join("ws_empty_ns");
+        fs::create_dir(&ws_ns).unwrap();
+        let h_ws = hash_now();
+        assert_ne!(h0, h_ws);
+        fs::remove_dir(&ws_ns).unwrap();
+        assert_eq!(h0, hash_now());
+
+        // Creating and removing an empty namespace package directory in external target dir invalidates.
+        let target_ns = ext_target.join("target_empty_ns");
+        fs::create_dir(&target_ns).unwrap();
+        let h_target = hash_now();
+        assert_ne!(h0, h_target);
+        fs::remove_dir(&target_ns).unwrap();
+        assert_eq!(h0, hash_now());
+
+        // Empty namespace package directories in site-packages & editable targets invalidate venv digest,
+        // while empty __pycache__ remains ignored.
+        let d0 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        fs::create_dir_all(sp.join("__pycache__")).unwrap();
+        assert_eq!(
+            d0,
+            hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[])
+        );
+
+        let sp_ns = sp.join("sp_empty_ns");
+        fs::create_dir(&sp_ns).unwrap();
+        let d1 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        assert_ne!(d0, d1);
+        fs::remove_dir(&sp_ns).unwrap();
+
+        let ed_ns = ed_root.join("ed_empty_ns");
+        fs::create_dir(&ed_ns).unwrap();
+        let d2 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        assert_ne!(d0, d2);
+        fs::remove_dir(&ed_ns).unwrap();
+        assert_eq!(
+            d0,
+            hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn z_rust_04_hash_python_inputs_tracks_executable_mode_bits_on_unix() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let ws = dir.path().join("ws");
+        let ext = dir.path().join("ext");
+        let venv = proj.join(".venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let ed_root = dir.path().join("ed_exec");
+        for d in [
+            proj.join("tests"),
+            proj.join("bin"),
+            ws.clone(),
+            ext.clone(),
+            sp.clone(),
+            ed_root.clone(),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(proj.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        fs::write(proj.join("tests/test_exec.py"), "def test_x(): pass\n").unwrap();
+
+        let proj_script = proj.join("bin/tool.sh");
+        let ws_script = ws.join("ws_tool.sh");
+        let ext_script = ext.join("target_script");
+        let real_linked_script = dir.path().join("real_linked.sh");
+        let proj_linked_script = proj.join("bin/linked.sh");
+        let sp_script = sp.join("sp_helper.sh");
+        let ed_script = ed_root.join("ed_helper.sh");
+
+        for p in [
+            &proj_script,
+            &ws_script,
+            &ext_script,
+            &real_linked_script,
+            &sp_script,
+            &ed_script,
+        ] {
+            fs::write(p, "#!/bin/sh\necho ok\n").unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        symlink(&real_linked_script, &proj_linked_script).unwrap();
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(sp.join("ed.pth"), format!("{}\n", ed_root.display())).unwrap();
+
+        let hash_now = || {
+            hash_python_inputs_with_workspace(
+                &proj,
+                std::slice::from_ref(&ws),
+                "3.12.0",
+                ext_script.to_str().unwrap(),
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+            )
+            .unwrap()
+        };
+
+        let h0 = hash_now();
+        assert!(!is_uncacheable_inputs_hash(&h0));
+
+        // Project file 0644 -> 0755 -> 0644.
+        fs::set_permissions(&proj_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let h1 = hash_now();
+        assert_ne!(h0, h1);
+        fs::set_permissions(&proj_script, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(h0, hash_now());
+
+        // Non-executable permission bit differences (0644 vs 0640) do not perturb exec bits.
+        fs::set_permissions(&proj_script, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(h0, hash_now());
+        fs::set_permissions(&proj_script, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Workspace extra root file 0644 -> 0755.
+        fs::set_permissions(&ws_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let h2 = hash_now();
+        assert_ne!(h0, h2);
+        fs::set_permissions(&ws_script, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // External target script 0644 -> 0755.
+        fs::set_permissions(&ext_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let h3 = hash_now();
+        assert_ne!(h0, h3);
+        fs::set_permissions(&ext_script, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Symlinked file target 0644 -> 0755.
+        fs::set_permissions(&real_linked_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let h4 = hash_now();
+        assert_ne!(h0, h4);
+        fs::set_permissions(&real_linked_script, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(h0, hash_now());
+
+        // Site-packages & editable files 0644 -> 0755 -> 0644.
+        let d0 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        fs::set_permissions(&sp_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let d1 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        assert_ne!(d0, d1);
+        fs::set_permissions(&sp_script, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            d0,
+            hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[])
+        );
+
+        fs::set_permissions(&ed_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let d2 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
+        assert_ne!(d0, d2);
     }
 }

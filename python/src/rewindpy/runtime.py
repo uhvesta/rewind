@@ -26,9 +26,12 @@ from .patch import (
     apply_session_timezone,
     install_patches,
     reset_tempfile_name_sequence,
+    reset_uuid_state,
     restore_session_timezone,
     restore_tempfile_state,
+    restore_uuid_state,
     snapshot_tempfile_state,
+    snapshot_uuid_state,
 )
 from .protocol import (
     STARTUP_PYTHONHASHSEED,
@@ -554,6 +557,7 @@ class RewindSession:
         self.python_hash_seed: str | None = STARTUP_PYTHONHASHSEED
         self._tz_state: tuple[bool, str | None] | None = None
         self._tempfile_state: tuple[Any, Any] | None = None
+        self._uuid_state: tuple[bool, Any] | None = None
         self._tz_chaos_ctrl: Any = None
         self._locale_chaos_ctrl: Any = None
         self.effective_timezone: str = self.timezone
@@ -701,17 +705,23 @@ class RewindSession:
                 self._restore_session_runtime_state()
 
     def _restore_session_runtime_state(self) -> None:
-        """Restore session-level timezone and tempfile RNG/dir state."""
+        """Restore session-level timezone, tempfile, and uuid state."""
         try:
             if self._tz_state is not None:
                 had_tz, prev_tz = self._tz_state
                 self._tz_state = None
                 restore_session_timezone(had_tz, prev_tz)
         finally:
-            if self._tempfile_state is not None:
-                tf_state = self._tempfile_state
-                self._tempfile_state = None
-                restore_tempfile_state(tf_state)
+            try:
+                if self._tempfile_state is not None:
+                    tf_state = self._tempfile_state
+                    self._tempfile_state = None
+                    restore_tempfile_state(tf_state)
+            finally:
+                if self._uuid_state is not None:
+                    u_state = self._uuid_state
+                    self._uuid_state = None
+                    restore_uuid_state(u_state)
 
     def __enter__(self) -> RewindSession:
         global _ENTERING_SESSION
@@ -738,6 +748,7 @@ class RewindSession:
                 validated_net_frames,
             ) = self._resolve_initial_inputs()
             prev_tempfile_state = snapshot_tempfile_state()
+            prev_uuid_state = snapshot_uuid_state()
             install_patches(
                 virtual_cpus=self.virtual_cpus,
                 timezone=self.timezone,
@@ -745,7 +756,9 @@ class RewindSession:
                 granularity=self.granularity,
             )
             self._tempfile_state = prev_tempfile_state
+            self._uuid_state = prev_uuid_state
             reset_tempfile_name_sequence()
+            reset_uuid_state()
             self._tz_state = apply_session_timezone(self.timezone)
             if sota_needed:
                 from . import detectors_sota as _sota

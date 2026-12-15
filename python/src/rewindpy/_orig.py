@@ -202,6 +202,7 @@ orig_clock_gettime_ns = getattr(_time, "clock_gettime_ns", None)
 orig_localtime = _time.localtime
 orig_gmtime = _time.gmtime
 orig_ctime = _time.ctime
+orig_asctime = _time.asctime
 orig_strftime = _time.strftime
 
 # Original queue classes
@@ -271,6 +272,7 @@ for _name in (
         orig_random_funcs[_name] = getattr(_random, _name)
 
 # Original uuid / secrets / entropy
+orig_uuid1 = _uuid.uuid1
 orig_uuid4 = _uuid.uuid4
 orig_os_urandom = _os.urandom
 orig_secrets_token_bytes = _secrets.token_bytes
@@ -311,6 +313,14 @@ orig_asyncio_as_completed = _asyncio.as_completed
 orig_asyncio_tasks_as_completed = _asyncio_tasks.as_completed
 orig_asyncio_all_tasks = _asyncio.all_tasks
 orig_asyncio_tasks_all_tasks = _asyncio_tasks.all_tasks
+orig_asyncio_gather = _asyncio.gather
+orig_asyncio_tasks_gather = _asyncio_tasks.gather
+orig_asyncio_GatheringFuture = getattr(_asyncio_tasks, "_GatheringFuture", None)
+orig_asyncio_GatheringFuture_init = (
+    getattr(orig_asyncio_GatheringFuture, "__init__", None)
+    if orig_asyncio_GatheringFuture is not None
+    else None
+)
 orig_asyncio_Lock_acquire = _asyncio_locks.Lock.acquire
 orig_asyncio_Lock_release = _asyncio_locks.Lock.release
 orig_asyncio_Lock_wake_up_first = _asyncio_locks.Lock._wake_up_first

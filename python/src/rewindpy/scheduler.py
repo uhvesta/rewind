@@ -22,6 +22,7 @@ import sysconfig
 import tempfile
 import threading
 import traceback
+import types
 import warnings
 import weakref
 from collections import deque
@@ -4612,7 +4613,9 @@ class RewindScheduler:
         tail_digest = hashlib.sha256("\x00".join(sigs[4:]).encode("utf-8", errors="surrogatepass")).hexdigest()[:12]
         return f"{','.join(sigs[:4])},...+{len(sigs) - 4}:{tail_digest}"
 
-    def _describe_asyncio_arg_locked(self, arg: Any, *, _depth: int = 0) -> str:
+    def _describe_asyncio_arg_locked(
+        self, arg: Any, *, _depth: int = 0, _seen: dict[int, int] | None = None
+    ) -> str:
         if arg is None or isinstance(arg, (bool, int, float)):
             return repr(arg)
         if isinstance(arg, str):
@@ -4632,12 +4635,158 @@ class RewindScheduler:
         if isinstance(arg, functools.partial):
             if _depth >= 4:
                 return "partial(...)"
-            return self._describe_asyncio_callback_locked(None, arg, (), _depth=_depth + 1)
+            rid = id(arg)
+            seen = _seen if _seen is not None else {}
+            if rid in seen:
+                return f"<cycle:partial@{seen[rid]}>"
+            seen[rid] = _depth
+            try:
+                return self._describe_asyncio_callback_locked(
+                    None, arg, (), _depth=_depth + 1, _seen=seen
+                )
+            finally:
+                seen.pop(rid, None)
         if isinstance(arg, tuple):
             if _depth >= 4:
                 return "tuple(...)"
-            elem_sigs = [self._describe_asyncio_arg_locked(item, _depth=_depth + 1) for item in arg]
-            return f"({self._format_asyncio_arg_sigs(elem_sigs)})"
+            rid = id(arg)
+            seen = _seen if _seen is not None else {}
+            if rid in seen:
+                return f"<cycle:tuple@{seen[rid]}>"
+            seen[rid] = _depth
+            try:
+                n = len(arg)
+                if n <= 256:
+                    elem_sigs = [
+                        self._describe_asyncio_arg_locked(item, _depth=_depth + 1, _seen=seen)
+                        for item in arg
+                    ]
+                else:
+                    elem_sigs = (
+                        [
+                            self._describe_asyncio_arg_locked(item, _depth=_depth + 1, _seen=seen)
+                            for item in arg[:128]
+                        ]
+                        + [f"<...{n - 256}...>"]
+                        + [
+                            self._describe_asyncio_arg_locked(item, _depth=_depth + 1, _seen=seen)
+                            for item in arg[-128:]
+                        ]
+                    )
+                return f"({self._format_asyncio_arg_sigs(elem_sigs)})"
+            finally:
+                seen.pop(rid, None)
+        if isinstance(arg, list):
+            type_name = type(arg).__qualname__
+            if _depth >= 4:
+                return f"{type_name}(...)"
+            rid = id(arg)
+            seen = _seen if _seen is not None else {}
+            if rid in seen:
+                return f"<cycle:{type_name}@{seen[rid]}>"
+            seen[rid] = _depth
+            try:
+                n = len(arg)
+                if n <= 256:
+                    elem_sigs = [
+                        self._describe_asyncio_arg_locked(item, _depth=_depth + 1, _seen=seen)
+                        for item in arg
+                    ]
+                else:
+                    elem_sigs = (
+                        [
+                            self._describe_asyncio_arg_locked(item, _depth=_depth + 1, _seen=seen)
+                            for item in arg[:128]
+                        ]
+                        + [f"<...{n - 256}...>"]
+                        + [
+                            self._describe_asyncio_arg_locked(item, _depth=_depth + 1, _seen=seen)
+                            for item in arg[-128:]
+                        ]
+                    )
+                prefix = "" if type(arg) is list else type_name
+                return f"{prefix}[{self._format_asyncio_arg_sigs(elem_sigs)}]"
+            finally:
+                seen.pop(rid, None)
+        if isinstance(arg, (dict, types.MappingProxyType)):
+            type_name = type(arg).__qualname__
+            if _depth >= 4:
+                return f"{type_name}(...)"
+            rid = id(arg)
+            seen = _seen if _seen is not None else {}
+            if rid in seen:
+                return f"<cycle:{type_name}@{seen[rid]}>"
+            seen[rid] = _depth
+            try:
+                n = len(arg)
+                if n <= 512:
+                    kv_sigs = sorted(
+                        (
+                            self._describe_asyncio_arg_locked(k, _depth=_depth + 1, _seen=seen),
+                            self._describe_asyncio_arg_locked(v, _depth=_depth + 1, _seen=seen),
+                        )
+                        for k, v in arg.items()
+                    )
+                    entry_sigs = [f"{k_sig}:{v_sig}" for k_sig, v_sig in kv_sigs]
+                else:
+                    keyed = sorted(
+                        (
+                            (
+                                self._describe_asyncio_arg_locked(k, _depth=_depth + 1, _seen=seen),
+                                v,
+                            )
+                            for k, v in arg.items()
+                        ),
+                        key=lambda item: item[0],
+                    )
+                    head_entries = sorted(
+                        (
+                            k_sig,
+                            self._describe_asyncio_arg_locked(v, _depth=_depth + 1, _seen=seen),
+                        )
+                        for k_sig, v in keyed[:128]
+                    )
+                    tail_entries = sorted(
+                        (
+                            k_sig,
+                            self._describe_asyncio_arg_locked(v, _depth=_depth + 1, _seen=seen),
+                        )
+                        for k_sig, v in keyed[-128:]
+                    )
+                    entry_sigs = (
+                        [f"{k_sig}:{v_sig}" for k_sig, v_sig in head_entries]
+                        + [f"<...{n - 256}...>"]
+                        + [f"{k_sig}:{v_sig}" for k_sig, v_sig in tail_entries]
+                    )
+                prefix = "" if type(arg) is dict else type_name
+                return f"{prefix}{{{self._format_asyncio_arg_sigs(entry_sigs)}}}"
+            finally:
+                seen.pop(rid, None)
+        if isinstance(arg, (_orig.orig_builtins_set, _orig.orig_builtins_frozenset)):
+            type_name = type(arg).__qualname__
+            if _depth >= 4:
+                return f"{type_name}(...)"
+            rid = id(arg)
+            seen = _seen if _seen is not None else {}
+            if rid in seen:
+                return f"<cycle:{type_name}@{seen[rid]}>"
+            seen[rid] = _depth
+            try:
+                raw_iter = (
+                    _orig.orig_builtins_set.__iter__(arg)
+                    if isinstance(arg, _orig.orig_builtins_set)
+                    else _orig.orig_builtins_frozenset.__iter__(arg)
+                )
+                elem_sigs = sorted(
+                    self._describe_asyncio_arg_locked(item, _depth=_depth + 1, _seen=seen)
+                    for item in raw_iter
+                )
+                if len(elem_sigs) > 256:
+                    n = len(elem_sigs)
+                    elem_sigs = elem_sigs[:128] + [f"<...{n - 256}...>"] + elem_sigs[-128:]
+                return f"{type_name}({{{self._format_asyncio_arg_sigs(elem_sigs)}}})"
+            finally:
+                seen.pop(rid, None)
         if self._is_asyncio_task_obj(arg):
             return self._get_asyncio_task_label_locked(arg)
         if self._is_asyncio_future_obj(arg):
@@ -4645,7 +4794,9 @@ class RewindScheduler:
         if self._is_cf_future_obj(arg):
             return self._get_cf_future_label_locked(arg)
         if callable(arg) and getattr(arg, "__self__", None) is not None and _depth < 4:
-            return self._describe_asyncio_callback_locked(None, arg, (), _depth=_depth + 1)
+            return self._describe_asyncio_callback_locked(
+                None, arg, (), _depth=_depth + 1, _seen=_seen
+            )
         return type(arg).__qualname__
 
     def _describe_asyncio_receiver_locked(self, loop: Any, obj: Any) -> str:
@@ -4675,7 +4826,13 @@ class RewindScheduler:
         return type(obj).__qualname__
 
     def _describe_asyncio_callback_locked(
-        self, loop: Any, callback: Any, args: Sequence[Any] = (), *, _depth: int = 0
+        self,
+        loop: Any,
+        callback: Any,
+        args: Sequence[Any] = (),
+        *,
+        _depth: int = 0,
+        _seen: dict[int, int] | None = None,
     ) -> str:
         cb_self = getattr(callback, "__self__", None)
         if cb_self is not None:
@@ -4687,7 +4844,9 @@ class RewindScheduler:
         elif isinstance(callback, functools.partial):
             inner = getattr(callback, "func", None)
             if _depth < 4 and inner is not None:
-                inner_sig = self._describe_asyncio_callback_locked(loop, inner, (), _depth=_depth + 1)
+                inner_sig = self._describe_asyncio_callback_locked(
+                    loop, inner, (), _depth=_depth + 1, _seen=_seen
+                )
             else:
                 inner_sig = str(
                     getattr(inner, "__qualname__", None)
@@ -4697,11 +4856,13 @@ class RewindScheduler:
             p_args = getattr(callback, "args", ()) or ()
             p_kw = getattr(callback, "keywords", None) or {}
             bound_sigs = [
-                self._describe_asyncio_arg_locked(a, _depth=_depth + 1) for a in p_args
+                self._describe_asyncio_arg_locked(a, _depth=_depth + 1, _seen=_seen) for a in p_args
             ]
             for k in sorted(p_kw.keys(), key=lambda key: str(key)):
                 k_str = k if isinstance(k, str) else repr(k)
-                v_sig = self._describe_asyncio_arg_locked(p_kw[k], _depth=_depth + 1)
+                v_sig = self._describe_asyncio_arg_locked(
+                    p_kw[k], _depth=_depth + 1, _seen=_seen
+                )
                 bound_sigs.append(f"{k_str}={v_sig}")
             if bound_sigs:
                 base = f"partial({inner_sig},{self._format_asyncio_arg_sigs(bound_sigs)})"
@@ -4721,7 +4882,9 @@ class RewindScheduler:
                     cb_name = f"{cb_name}@L{code.co_firstlineno}{const_suffix}"
             base = str(cb_name) if cb_name else type(callback).__qualname__
         if args:
-            arg_sigs = [self._describe_asyncio_arg_locked(a, _depth=_depth + 1) for a in args]
+            arg_sigs = [
+                self._describe_asyncio_arg_locked(a, _depth=_depth + 1, _seen=_seen) for a in args
+            ]
             return f"{base}({self._format_asyncio_arg_sigs(arg_sigs)})"
         return base
 
