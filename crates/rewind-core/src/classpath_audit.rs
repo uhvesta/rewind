@@ -604,7 +604,7 @@ fn scan_entry(
 
         let is_multi_release = zip_entries
             .iter()
-            .find(|(info, _)| is_manifest_path(&info.name))
+            .rfind(|(info, _)| is_manifest_path(&info.name))
             .is_some_and(|(_, mf_bytes)| manifest_declares_multi_release(mf_bytes));
 
         let mut selected_classes: BTreeMap<String, (u16, String, Vec<u8>)> = BTreeMap::new();
@@ -624,7 +624,7 @@ fn scan_entry(
                     continue;
                 }
                 match selected_classes.get(&class_path) {
-                    Some((existing_ver, _, _)) if version <= *existing_ver => {}
+                    Some((existing_ver, _, _)) if version < *existing_ver => {}
                     _ => {
                         selected_classes.insert(class_path, (version, sha256, data));
                     }
@@ -2336,15 +2336,12 @@ fn is_gradle_subproject_build_file(name: &std::ffi::OsStr) -> bool {
     let Some(s) = name.to_str() else {
         return false;
     };
-    matches!(
-        s,
-        "build.gradle"
-            | "build.gradle.kts"
-            | "gradle.properties"
-            | "libs.versions.toml"
-            | "settings.gradle"
-            | "settings.gradle.kts"
-    ) || s.ends_with(".versions.toml")
+    s.strip_suffix(".gradle")
+        .is_some_and(|stem| !stem.is_empty())
+        || s.strip_suffix(".gradle.kts")
+            .is_some_and(|stem| !stem.is_empty())
+        || matches!(s, "gradle.properties" | "libs.versions.toml")
+        || s.ends_with(".versions.toml")
 }
 
 fn find_newer_file_in_tree(
@@ -5053,6 +5050,196 @@ mod tests {
             (&auth_build, "services/auth/build.gradle.kts"),
             (&auth_props, "services/auth/gradle.properties"),
             (&auth_toml, "services/auth/gradle/libs.versions.toml"),
+        ] {
+            set_mtime(changed_path, future);
+            let (_, stale) = resolve_project_classpath(&root);
+            assert_eq!(
+                stale.kind,
+                ClasspathSourceKind::HeuristicDiscovery,
+                "expected stale probe after touching {expected_name}, got notes: {:?}",
+                stale.notes
+            );
+            assert!(
+                stale.notes.iter().any(|n| {
+                    n.contains("ignored cached Gradle probe") && n.contains(expected_name)
+                }),
+                "expected staleness note mentioning {expected_name}, got {:?}",
+                stale.notes
+            );
+            set_mtime(changed_path, old);
+        }
+    }
+
+    #[test]
+    fn aa_stat_01_duplicate_jar_class_entries_retain_last_entry_matching_zipfile() {
+        let dir = tempdir().unwrap();
+
+        let foo_with_method = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "newMethod",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let foo_without_method = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[],
+            false,
+        );
+
+        // 1. Duplicate base entry: first has `newMethod`, last lacks it -> ZipFile loads last -> linkage error!
+        let dup_missing_last = dir.path().join("dup-missing-last.jar");
+        fs::write(
+            &dup_missing_last,
+            build_stored_jar(&[
+                ("com/acme/Foo.class", &foo_with_method),
+                ("com/acme/Foo.class", &foo_without_method),
+            ]),
+        )
+        .unwrap();
+        let rep_missing = audit_classpath(
+            &[dup_missing_last.clone()],
+            &["com.acme.Foo#newMethod()V".to_string()],
+        )
+        .unwrap();
+        assert_eq!(rep_missing.resolutions[0].winner_has_member, Some(false));
+        assert_eq!(
+            rep_missing.compute_verdict(false),
+            ClasspathAuditVerdict::Conflict
+        );
+
+        // 2. Duplicate base entry in reverse order: first lacks it, last has it -> passes.
+        let dup_present_last = dir.path().join("dup-present-last.jar");
+        fs::write(
+            &dup_present_last,
+            build_stored_jar(&[
+                ("com/acme/Foo.class", &foo_without_method),
+                ("com/acme/Foo.class", &foo_with_method),
+            ]),
+        )
+        .unwrap();
+        let rep_present = audit_classpath(
+            &[dup_present_last],
+            &["com.acme.Foo#newMethod()V".to_string()],
+        )
+        .unwrap();
+        assert_eq!(rep_present.resolutions[0].winner_has_member, Some(true));
+        assert_eq!(
+            rep_present.compute_verdict(false),
+            ClasspathAuditVerdict::Clean
+        );
+
+        // 3. Multi-release JAR with duplicate v17 entries: retains last v17 entry, while still
+        //    preferring v17 over base even if base appears after v17.
+        let mr_dup = dir.path().join("mr-dup.jar");
+        fs::write(
+            &mr_dup,
+            build_stored_jar(&[
+                (
+                    "META-INF/MANIFEST.MF",
+                    b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n",
+                ),
+                ("META-INF/versions/17/com/acme/Foo.class", &foo_with_method),
+                (
+                    "META-INF/versions/17/com/acme/Foo.class",
+                    &foo_without_method,
+                ),
+                ("com/acme/Foo.class", &foo_with_method),
+            ]),
+        )
+        .unwrap();
+        let rep_mr = audit_classpath_with_release(
+            &[mr_dup],
+            &["com.acme.Foo#newMethod()V".to_string()],
+            false,
+            Some(21),
+        )
+        .unwrap();
+        assert_eq!(rep_mr.resolutions[0].winner_has_member, Some(false));
+
+        // 4. Cross-JAR duplicate detection uses the last entry from `dup-missing-last.jar` (without method).
+        let other_jar = dir.path().join("other.jar");
+        fs::write(
+            &other_jar,
+            build_stored_jar(&[("com/acme/Foo.class", &foo_with_method)]),
+        )
+        .unwrap();
+        let cross_rep = audit_classpath(&[dup_missing_last, other_jar], &[]).unwrap();
+        assert_eq!(cross_rep.conflicting_duplicates, 1);
+        let abi = cross_rep.duplicates[0].abi_diff.as_ref().unwrap();
+        assert_eq!(abi.diffs[0].missing_methods, vec!["newMethod()V"]);
+    }
+
+    #[test]
+    fn aa_stat_02_applied_gradle_scripts_invalidate_cached_gradle_probe() {
+        let dir = tempdir().unwrap();
+        let root = canonical_or_self(dir.path());
+        let cache = root.join(".rewind-rt/cache/classpath");
+        fs::create_dir_all(&cache).unwrap();
+
+        let root_settings = root.join("settings.gradle.kts");
+        let root_build = root.join("build.gradle.kts");
+        let root_applied = root.join("dependencies.gradle");
+        let nested_applied_kts = root.join("gradle/conventions.gradle.kts");
+        let sub_applied = root.join("services/billing/extra.gradle");
+        let ignored_build_dir = root.join("services/billing/build/tmp/dependencies.gradle");
+
+        fs::write(&root_settings, "include(\":services:billing\")\n").unwrap();
+        fs::write(&root_build, "apply(from = \"dependencies.gradle\")\n").unwrap();
+        for p in [&root_applied, &nested_applied_kts, &sub_applied, &ignored_build_dir] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "// script\n").unwrap();
+        }
+
+        let dep = root.join("deps/lib-1.0.jar");
+        let record = serde_json::json!([{
+            "classpath": [root.join("build/classes/java/test"), dep],
+            "task_path": ":test",
+            "project_dir": root,
+        }]);
+        let cached = cache.join("probe.json");
+        fs::write(&cached, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        let set_mtime = |path: &Path, t: std::time::SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+
+        let now = std::time::SystemTime::now();
+        let old = now - std::time::Duration::from_secs(3600);
+        let future = now + std::time::Duration::from_secs(3600);
+
+        for p in [
+            &root_settings,
+            &root_build,
+            &root_applied,
+            &nested_applied_kts,
+            &sub_applied,
+        ] {
+            set_mtime(p, old);
+        }
+        set_mtime(&ignored_build_dir, future);
+
+        let (entries, valid_src) = resolve_project_classpath(&root);
+        assert_eq!(valid_src.kind, ClasspathSourceKind::CachedGradleProbe);
+        assert_eq!(entries, vec![root.join("build/classes/java/test"), dep]);
+
+        for (changed_path, expected_name) in [
+            (&root_applied, "dependencies.gradle"),
+            (&nested_applied_kts, "gradle/conventions.gradle.kts"),
+            (&sub_applied, "services/billing/extra.gradle"),
         ] {
             set_mtime(changed_path, future);
             let (_, stale) = resolve_project_classpath(&root);

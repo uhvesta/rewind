@@ -59,16 +59,21 @@ def turn_events(run_dir):
     return [ev for ev in events(run_dir) if ev.get("op") == "asyncio.turn"]
 
 
+_CHAIN_TARGET_TURNS = [0]
+
+
 def chain_program(turns):
     """A loop that runs exactly `turns` turns: each callback schedules the next, the last stops."""
 
     def program():
+        # Store turn limit outside cb's closure so replay compares identical callbacks until turn count diverges.
+        _CHAIN_TARGET_TURNS[0] = turns
         loop = asyncio.new_event_loop()
         out = []
         try:
             def cb(i):
                 out.append(i)
-                if i + 1 < turns:
+                if i + 1 < _CHAIN_TARGET_TURNS[0]:
                     loop.call_soon(cb, i + 1)
                 else:
                     loop.stop()

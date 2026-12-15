@@ -19,13 +19,60 @@ import java.util.function.Predicate;
  * return no element (size, isEmpty, contains, a poll that returns null) create no edge. The collection's own
  * bookkeeping lock is created with {@code transferHb=false}; this class carries the edges instead.
  *
- * <p>Keyed by element identity. The same reference inserted several times accumulates the inserters' clocks
- * until its last copy leaves (a deliberate, narrow over-approximation). Callers must hold the collection's lock.
+ * <p>Keyed by element identity, storing one FIFO clock slot per queued copy so a dropped or removed copy
+ * never contaminates an earlier or later copy of the same reference. Callers must hold the collection's lock.
  */
 final class ElementHb {
+    private static final long[] NO_CLOCK = new long[0];
+
     private static final class Entry {
-        long[] clock;
-        int copies;
+        long[] first;
+        boolean hasFirst;
+        ArrayDeque<long[]> more;
+
+        void pushBack(long[] clock) {
+            if (!hasFirst) {
+                first = clock;
+                hasFirst = true;
+            } else {
+                if (more == null) {
+                    more = new ArrayDeque<>(2);
+                }
+                more.addLast(clock != null ? clock : NO_CLOCK);
+            }
+        }
+
+        long[] popFront() {
+            if (!hasFirst) {
+                return null;
+            }
+            long[] c = first;
+            if (more != null && !more.isEmpty()) {
+                long[] next = more.pollFirst();
+                first = (next == NO_CLOCK) ? null : next;
+            } else {
+                first = null;
+                hasFirst = false;
+            }
+            return c;
+        }
+
+        boolean isEmpty() {
+            return !hasFirst;
+        }
+
+        void mergeAllIntoCurrent() {
+            if (hasFirst) {
+                RewindScheduler.mergeHbClock(first);
+                if (more != null) {
+                    for (long[] c : more) {
+                        if (c != NO_CLOCK) {
+                            RewindScheduler.mergeHbClock(c);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private Map<Object, Entry> entries = new IdentityHashMap<>();
@@ -39,7 +86,7 @@ final class ElementHb {
         }
     }
 
-    /** Insert side: snapshot the inserting thread's clock onto the element. */
+    /** Insert side: snapshot the inserting thread's clock onto a new FIFO copy slot for {@code e}. */
     void put(Object e) {
         if (e == null) return;
         syncSession();
@@ -49,36 +96,38 @@ final class ElementHb {
             en = new Entry();
             entries.put(e, en);
         }
-        en.clock = RewindScheduler.mergeClockArrays(en.clock, snap);
-        en.copies++;
+        en.pushBack(snap);
     }
 
-    /** Removal side: acquire the element's publication and drop one copy. Returns {@code e}. */
+    /** Removal side: acquire the element's oldest copy publication and drop that copy. Returns {@code e}. */
     <T> T take(T e) {
         if (e == null) return null;
         syncSession();
         Entry en = entries.get(e);
         if (en != null) {
-            RewindScheduler.mergeHbClock(en.clock);
-            if (--en.copies <= 0) entries.remove(e);
+            RewindScheduler.mergeHbClock(en.popFront());
+            if (en.isEmpty()) entries.remove(e);
         }
         return e;
     }
 
-    /** Access without removal (peek, iteration): acquire the element's publication. Returns {@code e}. */
+    /** Access without removal (peek, iteration): acquire publication for present copies. Returns {@code e}. */
     <T> T see(T e) {
         if (e == null) return null;
         syncSession();
         Entry en = entries.get(e);
-        if (en != null) RewindScheduler.mergeHbClock(en.clock);
+        if (en != null) en.mergeAllIntoCurrent();
         return e;
     }
 
-    /** Element left the collection without being handed to the caller (clear, rejected task): no edge. */
+    /** Element left the collection without being handed to the caller (clear, remove): no edge. */
     void drop(Object e) {
         if (e == null) return;
         Entry en = entries.get(e);
-        if (en != null && --en.copies <= 0) entries.remove(e);
+        if (en != null) {
+            en.popFront();
+            if (en.isEmpty()) entries.remove(e);
+        }
     }
 
     /** Bulk access (iterator, toArray, forEach, bulk removal predicates): acquire every element present. */
@@ -91,14 +140,13 @@ final class ElementHb {
         Map<Object, Entry> kept = new IdentityHashMap<>();
         for (Object e : items) {
             Entry old = entries.get(e);
-            if (old == null) continue;
+            if (old == null || old.isEmpty()) continue;
             Entry en = kept.get(e);
             if (en == null) {
                 en = new Entry();
-                en.clock = old.clock;
                 kept.put(e, en);
             }
-            en.copies++;
+            en.pushBack(old.popFront());
         }
         entries = kept;
     }

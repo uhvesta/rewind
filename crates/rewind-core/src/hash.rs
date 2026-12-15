@@ -32,7 +32,6 @@ const PYTHON_EXCLUDED_DIRS: &[&str] = &[
     ".nox",
     ".rewind",
     ".rewind-rt",
-    "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
@@ -43,31 +42,109 @@ const PYTHON_EXCLUDED_DIRS: &[&str] = &[
     "node_modules",
 ];
 
+const MAX_TARGET_PY_SCAN_DEPTH: usize = 16;
+const MAX_TARGET_PY_SCAN_ENTRIES: usize = 4096;
+
+fn is_pycache_dir_name(name: &OsStr) -> bool {
+    name == OsStr::new("__pycache__")
+}
+
+fn is_in_pycache_dir(path: &Path) -> bool {
+    path.parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == OsStr::new("__pycache__"))
+}
+
+fn is_python_source_or_bytecode_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyc"))
+}
+
+fn target_contains_python_files_bounded(
+    immediate_subdirs: Vec<PathBuf>,
+    root_canon: Option<PathBuf>,
+) -> bool {
+    if immediate_subdirs.is_empty() {
+        return false;
+    }
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    if let Some(canon) = root_canon {
+        visited_dirs.insert(canon);
+    }
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    for sub in immediate_subdirs {
+        if let Ok(canon) = fs::canonicalize(&sub) {
+            if visited_dirs.insert(canon) {
+                queue.push_back((sub, 1));
+            }
+        }
+    }
+    let mut scanned_entries = 0usize;
+    while let Some((cur, depth)) = queue.pop_front() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            // Conservatively avoid skipping when a subdirectory cannot be inspected.
+            return true;
+        };
+        for entry in rd.flatten() {
+            scanned_entries += 1;
+            if scanned_entries > MAX_TARGET_PY_SCAN_ENTRIES {
+                return false;
+            }
+            let p = entry.path();
+            if p.is_file() {
+                if is_python_source_or_bytecode_ext(&p) {
+                    return true;
+                }
+            } else if p.is_dir() && depth < MAX_TARGET_PY_SCAN_DEPTH {
+                if let Ok(canon) = fs::canonicalize(&p) {
+                    if visited_dirs.insert(canon) {
+                        queue.push_back((p, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` only when `dir` is a Cargo/Rust `target` build directory (contains
-/// `CACHEDIR.TAG` or sits beside `Cargo.toml` without directly containing `.py`/`.pyc` files).
+/// `CACHEDIR.TAG` without direct `.py`/`.pyc` files, or has Cargo build markers
+/// `debug`/`release`/`.rustc_info.json`/`.cargo-lock` and contains no `.py`/`.pyc` files in
+/// immediate or nested subdirectories).
 pub fn should_skip_python_target_dir(dir: &Path) -> bool {
     if dir.file_name() != Some(OsStr::new("target")) {
         return false;
     }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
     let mut has_cachedir_tag = false;
-    if let Ok(rd) = fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.file_name() == Some(OsStr::new("CACHEDIR.TAG")) && p.is_file() {
-                has_cachedir_tag = true;
-            } else if p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyc"))
-            {
-                return false;
-            }
+    let mut has_cargo_marker = false;
+    let mut immediate_subdirs = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = entry.file_name();
+        if name == OsStr::new("CACHEDIR.TAG") && p.is_file() {
+            has_cachedir_tag = true;
+        } else if (name == OsStr::new("debug") || name == OsStr::new("release")) && p.is_dir() {
+            has_cargo_marker = true;
+            immediate_subdirs.push(p);
+        } else if (name == OsStr::new(".rustc_info.json") || name == OsStr::new(".cargo-lock"))
+            && p.is_file()
+        {
+            has_cargo_marker = true;
+        } else if p.is_file() && is_python_source_or_bytecode_ext(&p) {
+            return false;
+        } else if p.is_dir() {
+            immediate_subdirs.push(p);
         }
     }
-    has_cachedir_tag
-        || dir
-            .parent()
-            .is_some_and(|parent| parent.join("Cargo.toml").is_file())
+    if has_cachedir_tag {
+        return true;
+    }
+    has_cargo_marker
+        && !target_contains_python_files_bounded(immediate_subdirs, fs::canonicalize(dir).ok())
 }
 
 fn hash_open_file_sha256(file: File) -> Result<[u8; 32]> {
@@ -504,8 +581,113 @@ pub fn is_python_source_or_native_extension(path: &Path) -> bool {
         })
 }
 
+fn candidate_py_source_paths_for_pycache_file(
+    pycache_dir: &Path,
+    file_name: &str,
+) -> Vec<PathBuf> {
+    let Some(pkg_dir) = pycache_dir.parent() else {
+        return Vec::new();
+    };
+    let mut cands = Vec::new();
+    if let Some((first_part, _)) = file_name.split_once('.') {
+        if !first_part.is_empty() {
+            cands.push(pkg_dir.join(format!("{first_part}.py")));
+        }
+    }
+    if let Some(stem_no_ext) = file_name
+        .strip_suffix(".pyc")
+        .or_else(|| file_name.strip_suffix(".PYC"))
+        .or_else(|| file_name.strip_suffix(".pyo"))
+        .or_else(|| file_name.strip_suffix(".PYO"))
+    {
+        let without_opt = match stem_no_ext.rsplit_once('.') {
+            Some((prefix, last)) if last.starts_with("opt-") => prefix,
+            _ => stem_no_ext,
+        };
+        if let Some((mod_stem, _tag)) = without_opt.rsplit_once('.') {
+            if !mod_stem.is_empty() {
+                let cand = pkg_dir.join(format!("{mod_stem}.py"));
+                if !cands.contains(&cand) {
+                    cands.push(cand);
+                }
+            }
+        }
+    }
+    cands
+}
+
+fn py_source_mtime_and_size_u32(meta: &fs::Metadata) -> (u32, u32) {
+    #[cfg(unix)]
+    let mtime_u32 = {
+        use std::os::unix::fs::MetadataExt;
+        meta.mtime() as u32
+    };
+    #[cfg(not(unix))]
+    let mtime_u32 = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as u32);
+    (mtime_u32, meta.len() as u32)
+}
+
+/// Returns `true` when `path` is a `.pyc`/`.pyo` file directly inside `__pycache__/`
+/// with a valid CPython bytecode header matching a sibling `.py` source file.
+fn is_active_pycache_bytecode(path: &Path) -> bool {
+    let Some(pycache_dir) = path.parent() else {
+        return false;
+    };
+    if pycache_dir.file_name() != Some(OsStr::new("__pycache__")) {
+        return false;
+    }
+    let is_pyc_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc") || ext.eq_ignore_ascii_case("pyo"));
+    if !is_pyc_ext {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 16];
+    if file.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    if hdr[2] != b'\r' || hdr[3] != b'\n' {
+        return false;
+    }
+    let flags = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let hdr_mtime = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let hdr_size = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+    let is_hash_based = (flags & 0x1) != 0;
+
+    for py_path in candidate_py_source_paths_for_pycache_file(pycache_dir, file_name) {
+        if let Ok(meta) = fs::metadata(&py_path) {
+            if !meta.is_file() {
+                continue;
+            }
+            if is_hash_based {
+                return true;
+            }
+            let (py_mtime_u32, py_size_u32) = py_source_mtime_and_size_u32(&meta);
+            if flags == 0 && hdr_mtime == py_mtime_u32 && hdr_size == py_size_u32 {
+                return true;
+            }
+            if flags == py_mtime_u32 && hdr_mtime == py_size_u32 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn is_python_core_project_file(path: &Path) -> bool {
     is_python_source_or_native_extension(path)
+        || is_active_pycache_bytecode(path)
         || is_python_config_filename(path)
         || path
             .file_name()
@@ -517,15 +699,10 @@ pub fn is_ignored_python_project_file(path: &Path) -> bool {
     if path.file_name().is_some_and(|n| n == OsStr::new(".DS_Store")) {
         return true;
     }
-    let in_pycache = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .is_some_and(|n| n == OsStr::new("__pycache__"));
-    in_pycache
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc") || ext.eq_ignore_ascii_case("pyo"))
+    if is_in_pycache_dir(path) {
+        return !is_active_pycache_bytecode(path);
+    }
+    false
 }
 
 fn should_collect_file(path: &Path, filter: TreeWalkFilter) -> bool {
@@ -555,6 +732,11 @@ fn collect_tree_recursive(
         }
     };
     entries.sort_by_key(|e| e.file_name());
+
+    let in_pycache_dir = matches!(
+        filter,
+        TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
+    ) && dir.file_name().is_some_and(is_pycache_dir_name);
 
     for entry in entries {
         let name = entry.file_name();
@@ -588,6 +770,9 @@ fn collect_tree_recursive(
                     }
                 }
                 Ok(meta) if meta.is_dir() => {
+                    if in_pycache_dir {
+                        continue;
+                    }
                     if matches!(
                         filter,
                         TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
@@ -616,8 +801,14 @@ fn collect_tree_recursive(
                         out.uncacheable = true;
                         continue;
                     }
-                    out.symlink_entries
-                        .push((labelled_rel, format!("dir:{target_str}")));
+                    let is_py_pycache = matches!(
+                        filter,
+                        TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
+                    ) && is_pycache_dir_name(&name);
+                    if !is_py_pycache {
+                        out.symlink_entries
+                            .push((labelled_rel, format!("dir:{target_str}")));
+                    }
                     *followed_symlinks += 1;
                     ancestors.push(canon);
                     collect_tree_recursive(
@@ -633,16 +824,20 @@ fn collect_tree_recursive(
                     ancestors.pop();
                 }
                 Ok(_) => {
+                    if in_pycache_dir {
+                        continue;
+                    }
                     out.symlink_entries
                         .push((labelled_rel, format!("special:{target_str}")));
                     out.uncacheable = true;
                 }
                 Err(_) => {
-                    // Skip broken symlinks inside excluded Python dirs (e.g. .venv).
-                    if matches!(
-                        filter,
-                        TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
-                    ) && is_excluded_py_name(&name)
+                    // Skip broken symlinks inside excluded Python dirs (e.g. .venv) or __pycache__.
+                    if in_pycache_dir
+                        || (matches!(
+                            filter,
+                            TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
+                        ) && (is_excluded_py_name(&name) || is_pycache_dir_name(&name)))
                     {
                         continue;
                     }
@@ -652,6 +847,9 @@ fn collect_tree_recursive(
                 }
             }
         } else if ft.is_dir() {
+            if in_pycache_dir {
+                continue;
+            }
             if matches!(
                 filter,
                 TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
@@ -666,10 +864,11 @@ fn collect_tree_recursive(
                     }
                 }
             }
-            if matches!(
+            let is_py_pycache = matches!(
                 filter,
                 TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot
-            ) {
+            ) && is_pycache_dir_name(&name);
+            if !is_py_pycache {
                 out.dirs.push(labelled_rel);
             }
             let pushed = if let Ok(canon) = fs::canonicalize(&path) {
@@ -1954,7 +2153,7 @@ fn resolve_manifest_classpath_entry(jar_path: &Path, raw_token: &str) -> Manifes
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum JvmExternalFileHashState {
-    Hashed([u8; 32]),
+    Hashed([u8; 32], u32),
     Missing,
     Unreadable,
     NonFile,
@@ -2147,8 +2346,10 @@ fn inspect_external_file_state(
             match fs::metadata(file_path) {
                 Ok(rm) if rm.is_file() => {
                     symlink_entries.push((symlink_label, format!("file:{target_str}")));
-                    match hash_file_sha256(file_path) {
-                        Ok(digest) => JvmExternalFileHashState::Hashed(digest),
+                    match hash_file_sha256_and_exec_bits(file_path) {
+                        Ok((digest, exec_bits)) => {
+                            JvmExternalFileHashState::Hashed(digest, exec_bits)
+                        }
                         Err(_) => {
                             *uncacheable = true;
                             JvmExternalFileHashState::Unreadable
@@ -2162,8 +2363,8 @@ fn inspect_external_file_state(
                 }
             }
         }
-        Ok(lmeta) if lmeta.is_file() => match hash_file_sha256(file_path) {
-            Ok(digest) => JvmExternalFileHashState::Hashed(digest),
+        Ok(lmeta) if lmeta.is_file() => match hash_file_sha256_and_exec_bits(file_path) {
+            Ok((digest, exec_bits)) => JvmExternalFileHashState::Hashed(digest, exec_bits),
             Err(_) => {
                 *uncacheable = true;
                 JvmExternalFileHashState::Unreadable
@@ -2218,6 +2419,15 @@ fn inspect_file_or_dir_into_audit(
         }
         audit.uncacheable |= dir_tree.uncacheable;
         audit.symlink_entries.extend(dir_tree.symlink_entries);
+        dir_tree.dirs.sort();
+        dir_tree.dirs.dedup();
+        for dir_rel in dir_tree.dirs {
+            audit.records.push((
+                format!("{label_prefix}:dir_subdir:{dir_rel}"),
+                dir_rel,
+                JvmExternalFileHashState::NonFile,
+            ));
+        }
         dir_tree.files.sort_by(|a, b| a.0.cmp(&b.0));
         if dir_tree.files.is_empty() {
             audit.records.push((
@@ -2227,20 +2437,20 @@ fn inspect_file_or_dir_into_audit(
             ));
             return;
         }
-        let hashed: Vec<(String, PathBuf, Result<[u8; 32]>)> = dir_tree
+        let hashed: Vec<(String, PathBuf, Result<([u8; 32], u32)>)> = dir_tree
             .files
             .into_par_iter()
             .map(|(rel, p)| {
-                let res = hash_file_sha256(&p);
+                let res = hash_file_sha256_and_exec_bits(&p);
                 (rel, p, res)
             })
             .collect();
         for (rel, p, res) in hashed {
             match res {
-                Ok(digest) => audit.records.push((
+                Ok((digest, exec_bits)) => audit.records.push((
                     format!("{label_prefix}:dir_file:{rel}"),
                     p.to_string_lossy().into_owned(),
-                    JvmExternalFileHashState::Hashed(digest),
+                    JvmExternalFileHashState::Hashed(digest, exec_bits),
                 )),
                 Err(_) => {
                     audit.uncacheable = true;
@@ -2264,8 +2474,8 @@ fn inspect_file_or_dir_into_audit(
                     audit
                         .symlink_entries
                         .push((format!("{label_prefix}:symlink"), format!("file:{target_str}")));
-                    let state = match hash_file_sha256(resolved) {
-                        Ok(d) => JvmExternalFileHashState::Hashed(d),
+                    let state = match hash_file_sha256_and_exec_bits(resolved) {
+                        Ok((d, exec_bits)) => JvmExternalFileHashState::Hashed(d, exec_bits),
                         Err(_) => {
                             audit.uncacheable = true;
                             JvmExternalFileHashState::Unreadable
@@ -2296,8 +2506,8 @@ fn inspect_file_or_dir_into_audit(
             }
         }
         Ok(lmeta) if lmeta.is_file() => {
-            let state = match hash_file_sha256(resolved) {
-                Ok(d) => JvmExternalFileHashState::Hashed(d),
+            let state = match hash_file_sha256_and_exec_bits(resolved) {
+                Ok((d, exec_bits)) => JvmExternalFileHashState::Hashed(d, exec_bits),
                 Err(_) => {
                     audit.uncacheable = true;
                     JvmExternalFileHashState::Unreadable
@@ -2433,7 +2643,7 @@ fn inspect_jvm_options_file_into_audit(
     );
     audit.records.push((label.clone(), path_str.clone(), state));
 
-    if matches!(state, JvmExternalFileHashState::Hashed(_)) {
+    if matches!(state, JvmExternalFileHashState::Hashed(..)) {
         let canon = fs::canonicalize(resolved_file)
             .unwrap_or_else(|_| lexical_normalize_path(resolved_file.to_path_buf()));
         if active_argfiles.contains(&canon) {
@@ -2598,7 +2808,7 @@ fn inspect_jvm_tokens_recursive(
                 &mut audit.uncacheable,
                 allow_missing_without_uncacheable,
             );
-            let is_hashed = matches!(state, JvmExternalFileHashState::Hashed(_));
+            let is_hashed = matches!(state, JvmExternalFileHashState::Hashed(..));
             audit
                 .records
                 .push((format!("{scope_prefix}:{idx}:javaagent"), path_str, state));
@@ -2910,9 +3120,10 @@ pub(crate) fn feed_jvm_audit_into_hasher(hasher: &mut Sha256, audit: &JvmTokensE
         hasher.update(path_str.as_bytes());
         hasher.update(b"\0");
         match state {
-            JvmExternalFileHashState::Hashed(d) => {
+            JvmExternalFileHashState::Hashed(d, exec_bits) => {
                 hasher.update(b"1:");
                 hasher.update(d);
+                hasher.update(exec_bits.to_le_bytes());
             }
             JvmExternalFileHashState::Missing => hasher.update(b"0:missing"),
             JvmExternalFileHashState::Unreadable => hasher.update(b"0:unreadable"),
@@ -3039,10 +3250,11 @@ pub fn hash_jvm_inputs_with_config_in(
     perturbations: &PerturbationConfig,
     work_dir: Option<&Path>,
 ) -> Result<String> {
-    let agent_digest = hash_file_sha256(agent_jar)
+    let (agent_digest, agent_exec_bits) = hash_file_sha256_and_exec_bits(agent_jar)
         .with_context(|| format!("failed to hash agent jar {}", agent_jar.display()))?;
 
     let mut items: Vec<(String, Option<PathBuf>)> = Vec::new();
+    let mut cp_dirs: Vec<String> = Vec::new();
     let mut classpath_jar_queue: VecDeque<PathBuf> = VecDeque::new();
     let mut symlink_entries: Vec<(String, String)> = Vec::new();
     let mut uncacheable = false;
@@ -3168,6 +3380,9 @@ pub fn hash_jvm_inputs_with_config_in(
                     for (label, path) in dir_tree.files {
                         items.push((label, Some(path)));
                     }
+                    dir_tree.dirs.sort();
+                    dir_tree.dirs.dedup();
+                    cp_dirs.extend(dir_tree.dirs);
                 }
                 _ => {
                     symlink_entries.push((format!("cp:{idx}:entry:{name}"), format!("unresolved:{target_str}")));
@@ -3211,6 +3426,9 @@ pub fn hash_jvm_inputs_with_config_in(
             for (label, path) in dir_tree.files {
                 items.push((label, Some(path)));
             }
+            dir_tree.dirs.sort();
+            dir_tree.dirs.dedup();
+            cp_dirs.extend(dir_tree.dirs);
         } else {
             items.push((
                 format!("cp:{idx}:missing:{}", entry.to_string_lossy()),
@@ -3219,10 +3437,10 @@ pub fn hash_jvm_inputs_with_config_in(
         }
     }
 
-    let hashed_items: Result<Vec<(String, Option<[u8; 32]>)>> = items
+    let hashed_items: Result<Vec<(String, Option<([u8; 32], u32)>)>> = items
         .into_par_iter()
         .map(|(label, path_opt)| match path_opt {
-            Some(path) if path.is_file() => Ok((label, Some(hash_file_sha256(&path)?))),
+            Some(path) if path.is_file() => Ok((label, Some(hash_file_sha256_and_exec_bits(&path)?))),
             _ => Ok((label, None)),
         })
         .collect();
@@ -3270,6 +3488,7 @@ pub fn hash_jvm_inputs_with_config_in(
     );
     hasher.update(b"agent\0");
     hasher.update(agent_digest);
+    hasher.update(agent_exec_bits.to_le_bytes());
     for arg in jvm_args {
         hasher.update(b"jvmarg\0");
         hasher.update(arg.as_bytes());
@@ -3284,9 +3503,15 @@ pub fn hash_jvm_inputs_with_config_in(
     for (label, digest) in hashed_items {
         hasher.update(label.as_bytes());
         hasher.update(b"\0");
-        if let Some(d) = digest {
+        if let Some((d, exec_bits)) = digest {
             hasher.update(d);
+            hasher.update(exec_bits.to_le_bytes());
         }
+    }
+    for dir_label in cp_dirs {
+        hasher.update(b"cpdir\0");
+        hasher.update(dir_label.as_bytes());
+        hasher.update(b"\0");
     }
     for (label, target_info) in symlink_entries {
         hasher.update(b"symlink\0");
@@ -3423,8 +3648,7 @@ fn is_skipped_venv_dir_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|s| {
         matches!(
             s,
-            "__pycache__"
-                | ".git"
+            ".git"
                 | ".rewind"
                 | ".rewind-rt"
                 | ".pytest_cache"
@@ -3438,20 +3662,18 @@ fn is_skipped_venv_file(path: &Path) -> bool {
     if path.file_name().is_some_and(|n| n == OsStr::new(".DS_Store")) {
         return true;
     }
-    let in_pycache = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .is_some_and(|n| n == OsStr::new("__pycache__"));
-    in_pycache
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc") || ext.eq_ignore_ascii_case("pyo"))
+    if is_in_pycache_dir(path) {
+        return !is_active_pycache_bytecode(path);
+    }
+    false
 }
 
 fn is_editable_core_file(path: &Path) -> bool {
     if path.file_name().is_some_and(|n| n == OsStr::new(".DS_Store")) {
         return false;
+    }
+    if is_active_pycache_bytecode(path) {
+        return true;
     }
     if is_python_config_filename(path)
         || path
@@ -3536,6 +3758,8 @@ fn collect_venv_tree_recursive(
     };
     entries.sort_by_key(|e| e.file_name());
 
+    let in_pycache_dir = dir.file_name().is_some_and(is_pycache_dir_name);
+
     for entry in entries {
         let name = entry.file_name();
         let path = entry.path();
@@ -3592,7 +3816,7 @@ fn collect_venv_tree_recursive(
                     }
                 }
                 Ok(meta) if meta.is_dir() => {
-                    if skip_dir(&name, &path) {
+                    if in_pycache_dir || skip_dir(&name, &path) {
                         continue;
                     }
                     let Ok(canon) = fs::canonicalize(&path) else {
@@ -3614,8 +3838,10 @@ fn collect_venv_tree_recursive(
                         continue;
                     }
                     *followed_symlinks += 1;
-                    out.symlink_entries
-                        .push((labelled_rel, format!("dir:{target_str}")));
+                    if !is_pycache_dir_name(&name) {
+                        out.symlink_entries
+                            .push((labelled_rel, format!("dir:{target_str}")));
+                    }
                     ancestors.push(canon);
                     collect_venv_tree_recursive(
                         root,
@@ -3629,12 +3855,18 @@ fn collect_venv_tree_recursive(
                     ancestors.pop();
                 }
                 Ok(_) => {
+                    if in_pycache_dir {
+                        continue;
+                    }
                     out.symlink_entries
                         .push((labelled_rel, format!("special:{target_str}")));
                     out.uncacheable = true;
                 }
                 Err(_) => {
-                    if editable_mode && is_excluded_py_name(&name) {
+                    if in_pycache_dir
+                        || is_pycache_dir_name(&name)
+                        || (editable_mode && is_excluded_py_name(&name))
+                    {
                         continue;
                     }
                     out.symlink_entries
@@ -3643,10 +3875,12 @@ fn collect_venv_tree_recursive(
                 }
             }
         } else if ft.is_dir() {
-            if skip_dir(&name, &path) {
+            if in_pycache_dir || skip_dir(&name, &path) {
                 continue;
             }
-            out.dirs.push(labelled_rel);
+            if !is_pycache_dir_name(&name) {
+                out.dirs.push(labelled_rel);
+            }
             let pushed = match fs::canonicalize(&path) {
                 Ok(canon) => {
                     ancestors.push(canon);
@@ -8268,7 +8502,12 @@ mod tests {
         fs::create_dir_all(proj.join(".venv/empty_ignored")).unwrap();
         fs::create_dir_all(proj.join("tests/__pycache__/empty_ignored")).unwrap();
         fs::create_dir_all(proj.join(".git/empty_ignored")).unwrap();
-        fs::create_dir_all(proj.join("target/empty_ignored")).unwrap();
+        fs::create_dir_all(proj.join("target/debug/empty_ignored")).unwrap();
+        fs::write(
+            proj.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
         assert_eq!(h0, hash_now());
 
         // Creating and removing an empty namespace package directory in project_root invalidates.
@@ -8441,5 +8680,259 @@ mod tests {
         fs::set_permissions(&ed_script, fs::Permissions::from_mode(0o755)).unwrap();
         let d2 = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
         assert_ne!(d0, d2);
+    }
+
+    #[test]
+    fn aa_rust_01_should_skip_python_target_dir_requires_markers_and_no_nested_python() {
+        let dir = tempdir().unwrap();
+
+        // 1. Mixed Rust+Python repo with `Cargo.toml` sibling but nested Python files under
+        //    `target/subpkg/mod.py` (no `CACHEDIR.TAG`) must NOT be skipped.
+        let mixed_proj = dir.path().join("mixed_proj");
+        fs::create_dir_all(mixed_proj.join("target/subpkg/nested")).unwrap();
+        fs::create_dir_all(mixed_proj.join("tests")).unwrap();
+        fs::write(mixed_proj.join("Cargo.toml"), "[package]\nname = \"m\"\n").unwrap();
+        fs::write(mixed_proj.join("pyproject.toml"), "[project]\nname = \"m\"\n").unwrap();
+        fs::write(mixed_proj.join("target/subpkg/nested/helper.py"), "VAL = 1\n").unwrap();
+        fs::write(mixed_proj.join("tests/test_m.py"), "def test_m(): pass\n").unwrap();
+        assert!(!should_skip_python_target_dir(&mixed_proj.join("target")));
+
+        let hash_mixed = || {
+            hash_python_inputs(
+                &mixed_proj,
+                "3.12.0",
+                "tests/test_m.py",
+                1000,
+                30_000,
+                &[],
+            )
+            .unwrap()
+        };
+        let hm1 = hash_mixed();
+        fs::write(mixed_proj.join("target/subpkg/nested/helper.py"), "VAL = 2\n").unwrap();
+        let hm2 = hash_mixed();
+        assert_ne!(
+            hm1, hm2,
+            "mutating Python source in nested `target/subpkg/nested/helper.py` must invalidate hash"
+        );
+
+        // 2. Even if `target/debug` exists without `CACHEDIR.TAG`, nested `.py` or `.pyc` prevents skipping.
+        let debug_with_py = dir.path().join("debug_with_py");
+        fs::create_dir_all(debug_with_py.join("target/debug")).unwrap();
+        fs::create_dir_all(debug_with_py.join("target/pkg")).unwrap();
+        fs::write(debug_with_py.join("Cargo.toml"), "[package]\nname = \"d\"\n").unwrap();
+        fs::write(debug_with_py.join("target/pkg/compiled.pyc"), b"PYC").unwrap();
+        assert!(!should_skip_python_target_dir(&debug_with_py.join("target")));
+
+        // 3. Cargo `target/` with Cargo build markers (`debug`/`release`/`.rustc_info.json`/`.cargo-lock`)
+        //    and NO Python files is skipped even without `CACHEDIR.TAG`.
+        let cargo_markers = dir.path().join("cargo_markers");
+        fs::create_dir_all(cargo_markers.join("target/debug/deps")).unwrap();
+        fs::write(cargo_markers.join("target/.cargo-lock"), "").unwrap();
+        fs::write(cargo_markers.join("target/debug/deps/libfoo.rlib"), b"ELF").unwrap();
+        assert!(should_skip_python_target_dir(&cargo_markers.join("target")));
+
+        let rustc_only = dir.path().join("rustc_only");
+        fs::create_dir_all(rustc_only.join("target")).unwrap();
+        fs::write(rustc_only.join("target/.rustc_info.json"), "{}").unwrap();
+        assert!(should_skip_python_target_dir(&rustc_only.join("target")));
+
+        // 4. Empty `target/` beside `Cargo.toml` without `CACHEDIR.TAG` or Cargo build markers is NOT skipped.
+        let unbuilt = dir.path().join("unbuilt");
+        fs::create_dir_all(unbuilt.join("target/ns_pkg")).unwrap();
+        fs::write(unbuilt.join("Cargo.toml"), "[package]\nname = \"u\"\n").unwrap();
+        assert!(!should_skip_python_target_dir(&unbuilt.join("target")));
+    }
+
+    #[test]
+    fn aa_rust_02_hash_python_inputs_invalidates_when_active_pycache_bytecode_removed_or_changed() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let pkg = proj.join("pkg");
+        let pycache = pkg.join("__pycache__");
+        fs::create_dir_all(&pycache).unwrap();
+
+        let helper_py = pkg.join("helper.py");
+        fs::write(&helper_py, "def value():\n    return 1\n").unwrap();
+        let meta = fs::metadata(&helper_py).unwrap();
+        let (mtime_u32, size_u32) = py_source_mtime_and_size_u32(&meta);
+
+        // Craft a timestamp-valid PEP 552 `.pyc` header whose bytecode payload differs from `helper.py`.
+        let make_pyc = |payload: &[u8]| {
+            let mut bytes = Vec::with_capacity(16 + payload.len());
+            bytes.extend_from_slice(&[0xcb, 0x0d, 0x0d, 0x0a]); // Python 3.12 magic ending in \r\n
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // flags = 0 (timestamp-based)
+            bytes.extend_from_slice(&mtime_u32.to_le_bytes());
+            bytes.extend_from_slice(&size_u32.to_le_bytes());
+            bytes.extend_from_slice(payload);
+            bytes
+        };
+
+        let pyc_path = pycache.join("helper.cpython-312.pyc");
+        fs::write(&pyc_path, make_pyc(b"BYTECODE-RETURN-999")).unwrap();
+
+        let hash_now = || {
+            hash_python_inputs(
+                &proj,
+                "3.12.0",
+                "pkg/helper.py",
+                1000,
+                30_000,
+                &[],
+            )
+            .unwrap()
+        };
+
+        let h_with_pyc = hash_now();
+        assert!(!is_uncacheable_inputs_hash(&h_with_pyc));
+
+        // Mutating active bytecode inside __pycache__ invalidates inputs_hash.
+        fs::write(&pyc_path, make_pyc(b"BYTECODE-RETURN-777")).unwrap();
+        let h_mutated_pyc = hash_now();
+        assert_ne!(h_with_pyc, h_mutated_pyc);
+
+        // Removing __pycache__ invalidates inputs_hash (AA-RUST-02).
+        fs::remove_dir_all(&pycache).unwrap();
+        let h_without_pyc = hash_now();
+        assert_ne!(h_mutated_pyc, h_without_pyc);
+        assert_ne!(h_with_pyc, h_without_pyc);
+
+        // Hash-based PEP 552 `.pyc` inside __pycache__ is also tracked and invalidates on removal.
+        fs::create_dir_all(&pycache).unwrap();
+        let mut hash_pyc = Vec::new();
+        hash_pyc.extend_from_slice(&[0xcb, 0x0d, 0x0d, 0x0a]);
+        hash_pyc.extend_from_slice(&1u32.to_le_bytes()); // flags = 1 (unchecked hash-based)
+        hash_pyc.extend_from_slice(&[0x11; 8]);
+        hash_pyc.extend_from_slice(b"HASH-BYTECODE");
+        fs::write(&pyc_path, hash_pyc).unwrap();
+        let h_hash_pyc = hash_now();
+        assert_ne!(h_without_pyc, h_hash_pyc);
+
+        fs::remove_dir_all(&pycache).unwrap();
+        assert_eq!(h_without_pyc, hash_now());
+    }
+
+    #[test]
+    fn aa_rust_03_hash_jvm_inputs_tracks_empty_classpath_resource_directories() {
+        let dir = tempdir().unwrap();
+        let agent = dir.path().join("rewind-agent.jar");
+        let classes = dir.path().join("classes");
+        let empty_res = classes.join("required");
+        let nested_res = empty_res.join("nested");
+        fs::create_dir_all(&classes).unwrap();
+        fs::write(&agent, b"PK\x03\x04agent").unwrap();
+        fs::write(classes.join("Main.class"), b"\xCA\xFE\xBA\xBE").unwrap();
+
+        let hash_now = |cp: &[PathBuf]| {
+            hash_jvm_inputs_with_config(
+                &agent,
+                cp,
+                "21.0.5",
+                "MainTest#t",
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+            )
+            .unwrap()
+        };
+
+        let h0 = hash_now(std::slice::from_ref(&classes));
+        assert!(!is_uncacheable_inputs_hash(&h0));
+
+        // Creating an empty resource directory on classpath invalidates inputs_hash.
+        fs::create_dir(&empty_res).unwrap();
+        let h1 = hash_now(std::slice::from_ref(&classes));
+        assert_ne!(h0, h1);
+
+        // Creating a nested empty resource directory invalidates further.
+        fs::create_dir(&nested_res).unwrap();
+        let h2 = hash_now(std::slice::from_ref(&classes));
+        assert_ne!(h1, h2);
+
+        // Removing the resource directories restores the original hash.
+        fs::remove_dir(&nested_res).unwrap();
+        fs::remove_dir(&empty_res).unwrap();
+        assert_eq!(h0, hash_now(std::slice::from_ref(&classes)));
+
+        // Symlinked classpath root directory also tracks empty resource subdirectories.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let linked_classes = dir.path().join("linked_classes");
+            symlink(&classes, &linked_classes).unwrap();
+            let hl0 = hash_now(std::slice::from_ref(&linked_classes));
+            fs::create_dir(&empty_res).unwrap();
+            let hl1 = hash_now(std::slice::from_ref(&linked_classes));
+            assert_ne!(hl0, hl1);
+            fs::remove_dir(&empty_res).unwrap();
+            assert_eq!(hl0, hash_now(std::slice::from_ref(&linked_classes)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aa_rust_04_hash_jvm_inputs_tracks_classpath_executable_mode_bits_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let agent = dir.path().join("rewind-agent.jar");
+        let classes = dir.path().join("classes");
+        let helper = classes.join("helper");
+        let standalone = dir.path().join("tool.jar");
+        fs::create_dir_all(&classes).unwrap();
+        fs::write(&agent, b"PK\x03\x04agent").unwrap();
+        fs::write(classes.join("Main.class"), b"\xCA\xFE\xBA\xBE").unwrap();
+        fs::write(&helper, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&standalone, b"PK\x03\x04jar").unwrap();
+        fs::set_permissions(&standalone, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cp = vec![classes.clone(), standalone.clone()];
+        let hash_now = || {
+            hash_jvm_inputs_with_config(
+                &agent,
+                &cp,
+                "21.0.5",
+                "MainTest#t",
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+            )
+            .unwrap()
+        };
+
+        let h0 = hash_now();
+        assert!(!is_uncacheable_inputs_hash(&h0));
+
+        // `chmod -x classes/helper` invalidates JVM inputs_hash.
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o644)).unwrap();
+        let h1 = hash_now();
+        assert_ne!(h0, h1);
+
+        // Restoring executable bits restores the hash.
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(h0, hash_now());
+
+        // Non-executable permission changes (0755 -> 0711, or 0644 -> 0640) do not perturb exec bits.
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o711)).unwrap();
+        assert_eq!(h0, hash_now());
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::set_permissions(&standalone, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(h0, hash_now());
+        fs::set_permissions(&standalone, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Direct classpath file executable bit changes also invalidate.
+        fs::set_permissions(&standalone, fs::Permissions::from_mode(0o755)).unwrap();
+        let h2 = hash_now();
+        assert_ne!(h0, h2);
     }
 }

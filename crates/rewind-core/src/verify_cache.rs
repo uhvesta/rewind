@@ -1279,6 +1279,139 @@ fn scan_build_outputs(root: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn is_internal_metadata_rel_path(rel: &Path) -> bool {
+    let comps: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if comps
+        .iter()
+        .any(|c| c == ".git" || c == ".gradle" || c.starts_with(".rewind"))
+    {
+        return true;
+    }
+    comps
+        .iter()
+        .position(|c| c == "build")
+        .is_some_and(|idx| {
+            comps.get(idx + 1).map(String::as_str) == Some("reports")
+                && comps.get(idx + 2).map(String::as_str) == Some("rewind")
+        })
+}
+
+fn has_symlink_component(root: &Path, rel: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    for part in collect_normal_rel_segments(rel) {
+        cur.push(part);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_from_cache_task(
+    task: &str,
+    from_cache_tasks: &[String],
+    provenance: &TaskOutputProvenance,
+) -> bool {
+    task_matches_set(from_cache_tasks, task)
+        || lookup_task_outcome(&provenance.dir_b_manifest_outcomes, task)
+            .is_some_and(|outcome| outcome.eq_ignore_ascii_case("FROM-CACHE"))
+}
+
+fn collect_from_cache_declared_outputs(
+    ws_a: &Path,
+    ws_b: &Path,
+    provenance: &TaskOutputProvenance,
+    from_cache_tasks: &[String],
+    out: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    for (raw_rel, tasks) in &provenance.output_to_tasks {
+        if !tasks
+            .iter()
+            .any(|task| is_from_cache_task(task, from_cache_tasks, provenance))
+        {
+            continue;
+        }
+        let Ok(clean_rel) = validate_normal_rel_path(raw_rel, Path::new(raw_rel)) else {
+            continue;
+        };
+        if is_internal_metadata_rel_path(&clean_rel) {
+            continue;
+        }
+        if has_symlink_component(ws_a, &clean_rel) || has_symlink_component(ws_b, &clean_rel) {
+            out.insert(clean_rel);
+            continue;
+        }
+        let meta_a = fs::symlink_metadata(ws_a.join(&clean_rel));
+        let meta_b = fs::symlink_metadata(ws_b.join(&clean_rel));
+        if matches!(&meta_a, Err(e) if e.kind() == ErrorKind::NotFound)
+            && matches!(&meta_b, Err(e) if e.kind() == ErrorKind::NotFound)
+        {
+            continue;
+        }
+        if meta_a
+            .as_ref()
+            .is_err_and(|e| e.kind() != ErrorKind::NotFound)
+            || meta_b
+                .as_ref()
+                .is_err_and(|e| e.kind() != ErrorKind::NotFound)
+        {
+            out.insert(clean_rel);
+            continue;
+        }
+        let is_dir_a = meta_a.as_ref().is_ok_and(|m| m.file_type().is_dir());
+        let is_dir_b = meta_b.as_ref().is_ok_and(|m| m.file_type().is_dir());
+        let is_non_dir_a = meta_a.as_ref().is_ok_and(|m| !m.file_type().is_dir());
+        let is_non_dir_b = meta_b.as_ref().is_ok_and(|m| !m.file_type().is_dir());
+
+        if is_non_dir_a || is_non_dir_b {
+            out.insert(clean_rel.clone());
+        }
+        if is_dir_a || is_dir_b {
+            let mut walked_any = false;
+            for abs_dir in [
+                is_dir_a.then(|| ws_a.join(&clean_rel)),
+                is_dir_b.then(|| ws_b.join(&clean_rel)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for entry in walkdir::WalkDir::new(&abs_dir).follow_links(false) {
+                    let entry = entry.with_context(|| {
+                        format!("failed to walk declared output '{}'", abs_dir.display())
+                    })?;
+                    let ft = entry.file_type();
+                    if ft.is_dir() {
+                        continue;
+                    }
+                    let Ok(sub_rel) = entry.path().strip_prefix(&abs_dir) else {
+                        continue;
+                    };
+                    let mut full_rel = clean_rel.clone();
+                    for part in collect_normal_rel_segments(sub_rel) {
+                        full_rel.push(part);
+                    }
+                    if !is_internal_metadata_rel_path(&full_rel) {
+                        out.insert(full_rel);
+                        walked_any = true;
+                    }
+                }
+            }
+            if !walked_any && (is_dir_a != is_dir_b) {
+                out.insert(clean_rel);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Collect relative output paths to compare between two workspaces.
 pub(crate) fn collect_output_paths(
     dir_a: &Path,
@@ -1358,6 +1491,7 @@ pub(crate) fn compare_build_outputs(
 /// Compare outputs between `dir_a` and `dir_b`, additionally checking `extra_roots_a` /
 /// `extra_roots_b` when scanning for embedded workspace roots (for example `dirA` inside a
 /// cached build output restored into `dirB`).
+#[cfg(test)]
 pub(crate) fn compare_build_outputs_with_extra_roots(
     dir_a: &Path,
     dir_b: &Path,
@@ -1366,7 +1500,42 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
     explicit_outputs: &[String],
     max_diff_entries: usize,
 ) -> Result<OutputComparisonSummary> {
-    let rel_paths = collect_output_paths(dir_a, dir_b, explicit_outputs)?;
+    compare_build_outputs_with_provenance(
+        dir_a,
+        dir_b,
+        extra_roots_a,
+        extra_roots_b,
+        explicit_outputs,
+        None,
+        max_diff_entries,
+    )
+}
+
+fn compare_build_outputs_with_provenance(
+    dir_a: &Path,
+    dir_b: &Path,
+    extra_roots_a: &[&Path],
+    extra_roots_b: &[&Path],
+    explicit_outputs: &[String],
+    provenance: Option<(&TaskOutputProvenance, &[String])>,
+    max_diff_entries: usize,
+) -> Result<OutputComparisonSummary> {
+    let mut rel_path_set: BTreeSet<PathBuf> =
+        collect_output_paths(dir_a, dir_b, explicit_outputs)?
+            .into_iter()
+            .collect();
+    if explicit_outputs.is_empty() {
+        if let Some((prov, from_cache_tasks)) = provenance {
+            collect_from_cache_declared_outputs(
+                dir_a,
+                dir_b,
+                prov,
+                from_cache_tasks,
+                &mut rel_path_set,
+            )?;
+        }
+    }
+    let rel_paths: Vec<PathBuf> = rel_path_set.into_iter().collect();
     let canon_a = fs::canonicalize(dir_a).unwrap_or_else(|_| dir_a.to_path_buf());
     let canon_b = fs::canonicalize(dir_b).unwrap_or_else(|_| dir_b.to_path_buf());
     let max_entries = if max_diff_entries == 0 {
@@ -2574,7 +2743,7 @@ fn is_explicitly_uncached_output(
         return false;
     }
     let all_owners_uncached_executed = owners.iter().all(|owner| {
-        if task_matches_set(from_cache_tasks, owner) {
+        if is_from_cache_task(owner, from_cache_tasks, provenance) {
             return false;
         }
         let outcome_b = lookup_task_outcome(outcomes_b, owner)
@@ -2871,21 +3040,22 @@ where
         });
     }
 
-    let cmp = compare_build_outputs_with_extra_roots(
-        &dir_b,
-        &dir_b_clean,
-        &[&dir_a],
-        &[],
-        &explicit_outputs,
-        cfg.max_diff_entries,
-    )?;
-
     let outcomes_a = parse_gradle_task_outcomes(&out_a.stdout, &out_a.stderr);
     let outcomes_b = parse_gradle_task_outcomes(&out_b.stdout, &out_b.stderr);
     let outcomes_clean = parse_gradle_task_outcomes(&out_clean.stdout, &out_clean.stderr);
     let provenance = collect_verify_cache_provenance(&dir_b, &dir_b_clean, &cfg.project_dir);
     let canon_b = fs::canonicalize(&dir_b).unwrap_or_else(|_| dir_b.to_path_buf());
     let from_cache_list = &runs[1].from_cache_tasks;
+
+    let cmp = compare_build_outputs_with_provenance(
+        &dir_b,
+        &dir_b_clean,
+        &[&dir_a],
+        &[],
+        &explicit_outputs,
+        Some((&provenance, from_cache_list)),
+        cfg.max_diff_entries,
+    )?;
 
     let mut attributed_diffs = Vec::new();
     let mut ignored_uncached_differing = Vec::new();
@@ -5952,5 +6122,217 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
             "verify-cache-task-outputs.json outputDir provenance must pass Relocatable: {report_init_fmt:?}"
         );
         assert_eq!(report_init_fmt.compared_outputs, 1);
+    }
+
+    #[test]
+    fn aa_stat_03_merges_from_cache_declared_outputs_under_default_excluded_dirs() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+
+        let valid_empty_zip: &[u8] =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["build".to_string()],
+            output_paths: Vec::new(),
+            gradle_args: Vec::new(),
+            max_diff_entries: 32,
+        };
+
+        // 1. FROM-CACHE `:reportTask` declares an output file under `build/reports/` that leaks
+        //    dirA's path via `.rewind/verify-cache-task-outputs.json`, while `build/libs/app.jar`
+        //    is identical. Must fail as NotRelocatable (EmbeddedAbsolutePath), never Relocatable!
+        let mut call_1 = 0usize;
+        let dir_a_path = std::sync::Mutex::new(None::<PathBuf>);
+        let report_leaked_file = verify_build_cache_with_runner(&cfg, |inv| {
+            call_1 += 1;
+            write_out(&inv.work_dir, "build/libs/app.jar", valid_empty_zip)?;
+            if call_1 == 1 {
+                *dir_a_path.lock().unwrap() = Some(inv.work_dir.clone());
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-jar"), valid_empty_zip)?;
+                write_out(
+                    &inv.work_dir,
+                    "build/reports/checkstyle/main.xml",
+                    format!("<report root=\"{}\"/>\n", inv.work_dir.display()).as_bytes(),
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :reportTask\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else if call_1 == 2 {
+                let dir_a = dir_a_path.lock().unwrap().clone().unwrap();
+                write_out(
+                    &inv.work_dir,
+                    "build/reports/checkstyle/main.xml",
+                    format!("<report root=\"{}\"/>\n", dir_a.display()).as_bytes(),
+                )?;
+                let prov = serde_json::json!({
+                    "tasks": [
+                        { "taskPath": ":jar", "outcome": "FROM-CACHE", "outputs": ["build/libs/app.jar"] },
+                        { "taskPath": ":reportTask", "outcome": "UP-TO-DATE", "outputs": ["build/reports/checkstyle/main.xml"] }
+                    ]
+                });
+                write_out(
+                    &inv.work_dir,
+                    ".rewind/verify-cache-task-outputs.json",
+                    serde_json::to_string(&prov)?.as_bytes(),
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar FROM-CACHE\n> Task :reportTask FROM-CACHE\nBUILD SUCCESSFUL\n"
+                        .to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                write_out(
+                    &inv.work_dir,
+                    "build/reports/checkstyle/main.xml",
+                    format!("<report root=\"{}\"/>\n", inv.work_dir.display()).as_bytes(),
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :reportTask\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert!(!report_leaked_file.relocatable);
+        assert_eq!(
+            report_leaked_file.verdict,
+            CacheRelocationVerdict::NotRelocatable
+        );
+        assert!(report_leaked_file.embedded_absolute_path);
+        assert!(report_leaked_file
+            .diffs
+            .iter()
+            .any(|d| d.relative_path == "build/reports/checkstyle/main.xml"));
+
+        // 2. FROM-CACHE task declares an output directory under `build/reports/` via
+        //    `cache-fingerprints.json` (`outputDirs`) with non-reproducible content, and another
+        //    under `build/tmp/`. Must fail as NotReproducible!
+        let mut call_2 = 0usize;
+        let report_non_repro_dir = verify_build_cache_with_runner(&cfg, |inv| {
+            call_2 += 1;
+            write_out(&inv.work_dir, "build/libs/app.jar", valid_empty_zip)?;
+            let manifest = serde_json::json!({
+                "tasks": [
+                    { "taskPath": ":jar", "outputFiles": ["build/libs/app.jar"] },
+                    { "taskPath": ":jacocoReport", "outputDirs": ["build/reports/jacoco/html"] }
+                ]
+            });
+            write_out(
+                &inv.work_dir,
+                "build/reports/rewind/cache-fingerprints.json",
+                serde_json::to_string(&manifest)?.as_bytes(),
+            )?;
+            if call_2 == 1 {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-jar"), valid_empty_zip)?;
+                write_out(
+                    &inv.work_dir,
+                    "build/reports/jacoco/html/index.html",
+                    b"<html>run=cached</html>\n",
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :jacocoReport\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else if call_2 == 2 {
+                write_out(
+                    &inv.work_dir,
+                    "build/reports/jacoco/html/index.html",
+                    b"<html>run=cached</html>\n",
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar FROM-CACHE\n> Task :jacocoReport FROM-CACHE\nBUILD SUCCESSFUL\n"
+                        .to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                write_out(
+                    &inv.work_dir,
+                    "build/reports/jacoco/html/index.html",
+                    b"<html>run=clean</html>\n",
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :jacocoReport\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert!(!report_non_repro_dir.relocatable);
+        assert_eq!(
+            report_non_repro_dir.verdict,
+            CacheRelocationVerdict::NotReproducible
+        );
+        assert!(report_non_repro_dir
+            .non_reproducible_outputs
+            .contains(&"build/reports/jacoco/html/index.html".to_string()));
+
+        // 3. Relocatable FROM-CACHE output under `build/reports/` via `task-io-manifest.json`
+        //    (plus optional absent declared output) passes cleanly and counts in `compared_outputs`.
+        let mut call_3 = 0usize;
+        let report_clean = verify_build_cache_with_runner(&cfg, |inv| {
+            call_3 += 1;
+            write_out(&inv.work_dir, "build/libs/app.jar", valid_empty_zip)?;
+            write_out(
+                &inv.work_dir,
+                "build/reports/summary.txt",
+                b"deterministic-report\n",
+            )?;
+            let manifest = serde_json::json!({
+                "tasks": [
+                    { "taskPath": ":jar", "outputFiles": ["build/libs/app.jar"] },
+                    {
+                        "taskPath": ":reportTask",
+                        "outputFiles": [
+                            "build/reports/summary.txt",
+                            "build/reports/optional-absent.txt"
+                        ]
+                    }
+                ]
+            });
+            write_out(
+                &inv.work_dir,
+                "build/reports/rewind/task-io-manifest.json",
+                serde_json::to_string(&manifest)?.as_bytes(),
+            )?;
+            if call_3 == 1 {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-jar"), valid_empty_zip)?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :reportTask\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else if call_3 == 2 {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar FROM-CACHE\n> Task :reportTask FROM-CACHE\nBUILD SUCCESSFUL\n"
+                        .to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\n> Task :reportTask\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert!(
+            report_clean.relocatable,
+            "deterministic FROM-CACHE report output must pass Relocatable: {report_clean:?}"
+        );
+        assert_eq!(report_clean.compared_outputs, 2);
+        assert_eq!(report_clean.identical_outputs, 2);
     }
 }

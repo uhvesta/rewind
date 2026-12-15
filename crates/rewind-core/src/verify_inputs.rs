@@ -339,6 +339,14 @@ fn normalize_manifest_path_for_overlap(
     }
 }
 
+struct ParsedManifestCandidate {
+    cand_order: usize,
+    path: PathBuf,
+    mtime: Option<std::time::SystemTime>,
+    has_dep_or_output_meta: bool,
+    tasks: BTreeMap<String, ParsedTaskFingerprint>,
+}
+
 fn load_declared_inputs_for_task(
     project_dir: &Path,
     task: &str,
@@ -349,10 +357,16 @@ fn load_declared_inputs_for_task(
         let parsed = parse_fingerprints_or_manifest(&p)?;
         (p, parsed)
     } else {
-        let existing: Vec<PathBuf> = manifest_candidate_paths(project_dir)
-            .into_iter()
-            .filter(|c| c.is_file())
-            .collect();
+        let mut existing: Vec<(usize, PathBuf, Option<std::time::SystemTime>)> =
+            manifest_candidate_paths(project_dir)
+                .into_iter()
+                .enumerate()
+                .filter(|(_, c)| c.is_file())
+                .map(|(idx, c)| {
+                    let mtime = fs::metadata(&c).and_then(|m| m.modified()).ok();
+                    (idx, c, mtime)
+                })
+                .collect();
         if existing.is_empty() {
             bail!(
                 "no cache-fingerprints.json or task-io-manifest.json found in '{}'",
@@ -360,48 +374,77 @@ fn load_declared_inputs_for_task(
             );
         }
 
+        // Prefer the newest manifest by modification time; break equal-mtime ties by candidate order.
+        existing.sort_by(|(idx_a, _, mtime_a), (idx_b, _, mtime_b)| {
+            mtime_b.cmp(mtime_a).then_with(|| idx_a.cmp(idx_b))
+        });
+
         let mut parsed_candidates = Vec::with_capacity(existing.len());
-        for cand_path in existing {
+        let mut first_parse_err: Option<anyhow::Error> = None;
+        for (cand_order, cand_path, mtime) in existing {
             match parse_fingerprints_or_manifest(&cand_path) {
-                Ok(parsed) => parsed_candidates.push((cand_path, parsed)),
+                Ok(parsed) => {
+                    let has_dep_or_output_meta = manifest_has_dep_or_output_metadata(&parsed);
+                    parsed_candidates.push(ParsedManifestCandidate {
+                        cand_order,
+                        path: cand_path,
+                        mtime,
+                        has_dep_or_output_meta,
+                        tasks: parsed,
+                    });
+                }
                 Err(err) => {
-                    if parsed_candidates.is_empty() && cand_path == manifest_candidate_paths(project_dir)[0] {
-                        return Err(err);
+                    if first_parse_err.is_none() {
+                        first_parse_err = Some(err);
                     }
                 }
             }
         }
         if parsed_candidates.is_empty() {
+            if let Some(err) = first_parse_err {
+                return Err(err);
+            }
             let p = resolve_manifest_path(project_dir, None)?;
             let parsed = parse_fingerprints_or_manifest(&p)?;
             (p, parsed)
         } else {
-            let rich_idx = parsed_candidates.iter().position(|(_, tmap)| {
-                tmap.keys().any(|k| task_matches(k, task))
-                    && manifest_has_dep_or_output_metadata(tmap)
+            // Sort newest mtime first; if two manifests have identical mtimes (e.g. coarse FS),
+            // break ties in favor of richer dependency/output metadata, then candidate order.
+            parsed_candidates.sort_by(|a, b| {
+                b.mtime
+                    .cmp(&a.mtime)
+                    .then_with(|| b.has_dep_or_output_meta.cmp(&a.has_dep_or_output_meta))
+                    .then_with(|| a.cand_order.cmp(&b.cand_order))
             });
-            let first_match_idx = parsed_candidates
-                .iter()
-                .position(|(_, tmap)| tmap.keys().any(|k| task_matches(k, task)));
-            let primary_idx = rich_idx.or(first_match_idx).unwrap_or(0);
 
-            let (primary_path, mut primary_tasks) = parsed_candidates.remove(primary_idx);
-            // Always merge dependency and producer output metadata from all sibling manifests
-            // (e.g. task-io-manifest.json) so partial cache-fingerprints.json entries (such as an
-            // output declared only on the target task) never skip upstream producer exclusions.
-            for (_, sibling_tasks) in parsed_candidates {
-                if !manifest_has_dep_or_output_metadata(&sibling_tasks) {
+            let primary_idx = parsed_candidates
+                .iter()
+                .position(|cand| cand.tasks.keys().any(|k| task_matches(k, task)))
+                .unwrap_or(0);
+
+            let primary = parsed_candidates.remove(primary_idx);
+            let primary_path = primary.path;
+            let mut primary_tasks = primary.tasks;
+
+            // Merge missing dependency and producer output metadata from sibling manifests
+            // (iterated newest-first) when absent in the newer primary manifest.
+            for sibling in parsed_candidates {
+                if !sibling.has_dep_or_output_meta {
                     continue;
                 }
-                for (sib_task, sib_fp) in sibling_tasks {
+                for (sib_task, sib_fp) in sibling.tasks {
                     if let Some((_, existing_fp)) = primary_tasks
                         .iter_mut()
                         .find(|(k, _)| task_matches(k, &sib_task))
                     {
-                        existing_fp.output_files.extend(sib_fp.output_files);
-                        for dep in sib_fp.depends_on {
-                            if !existing_fp.depends_on.iter().any(|d| task_matches(d, &dep)) {
-                                existing_fp.depends_on.push(dep);
+                        if existing_fp.output_files.is_empty() {
+                            existing_fp.output_files.extend(sib_fp.output_files);
+                        }
+                        if existing_fp.depends_on.is_empty() {
+                            for dep in sib_fp.depends_on {
+                                if !existing_fp.depends_on.iter().any(|d| task_matches(d, &dep)) {
+                                    existing_fp.depends_on.push(dep);
+                                }
                             }
                         }
                     } else if !sib_fp.output_files.is_empty() || !sib_fp.depends_on.is_empty() {
@@ -2136,7 +2179,14 @@ fn inspect_target_task_execution(
         };
 
         if task_matches(task_path, effective_target) {
-            exact_status = Some(status);
+            // Once a non-executed outcome (e.g. SKIPPED / UP-TO-DATE / FROM-CACHE) is seen for the
+            // target task, never let a nested `./gradlew` child's `> Task :target` overwrite it.
+            exact_status = Some(match exact_status {
+                Some(TargetTaskExecution::NotExecuted(prev)) => {
+                    TargetTaskExecution::NotExecuted(prev)
+                }
+                _ => status,
+            });
         } else if allow_short_fallback && task_short_name(task_path) == effective_target {
             short_status = Some(match short_status {
                 Some(TargetTaskExecution::NotExecuted(prev)) => {
@@ -4484,6 +4534,12 @@ pub fn apply_landlock_plan(_plan: &LandlockRulesetPlan) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn set_test_file_mtime_offset_secs(path: &Path, secs_ago: u64) {
+        let ts = std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(ts).unwrap();
+    }
 
     fn write_test_project(root: &Path) {
         fs::create_dir_all(root.join("src/main/resources")).unwrap();
@@ -9010,6 +9066,7 @@ mod tests {
             serde_json::to_string_pretty(&full_manifest).unwrap(),
         )
         .unwrap();
+        set_test_file_mtime_offset_secs(&root.join("build/reports/rewind/task-io-manifest.json"), 60);
 
         // Additional sibling manifest `.rewind/task-io-manifest.json` adds a transitive dependency.
         let dot_rewind_manifest = serde_json::json!({
@@ -9027,6 +9084,8 @@ mod tests {
             serde_json::to_string_pretty(&dot_rewind_manifest).unwrap(),
         )
         .unwrap();
+        set_test_file_mtime_offset_secs(&root.join(".rewind/task-io-manifest.json"), 60);
+        set_test_file_mtime_offset_secs(&root.join("build/reports/rewind/cache-fingerprints.json"), 10);
 
         let cfg = VerifyInputsConfig {
             project_dir: root.to_path_buf(),
@@ -9132,5 +9191,376 @@ mod tests {
         assert!(seen_args_declared
             .windows(2)
             .any(|w| w == ["-x", ":transitivePrep"]));
+    }
+
+    #[test]
+    fn aa_gbn_01_filtered_file_tree_manifest_stages_only_matched_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("data/sub")).unwrap();
+        fs::create_dir_all(root.join("unfiltered/empty_sub")).unwrap();
+        fs::create_dir_all(root.join("build/reports/rewind")).unwrap();
+        fs::write(root.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(root.join("settings.gradle"), "rootProject.name = 'filtered'\n").unwrap();
+        fs::write(root.join("build.gradle"), "// filtered\n").unwrap();
+        fs::write(root.join("data/in.txt"), "allowed\n").unwrap();
+        fs::write(root.join("data/secret.json"), "secret\n").unwrap();
+        fs::write(root.join("data/sub/nested.secret"), "nested-secret\n").unwrap();
+        fs::write(root.join("unfiltered/u.txt"), "unfiltered\n").unwrap();
+
+        let fingerprints = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":filteredConsumer",
+                    "hasActions": true,
+                    "inputFiles": [
+                        { "path": "data/in.txt" }
+                    ],
+                    "inputDirs": [],
+                    "outputFiles": [],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":unfilteredConsumer",
+                    "hasActions": true,
+                    "inputFiles": [
+                        { "path": "unfiltered/u.txt" }
+                    ],
+                    "inputDirs": [
+                        "unfiltered",
+                        "unfiltered/empty_sub"
+                    ],
+                    "outputFiles": [],
+                    "dependsOn": []
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&fingerprints).unwrap(),
+        )
+        .unwrap();
+
+        let filtered_cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":filteredConsumer".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+        let filtered_report = verify_task_inputs_with_runner(&filtered_cfg, |inv| {
+            assert!(inv.work_dir.join("data/in.txt").is_file());
+            assert!(!inv.work_dir.join("data/secret.json").exists());
+            assert!(!inv.work_dir.join("data/sub/nested.secret").exists());
+            let missing_abs = inv.work_dir.join("data/secret.json");
+            Ok(GradleInvocationOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!(
+                    "Execution failed for task ':filteredConsumer'.\n> java.nio.file.NoSuchFileException: {}",
+                    missing_abs.display()
+                ),
+            })
+        })
+        .unwrap();
+        assert!(!filtered_report.passed);
+        assert_eq!(filtered_report.declared_inputs, vec!["data/in.txt"]);
+        assert_eq!(filtered_report.missing_inputs.len(), 1);
+        assert_eq!(filtered_report.missing_inputs[0].missing_path, "data/secret.json");
+
+        let unfiltered_cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":unfilteredConsumer".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+        let unfiltered_report = verify_task_inputs_with_runner(&unfiltered_cfg, |inv| {
+            assert!(inv.work_dir.join("unfiltered/u.txt").is_file());
+            assert!(inv.work_dir.join("unfiltered/empty_sub").is_dir());
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :unfilteredConsumer\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(unfiltered_report.passed);
+    }
+
+    #[test]
+    fn aa_gbn_02_newer_manifest_overrides_stale_fingerprints_while_merging_missing_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("build/gen")).unwrap();
+        fs::create_dir_all(root.join("build/reports/rewind")).unwrap();
+        fs::create_dir_all(root.join(".rewind")).unwrap();
+        fs::write(root.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(root.join("settings.gradle"), "rootProject.name = 'freshness'\n").unwrap();
+        fs::write(root.join("build.gradle"), "// freshness\n").unwrap();
+        fs::write(root.join("src/stale.txt"), "stale\n").unwrap();
+        fs::write(root.join("src/fresh.txt"), "fresh\n").unwrap();
+        fs::write(root.join("build/gen/generated.txt"), "gen\n").unwrap();
+
+        // 1. Old stale cache-fingerprints.json (120s old): carries stale `src/stale.txt`,
+        //    outputFiles (making manifest_has_dep_or_output_metadata == true!), and `:oldDep`.
+        let stale_fp_path = root.join("build/reports/rewind/cache-fingerprints.json");
+        let stale_fp = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":staleProducer",
+                    "inputFiles": [],
+                    "outputFiles": ["build/stale/out.txt"],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":consumer",
+                    "inputFiles": [{ "path": "src/stale.txt" }],
+                    "outputFiles": ["build/consumer/old.txt"],
+                    "dependsOn": [":oldDep"]
+                }
+            ]
+        });
+        fs::write(&stale_fp_path, serde_json::to_string_pretty(&stale_fp).unwrap()).unwrap();
+        set_test_file_mtime_offset_secs(&stale_fp_path, 120);
+
+        // 2. Intermediate `.rewind/task-io-manifest.json` (60s old): carries `:producer` output
+        //    and `:consumer` dependsOn `[":producer"]`.
+        let dot_manifest_path = root.join(".rewind/task-io-manifest.json");
+        let dot_manifest = serde_json::json!({
+            "tasks": [
+                {
+                    "taskPath": ":producer",
+                    "declaredInputs": [],
+                    "declaredOutputs": ["build/gen/generated.txt"],
+                    "dependsOn": []
+                },
+                {
+                    "taskPath": ":consumer",
+                    "declaredInputs": ["src/stale.txt"],
+                    "declaredOutputs": [],
+                    "dependsOn": [":producer"]
+                }
+            ]
+        });
+        fs::write(&dot_manifest_path, serde_json::to_string_pretty(&dot_manifest).unwrap()).unwrap();
+        set_test_file_mtime_offset_secs(&dot_manifest_path, 60);
+
+        // 3. Newest `build/reports/rewind/task-io-manifest.json` (10s old): updated inputs
+        //    (`src/fresh.txt` + `build/gen/generated.txt`) with NO outputFiles or dependsOn
+        //    on `:consumer` itself. Must beat older `cache-fingerprints.json` and older
+        //    `.rewind/task-io-manifest.json`, while merging missing `:producer` / `dependsOn`.
+        let fresh_manifest_path = root.join("build/reports/rewind/task-io-manifest.json");
+        let fresh_manifest = serde_json::json!({
+            "tasks": [
+                {
+                    "taskPath": ":consumer",
+                    "declaredInputs": ["src/fresh.txt", "build/gen/generated.txt"],
+                    "declaredOutputs": [],
+                    "dependsOn": []
+                }
+            ]
+        });
+        fs::write(&fresh_manifest_path, serde_json::to_string_pretty(&fresh_manifest).unwrap()).unwrap();
+        set_test_file_mtime_offset_secs(&fresh_manifest_path, 10);
+
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":consumer".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        let mut seen_args = Vec::new();
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            seen_args = inv.args.clone();
+            assert!(inv.work_dir.join("src/fresh.txt").is_file());
+            assert!(inv.work_dir.join("build/gen/generated.txt").is_file());
+            assert!(
+                !inv.work_dir.join("src/stale.txt").exists(),
+                "Stale cache-fingerprints input must not be staged when task-io-manifest.json is newer"
+            );
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :consumer\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert!(report.passed);
+        assert!(
+            report
+                .manifest_source
+                .ends_with("build/reports/rewind/task-io-manifest.json"),
+            "Expected newest task-io-manifest.json, got {}",
+            report.manifest_source
+        );
+        assert_eq!(
+            report.declared_inputs,
+            vec![
+                "build/gen/generated.txt".to_string(),
+                "src/fresh.txt".to_string(),
+            ]
+        );
+        // Newer sibling `.rewind/task-io-manifest.json` fills missing `:consumer.dependsOn` (`:producer`),
+        // without pulling obsolete `:oldDep` from the older `cache-fingerprints.json` once filled.
+        assert!(seen_args.windows(2).any(|w| w == ["-x", ":producer"]));
+        assert!(seen_args.windows(2).any(|w| w == ["-x", ":staleProducer"]));
+        assert!(!seen_args.windows(2).any(|w| w == ["-x", ":oldDep"]));
+
+        // 4. Conversely, when `cache-fingerprints.json` is written NEWER than `task-io-manifest.json`
+        //    (e.g. removing `build/gen/generated.txt` and updating inputs to `src/stale.txt`),
+        //    `cache-fingerprints.json` must take precedence over the now-older `task-io-manifest.json`
+        //    while still merging missing `:producer` exclusion from the older manifest.
+        let newer_fp = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":consumer",
+                    "inputFiles": [{ "path": "src/stale.txt" }]
+                }
+            ]
+        });
+        fs::write(&stale_fp_path, serde_json::to_string_pretty(&newer_fp).unwrap()).unwrap();
+
+        let mut seen_args_fp = Vec::new();
+        let report_fp = verify_task_inputs_with_runner(&cfg, |inv| {
+            seen_args_fp = inv.args.clone();
+            assert!(inv.work_dir.join("src/stale.txt").is_file());
+            assert!(!inv.work_dir.join("src/fresh.txt").exists());
+            assert!(!inv.work_dir.join("build/gen/generated.txt").exists());
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :consumer\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report_fp.passed);
+        assert!(report_fp
+            .manifest_source
+            .ends_with("build/reports/rewind/cache-fingerprints.json"));
+        assert_eq!(report_fp.declared_inputs, vec!["src/stale.txt".to_string()]);
+        assert!(seen_args_fp.windows(2).any(|w| w == ["-x", ":producer"]));
+    }
+
+    #[test]
+    fn aa_gbn_03_nested_gradle_child_does_not_overwrite_non_executed_outer_target() {
+        let proj = tempfile::tempdir().unwrap();
+        let root = proj.path();
+        write_test_project(root);
+
+        let manifest = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":skipProbe",
+                    "hasActions": true,
+                    "inputFiles": [{ "path": "src/main/resources/declared.txt" }],
+                    "outputFiles": [],
+                    "dependsOn": []
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":skipProbe".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        // 1. Outer `:skipProbe` SKIPPED / UP-TO-DATE / FROM-CACHE / NO-SOURCE followed by
+        //    another task running nested `./gradlew :skipProbe` must stay inconclusive.
+        for outcome in ["SKIPPED", "UP-TO-DATE", "FROM-CACHE", "NO-SOURCE"] {
+            let report = verify_task_inputs_with_runner(&cfg, |_| {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: format!(
+                        "> Task :skipProbe {outcome}\n\
+                         > Task :nestedRunner\n\
+                         > Task :skipProbe\n\
+                         BUILD SUCCESSFUL in 100ms\n\
+                         1 actionable task: 1 executed\n\
+                         BUILD SUCCESSFUL in 200ms\n"
+                    ),
+                    stderr: String::new(),
+                })
+            })
+            .unwrap();
+            assert!(!report.passed, "Nested child falsely passed for outer {outcome}");
+            assert!(
+                report.inconclusive,
+                "Expected inconclusive for outer {outcome} + nested child"
+            );
+            assert!(
+                report.summary.contains(outcome),
+                "Expected '{outcome}' in summary: {}",
+                report.summary
+            );
+        }
+
+        // 2. Dependency running nested `./gradlew :skipProbe` BEFORE outer `> Task :skipProbe SKIPPED`
+        //    must also remain inconclusive (both with and without intermediate BUILD SUCCESSFUL).
+        for nested_stdout in [
+            "> Task :prep\n> Task :skipProbe\nBUILD SUCCESSFUL in 100ms\n> Task :skipProbe SKIPPED\nBUILD SUCCESSFUL in 200ms\n",
+            "> Task :prep\n> Task :skipProbe\n> Task :skipProbe SKIPPED\nBUILD SUCCESSFUL in 200ms\n",
+        ] {
+            let report = verify_task_inputs_with_runner(&cfg, |_| {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: nested_stdout.to_string(),
+                    stderr: String::new(),
+                })
+            })
+            .unwrap();
+            assert!(!report.passed, "Nested prep falsely passed for:\n{nested_stdout}");
+            assert!(report.inconclusive);
+            assert!(report.summary.contains("SKIPPED"), "{}", report.summary);
+        }
+
+        // 3. Genuine execution without any non-executed header passes cleanly.
+        let ok_report = verify_task_inputs_with_runner(&cfg, |_| {
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :dep\n> Task :skipProbe\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(ok_report.passed);
+        assert!(!ok_report.inconclusive);
+
+        // 4. End-to-end `verify_task_inputs` with a real child script simulating nested `./gradlew :skipProbe`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orig_gw = root.join("gradlew");
+            fs::write(
+                &orig_gw,
+                "#!/bin/sh\n\
+                 echo '> Task :skipProbe SKIPPED'\n\
+                 echo '> Task :runNested'\n\
+                 sh -c \"echo '> Task :skipProbe'; echo 'BUILD SUCCESSFUL in 10ms'\"\n\
+                 echo 'BUILD SUCCESSFUL in 20ms'\n\
+                 exit 0\n",
+            )
+            .unwrap();
+            fs::set_permissions(&orig_gw, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let e2e = verify_task_inputs(&cfg).unwrap();
+            assert!(!e2e.passed);
+            assert!(e2e.inconclusive);
+            assert!(e2e.summary.contains("SKIPPED"), "{}", e2e.summary);
+        }
     }
 }

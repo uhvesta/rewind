@@ -3338,9 +3338,23 @@ def _patched_Future_set_exception(self: Any, exception: Any) -> Any:
     return _orig.orig_Future_set_exception(self, exception)
 
 
+_CF_FUTURE_SEQ_LOCK = _orig.orig_Lock()
+_CF_FUTURE_NEXT_SEQ = 0
+
+
+def _next_cf_future_seq() -> int:
+    global _CF_FUTURE_NEXT_SEQ
+    with _CF_FUTURE_SEQ_LOCK:
+        _CF_FUTURE_NEXT_SEQ += 1
+        return _CF_FUTURE_NEXT_SEQ
+
+
 def _cf_future_sort_key(fut: Any) -> tuple[int, int]:
+    seq = getattr(fut, "_rewind_cf_seq", None)
+    if seq is not None:
+        return (0, int(seq))
     rid = getattr(fut, "_rewind_id", None)
-    return (0, int(rid)) if rid is not None else (1, id(fut))
+    return (1, int(rid)) if rid is not None else (2, id(fut))
 
 
 def _patched_Future_init(self: Any) -> None:
@@ -3348,11 +3362,13 @@ def _patched_Future_init(self: Any) -> None:
     if sys._getframe(1).f_globals.get("__name__") == "concurrent.futures.process":
         self._condition = _orig.orig_Condition(_orig.orig_raw_RLock())
         self._rewind_process_future = True
+    seq = _next_cf_future_seq()
+    self._rewind_cf_seq = seq
     sched = get_active_scheduler()
     if sched is not None and not sched._should_bypass_sync():
         self._rewind_id = sched.register_cf_future(self)
     else:
-        self._rewind_id = id(self)
+        self._rewind_id = seq
 
 
 def _patched_AcquireFutures_init(self: Any, futures: Any) -> None:
@@ -3364,8 +3380,7 @@ def _patched_Future_invoke_callbacks(self: Any) -> None:
     if sched is None or sched._should_bypass_sync() or len(self._done_callbacks) <= 1:
         _orig.orig_Future_invoke_callbacks(self)
         return
-    rid = getattr(self, "_rewind_id", None)
-    res_id = f"fut:{rid}" if rid is not None else "fut"
+    res_id = sched.get_cf_future_label(self)
     if not getattr(sched, "asyncio_order_chaos", False):
         # Future.add_done_callback documents registration order; only the opt-in chaos mode permutes.
         sched.emit_futures_event(
@@ -3394,13 +3409,14 @@ def _patched_Future_invoke_callbacks(self: Any) -> None:
 def _patched_yield_finished_futures(fs: list[Any], waiter: Any, ref_collect: Any) -> Any:
     sched = get_active_scheduler()
     if sched is not None and not sched._should_bypass_sync() and len(fs) > 1:
-        fs.sort(key=lambda f: getattr(f, "_rewind_id", id(f)))
+        fs.sort(key=_cf_future_sort_key)
+        labels_by_id = {id(f): sched.get_cf_future_label(f) for f in fs}
         fs[:] = sched.permute_futures(
             fs,
             op="futures.as_completed",
             res_id="as_completed",
             loc=_external_caller_loc(sched),
-            label_fn=lambda f: f"fut:{getattr(f, '_rewind_id', id(f))}",
+            label_fn=lambda f: labels_by_id[id(f)],
         )
     assert _orig.orig_cf_yield_finished_futures is not None
     return _orig.orig_cf_yield_finished_futures(fs, waiter, ref_collect)  # type: ignore[misc]
@@ -6519,7 +6535,53 @@ class _RewindAsyncioFuture(
                     sched.on_asyncio_future_observed(self)
 
 
-class _RewindAsyncioTask(asyncio.Task):
+def _assign_deterministic_asyncio_task_name(sched: Any, task: Any, *, force: bool = False) -> None:
+    if sched is None or task is None or sched._should_bypass_sync():
+        return
+    task_num = sched.register_asyncio_task(task)
+    if task_num <= 0:
+        return
+    get_name = getattr(task, "get_name", None)
+    set_name = getattr(task, "set_name", None)
+    if not callable(set_name):
+        return
+    if not force:
+        cur_name = get_name() if callable(get_name) else None
+        if not (
+            isinstance(cur_name, str)
+            and cur_name.startswith("Task-")
+            and cur_name[5:].isdigit()
+        ):
+            return
+    set_name(f"Task-{task_num}")
+
+
+class _RewindAsyncioTask(
+    _orig.orig_asyncio_Task,  # type: ignore[misc]
+    metaclass=_make_delegating_meta(_orig.orig_asyncio_Task),
+):
+    def __init__(
+        self,
+        coro: Any,
+        *,
+        loop: Any = None,
+        name: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        sched = get_active_scheduler()
+        if (
+            name is None
+            and kwargs.get("eager_start")
+            and sched is not None
+            and not sched._should_bypass_sync()
+        ):
+            task_num = sched.register_asyncio_task(self)
+            if task_num > 0:
+                name = f"Task-{task_num}"
+        super().__init__(coro, loop=loop, name=name, **kwargs)
+        if name is None and sched is not None and not sched._should_bypass_sync():
+            _assign_deterministic_asyncio_task_name(sched, self, force=True)
+
     def result(self) -> Any:
         try:
             return super().result()
@@ -6545,6 +6607,30 @@ class _RewindAsyncioTask(asyncio.Task):
                     and not sched._should_bypass_sync()
                 ):
                     sched.on_asyncio_future_observed(self)
+
+
+def _patched_asyncio_PyTask_init(
+    self: Any,
+    coro: Any,
+    *,
+    loop: Any = None,
+    name: Any = None,
+    **kwargs: Any,
+) -> None:
+    assert _orig.orig_asyncio_PyTask_init is not None
+    sched = get_active_scheduler()
+    if (
+        name is None
+        and kwargs.get("eager_start")
+        and sched is not None
+        and not sched._should_bypass_sync()
+    ):
+        task_num = sched.register_asyncio_task(self)
+        if task_num > 0:
+            name = f"Task-{task_num}"
+    _orig.orig_asyncio_PyTask_init(self, coro, loop=loop, name=name, **kwargs)
+    if name is None and sched is not None and not sched._should_bypass_sync():
+        _assign_deterministic_asyncio_task_name(sched, self, force=True)
 
 
 def _patched_BaseEventLoop_create_future(self: Any) -> Any:
@@ -6646,6 +6732,12 @@ def _patched_BaseEventLoop_create_task(
         else:
             task = _orig.orig_BaseEventLoop_create_task(self, coro, name=name, **kwargs)
     if sched is not None and not sched._should_bypass_sync():
+        if name is None:
+            _assign_deterministic_asyncio_task_name(
+                sched,
+                task,
+                force=(getattr(self, "_task_factory", None) is None),
+            )
         already_done = bool(hasattr(task, "done") and task.done())
         if not already_done:
             # O(1) per-loop bump; each loop turn re-counts its own tasks (completions) via set_active_asyncio_tasks.
@@ -6702,6 +6794,45 @@ def _asyncio_stdlib_wake(
     return result
 
 
+def _make_patched_asyncio_sync_init(orig_init: Any, prefix: str) -> Any:
+    @functools.wraps(orig_init)
+    def _patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        sched = get_active_scheduler()
+        if sched is not None and not sched._should_bypass_sync():
+            sched.get_asyncio_sync_label(self, prefix)
+
+    return _patched_init
+
+
+_patched_asyncio_Lock_init = _make_patched_asyncio_sync_init(_orig.orig_asyncio_Lock_init, "alock")
+_patched_asyncio_Event_init = _make_patched_asyncio_sync_init(_orig.orig_asyncio_Event_init, "aevent")
+_patched_asyncio_Condition_init = _make_patched_asyncio_sync_init(_orig.orig_asyncio_Condition_init, "acond")
+_patched_asyncio_Semaphore_init = _make_patched_asyncio_sync_init(_orig.orig_asyncio_Semaphore_init, "asem")
+_patched_asyncio_BoundedSemaphore_init = (
+    _make_patched_asyncio_sync_init(_orig.orig_asyncio_BoundedSemaphore_init, "asem")
+    if _orig.orig_asyncio_BoundedSemaphore_init is not None
+    else None
+)
+_patched_asyncio_Barrier_init = (
+    _make_patched_asyncio_sync_init(_orig.orig_asyncio_Barrier_init, "abarrier")
+    if _orig.orig_asyncio_Barrier_init is not None
+    else None
+)
+_patched_asyncio_Queue_init = _make_patched_asyncio_sync_init(_orig.orig_asyncio_Queue_init, "aqueue")
+_patched_asyncio_LifoQueue_init = (
+    _make_patched_asyncio_sync_init(_orig.orig_asyncio_LifoQueue_init, "aqueue")
+    if _orig.orig_asyncio_LifoQueue_init is not None
+    else None
+)
+_patched_asyncio_PriorityQueue_init = (
+    _make_patched_asyncio_sync_init(_orig.orig_asyncio_PriorityQueue_init, "aqueue")
+    if _orig.orig_asyncio_PriorityQueue_init is not None
+    else None
+)
+
+
+@functools.wraps(_orig.orig_asyncio_Lock_acquire)
 async def _patched_asyncio_Lock_acquire(self: Any) -> bool:
     res = await _orig.orig_asyncio_Lock_acquire(self)
     if res:
@@ -6711,6 +6842,7 @@ async def _patched_asyncio_Lock_acquire(self: Any) -> bool:
     return res
 
 
+@functools.wraps(_orig.orig_asyncio_Lock_release)
 def _patched_asyncio_Lock_release(self: Any) -> None:
     sched = get_active_scheduler()
     if sched is not None and not sched._should_bypass_sync() and getattr(self, "_locked", False):
@@ -6751,6 +6883,7 @@ def _patched_asyncio_Lock_wake_up_first(self: Any) -> None:
         fut.set_result(True)
 
 
+@functools.wraps(_orig.orig_asyncio_Event_set)
 def _patched_asyncio_Event_set(self: Any) -> None:
     sched = get_active_scheduler()
     if sched is None or sched._should_bypass_sync():
@@ -6788,6 +6921,7 @@ def _patched_asyncio_Event_set(self: Any) -> None:
             )
 
 
+@functools.wraps(_orig.orig_asyncio_Event_wait)
 async def _patched_asyncio_Event_wait(self: Any) -> bool:
     res = await _orig.orig_asyncio_Event_wait(self)
     if res:
@@ -6797,6 +6931,7 @@ async def _patched_asyncio_Event_wait(self: Any) -> bool:
     return res
 
 
+@functools.wraps(_orig.orig_asyncio_Event_clear)
 def _patched_asyncio_Event_clear(self: Any) -> None:
     sched = get_active_scheduler()
     if sched is not None and not sched._should_bypass_sync():
@@ -6804,6 +6939,7 @@ def _patched_asyncio_Event_clear(self: Any) -> None:
     _orig.orig_asyncio_Event_clear(self)
 
 
+@functools.wraps(_orig.orig_asyncio_Event_is_set)
 def _patched_asyncio_Event_is_set(self: Any) -> bool:
     flag = _orig.orig_asyncio_Event_is_set(self)
     if flag:
@@ -6817,6 +6953,7 @@ def _patched_asyncio_Event_is_set(self: Any) -> bool:
     return flag
 
 
+@functools.wraps(_orig.orig_asyncio_Condition_notify)
 def _patched_asyncio_Condition_notify(self: Any, n: int) -> None:
     sched = get_active_scheduler()
     if sched is None or sched._should_bypass_sync():
@@ -6857,6 +6994,7 @@ def _patched_asyncio_Condition_notify(self: Any, n: int) -> None:
                 fut.set_result(False)
 
 
+@functools.wraps(_orig.orig_asyncio_Condition_notify)
 def _patched_asyncio_Condition_notify_public(self: Any, n: int = 1) -> None:
     """3.10-3.12 entry point: there public ``notify`` does the waking itself (no ``_notify``)."""
     if not self.locked():
@@ -6864,6 +7002,7 @@ def _patched_asyncio_Condition_notify_public(self: Any, n: int = 1) -> None:
     _patched_asyncio_Condition_notify(self, n)
 
 
+@functools.wraps(_orig.orig_asyncio_Condition_wait)
 async def _patched_asyncio_Condition_wait(self: Any) -> bool:
     sched = get_active_scheduler()
     if sched is not None and sched.spurious_wakeups and not sched._should_bypass_sync():
@@ -6895,6 +7034,7 @@ async def _patched_asyncio_Condition_wait(self: Any) -> bool:
     return res
 
 
+@functools.wraps(_orig.orig_asyncio_Semaphore_acquire)
 async def _patched_asyncio_Semaphore_acquire(self: Any) -> bool:
     res = await _orig.orig_asyncio_Semaphore_acquire(self)
     if res:
@@ -6904,6 +7044,7 @@ async def _patched_asyncio_Semaphore_acquire(self: Any) -> bool:
     return res
 
 
+@functools.wraps(_orig.orig_asyncio_Semaphore_release)
 def _patched_asyncio_Semaphore_release(self: Any) -> None:
     sched = get_active_scheduler()
     if sched is not None and not sched._should_bypass_sync():
@@ -6984,6 +7125,7 @@ def _patched_asyncio_Queue_wakeup_next(self: Any, waiters: Any) -> None:
         chosen.set_result(None)
 
 
+@functools.wraps(_orig.orig_asyncio_Queue_put_nowait)
 def _patched_asyncio_Queue_put_nowait(self: Any, item: Any) -> None:
     sched = get_active_scheduler()
     if (
@@ -7013,6 +7155,7 @@ def _patched_asyncio_Queue_put_nowait(self: Any, item: Any) -> None:
         hb_vcs.append(snap)
 
 
+@functools.wraps(_orig.orig_asyncio_Queue_get_nowait)
 def _patched_asyncio_Queue_get_nowait(self: Any) -> Any:
     raw = _orig.orig_asyncio_Queue_get_nowait(self)
     if isinstance(raw, _PriorityHBEnvelope):
@@ -7206,6 +7349,8 @@ def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
         (_orig.orig_asyncio_tasks_gather, _patched_asyncio_gather),
         (_orig.orig_asyncio_Future, _RewindAsyncioFuture),
         (_orig.orig_asyncio_futures_Future, _RewindAsyncioFuture),
+        (_orig.orig_asyncio_Task, _RewindAsyncioTask),
+        (_orig.orig_asyncio_tasks_Task, _RewindAsyncioTask),
         (_orig.orig_os_urandom, _rewind_os_urandom),
         (_orig.orig_uuid1, _rewind_uuid1),
         (_orig.orig_uuid4, _rewind_uuid4),
@@ -7892,8 +8037,22 @@ def _deterministic_awaitable_value_key(
         return (3, repr(val))
     if isinstance(val, str):
         return (4, str(val))
-    if isinstance(val, bytes):
-        return (5, bytes(val))
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        cls = type(val)
+        type_name = f"{cls.__module__}.{cls.__qualname__}"
+        if isinstance(val, memoryview):
+            try:
+                return (
+                    5,
+                    type_name,
+                    0,
+                    val.tobytes(),
+                    str(val.format),
+                    tuple(val.shape) if val.shape is not None else (),
+                )
+            except (ValueError, BufferError, TypeError):
+                return (5, type_name, 1, b"", "", ())
+        return (5, type_name, 0, bytes(val), "", ())
     if isinstance(val, (datetime.datetime, datetime.date, datetime.time, datetime.timedelta)):
         cls = type(val)
         return (17, f"{cls.__module__}.{cls.__qualname__}", repr(val))
@@ -8896,6 +9055,10 @@ def install_patches(
     asyncio.BaseEventLoop.create_future = _patched_BaseEventLoop_create_future  # type: ignore[method-assign]
     asyncio.Future = _RewindAsyncioFuture  # type: ignore[misc, assignment]
     asyncio.futures.Future = _RewindAsyncioFuture  # type: ignore[misc, assignment]
+    asyncio.Task = _RewindAsyncioTask  # type: ignore[misc, assignment]
+    asyncio.tasks.Task = _RewindAsyncioTask  # type: ignore[misc, assignment]
+    if _orig.orig_asyncio_PyTask is not None and _orig.orig_asyncio_PyTask_init is not None:
+        _orig.orig_asyncio_PyTask.__init__ = _patched_asyncio_PyTask_init  # type: ignore[method-assign]
     asyncio.BaseEventLoop.call_at = _patched_BaseEventLoop_call_at
     asyncio.BaseEventLoop.time = _patched_BaseEventLoop_time
     asyncio.BaseEventLoop.run_in_executor = _patched_BaseEventLoop_run_in_executor
@@ -8937,13 +9100,16 @@ def install_patches(
                 _PATCHED_ALL_TASKS_REFS.append((mod, cur))
             except Exception:
                 pass
+    asyncio.locks.Lock.__init__ = _patched_asyncio_Lock_init  # type: ignore[method-assign]
     asyncio.locks.Lock.acquire = _patched_asyncio_Lock_acquire  # type: ignore[method-assign]
     asyncio.locks.Lock.release = _patched_asyncio_Lock_release  # type: ignore[method-assign]
     asyncio.locks.Lock._wake_up_first = _patched_asyncio_Lock_wake_up_first  # type: ignore[method-assign]
+    asyncio.locks.Event.__init__ = _patched_asyncio_Event_init  # type: ignore[method-assign]
     asyncio.locks.Event.set = _patched_asyncio_Event_set  # type: ignore[method-assign]
     asyncio.locks.Event.wait = _patched_asyncio_Event_wait  # type: ignore[method-assign]
     asyncio.locks.Event.clear = _patched_asyncio_Event_clear  # type: ignore[method-assign]
     asyncio.locks.Event.is_set = _patched_asyncio_Event_is_set  # type: ignore[method-assign]
+    asyncio.locks.Condition.__init__ = _patched_asyncio_Condition_init  # type: ignore[method-assign]
     setattr(
         asyncio.locks.Condition,
         _orig.orig_asyncio_Condition_notify_attr,
@@ -8952,11 +9118,22 @@ def install_patches(
         else _patched_asyncio_Condition_notify_public,
     )
     asyncio.locks.Condition.wait = _patched_asyncio_Condition_wait  # type: ignore[method-assign]
+    asyncio.locks.Semaphore.__init__ = _patched_asyncio_Semaphore_init  # type: ignore[method-assign]
+    if _patched_asyncio_BoundedSemaphore_init is not None:
+        asyncio.locks.BoundedSemaphore.__init__ = _patched_asyncio_BoundedSemaphore_init  # type: ignore[method-assign]
     asyncio.locks.Semaphore.acquire = _patched_asyncio_Semaphore_acquire  # type: ignore[method-assign]
     asyncio.locks.Semaphore.release = _patched_asyncio_Semaphore_release  # type: ignore[method-assign]
     asyncio.locks.Semaphore._wake_up_next = _patched_asyncio_Semaphore_wake_up_next  # type: ignore[method-assign]
-    if _orig.orig_asyncio_Barrier_cls is not None and _orig.orig_asyncio_Barrier_release is not None:
-        _orig.orig_asyncio_Barrier_cls._release = _patched_asyncio_Barrier_release  # type: ignore[attr-defined]
+    if _orig.orig_asyncio_Barrier_cls is not None:
+        if _patched_asyncio_Barrier_init is not None:
+            _orig.orig_asyncio_Barrier_cls.__init__ = _patched_asyncio_Barrier_init  # type: ignore[method-assign]
+        if _orig.orig_asyncio_Barrier_release is not None:
+            _orig.orig_asyncio_Barrier_cls._release = _patched_asyncio_Barrier_release  # type: ignore[attr-defined]
+    asyncio.queues.Queue.__init__ = _patched_asyncio_Queue_init  # type: ignore[method-assign]
+    if _patched_asyncio_LifoQueue_init is not None:
+        asyncio.queues.LifoQueue.__init__ = _patched_asyncio_LifoQueue_init  # type: ignore[method-assign]
+    if _patched_asyncio_PriorityQueue_init is not None:
+        asyncio.queues.PriorityQueue.__init__ = _patched_asyncio_PriorityQueue_init  # type: ignore[method-assign]
     asyncio.queues.Queue._wakeup_next = _patched_asyncio_Queue_wakeup_next  # type: ignore[method-assign]
     asyncio.queues.Queue.put_nowait = _patched_asyncio_Queue_put_nowait  # type: ignore[method-assign]
     asyncio.queues.Queue.get_nowait = _patched_asyncio_Queue_get_nowait  # type: ignore[method-assign]
@@ -9189,6 +9366,10 @@ def uninstall_patches() -> None:
     asyncio.BaseEventLoop.create_future = _orig.orig_BaseEventLoop_create_future  # type: ignore[method-assign]
     asyncio.Future = _orig.orig_asyncio_Future  # type: ignore[misc]
     asyncio.futures.Future = _orig.orig_asyncio_futures_Future  # type: ignore[misc]
+    asyncio.Task = _orig.orig_asyncio_Task  # type: ignore[misc]
+    asyncio.tasks.Task = _orig.orig_asyncio_tasks_Task  # type: ignore[misc]
+    if _orig.orig_asyncio_PyTask is not None and _orig.orig_asyncio_PyTask_init is not None:
+        _orig.orig_asyncio_PyTask.__init__ = _orig.orig_asyncio_PyTask_init  # type: ignore[method-assign]
     asyncio.BaseEventLoop.call_at = _orig.orig_BaseEventLoop_call_at
     asyncio.BaseEventLoop.time = _orig.orig_BaseEventLoop_time
     asyncio.BaseEventLoop.run_in_executor = _orig.orig_BaseEventLoop_run_in_executor
@@ -9223,20 +9404,34 @@ def uninstall_patches() -> None:
         except Exception:
             pass
     _PATCHED_ALL_TASKS_REFS.clear()
+    asyncio.locks.Lock.__init__ = _orig.orig_asyncio_Lock_init  # type: ignore[method-assign]
     asyncio.locks.Lock.acquire = _orig.orig_asyncio_Lock_acquire  # type: ignore[method-assign]
     asyncio.locks.Lock.release = _orig.orig_asyncio_Lock_release  # type: ignore[method-assign]
     asyncio.locks.Lock._wake_up_first = _orig.orig_asyncio_Lock_wake_up_first  # type: ignore[method-assign]
+    asyncio.locks.Event.__init__ = _orig.orig_asyncio_Event_init  # type: ignore[method-assign]
     asyncio.locks.Event.set = _orig.orig_asyncio_Event_set  # type: ignore[method-assign]
     asyncio.locks.Event.wait = _orig.orig_asyncio_Event_wait  # type: ignore[method-assign]
     asyncio.locks.Event.clear = _orig.orig_asyncio_Event_clear  # type: ignore[method-assign]
     asyncio.locks.Event.is_set = _orig.orig_asyncio_Event_is_set  # type: ignore[method-assign]
+    asyncio.locks.Condition.__init__ = _orig.orig_asyncio_Condition_init  # type: ignore[method-assign]
     setattr(asyncio.locks.Condition, _orig.orig_asyncio_Condition_notify_attr, _orig.orig_asyncio_Condition_notify)
     asyncio.locks.Condition.wait = _orig.orig_asyncio_Condition_wait  # type: ignore[method-assign]
+    asyncio.locks.Semaphore.__init__ = _orig.orig_asyncio_Semaphore_init  # type: ignore[method-assign]
+    if _orig.orig_asyncio_BoundedSemaphore_init is not None:
+        asyncio.locks.BoundedSemaphore.__init__ = _orig.orig_asyncio_BoundedSemaphore_init  # type: ignore[method-assign]
     asyncio.locks.Semaphore.acquire = _orig.orig_asyncio_Semaphore_acquire  # type: ignore[method-assign]
     asyncio.locks.Semaphore.release = _orig.orig_asyncio_Semaphore_release  # type: ignore[method-assign]
     asyncio.locks.Semaphore._wake_up_next = _orig.orig_asyncio_Semaphore_wake_up_next  # type: ignore[method-assign]
-    if _orig.orig_asyncio_Barrier_cls is not None and _orig.orig_asyncio_Barrier_release is not None:
-        _orig.orig_asyncio_Barrier_cls._release = _orig.orig_asyncio_Barrier_release  # type: ignore[attr-defined]
+    if _orig.orig_asyncio_Barrier_cls is not None:
+        if _orig.orig_asyncio_Barrier_init is not None:
+            _orig.orig_asyncio_Barrier_cls.__init__ = _orig.orig_asyncio_Barrier_init  # type: ignore[method-assign]
+        if _orig.orig_asyncio_Barrier_release is not None:
+            _orig.orig_asyncio_Barrier_cls._release = _orig.orig_asyncio_Barrier_release  # type: ignore[attr-defined]
+    asyncio.queues.Queue.__init__ = _orig.orig_asyncio_Queue_init  # type: ignore[method-assign]
+    if _orig.orig_asyncio_LifoQueue_init is not None:
+        asyncio.queues.LifoQueue.__init__ = _orig.orig_asyncio_LifoQueue_init  # type: ignore[method-assign]
+    if _orig.orig_asyncio_PriorityQueue_init is not None:
+        asyncio.queues.PriorityQueue.__init__ = _orig.orig_asyncio_PriorityQueue_init  # type: ignore[method-assign]
     asyncio.queues.Queue._wakeup_next = _orig.orig_asyncio_Queue_wakeup_next  # type: ignore[method-assign]
     asyncio.queues.Queue.put_nowait = _orig.orig_asyncio_Queue_put_nowait  # type: ignore[method-assign]
     asyncio.queues.Queue.get_nowait = _orig.orig_asyncio_Queue_get_nowait  # type: ignore[method-assign]

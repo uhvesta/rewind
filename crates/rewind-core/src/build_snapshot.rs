@@ -2655,7 +2655,7 @@ fn compose_orphan_cwd(parent: &PidCwd, child: &PidCwd) -> PidCwd {
         PidCwd::RelFromRoot(rel) if rel.is_empty() => parent.clone(),
         PidCwd::RelFromRoot(rel) => match parent {
             PidCwd::Absolute(abs) => {
-                let joined = lexically_normalize(&Path::new(abs).join(rel));
+                let joined = normalize_preserving_parent_dirs(&Path::new(abs).join(rel));
                 PidCwd::Absolute(normalize_slash(&joined.to_string_lossy()))
             }
             PidCwd::RelFromRoot(p_rel) => {
@@ -2664,7 +2664,8 @@ fn compose_orphan_cwd(parent: &PidCwd, child: &PidCwd) -> PidCwd {
                 } else {
                     Path::new(p_rel).join(rel)
                 };
-                let norm = normalize_slash(&lexically_normalize(&base).to_string_lossy());
+                let norm =
+                    normalize_slash(&normalize_preserving_parent_dirs(&base).to_string_lossy());
                 let clean = if norm == "." { String::new() } else { norm };
                 PidCwd::RelFromRoot(clean)
             }
@@ -2747,7 +2748,7 @@ impl TraceCwdTracker {
         let id = self.ensure_fs_id(pid);
         let next = if is_trace_abs_path(trimmed) {
             PidCwd::Absolute(normalize_slash(
-                &lexically_normalize(Path::new(trimmed)).to_string_lossy(),
+                &normalize_preserving_parent_dirs(Path::new(trimmed)).to_string_lossy(),
             ))
         } else {
             match self
@@ -2757,7 +2758,8 @@ impl TraceCwdTracker {
                 .unwrap_or_default()
             {
                 PidCwd::Absolute(abs) => {
-                    let joined = lexically_normalize(&Path::new(&abs).join(trimmed));
+                    let joined =
+                        normalize_preserving_parent_dirs(&Path::new(&abs).join(trimmed));
                     PidCwd::Absolute(normalize_slash(&joined.to_string_lossy()))
                 }
                 PidCwd::RelFromRoot(rel) => {
@@ -2766,7 +2768,9 @@ impl TraceCwdTracker {
                     } else {
                         Path::new(&rel).join(trimmed)
                     };
-                    let norm = normalize_slash(&lexically_normalize(&base).to_string_lossy());
+                    let norm = normalize_slash(
+                        &normalize_preserving_parent_dirs(&base).to_string_lossy(),
+                    );
                     let clean = if norm == "." { String::new() } else { norm };
                     PidCwd::RelFromRoot(clean)
                 }
@@ -2780,8 +2784,9 @@ impl TraceCwdTracker {
         let id = self.ensure_fs_id(pid);
         if let Some(dir) = dir_base.map(str::trim).filter(|s| !s.is_empty()) {
             if is_trace_abs_path(dir) {
-                let norm =
-                    normalize_slash(&lexically_normalize(Path::new(dir)).to_string_lossy());
+                let norm = normalize_slash(
+                    &normalize_preserving_parent_dirs(Path::new(dir)).to_string_lossy(),
+                );
                 self.set_cwd_for_id(id, PidCwd::Absolute(norm));
                 return;
             }
@@ -2790,7 +2795,7 @@ impl TraceCwdTracker {
         if let Some(annotated) = extract_angle_bracket_path(raw_fd) {
             if is_trace_abs_path(&annotated) {
                 let norm = normalize_slash(
-                    &lexically_normalize(Path::new(&annotated)).to_string_lossy(),
+                    &normalize_preserving_parent_dirs(Path::new(&annotated)).to_string_lossy(),
                 );
                 self.set_cwd_for_id(id, PidCwd::Absolute(norm));
                 return;
@@ -2914,11 +2919,11 @@ fn resolve_path_against_cwd(cwd: Option<&PidCwd>, raw_path: String) -> (String, 
         None => (raw_path, None),
         Some(PidCwd::RelFromRoot(rel)) if rel.is_empty() => (raw_path, None),
         Some(PidCwd::RelFromRoot(rel)) => {
-            let joined = lexically_normalize(&Path::new(rel).join(&raw_path));
+            let joined = normalize_preserving_parent_dirs(&Path::new(rel).join(&raw_path));
             (normalize_slash(&joined.to_string_lossy()), None)
         }
         Some(PidCwd::Absolute(abs)) => {
-            let joined = lexically_normalize(&Path::new(abs).join(&raw_path));
+            let joined = normalize_preserving_parent_dirs(&Path::new(abs).join(&raw_path));
             (normalize_slash(&joined.to_string_lossy()), None)
         }
         Some(PidCwd::Unresolved(reason)) => (raw_path, Some(reason.clone())),
@@ -2936,7 +2941,7 @@ fn resolve_dir_base_and_pathname_with_cwd(
     }
     if let Some(dir) = base_dir.map(str::trim).filter(|s| !s.is_empty()) {
         if is_trace_abs_path(dir) {
-            let joined = lexically_normalize(&Path::new(dir).join(&raw_path));
+            let joined = normalize_preserving_parent_dirs(&Path::new(dir).join(&raw_path));
             return (normalize_slash(&joined.to_string_lossy()), None);
         }
     }
@@ -2945,7 +2950,8 @@ fn resolve_dir_base_and_pathname_with_cwd(
     };
     if let Some(annotated) = extract_angle_bracket_path(raw_fd) {
         if is_trace_abs_path(&annotated) {
-            let joined = lexically_normalize(&Path::new(&annotated).join(&raw_path));
+            let joined =
+                normalize_preserving_parent_dirs(&Path::new(&annotated).join(&raw_path));
             return (normalize_slash(&joined.to_string_lossy()), None);
         }
         return (raw_path, Some(raw_fd.to_string()));
@@ -2973,6 +2979,39 @@ fn extract_angle_bracket_path(arg: &str) -> Option<String> {
         None
     } else {
         Some(unescape_trace_path(inner))
+    }
+}
+
+fn extract_return_fd_path(after_paren: &str) -> Option<String> {
+    let rest = after_paren.trim().strip_prefix('=')?.trim_start();
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 {
+        return None;
+    }
+    let after_fd = &rest[digit_len..];
+    if !after_fd.starts_with('<') {
+        return None;
+    }
+    let trimmed = after_fd.trim_end();
+    let candidate = if let Some(dur_idx) = trimmed.rfind(" <") {
+        let suffix = &trimmed[dur_idx + 2..];
+        if let Some(dur) = suffix.strip_suffix('>') {
+            if !dur.is_empty() && dur.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                trimmed[..dur_idx].trim_end()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let path = extract_angle_bracket_path(candidate)?;
+    if is_trace_abs_path(&path) {
+        Some(path)
+    } else {
+        None
     }
 }
 
@@ -3293,12 +3332,16 @@ fn parse_trace_line_with_state(
             None
         }
         "open" | "open_nocancel" => {
-            let raw_path = parts
-                .first()
-                .and_then(|p| extract_first_quoted_string(p))
-                .or_else(|| quoted.first().cloned())?;
-            let cwd = cwd_tracker.cwd_for_pid(pid_key);
-            let (path, unresolved_dirfd) = resolve_path_against_cwd(Some(&cwd), raw_path);
+            let (path, unresolved_dirfd) = if let Some(fd_path) = extract_return_fd_path(after) {
+                (fd_path, None)
+            } else {
+                let raw_path = parts
+                    .first()
+                    .and_then(|p| extract_first_quoted_string(p))
+                    .or_else(|| quoted.first().cloned())?;
+                let cwd = cwd_tracker.cwd_for_pid(pid_key);
+                resolve_path_against_cwd(Some(&cwd), raw_path)
+            };
             let flags = parts.get(1).map(String::as_str).unwrap_or("");
             let op = if is_write_open_flags(flags) {
                 BuildSyscallOp::OpenWrite
@@ -3315,16 +3358,20 @@ fn parse_trace_line_with_state(
             })
         }
         "openat" => {
-            let raw_path = parts
-                .get(1)
-                .and_then(|p| extract_first_quoted_string(p))
-                .or_else(|| quoted.first().cloned())?;
-            let cwd = cwd_tracker.cwd_for_pid(pid_key);
-            let (path, unresolved_dirfd) = resolve_dirfd_pathname_with_cwd(
-                parts.first().map(String::as_str),
-                Some(&cwd),
-                raw_path,
-            );
+            let (path, unresolved_dirfd) = if let Some(fd_path) = extract_return_fd_path(after) {
+                (fd_path, None)
+            } else {
+                let raw_path = parts
+                    .get(1)
+                    .and_then(|p| extract_first_quoted_string(p))
+                    .or_else(|| quoted.first().cloned())?;
+                let cwd = cwd_tracker.cwd_for_pid(pid_key);
+                resolve_dirfd_pathname_with_cwd(
+                    parts.first().map(String::as_str),
+                    Some(&cwd),
+                    raw_path,
+                )
+            };
             let flags = parts.get(2).map(String::as_str).unwrap_or("");
             let op = if is_write_open_flags(flags) {
                 BuildSyscallOp::OpenWrite
@@ -3341,16 +3388,20 @@ fn parse_trace_line_with_state(
             })
         }
         "openat2" => {
-            let raw_path = parts
-                .get(1)
-                .and_then(|p| extract_first_quoted_string(p))
-                .or_else(|| quoted.first().cloned())?;
-            let cwd = cwd_tracker.cwd_for_pid(pid_key);
-            let (path, unresolved_dirfd) = resolve_dirfd_pathname_with_cwd(
-                parts.first().map(String::as_str),
-                Some(&cwd),
-                raw_path,
-            );
+            let (path, unresolved_dirfd) = if let Some(fd_path) = extract_return_fd_path(after) {
+                (fd_path, None)
+            } else {
+                let raw_path = parts
+                    .get(1)
+                    .and_then(|p| extract_first_quoted_string(p))
+                    .or_else(|| quoted.first().cloned())?;
+                let cwd = cwd_tracker.cwd_for_pid(pid_key);
+                resolve_dirfd_pathname_with_cwd(
+                    parts.first().map(String::as_str),
+                    Some(&cwd),
+                    raw_path,
+                )
+            };
             let raw_how = parts.get(2).map(String::as_str).unwrap_or("");
             let flags = if let Some(idx) = raw_how.find("flags=") {
                 let after = &raw_how[idx + "flags=".len()..];
@@ -3385,7 +3436,8 @@ fn parse_trace_line_with_state(
                             return Some(BuildSyscallEvent {
                                 op: BuildSyscallOp::OpenRead,
                                 path: normalize_slash(
-                                    &lexically_normalize(Path::new(&base)).to_string_lossy(),
+                                    &normalize_preserving_parent_dirs(Path::new(&base))
+                                        .to_string_lossy(),
                                 ),
                                 dst_path: None,
                                 unresolved_dirfd: None,
@@ -3868,6 +3920,20 @@ pub fn load_declared_io_from_project(
     Ok((manifest_path.display().to_string(), inputs, outputs))
 }
 
+fn normalize_preserving_parent_dirs(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
 fn lexically_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -3889,6 +3955,67 @@ fn lexically_normalize(path: &Path) -> PathBuf {
     out
 }
 
+fn step_path_with_symlinks(
+    mut cur: PathBuf,
+    tail: &Path,
+    floor: Option<&Path>,
+) -> Option<PathBuf> {
+    for comp in tail.components() {
+        match comp {
+            Component::Prefix(p) => {
+                if floor.is_some() {
+                    return None;
+                }
+                cur.push(p.as_os_str());
+            }
+            Component::RootDir => {
+                if floor.is_some() {
+                    return None;
+                }
+                cur.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if floor.is_some_and(|f| cur == f) {
+                    return None;
+                }
+                match cur.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        cur.pop();
+                    }
+                    Some(Component::RootDir) | Some(Component::Prefix(_)) if floor.is_none() => {}
+                    Some(Component::ParentDir) | None if floor.is_none() => {
+                        cur.push(Component::ParentDir.as_os_str());
+                    }
+                    _ => return None,
+                }
+                if !cur.components().any(|c| matches!(c, Component::ParentDir)) {
+                    if let Ok(canon) = fs::canonicalize(&cur) {
+                        cur = canon;
+                    }
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if !cur.components().any(|c| matches!(c, Component::ParentDir)) {
+                    if let Ok(canon) = fs::canonicalize(&cur) {
+                        cur = canon;
+                    }
+                }
+            }
+        }
+    }
+    Some(cur)
+}
+
+fn resolve_abs_with_symlinks(abs_path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(abs_path) {
+        return canon;
+    }
+    step_path_with_symlinks(PathBuf::new(), abs_path, None)
+        .unwrap_or_else(|| abs_path.to_path_buf())
+}
+
 fn resolve_trace_path_in_project(
     raw_path: &str,
     project_dir: &Path,
@@ -3899,29 +4026,41 @@ fn resolve_trace_path_in_project(
         return None;
     }
     let p = Path::new(trimmed);
+    let vm_ws = Path::new(DEFAULT_VM_WORKSPACE);
     let rel_str = if p.is_absolute() {
-        let norm_p = lexically_normalize(p);
-        let norm_proj = lexically_normalize(project_dir);
-        let vm_ws = Path::new(DEFAULT_VM_WORKSPACE);
-        if let Ok(rel) = norm_p.strip_prefix(&norm_proj) {
+        let resolved_p = if !vm_ws.exists() {
+            if let Ok(vm_rel) = p.strip_prefix(vm_ws) {
+                step_path_with_symlinks(
+                    canonical_project.to_path_buf(),
+                    vm_rel,
+                    Some(canonical_project),
+                )?
+            } else {
+                resolve_abs_with_symlinks(p)
+            }
+        } else {
+            resolve_abs_with_symlinks(p)
+        };
+        let norm_proj = resolve_abs_with_symlinks(project_dir);
+        if let Ok(rel) = resolved_p.strip_prefix(canonical_project) {
             normalize_slash(&rel.to_string_lossy())
-        } else if let Ok(rel) = norm_p.strip_prefix(canonical_project) {
+        } else if let Ok(rel) = resolved_p.strip_prefix(&norm_proj) {
             normalize_slash(&rel.to_string_lossy())
-        } else if let Ok(rel) = norm_p.strip_prefix(vm_ws) {
+        } else if let Ok(rel) = resolved_p.strip_prefix(vm_ws) {
             normalize_slash(&rel.to_string_lossy())
         } else {
             return None;
         }
     } else {
-        let norm_rel = normalize_slash(&lexically_normalize(p).to_string_lossy());
-        if norm_rel.starts_with("..") {
-            let norm_abs = lexically_normalize(&canonical_project.join(&norm_rel));
-            let Ok(rel) = norm_abs.strip_prefix(canonical_project) else {
+        let resolved_abs = resolve_abs_with_symlinks(&canonical_project.join(p));
+        if let Ok(rel) = resolved_abs.strip_prefix(canonical_project) {
+            normalize_slash(&rel.to_string_lossy())
+        } else {
+            let norm_proj = resolve_abs_with_symlinks(project_dir);
+            let Ok(rel) = resolved_abs.strip_prefix(&norm_proj) else {
                 return None;
             };
             normalize_slash(&rel.to_string_lossy())
-        } else {
-            norm_rel
         }
     };
 
@@ -7713,5 +7852,108 @@ mod tests {
             reads_sibling,
             vec!["newer_sibling/p_newer.txt", "newer_sibling/c_newer.txt"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aa_stat_04_syscall_audit_prefers_strace_y_return_fd_and_canonicalizes_symlinks_before_dotdot()
+    {
+        use std::os::unix::fs::symlink;
+
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::create_dir_all(proj.path().join("src/declared")).unwrap();
+        fs::create_dir_all(proj.path().join("secret/sub")).unwrap();
+        fs::write(proj.path().join("src/declared/ok.txt"), "ok\n").unwrap();
+        fs::write(proj.path().join("secret/data.txt"), "top-secret\n").unwrap();
+        symlink(
+            proj.path().join("secret/sub"),
+            proj.path().join("src/declared/link"),
+        )
+        .unwrap();
+
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":app",
+                    "inputFiles": ["src/declared"],
+                    "outputFiles": ["build/classes/App.class"]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let p = proj.path().display().to_string();
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+
+        // 1. `strace -y` return fd path annotation (`= 3<...>`) is preferred for open/openat/openat2
+        //    (including with `-T` duration suffix and unresolved dirfd).
+        let trace_with_y = format!(
+            "\
+10 openat(AT_FDCWD, \"{p}/src/declared/link/../data.txt\", O_RDONLY) = 3<{p}/secret/data.txt>
+10 open(\"{p}/src/declared/alias.txt\", O_RDONLY) = 4<{p}/secret/via_open.txt> <0.000014>
+10 openat2(5, \"relative_via_unresolved_dirfd.txt\", {{flags=O_RDONLY}}, 24) = 6<{p}/secret/via_openat2.txt>
+"
+        );
+        let rep_y = audit_build_syscalls_from_trace(&cfg, &trace_with_y, "strace").unwrap();
+        assert!(!rep_y.passed);
+        let reads_y: Vec<&str> = rep_y.undeclared_reads.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            reads_y,
+            vec![
+                "secret/data.txt",
+                "secret/via_open.txt",
+                "secret/via_openat2.txt",
+            ],
+            "unexpected reads with strace -y return fd paths: {reads_y:?}"
+        );
+
+        // 2. Without return fd `-y` annotations (including `newfstatat`, relative `openat`,
+        //    `chdir` + `..`, annotated dirfd + `..`, and non-existent target leaf), intermediate
+        //    symlinks must be canonicalized BEFORE collapsing `..`!
+        let trace_without_y = format!(
+            "\
+20 openat(AT_FDCWD, \"{p}/src/declared/link/../data.txt\", O_RDONLY) = 3
+20 openat(AT_FDCWD, \"src/declared/link/../missing_after_traversal.txt\", O_RDONLY) = 4
+20 newfstatat(AT_FDCWD, \"/workspace/src/declared/link/../stat_data.txt\", {{st_mode=S_IFREG|0644}}, 0) = 0
+20 openat(7<{p}/src/declared/link>, \"../via_dirfd.txt\", O_RDONLY) = 5
+20 chdir(\"{p}/src/declared/link\") = 0
+20 openat(AT_FDCWD, \"../via_chdir.txt\", O_RDONLY) = 6
+"
+        );
+        let rep_no_y = audit_build_syscalls_from_trace(&cfg, &trace_without_y, "strace").unwrap();
+        assert!(!rep_no_y.passed);
+        let reads_no_y: Vec<&str> = rep_no_y
+            .undeclared_reads
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            reads_no_y,
+            vec![
+                "secret/data.txt",
+                "secret/missing_after_traversal.txt",
+                "secret/stat_data.txt",
+                "secret/via_dirfd.txt",
+                "secret/via_chdir.txt",
+            ],
+            "symlink + `..` traversal must resolve to secret/* rather than false-clean src/declared/*: {reads_no_y:?}"
+        );
+
+        // 3. Legitimate read inside declared directory still passes cleanly.
+        let trace_ok = format!(
+            "30 openat(AT_FDCWD, \"{p}/src/declared/ok.txt\", O_RDONLY) = 3<{p}/src/declared/ok.txt>\n"
+        );
+        let rep_ok = audit_build_syscalls_from_trace(&cfg, &trace_ok, "strace").unwrap();
+        assert!(rep_ok.passed, "declared read should pass: {rep_ok:#?}");
     }
 }

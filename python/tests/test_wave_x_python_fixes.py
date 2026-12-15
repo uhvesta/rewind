@@ -813,7 +813,8 @@ def test_x_py_04_asyncio_replay_distinguishes_bound_future_and_task_receivers(
         if not was_patched:
             patch.install_patches()
         pre_cf = concurrent.futures.Future()
-        assert pre_cf._rewind_id == id(pre_cf)  # type: ignore[attr-defined]
+        assert pre_cf._rewind_id != id(pre_cf)  # type: ignore[attr-defined]
+        assert pre_cf._rewind_id == pre_cf._rewind_cf_seq  # type: ignore[attr-defined]
     finally:
         if not was_patched:
             patch.uninstall_patches()

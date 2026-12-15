@@ -2296,7 +2296,12 @@ internal object RewindHermeticityAuditor {
         if (raw == null || depth > 4) return
         val unwrapped = unwrapProviderValue(raw) ?: return
         when (unwrapped) {
-            is org.gradle.api.file.DirectoryTree -> out.add(unwrapped.dir)
+            is org.gradle.api.file.DirectoryTree -> {
+                // Filtered file trees must only stage matched files, never their unrestricted root dir.
+                if (runCatching { unwrapped.patterns.isEmpty }.getOrDefault(false)) {
+                    out.add(unwrapped.dir)
+                }
+            }
             is Directory -> out.add(unwrapped.asFile)
             is File -> if (unwrapped.isDirectory) out.add(unwrapped)
             is Path -> unwrapped.toFile().takeIf { it.isDirectory }?.let { out.add(it) }
@@ -2316,6 +2321,9 @@ internal object RewindHermeticityAuditor {
                 for (f in unwrapped.files) {
                     if (f.isDirectory) out.add(f)
                 }
+            }
+            is Array<*> -> for (elem in unwrapped) {
+                extractDirectoryRootsFromPropertyValue(elem, out, depth + 1)
             }
             is Iterable<*> -> for (elem in unwrapped) {
                 extractDirectoryRootsFromPropertyValue(elem, out, depth + 1)

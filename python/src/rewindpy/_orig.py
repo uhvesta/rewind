@@ -292,6 +292,13 @@ orig_BaseEventLoop_create_future = _asyncio.BaseEventLoop.create_future
 orig_asyncio_Future = _asyncio.Future
 orig_asyncio_futures_Future = _asyncio_futures.Future
 orig_asyncio_Task = _asyncio.Task
+orig_asyncio_tasks_Task = _asyncio_tasks.Task
+orig_asyncio_PyTask = getattr(_asyncio_tasks, "_PyTask", None)
+orig_asyncio_PyTask_init = (
+    getattr(orig_asyncio_PyTask, "__init__", None)
+    if orig_asyncio_PyTask is not None and orig_asyncio_PyTask is not orig_asyncio_Task
+    else None
+)
 orig_BaseEventLoop_call_at = _asyncio.BaseEventLoop.call_at
 orig_BaseEventLoop_time = _asyncio.BaseEventLoop.time
 orig_BaseEventLoop_run_in_executor = _asyncio.BaseEventLoop.run_in_executor
@@ -321,28 +328,41 @@ orig_asyncio_GatheringFuture_init = (
     if orig_asyncio_GatheringFuture is not None
     else None
 )
+orig_asyncio_Lock_init = _asyncio_locks.Lock.__init__
 orig_asyncio_Lock_acquire = _asyncio_locks.Lock.acquire
 orig_asyncio_Lock_release = _asyncio_locks.Lock.release
 orig_asyncio_Lock_wake_up_first = _asyncio_locks.Lock._wake_up_first
+orig_asyncio_Event_init = _asyncio_locks.Event.__init__
 orig_asyncio_Event_wait = _asyncio_locks.Event.wait
 orig_asyncio_Event_set = _asyncio_locks.Event.set
 orig_asyncio_Event_clear = _asyncio_locks.Event.clear
 orig_asyncio_Event_is_set = _asyncio_locks.Event.is_set
+orig_asyncio_Condition_init = _asyncio_locks.Condition.__init__
 orig_asyncio_Condition_notify = getattr(_asyncio_locks.Condition, "_notify", None) or getattr(
     _asyncio_locks.Condition, "notify", None
 )
 # The member that actually wakes waiters: private ``_notify`` on 3.13+, public ``notify`` on 3.10-3.12.
 orig_asyncio_Condition_notify_attr = "_notify" if hasattr(_asyncio_locks.Condition, "_notify") else "notify"
 orig_asyncio_Condition_wait = _asyncio_locks.Condition.wait
+orig_asyncio_Semaphore_init = _asyncio_locks.Semaphore.__init__
+orig_asyncio_BoundedSemaphore_init = _asyncio_locks.BoundedSemaphore.__dict__.get("__init__")
 orig_asyncio_Semaphore_acquire = _asyncio_locks.Semaphore.acquire
 orig_asyncio_Semaphore_release = _asyncio_locks.Semaphore.release
 orig_asyncio_Semaphore_wake_up_next = _asyncio_locks.Semaphore._wake_up_next
 orig_asyncio_Barrier_cls = getattr(_asyncio_locks, "Barrier", None)
+orig_asyncio_Barrier_init = (
+    orig_asyncio_Barrier_cls.__dict__.get("__init__")
+    if orig_asyncio_Barrier_cls is not None
+    else None
+)
 orig_asyncio_Barrier_release = (
     getattr(orig_asyncio_Barrier_cls, "_release", None)
     if orig_asyncio_Barrier_cls is not None
     else None
 )
+orig_asyncio_Queue_init = _asyncio_queues.Queue.__init__
+orig_asyncio_LifoQueue_init = _asyncio_queues.LifoQueue.__dict__.get("__init__")
+orig_asyncio_PriorityQueue_init = _asyncio_queues.PriorityQueue.__dict__.get("__init__")
 orig_asyncio_Queue_wakeup_next = _asyncio_queues.Queue._wakeup_next
 orig_asyncio_Queue_put_nowait = _asyncio_queues.Queue.put_nowait
 orig_asyncio_Queue_get_nowait = _asyncio_queues.Queue.get_nowait

@@ -529,7 +529,7 @@ public final class RewindAqsHooks {
             if (list == null) {
                 return;
             }
-            int idx = list.indexOf(t);
+            int idx = identityIndexOf(list, t);
             if (idx < 0) {
                 return;
             }
@@ -564,9 +564,18 @@ public final class RewindAqsHooks {
             if (self == null) {
                 return list.size();
             }
-            int idx = list.indexOf(self);
+            int idx = identityIndexOf(list, self);
             return idx < 0 ? list.size() : idx;
         }
+    }
+
+    private static int identityIndexOf(ArrayList<Thread> list, Thread target) {
+        for (int i = 0, n = list.size(); i < n; i++) {
+            if (list.get(i) == target) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /** Test seam: registered managed waiters of {@code sync}. */

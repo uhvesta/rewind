@@ -566,7 +566,7 @@ pub fn scan_jar_class_entries(
 
         pos = next_pos;
 
-        if manifest_cand.is_none() && is_manifest_path(&raw_name) {
+        if is_manifest_path(&raw_name) {
             manifest_cand = Some(CdCandidate {
                 raw_name,
                 internal_name: String::new(),
@@ -621,10 +621,11 @@ pub fn scan_jar_class_entries(
                 selected.insert(key, candidate);
                 skipped_multi_release += 1;
             }
-            Some(existing) => {
-                if candidate.version > 0 || existing.version > 0 {
-                    skipped_multi_release += 1;
-                }
+            Some(existing) if candidate.version == existing.version => {
+                selected.insert(key, candidate);
+            }
+            Some(_) => {
+                skipped_multi_release += 1;
             }
             None => {
                 selected.insert(key, candidate);
@@ -1662,7 +1663,7 @@ mod tests {
                 },
                 ZipEntrySpec {
                     name: "com/example/Foo.class".to_string(),
-                    data: dup_base_foo,
+                    data: dup_base_foo.clone(),
                     deflate: false,
                     use_zip64: false,
                 },
@@ -1672,8 +1673,100 @@ mod tests {
         let (classes_shaded, skipped_shaded) =
             scan_jar_class_entries(&shaded_jar, "shaded.jar", None).unwrap();
         assert_eq!(classes_shaded.len(), 1);
-        assert_eq!(classes_shaded[0].bytes, base_foo);
+        assert_eq!(classes_shaded[0].bytes, dup_base_foo);
         assert_eq!(skipped_shaded, 0);
+    }
+
+    #[test]
+    fn aa_stat_01_duplicate_jar_entries_retain_last_entry_matching_zipfile_get_entry() {
+        let mut first_cls = ClassBuilder::new("com/example/Dup");
+        first_cls.version(52, 0);
+        first_cls.add_field(0x0001, "fromFirst", "I");
+        let first_bytes = first_cls.build();
+
+        let mut last_cls = ClassBuilder::new("com/example/Dup");
+        last_cls.version(52, 0);
+        last_cls.add_field(0x0001, "fromLast", "I");
+        let last_bytes = last_cls.build();
+
+        let base_dup_jar = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "com/example/Dup.class".to_string(),
+                    data: first_bytes.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Dup.class".to_string(),
+                    data: last_bytes.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        let (classes, skipped) =
+            scan_jar_class_entries(&base_dup_jar, "dup-base.jar", Some(21)).unwrap();
+        assert_eq!(classes.len(), 1);
+        assert_eq!(classes[0].bytes, last_bytes);
+        assert_eq!(skipped, 0);
+
+        let mut v17_first = ClassBuilder::new("com/example/Dup");
+        v17_first.version(61, 0);
+        v17_first.add_field(0x0001, "v17First", "I");
+        let v17_first_bytes = v17_first.build();
+
+        let mut v17_last = ClassBuilder::new("com/example/Dup");
+        v17_last.version(61, 0);
+        v17_last.add_field(0x0001, "v17Last", "I");
+        let v17_last_bytes = v17_last.build();
+
+        let mut v9_cls = ClassBuilder::new("com/example/Dup");
+        v9_cls.version(53, 0);
+        let v9_bytes = v9_cls.build();
+
+        let mr_dup_jar = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "META-INF/MANIFEST.MF".to_string(),
+                    data: b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n".to_vec(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Dup.class".to_string(),
+                    data: first_bytes,
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/17/com/example/Dup.class".to_string(),
+                    data: v17_first_bytes,
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/17/com/example/Dup.class".to_string(),
+                    data: v17_last_bytes.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/9/com/example/Dup.class".to_string(),
+                    data: v9_bytes,
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        let (mr_classes, mr_skipped) =
+            scan_jar_class_entries(&mr_dup_jar, "mr-dup.jar", Some(21)).unwrap();
+        assert_eq!(mr_classes.len(), 1);
+        assert_eq!(mr_classes[0].bytes, v17_last_bytes);
+        // Base and v9 were skipped due to multi-release selection; duplicate v17 is an exact-path overwrite.
+        assert_eq!(mr_skipped, 2);
     }
 
     #[test]

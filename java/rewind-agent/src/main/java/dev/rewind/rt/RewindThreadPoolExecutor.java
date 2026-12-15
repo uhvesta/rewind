@@ -217,7 +217,6 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         boolean rejected = false;
         lock.lock();
         try {
-            taskHb.put(command);
             if (shutdown) {
                 rejected = true;
             } else if (workers.size() < corePoolSize) {
@@ -226,6 +225,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 // Only hand off when at least one idle waiter has not already been claimed by handoffQueue (Z-JVM-02).
                 if (idleWorkers > handoffQueue.size()) {
                     handoffQueue.addLast(command);
+                    taskHb.put(command);
                     taskAvailable.signal();
                 } else if (workers.size() < maximumPoolSize) {
                     spawnWorkerLocked(command);
@@ -233,6 +233,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     rejected = true;
                 }
             } else if (workQueue.offer(command)) {
+                taskHb.put(command);
                 if (workers.isEmpty() && maximumPoolSize > 0) {
                     spawnWorkerLocked(null);
                 } else {
@@ -242,9 +243,6 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 spawnWorkerLocked(command);
             } else {
                 rejected = true;
-            }
-            if (rejected) {
-                taskHb.drop(command);
             }
         } finally {
             if (lock.isHeldByCurrentThread()) {
@@ -258,7 +256,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
 
     private void spawnWorkerLocked(Runnable firstTask) {
         final Runnable initial = firstTask;
-        Runnable loop = () -> workerLoop(initial);
+        final long[] initialHb = firstTask != null ? RewindScheduler.snapshotAndBumpHbClock() : null;
+        Runnable loop = () -> workerLoop(initial, initialHb);
         Thread t = threadFactory != null ? threadFactory.newThread(loop) : null;
         if (t == null) {
             t = new RewindThread(loop, "rewind-tpe-" + (workers.size() + 1));
@@ -279,8 +278,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         t.start();
     }
 
-    private void workerLoop(Runnable firstTask) {
+    private void workerLoop(Runnable firstTask, long[] firstTaskHb) {
         Runnable task = firstTask;
+        long[] pendingFirstTaskHb = firstTaskHb;
         boolean countedActive = false;
         Throwable uncaught = null;
         boolean completedAbruptly = false;
@@ -347,7 +347,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 } else {
                     lock.lock();
                     try {
-                        taskHb.take(task);
+                        RewindScheduler.mergeHbClock(pendingFirstTaskHb);
+                        pendingFirstTaskHb = null;
                         activeCount++;
                         countedActive = true;
                         if (!shutdownNow) {

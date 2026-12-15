@@ -868,6 +868,12 @@ _NON_VALIDATED_PREFIX_OPS = frozenset(
     }
 )
 
+_VALIDATED_DETAIL_OPS = frozenset(
+    {
+        "futures.as_completed",
+    }
+)
+
 
 def _is_canonical_prefix_event(kind: str, op: str) -> bool:
     if kind in ("RUN_START", "RUN_END"):
@@ -890,10 +896,10 @@ class _ReplayPrefixValidator:
         stop_after_end_decision: bool = False,
     ) -> None:
         self.end_step = end_step
-        expected: list[tuple[int, str, str, str, str, str]] = []
-        for ev_step, _t, tid, kind, op, loc, res, _detail in parent_events:
+        expected: list[tuple[int, str, str, str, str, str, str]] = []
+        for ev_step, _t, tid, kind, op, loc, res, detail in parent_events:
             if 0 <= ev_step <= end_step and _is_canonical_prefix_event(kind, op):
-                expected.append((ev_step, tid, kind, op, loc, res))
+                expected.append((ev_step, tid, kind, op, loc, res, detail))
                 if (
                     stop_after_end_decision
                     and ev_step == end_step
@@ -907,12 +913,21 @@ class _ReplayPrefixValidator:
     def peek_next_is(self, step: int, kind: str, op: str, tid: str | None = None) -> bool:
         if self.mismatch is not None or self._idx >= len(self._expected):
             return False
-        e_step, e_tid, e_kind, e_op, _e_loc, _e_res = self._expected[self._idx]
+        e_step, e_tid, e_kind, e_op, _e_loc, _e_res, _e_detail = self._expected[self._idx]
         if tid is not None and e_tid != tid:
             return False
         return e_step == step and e_kind == kind and e_op == op
 
-    def check(self, step: int, tid: str, kind: str, op: str, loc: str, res: str) -> None:
+    def check(
+        self,
+        step: int,
+        tid: str,
+        kind: str,
+        op: str,
+        loc: str,
+        res: str,
+        detail: str = "",
+    ) -> None:
         if not _is_canonical_prefix_event(kind, op):
             return
         if step < 0 or step > self.end_step or self.mismatch is not None:
@@ -921,20 +936,28 @@ class _ReplayPrefixValidator:
             actual_str = f"{tid} {kind} {op} {loc} {res}".strip()
             self.mismatch = (step, "<end of prefix>", actual_str)
             return
-        e_step, e_tid, e_kind, e_op, e_loc, e_res = self._expected[self._idx]
+        e_step, e_tid, e_kind, e_op, e_loc, e_res, e_detail = self._expected[self._idx]
         self._idx += 1
         loc_matches = not e_loc or not loc or e_loc == loc
-        if (e_step, e_tid, e_kind, e_op, e_res) != (step, tid, kind, op, res) or not loc_matches:
-            expected_str = f"step={e_step} {e_tid} {e_kind} {e_op} {e_loc} {e_res}".strip()
-            actual_str = f"step={step} {tid} {kind} {op} {loc} {res}".strip()
+        detail_matches = True if op not in _VALIDATED_DETAIL_OPS else (e_detail == detail)
+        if (
+            (e_step, e_tid, e_kind, e_op, e_res) != (step, tid, kind, op, res)
+            or not loc_matches
+            or not detail_matches
+        ):
+            expected_detail = e_detail if op in _VALIDATED_DETAIL_OPS else ""
+            actual_detail = detail if op in _VALIDATED_DETAIL_OPS else ""
+            expected_str = f"step={e_step} {e_tid} {e_kind} {e_op} {e_loc} {e_res} {expected_detail}".strip()
+            actual_str = f"step={step} {tid} {kind} {op} {loc} {res} {actual_detail}".strip()
             self.mismatch = (step, expected_str, actual_str)
 
     def check_complete(self) -> tuple[int, str, str] | None:
         if self.mismatch is not None:
             return self.mismatch
         if self._idx < len(self._expected):
-            e_step, e_tid, e_kind, e_op, e_loc, e_res = self._expected[self._idx]
-            expected_str = f"step={e_step} {e_tid} {e_kind} {e_op} {e_loc} {e_res}".strip()
+            e_step, e_tid, e_kind, e_op, e_loc, e_res, e_detail = self._expected[self._idx]
+            expected_detail = e_detail if e_op in _VALIDATED_DETAIL_OPS else ""
+            expected_str = f"step={e_step} {e_tid} {e_kind} {e_op} {e_loc} {e_res} {expected_detail}".strip()
             return (e_step, expected_str, "<end of run>")
         return None
 
@@ -2135,7 +2158,7 @@ class RewindScheduler:
             and not self._counterfactual_diverged
         ):
             try:
-                self._prefix_validator.check(step, tid, kind, op, loc, res)
+                self._prefix_validator.check(step, tid, kind, op, loc, res, detail)
             except Exception:
                 pass
         if matched_raw_bytes is not None:
@@ -4635,17 +4658,11 @@ class RewindScheduler:
         if isinstance(arg, functools.partial):
             if _depth >= 4:
                 return "partial(...)"
-            rid = id(arg)
-            seen = _seen if _seen is not None else {}
-            if rid in seen:
-                return f"<cycle:partial@{seen[rid]}>"
-            seen[rid] = _depth
-            try:
-                return self._describe_asyncio_callback_locked(
-                    None, arg, (), _depth=_depth + 1, _seen=seen
-                )
-            finally:
-                seen.pop(rid, None)
+            if _seen is not None and id(arg) in _seen:
+                return f"<cycle:partial@{_seen[id(arg)]}>"
+            return self._describe_asyncio_callback_locked(
+                None, arg, (), _depth=_depth + 1, _seen=_seen
+            )
         if isinstance(arg, tuple):
             if _depth >= 4:
                 return "tuple(...)"
@@ -4793,22 +4810,24 @@ class RewindScheduler:
             return self._get_asyncio_future_label_locked(arg)
         if self._is_cf_future_obj(arg):
             return self._get_cf_future_label_locked(arg)
-        if callable(arg) and getattr(arg, "__self__", None) is not None and _depth < 4:
+        sync_res = self._lookup_sync_res_id_locked(arg)
+        if sync_res is not None:
+            return sync_res
+        if isinstance(arg, types.FunctionType) or (
+            callable(arg) and getattr(arg, "__self__", None) is not None
+        ):
+            if _depth >= 4:
+                return str(
+                    getattr(arg, "__qualname__", None)
+                    or getattr(arg, "__name__", None)
+                    or type(arg).__qualname__
+                )
             return self._describe_asyncio_callback_locked(
                 None, arg, (), _depth=_depth + 1, _seen=_seen
             )
         return type(arg).__qualname__
 
-    def _describe_asyncio_receiver_locked(self, loop: Any, obj: Any) -> str:
-        """Return a deterministic label for a bound callback receiver."""
-        if self._is_asyncio_task_obj(obj):
-            return self._get_asyncio_task_label_locked(obj)
-        if self._is_asyncio_future_obj(obj):
-            return self._get_asyncio_future_label_locked(obj)
-        if self._is_cf_future_obj(obj):
-            return self._get_cf_future_label_locked(obj)
-        if loop is not None and obj is loop:
-            return "loop"
+    def _lookup_sync_res_id_locked(self, obj: Any) -> str | None:
         raw_id = id(obj)
         sync_res = self._asyncio_sync_res_ids.get(raw_id)
         if sync_res is not None:
@@ -4823,7 +4842,110 @@ class RewindScheduler:
             st = state_map.get(raw_id)
             if st is not None:
                 return st.res_id
+        return None
+
+    def _describe_asyncio_receiver_locked(self, loop: Any, obj: Any) -> str:
+        """Return a deterministic label for a bound callback receiver."""
+        if self._is_asyncio_task_obj(obj):
+            return self._get_asyncio_task_label_locked(obj)
+        if self._is_asyncio_future_obj(obj):
+            return self._get_asyncio_future_label_locked(obj)
+        if self._is_cf_future_obj(obj):
+            return self._get_cf_future_label_locked(obj)
+        if loop is not None and obj is loop:
+            return "loop"
+        sync_res = self._lookup_sync_res_id_locked(obj)
+        if sync_res is not None:
+            return sync_res
         return type(obj).__qualname__
+
+    def _describe_function_captures_locked(
+        self,
+        fn: Any,
+        *,
+        _depth: int,
+        _seen: dict[int, int],
+    ) -> str:
+        """Describe default arguments and closure cell values on a Python function."""
+        if _depth >= 4:
+            return ""
+        parts: list[str] = []
+        defaults = getattr(fn, "__defaults__", None)
+        if isinstance(defaults, tuple) and defaults:
+            n_def = len(defaults)
+            if n_def <= 256:
+                def_sigs = [
+                    self._describe_asyncio_arg_locked(d, _depth=_depth + 1, _seen=_seen)
+                    for d in defaults
+                ]
+            else:
+                def_sigs = (
+                    [
+                        self._describe_asyncio_arg_locked(d, _depth=_depth + 1, _seen=_seen)
+                        for d in defaults[:128]
+                    ]
+                    + [f"<...{n_def - 256}...>"]
+                    + [
+                        self._describe_asyncio_arg_locked(d, _depth=_depth + 1, _seen=_seen)
+                        for d in defaults[-128:]
+                    ]
+                )
+            parts.append(f"d=({self._format_asyncio_arg_sigs(def_sigs)})")
+        kwdefaults = getattr(fn, "__kwdefaults__", None)
+        if isinstance(kwdefaults, dict) and kwdefaults:
+            keys = sorted(kwdefaults.keys(), key=lambda k: str(k))
+            n_kw = len(keys)
+            if n_kw <= 256:
+                kw_sigs = [
+                    f"{k if isinstance(k, str) else repr(k)}="
+                    f"{self._describe_asyncio_arg_locked(kwdefaults[k], _depth=_depth + 1, _seen=_seen)}"
+                    for k in keys
+                ]
+            else:
+                kw_sigs = (
+                    [
+                        f"{k if isinstance(k, str) else repr(k)}="
+                        f"{self._describe_asyncio_arg_locked(kwdefaults[k], _depth=_depth + 1, _seen=_seen)}"
+                        for k in keys[:128]
+                    ]
+                    + [f"<...{n_kw - 256}...>"]
+                    + [
+                        f"{k if isinstance(k, str) else repr(k)}="
+                        f"{self._describe_asyncio_arg_locked(kwdefaults[k], _depth=_depth + 1, _seen=_seen)}"
+                        for k in keys[-128:]
+                    ]
+                )
+            parts.append(f"kw={{{self._format_asyncio_arg_sigs(kw_sigs)}}}")
+        closure = getattr(fn, "__closure__", None)
+        if isinstance(closure, tuple) and closure:
+            code = getattr(fn, "__code__", None)
+            freevars = getattr(code, "co_freevars", ()) if code is not None else ()
+            n_cl = len(closure)
+            indices: Iterable[int] = (
+                range(n_cl)
+                if n_cl <= 256
+                else list(range(128)) + [-1] + list(range(n_cl - 128, n_cl))
+            )
+            cl_sigs: list[str] = []
+            for idx in indices:
+                if idx < 0:
+                    cl_sigs.append(f"<...{n_cl - 256}...>")
+                    continue
+                var_name = str(freevars[idx]) if idx < len(freevars) else f"c{idx}"
+                cell = closure[idx]
+                try:
+                    cell_val = cell.cell_contents
+                except ValueError:
+                    val_sig = "<empty-cell>"
+                else:
+                    val_sig = self._describe_asyncio_arg_locked(
+                        cell_val, _depth=_depth + 1, _seen=_seen
+                    )
+                cl_sigs.append(f"{var_name}={val_sig}")
+            parts.append(f"c=[{self._format_asyncio_arg_sigs(cl_sigs)}]")
+        if not parts:
+            return ""
+        return f"[{';'.join(parts)}]"
 
     def _describe_asyncio_callback_locked(
         self,
@@ -4834,56 +4956,81 @@ class RewindScheduler:
         _depth: int = 0,
         _seen: dict[int, int] | None = None,
     ) -> str:
-        cb_self = getattr(callback, "__self__", None)
-        if cb_self is not None:
-            if self._is_asyncio_task_obj(cb_self):
-                fn = getattr(callback, "__name__", None) or "step"
+        seen = _seen if _seen is not None else {}
+        rid = id(callback)
+        if rid in seen:
+            return f"<cycle:cb@{seen[rid]}>"
+        seen[rid] = _depth
+        try:
+            cb_self = getattr(callback, "__self__", None)
+            if cb_self is not None:
+                if self._is_asyncio_task_obj(cb_self):
+                    fn = getattr(callback, "__name__", None) or "step"
+                else:
+                    fn = getattr(callback, "__name__", None) or "call"
+                base = f"{self._describe_asyncio_receiver_locked(loop, cb_self)}.{fn}"
+                if (
+                    not self._is_asyncio_task_obj(cb_self)
+                    and not self._is_asyncio_future_obj(cb_self)
+                    and not self._is_cf_future_obj(cb_self)
+                    and not (loop is not None and cb_self is loop)
+                ):
+                    fn_obj = getattr(callback, "__func__", None)
+                    if fn_obj is not None:
+                        base += self._describe_function_captures_locked(
+                            fn_obj, _depth=_depth, _seen=seen
+                        )
+            elif isinstance(callback, functools.partial):
+                inner = getattr(callback, "func", None)
+                if _depth < 4 and inner is not None:
+                    inner_sig = self._describe_asyncio_callback_locked(
+                        loop, inner, (), _depth=_depth + 1, _seen=seen
+                    )
+                else:
+                    inner_sig = str(
+                        getattr(inner, "__qualname__", None)
+                        or getattr(inner, "__name__", None)
+                        or type(inner).__qualname__
+                    )
+                p_args = getattr(callback, "args", ()) or ()
+                p_kw = getattr(callback, "keywords", None) or {}
+                bound_sigs = [
+                    self._describe_asyncio_arg_locked(a, _depth=_depth + 1, _seen=seen)
+                    for a in p_args
+                ]
+                for k in sorted(p_kw.keys(), key=lambda key: str(key)):
+                    k_str = k if isinstance(k, str) else repr(k)
+                    v_sig = self._describe_asyncio_arg_locked(
+                        p_kw[k], _depth=_depth + 1, _seen=seen
+                    )
+                    bound_sigs.append(f"{k_str}={v_sig}")
+                if bound_sigs:
+                    base = f"partial({inner_sig},{self._format_asyncio_arg_sigs(bound_sigs)})"
+                else:
+                    base = f"partial({inner_sig})"
             else:
-                fn = getattr(callback, "__name__", None) or "call"
-            base = f"{self._describe_asyncio_receiver_locked(loop, cb_self)}.{fn}"
-        elif isinstance(callback, functools.partial):
-            inner = getattr(callback, "func", None)
-            if _depth < 4 and inner is not None:
-                inner_sig = self._describe_asyncio_callback_locked(
-                    loop, inner, (), _depth=_depth + 1, _seen=_seen
+                cb_name = getattr(callback, "__qualname__", None) or getattr(
+                    callback, "__name__", None
                 )
-            else:
-                inner_sig = str(
-                    getattr(inner, "__qualname__", None)
-                    or getattr(inner, "__name__", None)
-                    or type(inner).__qualname__
+                if cb_name and str(cb_name).endswith("<lambda>"):
+                    code = getattr(callback, "__code__", None)
+                    if code is not None:
+                        scalar_consts = [
+                            repr(c[:16] if isinstance(c, str) else c)
+                            for c in getattr(code, "co_consts", ())
+                            if c is not None and isinstance(c, (bool, int, float, str))
+                        ]
+                        const_suffix = f"[{','.join(scalar_consts[:3])}]" if scalar_consts else ""
+                        cb_name = f"{cb_name}@L{code.co_firstlineno}{const_suffix}"
+                base = str(cb_name) if cb_name else type(callback).__qualname__
+                base += self._describe_function_captures_locked(
+                    callback, _depth=_depth, _seen=seen
                 )
-            p_args = getattr(callback, "args", ()) or ()
-            p_kw = getattr(callback, "keywords", None) or {}
-            bound_sigs = [
-                self._describe_asyncio_arg_locked(a, _depth=_depth + 1, _seen=_seen) for a in p_args
-            ]
-            for k in sorted(p_kw.keys(), key=lambda key: str(key)):
-                k_str = k if isinstance(k, str) else repr(k)
-                v_sig = self._describe_asyncio_arg_locked(
-                    p_kw[k], _depth=_depth + 1, _seen=_seen
-                )
-                bound_sigs.append(f"{k_str}={v_sig}")
-            if bound_sigs:
-                base = f"partial({inner_sig},{self._format_asyncio_arg_sigs(bound_sigs)})"
-            else:
-                base = f"partial({inner_sig})"
-        else:
-            cb_name = getattr(callback, "__qualname__", None) or getattr(callback, "__name__", None)
-            if cb_name and str(cb_name).endswith("<lambda>"):
-                code = getattr(callback, "__code__", None)
-                if code is not None:
-                    scalar_consts = [
-                        repr(c[:16] if isinstance(c, str) else c)
-                        for c in getattr(code, "co_consts", ())
-                        if c is not None and isinstance(c, (bool, int, float, str))
-                    ]
-                    const_suffix = f"[{','.join(scalar_consts[:3])}]" if scalar_consts else ""
-                    cb_name = f"{cb_name}@L{code.co_firstlineno}{const_suffix}"
-            base = str(cb_name) if cb_name else type(callback).__qualname__
+        finally:
+            seen.pop(rid, None)
         if args:
             arg_sigs = [
-                self._describe_asyncio_arg_locked(a, _depth=_depth + 1, _seen=_seen) for a in args
+                self._describe_asyncio_arg_locked(a, _depth=_depth + 1, _seen=seen) for a in args
             ]
             return f"{base}({self._format_asyncio_arg_sigs(arg_sigs)})"
         return base
@@ -6746,6 +6893,15 @@ class RewindScheduler:
                 return 0
             return self._get_or_alloc_asyncio_future_num_locked(fut)
 
+    def register_asyncio_task(self, task: Any) -> int:
+        """Assign and return a deterministic creation sequence ID for an asyncio.Task."""
+        if task is None or self._should_bypass_sync():
+            return 0
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return 0
+            return self._get_or_alloc_asyncio_task_num_locked(task)
+
     def _get_asyncio_future_label_locked(self, fut: Any) -> str:
         if self._is_asyncio_task_obj(fut):
             return self._get_asyncio_task_label_locked(fut)
@@ -6776,6 +6932,11 @@ class RewindScheduler:
 
     def _get_cf_future_label_locked(self, fut: Any) -> str:
         return f"cfut:{self._get_or_alloc_cf_future_num_locked(fut)}"
+
+    def get_cf_future_label(self, fut: Any) -> str:
+        """Return a stable per-session resource label for a concurrent.futures.Future."""
+        with self._sched_lock:
+            return self._get_cf_future_label_locked(fut)
 
     def sort_asyncio_tasks(self, tasks: Iterable[Any]) -> list[Any]:
         with self._sched_lock:

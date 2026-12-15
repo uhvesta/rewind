@@ -1387,7 +1387,7 @@ public final class RewindExecutor extends AbstractExecutorService {
             Thread self = Thread.currentThread();
             lock.lock();
             try {
-                if (state != NEW) return;
+                if (state != NEW || runner != null) return;
                 runner = self;
             } finally {
                 if (lock.isHeldByCurrentThread()) {
@@ -1399,8 +1399,8 @@ public final class RewindExecutor extends AbstractExecutorService {
                 if (isCancelled()) return;
                 if ((periodic || owner.owner != null) && !owner.canRunInCurrentRunState(this)) {
                     // dequeued after a shutdown that no longer allows it (JDK ScheduledFutureTask#run)
-                    clearRunnerIfCurrent(self);
                     cancel(false);
+                    clearRunnerIfCurrent(self);
                     return;
                 }
                 V res = callable.call();

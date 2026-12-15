@@ -4,9 +4,10 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
-import java.util.concurrent.Semaphore;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.Map;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 
@@ -76,7 +77,7 @@ public class RewindSemaphore extends Semaphore {
             acquired(permits);
         } finally {
             if (enqueued && lock.isHeldByCurrentThread()) {
-                waiters.remove(me);
+                removeWaiterIdentityLocked(me);
                 waiterPermits.remove(me);
                 signalEligibleWaitersLocked();
             }
@@ -115,7 +116,7 @@ public class RewindSemaphore extends Semaphore {
             acquired(permits);
         } finally {
             if (enqueued && lock.isHeldByCurrentThread()) {
-                waiters.remove(me);
+                removeWaiterIdentityLocked(me);
                 waiterPermits.remove(me);
                 signalEligibleWaitersLocked();
             }
@@ -181,12 +182,22 @@ public class RewindSemaphore extends Semaphore {
             return true;
         } finally {
             if (enqueued && lock.isHeldByCurrentThread()) {
-                waiters.remove(me);
+                removeWaiterIdentityLocked(me);
                 waiterPermits.remove(me);
                 signalEligibleWaitersLocked();
             }
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
+            }
+        }
+    }
+
+    private void removeWaiterIdentityLocked(Thread target) {
+        Iterator<Thread> it = waiters.iterator();
+        while (it.hasNext()) {
+            if (it.next() == target) {
+                it.remove();
+                return;
             }
         }
     }

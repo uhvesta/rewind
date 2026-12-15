@@ -228,12 +228,11 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         sched.emitCfEvent("CF_CALLBACK_END", meta.chainId, meta.regLoc, "exec_tid=" + execTid, true);
     }
 
+    private final Object hbLock = new Object();
+    private long obtrudeGeneration = 0L;
     private final AtomicBoolean completionClaimed = new AtomicBoolean(false);
     private final AtomicBoolean doneSignaled = new AtomicBoolean(false);
     private volatile RewindScheduler.ScopedHb completionHb;
-    private static final java.util.concurrent.atomic.AtomicReferenceFieldUpdater<RewindCompletableFuture, RewindScheduler.ScopedHb>
-            COMPLETION_HB = java.util.concurrent.atomic.AtomicReferenceFieldUpdater.newUpdater(
-                    RewindCompletableFuture.class, RewindScheduler.ScopedHb.class, "completionHb");
 
     long[] getCompletionHb() {
         return RewindScheduler.unwrapScopedHbForCurrentSession(completionHb);
@@ -243,13 +242,15 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         RewindScheduler.ScopedHb curHb = completionHb;
         if (curHb == null || curHb.sessionEpoch != RewindScheduler.currentSessionEpoch()) {
             RewindScheduler.ScopedHb snap = RewindScheduler.snapshotScopedHb();
-            if (snap != null) completionHb = snap;
+            if (snap != null) {
+                synchronized (hbLock) {
+                    RewindScheduler.ScopedHb cur = completionHb;
+                    if ((cur == null || cur.sessionEpoch != snap.sessionEpoch) && obtrudeGeneration == 0L) {
+                        completionHb = snap;
+                    }
+                }
+            }
         }
-    }
-
-    /** obtrude*: the obtrusion replaces the completion, so readers order after the obtruder (A2:JMM-15). */
-    private void replaceCompletionHb() {
-        completionHb = RewindScheduler.snapshotScopedHb();
     }
 
     private void signalDone() {
@@ -346,50 +347,51 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
     @Override
     public boolean complete(T value) {
-        if (isDone()) {
-            return false;
-        }
-        RewindScheduler.ScopedHb snap = RewindScheduler.snapshotScopedHb();
-        boolean claimed = completionClaimed.compareAndSet(false, true);
-        RewindScheduler.ScopedHb prev = completionHb;
-        if (claimed && snap != null) {
-            COMPLETION_HB.compareAndSet(this, prev, snap);
-        }
-        boolean changed = super.complete(value);
-        if (changed) {
-            completionClaimed.set(true);
-            if (snap != null) {
-                completionHb = snap;
-            }
-            signalDone();
-        } else if (claimed && snap != null) {
-            COMPLETION_HB.compareAndSet(this, snap, prev);
-        }
-        return changed;
+        return finishCompletion(false, value, null);
     }
 
     @Override
     public boolean completeExceptionally(Throwable ex) {
         Objects.requireNonNull(ex);
+        return finishCompletion(true, null, ex);
+    }
+
+    private boolean finishCompletion(boolean isException, T value, Throwable ex) {
         if (isDone()) {
             return false;
         }
         RewindScheduler.ScopedHb snap = RewindScheduler.snapshotScopedHb();
-        boolean claimed = completionClaimed.compareAndSet(false, true);
-        RewindScheduler.ScopedHb prev = completionHb;
-        if (claimed && snap != null) {
-            COMPLETION_HB.compareAndSet(this, prev, snap);
-        }
-        boolean changed = super.completeExceptionally(ex);
-        if (changed) {
-            completionClaimed.set(true);
-            if (snap != null) {
+        long gen;
+        boolean claimed;
+        RewindScheduler.ScopedHb prev;
+        synchronized (hbLock) {
+            gen = obtrudeGeneration;
+            claimed = completionClaimed.compareAndSet(false, true);
+            prev = completionHb;
+            if (claimed && snap != null) {
                 completionHb = snap;
             }
-            this.recordedEx = ex;
+        }
+        boolean changed = isException ? super.completeExceptionally(ex) : super.complete(value);
+        boolean superseded = false;
+        synchronized (hbLock) {
+            if (obtrudeGeneration != gen) {
+                // Reentrant or concurrent obtrude* replaced completionHb during super.complete*; do not clobber it.
+                superseded = true;
+            } else if (changed) {
+                completionClaimed.set(true);
+                if (snap != null) {
+                    completionHb = snap;
+                }
+                if (isException) {
+                    this.recordedEx = ex;
+                }
+            } else if (claimed && snap != null && completionHb == snap) {
+                completionHb = prev;
+            }
+        }
+        if (changed && !superseded) {
             signalDone();
-        } else if (claimed && snap != null) {
-            COMPLETION_HB.compareAndSet(this, snap, prev);
         }
         return changed;
     }
@@ -403,42 +405,66 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             return super.cancel(mayInterruptIfRunning);
         }
         RewindScheduler.ScopedHb snap = RewindScheduler.snapshotScopedHb();
-        RewindScheduler.ScopedHb prev = completionHb;
-        if (snap != null) {
-            COMPLETION_HB.compareAndSet(this, prev, snap);
+        long gen;
+        RewindScheduler.ScopedHb prev;
+        synchronized (hbLock) {
+            gen = obtrudeGeneration;
+            prev = completionHb;
+            if (snap != null) {
+                completionHb = snap;
+            }
         }
         boolean changed = super.cancel(mayInterruptIfRunning);
-        if (changed) {
+        boolean superseded = false;
+        synchronized (hbLock) {
+            if (obtrudeGeneration != gen) {
+                superseded = true;
+            } else if (!changed && snap != null && completionHb == snap) {
+                completionHb = prev;
+            }
+        }
+        if (changed && !superseded) {
             signalDone();
-        } else if (snap != null) {
-            COMPLETION_HB.compareAndSet(this, snap, prev);
         }
         return changed;
     }
 
     @Override
     public void obtrudeValue(T value) {
-        this.recordedEx = null;
-        this.completeTid = null;
-        completeEmitted.set(false);
-        completionClaimed.set(true);
-        doneSignaled.set(false);
-        replaceCompletionHb();
-        super.obtrudeValue(value);
-        signalDone();
+        finishObtrusion(false, value, null);
     }
 
     @Override
     public void obtrudeException(Throwable ex) {
         Objects.requireNonNull(ex);
-        this.recordedEx = ex;
-        this.completeTid = null;
-        completeEmitted.set(false);
-        completionClaimed.set(true);
-        doneSignaled.set(false);
-        replaceCompletionHb();
-        super.obtrudeException(ex);
-        signalDone();
+        finishObtrusion(true, null, ex);
+    }
+
+    /** obtrude*: the obtrusion replaces the completion, so readers order after the obtruder (A2:JMM-15). */
+    private void finishObtrusion(boolean isException, T value, Throwable ex) {
+        RewindScheduler.ScopedHb snap = RewindScheduler.snapshotScopedHb();
+        long gen;
+        synchronized (hbLock) {
+            gen = ++obtrudeGeneration;
+            this.recordedEx = isException ? ex : null;
+            this.completeTid = null;
+            completeEmitted.set(false);
+            completionClaimed.set(true);
+            doneSignaled.set(false);
+            completionHb = snap;
+        }
+        if (isException) {
+            super.obtrudeException(ex);
+        } else {
+            super.obtrudeValue(value);
+        }
+        boolean superseded;
+        synchronized (hbLock) {
+            superseded = (obtrudeGeneration != gen);
+        }
+        if (!superseded) {
+            signalDone();
+        }
     }
 
     private boolean shouldInterceptStage() {

@@ -2,11 +2,15 @@ package dev.rewind.gradle
 
 import org.gradle.api.DefaultTask
 import org.gradle.api.Task
+import org.gradle.api.file.ConfigurableFileTree
 import org.gradle.api.model.ReplacedBy
 import org.gradle.api.services.ServiceReference
 import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
 import org.gradle.testfixtures.ProjectBuilder
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
@@ -488,5 +492,102 @@ class RewindHermeticityAndCleanupWave1Test {
             assertTrue(expectedDir in roundtrip.inputDirs, "Missing '$expectedDir' in ${roundtrip.inputDirs}")
         }
         assertFalse("." in roundtripByPath.getValue(rootInputTask.path).inputDirs, "Root '.' must never be recorded")
+    }
+
+    open class FilteredTreeTask : DefaultTask() {
+        @get:InputFiles
+        @get:PathSensitive(PathSensitivity.RELATIVE)
+        val filteredTree: ConfigurableFileTree = project.fileTree("data").apply {
+            include("*.txt")
+        }
+    }
+
+    @Test fun `AA-GBN-01 filtered fileTree does not record root directory in inputDirs while unfiltered tree does`() {
+        write("data/in.txt")
+        write("data/secret.json")
+        write("data/sub/nested.txt")
+        write("data/sub/nested.secret")
+        root.resolve("data/empty-sub").mkdirs()
+        write("extra.txt")
+        write("unfiltered/u.txt")
+        root.resolve("unfiltered/empty-sub").mkdirs()
+
+        val includeTask = project.tasks.register("filteredInclude").get().apply {
+            inputs.files(project.fileTree("data") { include("*.txt") })
+            doLast {}
+        }
+        val excludeTask = project.tasks.register("filteredExclude").get().apply {
+            inputs.files(project.fileTree("data") { exclude("**/*.json", "**/*.secret") })
+            doLast {}
+        }
+        val matchingTask = project.tasks.register("filteredMatching").get().apply {
+            inputs.files(project.fileTree("data").matching { include("*.txt") })
+            doLast {}
+        }
+        val cfcTask = project.tasks.register("filteredCfc").get().apply {
+            inputs.files(project.objects.fileCollection().from(project.fileTree("data") { include("*.txt") }))
+            doLast {}
+        }
+        val multiArgTask = project.tasks.register("filteredMultiArg").get().apply {
+            inputs.files(project.fileTree("data") { include("*.txt") }, root.resolve("extra.txt"))
+            doLast {}
+        }
+        val beanTask = project.tasks.register("filteredBean", FilteredTreeTask::class.java).get().apply {
+            doLast {}
+        }
+        val unfilteredTreeTask = project.tasks.register("unfilteredTree").get().apply {
+            inputs.files(project.fileTree("unfiltered"))
+            doLast {}
+        }
+
+        val filteredTasks = listOf(includeTask, excludeTask, matchingTask, cfcTask, multiArgTask, beanTask)
+        val allTasks = filteredTasks + unfilteredTreeTask
+        val fps = allTasks.map { RewindCacheExplainSupport.captureTaskFingerprint(it, root, root) }
+        val fpFile = root.resolve("build/reports/rewind/cache-fingerprints.json").apply {
+            parentFile.mkdirs()
+            writeText(RewindCacheExplainSupport.serializeFingerprintsJson(root, allTasks.map { it.path }, fps))
+        }
+        val parsedByPath = RewindCacheExplainSupport.readFingerprintsFile(fpFile).associateBy { it.taskPath }
+
+        for (t in filteredTasks) {
+            val fp = parsedByPath.getValue(t.path)
+            assertTrue(
+                fp.inputDirs.isEmpty(),
+                "Filtered tree task ${t.path} must not record inputDirs, got ${fp.inputDirs}"
+            )
+            val filePaths = fp.inputFiles.map { it.path }.toSet()
+            assertTrue("data/in.txt" in filePaths, "${t.path} missing data/in.txt in $filePaths")
+            assertFalse("data/secret.json" in filePaths, "${t.path} leaked data/secret.json in $filePaths")
+            assertFalse("data/sub/nested.secret" in filePaths, "${t.path} leaked data/sub/nested.secret in $filePaths")
+
+            val entry = auditor.collectTaskManifestEntry(t, t.state, root, includeTestReports = false)
+            val roundtrip = auditor.deserializeTaskManifest(auditor.serializeTaskManifest(listOf(entry))).single()
+            assertTrue(
+                roundtrip.inputDirs.isEmpty(),
+                "Filtered tree task ${t.path} manifest must not record inputDirs, got ${roundtrip.inputDirs}"
+            )
+            assertTrue("data/in.txt" in roundtrip.inputFiles.keys, "${t.path} manifest missing data/in.txt")
+            assertFalse("data/secret.json" in roundtrip.inputFiles.keys, "${t.path} manifest leaked data/secret.json")
+        }
+
+        val multiFiles = parsedByPath.getValue(multiArgTask.path).inputFiles.map { it.path }.toSet()
+        assertEquals(setOf("data/in.txt", "extra.txt"), multiFiles)
+
+        val unfilteredFp = parsedByPath.getValue(unfilteredTreeTask.path)
+        assertTrue("unfiltered" in unfilteredFp.inputDirs, "${unfilteredFp.inputDirs}")
+        assertTrue("unfiltered/empty-sub" in unfilteredFp.inputDirs, "${unfilteredFp.inputDirs}")
+        assertTrue("unfiltered/u.txt" in unfilteredFp.inputFiles.map { it.path }, "${unfilteredFp.inputFiles}")
+
+        val unfilteredEntry = auditor.collectTaskManifestEntry(
+            unfilteredTreeTask,
+            unfilteredTreeTask.state,
+            root,
+            includeTestReports = false
+        )
+        val unfilteredRoundtrip = auditor.deserializeTaskManifest(
+            auditor.serializeTaskManifest(listOf(unfilteredEntry))
+        ).single()
+        assertTrue("unfiltered" in unfilteredRoundtrip.inputDirs, "${unfilteredRoundtrip.inputDirs}")
+        assertTrue("unfiltered/empty-sub" in unfilteredRoundtrip.inputDirs, "${unfilteredRoundtrip.inputDirs}")
     }
 }

@@ -1463,8 +1463,11 @@ public final class RewindIoReactor {
     }
 
     public static int readChannel(SocketChannel ch, ByteBuffer dst, String loc) throws IOException {
-        if (dst == null || dst.isReadOnly() || !dst.hasRemaining()) {
+        if (dst == null) {
             return ch.read(dst);
+        }
+        if (dst.isReadOnly() || !dst.hasRemaining()) {
+            return (int) passthroughRead(ch, dst, null, 0, 0, loc);
         }
         if (!ch.isBlocking()) {
             RewindScheduler sched = activeScheduler();
@@ -1532,7 +1535,7 @@ public final class RewindIoReactor {
                 throw closeByInterrupt(ch);
             }
             if (!ch.isOpen()) {
-                return ch.read(dst);
+                return (int) passthroughRead(ch, dst, null, 0, 0, loc);
             }
             if (d == null || d.readerClosed || !d.readerTracked() || s.hasActiveChannelWrite(ch)) {
                 return untrackedChannelRead(sched, s, ch, d, dst, loc);
@@ -1734,7 +1737,7 @@ public final class RewindIoReactor {
         long totalRemaining = 0L;
         for (int i = offset; i < offset + length; i++) {
             if (dsts[i] == null || dsts[i].isReadOnly()) {
-                return ch.read(dsts, offset, length);
+                return passthroughRead(ch, null, dsts, offset, length, loc);
             }
             totalRemaining += dsts[i].remaining();
         }
@@ -1795,7 +1798,49 @@ public final class RewindIoReactor {
                 return readChannel(ch, dsts[i], loc);
             }
         }
-        return ch.read(dsts, offset, length);
+        return passthroughRead(ch, null, dsts, offset, length, loc);
+    }
+
+    private static long passthroughRead(
+            SocketChannel ch, ByteBuffer dst, ByteBuffer[] dsts, int offset, int length, String loc)
+            throws IOException {
+        RewindScheduler sched = activeScheduler();
+        Session s = sched != null ? sessionFor(sched) : null;
+        if (sched == null || s == null) {
+            return dst != null ? ch.read(dst) : ch.read(dsts, offset, length);
+        }
+        if (!sched.isIoManagedThread()) {
+            s.channelReadDelta(ch, 1);
+            try {
+                return dst != null ? ch.read(dst) : ch.read(dsts, offset, length);
+            } finally {
+                s.channelReadDelta(ch, -1);
+            }
+        }
+        if (s.hasActiveChannelRead(ch)) {
+            // JDK SocketChannelImpl.read() acquires readLock before checking remaining() == 0; suspend
+            // the turn so waiting on another active reader's readLock cannot deadlock the scheduler.
+            s.channelReadDelta(ch, 1);
+            try {
+                Object tok = sched.suspendForExternalIo("socket.read", loc, ch);
+                try {
+                    return dst != null ? ch.read(dst) : ch.read(dsts, offset, length);
+                } catch (ClosedByInterruptException e) {
+                    onChannelClosed(ch);
+                    throw e;
+                } finally {
+                    sched.resumeFromExternalIo(tok);
+                }
+            } finally {
+                s.channelReadDelta(ch, -1);
+            }
+        }
+        try {
+            return dst != null ? ch.read(dst) : ch.read(dsts, offset, length);
+        } catch (ClosedByInterruptException e) {
+            onChannelClosed(ch);
+            throw e;
+        }
     }
 
     private static void acquireWriteLock(
