@@ -2555,6 +2555,21 @@ fn describe_file_diff(bytes_a: &[u8], bytes_b: &[u8]) -> String {
     )
 }
 
+fn unix_exec_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o111)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 fn diff_regular_files(
     path_a: &Path,
     bytes_a: &[u8],
@@ -2565,15 +2580,23 @@ fn diff_regular_files(
 ) -> ArtifactDiffReport {
     let sha256_a = sha256_prefixed(bytes_a);
     let sha256_b = sha256_prefixed(bytes_b);
-    let bytes_identical = bytes_a == bytes_b;
+    let exec_a = unix_exec_mode(path_a);
+    let exec_b = unix_exec_mode(path_b);
+    let exec_differs = matches!((exec_a, exec_b), (Some(a), Some(b)) if a != b);
+    let content_identical = bytes_a == bytes_b;
+    let bytes_identical = content_identical && !exec_differs;
 
-    let (kind, content_changed, mut diffs) = if bytes_identical {
-        (ArtifactDiffKind::Identical, 0, Vec::new())
-    } else {
-        let rel = path_a
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path_a.to_string_lossy().into_owned());
+    let rel = path_a
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path_a.to_string_lossy().into_owned());
+
+    let mut diffs = Vec::new();
+    let mut content_changed = 0usize;
+    let mut metadata_changed = 0usize;
+
+    if !content_identical {
+        content_changed = 1;
         let cats = classify_content_categories(&rel, bytes_a, bytes_b);
         let cat = primary_category(&cats);
         let (detail, text_diffs, remediation) = build_content_changed_detail_and_remediation(
@@ -2583,34 +2606,56 @@ fn diff_regular_files(
             describe_file_diff(bytes_a, bytes_b),
             cat,
         );
-        (
-            ArtifactDiffKind::ContentDiff,
-            1,
-            vec![ArtifactEntryDiff {
-                path: rel,
-                kind: EntryDiffKind::ContentChanged,
-                detail,
-                sha256_a: Some(sha256_a.clone()),
-                sha256_b: Some(sha256_b.clone()),
-                timestamp_a: None,
-                timestamp_b: None,
-                index_a: None,
-                index_b: None,
-                category: Some(cat),
-                categories: cats,
-                text_diffs,
-                remediation: Some(remediation),
-                writer_task: None,
-            }],
-        )
-    };
+        diffs.push(ArtifactEntryDiff {
+            path: rel.clone(),
+            kind: EntryDiffKind::ContentChanged,
+            detail,
+            sha256_a: Some(sha256_a.clone()),
+            sha256_b: Some(sha256_b.clone()),
+            timestamp_a: None,
+            timestamp_b: None,
+            index_a: None,
+            index_b: None,
+            category: Some(cat),
+            categories: cats,
+            text_diffs,
+            remediation: Some(remediation),
+            writer_task: None,
+        });
+    }
+
+    if exec_differs {
+        metadata_changed = 1;
+        diffs.push(ArtifactEntryDiff {
+            path: rel,
+            kind: EntryDiffKind::MetadataChanged,
+            detail: format!(
+                "executable permissions differ ({:#05o} vs {:#05o})",
+                exec_a.unwrap_or(0),
+                exec_b.unwrap_or(0)
+            ),
+            sha256_a: Some(sha256_a.clone()),
+            sha256_b: Some(sha256_b.clone()),
+            timestamp_a: None,
+            timestamp_b: None,
+            index_a: None,
+            index_b: None,
+            category: Some(DiffCategory::Permissions),
+            categories: vec![DiffCategory::Permissions],
+            text_diffs: Vec::new(),
+            remediation: Some(remediation_for_category(DiffCategory::Permissions).to_string()),
+            writer_task: None,
+        });
+    }
+
+    let kind = classify_diff_kind(0, 0, content_changed, 0, 0, metadata_changed);
 
     let path_a_str = path_a.to_string_lossy();
     let path_b_str = path_b.to_string_lossy();
     let (categories, remediations, writer_attribution, total_diffs, truncated) =
         finalize_diff_metadata(&mut diffs, (&path_a_str, &path_b_str), writers, max_entries);
 
-    let summary = format_summary(kind, "file", 0, 0, content_changed, 0, 0, 0);
+    let summary = format_summary(kind, "file", 0, 0, content_changed, 0, 0, metadata_changed);
 
     ArtifactDiffReport {
         path_a: path_a_str.into_owned(),
@@ -2627,7 +2672,7 @@ fn diff_regular_files(
         content_changed,
         timestamp_changed: 0,
         order_changed: 0,
-        metadata_changed: 0,
+        metadata_changed,
         total_diffs,
         truncated,
         entry_diffs: diffs,
@@ -2643,6 +2688,7 @@ enum DirEntryValue {
     File {
         path: std::path::PathBuf,
         sha256: String,
+        exec_mode: Option<u32>,
     },
     Symlink {
         target: String,
@@ -2735,11 +2781,13 @@ fn collect_directory_entries(
             let bytes = fs::read(entry.path())
                 .with_context(|| format!("failed to read '{}'", entry.path().display()))?;
             let digest = sha256_prefixed(&bytes);
+            let exec_mode = unix_exec_mode(entry.path());
             entries.insert(
                 rel_posix,
                 DirEntryValue::File {
                     path: entry.path().to_path_buf(),
                     sha256: digest,
+                    exec_mode,
                 },
             );
         } else if ft.is_symlink() {
@@ -2778,6 +2826,14 @@ fn collect_directory_entries(
         tree_hasher.update(item.kind_tag().as_bytes());
         tree_hasher.update(b"\0");
         tree_hasher.update(item.sha256().as_bytes());
+        if let DirEntryValue::File {
+            exec_mode: Some(mode),
+            ..
+        } = item
+        {
+            tree_hasher.update(b"\0");
+            tree_hasher.update(mode.to_le_bytes());
+        }
         tree_hasher.update(b"\n");
     }
     let tree_sha = format!("sha256:{}", hex::encode(tree_hasher.finalize()));
@@ -2919,12 +2975,43 @@ fn diff_directories(
                 Some(DirEntryValue::File {
                     path: full_a,
                     sha256: ha,
+                    exec_mode: ea,
                 }),
                 Some(DirEntryValue::File {
                     path: full_b,
                     sha256: hb,
+                    exec_mode: eb,
                 }),
             ) => {
+                let exec_differs = matches!((ea, eb), (Some(a), Some(b)) if a != b);
+                if ha == hb && !exec_differs {
+                    continue;
+                }
+                if exec_differs {
+                    metadata_changed += 1;
+                    diffs.push(ArtifactEntryDiff {
+                        path: rel.clone(),
+                        kind: EntryDiffKind::MetadataChanged,
+                        detail: format!(
+                            "executable permissions differ ({:#05o} vs {:#05o})",
+                            ea.unwrap_or(0),
+                            eb.unwrap_or(0)
+                        ),
+                        sha256_a: Some(ha.clone()),
+                        sha256_b: Some(hb.clone()),
+                        timestamp_a: None,
+                        timestamp_b: None,
+                        index_a: None,
+                        index_b: None,
+                        category: Some(DiffCategory::Permissions),
+                        categories: vec![DiffCategory::Permissions],
+                        text_diffs: Vec::new(),
+                        remediation: Some(
+                            remediation_for_category(DiffCategory::Permissions).to_string(),
+                        ),
+                        writer_task: None,
+                    });
+                }
                 if ha == hb {
                     continue;
                 }
@@ -4214,5 +4301,70 @@ mod tests {
             "expected symlink occurrence for {}, got {hits:#?}",
             ws_a.display()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v_stat_07_diff_regular_files_and_directories_detect_unix_executable_bit_mismatch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let file_a = dir.path().join("tool_a.sh");
+        let file_b = dir.path().join("tool_b.sh");
+        let file_b_same_exec = dir.path().join("tool_b_exec.sh");
+        fs::write(&file_a, b"#!/bin/sh\necho hi\n").unwrap();
+        fs::write(&file_b, b"#!/bin/sh\necho hi\n").unwrap();
+        fs::write(&file_b_same_exec, b"#!/bin/sh\necho hi\n").unwrap();
+
+        fs::set_permissions(&file_a, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&file_b, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&file_b_same_exec, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rf = diff_artifacts(&file_a, &file_b, 50).unwrap();
+        assert!(!rf.bytes_identical);
+        assert_eq!(rf.kind, ArtifactDiffKind::MetadataOnly);
+        assert_eq!(rf.metadata_changed, 1);
+        assert_eq!(rf.content_changed, 0);
+        assert!(rf.categories.contains(&DiffCategory::Permissions));
+        assert!(rf
+            .entry_diffs
+            .iter()
+            .any(|d| d.kind == EntryDiffKind::MetadataChanged
+                && d.detail.contains("executable permissions differ")));
+
+        let rf_same = diff_artifacts(&file_b, &file_b_same_exec, 50).unwrap();
+        assert!(rf_same.bytes_identical);
+        assert_eq!(rf_same.kind, ArtifactDiffKind::Identical);
+
+        // Non-executable umask differences (0644 vs 0640) do not differ in 0o111 exec mask.
+        let file_umask = dir.path().join("tool_umask.sh");
+        fs::write(&file_umask, b"#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&file_umask, fs::Permissions::from_mode(0o640)).unwrap();
+        let rf_umask = diff_artifacts(&file_a, &file_umask, 50).unwrap();
+        assert!(rf_umask.bytes_identical);
+        assert_eq!(rf_umask.kind, ArtifactDiffKind::Identical);
+
+        // Same check across directories.
+        let dir_a = dir.path().join("dir_a");
+        let dir_b = dir.path().join("dir_b");
+        fs::create_dir_all(dir_a.join("bin")).unwrap();
+        fs::create_dir_all(dir_b.join("bin")).unwrap();
+        fs::write(dir_a.join("bin/run"), b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(dir_b.join("bin/run"), b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(dir_a.join("bin/run"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(dir_b.join("bin/run"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rd = diff_artifacts(&dir_a, &dir_b, 50).unwrap();
+        assert!(!rd.bytes_identical);
+        assert_eq!(rd.kind, ArtifactDiffKind::MetadataOnly);
+        assert_eq!(rd.metadata_changed, 1);
+        assert_eq!(rd.content_changed, 0);
+        assert_ne!(rd.sha256_a, rd.sha256_b);
+        assert!(rd.categories.contains(&DiffCategory::Permissions));
+        assert!(rd.entry_diffs.iter().any(|d| {
+            d.path == "bin/run"
+                && d.kind == EntryDiffKind::MetadataChanged
+                && d.detail.contains("executable permissions differ")
+        }));
     }
 }

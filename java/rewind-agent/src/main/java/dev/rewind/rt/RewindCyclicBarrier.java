@@ -15,8 +15,8 @@ public class RewindCyclicBarrier extends CyclicBarrier {
         boolean broken = false;
         // A2:JMM-11: arrivals accumulate into arriveHb; the tripping thread acquires it, runs the barrier
         // action, and publishes tripHb, which every party acquires on successful return. Broken/timeout: no edge.
-        long[] arriveHb;
-        long[] tripHb;
+        final RewindScheduler.SessionHb arriveHb = new RewindScheduler.SessionHb();
+        final RewindScheduler.SessionHb tripHb = new RewindScheduler.SessionHb();
     }
 
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
@@ -59,22 +59,22 @@ public class RewindCyclicBarrier extends CyclicBarrier {
                 throw new BrokenBarrierException();
             }
 
-            if (Thread.interrupted()) {
+            if (RewindHooks.threadInterrupted()) {
                 breakBarrier();
                 throw new InterruptedException();
             }
 
             int index = --count;
-            g.arriveHb = RewindScheduler.mergeClockArrays(g.arriveHb, RewindScheduler.snapshotAndBumpHbClock());
+            g.arriveHb.recordJoin();
             if (index == 0) {
                 boolean ranAction = false;
                 try {
-                    RewindScheduler.mergeHbClock(g.arriveHb);
+                    g.arriveHb.mergeIntoCurrent();
                     final Runnable command = barrierCommand;
                     if (command != null) {
                         command.run();
                     }
-                    g.tripHb = RewindScheduler.snapshotAndBumpHbClock();
+                    g.tripHb.replace();
                     ranAction = true;
                     nextGeneration();
                     return 0;
@@ -106,7 +106,7 @@ public class RewindCyclicBarrier extends CyclicBarrier {
                 }
 
                 if (g != generation) {
-                    RewindScheduler.mergeHbClock(g.tripHb);
+                    g.tripHb.mergeIntoCurrent();
                     return index;
                 }
 

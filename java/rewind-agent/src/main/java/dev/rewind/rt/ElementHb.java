@@ -29,10 +29,20 @@ final class ElementHb {
     }
 
     private Map<Object, Entry> entries = new IdentityHashMap<>();
+    private long sessionEpoch = 0L;
+
+    private void syncSession() {
+        long cur = RewindScheduler.currentSessionEpoch();
+        if (cur != 0L && sessionEpoch != cur) {
+            entries.clear();
+            sessionEpoch = cur;
+        }
+    }
 
     /** Insert side: snapshot the inserting thread's clock onto the element. */
     void put(Object e) {
         if (e == null) return;
+        syncSession();
         long[] snap = RewindScheduler.snapshotAndBumpHbClock();
         Entry en = entries.get(e);
         if (en == null) {
@@ -46,6 +56,7 @@ final class ElementHb {
     /** Removal side: acquire the element's publication and drop one copy. Returns {@code e}. */
     <T> T take(T e) {
         if (e == null) return null;
+        syncSession();
         Entry en = entries.get(e);
         if (en != null) {
             RewindScheduler.mergeHbClock(en.clock);
@@ -57,6 +68,7 @@ final class ElementHb {
     /** Access without removal (peek, iteration): acquire the element's publication. Returns {@code e}. */
     <T> T see(T e) {
         if (e == null) return null;
+        syncSession();
         Entry en = entries.get(e);
         if (en != null) RewindScheduler.mergeHbClock(en.clock);
         return e;

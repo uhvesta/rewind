@@ -24,17 +24,17 @@ public class RewindStampedLock extends StampedLock {
     private static final long ORIGIN = WBIT << 1;      // 256L
 
     private final String resourceBaseId = "stamped@" + Integer.toHexString(System.identityHashCode(this));
-    private long[] writeReleaseHb;
-    private long[] readReleaseHb;
+    private final RewindScheduler.SessionHb writeReleaseHb = new RewindScheduler.SessionHb();
+    private final RewindScheduler.SessionHb readReleaseHb = new RewindScheduler.SessionHb();
 
     private void acquiredWrite() {
-        RewindScheduler.mergeHbClock(writeReleaseHb);
-        RewindScheduler.mergeHbClock(readReleaseHb);
+        writeReleaseHb.mergeIntoCurrent();
+        readReleaseHb.mergeIntoCurrent();
         RewindScheduler.recordHeldResourceAcquired(resourceBaseId + ":W");
     }
 
     private void releasedWrite() {
-        writeReleaseHb = RewindScheduler.snapshotAndBumpHbClock();
+        writeReleaseHb.replace();
         RewindScheduler.recordHeldResourceReleased(resourceBaseId + ":W");
     }
 
@@ -71,8 +71,7 @@ public class RewindStampedLock extends StampedLock {
     private final Map<Thread, Integer> readHoldCounts = new IdentityHashMap<>();
 
     private void releasedRead() {
-        readReleaseHb = RewindScheduler.mergeClockArrays(
-                readReleaseHb, RewindScheduler.snapshotAndBumpHbClock());
+        readReleaseHb.recordJoin();
         Thread me = Thread.currentThread();
         int count = readHoldCounts.getOrDefault(me, 0);
         if (count == 1) {
@@ -84,7 +83,7 @@ public class RewindStampedLock extends StampedLock {
     }
 
     private long grantReadLocked() {
-        RewindScheduler.mergeHbClock(writeReleaseHb);
+        writeReleaseHb.mergeIntoCurrent();
         Thread me = Thread.currentThread();
         int count = readHoldCounts.getOrDefault(me, 0);
         readHoldCounts.put(me, count + 1);
@@ -155,7 +154,7 @@ public class RewindStampedLock extends StampedLock {
 
     @Override
     public long writeLockInterruptibly() throws InterruptedException {
-        if (Thread.interrupted()) {
+        if (RewindHooks.threadInterrupted()) {
             throw new InterruptedException();
         }
         lock.lockInterruptibly();
@@ -200,7 +199,7 @@ public class RewindStampedLock extends StampedLock {
 
     @Override
     public long tryWriteLock(long time, TimeUnit unit) throws InterruptedException {
-        if (Thread.interrupted()) {
+        if (RewindHooks.threadInterrupted()) {
             throw new InterruptedException();
         }
         long nanos = unit.toNanos(time);
@@ -253,7 +252,7 @@ public class RewindStampedLock extends StampedLock {
 
     @Override
     public long readLockInterruptibly() throws InterruptedException {
-        if (Thread.interrupted()) {
+        if (RewindHooks.threadInterrupted()) {
             throw new InterruptedException();
         }
         lock.lockInterruptibly();
@@ -282,7 +281,7 @@ public class RewindStampedLock extends StampedLock {
 
     @Override
     public long tryReadLock(long time, TimeUnit unit) throws InterruptedException {
-        if (Thread.interrupted()) {
+        if (RewindHooks.threadInterrupted()) {
             throw new InterruptedException();
         }
         long nanos = unit.toNanos(time);
@@ -315,7 +314,7 @@ public class RewindStampedLock extends StampedLock {
             long s = stampState;
             long stamp = ((s & WBIT) == 0L) ? (s & SBITS) : 0L;
             if (stamp != 0L) {
-                RewindScheduler.mergeHbClock(writeReleaseHb);
+                writeReleaseHb.mergeIntoCurrent();
             }
             return stamp;
         } finally {
@@ -331,7 +330,7 @@ public class RewindStampedLock extends StampedLock {
         lock.lock();
         try {
             boolean valid = (stamp & SBITS) == (stampState & SBITS);
-            if (valid) RewindScheduler.mergeHbClock(writeReleaseHb);
+            if (valid) writeReleaseHb.mergeIntoCurrent();
             return valid;
         } finally {
             unlockIfHeld();

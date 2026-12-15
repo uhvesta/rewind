@@ -1327,9 +1327,8 @@ static void rewind_trace_emit_pair(uint8_t opcode,
     }
 
     size_t len = req_len;
-    bool has_distinct_resolved =
-        (resolved != NULL && resolved[0] != '\0' && strcmp(requested, resolved) != 0);
-    if (has_distinct_resolved) {
+    bool has_resolved = (resolved != NULL && resolved[0] != '\0');
+    if (has_resolved) {
         size_t res_len = strnlen(resolved, REWIND_TRACE_MAX_PATH_LEN + 1u);
         if (res_len > REWIND_TRACE_MAX_PATH_LEN) {
             res_len = REWIND_TRACE_MAX_PATH_LEN;

@@ -1743,8 +1743,9 @@ public final class RewindIoReactor {
             acquireWriteLockUnmanaged(ch, wlock, me);
             return;
         }
+        boolean blocking = ch.isBlocking();
         while (true) {
-            if (Thread.currentThread().isInterrupted()) {
+            if (blocking && Thread.currentThread().isInterrupted()) {
                 throw closeByInterrupt(ch);
             }
             if (wlock.tryAcquire(me)) {
@@ -1752,12 +1753,20 @@ public final class RewindIoReactor {
             }
             wlock.waiterDelta(1);
             try {
-                sched.awaitIoReadyInterruptible(wlock, wlock.unlocked, 0L, "socket.write.lock", loc);
+                if (blocking) {
+                    sched.awaitIoReadyInterruptible(wlock, wlock.unlocked, 0L, "socket.write.lock", loc);
+                } else {
+                    sched.awaitIoReady(wlock, wlock.unlocked, 0L, "socket.write.lock", loc);
+                }
             } catch (InterruptedException ie) {
-                throw closeByInterrupt(ch);
+                if (ch.isBlocking()) {
+                    throw closeByInterrupt(ch);
+                }
+                Thread.currentThread().interrupt();
             } finally {
                 wlock.waiterDelta(-1);
             }
+            blocking = ch.isBlocking();
             if (!sched.isIoManagedThread()) {
                 acquireWriteLockUnmanaged(ch, wlock, me);
                 return;
@@ -1767,19 +1776,29 @@ public final class RewindIoReactor {
 
     private static void acquireWriteLockUnmanaged(
             SocketChannel ch, ChannelWriteLock wlock, Thread me) throws IOException {
+        boolean interrupted = false;
         synchronized (wlock) {
-            while (wlock.owner != null && wlock.owner != me) {
-                if (Thread.currentThread().isInterrupted()) {
-                    throw closeByInterrupt(ch);
+            try {
+                while (wlock.owner != null && wlock.owner != me) {
+                    if (ch.isBlocking() && Thread.currentThread().isInterrupted()) {
+                        throw closeByInterrupt(ch);
+                    }
+                    try {
+                        wlock.wait();
+                    } catch (InterruptedException ie) {
+                        if (ch.isBlocking()) {
+                            throw closeByInterrupt(ch);
+                        }
+                        interrupted = true;
+                    }
                 }
-                try {
-                    wlock.wait();
-                } catch (InterruptedException ie) {
-                    throw closeByInterrupt(ch);
+                wlock.owner = me;
+                wlock.depth++;
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
                 }
             }
-            wlock.owner = me;
-            wlock.depth++;
         }
     }
 

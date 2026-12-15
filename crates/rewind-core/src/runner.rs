@@ -2338,18 +2338,18 @@ pub(crate) fn check_result_cache(
     )
 }
 
-pub(crate) fn check_warm_result_cache(
+pub(crate) fn check_warm_result_cache_with_policy(
     store: &RunStore,
     req: &RunRequest,
     launch_fingerprint: &str,
-    allocated_range: Option<PortRange>,
+    launch_policy: &RecordedLaunchPolicy,
+    effective_port_range: Option<PortRange>,
 ) -> Result<(Option<(ResultCache, String)>, Option<SingleRunOutcome>)> {
-    let effective_port_range = resolve_effective_port_range(req, allocated_range)?;
     check_result_cache_with_policy_range_and_mode(
         store,
         req,
         launch_fingerprint,
-        &RecordedLaunchPolicy::default(),
+        launch_policy,
         effective_port_range,
         true,
     )
@@ -3522,7 +3522,7 @@ fn serialize_worker_config_json(
     Ok(serde_json::to_string_pretty(&val)?)
 }
 
-fn build_effective_launch_policy(
+pub(crate) fn build_effective_launch_policy(
     req: &RunRequest,
     effective_port_range: Option<PortRange>,
     adapter_policy: &RecordedLaunchPolicy,
@@ -3581,7 +3581,10 @@ fn build_effective_launch_policy(
     }
 }
 
-fn apply_adapter_policy_to_request(req: &mut RunRequest, adapter_policy: &RecordedLaunchPolicy) {
+pub(crate) fn apply_adapter_policy_to_request(
+    req: &mut RunRequest,
+    adapter_policy: &RecordedLaunchPolicy,
+) {
     if adapter_policy.port_isolation && !req.port_isolation {
         req.port_isolation = true;
     }
@@ -3620,6 +3623,35 @@ fn apply_adapter_policy_to_request(req: &mut RunRequest, adapter_policy: &Record
     }
 }
 
+pub(crate) fn env_var_is_empty(env: &[(String, String)], key: &str) -> bool {
+    env.iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .is_some_and(|(_, v)| v.is_empty())
+}
+
+pub(crate) fn persist_effective_launch_policy(
+    run_dir: &Path,
+    req: &RunRequest,
+    effective_port_range: Option<PortRange>,
+    adapter_policy: &RecordedLaunchPolicy,
+    env: &[(String, String)],
+) -> Result<()> {
+    let effective_empty_home = adapter_policy.empty_home || env_var_is_empty(env, "HOME");
+    let effective_empty_path = adapter_policy.empty_path || env_var_is_empty(env, "PATH");
+    let persisted_policy = build_effective_launch_policy(
+        req,
+        effective_port_range,
+        adapter_policy,
+        effective_empty_home,
+        effective_empty_path,
+    );
+    let policy_path = run_dir.join(LAUNCH_POLICY_FILENAME);
+    let policy_json = serde_json::to_string_pretty(&persisted_policy)?;
+    fs::write(&policy_path, policy_json)
+        .with_context(|| format!("failed to write {}", policy_path.display()))
+}
+
 fn execute_single_run_once(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
@@ -3641,16 +3673,13 @@ fn execute_single_run_once(
     if let Some(outcome) = cached_outcome {
         let run_dir = store.root().join(&outcome.record.run_id);
         if run_dir.is_dir() {
-            let persisted = build_effective_launch_policy(
+            let _ = persist_effective_launch_policy(
+                &run_dir,
                 req,
                 effective_port_range,
                 &adapter_policy,
-                adapter_policy.empty_home,
-                adapter_policy.empty_path,
+                &[],
             );
-            if let Ok(json) = serde_json::to_string_pretty(&persisted) {
-                let _ = fs::write(run_dir.join(LAUNCH_POLICY_FILENAME), json);
-            }
         }
         return Ok(outcome);
     }
@@ -3674,31 +3703,13 @@ fn execute_single_run_once(
 
     #[allow(unused_mut)]
     let mut worker_cmd = adapter.build_command(req, &prepared.abs_run_dir, &config_path)?;
-    let effective_empty_home = adapter_policy.empty_home
-        || worker_cmd
-            .env
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "HOME")
-            .is_some_and(|(_, v)| v.is_empty());
-    let effective_empty_path = adapter_policy.empty_path
-        || worker_cmd
-            .env
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "PATH")
-            .is_some_and(|(_, v)| v.is_empty());
-    let persisted_policy = build_effective_launch_policy(
+    persist_effective_launch_policy(
+        &prepared.abs_run_dir,
         req,
         effective_port_range,
         &adapter_policy,
-        effective_empty_home,
-        effective_empty_path,
-    );
-    let policy_path = prepared.abs_run_dir.join(LAUNCH_POLICY_FILENAME);
-    let policy_json = serde_json::to_string_pretty(&persisted_policy)?;
-    fs::write(&policy_path, policy_json)
-        .with_context(|| format!("failed to write {}", policy_path.display()))?;
+        &worker_cmd.env,
+    )?;
     if matches!(
         req.snapshot.mode,
         crate::snapshot::SnapshotMode::Criu | crate::snapshot::SnapshotMode::Vm
@@ -11792,5 +11803,119 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
         fs::write(&tool_agent, b"PK\x03\x04tool-v4").unwrap();
         assert!(!execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
         assert_eq!(adapter.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn v_rust_03_worker_command_fingerprint_tracks_module_path_and_java_tool_options() {
+        let _no_cache_guard = lock_clear_no_cache();
+        struct RestoreEnv<'a> {
+            saved: Vec<(&'a str, Option<std::ffi::OsString>)>,
+        }
+        impl Drop for RestoreEnv<'_> {
+            fn drop(&mut self) {
+                for (k, v) in self.saved.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv {
+            saved: JVM_TOOL_OPTIONS_ENV_KEYS
+                .iter()
+                .map(|&k| (k, std::env::var_os(k)))
+                .collect(),
+        };
+        for &k in JVM_TOOL_OPTIONS_ENV_KEYS {
+            std::env::remove_var(k);
+        }
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(work_dir.join("mods/exploded")).unwrap();
+        fs::create_dir_all(work_dir.join("pmods")).unwrap();
+        fs::create_dir_all(work_dir.join("up")).unwrap();
+        fs::create_dir_all(work_dir.join("argmods")).unwrap();
+        fs::create_dir_all(work_dir.join("envmods")).unwrap();
+
+        let mod_jar = work_dir.join("mods/app.jar");
+        let mod_cls = work_dir.join("mods/exploded/module-info.class");
+        let p_jar = work_dir.join("pmods/p.jar");
+        let up_jar = work_dir.join("up/u.jar");
+        let arg_jar = work_dir.join("argmods/a.jar");
+        let env_jar = work_dir.join("envmods/e.jar");
+        fs::write(&mod_jar, b"PK\x03\x04mod-v1").unwrap();
+        fs::write(&mod_cls, b"CLS-v1").unwrap();
+        fs::write(&p_jar, b"PK\x03\x04p-v1").unwrap();
+        fs::write(&up_jar, b"PK\x03\x04up-v1").unwrap();
+        fs::write(&arg_jar, b"PK\x03\x04arg-v1").unwrap();
+        fs::write(&env_jar, b"PK\x03\x04env-v1").unwrap();
+
+        let argfile = work_dir.join("opts.args");
+        fs::write(&argfile, "--module-path argmods/a.jar\n").unwrap();
+
+        let mp_pair = std::env::join_paths(["mods/app.jar", "mods/exploded"])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec![
+                format!("--module-path={mp_pair}"),
+                "-p".to_string(),
+                "pmods/p.jar".to_string(),
+                "--upgrade-module-path".to_string(),
+                "up/u.jar".to_string(),
+                "@opts.args".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: Some(work_dir.clone()),
+        };
+
+        let fp1 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&fp1));
+
+        fs::write(&mod_jar, b"PK\x03\x04mod-v2").unwrap();
+        let fp2 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp1, fp2);
+
+        fs::write(&mod_cls, b"CLS-v2").unwrap();
+        let fp3 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp2, fp3);
+
+        fs::write(&p_jar, b"PK\x03\x04p-v2").unwrap();
+        let fp4 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp3, fp4);
+
+        fs::write(&up_jar, b"PK\x03\x04up-v2").unwrap();
+        let fp5 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp4, fp5);
+
+        fs::write(&arg_jar, b"PK\x03\x04arg-v2").unwrap();
+        let fp6 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert_ne!(fp5, fp6);
+
+        // JAVA_TOOL_OPTIONS with `-p <val>` invalidates jvm_env_options_fingerprint & inherited digest.
+        std::env::set_var("JAVA_TOOL_OPTIONS", format!("-p {}", env_jar.display()));
+        let mut req = test_req(RunMode::Check, 1);
+        req.runtime = RuntimeKind::Jvm;
+        req.runtime_version = "21.0.5".to_string();
+        req.no_cache = false;
+        let d1 = effective_inherited_env_digest(&req);
+        let (efp1, unc1) = jvm_env_options_fingerprint(&[], None, true);
+        assert!(!unc1);
+        fs::write(&env_jar, b"PK\x03\x04env-v2").unwrap();
+        let d2 = effective_inherited_env_digest(&req);
+        let (efp2, _) = jvm_env_options_fingerprint(&[], None, true);
+        assert_ne!(d1, d2);
+        assert_ne!(efp1, efp2);
+
+        // Missing module-path target marks worker_command_fingerprint uncacheable.
+        fs::remove_file(&p_jar).unwrap();
+        assert!(crate::hash::is_uncacheable_inputs_hash(
+            &worker_command_fingerprint(&cmd, &["jvm"])
+        ));
     }
 }

@@ -122,8 +122,7 @@ struct ParsedTaskFingerprint {
 }
 
 fn normalize_slash_path(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
+    raw.replace('\\', "/")
         .trim_start_matches("./")
         .to_string()
 }
@@ -902,7 +901,7 @@ fn populate_scaffolding_copies(
 }
 
 fn strip_leading_curdir(raw: &str) -> &str {
-    let mut s = raw.trim();
+    let mut s = raw;
     while let Some(rest) = s.strip_prefix("./") {
         if rest.is_empty() {
             return ".";
@@ -917,16 +916,15 @@ fn to_project_relative(
     canonical_project: &Path,
     raw: &str,
 ) -> Result<Option<PathBuf>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         bail!("staged input path must not be empty");
     }
-    let candidate = Path::new(trimmed);
+    let candidate = Path::new(raw);
     if candidate.is_relative() {
-        let normalized_rel = if !cfg!(windows) && trimmed.contains('\\') {
-            trimmed.replace('\\', "/")
+        let normalized_rel = if !cfg!(windows) && raw.contains('\\') {
+            raw.replace('\\', "/")
         } else {
-            trimmed.to_string()
+            raw.to_string()
         };
         let stripped = strip_leading_curdir(&normalized_rel);
         let clean = validate_sandbox_rel_path(Path::new(stripped))?;
@@ -7601,5 +7599,191 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![expected_isolated.as_str()]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v_gbn_04_trailing_whitespace_file_is_not_trimmed_into_directory_allowlist() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = fs::canonicalize(dir.path()).unwrap();
+        let dir_with_undeclared = proj.join("dir");
+        fs::create_dir_all(&dir_with_undeclared).unwrap();
+        let space_file = dir_with_undeclared.join(" ");
+        let undeclared_sibling = dir_with_undeclared.join("secret.txt");
+        fs::write(&space_file, "declared-space-file").unwrap();
+        fs::write(&undeclared_sibling, "undeclared-sibling").unwrap();
+
+        let trailing_space_file = proj.join("inputs ");
+        let leading_space_file = proj.join(" leading.txt");
+        let same_prefix_dir = proj.join("inputs");
+        fs::create_dir_all(&same_prefix_dir).unwrap();
+        let undeclared_in_dir = same_prefix_dir.join("leak.txt");
+        fs::write(&trailing_space_file, "declared-trailing-space").unwrap();
+        fs::write(&leading_space_file, "declared-leading-space").unwrap();
+        fs::write(&undeclared_in_dir, "undeclared-in-dir").unwrap();
+
+        let manifest_path = proj.join("build/reports/rewind/task-io-manifest.json");
+        fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+        let manifest = serde_json::json!({
+            "tasks": [
+                {
+                    "taskPath": ":consumer",
+                    "inputFiles": [
+                        "dir/ ",
+                        { "path": "inputs " },
+                        "./ leading.txt"
+                    ],
+                    "outputFiles": [],
+                    "outputDirs": [],
+                    "dependsOn": []
+                }
+            ]
+        });
+        fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+
+        let ctx = load_declared_inputs_for_task(&proj, ":consumer", Some(&manifest_path)).unwrap();
+        assert_eq!(
+            ctx.declared_inputs,
+            vec![
+                " leading.txt".to_string(),
+                "dir/ ".to_string(),
+                "inputs ".to_string(),
+            ]
+        );
+
+        let sandbox = proj.join("sbx");
+        let canon_sandbox = fs::canonicalize(sandbox.parent().unwrap())
+            .unwrap()
+            .join("sbx");
+        fs::create_dir_all(&sandbox).unwrap();
+        let mut recorded = BTreeSet::new();
+        let mut allowlisted = BTreeSet::new();
+        populate_declared_input_copies(
+            &proj,
+            &proj,
+            &sandbox,
+            &canon_sandbox,
+            &ctx.declared_inputs,
+            &ctx.upstream_output_files,
+            &[],
+            &mut recorded,
+            &mut allowlisted,
+        )
+        .unwrap();
+
+        assert!(sandbox.join("dir/ ").is_file());
+        assert!(!sandbox.join("dir/secret.txt").exists());
+        assert!(sandbox.join("inputs ").is_file());
+        assert!(sandbox.join(" leading.txt").is_file());
+        assert!(!sandbox.join("inputs").exists());
+        assert_eq!(
+            recorded,
+            BTreeSet::from([
+                " leading.txt".to_string(),
+                "dir/ ".to_string(),
+                "inputs ".to_string(),
+            ])
+        );
+        assert_eq!(
+            allowlisted,
+            BTreeSet::from([
+                fs::canonicalize(&space_file).unwrap(),
+                fs::canonicalize(&trailing_space_file).unwrap(),
+                fs::canonicalize(&leading_space_file).unwrap(),
+            ])
+        );
+
+        let events = vec![
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 1,
+                path: space_file.to_string_lossy().into_owned(),
+                resolved_path: Some(space_file.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 2,
+                path: undeclared_sibling.to_string_lossy().into_owned(),
+                resolved_path: Some(undeclared_sibling.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 3,
+                path: undeclared_in_dir.to_string_lossy().into_owned(),
+                resolved_path: Some(undeclared_in_dir.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+        ];
+        let undeclared = find_undeclared_traced_reads(&events, &proj, &allowlisted).unwrap();
+        assert_eq!(
+            undeclared,
+            vec![
+                "dir/secret.txt".to_string(),
+                "inputs/leak.txt".to_string(),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v_gbn_05_ordinary_file_replaced_by_symlink_after_capture_retains_identity() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(proj.join("declared")).unwrap();
+        let declared_ok = proj.join("declared/ok.txt");
+        let ordinary = proj.join("ordinary.txt");
+        fs::write(&declared_ok, "declared").unwrap();
+        fs::write(&ordinary, "ordinary-undeclared").unwrap();
+
+        let ordinary_str = ordinary.to_string_lossy().into_owned();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(ordinary_str.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(ordinary_str.as_bytes());
+
+        let mut ring = Vec::new();
+        let n_slots = payload.len().div_ceil(TRACE_RING_SLOT_PATH_CAP);
+        ring.extend_from_slice(&build_trace_header(
+            0,
+            0,
+            n_slots as u64,
+            0,
+            n_slots as u64,
+        ));
+        let chunks: Vec<&[u8]> = payload.chunks(TRACE_RING_SLOT_PATH_CAP).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let op = if idx == 0 {
+                TraceOpcode::Open as u8
+            } else {
+                TRACE_OP_CONT
+            };
+            let flags = TRACE_FLAG_COMMITTED
+                | if idx + 1 < chunks.len() {
+                    TRACE_FLAG_MORE
+                } else {
+                    0
+                };
+            ring.extend_from_slice(&build_trace_slot(op, flags, 91, 1, chunk));
+        }
+
+        let (_hdr, events) = TraceRingReader::decode_bytes(&ring).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].path, ordinary_str);
+        assert_eq!(events[0].resolved_path.as_deref(), Some(ordinary_str.as_str()));
+
+        // Replace ordinary.txt with a symlink pointing to declared/ok.txt AFTER capture.
+        fs::remove_file(&ordinary).unwrap();
+        symlink(&declared_ok, &ordinary).unwrap();
+
+        let allow = BTreeSet::from([fs::canonicalize(&declared_ok).unwrap()]);
+        let undeclared = find_undeclared_traced_reads(&events, &proj, &allow).unwrap();
+        assert_eq!(undeclared, vec!["ordinary.txt".to_string()]);
     }
 }

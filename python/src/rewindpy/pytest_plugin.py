@@ -1204,6 +1204,11 @@ def _emit_static_mutation(sched: Any, res: str, detail: str) -> None:
 def pytest_runtest_setup(item: pytest.Item) -> None:
     if is_multiprocessing_child():
         return
+    if get_active_scheduler() is None and _extract_rewind_options(item) is not None:
+        was_patched = is_patched()
+        setattr(item, "_rewind_setup_was_patched", was_patched)
+        if not was_patched:
+            install_patches()
     if _is_state_leak_check_enabled(item):
         snap = capture_state_snapshot(exclude_tz=(get_active_scheduler() is not None))
         setattr(item, "_rewind_state_snapshot", snap)
@@ -1272,52 +1277,58 @@ def pytest_runtest_teardown(item: pytest.Item) -> Any:
         return res
     snap = getattr(item, "_rewind_state_snapshot", None)
     static_snap = getattr(item, "_rewind_static_snapshot", None)
-    res = yield
-    for attr in ("_rewind_state_snapshot", "_rewind_static_snapshot"):
-        try:
-            delattr(item, attr)
-        except AttributeError:
-            pass
-    sched = get_active_scheduler()
-    if snap is not None:
-        if sched is not None and not getattr(sched, "_abort_requested", False):
-            # Give exiting pool workers (e.g. asyncio's default ThreadPoolExecutor after
-            # loop.close() -> executor.shutdown(wait=False)) a few cooperative turns to exit
-            # before diffing leaked_threads.
-            for _ in range(16):
-                if sched.live_thread_count <= len(snap.live_managed_tids):
-                    break
-                try:
-                    sched.yield_point(op="teardown.drain", loc="", res="")
-                except Exception:
-                    break
-        after = capture_state_snapshot(exclude_tz=(sched is not None))
-        ignore_roots: list[str] = []
-        rootpath = getattr(item.config, "rootpath", None)
-        if rootpath is not None:
-            ignore_roots.append(str(rootpath))
-        item_path = getattr(item, "path", None)
-        if item_path is not None:
-            ignore_roots.append(str(item_path.parent))
-        diff_str = diff_state_snapshots(snap, after, ignore_sys_path_roots=tuple(ignore_roots))
-        if diff_str:
-            if sched is not None:
-                sched.emit_state_leak(res=item.nodeid, detail=diff_str)
-            raise AssertionError(f"[rewindpy] State leak detected after {item.nodeid}: {diff_str}")
-    if static_snap is not None:
-        proj_root, extra_roots = _static_snapshot_roots(item)
-        after_static = capture_static_mutation_snapshot(proj_root, extra_roots=extra_roots)
-        mutations = diff_static_mutation_snapshots(
-            static_snap,
-            after_static,
-            polluter_name=item.nodeid,
-        )
-        if mutations:
-            detail = "; ".join(mutations)
-            if sched is not None:
-                _emit_static_mutation(sched, res=item.nodeid, detail=detail)
-            raise AssertionError(f"[rewindpy] Static mutation detected: {detail}")
-    return res
+    setup_was_patched = getattr(item, "_rewind_setup_was_patched", None)
+    try:
+        res = yield
+        sched = get_active_scheduler()
+        if snap is not None:
+            if sched is not None and not getattr(sched, "_abort_requested", False):
+                # Give exiting pool workers (e.g. asyncio's default ThreadPoolExecutor after
+                # loop.close() -> executor.shutdown(wait=False)) a few cooperative turns to exit
+                # before diffing leaked_threads.
+                for _ in range(16):
+                    if sched.live_thread_count <= len(snap.live_managed_tids):
+                        break
+                    try:
+                        sched.yield_point(op="teardown.drain", loc="", res="")
+                    except Exception:
+                        break
+            after = capture_state_snapshot(exclude_tz=(sched is not None))
+            ignore_roots: list[str] = []
+            rootpath = getattr(item.config, "rootpath", None)
+            if rootpath is not None:
+                ignore_roots.append(str(rootpath))
+            item_path = getattr(item, "path", None)
+            if item_path is not None:
+                ignore_roots.append(str(item_path.parent))
+            diff_str = diff_state_snapshots(snap, after, ignore_sys_path_roots=tuple(ignore_roots))
+            if diff_str:
+                if sched is not None:
+                    sched.emit_state_leak(res=item.nodeid, detail=diff_str)
+                raise AssertionError(f"[rewindpy] State leak detected after {item.nodeid}: {diff_str}")
+        if static_snap is not None:
+            proj_root, extra_roots = _static_snapshot_roots(item)
+            after_static = capture_static_mutation_snapshot(proj_root, extra_roots=extra_roots)
+            mutations = diff_static_mutation_snapshots(
+                static_snap,
+                after_static,
+                polluter_name=item.nodeid,
+            )
+            if mutations:
+                detail = "; ".join(mutations)
+                if sched is not None:
+                    _emit_static_mutation(sched, res=item.nodeid, detail=detail)
+                raise AssertionError(f"[rewindpy] Static mutation detected: {detail}")
+        return res
+    finally:
+        for attr in ("_rewind_state_snapshot", "_rewind_static_snapshot", "_rewind_setup_was_patched"):
+            try:
+                delattr(item, attr)
+            except AttributeError:
+                pass
+        if setup_was_patched is False and get_active_scheduler() is None:
+            uninstall_patches()
+            _reapply_always_on_hooks_if_active()
 
 
 def _sanitize_run_dir_component(name: str) -> str:

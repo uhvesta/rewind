@@ -1,11 +1,13 @@
 use crate::cache::{admit_pass, PassEvidence};
 use crate::prng::SplitMix64;
 use crate::runner::{
-    build_worker_env_map_for_config, check_warm_result_cache, effective_wall_timeout_ms,
+    apply_adapter_policy_to_request, build_worker_env_map_for_config,
+    check_warm_result_cache_with_policy, effective_wall_timeout_ms,
     execute_single_run_with_options, finalize_worker_run, is_watchdog_wall_timeout_exit,
-    prepare_run_with_port_range, wall_timeout_ms_from_env, watchdog_kill_grace_ms,
-    worker_command_fingerprint, ChildKillGuard, PortRange, RunRequest, SingleRunOutcome,
-    WorkerAdapter, WorkerCommand,
+    persist_effective_launch_policy, prepare_run_with_port_range_and_policy,
+    resolve_ambient_execution_overrides, resolve_effective_port_range, wall_timeout_ms_from_env,
+    watchdog_kill_grace_ms, worker_command_fingerprint, ChildKillGuard, PortRange, RunRequest,
+    SingleRunOutcome, WorkerAdapter, WorkerCommand,
 };
 use crate::schema::{
     FailureInfo, RunStatus, WorkerConfig, WorkerResult, DEFAULT_WALL_TIMEOUT_MS,
@@ -1253,15 +1255,41 @@ impl WarmWorkerPool {
         run_index: usize,
         allocated_range: Option<PortRange>,
     ) -> Result<SingleRunOutcome> {
-        if self.is_disabled() {
+        let mut resolved_req = resolve_ambient_execution_overrides(req);
+        let adapter_policy = adapter.launch_policy_override();
+        apply_adapter_policy_to_request(&mut resolved_req, &adapter_policy);
+        let req = &resolved_req;
+
+        if self.is_disabled()
+            || adapter_policy.no_warm_pool
+            || adapter_policy.netns
+            || adapter_policy.empty_home
+            || adapter_policy.empty_path
+        {
             self.fallback_runs.fetch_add(1, Ordering::Relaxed);
             return execute_single_run_with_options(store, adapter, req, allocated_range, false);
         }
 
+        let effective_port_range = resolve_effective_port_range(req, allocated_range)?;
         let warm_fp = self.warm_launch_fingerprint(adapter, req);
-        let (cache_info, cached_hit) =
-            check_warm_result_cache(store, req, &warm_fp, allocated_range)?;
+        let (cache_info, cached_hit) = check_warm_result_cache_with_policy(
+            store,
+            req,
+            &warm_fp,
+            &adapter_policy,
+            effective_port_range,
+        )?;
         if let Some(outcome) = cached_hit {
+            let run_dir = store.root().join(&outcome.record.run_id);
+            if run_dir.is_dir() {
+                let _ = persist_effective_launch_policy(
+                    &run_dir,
+                    req,
+                    effective_port_range,
+                    &adapter_policy,
+                    &self.server_cmd.env,
+                );
+            }
             return Ok(outcome);
         }
 
@@ -1307,13 +1335,28 @@ impl WarmWorkerPool {
             );
         }
 
-        let prepared = match prepare_run_with_port_range(store, req, allocated_range) {
+        let prepared = match prepare_run_with_port_range_and_policy(
+            store,
+            req,
+            effective_port_range,
+            &adapter_policy,
+        ) {
             Ok(p) => p,
             Err(e) => {
                 self.release_slot(Some(client));
                 return Err(e);
             }
         };
+        if let Err(e) = persist_effective_launch_policy(
+            &prepared.abs_run_dir,
+            req,
+            effective_port_range,
+            &adapter_policy,
+            &self.server_cmd.env,
+        ) {
+            self.release_slot(Some(client));
+            return Err(e);
+        }
 
         let env = build_worker_env_map_for_config(
             req,
@@ -4285,5 +4328,225 @@ with open({marker_lit}, "a", encoding="utf-8") as f:
         let out_cold = crate::runner::execute_single_run_detailed(&store, &adapter, &req_cold).unwrap();
         assert!(!out_cold.cache_hit, "cold run must miss unsampled warm cache entry");
         assert_eq!(fs::read_to_string(&cold_marker).unwrap(), "cold\n");
+    }
+
+    #[test]
+    fn v_rust_02_warm_pool_resolves_ambient_clock_overrides_and_replays_after_env_unset() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let _no_cache_guard = crate::runner::tests::lock_clear_no_cache();
+
+        struct EnvRestore<'a> {
+            saved: Vec<(&'a str, Option<std::ffi::OsString>)>,
+        }
+        impl Drop for EnvRestore<'_> {
+            fn drop(&mut self) {
+                for (k, v) in self.saved.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let keys = [
+            "REWIND_CLOCK_EPOCH_MS",
+            "REWIND_CLOCK_EPOCH_NS",
+            "REWIND_VIRTUAL_EPOCH_MS",
+            "REWIND_CLOCK_EPOCH_PRESET",
+            "REWIND_SLEEP_SCALE",
+        ];
+        let _restore = EnvRestore {
+            saved: keys.iter().map(|&k| (k, std::env::var_os(k))).collect(),
+        };
+        for &k in &keys {
+            std::env::remove_var(k);
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let ev_text = "{\"step\":0,\"t\":0,\"tid\":\"T0\",\"kind\":\"RUN_START\",\"op\":\"start\",\"loc\":\"\",\"res\":\"\",\"detail\":\"ok\"}\n";
+        let shared_hash = compute_event_hash(ev_text.as_bytes());
+        let server_script = format!(
+            r#"
+import sys, json, pathlib
+ev = {ev_lit}
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg["op"] == "ping":
+        resp = {{"op": "pong"}}
+        if msg.get("requestId") is not None:
+            resp["requestId"] = msg["requestId"]
+        print(json.dumps(resp), flush=True)
+    elif msg["op"] == "run":
+        cfg = msg["config"]
+        env = msg.get("env", {{}})
+        run_dir = pathlib.Path(cfg["runDir"])
+        (run_dir / "events.jsonl").write_text(ev, encoding="utf-8")
+        (run_dir / "schedule.bin").write_bytes(b"RWSCHED")
+        (run_dir / "warm_seen.json").write_text(json.dumps({{
+            "env": {{
+                "REWIND_CLOCK_EPOCH_MS": env.get("REWIND_CLOCK_EPOCH_MS"),
+                "REWIND_CLOCK_EPOCH_NS": env.get("REWIND_CLOCK_EPOCH_NS"),
+                "REWIND_VIRTUAL_EPOCH_MS": env.get("REWIND_VIRTUAL_EPOCH_MS"),
+                "REWIND_SLEEP_SCALE": env.get("REWIND_SLEEP_SCALE"),
+            }},
+            "clockEpoch": cfg.get("clockEpoch"),
+        }}), encoding="utf-8")
+        print(json.dumps({{
+            "op": "result",
+            "reusable": True,
+            "result": {{
+                "status": "fail",
+                "exitCode": 1,
+                "steps": 1,
+                "virtualTimeNs": 100,
+                "eventCount": 1,
+                "eventHash": "{shared_hash}",
+                "targetReached": True,
+                "targetEntry": True,
+                "validCompletion": True,
+                "failure": {{
+                    "kind": "assertion",
+                    "message": "AssertionError: epoch mismatch",
+                    "step": 1,
+                    "thread": "T0",
+                    "location": {{"file": "ClockTest.java", "line": 12, "function": "testEpoch"}}
+                }}
+            }}
+        }}), flush=True)
+    elif msg["op"] == "shutdown":
+        break
+"#,
+            ev_lit = serde_json::to_string(ev_text).unwrap(),
+        );
+        let oneshot_script = format!(
+            r#"
+import json, os, pathlib
+cfg = json.loads(pathlib.Path(os.environ["REWIND_CONFIG"]).read_text())
+run_dir = pathlib.Path(cfg["runDir"])
+(run_dir / "events.jsonl").write_text({ev_lit}, encoding="utf-8")
+(run_dir / "schedule.bin").write_bytes(b"RWSCHED")
+(run_dir / "cold_seen.json").write_text(json.dumps({{
+    "envEpochMs": os.environ.get("REWIND_CLOCK_EPOCH_MS"),
+    "envVirtualMs": os.environ.get("REWIND_VIRTUAL_EPOCH_MS"),
+    "envSleepScale": os.environ.get("REWIND_SLEEP_SCALE"),
+    "cfgClockEpochMs": cfg.get("clockEpochMs"),
+    "cfgClockEpoch": cfg.get("clockEpoch"),
+}}), encoding="utf-8")
+(run_dir / ".worker_result.json").write_text(json.dumps({{
+    "status": "fail",
+    "exitCode": 1,
+    "steps": 1,
+    "virtualTimeNs": 100,
+    "eventCount": 1,
+    "eventHash": "{shared_hash}",
+    "targetReached": True,
+    "targetEntry": True,
+    "validCompletion": True,
+    "failure": {{
+        "kind": "assertion",
+        "message": "AssertionError: epoch mismatch",
+        "step": 1,
+        "thread": "T0",
+        "location": {{"file": "ClockTest.java", "line": 12, "function": "testEpoch"}}
+    }}
+}}), encoding="utf-8")
+"#,
+            ev_lit = serde_json::to_string(ev_text).unwrap(),
+        );
+
+        let adapter = MockWarmAdapter {
+            python: py,
+            server_script,
+            oneshot_script,
+            enable_server: true,
+        };
+        let mut req = sample_req(0);
+        req.runtime = RuntimeKind::Jvm;
+        req.target = "ClockTest#testEpoch".to_string();
+        req.target_kind = "junit".to_string();
+        req.no_cache = false;
+
+        let server_cmd = adapter.build_server_command(&req).unwrap().unwrap();
+        let pool = WarmWorkerPool::new(
+            server_cmd,
+            WarmWorkerPoolConfig {
+                max_workers: 1,
+                verify_sample_interval: None,
+                verify_non_pass: true,
+                ..WarmWorkerPoolConfig::default()
+            },
+        );
+
+        // Set ambient clock overrides (as a user would via REWIND_CLOCK_EPOCH_MS before running check).
+        std::env::set_var("REWIND_CLOCK_EPOCH_MS", "1750000000123");
+        std::env::set_var("REWIND_CLOCK_EPOCH_PRESET", "y2038");
+        std::env::set_var("REWIND_SLEEP_SCALE", "0x");
+
+        let out = pool.execute_run(&store, &adapter, &req, 0).unwrap();
+        assert!(!out.cache_hit);
+        assert_eq!(pool.stats().warm_runs, 1);
+        assert_eq!(
+            out.record.perturbations.clock_epoch_ms,
+            Some(1_750_000_000_123)
+        );
+        assert_eq!(
+            out.record.perturbations.clock_epoch,
+            Some(crate::schema::ClockEpoch::Y2038)
+        );
+        assert_eq!(
+            out.record.perturbations.sleep_scale_factor.as_deref(),
+            Some("0x")
+        );
+
+        let (_, run_dir) = store.resolve_run(&out.record.run_id).unwrap();
+        let warm_seen: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("warm_seen.json")).unwrap())
+                .unwrap();
+        assert_eq!(warm_seen["env"]["REWIND_CLOCK_EPOCH_MS"], "1750000000123");
+        assert_eq!(
+            warm_seen["env"]["REWIND_CLOCK_EPOCH_NS"],
+            "1750000000123000000"
+        );
+        assert_eq!(
+            warm_seen["env"]["REWIND_VIRTUAL_EPOCH_MS"],
+            "1750000000123"
+        );
+        assert_eq!(warm_seen["env"]["REWIND_SLEEP_SCALE"], "0x");
+        assert_eq!(warm_seen["clockEpoch"], "y2038");
+
+        // Unset ambient env vars before replay and confirm recorded run.json + launch_policy.json
+        // preserve clockEpochMs and ambient overrides for deterministic replay.
+        for &k in &keys {
+            std::env::remove_var(k);
+        }
+        let policy = crate::runner::load_recorded_launch_policy(&out.record, Some(&run_dir));
+        assert_eq!(policy.clock_epoch_ms, Some(1_750_000_000_123));
+
+        let mut replay_req = req.clone();
+        replay_req.mode = RunMode::Replay {
+            parent_run_id: out.record.run_id.clone(),
+            parent_dir: run_dir.clone(),
+        };
+        replay_req.perturbations = out.record.perturbations.clone();
+        replay_req.no_cache = true;
+        replay_req.no_warm_pool = true;
+        let replay_out =
+            crate::runner::execute_single_run_detailed(&store, &adapter, &replay_req).unwrap();
+        assert_eq!(
+            replay_out.record.perturbations.clock_epoch_ms,
+            Some(1_750_000_000_123)
+        );
+        let (_, replay_dir) = store.resolve_run(&replay_out.record.run_id).unwrap();
+        let cold_seen: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(replay_dir.join("cold_seen.json")).unwrap())
+                .unwrap();
+        assert_eq!(cold_seen["envEpochMs"], "1750000000123");
+        assert_eq!(cold_seen["envVirtualMs"], "1750000000123");
+        assert_eq!(cold_seen["envSleepScale"], "0x");
+        assert_eq!(cold_seen["cfgClockEpochMs"], 1_750_000_000_123_i64);
+        assert_eq!(cold_seen["cfgClockEpoch"], "y2038");
     }
 }

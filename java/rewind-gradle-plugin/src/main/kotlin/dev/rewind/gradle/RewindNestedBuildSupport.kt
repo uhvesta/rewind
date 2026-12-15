@@ -11,8 +11,8 @@ import java.util.WeakHashMap
 /**
  * Rewind tasks that launch nested Gradle builds (`rewindCheckBuild`, `rewindAuditBuild`, `rewindExplainCache`,
  * `rewindAuditCodegen`, `rewindStateMatrix`, `rewindCheckIncrementalCleanup`). The outer invocation's
- * forwardable `-P`/`-D` properties and `--offline` are captured at configuration time (configuration-cache
- * safe) and appended to every nested command line (F-BUILD-22).
+ * forwardable `-P`/`-D` properties and `--offline` are resolved from the live execution-time [StartParameter]
+ * (with configuration-time fallback for non-Gradle unit tests) and appended to every nested command line (F-BUILD-22).
  */
 interface RewindNestedBuildTask {
     /** Arguments copied from the outer invocation onto every nested Gradle command line. */
@@ -60,26 +60,79 @@ internal object RewindNestedBuildSupport {
         return Forwarding(args, withheld.toList())
     }
 
+    private val customConfiguredTasks: MutableSet<Task> =
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
+
+    internal fun resolveExecutionStartParameter(task: Task): StartParameter? =
+        runCatching {
+            var cls: Class<*>? = task.javaClass
+            while (cls != null) {
+                val method = cls.declaredMethods.firstOrNull {
+                    it.name == "getServices" && it.parameterCount == 0
+                }
+                if (method != null) {
+                    method.isAccessible = true
+                    val services = method.invoke(task) ?: return@runCatching null
+                    val lookupMethod = services.javaClass.methods.firstOrNull {
+                        it.name == "find" && it.parameterCount == 1 && it.parameterTypes[0] == Class::class.java
+                    } ?: services.javaClass.methods.firstOrNull {
+                        it.name == "get" && it.parameterCount == 1 && it.parameterTypes[0] == Class::class.java
+                    } ?: return@runCatching null
+                    return@runCatching lookupMethod.invoke(services, StartParameter::class.java) as? StartParameter
+                }
+                cls = cls.superclass
+            }
+            null
+        }.getOrNull()
+
     fun configure(task: RewindNestedBuildTask, startParameter: StartParameter) {
-        val fwd = computeForwarding(startParameter.projectProperties, startParameter.systemPropertiesArgs, startParameter.isOffline)
+        val fwd = computeForwarding(
+            projectProperties = startParameter.projectProperties,
+            systemProperties = startParameter.systemPropertiesArgs,
+            offline = startParameter.isOffline
+        )
         task.forwardedBuildArgs.set(fwd.args)
         task.withheldPropertyKeys.set(fwd.withheldKeys)
+        if (task is Task) {
+            val liveSp = resolveExecutionStartParameter(task)
+            if (liveSp != null && liveSp !== startParameter) {
+                customConfiguredTasks.add(task)
+            } else {
+                customConfiguredTasks.remove(task)
+            }
+        }
     }
 
     private val withheldLogged: MutableSet<Task> = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
 
-    /** The forwarded arguments of [task]; logs the withheld sensitive keys once per task execution. */
+    /**
+     * The forwarded arguments of [task]; resolves live execution-time [StartParameter] when running
+     * under Gradle so Configuration Cache reuse reflects the current invocation's `-D`/`-P`/`--offline`
+     * instead of configuration-time snapshots, and logs withheld sensitive keys once per task execution.
+     */
     fun forwardedArgs(task: Task): List<String> {
         val nested = task as? RewindNestedBuildTask ?: return emptyList()
-        val withheld = nested.withheldPropertyKeys.getOrElse(emptyList())
-        if (withheld.isNotEmpty() && withheldLogged.add(task)) {
+        val liveSp = if (task !in customConfiguredTasks) resolveExecutionStartParameter(task) else null
+        val fwd = if (liveSp != null) {
+            computeForwarding(
+                projectProperties = liveSp.projectProperties,
+                systemProperties = liveSp.systemPropertiesArgs,
+                offline = liveSp.isOffline
+            )
+        } else {
+            Forwarding(
+                args = nested.forwardedBuildArgs.getOrElse(emptyList()),
+                withheldKeys = nested.withheldPropertyKeys.getOrElse(emptyList())
+            )
+        }
+        if (fwd.withheldKeys.isNotEmpty() && withheldLogged.add(task)) {
             task.logger.lifecycle(
                 "[rewind] ${task.name}: not forwarding sensitive properties to nested builds: " +
-                    "${withheld.joinToString(", ")} (names contain password/secret/token/key/auth). If the nested " +
+                    "${fwd.withheldKeys.joinToString(", ")} (names contain password/secret/token/key/auth). If the nested " +
                     "build needs them, provide them via gradle.properties or ORG_GRADLE_PROJECT_<name> environment variables."
             )
         }
-        return nested.forwardedBuildArgs.getOrElse(emptyList())
+        return fwd.args
     }
 
     private val STATE_AXIS_SYS_PROPS = setOf(

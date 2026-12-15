@@ -16,12 +16,12 @@ import java.util.concurrent.locks.Condition;
  */
 public class RewindSemaphore extends Semaphore {
     private final String resourceBaseId = "sem@" + Integer.toHexString(System.identityHashCode(this));
-    private long[] releaseHb;
+    private final RewindScheduler.SessionHb releaseHb = new RewindScheduler.SessionHb();
     private final Map<Thread, Integer> heldByThread = new IdentityHashMap<>();
 
     private void acquired(int n) {
         if (n <= 0) return;
-        RewindScheduler.mergeHbClock(releaseHb);
+        releaseHb.mergeIntoCurrent();
         Thread me = Thread.currentThread();
         int held = heldByThread.getOrDefault(me, 0);
         heldByThread.put(me, held + n);
@@ -58,7 +58,7 @@ public class RewindSemaphore extends Semaphore {
     @Override
     public void acquire(int permits) throws InterruptedException {
         if (permits < 0) throw new IllegalArgumentException();
-        if (Thread.interrupted()) throw new InterruptedException();
+        if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         lock.lockInterruptibly();
         Thread me = Thread.currentThread();
         boolean enqueued = false;
@@ -158,7 +158,7 @@ public class RewindSemaphore extends Semaphore {
     @Override
     public boolean tryAcquire(int permits, long timeout, TimeUnit unit) throws InterruptedException {
         if (permits < 0) throw new IllegalArgumentException();
-        if (Thread.interrupted()) throw new InterruptedException();
+        if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         long nanos = unit.toNanos(timeout);
         lock.lockInterruptibly();
         Thread me = Thread.currentThread();
@@ -206,8 +206,7 @@ public class RewindSemaphore extends Semaphore {
             }
             this.permits = next;
             if (permits > 0) {
-                releaseHb = RewindScheduler.mergeClockArrays(
-                        releaseHb, RewindScheduler.snapshotAndBumpHbClock());
+                releaseHb.recordJoin();
                 Thread me = Thread.currentThread();
                 int held = heldByThread.getOrDefault(me, 0);
                 if (held > permits) {

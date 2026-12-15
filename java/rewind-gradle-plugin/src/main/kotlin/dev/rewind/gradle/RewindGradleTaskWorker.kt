@@ -18,9 +18,11 @@ import org.gradle.tooling.events.task.TaskFailureResult
 import org.gradle.tooling.events.task.TaskFinishEvent
 import org.gradle.workers.WorkAction
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.io.PrintStream
 import java.io.PrintWriter
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
@@ -446,16 +448,15 @@ object RewindGradleTaskWorker {
      * is a symlink, only the symlink itself is removed (or refused) without deleting its target.
      */
     fun resetOutputDirs(outputDirs: List<String>, projectDir: String?) {
-        val trimmedProject = projectDir?.trim()?.takeIf { it.isNotEmpty() }
-        val projectFile = trimmedProject?.let { File(it) }
+        val nonEmptyProject = projectDir?.takeIf { it.isNotEmpty() }
+        val projectFile = nonEmptyProject?.let { File(it) }
         val projectRaw = projectFile?.toPath()?.toAbsolutePath()?.normalize()
         val projectPath = projectFile?.let { normalizePath(it) }
 
         for (rawDir in outputDirs) {
-            val trimmed = rawDir.trim()
-            if (trimmed.isEmpty()) continue
-            val rawFile = File(trimmed).let { f ->
-                if (f.isAbsolute || projectFile == null) f else File(projectFile, trimmed)
+            if (rawDir.isEmpty()) continue
+            val rawFile = File(rawDir).let { f ->
+                if (f.isAbsolute || projectFile == null) f else File(projectFile, rawDir)
             }
             val rawPath = rawFile.toPath().toAbsolutePath()
             if (rawPath.nameCount == 0 || rawPath.parent == null) continue
@@ -669,7 +670,6 @@ object RewindGradleTaskWorker {
                     }
                     else -> {
                         val bundlePath = RewindJson.asString(req["bundlePath"])
-                            ?.trim()
                             ?.takeIf { it.isNotEmpty() }
                             ?: throw IllegalArgumentException("Missing required field: bundlePath")
                         val resetOutputs = if (req.containsKey("resetOutputs") && req["resetOutputs"] != null) {
@@ -723,8 +723,9 @@ object RewindGradleTaskWorker {
             System.exit(result.exitCode)
             return
         }
+        val protocolOut = System.out
         val reader = BufferedReader(InputStreamReader(System.`in`, StandardCharsets.UTF_8))
-        val writer = PrintWriter(OutputStreamWriter(System.out, StandardCharsets.UTF_8), true)
+        val writer = PrintWriter(OutputStreamWriter(protocolOut, StandardCharsets.UTF_8), true)
         serve(reader, writer)
     }
 
@@ -742,7 +743,7 @@ object RewindGradleTaskWorker {
                 failureMessage = "System Java compiler unavailable (JRE without javac)"
             )
 
-        val destinationDir = RewindJson.asString(obj["destinationDir"])?.trim()?.takeIf { it.isNotEmpty() }
+        val destinationDir = RewindJson.asString(obj["destinationDir"])?.takeIf { it.isNotEmpty() }
         if (destinationDir != null) {
             File(destinationDir).mkdirs()
         }
@@ -751,7 +752,7 @@ object RewindGradleTaskWorker {
         var compilerArgs = RewindJson.asStringList(obj["compilerArgs"])
         val encoding = RewindJson.asString(obj["encoding"])?.trim()?.takeIf { it.isNotEmpty() }
         val release = obj["release"]?.let { RewindJson.asInt(it, -1) }?.takeIf { it > 0 }
-        val argfilePath = RewindJson.asString(obj["argfilePath"])?.trim()?.takeIf { it.isNotEmpty() }
+        val argfilePath = RewindJson.asString(obj["argfilePath"])?.takeIf { it.isNotEmpty() }
 
         if (sourceFiles.isEmpty() && argfilePath != null) {
             val argfile = File(argfilePath)
@@ -815,8 +816,10 @@ object RewindGradleTaskWorker {
         return try {
             compiler.getStandardFileManager(diagnostics, Locale.ROOT, charset).use { fm ->
                 val units = fm.getJavaFileObjectsFromStrings(sourceFiles)
-                val task = compiler.getTask(null, fm, diagnostics, options, null, units)
-                val ok = task.call() == true
+                val ok = withRedirectedStdio {
+                    val task = compiler.getTask(null, fm, diagnostics, options, null, units)
+                    task.call() == true
+                }
                 if (ok) {
                     ReplayResult(ok = true, status = "pass", exitCode = 0, durationMs = elapsedMs())
                 } else {
@@ -869,8 +872,8 @@ object RewindGradleTaskWorker {
         val classpath = RewindJson.asStringList(obj["classpath"])
         val execArgs = (overrideArgs ?: RewindJson.asStringList(obj["args"])).toTypedArray()
         val jvmArgs = RewindJson.asStringList(obj["jvmArgs"])
-        val workingDirPath = RewindJson.asString(obj["workingDir"])?.trim()?.takeIf { it.isNotEmpty() } ?: projectDir
-        val executable = RewindJson.asString(obj["executable"])?.trim()?.takeIf { it.isNotEmpty() }
+        val workingDirPath = RewindJson.asString(obj["workingDir"])?.takeIf { it.isNotEmpty() } ?: projectDir
+        val executable = RewindJson.asString(obj["executable"])?.takeIf { it.isNotEmpty() }
         val envMap = LinkedHashMap<String, String>().apply {
             putAll(RewindJson.asStringMap(obj["environment"]))
             if (overrideEnv != null) putAll(overrideEnv)
@@ -941,10 +944,12 @@ object RewindGradleTaskWorker {
                 savedProps[k] = System.getProperty(k)
                 System.setProperty(k, v)
             }
-            val cls = Class.forName(mainClassName, true, loader)
-            val mainMethod = cls.getMethod("main", Array<String>::class.java)
-            mainMethod.isAccessible = true
-            mainMethod.invoke(null, execArgs as Any)
+            withRedirectedStdio {
+                val cls = Class.forName(mainClassName, true, loader)
+                val mainMethod = cls.getMethod("main", Array<String>::class.java)
+                mainMethod.isAccessible = true
+                mainMethod.invoke(null, execArgs as Any)
+            }
             ReplayResult(ok = true, status = "pass", exitCode = 0, durationMs = elapsedMs())
         } catch (ite: InvocationTargetException) {
             val cause = ite.targetException ?: ite
@@ -1005,37 +1010,39 @@ object RewindGradleTaskWorker {
         val loader = ownedLoader ?: RewindGradleTaskWorker::class.java.classLoader
 
         return try {
-            val cls = Class.forName(actionClassName, true, loader)
-            val method = resolveCustomActionMethod(cls, actionMethodName)
-                ?: return ReplayResult(
-                    ok = false,
-                    status = "error",
-                    exitCode = 2,
-                    durationMs = elapsedMs(),
-                    failureClass = "NoSuchMethodException",
-                    failureMessage = "No matching 0-arg @TaskAction / action method on $actionClassName"
-                )
-            method.isAccessible = true
-            if (Modifier.isStatic(method.modifiers)) {
-                method.invoke(null)
-            } else {
-                if (Modifier.isAbstract(cls.modifiers)) {
-                    return ReplayResult(
+            withRedirectedStdio {
+                val cls = Class.forName(actionClassName, true, loader)
+                val method = resolveCustomActionMethod(cls, actionMethodName)
+                    ?: return@withRedirectedStdio ReplayResult(
                         ok = false,
                         status = "error",
                         exitCode = 2,
                         durationMs = elapsedMs(),
-                        failureClass = "InstantiationException",
-                        failureMessage = "Cannot instantiate abstract Gradle task class $actionClassName in-process"
+                        failureClass = "NoSuchMethodException",
+                        failureMessage = "No matching 0-arg @TaskAction / action method on $actionClassName"
                     )
+                method.isAccessible = true
+                if (Modifier.isStatic(method.modifiers)) {
+                    method.invoke(null)
+                } else {
+                    if (Modifier.isAbstract(cls.modifiers)) {
+                        return@withRedirectedStdio ReplayResult(
+                            ok = false,
+                            status = "error",
+                            exitCode = 2,
+                            durationMs = elapsedMs(),
+                            failureClass = "InstantiationException",
+                            failureMessage = "Cannot instantiate abstract Gradle task class $actionClassName in-process"
+                        )
+                    }
+                    val ctor = cls.getDeclaredConstructor()
+                    ctor.isAccessible = true
+                    val instance = ctor.newInstance()
+                    applyInputProperties(cls, instance, inputProperties)
+                    method.invoke(instance)
                 }
-                val ctor = cls.getDeclaredConstructor()
-                ctor.isAccessible = true
-                val instance = ctor.newInstance()
-                applyInputProperties(cls, instance, inputProperties)
-                method.invoke(instance)
+                ReplayResult(ok = true, status = "pass", exitCode = 0, durationMs = elapsedMs())
             }
-            ReplayResult(ok = true, status = "pass", exitCode = 0, durationMs = elapsedMs())
         } catch (ite: InvocationTargetException) {
             val cause = ite.targetException ?: ite
             ReplayResult(
@@ -1057,6 +1064,25 @@ object RewindGradleTaskWorker {
             )
         } finally {
             runCatching { ownedLoader?.close() }
+        }
+    }
+
+    private inline fun <T> withRedirectedStdio(block: () -> T): T {
+        val savedOut = System.out
+        val savedErr = System.err
+        val outBuf = ByteArrayOutputStream()
+        val errBuf = ByteArrayOutputStream()
+        val redirectOut = PrintStream(outBuf, true, StandardCharsets.UTF_8.name())
+        val redirectErr = PrintStream(errBuf, true, StandardCharsets.UTF_8.name())
+        return try {
+            System.setOut(redirectOut)
+            System.setErr(redirectErr)
+            block()
+        } finally {
+            System.setOut(savedOut)
+            System.setErr(savedErr)
+            runCatching { redirectOut.close() }
+            runCatching { redirectErr.close() }
         }
     }
 

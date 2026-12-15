@@ -30,7 +30,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
     // worker exits accumulate into exitHb for an awaitTermination() that returns true.
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final ElementHb taskHb = new ElementHb();
-    private long[] exitHb;
+    private final RewindScheduler.SessionHb exitHb = new RewindScheduler.SessionHb();
     private final Condition taskAvailable = lock.newCondition();
     private final Condition terminatedCond = lock.newCondition();
     private final BlockingQueue<Runnable> workQueue;
@@ -379,7 +379,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 if (countedActive) {
                     activeCount--;
                 }
-                exitHb = RewindScheduler.mergeClockArrays(exitHb, RewindScheduler.snapshotAndBumpHbClock());
+                exitHb.recordJoin();
                 workers.remove(Thread.currentThread());
                 Thread currWorker = Thread.currentThread();
                 if (currWorker instanceof RewindThread) {
@@ -513,7 +513,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 if (nanos <= 0L) return false;
                 nanos = terminatedCond.awaitNanos(nanos);
             }
-            RewindScheduler.mergeHbClock(exitHb);
+            exitHb.mergeIntoCurrent();
             return true;
         } finally {
             if (lock.isHeldByCurrentThread()) {

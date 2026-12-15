@@ -174,15 +174,16 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         sched.emitCfEvent("CF_CALLBACK_END", meta.chainId, meta.regLoc, "exec_tid=" + execTid, true);
     }
 
-    private volatile long[] completionHb;
+    private volatile RewindScheduler.ScopedHb completionHb;
 
     long[] getCompletionHb() {
-        return completionHb;
+        return RewindScheduler.unwrapScopedHbForCurrentSession(completionHb);
     }
 
     private void captureCompletionHb() {
-        if (completionHb == null) {
-            long[] snap = RewindScheduler.snapshotAndBumpHbClock();
+        RewindScheduler.ScopedHb curHb = completionHb;
+        if (curHb == null || curHb.sessionEpoch != RewindScheduler.currentSessionEpoch()) {
+            RewindScheduler.ScopedHb snap = RewindScheduler.snapshotScopedHb();
             if (snap != null) completionHb = snap;
         }
     }
@@ -201,7 +202,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
     /** obtrude*: the obtrusion replaces the completion, so readers order after the obtruder (A2:JMM-15). */
     private void replaceCompletionHb() {
-        completionHb = RewindScheduler.snapshotAndBumpHbClock();
+        completionHb = RewindScheduler.snapshotScopedHb();
     }
 
     private void signalDone() {
@@ -537,7 +538,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     }
 
     private Throwable readExceptionOutcome() {
-        RewindScheduler.mergeHbClock(completionHb);
+        RewindScheduler.mergeScopedHb(completionHb);
         Throwable ex = this.recordedEx;
         if (ex != null) {
             return ex;
@@ -648,7 +649,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         if (child.isDone()) {
             return;
         }
-        RewindScheduler.mergeHbClock(completionHb);
+        RewindScheduler.mergeScopedHb(completionHb);
         if (isCompletedExceptionally()) {
             child.completeExceptionally(wrapCompletionException(readExceptionOutcome()));
             return;
@@ -1788,7 +1789,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     @Override
     public T get() throws InterruptedException, ExecutionException {
         if (!isDone()) {
-            if (Thread.interrupted()) {
+            if (RewindHooks.threadInterrupted()) {
                 throw new InterruptedException();
             }
             if (RewindScheduler.isActive()) {
@@ -1813,7 +1814,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         try {
             return super.get();
         } finally {
-            if (isDone()) RewindScheduler.mergeHbClock(completionHb);
+            if (isDone()) RewindScheduler.mergeScopedHb(completionHb);
         }
     }
 
@@ -1822,7 +1823,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             throws InterruptedException, ExecutionException, TimeoutException {
         long nanos = Math.max(0L, unit.toNanos(timeout));
         if (!isDone()) {
-            if (Thread.interrupted()) {
+            if (RewindHooks.threadInterrupted()) {
                 throw new InterruptedException();
             }
             if (RewindScheduler.isActive()) {
@@ -1860,7 +1861,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         try {
             return super.get(timeout, unit);
         } finally {
-            if (isDone()) RewindScheduler.mergeHbClock(completionHb);
+            if (isDone()) RewindScheduler.mergeScopedHb(completionHb);
         }
     }
 
@@ -1893,7 +1894,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         try {
             return super.join();
         } finally {
-            if (isDone()) RewindScheduler.mergeHbClock(completionHb);
+            if (isDone()) RewindScheduler.mergeScopedHb(completionHb);
         }
     }
 
@@ -1902,7 +1903,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         try {
             return super.getNow(valueIfAbsent);
         } finally {
-            if (isDone()) RewindScheduler.mergeHbClock(completionHb);
+            if (isDone()) RewindScheduler.mergeScopedHb(completionHb);
         }
     }
 }

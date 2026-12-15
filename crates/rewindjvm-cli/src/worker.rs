@@ -753,15 +753,13 @@ impl JvmWorker {
         if !self.jvm_args.iter().any(|a| a.starts_with("-Duser.country=")) {
             args.push(format!("-Duser.country={country}"));
         }
-        for jvm_arg in &self.jvm_args {
-            if !self.work_dir.as_os_str().is_empty() {
-                args.push(crate::agent::resolve_jvm_input_token_against_base(
-                    jvm_arg,
-                    &self.work_dir,
-                ));
-            } else {
-                args.push(jvm_arg.clone());
-            }
+        if !self.work_dir.as_os_str().is_empty() {
+            args.extend(crate::agent::resolve_jvm_input_tokens_against_base(
+                &self.jvm_args,
+                &self.work_dir,
+            ));
+        } else {
+            args.extend(self.jvm_args.iter().cloned());
         }
         if allow_argfile {
             args.extend(classpath_args_for_jdk(&effective_cp, run_dir, jdk_major)?);
@@ -881,7 +879,7 @@ mod tests {
     use rewind_core::schema::{PerturbationConfig, RuntimeKind, StrategyKind};
     use std::sync::Mutex;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::agent::tests::ENV_LOCK;
 
     struct EnvVarGuard {
         saved: Vec<(&'static str, Option<String>)>,
@@ -2135,5 +2133,105 @@ mod tests {
         scrub_req.perturbations.scrub_env = true;
         let fp_scrub = worker.launch_fingerprint(&scrub_req);
         assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp_scrub));
+    }
+
+    #[test]
+    fn v_rust_03_jvm_worker_tracks_module_path_and_upgrade_module_path_in_fingerprint() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"]);
+        for k in ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"] {
+            env::remove_var(k);
+        }
+
+        let dir = crate::agent::tests::TestTempDir::new("worker-v-rust-03");
+        let work_dir = dir.path().join("subproject");
+        let agent_jar = dir.path().join("rewind-agent-all.jar");
+        let mod_jar = work_dir.join("mods/app-mod.jar");
+        let mod_dir_cls = work_dir.join("mod_classes/module-info.class");
+        let p_mod_jar = work_dir.join("pmods/p-mod.jar");
+        let upgrade_jar = work_dir.join("upgrade/u-mod.jar");
+        let env_mod_jar = work_dir.join("env_mods/tool-mod.jar");
+        let argfile_mod_jar = work_dir.join("arg_mods/arg-mod.jar");
+        for p in [
+            &mod_jar,
+            &mod_dir_cls,
+            &p_mod_jar,
+            &upgrade_jar,
+            &env_mod_jar,
+            &argfile_mod_jar,
+        ] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&agent_jar, b"PK\x03\x04rewind").unwrap();
+        std::fs::write(&mod_jar, b"PK\x03\x04mod-v1").unwrap();
+        std::fs::write(&mod_dir_cls, b"CLS-v1").unwrap();
+        std::fs::write(&p_mod_jar, b"PK\x03\x04pmod-v1").unwrap();
+        std::fs::write(&upgrade_jar, b"PK\x03\x04up-v1").unwrap();
+        std::fs::write(&env_mod_jar, b"PK\x03\x04envmod-v1").unwrap();
+        std::fs::write(&argfile_mod_jar, b"PK\x03\x04argmod-v1").unwrap();
+
+        let argfile = work_dir.join("mod.args");
+        std::fs::write(&argfile, "--module-path arg_mods/arg-mod.jar\n").unwrap();
+
+        let mp_pair = env::join_paths(["mods/app-mod.jar", "mod_classes"])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mp_flag = format!("--module-path={mp_pair}");
+        let mut worker = sample_worker(vec![
+            mp_flag.as_str(),
+            "-p",
+            "pmods/p-mod.jar",
+            "--upgrade-module-path",
+            "upgrade/u-mod.jar",
+            "@mod.args",
+        ]);
+        worker.agent_jar = agent_jar;
+        worker.work_dir = work_dir.clone();
+
+        env::set_var("JAVA_TOOL_OPTIONS", "--module-path=env_mods/tool-mod.jar");
+
+        let req = sample_req();
+        let cmd = worker
+            .build_command(&req, dir.path(), &dir.path().join(".worker_config.json"))
+            .unwrap();
+        assert!(cmd.args.windows(2).any(|w| {
+            w[0] == "-p" && w[1] == p_mod_jar.to_string_lossy()
+        }));
+        assert!(cmd.args.windows(2).any(|w| {
+            w[0] == "--upgrade-module-path" && w[1] == upgrade_jar.to_string_lossy()
+        }));
+
+        let fp1 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+
+        std::fs::write(&mod_jar, b"PK\x03\x04mod-v2").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        std::fs::write(&mod_dir_cls, b"CLS-v2").unwrap();
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3);
+
+        std::fs::write(&p_mod_jar, b"PK\x03\x04pmod-v2").unwrap();
+        let fp4 = worker.launch_fingerprint(&req);
+        assert_ne!(fp3, fp4);
+
+        std::fs::write(&upgrade_jar, b"PK\x03\x04up-v2").unwrap();
+        let fp5 = worker.launch_fingerprint(&req);
+        assert_ne!(fp4, fp5);
+
+        std::fs::write(&argfile_mod_jar, b"PK\x03\x04argmod-v2").unwrap();
+        let fp6 = worker.launch_fingerprint(&req);
+        assert_ne!(fp5, fp6);
+
+        std::fs::write(&env_mod_jar, b"PK\x03\x04envmod-v2").unwrap();
+        let fp7 = worker.launch_fingerprint(&req);
+        assert_ne!(fp6, fp7);
+
+        // Missing module-path target marks launch_fingerprint uncacheable.
+        std::fs::remove_file(&p_mod_jar).unwrap();
+        let fp_missing = worker.launch_fingerprint(&req);
+        assert!(rewind_core::hash::is_uncacheable_inputs_hash(&fp_missing));
     }
 }

@@ -76,7 +76,8 @@ internal object RewindStaleOutputCleaner {
         val absent: List<String>,
         val protected: List<String>,
         val failed: List<String>,
-        val failureReasons: Map<String, String> = emptyMap()
+        val failureReasons: Map<String, String> = emptyMap(),
+        val survivingProtected: List<String> = emptyList()
     ) {
         val removedCount: Int get() = removed.size
         val isComplete: Boolean get() = failed.isEmpty()
@@ -619,12 +620,20 @@ internal object RewindStaleOutputCleaner {
             }
         }
 
+        val survivingProtected = protectedPaths
+            .distinct()
+            .filter { rawPath ->
+                val p = runCatching { Paths.get(rawPath) }.getOrNull() ?: return@filter false
+                Files.exists(p, LinkOption.NOFOLLOW_LINKS) || Files.exists(p)
+            }
+
         return CleanResult(
             removed = removed,
             absent = absent,
             protected = protectedPaths,
             failed = failed,
-            failureReasons = failureReasons
+            failureReasons = failureReasons,
+            survivingProtected = survivingProtected
         )
     }
 
@@ -1171,6 +1180,7 @@ abstract class RewindStaleOutputCleanerService :
                                     null
                                 }
 
+                                val strictClean = parameters.strictClean.getOrElse(false)
                                 val incompleteReasons = ArrayList<String>()
                                 if (result.failed.isNotEmpty()) {
                                     val sample = result.failed.take(3).joinToString(", ") { p ->
@@ -1178,6 +1188,12 @@ abstract class RewindStaleOutputCleanerService :
                                         if (err != null) "$p ($err)" else p
                                     }
                                     incompleteReasons.add("failed_to_delete_${result.failed.size}_output(s): $sample")
+                                }
+                                if (strictClean && result.survivingProtected.isNotEmpty()) {
+                                    val sample = result.survivingProtected.take(3).joinToString(", ")
+                                    incompleteReasons.add(
+                                        "protected_surviving_${result.survivingProtected.size}_output(s): $sample"
+                                    )
                                 }
                                 if (plan.captureErrors.isNotEmpty()) {
                                     val sample = plan.captureErrors.take(3).joinToString("; ")

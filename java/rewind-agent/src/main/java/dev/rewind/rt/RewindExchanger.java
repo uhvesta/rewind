@@ -44,7 +44,7 @@ public class RewindExchanger<V> extends Exchanger<V> {
     @Override
     public V exchange(V x, long timeout, TimeUnit unit)
             throws InterruptedException, TimeoutException {
-        if (Thread.interrupted()) {
+        if (RewindHooks.threadInterrupted()) {
             throw new InterruptedException();
         }
         long nanos = unit.toNanos(timeout);
@@ -53,7 +53,7 @@ public class RewindExchanger<V> extends Exchanger<V> {
 
     private V doExchange(V x, boolean timed, long nanos)
             throws InterruptedException, TimeoutException {
-        if (Thread.interrupted()) {
+        if (RewindHooks.threadInterrupted()) {
             throw new InterruptedException();
         }
         lock.lockInterruptibly();

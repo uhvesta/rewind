@@ -3975,7 +3975,7 @@ public final class RewindHooks {
             if (ref != null) {
                 return ref;
             }
-            if (Thread.interrupted()) {
+            if (RewindHooks.threadInterrupted()) {
                 throw new InterruptedException();
             }
             if (hasTimeout && timeout > 0L) {
@@ -4224,7 +4224,7 @@ public final class RewindHooks {
     }
 
     private static final ReferenceQueue<Object> FUTURE_QUEUE = new ReferenceQueue<>();
-    private static final Map<WeakIdentityKey, long[]> FUTURE_COMPLETION_HB = new HashMap<>();
+    private static final Map<WeakIdentityKey, RewindScheduler.ScopedHb> FUTURE_COMPLETION_HB = new HashMap<>();
 
     private static void drainFutureQueue() {
         WeakIdentityKey key;
@@ -4235,11 +4235,15 @@ public final class RewindHooks {
 
     static void recordFutureCompletionHb(Object future) {
         if (future instanceof RewindCompletableFuture<?>) return;
-        long[] clock = RewindScheduler.snapshotAndBumpHbClock();
+        RewindScheduler.ScopedHb clock = RewindScheduler.snapshotScopedHb();
         if (clock == null) return;
         synchronized (FUTURE_COMPLETION_HB) {
             drainFutureQueue();
-            FUTURE_COMPLETION_HB.putIfAbsent(new WeakIdentityKey(future, FUTURE_QUEUE), clock);
+            WeakIdentityKey key = new WeakIdentityKey(future, FUTURE_QUEUE);
+            RewindScheduler.ScopedHb prev = FUTURE_COMPLETION_HB.get(key);
+            if (prev == null || prev.sessionEpoch != clock.sessionEpoch) {
+                FUTURE_COMPLETION_HB.put(key, clock);
+            }
         }
     }
 
@@ -4249,10 +4253,12 @@ public final class RewindHooks {
         if (future instanceof RewindCompletableFuture<?>) {
             clock = ((RewindCompletableFuture<?>) future).getCompletionHb();
         } else {
+            RewindScheduler.ScopedHb scoped;
             synchronized (FUTURE_COMPLETION_HB) {
                 drainFutureQueue();
-                clock = FUTURE_COMPLETION_HB.get(new WeakIdentityKey(future, null));
+                scoped = FUTURE_COMPLETION_HB.get(new WeakIdentityKey(future, null));
             }
+            clock = RewindScheduler.unwrapScopedHbForCurrentSession(scoped);
         }
         RewindScheduler.mergeHbClock(clock);
     }
@@ -4615,7 +4621,7 @@ public final class RewindHooks {
         if (cf.isDone()) {
             return completedGet(cf);
         }
-        if (Thread.interrupted()) {
+        if (RewindHooks.threadInterrupted()) {
             throw new InterruptedException();
         }
         awaitPlainCompletableFuture(sched, cf, false, 0L, true, sourceFile, line);
@@ -4643,7 +4649,7 @@ public final class RewindHooks {
         if (cf.isDone()) {
             return completedGet(cf, timeout, unit);
         }
-        if (Thread.interrupted()) {
+        if (RewindHooks.threadInterrupted()) {
             throw new InterruptedException();
         }
         if (timeoutNs <= 0L) {
@@ -4742,7 +4748,7 @@ public final class RewindHooks {
         if (sched == null || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork())) {
             return completedGet(future);
         }
-        if (Thread.interrupted()) {
+        if (RewindHooks.threadInterrupted()) {
             throw new InterruptedException();
         }
         if (future.isDone()) {
@@ -4779,7 +4785,7 @@ public final class RewindHooks {
                 || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork() && !sched.isTimeoutChaosEnabled())) {
             return completedGet(future, timeout, unit);
         }
-        if (Thread.interrupted()) {
+        if (RewindHooks.threadInterrupted()) {
             throw new InterruptedException();
         }
         if (future.isDone()) {

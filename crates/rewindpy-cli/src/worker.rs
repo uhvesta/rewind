@@ -2121,4 +2121,100 @@ pub(crate) mod tests {
             "mutating sourceless .pyc outside __pycache__ on PYTHONPATH must invalidate launch_fingerprint"
         );
     }
+
+    #[test]
+    fn v_rust_05_python_worker_tracks_site_packages_sourceless_pyc_outside_pycache() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("venv_sourceless_pyc");
+        let proj = ws.path.join("proj");
+        let venv = proj.join(".venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let pkg = sp.join("pkg");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(pkg.join("__pycache__")).unwrap();
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let top_pyc = sp.join("top_mod.pyc");
+        let pkg_pyc = pkg.join("compiled.pyc");
+        let pycache_pyc = pkg.join("__pycache__/cached.cpython-312.pyc");
+        fs::write(&top_pyc, b"TOP-v1").unwrap();
+        fs::write(&pkg_pyc, b"PKG-v1").unwrap();
+        fs::write(&pycache_pyc, b"CACHE-v1").unwrap();
+
+        let mut worker = sample_worker(vec![]);
+        worker.project_root = proj;
+        worker.python_exe = venv.join("bin/python");
+        worker.venv_dir = Some(venv);
+        let req = sample_req();
+
+        let fp1 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+
+        fs::write(&pycache_pyc, b"CACHE-v2").unwrap();
+        assert_eq!(fp1, worker.launch_fingerprint(&req));
+
+        fs::write(&top_pyc, b"TOP-v2").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        fs::write(&pkg_pyc, b"PKG-v2").unwrap();
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3);
+    }
+
+    #[test]
+    fn v_rust_06_python_worker_executable_pth_marks_launch_fingerprint_uncacheable() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("venv_exec_pth");
+        let proj = ws.path.join("proj");
+        let venv = proj.join(".venv");
+        let sp = venv.join("lib/python3.12/site-packages");
+        let ext = ws.path.join("ext");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&sp).unwrap();
+        fs::create_dir_all(ext.join("ed")).unwrap();
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(ext.join("ed/__init__.py"), "VAL = 1\n").unwrap();
+
+        let mut worker = sample_worker(vec![]);
+        worker.project_root = proj;
+        worker.python_exe = venv.join("bin/python");
+        worker.venv_dir = Some(venv);
+        let req = sample_req();
+
+        // Static setuptools editable finder stays cacheable and tracks target edits.
+        fs::write(
+            sp.join("__editable__.ed-1.0.pth"),
+            "import __editable___ed_1_0_finder; __editable___ed_1_0_finder.install()\n",
+        )
+        .unwrap();
+        fs::write(
+            sp.join("__editable___ed_1_0_finder.py"),
+            format!(
+                "import sys\nMAPPING = {{\"ed\": \"{}\"}}\ndef install():\n    sys.meta_path.append(None)\n",
+                ext.join("ed/__init__.py").display()
+            ),
+        )
+        .unwrap();
+        let fp1 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+
+        fs::write(ext.join("ed/__init__.py"), "VAL = 2\n").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        // Arbitrary executable `.pth` import line marks launch_fingerprint uncacheable.
+        fs::write(
+            sp.join("custom_exec.pth"),
+            "import sys; sys.path.append('/tmp/arbitrary_ext')\n",
+        )
+        .unwrap();
+        let fp_exec = worker.launch_fingerprint(&req);
+        assert!(rewind_core::hash::is_uncacheable_inputs_hash(&fp_exec));
+    }
 }

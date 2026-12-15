@@ -477,4 +477,101 @@ class RewindNestedBuildForwardingTest {
         assertEquals(0, RewindJson.asInt(emptyFlakiness["passed"]))
         assertEquals(2, RewindJson.asInt(emptyFlakiness["unenforced"]))
     }
+
+    @Test
+    fun `V-GBN-03 configuration cache reuse forwards current invocation system properties instead of stale snapshot`(
+        @TempDir projectDir: File
+    ) {
+        val captured = File(projectDir, "child-args.txt")
+        writeProject(
+            projectDir,
+            """
+            printf '%s\n' "$@" > "${captured.absolutePath}"
+            mkdir -p build/reports/rewind
+            printf '# rewind task order seed=0\n:genConfig\tSuccess\n' > build/reports/rewind/task-order.txt
+            """.trimIndent()
+        )
+
+        // Run 1: Store configuration cache with -DfixtureVariant=v1 and -DonlyRun1=one
+        val run1 = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "rewindCheckBuild",
+                "-Prewind.buildTasks=genConfig",
+                "-Prewind.seeds=1",
+                "-Pinj=envinput",
+                "-DfixtureVariant=v1",
+                "-DonlyRun1=one",
+                "--offline",
+                "--configuration-cache"
+            )
+            .build()
+        assertTrue(run1.output.contains("Configuration cache entry stored."), run1.output)
+        val args1 = captured.readLines()
+        assertTrue(args1.contains("-DfixtureVariant=v1"), "Run 1 child args: $args1")
+        assertTrue(args1.contains("-DonlyRun1=one"), "Run 1 child args: $args1")
+        assertTrue(args1.contains("-Pinj=envinput"), "Run 1 child args: $args1")
+        assertTrue(args1.contains("--offline"), "Run 1 child args: $args1")
+
+        // Run 2: Reuse configuration cache with -DfixtureVariant=v2 and -DonlyRun2=two
+        val run2 = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "rewindCheckBuild",
+                "-Prewind.buildTasks=genConfig",
+                "-Prewind.seeds=1",
+                "-Pinj=envinput",
+                "-DfixtureVariant=v2",
+                "-DonlyRun2=two",
+                "--offline",
+                "--configuration-cache"
+            )
+            .build()
+        assertTrue(run2.output.contains("Reusing configuration cache."), run2.output)
+        val args2 = captured.readLines()
+        assertTrue(args2.contains("-DfixtureVariant=v2"), "Run 2 must forward live -DfixtureVariant=v2: $args2")
+        assertTrue(args2.contains("-DonlyRun2=two"), "Run 2 must forward new -DonlyRun2=two: $args2")
+        assertFalse(args2.contains("-DfixtureVariant=v1"), "Run 2 must NOT forward obsolete -DfixtureVariant=v1: $args2")
+        assertFalse(args2.contains("-DonlyRun1=one"), "Run 2 must NOT forward removed -DonlyRun1=one: $args2")
+        assertTrue(args2.contains("-Pinj=envinput"), "Run 2 child args: $args2")
+        assertTrue(args2.contains("--offline"), "Run 2 child args: $args2")
+
+        // Run 3: Reuse configuration cache with NO -DfixtureVariant and NO -DonlyRun2 (keeping --offline)
+        val run3 = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "rewindCheckBuild",
+                "-Prewind.buildTasks=genConfig",
+                "-Prewind.seeds=1",
+                "-Pinj=envinput",
+                "--offline",
+                "--configuration-cache"
+            )
+            .build()
+        assertTrue(run3.output.contains("Reusing configuration cache."), run3.output)
+        val args3 = captured.readLines()
+        assertFalse(args3.any { it.contains("fixtureVariant") }, "Run 3 must NOT forward removed fixtureVariant: $args3")
+        assertFalse(args3.any { it.contains("onlyRun") }, "Run 3 must NOT forward removed onlyRun*: $args3")
+        assertTrue(args3.contains("-Pinj=envinput"), "Run 3 child args: $args3")
+        assertTrue(args3.contains("--offline"), "Run 3 child args: $args3")
+
+        // Run 4: Changing --offline invalidates CC cleanly and stops forwarding --offline
+        val run4 = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "rewindCheckBuild",
+                "-Prewind.buildTasks=genConfig",
+                "-Prewind.seeds=1",
+                "-Pinj=envinput",
+                "--configuration-cache"
+            )
+            .build()
+        val args4 = captured.readLines()
+        assertFalse(args4.contains("--offline"), "Run 4 must NOT forward removed --offline: $args4")
+        assertTrue(args4.contains("-Pinj=envinput"), "Run 4 child args: $args4")
+    }
 }

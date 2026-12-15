@@ -47,6 +47,18 @@ public class RewindReentrantLock extends ReentrantLock {
         return internal;
     }
 
+    boolean isRealLocked() {
+        return super.isLocked();
+    }
+
+    boolean isRealHeldByCurrentThread() {
+        return super.isHeldByCurrentThread();
+    }
+
+    boolean isRealHeldByOther() {
+        return super.isLocked() && !super.isHeldByCurrentThread();
+    }
+
     private static RewindScheduler activeManagedSched() {
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null && RewindScheduler.isActive() && sched.shouldControlCurrentThread()) {
@@ -72,10 +84,46 @@ public class RewindReentrantLock extends ReentrantLock {
 
     private RewindScheduler managedSched() {
         RewindScheduler sched = activeManagedSched();
-        if (sched != null && virtualSession != sched) {
-            virtualSession = sched;
+        if (sched != null) {
+            RewindScheduler prev = virtualSession;
+            if (prev != sched) {
+                if (prev == null || (prev.isAbortedOrFinished() && prev.isDetachedLockFreeAfterFinish(this))) {
+                    VIRTUAL_SESSION.compareAndSet(this, prev, sched);
+                }
+            }
         }
         return sched;
+    }
+
+    private int acquirePriorVirtualSession(RewindScheduler sched, long timeoutNs, boolean interruptible)
+            throws InterruptedException {
+        RewindScheduler prev = virtualSession;
+        if (prev == null || prev == sched) {
+            return 0;
+        }
+        if (!prev.isAbortedOrFinished()) {
+            return 0;
+        }
+        if (prev.isDetachedLockFreeAfterFinish(this)) {
+            VIRTUAL_SESSION.compareAndSet(this, prev, sched);
+            return 0;
+        }
+        int detached = detachedAcquire(timeoutNs, interruptible);
+        if (detached == 1 || detached == -1) {
+            return detached;
+        }
+        if (virtualSession == null) {
+            VIRTUAL_SESSION.compareAndSet(this, null, sched);
+        }
+        return detached;
+    }
+
+    private int acquirePriorVirtualSessionUninterruptibly(RewindScheduler sched, long timeoutNs) {
+        try {
+            return acquirePriorVirtualSession(sched, timeoutNs, false);
+        } catch (InterruptedException impossible) {
+            throw new AssertionError(impossible);
+        }
     }
 
     /** Outside a live managed session: virtual holds the current thread still has on this lock. */
@@ -99,10 +147,10 @@ public class RewindReentrantLock extends ReentrantLock {
             cur.checkAbortedForManagedThread();
         }
         RewindScheduler prev = virtualSession;
-        if (prev == null || !prev.isAbortedOrFinished()) {
+        if (prev == null) {
             return 0;
         }
-        if (prev.reenterDetachedLockHold(this)) {
+        if (prev.isAbortedOrFinished() && prev.reenterDetachedLockHold(this)) {
             return 1;
         }
         long start = System.nanoTime();
@@ -130,7 +178,7 @@ public class RewindReentrantLock extends ReentrantLock {
                                     + " of an aborted session after " + TimeUnit.NANOSECONDS.toMillis(waited)
                                     + " ms; continuing with the real lock");
                         }
-                        return 0;
+                        return 2;
                     }
                     parkNs = Math.min(parkNs, boundNs - waited);
                 }
@@ -143,7 +191,9 @@ public class RewindReentrantLock extends ReentrantLock {
                 }
                 java.util.concurrent.locks.LockSupport.parkNanos(this, parkNs);
             }
-            forgetFinishedSession(prev);
+            if (prev.isAbortedOrFinished()) {
+                forgetFinishedSession(prev);
+            }
             return 0;
         } finally {
             if (interrupted) {
@@ -172,13 +222,38 @@ public class RewindReentrantLock extends ReentrantLock {
         }
     }
 
+    private boolean shouldBackOffRealAcquire(int detachedStatus) {
+        if (detachedStatus != 0) {
+            return false;
+        }
+        RewindScheduler active = virtualSession;
+        return active != null && !active.isAbortedOrFinished() && active.isDetachedLockHeldByOther(this);
+    }
+
     @Override
     public void lock() {
         RewindScheduler sched = managedSched();
         if (sched != null) {
+            if (acquirePriorVirtualSessionUninterruptibly(sched, -1L) == 1) {
+                return;
+            }
+            if (super.isHeldByCurrentThread()) {
+                super.lock();
+                return;
+            }
             sched.lockAcquire(this, fair, false, -1L, callerLoc());
-        } else if (detachedAcquireUninterruptibly(-1L) != 1) {
+            return;
+        }
+        while (true) {
+            int detached = detachedAcquireUninterruptibly(-1L);
+            if (detached == 1) {
+                return;
+            }
             super.lock();
+            if (!shouldBackOffRealAcquire(detached)) {
+                return;
+            }
+            super.unlock();
         }
     }
 
@@ -186,9 +261,35 @@ public class RewindReentrantLock extends ReentrantLock {
     public void lockInterruptibly() throws InterruptedException {
         RewindScheduler sched = managedSched();
         if (sched != null) {
+            RewindScheduler prev = virtualSession;
+            if (prev != null && prev != sched && prev.isAbortedOrFinished()) {
+                if (sched.isThreadInterrupted(Thread.currentThread(), true)) {
+                    throw new InterruptedException();
+                }
+                if (acquirePriorVirtualSession(sched, -1L, true) == 1) {
+                    return;
+                }
+            }
+            if (super.isHeldByCurrentThread()) {
+                if (sched.isThreadInterrupted(Thread.currentThread(), true)) {
+                    throw new InterruptedException();
+                }
+                super.lockInterruptibly();
+                return;
+            }
             sched.lockAcquireInterruptibly(this, fair, callerLoc());
-        } else if (detachedAcquire(-1L, true) != 1) {
+            return;
+        }
+        while (true) {
+            int detached = detachedAcquire(-1L, true);
+            if (detached == 1) {
+                return;
+            }
             super.lockInterruptibly();
+            if (!shouldBackOffRealAcquire(detached)) {
+                return;
+            }
+            super.unlock();
         }
     }
 
@@ -196,50 +297,132 @@ public class RewindReentrantLock extends ReentrantLock {
     public boolean tryLock() {
         RewindScheduler sched = managedSched();
         if (sched != null) {
+            int prior = acquirePriorVirtualSessionUninterruptibly(sched, 0L);
+            if (prior == 1 || prior == -1) {
+                return prior > 0;
+            }
+            if (super.isHeldByCurrentThread()) {
+                return super.tryLock();
+            }
             return sched.tryLock(this, fair, 0L, callerLoc());
         }
         int detached = detachedAcquireUninterruptibly(0L);
-        if (detached != 0) {
+        if (detached == 1 || detached == -1) {
             return detached > 0;
         }
-        return super.tryLock();
+        if (!super.tryLock()) {
+            return false;
+        }
+        if (shouldBackOffRealAcquire(detached)) {
+            super.unlock();
+            return false;
+        }
+        return true;
     }
 
     @Override
     public boolean tryLock(long timeout, TimeUnit unit) throws InterruptedException {
-        RewindScheduler sched = managedSched();
         long ns = Math.max(0L, unit.toNanos(timeout));
+        RewindScheduler sched = managedSched();
         if (sched != null) {
-            return sched.tryLockInterruptibly(this, fair, ns, callerLoc());
+            long remNs = ns;
+            RewindScheduler prev = virtualSession;
+            if (prev != null && prev != sched && prev.isAbortedOrFinished()) {
+                if (sched.isThreadInterrupted(Thread.currentThread(), true)) {
+                    throw new InterruptedException();
+                }
+                if (prev.isDetachedLockFreeAfterFinish(this)) {
+                    VIRTUAL_SESSION.compareAndSet(this, prev, sched);
+                } else {
+                    long start = System.nanoTime();
+                    int prior = acquirePriorVirtualSession(sched, ns, true);
+                    if (prior == 1 || prior == -1) {
+                        return prior > 0;
+                    }
+                    remNs = Math.max(0L, ns - (System.nanoTime() - start));
+                }
+            }
+            if (super.isHeldByCurrentThread()) {
+                if (sched.isThreadInterrupted(Thread.currentThread(), true)) {
+                    throw new InterruptedException();
+                }
+                return super.tryLock(remNs, TimeUnit.NANOSECONDS);
+            }
+            return sched.tryLockInterruptibly(this, fair, remNs, callerLoc());
         }
         long start = System.nanoTime();
-        int detached = detachedAcquire(ns, true);
-        if (detached != 0) {
-            return detached > 0;
+        long remaining = ns;
+        while (true) {
+            int detached = detachedAcquire(remaining, true);
+            if (detached == 1 || detached == -1) {
+                return detached > 0;
+            }
+            remaining = Math.max(0L, ns - (System.nanoTime() - start));
+            if (!super.tryLock(remaining, TimeUnit.NANOSECONDS)) {
+                return false;
+            }
+            if (!shouldBackOffRealAcquire(detached)) {
+                return true;
+            }
+            super.unlock();
+            remaining = Math.max(0L, ns - (System.nanoTime() - start));
+            if (remaining <= 0L) {
+                return false;
+            }
         }
-        return super.tryLock(Math.max(0L, ns - (System.nanoTime() - start)), TimeUnit.NANOSECONDS);
     }
 
     @Override
     public void unlock() {
         RewindScheduler sched = managedSched();
         if (sched != null) {
+            if (sched.isLockHeldByCurrentThread(this)) {
+                sched.lockRelease(this, callerLoc());
+                return;
+            }
+            RewindScheduler prev = virtualSession;
+            if (prev != null && prev != sched && prev.releaseDetachedLockHold(this)) {
+                forgetFinishedSession(prev);
+                sched.onRealReentrantLockReleased(this, true, callerLoc());
+                return;
+            }
+            if (super.isHeldByCurrentThread()) {
+                super.unlock();
+                if (!super.isLocked()) {
+                    sched.onRealReentrantLockReleased(this, true, callerLoc());
+                }
+                return;
+            }
             sched.lockRelease(this, callerLoc());
             return;
         }
         RewindScheduler prev = virtualSession;
         if (prev != null && prev.releaseDetachedLockHold(this)) {
             forgetFinishedSession(prev);
+            RewindScheduler cur = RewindScheduler.current();
+            if (cur != null && RewindScheduler.isActive()) {
+                cur.onRealReentrantLockReleased(this, false, "");
+            }
             return;
         }
         super.unlock();
+        if (!super.isLocked()) {
+            RewindScheduler cur = RewindScheduler.current();
+            if (cur != null && RewindScheduler.isActive()) {
+                cur.onRealReentrantLockReleased(this, false, "");
+            }
+        }
     }
 
     @Override
     public boolean isHeldByCurrentThread() {
         RewindScheduler sched = managedSched();
         if (sched != null) {
-            return sched.isLockHeldByCurrentThread(this);
+            if (sched.isLockHeldByCurrentThread(this) || super.isHeldByCurrentThread()) {
+                return true;
+            }
+            RewindScheduler prev = virtualSession;
+            return prev != null && prev != sched && prev.detachedLockHoldCount(this) > 0;
         }
         return detachedHoldCount() > 0 || super.isHeldByCurrentThread();
     }
@@ -248,7 +431,9 @@ public class RewindReentrantLock extends ReentrantLock {
     public int getHoldCount() {
         RewindScheduler sched = managedSched();
         if (sched != null) {
-            return sched.getLockHoldCount(this);
+            RewindScheduler prev = virtualSession;
+            int detached = (prev != null && prev != sched) ? prev.detachedLockHoldCount(this) : 0;
+            return sched.getLockHoldCount(this) + super.getHoldCount() + detached;
         }
         int detached = detachedHoldCount();
         return detached > 0 ? detached : super.getHoldCount();
@@ -258,7 +443,12 @@ public class RewindReentrantLock extends ReentrantLock {
     public boolean isLocked() {
         RewindScheduler sched = managedSched();
         if (sched != null) {
-            return sched.isLocked(this);
+            if (sched.isLocked(this) || super.isLocked()) {
+                return true;
+            }
+            RewindScheduler prev = virtualSession;
+            return prev != null && prev != sched
+                    && (prev.detachedLockHoldCount(this) > 0 || prev.isDetachedLockHeldByOther(this));
         }
         RewindScheduler prev = virtualSession;
         if (prev != null && (prev.detachedLockHoldCount(this) > 0 || prev.isDetachedLockHeldByOther(this))) {
@@ -372,6 +562,9 @@ public class RewindReentrantLock extends ReentrantLock {
         private RewindScheduler activeSched() {
             RewindScheduler sched = activeManagedSched();
             if (sched != null) {
+                if (lock.isRealHeldByCurrentThread() && !sched.isLockHeldByCurrentThread(lock)) {
+                    return null;
+                }
                 sched.createCondition(this, lock);
                 return sched;
             }

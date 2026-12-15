@@ -1648,11 +1648,14 @@ def _execute_fork_at_step(
         fallback_sched = Path(base_cfg.parent_schedule_path)
         if base_cfg.parent_events_path and Path(base_cfg.parent_events_path).is_file():
             fallback_events = Path(base_cfg.parent_events_path)
-    elif (base_cfg.run_dir / "schedule.bin").is_file():
-        fallback_sched = base_cfg.run_dir / "schedule.bin"
-        if (base_cfg.run_dir / "events.jsonl").is_file():
-            fallback_events = base_cfg.run_dir / "events.jsonl"
     elif checkpoint_step > 0:
+        for stale_name in ("schedule.bin", "events.jsonl", "schedule_meta.json"):
+            stale_path = base_cfg.run_dir / stale_name
+            if stale_path.is_file() or stale_path.is_symlink():
+                try:
+                    stale_path.unlink()
+                except OSError:
+                    pass
         _run_probe_fallback(
             base_cfg,
             extra_env,

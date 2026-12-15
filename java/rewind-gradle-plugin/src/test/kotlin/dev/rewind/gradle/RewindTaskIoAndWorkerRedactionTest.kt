@@ -10,7 +10,13 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.OutputStreamWriter
+import java.io.PrintStream
+import java.io.PrintWriter
+import java.io.StringReader
 import java.nio.charset.StandardCharsets
 import java.nio.file.AccessMode
 import java.nio.file.DirectoryStream
@@ -19,6 +25,10 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.Locale
+import javax.tools.DiagnosticCollector
+import javax.tools.JavaFileObject
+import javax.tools.ToolProvider
 
 class RewindTaskIoAndWorkerRedactionTest {
 
@@ -597,5 +607,153 @@ class RewindTaskIoAndWorkerRedactionTest {
                 "Unresolved link/../missing.txt must NOT collapse lexically to missing.txt: $reads"
             )
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. V-GBN-01 & V-GBN-06 regression tests
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `V-GBN-01 resetOutputDirs preserves significant leading and trailing spaces in paths`(@TempDir tempDir: File) {
+        val projectDir = File(tempDir, "proj ").apply { mkdirs() }
+        val unrelatedProject = File(tempDir, "proj").apply { mkdirs() }
+        val unrelatedProjectKeep = File(unrelatedProject, "build/keep.txt").apply {
+            parentFile.mkdirs()
+            writeText("unrelated-proj-must-survive")
+        }
+
+        val spaceOutDir = File(projectDir, "build/out ").apply { mkdirs() }
+        val spaceOutStale = File(spaceOutDir, "stale.txt").apply { writeText("stale") }
+        val trimmedOutDir = File(projectDir, "build/out").apply { mkdirs() }
+        val trimmedOutKeep = File(trimmedOutDir, "keep.txt").apply { writeText("must-survive") }
+
+        val leadingSpaceRel = " leading-out"
+        val leadingOutDir = File(projectDir, leadingSpaceRel).apply { mkdirs() }
+        val leadingStale = File(leadingOutDir, "stale-leading.txt").apply { writeText("stale") }
+        val untrimmedSibling = File(projectDir, "leading-out").apply { mkdirs() }
+        val untrimmedSiblingKeep = File(untrimmedSibling, "keep-sibling.txt").apply { writeText("must-survive") }
+
+        // Refusing projectDir with trailing space must refuse projectDir itself, not unrelated trimmed projectDir
+        RewindGradleTaskWorker.resetOutputDirs(
+            listOf(
+                projectDir.absolutePath,
+                spaceOutDir.absolutePath,
+                leadingSpaceRel,
+                ""
+            ),
+            projectDir.absolutePath
+        )
+
+        assertFalse(spaceOutStale.exists(), "Target output dir with trailing space should be cleaned")
+        assertTrue(spaceOutDir.isDirectory, "Target output dir with trailing space should still exist")
+        assertTrue(trimmedOutKeep.isFile, "Unrelated dir without trailing space must NOT be deleted")
+        assertFalse(leadingStale.exists(), "Relative output dir with leading space should be cleaned")
+        assertTrue(untrimmedSiblingKeep.isFile, "Unrelated sibling dir without leading space must NOT be deleted")
+        assertTrue(unrelatedProjectKeep.isFile, "Unrelated project without trailing space must NOT be touched")
+    }
+
+    @Test
+    fun `V-GBN-06 in-process JavaExec stdout and stderr do not corrupt persistent worker NDJSON protocol`(
+        @TempDir tempDir: File
+    ) {
+        val projectDir = File(tempDir, "proj").apply { mkdirs() }
+        val srcFile = File(projectDir, "src/demo/NoisyMain.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package demo;
+
+                public class NoisyMain {
+                    static {
+                        System.out.println("{\"corrupted_clinit\":true}");
+                    }
+
+                    public static void main(String[] args) {
+                        System.out.println("NOT_JSON_LINE_1");
+                        System.out.println("{\"spoofed_response\":true}");
+                        System.err.println("STDERR_NOISE");
+                        if (args.length > 0 && "fail".equals(args[0])) {
+                            throw new IllegalStateException("noisy-boom");
+                        }
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        val classesDir = File(projectDir, "classes").apply { mkdirs() }
+        val compiler = ToolProvider.getSystemJavaCompiler()
+        assertNotNull(compiler, "JDK compiler must be available")
+        val diagnostics = DiagnosticCollector<JavaFileObject>()
+        val compiled = compiler!!.getStandardFileManager(diagnostics, Locale.ROOT, StandardCharsets.UTF_8).use { fm ->
+            val units = fm.getJavaFileObjectsFromFiles(listOf(srcFile))
+            compiler.getTask(null, fm, diagnostics, listOf("-d", classesDir.absolutePath), null, units).call() == true
+        }
+        assertTrue(compiled) { diagnostics.diagnostics.joinToString("\n") }
+
+        val passBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(projectDir, "bundles/pass.json"),
+            taskPath = ":runNoisyPass",
+            projectDir = projectDir,
+            workingDir = projectDir,
+            mainClass = "demo.NoisyMain",
+            args = listOf("pass"),
+            classpath = listOf(classesDir.absolutePath)
+        )
+        val failBundle = RewindGradleTaskWorker.writeJavaExecBundle(
+            bundleFile = File(projectDir, "bundles/fail.json"),
+            taskPath = ":runNoisyFail",
+            projectDir = projectDir,
+            workingDir = projectDir,
+            mainClass = "demo.NoisyMain",
+            args = listOf("fail"),
+            classpath = listOf(classesDir.absolutePath)
+        )
+
+        val ndjsonInput = listOf(
+            """{"cmd":"ping"}""",
+            """{"bundlePath":${RewindJson.quote(passBundle.absolutePath)}}""",
+            """{"bundlePath":${RewindJson.quote(failBundle.absolutePath)}}""",
+            """{"cmd":"shutdown"}"""
+        ).joinToString("\n", postfix = "\n")
+
+        val protocolBytes = ByteArrayOutputStream()
+        val protocolPrintStream = PrintStream(protocolBytes, true, StandardCharsets.UTF_8.name())
+        val savedOut = System.out
+        val savedErr = System.err
+        val errSink = PrintStream(ByteArrayOutputStream(), true, StandardCharsets.UTF_8.name())
+        try {
+            // Simulate main()'s exact setup where System.out IS the NDJSON protocol PrintStream.
+            System.setOut(protocolPrintStream)
+            System.setErr(errSink)
+            val writer = PrintWriter(OutputStreamWriter(System.out, StandardCharsets.UTF_8), true)
+            RewindGradleTaskWorker.serve(
+                BufferedReader(StringReader(ndjsonInput)),
+                writer
+            )
+            assertEquals(protocolPrintStream, System.out, "System.out must be restored after serve()")
+            assertEquals(errSink, System.err, "System.err must be restored after serve()")
+        } finally {
+            System.setOut(savedOut)
+            System.setErr(savedErr)
+            protocolPrintStream.close()
+            errSink.close()
+        }
+
+        val protocolText = protocolBytes.toString(StandardCharsets.UTF_8)
+        assertFalse(protocolText.contains("NOT_JSON_LINE_1"), "Application stdout leaked into NDJSON:\n$protocolText")
+        assertFalse(protocolText.contains("spoofed_response"), "Application JSON leaked into NDJSON:\n$protocolText")
+        assertFalse(protocolText.contains("corrupted_clinit"), "Static initializer stdout leaked into NDJSON:\n$protocolText")
+        assertFalse(protocolText.contains("STDERR_NOISE"), "Application stderr leaked into NDJSON:\n$protocolText")
+
+        val lines = protocolText.lines().filter { it.isNotBlank() }
+        assertEquals(4, lines.size, "Expected exactly 4 clean NDJSON responses, got:\n$protocolText")
+        val parsed = lines.map { RewindJson.asObject(RewindJson.parse(it)) }
+        assertEquals("pong", RewindJson.asString(parsed[0]["status"]))
+        assertEquals("pass", RewindJson.asString(parsed[1]["status"]))
+        assertEquals(true, RewindJson.asBoolean(parsed[1]["ok"]))
+        assertEquals("fail", RewindJson.asString(parsed[2]["status"]))
+        assertEquals(false, RewindJson.asBoolean(parsed[2]["ok"]))
+        assertEquals("noisy-boom", RewindJson.asString(parsed[2]["failureMessage"]))
+        assertEquals("shutdown", RewindJson.asString(parsed[3]["status"]))
     }
 }

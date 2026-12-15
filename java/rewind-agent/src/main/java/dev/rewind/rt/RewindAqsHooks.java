@@ -125,8 +125,8 @@ public final class RewindAqsHooks {
         String loc = RewindLoc.fileLoc(file, line);
         sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "releaseShared", loc);
         boolean released = ((AbstractQueuedSynchronizer) sync).releaseShared(arg);
-        sched.onAqsRelease(sync);
         if (released) {
+            sched.onAqsRelease(sync);
             wakeWaiters(sched, sync, loc);
         }
         return released;
@@ -218,8 +218,8 @@ public final class RewindAqsHooks {
         String loc = RewindLoc.fileLoc(file, line);
         sched.onWeakMemOpAccess(OP_PREFIX, syncLabel(sync), "releaseShared", loc);
         boolean released = ((AbstractQueuedLongSynchronizer) sync).releaseShared(arg);
-        sched.onAqsRelease(sync);
         if (released) {
+            sched.onAqsRelease(sync);
             wakeWaiters(sched, sync, loc);
         }
         return released;
@@ -293,12 +293,17 @@ public final class RewindAqsHooks {
         long deadline = timed ? satAdd(sched.getVirtualTimeNs(), nanosTimeout) : 0L;
         Thread me = Thread.currentThread();
         int stalledTimedParks = 0;
+        boolean acquired = false;
         register(sync, me);
         try {
             while (true) {
                 sched.onWeakMemOpAccess(OP_PREFIX, label, op, loc);
+                if (RewindHooks.threadInterrupted()) {
+                    throw new InterruptedException();
+                }
                 if (attempt(sync, shared, arg)) {
                     sched.onAqsAcquire(sync);
+                    acquired = true;
                     return true;
                 }
                 long parkNs = -1L;
@@ -321,7 +326,7 @@ public final class RewindAqsHooks {
                 }
             }
         } finally {
-            unregister(sync, me);
+            unregister(sched, sync, me, !acquired || shared, loc);
         }
     }
 
@@ -372,16 +377,36 @@ public final class RewindAqsHooks {
         }
     }
 
-    private static void unregister(Object sync, Thread t) {
+    private static void unregister(
+            RewindScheduler sched, Object sync, Thread t, boolean wakeSuccessors, String loc) {
+        ArrayList<Thread> targets = null;
         synchronized (WAITERS) {
-            SIGNALLED.remove(t);
+            boolean wasSignalled = SIGNALLED.remove(t) != null;
             ArrayList<Thread> list = WAITERS.get(sync);
             if (list == null) {
                 return;
             }
-            list.remove(t);
+            int idx = list.indexOf(t);
+            if (idx < 0) {
+                return;
+            }
+            list.remove(idx);
             if (list.isEmpty()) {
                 WAITERS.remove(sync);
+                return;
+            }
+            if (wakeSuccessors && (idx == 0 || wasSignalled || idx < list.size())) {
+                targets = new ArrayList<Thread>(list);
+                for (Thread w : targets) {
+                    SIGNALLED.put(w, Boolean.TRUE);
+                }
+            }
+        }
+        if (targets != null) {
+            for (Thread w : targets) {
+                if (w != t) {
+                    sched.unpark(w, loc);
+                }
             }
         }
     }

@@ -50,7 +50,7 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
     @Override
     public void put(E e) throws InterruptedException {
         Objects.requireNonNull(e);
-        if (Thread.interrupted()) throw new InterruptedException();
+        if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         lock.lockInterruptibly();
         Slot<E> slot = new Slot<>(e, cond);
         pendingProducers.addLast(slot);
@@ -77,7 +77,7 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
     @Override
     public boolean offer(E e, long timeout, TimeUnit unit) throws InterruptedException {
         Objects.requireNonNull(e);
-        if (Thread.interrupted()) throw new InterruptedException();
+        if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         long nanos = unit.toNanos(timeout);
         lock.lockInterruptibly();
         Slot<E> slot = new Slot<>(e, cond);
@@ -130,7 +130,7 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
 
     @Override
     public E take() throws InterruptedException {
-        if (Thread.interrupted()) throw new InterruptedException();
+        if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         lock.lockInterruptibly();
         waitingConsumers++;
         try {
@@ -153,7 +153,7 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
 
     @Override
     public E poll(long timeout, TimeUnit unit) throws InterruptedException {
-        if (Thread.interrupted()) throw new InterruptedException();
+        if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         long nanos = unit.toNanos(timeout);
         lock.lockInterruptibly();
         waitingConsumers++;

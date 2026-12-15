@@ -71,21 +71,84 @@ impl<'a> ClassReader<'a> {
 }
 
 fn decode_mutf8(bytes: &[u8]) -> String {
-    if !bytes.windows(2).any(|w| w == [0xC0, 0x80]) {
-        return String::from_utf8_lossy(bytes).into_owned();
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
     }
-    let mut normalized = Vec::with_capacity(bytes.len());
-    let mut i = 0;
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
     while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == 0xC0 && bytes[i + 1] == 0x80 {
-            normalized.push(0);
-            i += 2;
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            out.push(b0 as char);
+            i += 1;
+        } else if b0 == 0xC0 {
+            if i + 1 < bytes.len() && bytes[i + 1] == 0x80 {
+                // MUTF-8 encodes U+0000 as 0xC0 0x80.
+                out.push('\0');
+                i += 2;
+            } else {
+                out.push(char::REPLACEMENT_CHARACTER);
+                i += 1;
+            }
+        } else if (0xC2..=0xDF).contains(&b0) {
+            if i + 1 < bytes.len() && (bytes[i + 1] & 0xC0) == 0x80 {
+                let cp = (u32::from(b0 & 0x1F) << 6) | u32::from(bytes[i + 1] & 0x3F);
+                out.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
+                i += 2;
+            } else {
+                out.push(char::REPLACEMENT_CHARACTER);
+                i += 1;
+            }
+        } else if (b0 & 0xF0) == 0xE0 {
+            if i + 2 < bytes.len()
+                && (bytes[i + 1] & 0xC0) == 0x80
+                && (bytes[i + 2] & 0xC0) == 0x80
+            {
+                let b1 = bytes[i + 1];
+                let b2 = bytes[i + 2];
+                let unit = (u32::from(b0 & 0x0F) << 12)
+                    | (u32::from(b1 & 0x3F) << 6)
+                    | u32::from(b2 & 0x3F);
+                if unit >= 0x0800 {
+                    // JVMS §4.4.7: supplementary code points are encoded as 6-byte UTF-16
+                    // surrogate pairs (ED A0..AF xx ED B0..BF xx).
+                    if (0xD800..=0xDBFF).contains(&unit) && i + 5 < bytes.len() {
+                        let b3 = bytes[i + 3];
+                        let b4 = bytes[i + 4];
+                        let b5 = bytes[i + 5];
+                        if b3 == 0xED && (0xB0..=0xBF).contains(&b4) && (b5 & 0xC0) == 0x80 {
+                            let low = (u32::from(b3 & 0x0F) << 12)
+                                | (u32::from(b4 & 0x3F) << 6)
+                                | u32::from(b5 & 0x3F);
+                            let cp = 0x1_0000 + (((unit - 0xD800) << 10) | (low - 0xDC00));
+                            out.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
+                            i += 6;
+                            continue;
+                        }
+                    }
+                    out.push(char::from_u32(unit).unwrap_or(char::REPLACEMENT_CHARACTER));
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(char::REPLACEMENT_CHARACTER);
+            i += 1;
+        } else if (0xF0..=0xF4).contains(&b0) {
+            if i + 3 < bytes.len() {
+                if let Ok(s) = std::str::from_utf8(&bytes[i..i + 4]) {
+                    out.push_str(s);
+                    i += 4;
+                    continue;
+                }
+            }
+            out.push(char::REPLACEMENT_CHARACTER);
+            i += 1;
         } else {
-            normalized.push(bytes[i]);
+            out.push(char::REPLACEMENT_CHARACTER);
             i += 1;
         }
     }
-    String::from_utf8_lossy(&normalized).into_owned()
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -4575,5 +4638,132 @@ mod tests {
             ClasspathAuditVerdict::Incomplete
         );
         assert_eq!(cyclic_report.conflicting_duplicates, 1);
+    }
+
+    #[test]
+    fn v_stat_06_decode_mutf8_distinguishes_supplementary_code_points_for_abi_conflicts() {
+        fn encode_mutf8(s: &str) -> Vec<u8> {
+            let mut out = Vec::new();
+            for ch in s.chars() {
+                let cp = ch as u32;
+                if cp == 0 {
+                    out.extend_from_slice(&[0xC0, 0x80]);
+                } else if cp <= 0x7F {
+                    out.push(cp as u8);
+                } else if cp <= 0x7FF {
+                    out.push(0xC0 | ((cp >> 6) as u8));
+                    out.push(0x80 | ((cp & 0x3F) as u8));
+                } else if cp <= 0xFFFF {
+                    out.push(0xE0 | ((cp >> 12) as u8));
+                    out.push(0x80 | (((cp >> 6) & 0x3F) as u8));
+                    out.push(0x80 | ((cp & 0x3F) as u8));
+                } else {
+                    let v = cp - 0x1_0000;
+                    let hi = 0xD800 + (v >> 10);
+                    let lo = 0xDC00 + (v & 0x3FF);
+                    for u in [hi, lo] {
+                        out.push(0xE0 | ((u >> 12) as u8));
+                        out.push(0x80 | (((u >> 6) & 0x3F) as u8));
+                        out.push(0x80 | ((u & 0x3F) as u8));
+                    }
+                }
+            }
+            out
+        }
+
+        fn build_class_with_raw_method_name(method_name_mutf8: &[u8]) -> Vec<u8> {
+            struct RawCp {
+                bytes: Vec<u8>,
+                next_idx: u16,
+            }
+            impl RawCp {
+                fn push_utf8(&mut self, bytes: &[u8]) -> u16 {
+                    let idx = self.next_idx;
+                    self.next_idx += 1;
+                    self.bytes.push(1u8);
+                    self.bytes.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                    self.bytes.extend_from_slice(bytes);
+                    idx
+                }
+                fn push_class(&mut self, name: &[u8]) -> u16 {
+                    let name_idx = self.push_utf8(name);
+                    let idx = self.next_idx;
+                    self.next_idx += 1;
+                    self.bytes.push(7u8);
+                    self.bytes.extend_from_slice(&name_idx.to_be_bytes());
+                    idx
+                }
+            }
+            let mut cp = RawCp {
+                bytes: Vec::new(),
+                next_idx: 1,
+            };
+
+            let this_cp = cp.push_class(b"com/acme/EmojiApi");
+            let super_cp = cp.push_class(b"java/lang/Object");
+            let m_name_cp = cp.push_utf8(method_name_mutf8);
+            let m_desc_cp = cp.push_utf8(b"()V");
+
+            let mut out = Vec::new();
+            out.extend_from_slice(&CLASSFILE_MAGIC.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&61u16.to_be_bytes());
+            out.extend_from_slice(&cp.next_idx.to_be_bytes());
+            out.extend_from_slice(&cp.bytes);
+            out.extend_from_slice(&0x0021u16.to_be_bytes()); // ACC_PUBLIC | ACC_SUPER
+            out.extend_from_slice(&this_cp.to_be_bytes());
+            out.extend_from_slice(&super_cp.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes()); // interfaces_count
+            out.extend_from_slice(&0u16.to_be_bytes()); // fields_count
+            out.extend_from_slice(&1u16.to_be_bytes()); // methods_count
+            out.extend_from_slice(&0x0001u16.to_be_bytes()); // ACC_PUBLIC
+            out.extend_from_slice(&m_name_cp.to_be_bytes());
+            out.extend_from_slice(&m_desc_cp.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes()); // attributes_count
+            out.extend_from_slice(&0u16.to_be_bytes()); // class attributes_count
+            out
+        }
+
+        // Direct MUTF-8 decoding check (supplementary pairs + embedded NUL).
+        let raw_a = encode_mutf8("op\u{1F600}");
+        let raw_b = encode_mutf8("op\u{1F601}");
+        assert_eq!(raw_a, b"op\xED\xA0\xBD\xED\xB8\x80");
+        assert_eq!(raw_b, b"op\xED\xA0\xBD\xED\xB8\x81");
+        assert_eq!(decode_mutf8(&raw_a), "op\u{1F600}");
+        assert_eq!(decode_mutf8(&raw_b), "op\u{1F601}");
+        assert_eq!(decode_mutf8(&encode_mutf8("a\0\u{10FFFF}")), "a\0\u{10FFFF}");
+
+        let dir = tempdir().unwrap();
+        let jar_a = dir.path().join("a.jar");
+        let jar_b = dir.path().join("b.jar");
+        fs::write(
+            &jar_a,
+            build_stored_jar(&[(
+                "com/acme/EmojiApi.class",
+                &build_class_with_raw_method_name(&raw_a),
+            )]),
+        )
+        .unwrap();
+        fs::write(
+            &jar_b,
+            build_stored_jar(&[(
+                "com/acme/EmojiApi.class",
+                &build_class_with_raw_method_name(&raw_b),
+            )]),
+        )
+        .unwrap();
+
+        let report = audit_classpath(&[jar_a, jar_b], &[]).unwrap();
+        assert_eq!(
+            report.conflicting_duplicates, 1,
+            "distinct supplementary code point methods must surface as an ABI conflict: {report:?}"
+        );
+        assert_eq!(
+            report.compute_verdict(false),
+            ClasspathAuditVerdict::Conflict
+        );
+        let diff = &report.duplicates[0].abi_diff.as_ref().unwrap().diffs[0];
+        assert_eq!(diff.missing_methods, vec!["op\u{1F601}()V"]);
+        assert_eq!(diff.extra_methods, vec!["op\u{1F600}()V"]);
     }
 }

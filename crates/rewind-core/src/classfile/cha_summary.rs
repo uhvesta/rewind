@@ -14,7 +14,7 @@ use super::zip_scan::{scan_classpath, ClasspathScanResult};
 /// Magic header for `.rewind/class-summary-v1.bin`.
 pub const SUMMARY_MAGIC: &[u8; 8] = b"RWCSUM01";
 /// Binary format version for `.rewind/class-summary-v1.bin`.
-pub const SUMMARY_VERSION: u32 = 7;
+pub const SUMMARY_VERSION: u32 = 8;
 
 pub const FLAG_READS_SHARED: u16 = 0x0001;
 pub const FLAG_WRITES_SHARED: u16 = 0x0002;
@@ -260,6 +260,7 @@ pub struct ClassHierarchy {
     pub final_classes: BTreeSet<String>,
     pub effectively_final_classes: BTreeSet<String>,
     pub interface_classes: BTreeSet<String>,
+    pub abstract_classes: BTreeSet<String>,
     pub default_method_interfaces: BTreeSet<String>,
 }
 
@@ -320,18 +321,41 @@ impl ClassHierarchy {
         desc: &str,
         defined_methods: &BTreeSet<MethodId>,
     ) -> Vec<MethodId> {
+        self.resolve_virtual_targets_with_external(owner, name, desc, defined_methods)
+            .0
+    }
+
+    /// Resolves potential concrete dispatch targets for `(owner, name, desc)` via CHA,
+    /// returning `(targets, has_external_candidate)` where `has_external_candidate` is `true`
+    /// if any candidate receiver type inherits its implementation from an unscanned/external
+    /// superclass or superinterface.
+    pub fn resolve_virtual_targets_with_external(
+        &self,
+        owner: &str,
+        name: &str,
+        desc: &str,
+        defined_methods: &BTreeSet<MethodId>,
+    ) -> (Vec<MethodId>, bool) {
         let mut targets = BTreeSet::new();
         let mut candidates = Vec::new();
         candidates.push(owner.to_owned());
         candidates.extend(self.all_subtypes(owner));
+        let mut has_external_candidate = false;
 
         for ty in candidates {
-            for resolved in self.lookup_method_on_type(&ty, name, desc, defined_methods) {
+            let (resolved_list, inherited_unscanned) =
+                self.lookup_method_on_type_with_external(&ty, name, desc, defined_methods);
+            for resolved in resolved_list {
                 targets.insert(resolved);
+            }
+            if inherited_unscanned
+                && !(ty == owner && is_open_world_owner(owner) && !self.super_of.contains_key(owner))
+            {
+                has_external_candidate = true;
             }
         }
 
-        targets.into_iter().collect()
+        (targets.into_iter().collect(), has_external_candidate)
     }
 
     fn lookup_method_on_type(
@@ -341,9 +365,22 @@ impl ClassHierarchy {
         desc: &str,
         defined_methods: &BTreeSet<MethodId>,
     ) -> Vec<MethodId> {
+        self.lookup_method_on_type_with_external(start_type, name, desc, defined_methods)
+            .0
+    }
+
+    fn lookup_method_on_type_with_external(
+        &self,
+        start_type: &str,
+        name: &str,
+        desc: &str,
+        defined_methods: &BTreeSet<MethodId>,
+    ) -> (Vec<MethodId>, bool) {
         let mut visited = BTreeSet::new();
         let mut cur = Some(start_type.to_owned());
         let mut class_chain = Vec::new();
+        let mut has_unscanned_super_or_iface = false;
+        let start_is_iface = self.interface_classes.contains(start_type);
 
         while let Some(ty) = cur {
             if !visited.insert(ty.clone()) {
@@ -355,10 +392,25 @@ impl ClassHierarchy {
                 descriptor: desc.to_owned(),
             };
             if defined_methods.contains(&candidate) {
-                return vec![candidate];
+                return (vec![candidate], false);
             }
-            class_chain.push(ty.clone());
-            cur = self.super_of.get(&ty).and_then(|s| s.clone());
+            match self.super_of.get(&ty) {
+                Some(sup_opt) => {
+                    class_chain.push(ty.clone());
+                    cur = sup_opt.clone();
+                }
+                None => {
+                    // `ty` was not scanned on the classpath. Reachable unscanned superclasses
+                    // (or `java/lang/Object` for its own virtual methods on class receivers)
+                    // may provide an unanalyzed override or concrete implementation.
+                    if ty != "java/lang/Object"
+                        || (!start_is_iface && is_object_virtual_method(name, desc))
+                    {
+                        has_unscanned_super_or_iface = true;
+                    }
+                    break;
+                }
+            }
         }
 
         // Fall back to interface default methods along the type and its superclasses,
@@ -388,6 +440,9 @@ impl ClassHierarchy {
             if defined_methods.contains(&candidate) {
                 iface_candidates.push(candidate);
             }
+            if !self.super_of.contains_key(&iface) && !is_marker_jdk_interface(&iface) {
+                has_unscanned_super_or_iface = true;
+            }
             if let Some(parents) = self.interfaces_of.get(&iface) {
                 for parent in parents.iter().rev() {
                     if !iface_visited.contains(parent) {
@@ -397,7 +452,7 @@ impl ClassHierarchy {
             }
         }
 
-        iface_candidates
+        let maximally_specific: Vec<MethodId> = iface_candidates
             .iter()
             .filter(|cand_i| {
                 !iface_candidates.iter().any(|cand_j| {
@@ -407,7 +462,16 @@ impl ClassHierarchy {
                 })
             })
             .cloned()
-            .collect()
+            .collect();
+
+        if maximally_specific.is_empty()
+            && !start_is_iface
+            && !self.abstract_classes.contains(start_type)
+        {
+            has_unscanned_super_or_iface = true;
+        }
+
+        (maximally_specific, has_unscanned_super_or_iface)
     }
 }
 
@@ -455,6 +519,8 @@ pub fn build_hierarchy(classes: &[ClassView<'_>]) -> ClassHierarchy {
             }) {
                 hierarchy.default_method_interfaces.insert(name.clone());
             }
+        } else if (cv.access_flags & ACC_ABSTRACT) != 0 {
+            hierarchy.abstract_classes.insert(name.clone());
         }
         if (cv.access_flags & (ACC_INTERFACE | ACC_ABSTRACT)) == 0 {
             concrete_classes.push((name, cv.access_flags));
@@ -843,7 +909,7 @@ impl FrameState {
     }
 }
 
-type ChaTargetCache = BTreeMap<(String, String, String), (Vec<usize>, bool)>;
+type ChaTargetCache = BTreeMap<(String, String, String), (Vec<usize>, bool, bool)>;
 
 #[derive(Clone, Debug, Default)]
 struct ArgFlow {
@@ -1141,6 +1207,31 @@ fn external_call_may_return_receiver(
     owner == "java/lang/String"
 }
 
+fn is_object_virtual_method(name: &str, desc: &str) -> bool {
+    matches!(
+        (name, desc),
+        ("getClass", "()Ljava/lang/Class;")
+            | ("hashCode", "()I")
+            | ("equals", "(Ljava/lang/Object;)Z")
+            | ("clone", "()Ljava/lang/Object;")
+            | ("toString", "()Ljava/lang/String;")
+            | ("notify", "()V")
+            | ("notifyAll", "()V")
+            | ("wait", "()V" | "(J)V" | "(JI)V")
+            | ("finalize", "()V")
+    )
+}
+
+fn is_marker_jdk_interface(iface: &str) -> bool {
+    matches!(
+        iface,
+        "java/io/Serializable"
+            | "java/lang/Cloneable"
+            | "java/util/RandomAccess"
+            | "java/util/EventListener"
+    )
+}
+
 fn is_open_world_owner(owner: &str) -> bool {
     owner.starts_with("java/")
         || owner.starts_with("javax/")
@@ -1160,23 +1251,30 @@ fn resolve_virtual_cached(
     owner: &str,
     name: &str,
     desc: &str,
-) -> (Vec<usize>, bool) {
+) -> (Vec<usize>, bool, bool) {
     let key = (owner.to_owned(), name.to_owned(), desc.to_owned());
     if let Some(cached) = cha_cache.get(&key) {
         return cached.clone();
     }
+    let (mids, mut has_external_candidate) =
+        hierarchy.resolve_virtual_targets_with_external(owner, name, desc, concrete_methods);
     let mut resolved = Vec::new();
-    for mid in hierarchy.resolve_virtual_targets(owner, name, desc, concrete_methods) {
+    for mid in mids {
         if let Some(&target_idx) = method_index.get(&mid) {
             resolved.push(target_idx);
+        } else {
+            has_external_candidate = true;
         }
     }
     let fanout_exceeded = resolved.len() > CHA_FANOUT_CAP;
     if fanout_exceeded {
         resolved.truncate(CHA_FANOUT_CAP);
     }
-    cha_cache.insert(key, (resolved.clone(), fanout_exceeded));
-    (resolved, fanout_exceeded)
+    cha_cache.insert(
+        key,
+        (resolved.clone(), fanout_exceeded, has_external_candidate),
+    );
+    (resolved, fanout_exceeded, has_external_candidate)
 }
 
 fn instr_syncs_normal(ir: &MethodAnalysisIR, idx: usize, flags: &[u16]) -> bool {
@@ -2904,7 +3002,7 @@ fn resolve_object_method_component(
     m_desc: &str,
     target_set: &mut BTreeSet<usize>,
 ) -> bool {
-    let (targets, exceeded) = resolve_virtual_cached(
+    let (targets, exceeded, _) = resolve_virtual_cached(
         hierarchy,
         method_index,
         concrete_methods,
@@ -2936,7 +3034,7 @@ fn resolve_object_method_component(
                     || resolved.iter().any(|m| m.class_name == "java/lang/Object")
             });
         if inherits_object_to_string {
-            let (hc_targets, hc_exceeded) = resolve_virtual_cached(
+            let (hc_targets, hc_exceeded, _) = resolve_virtual_cached(
                 hierarchy,
                 method_index,
                 concrete_methods,
@@ -3106,7 +3204,7 @@ fn resolve_fill_in_stack_trace_callback_class(
         return incomplete;
     }
 
-    let (targets, exceeded) = resolve_virtual_cached(
+    let (targets, exceeded, _) = resolve_virtual_cached(
         hierarchy,
         method_index,
         concrete_methods,
@@ -3590,6 +3688,7 @@ fn simulate_method_body(
 
                     let mut resolved_targets = Vec::new();
                     let mut fanout_exceeded = false;
+                    let mut has_external_candidate = false;
                     let obj_callback = if instr.opcode == OP_INVOKESTATIC {
                         objects_callback_kind(owner, name, desc)
                     } else {
@@ -3606,7 +3705,7 @@ fn simulate_method_body(
 
                     if obj_callback.is_none() && builder_kind.is_none() {
                         if instr.opcode == OP_INVOKEVIRTUAL || instr.opcode == OP_INVOKEINTERFACE {
-                            let (targets, exceeded) = resolve_virtual_cached(
+                            let (targets, exceeded, ext_candidate) = resolve_virtual_cached(
                                 hierarchy,
                                 method_index,
                                 concrete_methods,
@@ -3617,6 +3716,7 @@ fn simulate_method_body(
                             );
                             resolved_targets = targets;
                             fanout_exceeded = exceeded;
+                            has_external_candidate = ext_candidate;
                         } else if let Some((target_idx, decl_cls)) =
                             resolve_static_or_special_method_with_owner(
                                 hierarchy,
@@ -3637,9 +3737,17 @@ fn simulate_method_body(
                                 );
                             }
                         } else if instr.opcode == OP_INVOKESPECIAL && name != "<init>" {
-                            for mid in
-                                hierarchy.lookup_method_on_type(owner, name, desc, concrete_methods)
-                            {
+                            let (mids, ext_candidate) = hierarchy
+                                .lookup_method_on_type_with_external(
+                                    owner,
+                                    name,
+                                    desc,
+                                    concrete_methods,
+                                );
+                            if ext_candidate {
+                                has_external_candidate = true;
+                            }
+                            for mid in mids {
                                 if let Some(&target_idx) = method_index.get(&mid) {
                                     resolved_targets.push(target_idx);
                                 }
@@ -3673,9 +3781,10 @@ fn simulate_method_body(
                         && (resolved_targets.is_empty()
                             || is_open_world_owner(owner)
                             || fanout_exceeded
-                            || has_native_target);
+                            || has_native_target
+                            || has_external_candidate);
                     let mut external_args_safe = false;
-                    if fanout_exceeded {
+                    if fanout_exceeded || has_external_candidate {
                         local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
                         has_non_field_reads_shared = true;
                         has_non_field_writes_shared = true;
@@ -3685,7 +3794,7 @@ fn simulate_method_body(
                         external_args_safe = apply_ext_flags(
                             ext,
                             resolved_targets.is_empty(),
-                            fanout_exceeded,
+                            fanout_exceeded || has_external_candidate,
                             has_native_target,
                             instr.opcode == OP_INVOKESTATIC,
                             idx,
@@ -3702,6 +3811,7 @@ fn simulate_method_body(
                         && !resolved_targets.is_empty()
                         && !fanout_exceeded
                         && !has_native_target
+                        && !has_external_candidate
                     {
                         instr_can_call_must_sync[idx] = true;
                         if instr.opcode == OP_INVOKESTATIC {
@@ -3944,8 +4054,9 @@ fn simulate_method_body(
                             if let Some(target) = cv.resolve_invokedynamic_target(cp_index) {
                                 let is_instance_impl = matches!(target.impl_ref_kind, 5 | 7 | 9);
                                 let mut fanout_exceeded = false;
+                                let mut has_external_candidate = false;
                                 if matches!(target.impl_ref_kind, 5 | 9) {
-                                    let (targets, exceeded) = resolve_virtual_cached(
+                                    let (targets, exceeded, ext_candidate) = resolve_virtual_cached(
                                         hierarchy,
                                         method_index,
                                         concrete_methods,
@@ -3956,6 +4067,7 @@ fn simulate_method_body(
                                     );
                                     resolved_targets = targets;
                                     fanout_exceeded = exceeded;
+                                    has_external_candidate = ext_candidate;
                                 } else if let Some(target_idx) = resolve_static_or_special_method(
                                     hierarchy,
                                     method_index,
@@ -3966,12 +4078,17 @@ fn simulate_method_body(
                                     resolved_targets.push(target_idx);
                                 } else if target.impl_ref_kind == 7 && target.impl_name != "<init>"
                                 {
-                                    for mid in hierarchy.lookup_method_on_type(
-                                        &target.impl_owner,
-                                        &target.impl_name,
-                                        &target.impl_descriptor,
-                                        concrete_methods,
-                                    ) {
+                                    let (mids, ext_candidate) = hierarchy
+                                        .lookup_method_on_type_with_external(
+                                            &target.impl_owner,
+                                            &target.impl_name,
+                                            &target.impl_descriptor,
+                                            concrete_methods,
+                                        );
+                                    if ext_candidate {
+                                        has_external_candidate = true;
+                                    }
+                                    for mid in mids {
                                         if let Some(&target_idx) = method_index.get(&mid) {
                                             resolved_targets.push(target_idx);
                                         }
@@ -3983,8 +4100,9 @@ fn simulate_method_body(
                                 has_external_target = resolved_targets.is_empty()
                                     || is_open_world_owner(&target.impl_owner)
                                     || fanout_exceeded
-                                    || has_native_target;
-                                if fanout_exceeded {
+                                    || has_native_target
+                                    || has_external_candidate;
+                                if fanout_exceeded || has_external_candidate {
                                     local_flags |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
                                     has_non_field_reads_shared = true;
                                     has_non_field_writes_shared = true;
@@ -3999,7 +4117,7 @@ fn simulate_method_body(
                                     external_args_safe = apply_ext_flags(
                                         ext,
                                         resolved_targets.is_empty(),
-                                        fanout_exceeded,
+                                        fanout_exceeded || has_external_candidate,
                                         has_native_target,
                                         false,
                                         idx,
@@ -4013,6 +4131,7 @@ fn simulate_method_body(
                                 } else if !resolved_targets.is_empty()
                                     && !fanout_exceeded
                                     && !has_native_target
+                                    && !has_external_candidate
                                 {
                                     instr_can_call_must_sync[idx] = true;
                                 }
@@ -6826,7 +6945,7 @@ pub fn compute_classpath_summary(
     let mut folded_flags = flags.clone();
     for (u, ir) in method_irs.iter().enumerate() {
         if ir.is_overridable {
-            let (targets, fanout_exceeded) = resolve_virtual_cached(
+            let (targets, fanout_exceeded, has_external_candidate) = resolve_virtual_cached(
                 &hierarchy,
                 &method_index,
                 &concrete_methods,
@@ -6838,7 +6957,7 @@ pub fn compute_classpath_summary(
             for &v in &targets {
                 folded_flags[u] |= flags[v] & (PROPAGATED_METHOD_FLAGS | FLAG_ARG_ESCAPE_MASK);
             }
-            if fanout_exceeded {
+            if fanout_exceeded || has_external_candidate {
                 folded_flags[u] |= FLAG_READS_SHARED | FLAG_WRITES_SHARED;
             }
             folded_flags[u] &= !FLAG_RETURNS_FRESH;
@@ -12891,5 +13010,166 @@ mod tests {
         ]);
         assert!(!ef_ext.contains_key(&("pkg/TargetB".into(), "extField".into())));
         assert!(ef_ext.contains_key(&("pkg/TargetB".into(), "sharedName".into())));
+    }
+
+    #[test]
+    fn v_stat_01_cha_rejects_purity_when_candidate_inherits_from_unscanned_superclass() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        assert!(
+            SUMMARY_VERSION >= 8,
+            "SUMMARY_VERSION must be bumped to >= 8 for V-STAT-01 unscanned superclass dispatch fix"
+        );
+
+        // 1. Interface `pkg/SvcIface` with a pure default `work()V` and abstract `act()V`.
+        let mut iface = ClassBuilder::new("pkg/SvcIface");
+        iface.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        iface.add_method(ACC_PUBLIC, "work", "()V", Some(vec![OP_RETURN]));
+        iface.add_method(ACC_PUBLIC | ACC_ABSTRACT, "act", "()V", None);
+        let b_iface = iface.build();
+
+        // 2. Concrete pure implementor `pkg/PureImpl` implementing `pkg/SvcIface`.
+        let mut pure_impl = ClassBuilder::new("pkg/PureImpl");
+        pure_impl
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .add_interface("pkg/SvcIface");
+        pure_impl.add_method(ACC_PUBLIC, "work", "()V", Some(vec![OP_RETURN]));
+        pure_impl.add_method(ACC_PUBLIC, "act", "()V", Some(vec![OP_RETURN]));
+        let b_pure_impl = pure_impl.build();
+
+        // 3. Scanned subclass `pkg/ExtInheritor` extending an unscanned external superclass
+        //    `pkg/UnscannedMutatingBase` (not present in scanned classpath) and implementing
+        //    `pkg/SvcIface` without overriding `act()` or `work()`.
+        let mut ext_inh = ClassBuilder::new("pkg/ExtInheritor");
+        ext_inh
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("pkg/UnscannedMutatingBase"))
+            .add_interface("pkg/SvcIface");
+        let b_ext_inh = ext_inh.build();
+
+        // 4. Scanned subclass `pkg/ScannedSub` extending unscanned `pkg/UnscannedApiBase`,
+        //    overriding `pureMethod()` cleanly while caller invokes via `pkg/UnscannedApiBase`.
+        let mut scanned_sub = ClassBuilder::new("pkg/ScannedSub");
+        scanned_sub
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("pkg/UnscannedApiBase"));
+        scanned_sub.add_method(ACC_PUBLIC, "pureMethod", "()V", Some(vec![OP_RETURN]));
+        let b_scanned_sub = scanned_sub.build();
+
+        // 5. Pure closed-world hierarchy (`pkg/ClosedIface` with `pkg/ClosedAbstractBase` and
+        //    `pkg/ClosedConcreteImpl`) where every candidate reaches `java/lang/Object` cleanly.
+        let mut closed_iface = ClassBuilder::new("pkg/ClosedIface");
+        closed_iface.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        closed_iface.add_method(ACC_PUBLIC | ACC_ABSTRACT, "run", "()V", None);
+        let b_closed_iface = closed_iface.build();
+
+        let mut closed_abs = ClassBuilder::new("pkg/ClosedAbstractBase");
+        closed_abs
+            .access_flags(ACC_PUBLIC | ACC_ABSTRACT)
+            .add_interface("pkg/ClosedIface");
+        let b_closed_abs = closed_abs.build();
+
+        let mut closed_impl = ClassBuilder::new("pkg/ClosedConcreteImpl");
+        closed_impl
+            .access_flags(ACC_PUBLIC | ACC_FINAL)
+            .super_class(Some("pkg/ClosedAbstractBase"));
+        closed_impl.add_method(ACC_PUBLIC, "run", "()V", Some(vec![OP_RETURN]));
+        let b_closed_impl = closed_impl.build();
+
+        // 6. Caller invoking `SvcIface.act()`, `SvcIface.work()`, `UnscannedApiBase.pureMethod()`,
+        //    and `ClosedIface.run()`.
+        let mut caller = ClassBuilder::new("pkg/VStat01Caller");
+        caller.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let m_act = caller.add_interface_methodref("pkg/SvcIface", "act", "()V");
+        let m_work = caller.add_interface_methodref("pkg/SvcIface", "work", "()V");
+        let m_unscanned = caller.add_methodref("pkg/UnscannedApiBase", "pureMethod", "()V");
+        let m_closed = caller.add_interface_methodref("pkg/ClosedIface", "run", "()V");
+
+        let mut code_act = vec![OP_ALOAD_0];
+        emit_u16_op(&mut code_act, OP_INVOKEINTERFACE, m_act);
+        code_act.push(1);
+        code_act.push(0);
+        code_act.push(OP_RETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "callAct",
+            "(Lpkg/SvcIface;)V",
+            Some(code_act),
+        );
+
+        let mut code_work = vec![OP_ALOAD_0];
+        emit_u16_op(&mut code_work, OP_INVOKEINTERFACE, m_work);
+        code_work.push(1);
+        code_work.push(0);
+        code_work.push(OP_RETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "callWork",
+            "(Lpkg/SvcIface;)V",
+            Some(code_work),
+        );
+
+        let mut code_unscanned = vec![OP_ALOAD_0];
+        emit_u16_op(&mut code_unscanned, OP_INVOKEVIRTUAL, m_unscanned);
+        code_unscanned.push(OP_RETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "callUnscannedBase",
+            "(Lpkg/UnscannedApiBase;)V",
+            Some(code_unscanned),
+        );
+
+        let mut code_closed = vec![OP_ALOAD_0];
+        emit_u16_op(&mut code_closed, OP_INVOKEINTERFACE, m_closed);
+        code_closed.push(1);
+        code_closed.push(0);
+        code_closed.push(OP_RETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "callClosed",
+            "(Lpkg/ClosedIface;)V",
+            Some(code_closed),
+        );
+        let b_caller = caller.build();
+
+        let views = vec![
+            parse_class(&b_iface).unwrap(),
+            parse_class(&b_pure_impl).unwrap(),
+            parse_class(&b_ext_inh).unwrap(),
+            parse_class(&b_scanned_sub).unwrap(),
+            parse_class(&b_closed_iface).unwrap(),
+            parse_class(&b_closed_abs).unwrap(),
+            parse_class(&b_closed_impl).unwrap(),
+            parse_class(&b_caller).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [81u8; 32]).unwrap();
+
+        let call_act = find_method(&summary, "pkg/VStat01Caller", "callAct");
+        assert!(
+            !is_pure_method_flags(call_act.flags),
+            "callAct must NOT be certified pure when ExtInheritor inherits act() from unscanned superclass: {call_act:?}"
+        );
+        assert_ne!(call_act.flags & FLAG_READS_SHARED, 0);
+        assert_ne!(call_act.flags & FLAG_WRITES_SHARED, 0);
+
+        let call_work = find_method(&summary, "pkg/VStat01Caller", "callWork");
+        assert!(
+            !is_pure_method_flags(call_work.flags),
+            "callWork must NOT be certified pure when ExtInheritor inherits from unscanned superclass that may override default work(): {call_work:?}"
+        );
+        assert_ne!(call_work.flags & FLAG_WRITES_SHARED, 0);
+
+        let call_unscanned = find_method(&summary, "pkg/VStat01Caller", "callUnscannedBase");
+        assert!(
+            !is_pure_method_flags(call_unscanned.flags),
+            "callUnscannedBase must NOT be certified pure when receiver owner is unscanned despite pure scanned subclass: {call_unscanned:?}"
+        );
+        assert_ne!(call_unscanned.flags & FLAG_WRITES_SHARED, 0);
+
+        let call_closed = find_method(&summary, "pkg/VStat01Caller", "callClosed");
+        assert!(
+            is_pure_method_flags(call_closed.flags),
+            "closed-world interface with pure abstract/concrete hierarchy should remain pure: {call_closed:?}"
+        );
     }
 }

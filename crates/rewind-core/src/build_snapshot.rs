@@ -11,6 +11,7 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::bisect_tasks::TaskOrderEval;
 use crate::gradle::{build_error_excerpt, hash_output_files, resolve_gradlew};
@@ -249,6 +250,16 @@ fn clone_dir_cow_resolved(src_clean: &Path, dst_clean: &Path) -> Result<CowClone
     })
 }
 
+/// Captured state of a requested `output_files` path outside `build/` / `.gradle/`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExtraOutputSnapshot {
+    File(PathBuf),
+    Dir(PathBuf),
+    Symlink(PathBuf),
+    Absent,
+}
+
 /// Captured CoW snapshot of `build/` (and optional `.gradle/` plus subproject
 /// `*/build/` directories) after executing a prefix of Gradle tasks.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -260,6 +271,8 @@ pub struct BuildPrefixSnapshot {
     pub gradle_snapshot_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub subproject_build_snapshots: BTreeMap<String, PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_output_snapshots: BTreeMap<String, ExtraOutputSnapshot>,
     pub created_duration_ms: u64,
 }
 
@@ -411,6 +424,8 @@ fn discover_subproject_build_dirs(project_dir: &Path) -> Result<Vec<(String, Pat
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SnapshotCacheContext {
     project_dir: Option<PathBuf>,
+    project_input_fingerprint: Option<[u8; 32]>,
+    tracked_extra_outputs: BTreeSet<String>,
     gradle_args: Vec<String>,
     snapshot_mode: Option<SnapshotMode>,
     criu_vm: Option<String>,
@@ -433,6 +448,251 @@ fn normalize_snapshot_project_dir(project_dir: &Path) -> PathBuf {
     lexically_normalize(project_dir)
 }
 
+fn normalize_extra_output_rel_key(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("output_files entry must not be empty");
+    }
+    let replaced = trimmed.replace('\\', "/");
+    let raw_path = Path::new(&replaced);
+    if raw_path.is_absolute() {
+        bail!("output_files entry '{raw}' must be relative to the project directory");
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in raw_path.components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_str().ok_or_else(|| {
+                    anyhow!("output_files entry '{raw}' contains non-UTF-8 path component")
+                })?;
+                if s.is_empty() || s == "." || s == ".." || s.contains(['/', '\\', '\0']) {
+                    bail!("invalid output_files component '{s}' in '{raw}'");
+                }
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("output_files entry '{raw}' must stay within the project directory");
+            }
+        }
+    }
+    if parts.is_empty() {
+        bail!("output_files entry '{raw}' must not resolve to the project root");
+    }
+    if matches!(
+        parts[0],
+        ".git" | ".rewind" | ".rewind-rt"
+    ) {
+        bail!("output_files entry '{raw}' cannot target internal metadata directory '{}'", parts[0]);
+    }
+    Ok(parts.join("/"))
+}
+
+fn validate_extra_output_path_in_root(
+    root_canon: &Path,
+    rel_key: &str,
+    allow_leaf_symlink: bool,
+) -> Result<PathBuf> {
+    let clean_rel = normalize_extra_output_rel_key(rel_key)?;
+    if clean_rel != rel_key {
+        bail!("non-canonical extra output key '{rel_key}'");
+    }
+    let segments: Vec<&str> = clean_rel.split('/').collect();
+    let mut cur = root_canon.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if !is_last || !allow_leaf_symlink {
+                        bail!(
+                            "refusing extra output operation through symlink '{}'",
+                            cur.display()
+                        );
+                    }
+                } else if !is_last && !meta.is_dir() {
+                    bail!(
+                        "extra output ancestor '{}' exists and is not a directory",
+                        cur.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                for rem in &segments[idx + 1..] {
+                    cur.push(rem);
+                }
+                break;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to inspect extra output path '{}'", cur.display())
+                });
+            }
+        }
+    }
+    if cur == root_canon || !cur.starts_with(root_canon) {
+        bail!("extra output path '{}' escapes project root", cur.display());
+    }
+    Ok(cur)
+}
+
+fn is_path_covered_by_build_or_gradle(
+    project_dir: &Path,
+    rel: &str,
+    subproject_build_keys: Option<&BTreeSet<String>>,
+) -> Result<bool> {
+    if rel == ".gradle" || rel.starts_with(".gradle/") {
+        return Ok(true);
+    }
+    if (rel == "build" || rel.starts_with("build/"))
+        && !crate::bisect_tasks::try_is_protected_build_dir(&project_dir.join("build"))?
+    {
+        return Ok(true);
+    }
+    if let Some(sub_keys) = subproject_build_keys {
+        if sub_keys
+            .iter()
+            .any(|k| rel == k || rel.starts_with(&format!("{k}/")))
+        {
+            return Ok(true);
+        }
+    } else {
+        let parts: Vec<&str> = rel.split('/').collect();
+        if let Some(build_idx) = parts.iter().position(|&p| p == "build") {
+            if build_idx > 0
+                && !parts[..build_idx].iter().any(|seg| {
+                    crate::bisect_tasks::is_skipped_build_traversal_dir(std::ffi::OsStr::new(seg))
+                })
+            {
+                let mut parent = project_dir.to_path_buf();
+                for seg in &parts[..build_idx] {
+                    parent.push(seg);
+                }
+                if crate::bisect_tasks::can_clean_gradle_build_dir(&parent, false)
+                    && !crate::bisect_tasks::try_is_protected_build_dir(&parent.join("build"))?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn collect_tracked_extra_outputs(
+    project_dir: &Path,
+    output_files: &[String],
+) -> Result<BTreeSet<String>> {
+    let mut tracked = BTreeSet::new();
+    for raw in output_files {
+        let norm = normalize_extra_output_rel_key(raw)?;
+        if !is_path_covered_by_build_or_gradle(project_dir, &norm, None)? {
+            tracked.insert(norm);
+        }
+    }
+    Ok(tracked)
+}
+
+fn hash_project_inputs_dir(
+    root: &Path,
+    dir: &Path,
+    excluded_outputs: &BTreeSet<String>,
+    hasher: &mut Sha256,
+) -> Result<()> {
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
+        .with_context(|| format!("failed to read project directory '{}'", dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("failed to iterate project directory '{}'", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    let is_root = dir == root;
+    let can_clean_here = crate::bisect_tasks::can_clean_gradle_build_dir(dir, is_root);
+
+    for entry in entries {
+        let name = entry.file_name();
+        let path = entry.path();
+        let ft = entry
+            .file_type()
+            .with_context(|| format!("failed to stat '{}'", path.display()))?;
+        let rel = path
+            .strip_prefix(root)
+            .with_context(|| format!("path '{}' is outside root '{}'", path.display(), root.display()))?;
+        let rel_posix = normalize_slash(&rel.to_string_lossy());
+        if excluded_outputs
+            .iter()
+            .any(|ex| rel_posix == *ex || rel_posix.starts_with(&format!("{ex}/")))
+        {
+            continue;
+        }
+
+        if ft.is_dir() {
+            if matches!(
+                name.to_str(),
+                Some(".git" | ".gradle" | ".rewind" | ".rewind-rt")
+            ) {
+                continue;
+            }
+            if name == std::ffi::OsStr::new("build")
+                && can_clean_here
+                && !crate::bisect_tasks::try_is_protected_build_dir(&path)?
+            {
+                continue;
+            }
+            hash_project_inputs_dir(root, &path, excluded_outputs, hasher)?;
+        } else if ft.is_symlink() {
+            let target = fs::read_link(&path)
+                .with_context(|| format!("failed to read symlink '{}'", path.display()))?;
+            hasher.update(b"S\0");
+            hasher.update(rel_posix.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(target.to_string_lossy().as_bytes());
+            hasher.update(b"\n");
+        } else if ft.is_file() {
+            // Skip runtime diagnostic logs (e.g. `invocations.log`, `hs_err_pid*.log`) and
+            // Rewind scratch files at the project root so repeated runs do not self-invalidate.
+            if let Some(name_str) = name.to_str() {
+                if name_str.starts_with(".rewind") || (is_root && name_str.ends_with(".log")) {
+                    continue;
+                }
+            }
+            let bytes = fs::read(&path)
+                .with_context(|| format!("failed to read project input '{}'", path.display()))?;
+            hasher.update(b"F\0");
+            hasher.update(rel_posix.as_bytes());
+            hasher.update(b"\0");
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(b"\0");
+            hasher.update(&bytes);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let exec_mode = fs::metadata(&path)
+                    .map(|m| m.permissions().mode() & 0o111)
+                    .unwrap_or(0);
+                hasher.update(b"\0");
+                hasher.update(exec_mode.to_le_bytes());
+            }
+            hasher.update(b"\n");
+        }
+    }
+    Ok(())
+}
+
+fn compute_project_input_fingerprint(
+    project_dir: &Path,
+    excluded_outputs: &BTreeSet<String>,
+) -> Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    if project_dir.is_dir() {
+        let canon = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+        hash_project_inputs_dir(&canon, &canon, excluded_outputs, &mut hasher)?;
+    } else {
+        hasher.update(b"MISSING_PROJECT_DIR\0");
+    }
+    Ok(hasher.finalize().into())
+}
+
 fn collect_relevant_snapshot_env() -> Vec<(String, String)> {
     let mut vars: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| {
@@ -451,9 +711,14 @@ fn collect_relevant_snapshot_env() -> Vec<(String, String)> {
 }
 
 impl SnapshotCacheContext {
-    fn from_request(req: &AcceleratedEvalRequest<'_>) -> Self {
-        Self {
-            project_dir: Some(normalize_snapshot_project_dir(req.project_dir)),
+    fn from_request(req: &AcceleratedEvalRequest<'_>) -> Result<Self> {
+        let norm_dir = normalize_snapshot_project_dir(req.project_dir);
+        let tracked_extra_outputs = collect_tracked_extra_outputs(&norm_dir, req.output_files)?;
+        let fp = compute_project_input_fingerprint(&norm_dir, &tracked_extra_outputs)?;
+        Ok(Self {
+            project_dir: Some(norm_dir),
+            project_input_fingerprint: Some(fp),
+            tracked_extra_outputs,
             gradle_args: req.gradle_args.to_vec(),
             snapshot_mode: Some(req.snapshot.mode),
             criu_vm: req.snapshot.criu_vm.clone(),
@@ -461,7 +726,7 @@ impl SnapshotCacheContext {
             jdk_vendor: req.snapshot.jdk_vendor.clone(),
             jdk_version: req.snapshot.jdk_version,
             relevant_env: collect_relevant_snapshot_env(),
-        }
+        })
     }
 
     fn from_manual_capture(build_dir: &Path) -> Self {
@@ -477,8 +742,13 @@ impl SnapshotCacheContext {
         } else {
             None
         };
+        let project_input_fingerprint = project_dir
+            .as_deref()
+            .and_then(|dir| compute_project_input_fingerprint(dir, &BTreeSet::new()).ok());
         Self {
             project_dir,
+            project_input_fingerprint,
+            tracked_extra_outputs: BTreeSet::new(),
             gradle_args: Vec::new(),
             snapshot_mode: None,
             criu_vm: None,
@@ -495,12 +765,22 @@ impl SnapshotCacheContext {
             (None, _) => true,
             _ => false,
         };
+        let input_fp_matches = match (self.project_input_fingerprint, req_ctx.project_input_fingerprint) {
+            (Some(a), Some(b)) => a == b,
+            (None, _) => true,
+            _ => false,
+        };
+        let extra_outputs_match = req_ctx
+            .tracked_extra_outputs
+            .is_subset(&self.tracked_extra_outputs);
         let mode_matches = match (self.snapshot_mode, req_ctx.snapshot_mode) {
             (Some(a), Some(b)) => a == b,
             (None, _) => true,
             _ => false,
         };
         proj_matches
+            && input_fp_matches
+            && extra_outputs_match
             && mode_matches
             && self.gradle_args == req_ctx.gradle_args
             && self.criu_vm == req_ctx.criu_vm
@@ -632,7 +912,14 @@ impl BuildPrefixSnapshotCache {
         gradle_dir: Option<&Path>,
     ) -> Result<BuildPrefixSnapshot> {
         let ctx = SnapshotCacheContext::from_manual_capture(build_dir);
-        self.capture_prefix_snapshot_with_context(prefix_tasks, build_dir, gradle_dir, ctx, None)
+        self.capture_prefix_snapshot_with_context(
+            prefix_tasks,
+            build_dir,
+            gradle_dir,
+            &[],
+            ctx,
+            None,
+        )
     }
 
     fn capture_prefix_snapshot_with_context(
@@ -640,6 +927,7 @@ impl BuildPrefixSnapshotCache {
         prefix_tasks: &[String],
         build_dir: &Path,
         gradle_dir: Option<&Path>,
+        output_files: &[String],
         context: SnapshotCacheContext,
         cached_eval: Option<TaskOrderEval>,
     ) -> Result<BuildPrefixSnapshot> {
@@ -704,11 +992,115 @@ impl BuildPrefixSnapshotCache {
             }
         }
 
+        let mut extra_output_snapshots = BTreeMap::new();
+        let project_dir_for_extra: Option<PathBuf> = context.project_dir.clone().or_else(|| {
+            if build_dir.file_name() == Some(std::ffi::OsStr::new("build")) {
+                build_dir.parent().map(|parent| {
+                    let dir = if parent.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        parent
+                    };
+                    normalize_snapshot_project_dir(dir)
+                })
+            } else {
+                None
+            }
+        });
+        if !output_files.is_empty() {
+            if let Some(ref proj_dir) = project_dir_for_extra {
+                let proj_canon = fs::canonicalize(proj_dir).unwrap_or_else(|_| proj_dir.clone());
+                let sub_keys: BTreeSet<String> =
+                    subproject_build_snapshots.keys().cloned().collect();
+                let mut candidates = BTreeSet::new();
+                for raw_out in output_files {
+                    let rel = normalize_extra_output_rel_key(raw_out)?;
+                    if !is_path_covered_by_build_or_gradle(&proj_canon, &rel, Some(&sub_keys))? {
+                        candidates.insert(rel);
+                    }
+                }
+                let mut sorted_candidates: Vec<String> = candidates.into_iter().collect();
+                sorted_candidates.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+
+                let outputs_root = slot_dir.join("outputs");
+                for rel in sorted_candidates {
+                    if extra_output_snapshots
+                        .keys()
+                        .any(|captured: &String| rel.starts_with(&format!("{captured}/")))
+                    {
+                        continue;
+                    }
+                    let src_path = validate_extra_output_path_in_root(&proj_canon, &rel, true)?;
+                    match fs::symlink_metadata(&src_path) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            extra_output_snapshots.insert(rel, ExtraOutputSnapshot::Absent);
+                        }
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("failed to inspect output '{}'", src_path.display())
+                            });
+                        }
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                let canon_target = fs::canonicalize(&src_path).with_context(|| {
+                                    format!(
+                                        "output symlink '{}' could not be resolved within '{}'",
+                                        rel,
+                                        proj_canon.display()
+                                    )
+                                })?;
+                                if !canon_target.starts_with(&proj_canon) {
+                                    bail!(
+                                        "output symlink '{}' escapes project root '{}'",
+                                        rel,
+                                        proj_canon.display()
+                                    );
+                                }
+                                let link_target = fs::read_link(&src_path)?;
+                                extra_output_snapshots
+                                    .insert(rel, ExtraOutputSnapshot::Symlink(link_target));
+                            } else if meta.is_dir() {
+                                let dst_dir = outputs_root.join(&rel);
+                                if let Some(parent) = dst_dir.parent() {
+                                    fs::create_dir_all(parent)?;
+                                }
+                                let src_canon = fs::canonicalize(&src_path)?;
+                                let outcome = clone_dir_cow_resolved(&src_canon, &dst_dir)?;
+                                total_ms += outcome.duration_ms;
+                                extra_output_snapshots.insert(rel, ExtraOutputSnapshot::Dir(dst_dir));
+                            } else if meta.is_file() {
+                                let dst_file = outputs_root.join(&rel);
+                                if let Some(parent) = dst_file.parent() {
+                                    fs::create_dir_all(parent)?;
+                                }
+                                fs::copy(&src_path, &dst_file).with_context(|| {
+                                    format!(
+                                        "failed to snapshot extra output '{}' to '{}'",
+                                        src_path.display(),
+                                        dst_file.display()
+                                    )
+                                })?;
+                                let _ = fs::set_permissions(&dst_file, meta.permissions());
+                                extra_output_snapshots
+                                    .insert(rel, ExtraOutputSnapshot::File(dst_file));
+                            } else {
+                                bail!(
+                                    "unsupported non-regular output entry '{}'",
+                                    src_path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let snap = BuildPrefixSnapshot {
             prefix_tasks: prefix_tasks.to_vec(),
             build_snapshot_dir: build_snap_dir,
             gradle_snapshot_dir: gradle_snap_dir,
             subproject_build_snapshots,
+            extra_output_snapshots,
             created_duration_ms: total_ms,
         };
         self.insert_entry_with_context(snap.clone(), context, cached_eval);
@@ -773,6 +1165,21 @@ impl BuildPrefixSnapshotCache {
             },
             RemoveExisting {
                 dst_clean: PathBuf,
+            },
+            RestoreExtraFile {
+                src_file: PathBuf,
+                dst_file: PathBuf,
+            },
+            RestoreExtraDir {
+                src_dir: PathBuf,
+                dst_dir: PathBuf,
+            },
+            RestoreExtraSymlink {
+                target: PathBuf,
+                dst_link: PathBuf,
+            },
+            RemoveExtraPath {
+                dst_path: PathBuf,
             },
         }
 
@@ -899,6 +1306,55 @@ impl BuildPrefixSnapshotCache {
             }
         }
 
+        for (rel_path, captured) in &snap.extra_output_snapshots {
+            let dst_clean =
+                validate_extra_output_path_in_root(&project_root_canon, rel_path, true)?;
+            if !planned_dsts.insert(dst_clean.clone()) {
+                bail!(
+                    "duplicate snapshot restore destination '{}'",
+                    dst_clean.display()
+                );
+            }
+            match captured {
+                ExtraOutputSnapshot::Absent => {
+                    planned.push(PlannedRestoreAction::RemoveExtraPath {
+                        dst_path: dst_clean,
+                    });
+                }
+                ExtraOutputSnapshot::File(src_file) => {
+                    if !src_file.is_file() {
+                        bail!(
+                            "extra output snapshot file '{}' is missing",
+                            src_file.display()
+                        );
+                    }
+                    planned.push(PlannedRestoreAction::RestoreExtraFile {
+                        src_file: src_file.clone(),
+                        dst_file: dst_clean,
+                    });
+                }
+                ExtraOutputSnapshot::Dir(src_dir) => {
+                    if !src_dir.is_dir() {
+                        bail!(
+                            "extra output snapshot directory '{}' is missing",
+                            src_dir.display()
+                        );
+                    }
+                    let src_canon = fs::canonicalize(src_dir)?;
+                    planned.push(PlannedRestoreAction::RestoreExtraDir {
+                        src_dir: src_canon,
+                        dst_dir: dst_clean,
+                    });
+                }
+                ExtraOutputSnapshot::Symlink(target) => {
+                    planned.push(PlannedRestoreAction::RestoreExtraSymlink {
+                        target: target.clone(),
+                        dst_link: dst_clean,
+                    });
+                }
+            }
+        }
+
         let mut total_ms = 0u64;
         let mut strategy = CowBuildStrategy::StandardCopy;
         for action in planned {
@@ -917,6 +1373,51 @@ impl BuildPrefixSnapshotCache {
                 }
                 PlannedRestoreAction::RemoveExisting { dst_clean } => {
                     remove_existing_restore_dir(&dst_clean)?;
+                }
+                PlannedRestoreAction::RestoreExtraFile { src_file, dst_file } => {
+                    let started = Instant::now();
+                    remove_existing_path(&dst_file)?;
+                    if let Some(parent) = dst_file.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&src_file, &dst_file).with_context(|| {
+                        format!(
+                            "failed to restore extra output file '{}' to '{}'",
+                            src_file.display(),
+                            dst_file.display()
+                        )
+                    })?;
+                    if let Ok(meta) = fs::metadata(&src_file) {
+                        let _ = fs::set_permissions(&dst_file, meta.permissions());
+                    }
+                    total_ms += started.elapsed().as_millis() as u64;
+                }
+                PlannedRestoreAction::RestoreExtraDir { src_dir, dst_dir } => {
+                    let outcome = clone_dir_cow_resolved(&src_dir, &dst_dir)?;
+                    total_ms += outcome.duration_ms;
+                }
+                PlannedRestoreAction::RestoreExtraSymlink { target, dst_link } => {
+                    remove_existing_path(&dst_link)?;
+                    if let Some(parent) = dst_link.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    #[cfg(unix)]
+                    {
+                        std::os::unix::fs::symlink(&target, &dst_link)?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let resolved = dst_link
+                            .parent()
+                            .unwrap_or(&project_root_canon)
+                            .join(&target);
+                        if resolved.is_file() {
+                            fs::copy(&resolved, &dst_link)?;
+                        }
+                    }
+                }
+                PlannedRestoreAction::RemoveExtraPath { dst_path } => {
+                    remove_existing_path(&dst_path)?;
                 }
             }
         }
@@ -1109,7 +1610,7 @@ where
     // of length >= 3 while still reusing any already-cached prefix snapshot.
     let min_prefix_len = req.snapshot.threshold_steps.unwrap_or(3).max(1) as usize;
     let cache_lookup_min_len = req.snapshot.threshold_steps.unwrap_or(1).max(1) as usize;
-    let req_ctx = SnapshotCacheContext::from_request(req);
+    let req_ctx = SnapshotCacheContext::from_request(req)?;
 
     if let Some((entry, k)) = cache.find_longest_entry(req.order, cache_lookup_min_len, Some(&req_ctx)) {
         let snap = entry.snapshot.clone();
@@ -1176,6 +1677,7 @@ where
                 prefix,
                 &build_dir,
                 gradle_opt,
+                req.output_files,
                 req_ctx,
                 Some(prefix_eval),
             )?;
@@ -1815,6 +2317,10 @@ pub struct BuildSyscallEvent {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dst_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_dirfd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_unresolved_dirfd: Option<String>,
     pub raw_line: String,
 }
 
@@ -1906,20 +2412,25 @@ fn split_top_level_args(args_str: &str) -> Vec<String> {
     let mut escape = false;
     let mut brace_depth = 0usize;
     let mut bracket_depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut prev_ch: Option<char> = None;
     for ch in args_str.chars() {
         if escape {
             cur.push(ch);
             escape = false;
+            prev_ch = Some(ch);
             continue;
         }
         if ch == '\\' && in_quotes {
             cur.push(ch);
             escape = true;
+            prev_ch = Some(ch);
             continue;
         }
         if ch == '"' {
             in_quotes = !in_quotes;
             cur.push(ch);
+            prev_ch = Some(ch);
             continue;
         }
         if !in_quotes {
@@ -1928,20 +2439,71 @@ fn split_top_level_args(args_str: &str) -> Vec<String> {
                 '}' => brace_depth = brace_depth.saturating_sub(1),
                 '[' => bracket_depth += 1,
                 ']' => bracket_depth = bracket_depth.saturating_sub(1),
-                ',' if brace_depth == 0 && bracket_depth == 0 => {
+                '<' if prev_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') => {
+                    angle_depth += 1;
+                }
+                '>' => angle_depth = angle_depth.saturating_sub(1),
+                ',' if brace_depth == 0 && bracket_depth == 0 && angle_depth == 0 => {
                     parts.push(cur.trim().to_string());
                     cur.clear();
+                    prev_ch = Some(ch);
                     continue;
                 }
                 _ => {}
             }
         }
         cur.push(ch);
+        prev_ch = Some(ch);
     }
     if !cur.trim().is_empty() {
         parts.push(cur.trim().to_string());
     }
     parts
+}
+
+fn extract_first_quoted_string(arg: &str) -> Option<String> {
+    extract_quoted_strings(arg).into_iter().next()
+}
+
+fn is_trace_abs_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+fn resolve_dir_base_and_pathname(
+    base_dir: Option<&str>,
+    dirfd_arg: Option<&str>,
+    raw_path: String,
+) -> (String, Option<String>) {
+    if raw_path.is_empty() || is_trace_abs_path(&raw_path) {
+        return (raw_path, None);
+    }
+    if let Some(dir) = base_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_trace_abs_path(dir) {
+            let joined = lexically_normalize(&Path::new(dir).join(&raw_path));
+            return (normalize_slash(&joined.to_string_lossy()), None);
+        }
+    }
+    let Some(raw_fd) = dirfd_arg.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (raw_path, None);
+    };
+    if let Some(annotated) = extract_angle_bracket_path(raw_fd) {
+        if is_trace_abs_path(&annotated) {
+            let joined = lexically_normalize(&Path::new(&annotated).join(&raw_path));
+            return (normalize_slash(&joined.to_string_lossy()), None);
+        }
+        return (raw_path, Some(raw_fd.to_string()));
+    }
+    if raw_fd == "AT_FDCWD" {
+        return (raw_path, None);
+    }
+    (raw_path, Some(raw_fd.to_string()))
+}
+
+fn resolve_dirfd_pathname(dirfd_arg: Option<&str>, raw_path: String) -> (String, Option<String>) {
+    resolve_dir_base_and_pathname(None, dirfd_arg, raw_path)
 }
 
 fn extract_angle_bracket_path(arg: &str) -> Option<String> {
@@ -2013,10 +2575,12 @@ fn parse_json_trace_array(raw: &str) -> Option<Vec<BuildSyscallEvent>> {
                     BuildSyscallOp::OpenRead
                 }
             }
-            "statx" | "newfstatat" | "getdents64" | "execve" => BuildSyscallOp::OpenRead,
+            "statx" | "newfstatat" | "fstatat" | "fstatat64" | "getdents64" | "execve" => {
+                BuildSyscallOp::OpenRead
+            }
             _ => continue,
         };
-        let Some(path) = obj
+        let Some(raw_path) = obj
             .get("path")
             .or_else(|| obj.get("src"))
             .or_else(|| obj.get("srcPath"))
@@ -2024,16 +2588,49 @@ fn parse_json_trace_array(raw: &str) -> Option<Vec<BuildSyscallEvent>> {
         else {
             continue;
         };
-        let dst_path = obj
+        let dir_base = obj
+            .get("dirPath")
+            .or_else(|| obj.get("dir_path"))
+            .and_then(|v| v.as_str());
+        let dirfd_arg = obj
+            .get("dirfd")
+            .or_else(|| obj.get("dirFd"))
+            .or_else(|| obj.get("dir_fd"))
+            .and_then(|v| v.as_str());
+        let (path, unresolved_dirfd) =
+            resolve_dir_base_and_pathname(dir_base, dirfd_arg, raw_path.to_string());
+
+        let raw_dst_path = obj
             .get("dstPath")
             .or_else(|| obj.get("dst_path"))
             .or_else(|| obj.get("dst"))
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
+            .and_then(|v| v.as_str());
+        let dst_dir_base = obj
+            .get("dstDirPath")
+            .or_else(|| obj.get("dst_dir_path"))
+            .and_then(|v| v.as_str());
+        let dst_dirfd_arg = obj
+            .get("dstDirfd")
+            .or_else(|| obj.get("dstDirFd"))
+            .or_else(|| obj.get("dst_dirfd"))
+            .and_then(|v| v.as_str());
+        let (dst_path, dst_unresolved_dirfd) = match raw_dst_path {
+            Some(raw_dst) => {
+                let (resolved_dst, dst_fd) = resolve_dir_base_and_pathname(
+                    dst_dir_base,
+                    dst_dirfd_arg,
+                    raw_dst.to_string(),
+                );
+                (Some(resolved_dst), dst_fd)
+            }
+            None => (None, None),
+        };
         events.push(BuildSyscallEvent {
             op,
-            path: path.to_string(),
+            path,
             dst_path,
+            unresolved_dirfd,
+            dst_unresolved_dirfd,
             raw_line: serde_json::to_string(item).unwrap_or_default(),
         });
     }
@@ -2058,6 +2655,8 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
         "unlink(",
         "statx(",
         "newfstatat(",
+        "fstatat64(",
+        "fstatat(",
         "getdents64(",
         "execve(",
     ];
@@ -2088,7 +2687,10 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
 
     match sc_name {
         "open" | "open_nocancel" => {
-            let path = quoted.first()?.clone();
+            let path = parts
+                .first()
+                .and_then(|p| extract_first_quoted_string(p))
+                .or_else(|| quoted.first().cloned())?;
             let flags = parts.get(1).map(String::as_str).unwrap_or("");
             let op = if is_write_open_flags(flags) {
                 BuildSyscallOp::OpenWrite
@@ -2099,11 +2701,18 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
                 op,
                 path,
                 dst_path: None,
+                unresolved_dirfd: None,
+                dst_unresolved_dirfd: None,
                 raw_line: trimmed.to_string(),
             })
         }
         "openat" => {
-            let path = quoted.first()?.clone();
+            let raw_path = parts
+                .get(1)
+                .and_then(|p| extract_first_quoted_string(p))
+                .or_else(|| quoted.first().cloned())?;
+            let (path, unresolved_dirfd) =
+                resolve_dirfd_pathname(parts.first().map(String::as_str), raw_path);
             let flags = parts.get(2).map(String::as_str).unwrap_or("");
             let op = if is_write_open_flags(flags) {
                 BuildSyscallOp::OpenWrite
@@ -2114,11 +2723,18 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
                 op,
                 path,
                 dst_path: None,
+                unresolved_dirfd,
+                dst_unresolved_dirfd: None,
                 raw_line: trimmed.to_string(),
             })
         }
         "openat2" => {
-            let path = quoted.first()?.clone();
+            let raw_path = parts
+                .get(1)
+                .and_then(|p| extract_first_quoted_string(p))
+                .or_else(|| quoted.first().cloned())?;
+            let (path, unresolved_dirfd) =
+                resolve_dirfd_pathname(parts.first().map(String::as_str), raw_path);
             let raw_how = parts.get(2).map(String::as_str).unwrap_or("");
             let flags = if let Some(idx) = raw_how.find("flags=") {
                 let after = &raw_how[idx + "flags=".len()..];
@@ -2135,11 +2751,49 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
                 op,
                 path,
                 dst_path: None,
+                unresolved_dirfd,
+                dst_unresolved_dirfd: None,
                 raw_line: trimmed.to_string(),
             })
         }
-        "statx" | "newfstatat" | "execve" => {
-            let path = quoted.first()?.clone();
+        "statx" | "newfstatat" | "fstatat" | "fstatat64" => {
+            let dirfd = parts.first().map(String::as_str);
+            let raw_path = parts
+                .get(1)
+                .and_then(|p| extract_first_quoted_string(p))
+                .or_else(|| quoted.first().cloned())?;
+            if raw_path.is_empty() {
+                if args_str.contains("AT_EMPTY_PATH") {
+                    if let Some(base) = dirfd.and_then(extract_angle_bracket_path) {
+                        if is_trace_abs_path(&base) {
+                            return Some(BuildSyscallEvent {
+                                op: BuildSyscallOp::OpenRead,
+                                path: normalize_slash(&lexically_normalize(Path::new(&base)).to_string_lossy()),
+                                dst_path: None,
+                                unresolved_dirfd: None,
+                                dst_unresolved_dirfd: None,
+                                raw_line: trimmed.to_string(),
+                            });
+                        }
+                    }
+                }
+                return None;
+            }
+            let (path, unresolved_dirfd) = resolve_dirfd_pathname(dirfd, raw_path);
+            Some(BuildSyscallEvent {
+                op: BuildSyscallOp::OpenRead,
+                path,
+                dst_path: None,
+                unresolved_dirfd,
+                dst_unresolved_dirfd: None,
+                raw_line: trimmed.to_string(),
+            })
+        }
+        "execve" => {
+            let path = parts
+                .first()
+                .and_then(|p| extract_first_quoted_string(p))
+                .or_else(|| quoted.first().cloned())?;
             if path.is_empty() {
                 return None;
             }
@@ -2147,6 +2801,8 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
                 op: BuildSyscallOp::OpenRead,
                 path,
                 dst_path: None,
+                unresolved_dirfd: None,
+                dst_unresolved_dirfd: None,
                 raw_line: trimmed.to_string(),
             })
         }
@@ -2160,26 +2816,78 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
                 op: BuildSyscallOp::OpenRead,
                 path,
                 dst_path: None,
+                unresolved_dirfd: None,
+                dst_unresolved_dirfd: None,
                 raw_line: trimmed.to_string(),
             })
         }
-        "rename" | "renameat" | "renameat2" => {
-            if quoted.len() < 2 {
-                return None;
-            }
+        "rename" => {
+            let src = parts
+                .first()
+                .and_then(|p| extract_first_quoted_string(p))
+                .or_else(|| quoted.first().cloned())?;
+            let dst = parts
+                .get(1)
+                .and_then(|p| extract_first_quoted_string(p))
+                .or_else(|| quoted.get(1).cloned())?;
             Some(BuildSyscallEvent {
                 op: BuildSyscallOp::Rename,
-                path: quoted[0].clone(),
-                dst_path: Some(quoted[1].clone()),
+                path: src,
+                dst_path: Some(dst),
+                unresolved_dirfd: None,
+                dst_unresolved_dirfd: None,
                 raw_line: trimmed.to_string(),
             })
         }
-        "unlink" | "unlinkat" => {
-            let path = quoted.first()?.clone();
+        "renameat" | "renameat2" => {
+            let raw_src = parts
+                .get(1)
+                .and_then(|p| extract_first_quoted_string(p))
+                .or_else(|| quoted.first().cloned())?;
+            let raw_dst = parts
+                .get(3)
+                .and_then(|p| extract_first_quoted_string(p))
+                .or_else(|| quoted.get(1).cloned())?;
+            let (path, unresolved_dirfd) =
+                resolve_dirfd_pathname(parts.first().map(String::as_str), raw_src);
+            let (dst_resolved, dst_unresolved_dirfd) =
+                resolve_dirfd_pathname(parts.get(2).map(String::as_str), raw_dst);
+            Some(BuildSyscallEvent {
+                op: BuildSyscallOp::Rename,
+                path,
+                dst_path: Some(dst_resolved),
+                unresolved_dirfd,
+                dst_unresolved_dirfd,
+                raw_line: trimmed.to_string(),
+            })
+        }
+        "unlink" => {
+            let path = parts
+                .first()
+                .and_then(|p| extract_first_quoted_string(p))
+                .or_else(|| quoted.first().cloned())?;
             Some(BuildSyscallEvent {
                 op: BuildSyscallOp::Unlink,
                 path,
                 dst_path: None,
+                unresolved_dirfd: None,
+                dst_unresolved_dirfd: None,
+                raw_line: trimmed.to_string(),
+            })
+        }
+        "unlinkat" => {
+            let raw_path = parts
+                .get(1)
+                .and_then(|p| extract_first_quoted_string(p))
+                .or_else(|| quoted.first().cloned())?;
+            let (path, unresolved_dirfd) =
+                resolve_dirfd_pathname(parts.first().map(String::as_str), raw_path);
+            Some(BuildSyscallEvent {
+                op: BuildSyscallOp::Unlink,
+                path,
+                dst_path: None,
+                unresolved_dirfd,
+                dst_unresolved_dirfd: None,
                 raw_line: trimmed.to_string(),
             })
         }
@@ -2353,6 +3061,8 @@ pub struct AuditBuildSyscallsReport {
     pub undeclared_reads: Vec<BuildSyscallFinding>,
     pub undeclared_writes: Vec<BuildSyscallFinding>,
     pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inconclusive_reason: Option<String>,
     pub summary: String,
 }
 
@@ -2595,9 +3305,28 @@ pub fn audit_build_syscalls_from_trace(
     let mut undeclared_writes = Vec::new();
 
     let record_undeclared_write = |raw_path: &str,
+                                   unresolved_dirfd: Option<&str>,
                                    op: BuildSyscallOp,
                                    seen_writes: &mut BTreeSet<(String, BuildSyscallOp)>,
                                    undeclared_writes: &mut Vec<BuildSyscallFinding>| {
+        if let Some(fd) = unresolved_dirfd {
+            let norm_raw = normalize_slash(raw_path.trim());
+            if norm_raw.is_empty() {
+                return;
+            }
+            let display_path = format!("<dirfd:{fd}>/{norm_raw}");
+            if seen_writes.insert((display_path.clone(), op)) {
+                undeclared_writes.push(BuildSyscallFinding {
+                    kind: "undeclared_write".to_string(),
+                    path: display_path,
+                    op,
+                    suggested_fix: format!(
+                        "Directory-relative write '{norm_raw}' via unresolved dirfd '{fd}' cannot be verified against project root; re-run strace with `-y` or declare the resolved output path with @OutputFile."
+                    ),
+                });
+            }
+            return;
+        }
         if let Some(rel) =
             resolve_trace_path_in_project(raw_path, &cfg.project_dir, &canonical_project)
         {
@@ -2621,6 +3350,23 @@ pub fn audit_build_syscalls_from_trace(
     for ev in &events {
         match ev.op {
             BuildSyscallOp::OpenRead => {
+                if let Some(fd) = ev.unresolved_dirfd.as_deref() {
+                    let norm_raw = normalize_slash(ev.path.trim());
+                    if !norm_raw.is_empty() {
+                        let display_path = format!("<dirfd:{fd}>/{norm_raw}");
+                        if seen_reads.insert((display_path.clone(), ev.op)) {
+                            undeclared_reads.push(BuildSyscallFinding {
+                                kind: "undeclared_read".to_string(),
+                                path: display_path,
+                                op: ev.op,
+                                suggested_fix: format!(
+                                    "Directory-relative read '{norm_raw}' via unresolved dirfd '{fd}' cannot be verified against project root; re-run strace with `-y` or declare the resolved input path with @InputFile / @PathSensitive(PathSensitivity.RELATIVE)."
+                                ),
+                            });
+                        }
+                    }
+                    continue;
+                }
                 if let Some(rel) =
                     resolve_trace_path_in_project(&ev.path, &cfg.project_dir, &canonical_project)
                 {
@@ -2643,13 +3389,26 @@ pub fn audit_build_syscalls_from_trace(
                 }
             }
             BuildSyscallOp::OpenWrite | BuildSyscallOp::Unlink => {
-                record_undeclared_write(&ev.path, ev.op, &mut seen_writes, &mut undeclared_writes);
+                record_undeclared_write(
+                    &ev.path,
+                    ev.unresolved_dirfd.as_deref(),
+                    ev.op,
+                    &mut seen_writes,
+                    &mut undeclared_writes,
+                );
             }
             BuildSyscallOp::Rename => {
-                record_undeclared_write(&ev.path, ev.op, &mut seen_writes, &mut undeclared_writes);
+                record_undeclared_write(
+                    &ev.path,
+                    ev.unresolved_dirfd.as_deref(),
+                    ev.op,
+                    &mut seen_writes,
+                    &mut undeclared_writes,
+                );
                 if let Some(dst_raw) = ev.dst_path.as_deref() {
                     record_undeclared_write(
                         dst_raw,
+                        ev.dst_unresolved_dirfd.as_deref(),
                         ev.op,
                         &mut seen_writes,
                         &mut undeclared_writes,
@@ -2659,8 +3418,19 @@ pub fn audit_build_syscalls_from_trace(
         }
     }
 
-    let passed = undeclared_reads.is_empty() && undeclared_writes.is_empty();
-    let summary = if passed {
+    let inconclusive_reason = if events.is_empty() {
+        Some(format!(
+            "No usable filesystem syscalls were parsed from trace ({tracer_mode}); trace may be empty, truncated, or unparseable."
+        ))
+    } else {
+        None
+    };
+
+    let passed =
+        inconclusive_reason.is_none() && undeclared_reads.is_empty() && undeclared_writes.is_empty();
+    let summary = if let Some(reason) = &inconclusive_reason {
+        format!("Build syscall audit failed/inconclusive: {reason}")
+    } else if passed {
         format!(
             "Build syscall audit passed ({} syscall(s) inspected via {}; all project reads/writes declared).",
             events.len(),
@@ -2686,12 +3456,56 @@ pub fn audit_build_syscalls_from_trace(
         undeclared_reads,
         undeclared_writes,
         passed,
+        inconclusive_reason,
         summary,
     })
 }
 
+fn finalize_live_syscall_audit(
+    cfg: &AuditBuildSyscallsConfig,
+    out: &GradleInvocationOutput,
+    trace_raw: &str,
+    tracer_mode: &str,
+) -> Result<AuditBuildSyscallsReport> {
+    let mut report = audit_build_syscalls_from_trace(cfg, trace_raw, tracer_mode)?;
+    if out.exit_code != 0 {
+        let excerpt = build_error_excerpt(out.stdout.as_bytes(), out.stderr.as_bytes());
+        let cmd_reason = if excerpt.trim().is_empty() {
+            format!("Traced build command exited with status {}.", out.exit_code)
+        } else {
+            format!(
+                "Traced build command exited with status {}: {}",
+                out.exit_code, excerpt
+            )
+        };
+        report.passed = false;
+        let combined_reason = match report.inconclusive_reason.take() {
+            Some(existing) => format!("{cmd_reason} ({existing})"),
+            None => cmd_reason,
+        };
+        report.summary = if report.undeclared_reads.is_empty() && report.undeclared_writes.is_empty()
+        {
+            format!(
+                "Build syscall audit failed/inconclusive: {} ({} syscall(s) parsed via {}).",
+                combined_reason, report.total_syscalls_parsed, report.tracer_mode
+            )
+        } else {
+            format!(
+                "Build syscall audit failed (traced command exited with status {}) and found {} undeclared read(s) and {} undeclared write(s) across {} parsed syscall(s) ({}).",
+                out.exit_code,
+                report.undeclared_reads.len(),
+                report.undeclared_writes.len(),
+                report.total_syscalls_parsed,
+                report.tracer_mode
+            )
+        };
+        report.inconclusive_reason = Some(combined_reason);
+    }
+    Ok(report)
+}
+
 /// Run `audit-build-syscalls`: reads `cfg.syscall_log` if provided, otherwise
-/// invokes `strace -f -e trace=openat,openat2,open,rename,renameat,renameat2,unlink,unlinkat,statx,newfstatat,getdents64,execve`
+/// invokes `strace -f -y -e trace=openat,openat2,open,rename,renameat,renameat2,unlink,unlinkat,statx,newfstatat,getdents64,execve`
 /// natively on Linux or inside a bridged Linux VM on macOS.
 pub fn audit_build_syscalls(cfg: &AuditBuildSyscallsConfig) -> Result<AuditBuildSyscallsReport> {
     if let Some(log_path) = &cfg.syscall_log {
@@ -2749,6 +3563,7 @@ pub fn audit_build_syscalls(cfg: &AuditBuildSyscallsConfig) -> Result<AuditBuild
         let vm_gradlew = Path::new(DEFAULT_VM_WORKSPACE).join("gradlew");
         let mut strace_args = vec![
             "-f".to_string(),
+            "-y".to_string(),
             "-e".to_string(),
             trace_filter.to_string(),
             "-o".to_string(),
@@ -2781,7 +3596,7 @@ pub fn audit_build_syscalls(cfg: &AuditBuildSyscallsConfig) -> Result<AuditBuild
             );
         }
         let raw = fs::read_to_string(&host_trace)?;
-        return audit_build_syscalls_from_trace(cfg, &raw, "vm_strace");
+        return finalize_live_syscall_audit(cfg, &out, &raw, "vm_strace");
     }
 
     if !prober.probe_tool("strace").available {
@@ -2792,6 +3607,7 @@ pub fn audit_build_syscalls(cfg: &AuditBuildSyscallsConfig) -> Result<AuditBuild
     let trace_file = temp.path().join("build.strace");
     let mut strace_args = vec![
         "-f".to_string(),
+        "-y".to_string(),
         "-e".to_string(),
         trace_filter.to_string(),
         "-o".to_string(),
@@ -2816,7 +3632,7 @@ pub fn audit_build_syscalls(cfg: &AuditBuildSyscallsConfig) -> Result<AuditBuild
         );
     }
     let raw = fs::read_to_string(&trace_file)?;
-    audit_build_syscalls_from_trace(cfg, &raw, "strace")
+    finalize_live_syscall_audit(cfg, &out, &raw, "strace")
 }
 
 // ---------------------------------------------------------------------------
@@ -4515,6 +5331,8 @@ mod tests {
         // 6. SnapshotCacheContext::matches rejects relevant_env mismatches (e.g. JAVA_HOME / GRADLE_OPTS).
         let ctx_a = SnapshotCacheContext {
             project_dir: Some(proj_a.path().to_path_buf()),
+            project_input_fingerprint: None,
+            tracked_extra_outputs: BTreeSet::new(),
             gradle_args: args_alpha.clone(),
             snapshot_mode: Some(SnapshotMode::Vm),
             criu_vm: None,
@@ -4671,5 +5489,482 @@ mod tests {
         let rep_ok = audit_build_syscalls_from_trace(&cfg, &trace_ok, "syscall_log").unwrap();
         assert!(rep_ok.passed, "expected pass, got {rep_ok:#?}");
         assert!(rep_ok.undeclared_writes.is_empty());
+    }
+
+    #[test]
+    fn v_stat_02_source_or_build_script_change_invalidates_snapshot_cache() {
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"v02\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "// v1\n").unwrap();
+        fs::write(proj.path().join("gradle.properties"), "org.gradle.caching=true\n").unwrap();
+        fs::create_dir_all(proj.path().join("src/main/java")).unwrap();
+        fs::write(proj.path().join("src/main/java/App.java"), "class App { int x = 1; }\n").unwrap();
+
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+        let mut stats = BuildSnapshotStats::default();
+        let snap_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Vm,
+            threshold_steps: Some(1),
+            ..Default::default()
+        };
+
+        let eval_runner = |proj_root: &Path, calls: &mut Vec<(Vec<String>, bool)>, tasks: &[String], clean: bool| -> Result<TaskOrderEval> {
+            calls.push((tasks.to_vec(), clean));
+            fs::create_dir_all(proj_root.join("build")).unwrap();
+            let src = fs::read_to_string(proj_root.join("src/main/java/App.java")).unwrap();
+            let script = fs::read_to_string(proj_root.join("build.gradle.kts")).unwrap();
+            let props = fs::read_to_string(proj_root.join("gradle.properties")).unwrap();
+            fs::write(
+                proj_root.join("build/compiled.txt"),
+                format!("{src}|{script}|{props}"),
+            )
+            .unwrap();
+            let passed = !src.contains("BROKEN") && !script.contains("BROKEN");
+            Ok(TaskOrderEval {
+                passed,
+                output_hashes: BTreeMap::new(),
+                excerpt: String::new(),
+            })
+        };
+
+        // 1. Seed snapshot cache with [:p1, :s1].
+        let mut calls = Vec::new();
+        let order_1 = vec![":p1".to_string(), ":s1".to_string()];
+        let r1 = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_1,
+                gradle_args: &[],
+                output_files: &["build/compiled.txt".to_string()],
+                order: &order_1,
+                snapshot: &snap_cfg,
+            },
+            |t, c| eval_runner(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(r1.passed);
+        assert_eq!(stats.prefix_hits, 0);
+        assert_eq!(calls, vec![(vec![":p1".into()], true), (vec![":s1".into()], false)]);
+
+        // 2. Unchanged workspace -> prefix [:p1] hits cache cleanly.
+        calls.clear();
+        let order_2 = vec![":p1".to_string(), ":s2".to_string()];
+        let r2 = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_2,
+                gradle_args: &[],
+                output_files: &["build/compiled.txt".to_string()],
+                order: &order_2,
+                snapshot: &snap_cfg,
+            },
+            |t, c| eval_runner(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(r2.passed);
+        assert_eq!(stats.prefix_hits, 1);
+        assert_eq!(calls, vec![(vec![":s2".into()], false)]);
+
+        // 3. Edit source file -> cached prefix [:p1] MUST be invalidated on both suffix and exact evaluation!
+        fs::write(
+            proj.path().join("src/main/java/App.java"),
+            "class App { BROKEN }\n",
+        )
+        .unwrap();
+        calls.clear();
+        let exact_prefix = vec![":p1".to_string()];
+        let r_after_src_edit = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &exact_prefix,
+                gradle_args: &[],
+                output_files: &["build/compiled.txt".to_string()],
+                order: &exact_prefix,
+                snapshot: &snap_cfg,
+            },
+            |t, c| eval_runner(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(
+            !r_after_src_edit.passed,
+            "edited source must invalidate cached prefix instead of returning stale pass"
+        );
+        assert_eq!(stats.prefix_hits, 1);
+        assert_eq!(calls, vec![(vec![":p1".into()], true)]);
+
+        // 4. Fix source so :p1 passes, seed v2 prefix, then edit build.gradle.kts -> must invalidate!
+        fs::write(proj.path().join("src/main/java/App.java"), "class App { int x = 2; }\n").unwrap();
+        let r_v2 = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_1,
+                gradle_args: &[],
+                output_files: &["build/compiled.txt".to_string()],
+                order: &order_1,
+                snapshot: &snap_cfg,
+            },
+            |t, c| eval_runner(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(r_v2.passed);
+
+        fs::write(proj.path().join("build.gradle.kts"), "// BROKEN\n").unwrap();
+        calls.clear();
+        let r_after_script_edit = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &exact_prefix,
+                gradle_args: &[],
+                output_files: &["build/compiled.txt".to_string()],
+                order: &exact_prefix,
+                snapshot: &snap_cfg,
+            },
+            |t, c| eval_runner(proj.path(), &mut calls, t, c),
+        )
+        .unwrap();
+        assert!(
+            !r_after_script_edit.passed,
+            "edited build script must invalidate cached prefix instead of returning stale pass"
+        );
+        assert_eq!(calls, vec![(vec![":p1".into()], true)]);
+    }
+
+    #[test]
+    fn v_stat_03_prefix_snapshot_captures_and_restores_extra_outputs_outside_build_dir() {
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"v03\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "").unwrap();
+
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+        let mut stats = BuildSnapshotStats::default();
+        let snap_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Vm,
+            threshold_steps: Some(1),
+            ..Default::default()
+        };
+
+        // Case A: prefix writes `generated.txt` and `dist/item.bin`, then suffix overwrites them.
+        let output_files = vec![
+            "build/a.txt".to_string(),
+            "generated.txt".to_string(),
+            "dist".to_string(),
+        ];
+        let order_1 = vec![":p1".to_string(), ":s1".to_string()];
+        let expected_prefix_gen_hash = format!("sha256:{}", hex::encode(Sha256::digest(b"prefix-gen")));
+
+        let r1 = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_1,
+                gradle_args: &[],
+                output_files: &output_files,
+                order: &order_1,
+                snapshot: &snap_cfg,
+            },
+            |tasks, _clean| {
+                fs::create_dir_all(proj.path().join("build")).unwrap();
+                fs::create_dir_all(proj.path().join("dist")).unwrap();
+                if tasks == [":p1"] {
+                    fs::write(proj.path().join("build/a.txt"), "prefix-build").unwrap();
+                    fs::write(proj.path().join("generated.txt"), "prefix-gen").unwrap();
+                    fs::write(proj.path().join("dist/item.bin"), "prefix-dir").unwrap();
+                } else {
+                    fs::write(proj.path().join("generated.txt"), "suffix-gen").unwrap();
+                    fs::write(proj.path().join("dist/item.bin"), "suffix-dir").unwrap();
+                    fs::write(proj.path().join("dist/extra.bin"), "from-suffix").unwrap();
+                }
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: hash_output_files(proj.path(), &output_files).unwrap(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(r1.passed);
+        assert_eq!(fs::read_to_string(proj.path().join("generated.txt")).unwrap(), "suffix-gen");
+
+        // Exact cache hit on [:p1] MUST restore `generated.txt` and `dist/` before hashing outputs!
+        let exact_prefix = vec![":p1".to_string()];
+        let r_exact = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &exact_prefix,
+                gradle_args: &[],
+                output_files: &output_files,
+                order: &exact_prefix,
+                snapshot: &snap_cfg,
+            },
+            |_tasks, _clean| {
+                panic!("exact prefix hit should not execute tasks");
+            },
+        )
+        .unwrap();
+        assert!(r_exact.passed);
+        assert_eq!(stats.prefix_hits, 1);
+        assert_eq!(
+            r_exact.output_hashes.get("generated.txt"),
+            Some(&expected_prefix_gen_hash),
+            "exact hit must hash restored prefix generated.txt, not stale suffix output"
+        );
+        assert_eq!(
+            fs::read_to_string(proj.path().join("generated.txt")).unwrap(),
+            "prefix-gen"
+        );
+        assert_eq!(
+            fs::read_to_string(proj.path().join("dist/item.bin")).unwrap(),
+            "prefix-dir"
+        );
+        assert!(
+            !proj.path().join("dist/extra.bin").exists(),
+            "suffix-only file inside dist/ must be removed when prefix snapshot is restored"
+        );
+
+        // Case B: suffix creates an extra output that was absent after prefix; next suffix run MUST not see it.
+        let proj_b = tempdir().unwrap();
+        fs::write(proj_b.path().join("settings.gradle.kts"), "rootProject.name = \"v03b\"\n").unwrap();
+        fs::write(proj_b.path().join("build.gradle.kts"), "").unwrap();
+        let cache_b_dir = tempdir().unwrap();
+        let mut cache_b = BuildPrefixSnapshotCache::new(cache_b_dir.path().to_path_buf());
+        let mut stats_b = BuildSnapshotStats::default();
+        let absent_out = vec!["root_after_only.txt".to_string()];
+
+        evaluate_task_order_with_snapshot_cache(
+            &mut cache_b,
+            &mut stats_b,
+            &AcceleratedEvalRequest {
+                project_dir: proj_b.path(),
+                tasks: &order_1,
+                gradle_args: &[],
+                output_files: &absent_out,
+                order: &order_1,
+                snapshot: &snap_cfg,
+            },
+            |tasks, _clean| {
+                fs::create_dir_all(proj_b.path().join("build")).unwrap();
+                if tasks == [":s1"] {
+                    fs::write(proj_b.path().join("root_after_only.txt"), "stale-from-s1").unwrap();
+                }
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(proj_b.path().join("root_after_only.txt").exists());
+
+        let order_2 = vec![":p1".to_string(), ":s2".to_string()];
+        let mut saw_stale_during_s2 = true;
+        evaluate_task_order_with_snapshot_cache(
+            &mut cache_b,
+            &mut stats_b,
+            &AcceleratedEvalRequest {
+                project_dir: proj_b.path(),
+                tasks: &order_2,
+                gradle_args: &[],
+                output_files: &absent_out,
+                order: &order_2,
+                snapshot: &snap_cfg,
+            },
+            |tasks, _clean| {
+                assert_eq!(tasks, [":s2"]);
+                saw_stale_during_s2 = proj_b.path().join("root_after_only.txt").exists();
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(stats_b.prefix_hits, 1);
+        assert!(
+            !saw_stale_during_s2,
+            "absent extra output created by prior suffix run must be removed on prefix restore"
+        );
+    }
+
+    #[test]
+    fn v_stat_04_syscall_audit_fails_on_empty_trace_and_nonzero_traced_command() {
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{"tasks": [{"taskPath": ":app", "inputFiles": ["src/App.java"], "outputFiles": ["build/App.class"]}]}"#,
+        )
+        .unwrap();
+
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+
+        // 1. Empty, whitespace, unparseable, empty JSON, and negative-return-only traces MUST fail!
+        let bad_traces = [
+            "",
+            "   \n\t\n",
+            "strace: process 123 attached\n+++ exited with 0 +++\n",
+            "[]",
+            "101 openat(AT_FDCWD, \"/tmp/none\", O_RDONLY) = -1 ENOENT (No such file or directory)\n",
+        ];
+        for raw in bad_traces {
+            let rep = audit_build_syscalls_from_trace(&cfg, raw, "strace").unwrap();
+            assert_eq!(rep.total_syscalls_parsed, 0, "trace: {raw}");
+            assert!(!rep.passed, "zero parsed syscalls must never pass: {rep:#?}");
+            assert!(
+                rep.inconclusive_reason.is_some(),
+                "expected inconclusive_reason for empty trace: {rep:#?}"
+            );
+        }
+
+        // 2. Nonzero exit code from traced command MUST fail audit even if captured trace had declared I/O!
+        let clean_trace = format!(
+            "101 openat(AT_FDCWD, \"{p}/src/App.java\", O_RDONLY) = 3\n\
+             101 openat(AT_FDCWD, \"{p}/build/App.class\", O_WRONLY|O_CREAT, 0644) = 4\n",
+            p = proj.path().display()
+        );
+        let ok_out = GradleInvocationOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        let ok_rep = finalize_live_syscall_audit(&cfg, &ok_out, &clean_trace, "strace").unwrap();
+        assert!(ok_rep.passed);
+        assert!(ok_rep.inconclusive_reason.is_none());
+
+        let fail_out = GradleInvocationOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "FAILURE: Build failed with an exception.".to_string(),
+        };
+        let fail_rep = finalize_live_syscall_audit(&cfg, &fail_out, &clean_trace, "strace").unwrap();
+        assert_eq!(fail_rep.total_syscalls_parsed, 2);
+        assert!(
+            !fail_rep.passed,
+            "nonzero traced command must fail audit: {fail_rep:#?}"
+        );
+        assert!(
+            fail_rep
+                .inconclusive_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("exit") && r.contains("1")),
+            "expected exit code reason in {fail_rep:#?}"
+        );
+    }
+
+    #[test]
+    fn v_stat_05_syscall_audit_resolves_annotated_dirfd_and_flags_unresolved_relative_fds() {
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":app",
+                    "inputFiles": ["src/main/java/App.java"],
+                    "outputFiles": ["build/classes/App.class", "build/out/final.bin"]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let p = proj.path().display().to_string();
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+
+        // 1. strace `-y` dirfd annotations resolve relative paths (including `..`), catching hidden I/O
+        //    across openat, openat2, fstatat, newfstatat, unlinkat, renameat, and renameat2.
+        let resolved_trace = format!(
+            "\
+10 openat(3<{p}/src/main/java>, \"App.java\", O_RDONLY) = 4
+10 openat(3<{p}/sub>, \"../src/secret.env\", O_RDONLY) = 5
+10 openat2(3<{p}/config>, \"token.json\", {{flags=O_RDONLY, resolve=0}}, 24) = 6
+10 fstatat(3<{p}/extra>, \"meta.yml\", {{st_mode=S_IFREG|0644}}, 0) = 0
+10 newfstatat(3<{p}/extra>, \"newer.yml\", {{st_mode=S_IFREG|0644}}, 0) = 0
+10 unlinkat(4<{p}/build/tmp>, \"gone.dat\", 0) = 0
+10 renameat(4<{p}/build/tmp>, \"part.bin\", 5<{p}/build/out>, \"final.bin\") = 0
+10 renameat2(5<{p}/build/out>, \"final.bin\", 4<{p}/build/untracked>, \"escaped.bin\", 0) = 0
+"
+        );
+        let rep = audit_build_syscalls_from_trace(&cfg, &resolved_trace, "strace").unwrap();
+        assert!(!rep.passed);
+        let read_paths: Vec<&str> = rep.undeclared_reads.iter().map(|f| f.path.as_str()).collect();
+        let write_paths: Vec<&str> = rep.undeclared_writes.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            read_paths,
+            vec!["src/secret.env", "config/token.json", "extra/meta.yml", "extra/newer.yml"]
+        );
+        assert_eq!(
+            write_paths,
+            vec!["build/tmp/gone.dat", "build/tmp/part.bin", "build/untracked/escaped.bin"]
+        );
+
+        // 2. Unresolved non-AT_FDCWD dirfd with a relative path MUST be flagged conservatively
+        //    even if the raw relative path happens to match a declared path string!
+        let unresolved_trace = format!(
+            "\
+20 openat(5, \"src/main/java/App.java\", O_RDONLY) = 6
+20 renameat2(AT_FDCWD, \"{p}/build/classes/App.class\", 7, \"build/out/final.bin\", 0) = 0
+20 openat(9, \"/usr/lib/libc.so.6\", O_RDONLY) = 10
+"
+        );
+        let rep_unresolved =
+            audit_build_syscalls_from_trace(&cfg, &unresolved_trace, "strace").unwrap();
+        assert!(!rep_unresolved.passed);
+        assert_eq!(rep_unresolved.undeclared_reads.len(), 1);
+        assert_eq!(
+            rep_unresolved.undeclared_reads[0].path,
+            "<dirfd:5>/src/main/java/App.java"
+        );
+        assert_eq!(rep_unresolved.undeclared_writes.len(), 1);
+        assert_eq!(
+            rep_unresolved.undeclared_writes[0].path,
+            "<dirfd:7>/build/out/final.bin"
+        );
+
+        // 3. JSON trace with dirPath / unresolved dirfd behaves consistently.
+        let json_trace = serde_json::json!([
+            { "op": "openat", "dirPath": format!("{p}/sub"), "path": "hidden.txt", "flags": "O_RDONLY" },
+            { "op": "fstatat", "dirfd": "8", "path": "src/main/java/App.java" }
+        ])
+        .to_string();
+        let rep_json = audit_build_syscalls_from_trace(&cfg, &json_trace, "json").unwrap();
+        assert!(!rep_json.passed);
+        let json_reads: Vec<&str> = rep_json
+            .undeclared_reads
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(json_reads, vec!["sub/hidden.txt", "<dirfd:8>/src/main/java/App.java"]);
     }
 }

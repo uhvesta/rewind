@@ -13,7 +13,7 @@ public class RewindCountDownLatch extends CountDownLatch {
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition cond = lock.newCondition();
     private long count;
-    private long[] releaseHb;
+    private final RewindScheduler.SessionHb releaseHb = new RewindScheduler.SessionHb();
 
     public RewindCountDownLatch(int count) {
         super(count);
@@ -22,13 +22,13 @@ public class RewindCountDownLatch extends CountDownLatch {
 
     @Override
     public void await() throws InterruptedException {
-        if (Thread.interrupted()) throw new InterruptedException();
+        if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         lock.lockInterruptibly();
         try {
             while (count > 0L) {
                 cond.await();
             }
-            RewindScheduler.mergeHbClock(releaseHb);
+            releaseHb.mergeIntoCurrent();
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
@@ -38,7 +38,7 @@ public class RewindCountDownLatch extends CountDownLatch {
 
     @Override
     public boolean await(long timeout, TimeUnit unit) throws InterruptedException {
-        if (Thread.interrupted()) throw new InterruptedException();
+        if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         long nanos = unit.toNanos(timeout);
         lock.lockInterruptibly();
         try {
@@ -48,7 +48,7 @@ public class RewindCountDownLatch extends CountDownLatch {
                 }
                 nanos = cond.awaitNanos(nanos);
             }
-            RewindScheduler.mergeHbClock(releaseHb);
+            releaseHb.mergeIntoCurrent();
             return true;
         } finally {
             if (lock.isHeldByCurrentThread()) {
@@ -62,7 +62,7 @@ public class RewindCountDownLatch extends CountDownLatch {
         lock.lock();
         try {
             if (count > 0L) {
-                releaseHb = RewindScheduler.mergeClockArrays(releaseHb, RewindScheduler.snapshotAndBumpHbClock());
+                releaseHb.recordJoin();
                 count--;
                 if (count == 0L) {
                     cond.signalAll();

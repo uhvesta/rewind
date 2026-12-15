@@ -1,11 +1,12 @@
+use crate::evidence::FailureFingerprint;
 use crate::runner::{
     create_warm_pool_with_options, execute_run_with_optional_warm_pool, RunMode, RunRequest,
     WorkerAdapter,
 };
 use crate::schedule::{Schedule, ScheduleStep};
 use crate::schema::{
-    classify_outcome, OutcomeClass, RunRecord, RunStatus, StrategyKind, DEFAULT_LOCALE,
-    DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    classify_outcome, FailureInfo, LocationInfo, OutcomeClass, RunRecord, RunStatus, StrategyKind,
+    DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use crate::store::RunStore;
 use crate::warm_worker::WarmWorkerPool;
@@ -237,8 +238,47 @@ pub(crate) fn exception_classes_match(a: &str, b: &str) -> bool {
     }
 }
 
-/// Verify that `cand`'s failure signature (kind + extracted exception class, when present)
-/// matches `orig`.
+fn normalized_location_key(loc: &LocationInfo) -> Option<(String, Option<u32>, Option<String>)> {
+    let file = loc.file.trim().to_string();
+    let function = loc
+        .function
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if file.is_empty() && loc.line.is_none() && function.is_none() {
+        return None;
+    }
+    Some((file, loc.line, function))
+}
+
+fn failure_locations_match(orig: &RunRecord, orig_f: &FailureInfo, cand: &RunRecord, cand_f: &FailureInfo) -> bool {
+    let orig_loc = orig_f.location.as_ref().and_then(normalized_location_key);
+    let cand_loc = cand_f.location.as_ref().and_then(normalized_location_key);
+    match (orig_loc, cand_loc) {
+        (Some(a), Some(b)) => {
+            if a != b {
+                return false;
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => return false,
+        (None, None) => {}
+    }
+
+    if orig_f.location.is_none() && cand_f.location.is_none() {
+        if let (Some(orig_fp), Some(cand_fp)) =
+            (FailureFingerprint::of(orig), FailureFingerprint::of(cand))
+        {
+            if orig_fp.site != cand_fp.site {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Verify that `cand`'s failure signature (kind, extracted exception class, and failure
+/// location / `FailureFingerprint` site when present) matches `orig`.
 pub(crate) fn failure_signature_matches(orig: &RunRecord, cand: &RunRecord) -> bool {
     let Some(orig_f) = orig.failure.as_ref() else {
         return true;
@@ -261,6 +301,9 @@ pub(crate) fn failure_signature_matches(orig: &RunRecord, cand: &RunRecord) -> b
         if !exception_classes_match(&orig_exc, &cand_exc) {
             return false;
         }
+    }
+    if !failure_locations_match(orig, orig_f, cand, cand_f) {
+        return false;
     }
     true
 }
@@ -2288,6 +2331,254 @@ done
         assert_eq!(report.status, "minimized");
         assert_eq!(report.original_switches, 3);
         // Must stop at 2 switches (matching AssertionError) and NOT accept 1-switch wall_timeout or 0-switch NPE!
+        assert_eq!(report.minimized_switches, 2);
+    }
+
+    #[test]
+    fn v_rust_01_failure_signature_matches_enforces_location_and_deadlock_site() {
+        use crate::schema::{DeadlockEdge, DeadlockInfo};
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let steps = vec![step(0, DecisionKind::Run), step(1, DecisionKind::Run)];
+        let (mut orig, _) = seed_initial_run(&store, "vrust01a", 1, RunStatus::Fail, &steps);
+        orig.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "AssertionError: expected 1 got 2".to_string(),
+            step: Some(2),
+            thread: Some("T0".to_string()),
+            location: Some(LocationInfo {
+                file: "tests/test_race.py".to_string(),
+                line: Some(42),
+                function: Some("test_counter".to_string()),
+            }),
+            deadlock: None,
+            divergence: None,
+        });
+
+        let with_loc = |file: &str, line: Option<u32>, function: Option<&str>| {
+            let mut c = orig.clone();
+            c.run_id = "cand".to_string();
+            c.failure.as_mut().unwrap().message =
+                "AssertionError: expected 1 got 99".to_string();
+            c.failure.as_mut().unwrap().location = Some(LocationInfo {
+                file: file.to_string(),
+                line,
+                function: function.map(str::to_string),
+            });
+            c
+        };
+
+        assert!(is_reproduced_failure(
+            &orig,
+            &with_loc("tests/test_race.py", Some(42), Some("test_counter"))
+        ));
+        assert!(!is_reproduced_failure(
+            &orig,
+            &with_loc("tests/test_race.py", Some(58), Some("test_counter"))
+        ));
+        assert!(!is_reproduced_failure(
+            &orig,
+            &with_loc("tests/test_race.py", Some(42), Some("test_other"))
+        ));
+        assert!(!is_reproduced_failure(
+            &orig,
+            &with_loc("tests/test_other.py", Some(42), Some("test_counter"))
+        ));
+        assert!(!is_reproduced_failure(
+            &orig,
+            &with_loc("tests/test_race.py", Some(42), None)
+        ));
+
+        let mut no_loc = orig.clone();
+        no_loc.failure.as_mut().unwrap().location = None;
+        assert!(!is_reproduced_failure(&orig, &no_loc));
+        assert!(!is_reproduced_failure(&no_loc, &orig));
+
+        // Empty function string normalizes identically to None.
+        let mut orig_no_fn = orig.clone();
+        orig_no_fn.failure.as_mut().unwrap().location.as_mut().unwrap().function = None;
+        assert!(is_reproduced_failure(
+            &orig_no_fn,
+            &with_loc("tests/test_race.py", Some(42), Some(""))
+        ));
+
+        // Different deadlock resource cycles must not match each other.
+        let (mut dl_orig, _) = seed_initial_run(&store, "vrust01dl", 2, RunStatus::Deadlock, &steps);
+        dl_orig.failure = Some(FailureInfo {
+            kind: "deadlock".to_string(),
+            message: "deadlock detected".to_string(),
+            step: Some(2),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: Some(DeadlockInfo {
+                cycle: vec![DeadlockEdge {
+                    thread: "T0".to_string(),
+                    holds: vec!["LockA@11".to_string()],
+                    waits_for: "LockB@22".to_string(),
+                }],
+            }),
+            divergence: None,
+        });
+        let mut dl_other = dl_orig.clone();
+        dl_other.failure.as_mut().unwrap().deadlock = Some(DeadlockInfo {
+            cycle: vec![DeadlockEdge {
+                thread: "T0".to_string(),
+                holds: vec!["LockC@33".to_string()],
+                waits_for: "LockD@44".to_string(),
+            }],
+        });
+        assert!(!is_reproduced_failure(&dl_orig, &dl_other));
+    }
+
+    #[test]
+    fn v_rust_01_minimize_run_rejects_same_exception_at_different_location() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        // 4 blocks (3 switches): T0, T1, T0, T1
+        let orig_steps = vec![
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+        ];
+        let (mut orig_rec, orig_dir) =
+            seed_initial_run(&store, "vrust01min", 9, RunStatus::Fail, &orig_steps);
+        orig_rec.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "AssertionError: expected count 2".to_string(),
+            step: Some(4),
+            thread: Some("T1".to_string()),
+            location: Some(LocationInfo {
+                file: "TestSuite.java".to_string(),
+                line: Some(42),
+                function: Some("testTarget".to_string()),
+            }),
+            deadlock: None,
+            divergence: None,
+        });
+        store.write_run_record(&orig_dir, &orig_rec).unwrap();
+
+        struct DifferentLocationWorker;
+        impl WorkerAdapter for DifferentLocationWorker {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let cfg_text = fs::read_to_string(config_path)?;
+                let wcfg: WorkerConfig = serde_json::from_str(&cfg_text)?;
+                let parent_prefix = if let (Some(parent_path), Some(from_step)) =
+                    (&wcfg.parent_schedule_path, wcfg.fork_from_step)
+                {
+                    let parent_sched = Schedule::read_from_file(Path::new(parent_path))?;
+                    let take_len = (from_step as usize).min(parent_sched.steps.len());
+                    parent_sched.steps[..take_len].to_vec()
+                } else {
+                    Vec::new()
+                };
+
+                let out_steps = if parent_prefix.is_empty() {
+                    vec![step(0, DecisionKind::Run)]
+                } else {
+                    parent_prefix
+                };
+                let sw = count_context_switches(&out_steps);
+                let (status, loc) = match sw {
+                    // 0 switches -> same AssertionError class, DIFFERENT line in same function (must be rejected!)
+                    0 => (
+                        RunStatus::Fail,
+                        Some(LocationInfo {
+                            file: "TestSuite.java".to_string(),
+                            line: Some(15),
+                            function: Some("testTarget".to_string()),
+                        }),
+                    ),
+                    // 1 switch -> same AssertionError class, DIFFERENT function/file (must be rejected!)
+                    1 => (
+                        RunStatus::Fail,
+                        Some(LocationInfo {
+                            file: "Helper.java".to_string(),
+                            line: Some(88),
+                            function: Some("helperCheck".to_string()),
+                        }),
+                    ),
+                    // 2 switches -> matching AssertionError at exact original location (must be accepted!)
+                    2 => (
+                        RunStatus::Fail,
+                        Some(LocationInfo {
+                            file: "TestSuite.java".to_string(),
+                            line: Some(42),
+                            function: Some("testTarget".to_string()),
+                        }),
+                    ),
+                    _ => (RunStatus::Pass, None),
+                };
+
+                let sched = Schedule::new(wcfg.seed, out_steps.clone());
+                sched.write_to_file(&run_dir.join("schedule.bin"))?;
+                let events = build_events_for_steps(&out_steps);
+                fs::write(run_dir.join("events.jsonl"), serialize_events(&events)?)?;
+                let result = WorkerResult {
+                    status,
+                    exit_code: if status.is_pass() { 0 } else { 1 },
+                    steps: out_steps.len() as u64,
+                    virtual_time_ns: 0,
+                    event_count: Some(events.len() as u64),
+                    event_hash: None,
+                    failure: if status.is_pass() {
+                        None
+                    } else {
+                        Some(FailureInfo {
+                            kind: "assertion".to_string(),
+                            message: "AssertionError: expected count 2 got 1".to_string(),
+                            step: Some(out_steps.len() as u64),
+                            thread: Some("T0".to_string()),
+                            location: loc,
+                            deadlock: None,
+                            divergence: None,
+                        })
+                    },
+                    first_concurrent_step: None,
+                    last_concurrent_step: None,
+                    had_unmanaged: false,
+                    had_external_io: false,
+                    replayable: Some(true),
+                    unmanaged_threads_observed: None,
+                    unmanaged_thread_names: None,
+                    target_reached: None,
+                    target_name: None,
+                    target_entry: None,
+                    assertion_entry: None,
+                    causal_boundary_reached: None,
+                    valid_completion: None,
+                    first_blocker: None,
+                    fault_telemetry: None,
+                    instrumentation_gaps: None,
+                };
+                fs::write(
+                    run_dir.join(".worker_result.json"),
+                    serde_json::to_string(&result)?,
+                )?;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), "true".to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let cfg = MinimizeConfig {
+            jobs: Some(1),
+            ..MinimizeConfig::default()
+        };
+        let report =
+            minimize_run(&store, &DifferentLocationWorker, &orig_rec, &orig_dir, &cfg).unwrap();
+        assert_eq!(report.status, "minimized");
+        assert_eq!(report.original_switches, 3);
         assert_eq!(report.minimized_switches, 2);
     }
 }

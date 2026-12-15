@@ -643,18 +643,53 @@ static void test_symlink_resolution_and_dedup_on_repoint(const char *tmp_dir) {
     CHECK(at_canon + at_raw == 1u);
 
     CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_STAT, trav_path, canon_hidden_data) == 1u);
-    const char *expected_lstat_res =
-        (strcmp(link_file, canon_link) == 0) ? NULL : canon_link;
     CHECK(trace_file_count_pair(
-        g_trace_file_path, REWIND_TRACE_OP_STAT, link_file, expected_lstat_res) == 1u);
+        g_trace_file_path, REWIND_TRACE_OP_STAT, link_file, canon_link) == 1u);
     CHECK(trace_file_count_pair(
         g_trace_file_path, REWIND_TRACE_OP_STAT, link_file, canon_declared) == 0u);
 
-    /* Repoint link_file once more before closing sink? Already verified trace records carry original targets. */
+    /* V-GBN-05: Ordinary file accessed via canonical path (requested == resolved)
+     * must still emit requested\0resolved so replacing it with a symlink later
+     * cannot hide its access-time identity. */
+    char ordinary_file[4608];
+    char ordinary_lstat_file[4608];
+    CHECK(snprintf(ordinary_file, sizeof(ordinary_file), "%s/ordinary.txt", canon_tmp) > 0);
+    CHECK(snprintf(ordinary_lstat_file, sizeof(ordinary_lstat_file), "%s/ordinary_lstat.txt", canon_tmp) > 0);
+    wfd = rewind_raw_open(ordinary_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(wfd >= 0);
+    CHECK(rewind_raw_close(wfd) == 0);
+    wfd = rewind_raw_open(ordinary_lstat_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(wfd >= 0);
+    CHECK(rewind_raw_close(wfd) == 0);
+
+    int ord_fd = TEST_OPEN(ordinary_file, O_RDONLY);
+    CHECK(ord_fd >= 0);
+    CHECK(rewind_raw_close(ord_fd) == 0);
+    CHECK(TEST_STAT(ordinary_file, &st) == 0);
+    CHECK(TEST_LSTAT(ordinary_lstat_file, &st) == 0);
+
+    CHECK(unlink(ordinary_file) == 0);
+    CHECK(symlink(declared_file, ordinary_file) == 0);
+
+    int ord_fd_after = TEST_OPEN(ordinary_file, O_RDONLY);
+    CHECK(ord_fd_after >= 0);
+    CHECK(rewind_raw_close(ord_fd_after) == 0);
+
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN, ordinary_file, ordinary_file) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN, ordinary_file, canon_declared) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, ordinary_file, ordinary_file) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, ordinary_lstat_file, ordinary_lstat_file) == 1u);
+
     int sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
     CHECK(TEST_CLOSE(sink_fd) == 0);
 
     CHECK(unlink(g_trace_file_path) == 0);
+    CHECK(unlink(ordinary_lstat_file) == 0);
+    CHECK(unlink(ordinary_file) == 0);
     CHECK(unlink(dir_link) == 0);
     CHECK(unlink(link_file) == 0);
     CHECK(unlink(hidden_trav_target) == 0);

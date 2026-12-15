@@ -432,10 +432,36 @@ pub(crate) fn resolve_jvm_argfile_token_against_base(arg: &str, base_dir: &Path)
     }
 }
 
+fn resolve_jvm_path_list_against_base(raw_list: &str, base_dir: &Path) -> Option<String> {
+    let entries: Vec<PathBuf> = env::split_paths(raw_list)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    if entries.is_empty() || entries.iter().all(|p| !p.is_relative()) {
+        return None;
+    }
+    let resolved: Vec<PathBuf> = entries
+        .into_iter()
+        .map(|p| {
+            if p.is_relative() {
+                lexical_absolutize_against(base_dir, &p)
+            } else {
+                p
+            }
+        })
+        .collect();
+    env::join_paths(&resolved)
+        .ok()
+        .map(|joined| joined.to_string_lossy().into_owned())
+}
+
+fn is_two_token_module_path_flag(arg: &str) -> bool {
+    matches!(arg, "--module-path" | "-p" | "--upgrade-module-path")
+}
+
 /// Resolve relative `@argfile`, `-javaagent:<jar>[=opts]`, `-agentpath:<lib>[=opts]`,
-/// `-Xbootclasspath[/a|/p]:<paths>`, and `-Drewind.classSummaryFile=<path>` JVM argument tokens
-/// against `base_dir` so downstream hashing and worker launch inspect the exact same files
-/// regardless of CLI working directory.
+/// `-Xbootclasspath[/a|/p]:<paths>`, `--module-path=<paths>`, `--upgrade-module-path=<paths>`,
+/// and `-Drewind.classSummaryFile=<path>` JVM argument tokens against `base_dir` so downstream
+/// hashing and worker launch inspect the exact same files regardless of CLI working directory.
 pub(crate) fn resolve_jvm_input_token_against_base(arg: &str, base_dir: &Path) -> String {
     if arg.starts_with('@') {
         return resolve_jvm_argfile_token_against_base(arg, base_dir);
@@ -459,26 +485,16 @@ pub(crate) fn resolve_jvm_input_token_against_base(arg: &str, base_dir: &Path) -
             return arg.to_string();
         }
     }
-    for prefix in ["-Xbootclasspath/a:", "-Xbootclasspath/p:", "-Xbootclasspath:"] {
+    for prefix in [
+        "-Xbootclasspath/a:",
+        "-Xbootclasspath/p:",
+        "-Xbootclasspath:",
+        "--module-path=",
+        "--upgrade-module-path=",
+    ] {
         if let Some(rest) = arg.strip_prefix(prefix) {
-            let entries: Vec<PathBuf> = env::split_paths(rest)
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect();
-            if entries.is_empty() || entries.iter().all(|p| !p.is_relative()) {
-                return arg.to_string();
-            }
-            let resolved: Vec<PathBuf> = entries
-                .into_iter()
-                .map(|p| {
-                    if p.is_relative() {
-                        lexical_absolutize_against(base_dir, &p)
-                    } else {
-                        p
-                    }
-                })
-                .collect();
-            if let Ok(joined) = env::join_paths(&resolved) {
-                return format!("{prefix}{}", joined.to_string_lossy());
+            if let Some(joined) = resolve_jvm_path_list_against_base(rest, base_dir) {
+                return format!("{prefix}{joined}");
             }
             return arg.to_string();
         }
@@ -496,6 +512,29 @@ pub(crate) fn resolve_jvm_input_token_against_base(arg: &str, base_dir: &Path) -
         }
     }
     arg.to_string()
+}
+
+/// Resolve a sequence of JVM argument tokens against `base_dir`, including two-token
+/// module-path flags (`--module-path <val>`, `-p <val>`, `--upgrade-module-path <val>`).
+pub(crate) fn resolve_jvm_input_tokens_against_base(
+    args: &[String],
+    base_dir: &Path,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if is_two_token_module_path_flag(arg) && idx + 1 < args.len() {
+            out.push(arg.clone());
+            let val = &args[idx + 1];
+            out.push(resolve_jvm_path_list_against_base(val, base_dir).unwrap_or_else(|| val.clone()));
+            idx += 2;
+            continue;
+        }
+        out.push(resolve_jvm_input_token_against_base(arg, base_dir));
+        idx += 1;
+    }
+    out
 }
 
 fn finalize_classpath_entries(entries: Vec<PathBuf>, agent_jar: &Path) -> (Vec<PathBuf>, String) {
@@ -1015,6 +1054,16 @@ pub(crate) fn resolve_launch(
                 continue;
             }
         }
+        if is_two_token_module_path_flag(arg) && idx + 1 < meta.jvm_args.len() {
+            let val = &meta.jvm_args[idx + 1];
+            sanitized_jvm_args.push(arg.clone());
+            sanitized_jvm_args.push(
+                resolve_jvm_path_list_against_base(val, &effective_work_dir)
+                    .unwrap_or_else(|| val.clone()),
+            );
+            idx += 2;
+            continue;
+        }
         sanitized_jvm_args.push(resolve_jvm_input_token_against_base(
             arg,
             &effective_work_dir,
@@ -1039,14 +1088,20 @@ pub(crate) fn resolve_launch(
     while arg_idx < args.len() {
         let arg = &args[arg_idx];
         if is_two_token_jvm_flag(arg) && arg_idx + 1 < args.len() {
-            let val = &args[arg_idx + 1];
+            let raw_val = &args[arg_idx + 1];
+            let val = if is_two_token_module_path_flag(arg) {
+                resolve_jvm_path_list_against_base(raw_val, &effective_work_dir)
+                    .unwrap_or_else(|| raw_val.clone())
+            } else {
+                raw_val.clone()
+            };
             if !meta
                 .jvm_args
                 .windows(2)
-                .any(|w| w[0] == *arg && w[1] == *val)
+                .any(|w| w[0] == *arg && w[1] == val)
             {
                 meta.jvm_args.push(arg.clone());
-                meta.jvm_args.push(val.clone());
+                meta.jvm_args.push(val);
             }
             arg_idx += 2;
             continue;
@@ -1317,7 +1372,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, MutexGuard};
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) struct EnvVarGuard {
@@ -2646,6 +2701,47 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
         assert_eq!(
             resolve_jvm_input_token_against_base("-agentpath:=opt", &sub),
             "-agentpath:=opt"
+        );
+    }
+
+    #[test]
+    fn v_rust_03_resolve_jvm_input_tokens_resolves_module_path_forms() {
+        let dir = TestTempDir::new("v-rust-03-token");
+        let sub = dir.path().join("subproject");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let joined_rel = env::join_paths(["mods/a.jar", "mods/exploded"])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let expected_joined = env::join_paths([sub.join("mods/a.jar"), sub.join("mods/exploded")])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let tokens = vec![
+            format!("--module-path={joined_rel}"),
+            "--module-path".to_string(),
+            "mods/two.jar".to_string(),
+            "-p".to_string(),
+            joined_rel.clone(),
+            "--upgrade-module-path=up/u1.jar".to_string(),
+            "--upgrade-module-path".to_string(),
+            "up/u2.jar".to_string(),
+        ];
+        let resolved = resolve_jvm_input_tokens_against_base(&tokens, &sub);
+        assert_eq!(
+            resolved,
+            vec![
+                format!("--module-path={expected_joined}"),
+                "--module-path".to_string(),
+                sub.join("mods/two.jar").to_string_lossy().into_owned(),
+                "-p".to_string(),
+                expected_joined,
+                format!("--upgrade-module-path={}", sub.join("up/u1.jar").display()),
+                "--upgrade-module-path".to_string(),
+                sub.join("up/u2.jar").to_string_lossy().into_owned(),
+            ]
         );
     }
 }

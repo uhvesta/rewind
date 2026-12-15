@@ -166,7 +166,7 @@ public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> {
     @Override
     public void transfer(E e) throws InterruptedException {
         Objects.requireNonNull(e);
-        if (Thread.interrupted()) throw new InterruptedException();
+        if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         lock.lockInterruptibly();
         Entry<E> entry = null;
         try {
@@ -207,7 +207,7 @@ public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> {
     public boolean tryTransfer(E e, long timeout, TimeUnit unit) throws InterruptedException {
         Objects.requireNonNull(e);
         Objects.requireNonNull(unit);
-        if (Thread.interrupted()) throw new InterruptedException();
+        if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         long nanos = unit.toNanos(timeout);
         lock.lockInterruptibly();
         Entry<E> entry = null;
@@ -277,7 +277,7 @@ public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> {
 
     @Override
     public E take() throws InterruptedException {
-        if (Thread.interrupted()) throw new InterruptedException();
+        if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         lock.lockInterruptibly();
         ConsumerWaiter<E> w = null;
         try {
@@ -331,7 +331,7 @@ public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> {
     @Override
     public E poll(long timeout, TimeUnit unit) throws InterruptedException {
         Objects.requireNonNull(unit);
-        if (Thread.interrupted()) throw new InterruptedException();
+        if (RewindHooks.threadInterrupted()) throw new InterruptedException();
         long nanos = unit.toNanos(timeout);
         lock.lockInterruptibly();
         ConsumerWaiter<E> w = null;

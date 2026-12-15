@@ -346,4 +346,100 @@ class RewindStaleOutputCleanerGuardTest {
         assertTrue(auditCodegenFail.output.contains("symbolic link"), auditCodegenFail.output)
         assertFalse(Files.exists(File(externalShared, "rewind-codegen-audit").toPath(), LinkOption.NOFOLLOW_LINKS))
     }
+
+    @Test
+    fun `V-GBN-02 strict cleanStaleOutputs fails when protected or symlink-skipped producer outputs survive`(
+        @TempDir tempDir: File
+    ) {
+        // 1. Producer output traverses an intermediate symlink inside build/ -> survives cleanup -> strict fails!
+        val externalTarget = File(tempDir, "external-symlink-target").apply { mkdirs() }
+        val survivingViaSymlink = File(externalTarget, "producer.txt").apply { writeText("stale-via-symlink\n") }
+
+        val symProj = File(tempDir, "sym-strict-proj").apply { mkdirs() }
+        File(symProj, "settings.gradle.kts").writeText("rootProject.name = \"vgbn02-sym-strict\"\n")
+        File(symProj, "build.gradle.kts").writeText(
+            """
+            plugins { id("dev.rewind.jvm") }
+
+            val symOut = layout.buildDirectory.file("sym-dir/producer.txt")
+            tasks.register("producer") {
+                outputs.file(symOut)
+                doLast { println("RAN_PRODUCER") }
+            }
+            tasks.register("consumer") {
+                doLast { println("RAN_CONSUMER") }
+            }
+            """.trimIndent() + "\n"
+        )
+        val symDirLink = File(symProj, "build/sym-dir").apply { parentFile.mkdirs() }.toPath()
+        Files.createSymbolicLink(symDirLink, externalTarget.toPath())
+
+        // Non-strict keeps existing behavior (survives safely without breaking non-strict builds)
+        val nonStrictSym = runner(
+            symProj,
+            "consumer", "producer",
+            "--rerun-tasks",
+            "-Prewind.taskOrder=:consumer,:producer",
+            "-Prewind.cleanStaleOutputs=true"
+        ).build()
+        assertTrue(nonStrictSym.output.contains("RAN_CONSUMER"), nonStrictSym.output)
+        assertTrue(survivingViaSymlink.isFile)
+
+        // Strict mode MUST fail before any task action executes when protected symlink output survives
+        val strictSymFail = runner(
+            symProj,
+            "consumer", "producer",
+            "--rerun-tasks",
+            "-Prewind.taskOrder=:consumer,:producer",
+            "-Prewind.cleanStaleOutputs=true",
+            "-Prewind.strictCleanStaleOutputs=true"
+        ).buildAndFail()
+        assertFalse(strictSymFail.output.contains("RAN_CONSUMER"), strictSymFail.output)
+        assertFalse(strictSymFail.output.contains("RAN_PRODUCER"), strictSymFail.output)
+        assertTrue(
+            strictSymFail.output.contains("Strict cleanStaleOutputs was incomplete"),
+            strictSymFail.output
+        )
+        assertTrue(
+            strictSymFail.output.contains("protected_surviving_1_output(s)"),
+            strictSymFail.output
+        )
+        assertTrue(survivingViaSymlink.isFile, "External symlink target must never be deleted")
+
+        val orderHeaders = File(symProj, "build/reports/rewind/task-order.txt").readLines()
+        assertTrue(orderHeaders.contains("# rewind cleanedStaleOutputs=incomplete"), orderHeaders.joinToString("\n"))
+        assertTrue(orderHeaders.contains("# rewind taskOrderEnforced=false"), orderHeaders.joinToString("\n"))
+
+        // 2. Producer output outside build/ (protected) surviving on disk also fails strict mode
+        val outsideProj = File(tempDir, "outside-strict-proj").apply { mkdirs() }
+        File(outsideProj, "settings.gradle.kts").writeText("rootProject.name = \"vgbn02-outside-strict\"\n")
+        File(outsideProj, "build.gradle.kts").writeText(
+            """
+            plugins { id("dev.rewind.jvm") }
+
+            tasks.register("producer") {
+                outputs.file(layout.projectDirectory.file("generated-outside/stale.txt"))
+                doLast { println("RAN_OUTSIDE_PRODUCER") }
+            }
+            """.trimIndent() + "\n"
+        )
+        val outsideStale = File(outsideProj, "generated-outside/stale.txt").apply {
+            parentFile.mkdirs()
+            writeText("stale-outside\n")
+        }
+        val strictOutsideFail = runner(
+            outsideProj,
+            "producer",
+            "--rerun-tasks",
+            "-Prewind.taskOrderSeed=3",
+            "-Prewind.cleanStaleOutputs=true",
+            "-Prewind.strictCleanStaleOutputs=true"
+        ).buildAndFail()
+        assertFalse(strictOutsideFail.output.contains("RAN_OUTSIDE_PRODUCER"), strictOutsideFail.output)
+        assertTrue(
+            strictOutsideFail.output.contains("Strict cleanStaleOutputs was incomplete"),
+            strictOutsideFail.output
+        )
+        assertTrue(outsideStale.isFile, "Protected file outside build/ must never be deleted")
+    }
 }

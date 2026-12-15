@@ -22,8 +22,8 @@ public class RewindPhaser extends Phaser {
     // A2:JMM-11 (root only): arrivals of the current phase accumulate into arriveHb; the advancing
     // thread acquires them before onAdvance and publishes advanceHb (cumulative across phases), which a
     // thread returning from an await after the phase changed acquires. getters/timeouts: no edge.
-    private long[] arriveHb;
-    private long[] advanceHb;
+    private final RewindScheduler.SessionHb arriveHb = new RewindScheduler.SessionHb();
+    private final RewindScheduler.SessionHb advanceHb = new RewindScheduler.SessionHb();
     private int parties = 0;
     private int unarrived = 0;
     private boolean terminated = false;
@@ -137,7 +137,7 @@ public class RewindPhaser extends Phaser {
             while (true) {
                 reconcileLocked();
                 if (root.terminated || root.phase != p) {
-                    RewindScheduler.mergeHbClock(root.advanceHb);
+                    root.advanceHb.mergeIntoCurrent();
                     return false;
                 }
                 if (timed && nanos[0] <= 0L) {
@@ -216,17 +216,16 @@ public class RewindPhaser extends Phaser {
             throw new IllegalStateException("Attempted arrival of unregistered party for " + this);
         }
         int arrivalPhase = root.phase;
-        root.arriveHb = RewindScheduler.mergeClockArrays(root.arriveHb, RewindScheduler.snapshotAndBumpHbClock());
+        root.arriveHb.recordJoin();
         unarrived--;
         if (deregister) {
             parties--;
         }
         if (unarrived == 0) {
             if (parent == null) {
-                RewindScheduler.mergeHbClock(arriveHb);
-                arriveHb = null;
+                arriveHb.consumeIntoCurrent();
                 boolean shouldTerminate = onAdvance(arrivalPhase, parties);
-                advanceHb = RewindScheduler.mergeClockArrays(advanceHb, RewindScheduler.snapshotAndBumpHbClock());
+                advanceHb.recordJoin();
                 if (shouldTerminate) {
                     root.terminated = true;
                 } else {
@@ -341,7 +340,7 @@ public class RewindPhaser extends Phaser {
 
     @Override
     public int awaitAdvanceInterruptibly(int phase) throws InterruptedException {
-        if (Thread.interrupted()) {
+        if (RewindHooks.threadInterrupted()) {
             throw new InterruptedException();
         }
         if (phase < 0) {
@@ -362,7 +361,7 @@ public class RewindPhaser extends Phaser {
     public int awaitAdvanceInterruptibly(int phase, long timeout, TimeUnit unit)
             throws InterruptedException, TimeoutException {
         long nanos = unit.toNanos(timeout);
-        if (Thread.interrupted()) {
+        if (RewindHooks.threadInterrupted()) {
             throw new InterruptedException();
         }
         if (phase < 0) {

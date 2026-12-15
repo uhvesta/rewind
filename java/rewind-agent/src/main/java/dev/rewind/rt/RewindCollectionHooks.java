@@ -309,9 +309,11 @@ public final class RewindCollectionHooks {
 
     private static final class PubTable {
         final Map<Object, long[]> clocks;
+        long sessionEpoch;
 
-        PubTable(boolean identity) {
+        PubTable(boolean identity, long sessionEpoch) {
             this.clocks = identity ? new IdentityHashMap<>() : new HashMap<>();
+            this.sessionEpoch = sessionEpoch;
         }
     }
 
@@ -370,10 +372,15 @@ public final class RewindCollectionHooks {
     }
 
     private static PubTable pubTableLocked(Object col, boolean create) {
+        long cur = RewindScheduler.currentSessionEpoch();
         PubTable table = PUB_TABLES.get(new WeakIdentityKey(col, null));
+        if (table != null && cur != 0L && table.sessionEpoch != cur) {
+            table.clocks.clear();
+            table.sessionEpoch = cur;
+        }
         if (table == null && create) {
             expungePubLocked();
-            table = new PubTable(PUB_KIND.get(col.getClass()) != PUB_MAP);
+            table = new PubTable(PUB_KIND.get(col.getClass()) != PUB_MAP, cur);
             PUB_TABLES.put(new WeakIdentityKey(col, PUB_QUEUE), table);
         }
         return table;

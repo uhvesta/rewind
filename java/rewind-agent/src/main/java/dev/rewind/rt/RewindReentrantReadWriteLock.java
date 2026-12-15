@@ -16,17 +16,17 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  */
 public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
     private final String resourceBaseId = "rwlock@" + Integer.toHexString(System.identityHashCode(this));
-    private long[] writeReleaseHb;
-    private long[] readReleaseHb;
+    private final RewindScheduler.SessionHb writeReleaseHb = new RewindScheduler.SessionHb();
+    private final RewindScheduler.SessionHb readReleaseHb = new RewindScheduler.SessionHb();
 
     private void acquiredWrite() {
-        RewindScheduler.mergeHbClock(writeReleaseHb);
-        RewindScheduler.mergeHbClock(readReleaseHb);
+        writeReleaseHb.mergeIntoCurrent();
+        readReleaseHb.mergeIntoCurrent();
         RewindScheduler.recordHeldResourceAcquired(resourceBaseId + ":W");
     }
 
     private void releasedWrite() {
-        writeReleaseHb = RewindScheduler.snapshotAndBumpHbClock();
+        writeReleaseHb.replace();
         RewindScheduler.recordHeldResourceReleased(resourceBaseId + ":W");
     }
 
@@ -88,7 +88,7 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
     private void grantReadLocked(Thread me) {
         int count = readHolds.getOrDefault(me, 0);
         if (count == 0) {
-            RewindScheduler.mergeHbClock(writeReleaseHb);
+            writeReleaseHb.mergeIntoCurrent();
             RewindScheduler.recordHeldResourceAcquired(readResource());
         }
         readHolds.put(me, count + 1);
@@ -366,8 +366,7 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
                 }
                 if (myReads == 1) {
                     readHolds.remove(me);
-                    readReleaseHb = RewindScheduler.mergeClockArrays(
-                            readReleaseHb, RewindScheduler.snapshotAndBumpHbClock());
+                    readReleaseHb.recordJoin();
                     RewindScheduler.recordHeldResourceReleased(readResource());
                 } else {
                     readHolds.put(me, myReads - 1);
@@ -536,19 +535,28 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             this.inner = lock.newCondition();
         }
 
-        private int releaseWriteLockForAwaitLocked(Thread me) {
+        private long releaseWriteLockForAwaitLocked(Thread me) {
             if (writeOwner != me) {
                 throw new IllegalMonitorStateException();
             }
-            int savedHolds = writeHolds;
+            int savedWriteHolds = writeHolds;
+            int savedReadHolds = readHolds.getOrDefault(me, 0);
             releasedWrite();
             writeHolds = 0;
             writeOwner = null;
+            if (savedReadHolds > 0) {
+                readHolds.remove(me);
+                totalReadHolds -= savedReadHolds;
+                readReleaseHb.recordJoin();
+                RewindScheduler.recordHeldResourceReleased(readResource());
+            }
             signalAfterWriteReleaseLocked();
-            return savedHolds;
+            return (((long) savedWriteHolds) << 32) | (savedReadHolds & 0xFFFFFFFFL);
         }
 
-        private void reacquireWriteLockAfterAwaitLocked(Thread me, int savedHolds) {
+        private void reacquireWriteLockAfterAwaitLocked(Thread me, long savedHolds) {
+            int savedWriteHolds = (int) (savedHolds >>> 32);
+            int savedReadHolds = (int) savedHolds;
             waitingWriters++;
             queuedWriters.add(me);
             try {
@@ -560,8 +568,13 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
                 waitingWriters--;
             }
             writeOwner = me;
-            writeHolds = savedHolds;
+            writeHolds = savedWriteHolds;
             acquiredWrite();
+            if (savedReadHolds > 0) {
+                readHolds.put(me, savedReadHolds);
+                totalReadHolds += savedReadHolds;
+                RewindScheduler.recordHeldResourceAcquired(readResource());
+            }
         }
 
         @Override
@@ -569,8 +582,8 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             Thread me = Thread.currentThread();
             lock.lock();
             try {
-                int savedHolds = releaseWriteLockForAwaitLocked(me);
-                if (Thread.interrupted()) {
+                long savedHolds = releaseWriteLockForAwaitLocked(me);
+                if (RewindHooks.threadInterrupted()) {
                     reacquireWriteLockAfterAwaitLocked(me, savedHolds);
                     throw new InterruptedException();
                 }
@@ -597,7 +610,7 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             Thread me = Thread.currentThread();
             lock.lock();
             try {
-                int savedHolds = releaseWriteLockForAwaitLocked(me);
+                long savedHolds = releaseWriteLockForAwaitLocked(me);
                 waiters.add(me);
                 try {
                     inner.awaitUninterruptibly();
@@ -615,8 +628,8 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             Thread me = Thread.currentThread();
             lock.lock();
             try {
-                int savedHolds = releaseWriteLockForAwaitLocked(me);
-                if (Thread.interrupted()) {
+                long savedHolds = releaseWriteLockForAwaitLocked(me);
+                if (RewindHooks.threadInterrupted()) {
                     reacquireWriteLockAfterAwaitLocked(me, savedHolds);
                     throw new InterruptedException();
                 }
@@ -645,8 +658,8 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             Thread me = Thread.currentThread();
             lock.lock();
             try {
-                int savedHolds = releaseWriteLockForAwaitLocked(me);
-                if (Thread.interrupted()) {
+                long savedHolds = releaseWriteLockForAwaitLocked(me);
+                if (RewindHooks.threadInterrupted()) {
                     reacquireWriteLockAfterAwaitLocked(me, savedHolds);
                     throw new InterruptedException();
                 }
@@ -675,8 +688,8 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             Thread me = Thread.currentThread();
             lock.lock();
             try {
-                int savedHolds = releaseWriteLockForAwaitLocked(me);
-                if (Thread.interrupted()) {
+                long savedHolds = releaseWriteLockForAwaitLocked(me);
+                if (RewindHooks.threadInterrupted()) {
                     reacquireWriteLockAfterAwaitLocked(me, savedHolds);
                     throw new InterruptedException();
                 }

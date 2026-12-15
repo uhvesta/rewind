@@ -1103,7 +1103,11 @@ fi
             message: "switch 1->2 race".to_string(),
             step: Some(6),
             thread: Some("T2".to_string()),
-            location: None,
+            location: Some(rewind_core::schema::LocationInfo {
+                file: "race.py".to_string(),
+                line: Some(4),
+                function: Some("test_bug".to_string()),
+            }),
             deadlock: None,
             divergence: None,
         }),

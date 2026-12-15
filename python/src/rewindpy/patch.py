@@ -5345,7 +5345,10 @@ def _cooperative_select_poll(
         if is_ready(ready):
             return ready
         if timeout is not None and timeout > 0 and math.isfinite(timeout):
-            sched.advance_virtual_time_ns(max(1, math.ceil(timeout * 1_000_000_000)))
+            sched.advance_virtual_time_ns(
+                max(1, math.ceil(timeout * 1_000_000_000)),
+                absorb_read_offset=False,
+            )
             return empty_result
         if sched.has_uncaught_thread_error():
             sched.abort_if_uncaught_thread_error()
@@ -6104,6 +6107,8 @@ def _run_asyncio_handle(loop: Any, handle: Any) -> None:
         if args:
             assert sched is not None
             sched.on_asyncio_task_wakeup_from_future(cb_self, args[0])
+    if not bypass and sched is not None:
+        sched.record_asyncio_callback(loop, handle)
     try:
         if loop._debug:
             try:
@@ -6789,11 +6794,16 @@ _REBIND_SKIP_TOP_PACKAGES = frozenset(
         "ssl",
         "sqlite3",
         "multiprocessing",
+        "freezegun",
+        "pytest_freezer",
     }
 )
 
 
 def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
+    use_plain_dt = _should_use_plain_datetime()
+    dt_cls = _RewindDatetimePlain if use_plain_dt else _RewindDatetime
+    date_cls = _RewindDatePlain if use_plain_dt else _RewindDate
     pairs: list[tuple[Any, Any]] = [
         (_orig.orig_sleep, _rewind_sleep),
         (_orig.orig_monotonic, _rewind_monotonic),
@@ -6846,6 +6856,8 @@ def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
         (_orig.orig_builtins_open, _patched_builtins_open),
         (_orig.orig_io_open, _patched_io_open),
         (_orig.orig_os_open, _patched_os_open),
+        (_orig.orig_datetime, dt_cls),
+        (_orig.orig_date, date_cls),
     ]
     if _orig.orig_asyncio_timeout is not None:
         pairs.append((_orig.orig_asyncio_timeout, _patched_asyncio_timeout))
@@ -6873,6 +6885,15 @@ def _rebind_imported_stdlib_refs() -> None:
     if rebind_by_id is None:
         rebind_by_id = _build_stdlib_rebind_map()
         _STDLIB_REBIND_BY_ID = rebind_by_id
+    rebind_by_id = dict(rebind_by_id)
+    if _PATCHED_DATETIME:
+        rebind_by_id[id(_orig.orig_datetime)] = (_orig.orig_datetime, datetime.datetime)
+    else:
+        rebind_by_id.pop(id(_orig.orig_datetime), None)
+    if _PATCHED_DATE:
+        rebind_by_id[id(_orig.orig_date)] = (_orig.orig_date, datetime.date)
+    else:
+        rebind_by_id.pop(id(_orig.orig_date), None)
     stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
     for mod_name, mod in list(sys.modules.items()):
         if mod is None:
@@ -7231,6 +7252,10 @@ def _patched_BaseEventLoop_call_at(self: Any, when: float, callback: Any, *args:
             delay_est = round((when - now) * 1_000_000_000) / 1_000_000_000.0
             if delay_est > 0:
                 when = _ceil_when_after(now, delay_est, when)
+        timer = _orig.orig_BaseEventLoop_call_at(self, when, callback, *args, context=context)
+        loc = "" if sched._in_turbo_prefix else _external_caller_loc(sched)
+        sched.record_asyncio_call_at(self, timer, when, now, callback, args, loc=loc)
+        return timer
     return _orig.orig_BaseEventLoop_call_at(self, when, callback, *args, context=context)
 
 
@@ -7336,6 +7361,9 @@ def _patched_BaseEventLoop_call_later(
     timer = _orig.orig_BaseEventLoop_call_at(self, when, callback, *args, context=context)
     if is_zero_delay:
         _mark_zero_delay_timer(timer)
+    if when is not None:
+        when_ns = sched._safe_seconds_to_ns(when) if hasattr(sched, "_safe_seconds_to_ns") else 0
+        sched.tag_asyncio_timer(self, timer, when_ns, callback, args)
     return timer
 
 
@@ -7604,6 +7632,7 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
                         fired_handles.sort(key=lambda h: h._when)
                 elif sched.seed > 0:
                     fired_handles = _permute_timer_ties(sched, fired_handles)
+            sched.record_asyncio_timers_fired(self, fired_handles)
             self._ready.extend(fired_handles)
 
     if order_chaos:

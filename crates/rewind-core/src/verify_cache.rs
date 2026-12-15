@@ -1511,7 +1511,7 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
             ) => {
                 let mut report = diff_artifacts(&path_a, &path_b, max_entries)?;
                 let identical =
-                    report.bytes_identical || report.kind == ArtifactDiffKind::Identical;
+                    report.bytes_identical && report.kind == ArtifactDiffKind::Identical;
                 if !identical {
                     all_identical = false;
                 }
@@ -1544,7 +1544,7 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
             (WorkspaceOutput::Directory(path_a), WorkspaceOutput::Directory(path_b)) => {
                 let mut report = diff_artifacts(&path_a, &path_b, max_entries)?;
                 let mut identical =
-                    report.bytes_identical || report.kind == ArtifactDiffKind::Identical;
+                    report.bytes_identical && report.kind == ArtifactDiffKind::Identical;
                 for cat in &report.categories {
                     category_set.insert(*cat);
                 }
@@ -1669,7 +1669,7 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
                     if let Some(rf_b) = contained_b.get(rel_sub) {
                         let target_report = diff_artifacts(rf_a, rf_b, max_entries)?;
                         let target_identical = target_report.bytes_identical
-                            || target_report.kind == ArtifactDiffKind::Identical;
+                            && target_report.kind == ArtifactDiffKind::Identical;
                         if !target_identical {
                             identical = false;
                             report.bytes_identical = false;
@@ -1792,7 +1792,7 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
             ) => {
                 let mut report = diff_artifacts(&rf_a, &rf_b, max_entries)?;
                 let target_identical =
-                    report.bytes_identical || report.kind == ArtifactDiffKind::Identical;
+                    report.bytes_identical && report.kind == ArtifactDiffKind::Identical;
                 let logical_identical = lt_a == lt_b;
                 let identical = logical_identical && target_identical;
                 if !identical {
@@ -1901,7 +1901,7 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
                 all_identical = false;
                 let mut report = diff_artifacts(&rf_a, &rf_b, max_entries)?;
                 let target_identical =
-                    report.bytes_identical || report.kind == ArtifactDiffKind::Identical;
+                    report.bytes_identical && report.kind == ArtifactDiffKind::Identical;
                 for cat in &report.categories {
                     category_set.insert(*cat);
                 }
@@ -1960,7 +1960,7 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
                 all_identical = false;
                 let mut report = diff_artifacts(&rf_a, &rf_b, max_entries)?;
                 let target_identical =
-                    report.bytes_identical || report.kind == ArtifactDiffKind::Identical;
+                    report.bytes_identical && report.kind == ArtifactDiffKind::Identical;
                 for cat in &report.categories {
                     category_set.insert(*cat);
                 }
@@ -4808,5 +4808,77 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
             report_target_diff.verdict,
             CacheRelocationVerdict::NotReproducible
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v_stat_07_verify_cache_rejects_non_executable_restored_artifact_against_executable_clean_ref() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+
+        let run_exec_check = |explicit: Vec<String>, rel_script: &str| {
+            let cfg = VerifyCacheConfig {
+                project_dir: proj.path().to_path_buf(),
+                tasks: vec!["distScripts".to_string()],
+                output_paths: explicit,
+                gradle_args: Vec::new(),
+                max_diff_entries: 32,
+            };
+            let run_idx = std::sync::atomic::AtomicUsize::new(0);
+            verify_build_cache_with_runner(&cfg, |inv| {
+                let idx = run_idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let out_path = inv.work_dir.join(rel_script);
+                fs::create_dir_all(out_path.parent().unwrap())?;
+                fs::write(&out_path, b"#!/bin/sh\necho ok\n")?;
+                // dirA (0) and clean dirB (2) produce 0755; cached restore in dirB (1) loses +x -> 0644.
+                let mode = if idx == 1 { 0o644 } else { 0o755 };
+                fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))?;
+
+                if inv.args.contains(&"--build-cache".to_string()) {
+                    let cache_dir = extract_init_cache_dir(&inv.args);
+                    let marker = cache_dir.join("dist-entry.bin");
+                    if inv.args.contains(&"--rerun-tasks".to_string()) {
+                        fs::write(&marker, b"cached")?;
+                        return Ok(GradleInvocationOutput {
+                            exit_code: 0,
+                            stdout: "> Task :distScripts\nBUILD SUCCESSFUL\n".to_string(),
+                            stderr: String::new(),
+                        });
+                    }
+                    let _ = fs::read(&marker)?;
+                    return Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :distScripts FROM-CACHE\nBUILD SUCCESSFUL\n".to_string(),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :distScripts\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            })
+            .unwrap()
+        };
+
+        // 1. Regular file output (auto-discovered under build/).
+        let file_report = run_exec_check(Vec::new(), "build/scripts/tool.sh");
+        assert!(
+            !file_report.relocatable,
+            "0644 restored regular file vs 0755 clean build must NOT be relocatable: {file_report:?}"
+        );
+        assert_eq!(file_report.verdict, CacheRelocationVerdict::NotReproducible);
+        assert!(file_report.categories.contains(&DiffCategory::Permissions));
+
+        // 2. Directory output containing the executable script.
+        let dir_report = run_exec_check(vec!["build/scripts".to_string()], "build/scripts/tool.sh");
+        assert!(
+            !dir_report.relocatable,
+            "0644 restored script inside directory vs 0755 clean build must NOT be relocatable: {dir_report:?}"
+        );
+        assert_eq!(dir_report.verdict, CacheRelocationVerdict::NotReproducible);
+        assert!(dir_report.categories.contains(&DiffCategory::Permissions));
     }
 }

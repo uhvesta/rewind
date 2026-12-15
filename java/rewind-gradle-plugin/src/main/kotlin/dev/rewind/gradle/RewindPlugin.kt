@@ -1044,6 +1044,8 @@ abstract class RewindPlugin @Inject constructor(
                 maxWorkers.set(detectedMaxWorkers)
             }
             System.getProperty("rewind.pluginJar")?.takeIf { it.isNotBlank() }?.let { pluginJarProp.set(it) }
+            outputs.upToDateWhen { false }
+            outputs.cacheIf { false }
         }
 
         val rewindAuditBuildTask = rootProject.tasks.register("rewindAuditBuild", RewindAuditBuildTask::class.java) {

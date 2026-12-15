@@ -48,7 +48,7 @@ public final class RewindExecutor extends AbstractExecutorService {
     // A2:JMM-11: no HB through the bookkeeping lock. Submit -> run travels on QueueEntry.submitHb; worker
     // exits accumulate into exitHb, acquired by an awaitTermination() that returns true.
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
-    private long[] exitHb;
+    private final RewindScheduler.SessionHb exitHb = new RewindScheduler.SessionHb();
     private final Condition notEmpty = lock.newCondition();
     private final Condition terminatedCond = lock.newCondition();
     private final PriorityQueue<QueueEntry> queue = new PriorityQueue<>();
@@ -388,7 +388,7 @@ public final class RewindExecutor extends AbstractExecutorService {
             lock.lock();
             try {
                 activeWorkers--;
-                exitHb = RewindScheduler.mergeClockArrays(exitHb, RewindScheduler.snapshotAndBumpHbClock());
+                exitHb.recordJoin();
                 workers.remove(Thread.currentThread());
                 Thread currWorker = Thread.currentThread();
                 if (currWorker instanceof RewindThread) {
@@ -520,7 +520,7 @@ public final class RewindExecutor extends AbstractExecutorService {
                 }
                 nanos = terminatedCond.awaitNanos(nanos);
             }
-            RewindScheduler.mergeHbClock(exitHb);
+            exitHb.mergeIntoCurrent();
             return true;
         } finally {
             if (lock.isHeldByCurrentThread()) {
@@ -1149,7 +1149,7 @@ public final class RewindExecutor extends AbstractExecutorService {
         private Thread runner = null;
         private V value;
         private Throwable error;
-        private long[] doneHb;
+        private final RewindScheduler.SessionHb doneHb = new RewindScheduler.SessionHb();
 
         RewindScheduledFuture(
                 RewindExecutor owner,
@@ -1219,7 +1219,7 @@ public final class RewindExecutor extends AbstractExecutorService {
                     runner = null;
                     if (!cancelled) {
                         value = res;
-                        doneHb = RewindScheduler.snapshotAndBumpHbClock();
+                        doneHb.replace();
                         done = true;
                         doneCond.signalAll();
                     }
@@ -1245,7 +1245,7 @@ public final class RewindExecutor extends AbstractExecutorService {
                     runner = null;
                     if (!cancelled) {
                         error = t;
-                        doneHb = RewindScheduler.snapshotAndBumpHbClock();
+                        doneHb.replace();
                         done = true;
                         doneCond.signalAll();
                     }
@@ -1345,7 +1345,7 @@ public final class RewindExecutor extends AbstractExecutorService {
                     doneCond.await();
                 }
                 if (cancelled) throw new CancellationException();
-                RewindScheduler.mergeHbClock(doneHb);
+                doneHb.mergeIntoCurrent();
                 if (error != null) throw new ExecutionException(error);
                 return value;
             } finally {
@@ -1365,7 +1365,7 @@ public final class RewindExecutor extends AbstractExecutorService {
                     nanos = doneCond.awaitNanos(nanos);
                 }
                 if (cancelled) throw new CancellationException();
-                RewindScheduler.mergeHbClock(doneHb);
+                doneHb.mergeIntoCurrent();
                 if (error != null) throw new ExecutionException(error);
                 return value;
             } finally {
