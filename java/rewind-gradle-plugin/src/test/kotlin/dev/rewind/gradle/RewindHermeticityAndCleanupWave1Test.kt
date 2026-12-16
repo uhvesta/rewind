@@ -788,4 +788,304 @@ class RewindHermeticityAndCleanupWave1Test {
         assertEquals("ac05/data/added-empty", RewindJson.asString(jsonChangedDirs[0]["path"]))
         assertEquals("added", RewindJson.asString(jsonChangedDirs[0]["changeKind"]))
     }
+
+    private fun attachServiceToMockGraph(
+        service: RewindAuditService,
+        tasks: List<Task>
+    ): List<org.gradle.api.execution.TaskExecutionListener> {
+        var readyAction: org.gradle.api.Action<in org.gradle.api.execution.TaskExecutionGraph>? = null
+        val listeners = mutableListOf<org.gradle.api.execution.TaskExecutionListener>()
+        @Suppress("UNCHECKED_CAST")
+        val proxyGraph = java.lang.reflect.Proxy.newProxyInstance(
+            org.gradle.api.execution.TaskExecutionGraph::class.java.classLoader,
+            arrayOf(org.gradle.api.execution.TaskExecutionGraph::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "whenReady" -> {
+                    when (val arg = args?.get(0)) {
+                        is org.gradle.api.Action<*> -> readyAction =
+                            arg as org.gradle.api.Action<in org.gradle.api.execution.TaskExecutionGraph>
+                        is groovy.lang.Closure<*> -> readyAction =
+                            org.gradle.api.Action { arg.call(this) }
+                    }
+                    null
+                }
+                "addTaskExecutionListener" -> {
+                    (args?.get(0) as? org.gradle.api.execution.TaskExecutionListener)?.let {
+                        listeners.add(it)
+                    }
+                    null
+                }
+                "getAllTasks" -> tasks
+                else -> emptySet<Task>()
+            }
+        } as org.gradle.api.execution.TaskExecutionGraph
+
+        service.attachToTaskGraph(proxyGraph, listOf(root))
+        readyAction?.execute(proxyGraph)
+        return listeners
+    }
+
+    @Test fun `AD-GBN-03 captures task manifest inputs and properties in beforeExecute and merges post-execution outputs`() {
+        val keepFile = root.resolve("input-tree/keep.txt").apply {
+            parentFile.mkdirs()
+            writeText("before-content")
+        }
+        val deletedFile = root.resolve("input-tree/deleted.txt").apply {
+            parentFile.mkdirs()
+            writeText("will-be-deleted")
+        }
+        val emptySub = root.resolve("input-tree/empty-sub").apply { mkdirs() }
+        val outFile = root.resolve("build/ad03/out.txt")
+
+        var currentProp = "pre-exec-value"
+        val captureDir = temp.resolve("ad03-capture")
+        val reportFile = temp.resolve("ad03-report.json")
+
+        val task = project.tasks.register("ad03MutatingTask").get().apply {
+            inputs.property("mode", project.providers.provider { currentProp })
+            inputs.dir(root.resolve("input-tree"))
+            outputs.dir(outFile.parentFile)
+            doLast {
+                keepFile.writeText("mutated-during-exec")
+                assertTrue(deletedFile.delete())
+                emptySub.resolve("populated.txt").writeText("created-during-exec")
+                currentProp = "post-exec-value"
+                outFile.parentFile.mkdirs()
+                outFile.writeText("produced-output")
+            }
+        }
+
+        val service = project.gradle.sharedServices.registerIfAbsent("auditAd03", RewindAuditService::class.java) {
+            parameters.rootDir.set(root)
+            parameters.reportFile.set(reportFile)
+            parameters.auditCaptureDir.set(captureDir.absolutePath)
+            parameters.passiveMode.set(false)
+        }.get()
+
+        val listeners = attachServiceToMockGraph(service, listOf(task))
+        assertTrue(listeners.isNotEmpty(), "Expected TaskExecutionListener registered on graph")
+
+        listeners.forEach { it.beforeExecute(task) }
+        task.actions.forEach { it.execute(task) }
+        listeners.forEach { it.afterExecute(task, task.state) }
+        service.close()
+
+        val manifestFile = captureDir.resolve("task-io-manifest.json")
+        assertTrue(manifestFile.isFile, "Expected task-io-manifest.json at $manifestFile")
+        val manifestObj = RewindJson.asObject(RewindJson.parse(manifestFile.readText()))
+        val parsed = auditor.deserializeTaskManifest(RewindJson.asArray(manifestObj["tasks"])).single()
+
+        assertEquals("pre-exec-value", parsed.inputProperties["mode"])
+        val expectedKeepHash = RewindArtifactAuditor.sha256(
+            temp.resolve("expected-keep.txt").apply { writeText("before-content") }
+        )
+        val expectedDeletedHash = RewindArtifactAuditor.sha256(
+            temp.resolve("expected-del.txt").apply { writeText("will-be-deleted") }
+        )
+        assertEquals(expectedKeepHash, parsed.inputFiles["input-tree/keep.txt"])
+        assertEquals(expectedDeletedHash, parsed.inputFiles["input-tree/deleted.txt"])
+        assertTrue(
+            "input-tree/empty-sub" in parsed.emptyInputDirs,
+            "Pre-execution emptyInputDirs must survive task populating the dir: ${parsed.emptyInputDirs}"
+        )
+        assertTrue("build/ad03/out.txt" in parsed.outputFiles.keys, "${parsed.outputFiles}")
+        assertTrue("build/ad03" in parsed.outputDirs, "${parsed.outputDirs}")
+        assertTrue(captureDir.resolve("outputs/build/ad03/out.txt").isFile)
+    }
+
+    @Test fun `AD-GBN-04 live and serialized trace auditing use effective matched inputFiles without suppressing default-excluded reads`() {
+        write("ac01/keep.txt")
+        val gitignore = write("ac01/.gitignore")
+        val gitHead = write("ac01/.git/HEAD")
+        write("ac01/sub/nested.txt")
+        val subExclOnlyGitignore = write("ac01/excluded-only-sub/.gitignore")
+        root.resolve("ac01/empty-sub").mkdirs()
+
+        val excludedOnlyGitignore = write("ac01-excluded-only/.gitignore")
+        val symTarget = write("ac01-shared/sym-dir-target/sym.txt")
+        write("ac01-shared/sym-dir-target/.gitignore")
+        val symDir = root.resolve("ac01-sym").toPath()
+        Files.createSymbolicLink(symDir, symTarget.parentFile.toPath())
+
+        val dirTask = project.tasks.register("ad04InputsDir").get().apply {
+            inputs.dir(root.resolve("ac01"))
+            inputs.dir(root.resolve("ac01-excluded-only"))
+            inputs.dir(symDir.toFile())
+            doLast {}
+        }
+        val filesDirTask = project.tasks.register("ad04InputsFilesDir").get().apply {
+            inputs.files(root.resolve("ac01"))
+            doLast {}
+        }
+        val beanDirTask = project.tasks.register("ad04AnnotatedDir", AnnotatedDirTask::class.java).get().apply {
+            inputDir.set(root.resolve("ac01"))
+            doLast {}
+        }
+
+        val allTasks = listOf(dirTask, filesDirTask, beanDirTask)
+        val keepFile = root.resolve("ac01/keep.txt")
+        val nestedFile = root.resolve("ac01/sub/nested.txt")
+        val symFileViaLink = root.resolve("ac01-sym/sym.txt")
+
+        val ac01Traced = setOf(
+            keepFile.toPath(),
+            nestedFile.toPath(),
+            gitignore.toPath(),
+            gitHead.toPath(),
+            subExclOnlyGitignore.toPath()
+        )
+        val tracedForAll = mapOf(
+            dirTask.path to (ac01Traced + setOf(symFileViaLink.toPath(), excludedOnlyGitignore.toPath())),
+            filesDirTask.path to ac01Traced,
+            beanDirTask.path to ac01Traced
+        )
+        val outcomes = allTasks.associate { t ->
+            t.path to RewindHermeticityAuditor.CacheTaskOutcome(t.path, "EXECUTED", false, emptyList())
+        }
+
+        // 1. Live trace auditing path must flag default-excluded reads instead of treating `ac01` as a dir allowlist.
+        val liveFindings = auditor.analyzeUndeclaredInputs(
+            tasks = allTasks,
+            rootDir = root,
+            tracedFiles = tracedForAll,
+            tracedEnv = emptyMap(),
+            tracedSysProps = emptyMap(),
+            taskOutcomes = outcomes
+        )
+        for (t in allTasks) {
+            val taskUndeclared = liveFindings
+                .filter { it.taskPath == t.path && it.kind == "undeclared_file_input" }
+                .mapNotNull { it.inputPath }
+                .toSet()
+            assertTrue("ac01/.gitignore" in taskUndeclared, "${t.path} suppressed ac01/.gitignore: $liveFindings")
+            assertTrue("ac01/.git/HEAD" in taskUndeclared, "${t.path} suppressed ac01/.git/HEAD: $liveFindings")
+            assertTrue(
+                "ac01/excluded-only-sub/.gitignore" in taskUndeclared,
+                "${t.path} suppressed ac01/excluded-only-sub/.gitignore: $liveFindings"
+            )
+            assertFalse("ac01/keep.txt" in taskUndeclared, "${t.path} falsely flagged ac01/keep.txt")
+            assertFalse("ac01/sub/nested.txt" in taskUndeclared, "${t.path} falsely flagged ac01/sub/nested.txt")
+            assertFalse(
+                liveFindings.any {
+                    it.taskPath == t.path &&
+                        it.kind == "unused_declared_input" &&
+                        (it.inputPath.orEmpty().endsWith(".gitignore") || it.inputPath.orEmpty().contains(".git/"))
+                },
+                "${t.path} leaked default-excluded file into unused_declared_input: $liveFindings"
+            )
+        }
+        val dirTaskUndeclared = liveFindings
+            .filter { it.taskPath == dirTask.path && it.kind == "undeclared_file_input" }
+            .mapNotNull { it.inputPath }
+            .toSet()
+        assertFalse(
+            "ac01-shared/sym-dir-target/sym.txt" in dirTaskUndeclared,
+            "${dirTask.path} falsely flagged sym.txt: $dirTaskUndeclared"
+        )
+        assertTrue(
+            "ac01-excluded-only/.gitignore" in dirTaskUndeclared,
+            "excluded-only dir leaked .gitignore in live path: $dirTaskUndeclared"
+        )
+
+        // 2. Serialized task-graph auditing path (Configuration Cache mode) must share the exact same representation.
+        val taskGraphProxy = java.lang.reflect.Proxy.newProxyInstance(
+            org.gradle.api.execution.TaskExecutionGraph::class.java.classLoader,
+            arrayOf(org.gradle.api.execution.TaskExecutionGraph::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "getAllTasks" -> allTasks
+                "getDependencies" -> emptySet<Task>()
+                else -> emptySet<Task>()
+            }
+        } as org.gradle.api.execution.TaskExecutionGraph
+        val serializedJson = auditor.captureSerializedTaskGraph(taskGraphProxy, root)
+        val parsedNodes = auditor.parseSerializedTaskGraph(serializedJson)
+        val dirNode = parsedNodes.single { it.taskPath == dirTask.path }
+        assertTrue("ac01/excluded-only-sub" in dirNode.emptyInputDirs, "${dirNode.emptyInputDirs}")
+        assertTrue("ac01-excluded-only" in dirNode.emptyInputDirs, "${dirNode.emptyInputDirs}")
+        assertFalse(
+            dirNode.declaredInputs.any { it.endsWith(".gitignore") || it.contains("/.git/") },
+            "Serialized declaredInputs leaked default-excluded file: ${dirNode.declaredInputs}"
+        )
+
+        val serializedFindings = auditor.analyzeSerializedUndeclaredInputs(
+            nodes = parsedNodes,
+            rootDir = root,
+            tracedFiles = tracedForAll,
+            tracedEnv = emptyMap(),
+            tracedSysProps = emptyMap(),
+            taskOutcomes = outcomes
+        )
+        for (t in allTasks) {
+            val serUndeclared = serializedFindings
+                .filter { it.taskPath == t.path && it.kind == "undeclared_file_input" }
+                .mapNotNull { it.inputPath }
+                .toSet()
+            assertTrue("ac01/.gitignore" in serUndeclared, "${t.path} CC suppressed ac01/.gitignore: $serializedFindings")
+            assertTrue("ac01/.git/HEAD" in serUndeclared, "${t.path} CC suppressed ac01/.git/HEAD: $serializedFindings")
+            assertTrue(
+                "ac01/excluded-only-sub/.gitignore" in serUndeclared,
+                "${t.path} CC suppressed ac01/excluded-only-sub/.gitignore: $serializedFindings"
+            )
+            assertFalse("ac01/keep.txt" in serUndeclared, "${t.path} CC falsely flagged ac01/keep.txt")
+            assertFalse("ac01/sub/nested.txt" in serUndeclared, "${t.path} CC falsely flagged ac01/sub/nested.txt")
+        }
+        val dirSerUndeclared = serializedFindings
+            .filter { it.taskPath == dirTask.path && it.kind == "undeclared_file_input" }
+            .mapNotNull { it.inputPath }
+            .toSet()
+        assertFalse(
+            "ac01-shared/sym-dir-target/sym.txt" in dirSerUndeclared,
+            "${dirTask.path} CC falsely flagged sym.txt: $dirSerUndeclared"
+        )
+        assertTrue(
+            "ac01-excluded-only/.gitignore" in dirSerUndeclared,
+            "excluded-only dir suppressed .gitignore in CC path: $dirSerUndeclared"
+        )
+
+        // 3. Also verify end-to-end RewindAuditService live path (`traceTaskIo = true`) flags
+        //    default-excluded `.gitignore` reads even if the task mutates `ac01` during execution.
+        val serviceReport = temp.resolve("ad04-service-report.json")
+        val traceTask = project.tasks.register("ad04LiveServiceTask").get().apply {
+            inputs.dir(root.resolve("ac01"))
+            doLast {
+                RewindTaskIoObserver.recordRead(keepFile.toPath())
+                RewindTaskIoObserver.recordRead(gitignore.toPath())
+                root.resolve("ac01/created-during-exec.txt").writeText("created")
+            }
+        }
+        val traceService = project.gradle.sharedServices.registerIfAbsent("auditAd04Live", RewindAuditService::class.java) {
+            parameters.rootDir.set(root)
+            parameters.reportFile.set(serviceReport)
+            parameters.passiveMode.set(true)
+            parameters.traceTaskIo.set(true)
+            parameters.maxWorkerCount.set(1)
+        }.get()
+        val traceListeners = attachServiceToMockGraph(traceService, listOf(traceTask))
+        assertTrue(traceListeners.isNotEmpty(), "Expected TaskExecutionListener registered for live traceTaskIo")
+
+        traceListeners.forEach { it.beforeExecute(traceTask) }
+        traceTask.actions.forEach { it.execute(traceTask) }
+        traceListeners.forEach { it.afterExecute(traceTask, traceTask.state) }
+        traceService.close()
+
+        val reportObj = RewindJson.asObject(RewindJson.parse(serviceReport.readText()))
+        val reportUndeclared = RewindJson.asArray(reportObj["undeclaredInputs"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            reportUndeclared.any {
+                RewindJson.asString(it["taskPath"]) == traceTask.path &&
+                    RewindJson.asString(it["kind"]) == "undeclared_file_input" &&
+                    RewindJson.asString(it["inputPath"]) == "ac01/.gitignore"
+            },
+            "RewindAuditService live traceTaskIo must flag ac01/.gitignore: $reportUndeclared"
+        )
+        assertFalse(
+            reportUndeclared.any {
+                RewindJson.asString(it["taskPath"]) == traceTask.path &&
+                    RewindJson.asString(it["inputPath"]) == "ac01/keep.txt"
+            },
+            "RewindAuditService live traceTaskIo must allow matched ac01/keep.txt: $reportUndeclared"
+        )
+    }
 }

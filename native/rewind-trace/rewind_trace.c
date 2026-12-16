@@ -1735,21 +1735,52 @@ static const char *rewind_resolve_at_path(int dirfd,
     return NULL;
 }
 
-static bool rewind_path_has_parent_ref(const char *path) {
-    if (path == NULL) {
+typedef enum {
+    REWIND_RESOLVE_OK = 0,
+    REWIND_RESOLVE_AMBIGUOUS_SYMLINK = 1,
+    REWIND_RESOLVE_UNRESOLVED = 2
+} RewindResolveStatus;
+
+static bool rewind_split_parent_leaf(const char *effective,
+                                     char *parent_buf,
+                                     size_t parent_cap,
+                                     char *leaf_buf,
+                                     size_t leaf_cap) {
+    if (effective == NULL || effective[0] != '/') {
         return false;
     }
-    if (strstr(path, "/../") != NULL) {
-        return true;
+    size_t elen = strlen(effective);
+    while (elen > 1u && effective[elen - 1u] == '/') {
+        elen--;
     }
-    size_t len = strlen(path);
-    if (len >= 3u && strcmp(path + len - 3u, "/..") == 0) {
-        return true;
+    const char *slash = NULL;
+    for (size_t i = elen; i > 0u; i--) {
+        if (effective[i - 1u] == '/') {
+            slash = effective + (i - 1u);
+            break;
+        }
     }
-    if (strcmp(path, "..") == 0 || strncmp(path, "../", 3u) == 0) {
-        return true;
+    if (slash == NULL) {
+        return false;
     }
-    return false;
+    size_t plen = (size_t)(slash - effective);
+    size_t llen = elen - plen - 1u;
+    if (llen == 0u || plen >= parent_cap || llen >= leaf_cap) {
+        return false;
+    }
+    if (plen == 0u) {
+        if (parent_cap < 2u) {
+            return false;
+        }
+        parent_buf[0] = '/';
+        parent_buf[1] = '\0';
+    } else {
+        memcpy(parent_buf, effective, plen);
+        parent_buf[plen] = '\0';
+    }
+    memcpy(leaf_buf, slash + 1, llen);
+    leaf_buf[llen] = '\0';
+    return true;
 }
 
 static bool rewind_resolve_fd_path(int fd, char *buf, size_t buf_cap) {
@@ -1784,17 +1815,16 @@ static bool rewind_resolve_fd_path(int fd, char *buf, size_t buf_cap) {
     return ok;
 }
 
-static bool rewind_resolve_realpath(const char *effective,
-                                    bool follow_last,
-                                    char *buf,
-                                    size_t buf_cap) {
+static RewindResolveStatus rewind_resolve_realpath_status(const char *effective,
+                                                          bool follow_last,
+                                                          char *buf,
+                                                          size_t buf_cap) {
     if (effective == NULL || effective[0] != '/' || buf == NULL || buf_cap < 2u) {
-        return false;
+        return REWIND_RESOLVE_UNRESOLVED;
     }
     int saved_errno = errno;
-    bool ok = false;
+    RewindResolveStatus status = REWIND_RESOLVE_UNRESOLVED;
     char rp[PATH_MAX > 4096 ? PATH_MAX : 4096];
-    bool has_parent = rewind_path_has_parent_ref(effective);
     size_t orig_len = strlen(effective);
     /* POSIX pathname resolution follows a symlink before a trailing '/', even for lstat(). */
     bool effective_follow_last =
@@ -1805,85 +1835,72 @@ static bool rewind_resolve_realpath(const char *effective,
             size_t len = strnlen(rp, buf_cap);
             if (len > 0u && len < buf_cap) {
                 memcpy(buf, rp, len + 1u);
-                ok = true;
+                status = REWIND_RESOLVE_OK;
             }
-        } else if (has_parent || !follow_last) {
-            size_t elen = strlen(effective);
-            while (elen > 1u && effective[elen - 1u] == '/') {
-                elen--;
-            }
-            const char *slash = NULL;
-            for (size_t i = elen; i > 0u; i--) {
-                if (effective[i - 1u] == '/') {
-                    slash = effective + (i - 1u);
-                    break;
-                }
-            }
-            if (slash != NULL && slash > effective) {
-                size_t plen = (size_t)(slash - effective);
-                size_t llen = elen - plen - 1u;
-                char parent_buf[4096];
-                char leaf_buf[4096];
-                if (plen < sizeof(parent_buf) && llen > 0u && llen < sizeof(leaf_buf)) {
-                    memcpy(parent_buf, effective, plen);
-                    parent_buf[plen] = '\0';
-                    memcpy(leaf_buf, slash + 1, llen);
-                    leaf_buf[llen] = '\0';
-                    if (strcmp(leaf_buf, ".") != 0 && strcmp(leaf_buf, "..") != 0 &&
-                        realpath(parent_buf, rp) != NULL && rp[0] == '/') {
-                        ok = rewind_join_dir_path_internal(rp, leaf_buf, buf, buf_cap, false);
+        } else {
+            char parent_buf[4096];
+            char leaf_buf[4096];
+            if (rewind_split_parent_leaf(effective, parent_buf, sizeof(parent_buf),
+                                         leaf_buf, sizeof(leaf_buf)) &&
+                strcmp(leaf_buf, ".") != 0 && strcmp(leaf_buf, "..") != 0 &&
+                realpath(parent_buf, rp) != NULL && rp[0] == '/') {
+                char cand_buf[4096];
+                if (rewind_join_dir_path_internal(rp, leaf_buf, cand_buf, sizeof(cand_buf), false)) {
+                    struct stat lst;
+                    int lrc = lstat(cand_buf, &lst);
+                    if (lrc == -1 && errno == ENOENT) {
+                        size_t clen = strnlen(cand_buf, buf_cap);
+                        if (clen > 0u && clen < buf_cap) {
+                            memcpy(buf, cand_buf, clen + 1u);
+                            status = REWIND_RESOLVE_OK;
+                        }
+                    } else if (lrc == 0 && S_ISLNK(lst.st_mode)) {
+                        /* Dangling/unfollowable symlink on a following op must not collapse to rp/leaf. */
+                        status = REWIND_RESOLVE_AMBIGUOUS_SYMLINK;
                     }
                 }
             }
         }
     } else {
-        size_t elen = strlen(effective);
-        while (elen > 1u && effective[elen - 1u] == '/') {
-            elen--;
-        }
-        const char *slash = NULL;
-        for (size_t i = elen; i > 0u; i--) {
-            if (effective[i - 1u] == '/') {
-                slash = effective + (i - 1u);
-                break;
+        char parent_buf[4096];
+        char leaf_buf[4096];
+        if (!rewind_split_parent_leaf(effective, parent_buf, sizeof(parent_buf),
+                                      leaf_buf, sizeof(leaf_buf)) ||
+            strcmp(leaf_buf, ".") == 0 || strcmp(leaf_buf, "..") == 0) {
+            if (realpath(effective, rp) != NULL && rp[0] == '/') {
+                size_t rlen = strnlen(rp, buf_cap);
+                if (rlen > 0u && rlen < buf_cap) {
+                    memcpy(buf, rp, rlen + 1u);
+                    status = REWIND_RESOLVE_OK;
+                }
             }
-        }
-        if (slash != NULL) {
-            size_t plen = (size_t)(slash - effective);
-            size_t llen = elen - plen - 1u;
-            if (llen == 0u ||
-                (llen == 1u && slash[1] == '.') ||
-                (llen == 2u && slash[1] == '.' && slash[2] == '.')) {
-                if (realpath(effective, rp) != NULL && rp[0] == '/') {
-                    size_t rlen = strnlen(rp, buf_cap);
-                    if (rlen > 0u && rlen < buf_cap) {
-                        memcpy(buf, rp, rlen + 1u);
-                        ok = true;
-                    }
-                }
-            } else {
-                char parent_buf[4096];
-                char leaf_buf[4096];
-                if (plen < sizeof(parent_buf) && llen < sizeof(leaf_buf)) {
-                    if (plen == 0u) {
-                        parent_buf[0] = '/';
-                        parent_buf[1] = '\0';
-                    } else {
-                        memcpy(parent_buf, effective, plen);
-                        parent_buf[plen] = '\0';
-                    }
-                    memcpy(leaf_buf, slash + 1, llen);
-                    leaf_buf[llen] = '\0';
-                    if (realpath(parent_buf, rp) != NULL && rp[0] == '/') {
-                        ok = rewind_join_dir_path_internal(rp, leaf_buf, buf, buf_cap, false);
-                    }
-                }
+        } else if (realpath(parent_buf, rp) != NULL && rp[0] == '/') {
+            if (rewind_join_dir_path_internal(rp, leaf_buf, buf, buf_cap, false)) {
+                status = REWIND_RESOLVE_OK;
             }
         }
     }
 
     errno = saved_errno;
-    return ok;
+    return status;
+}
+
+static const char *rewind_resolve_for_emit(const char *effective,
+                                           bool follow_last,
+                                           char *target_buf,
+                                           size_t target_cap) {
+    if (effective == NULL || effective[0] != '/') {
+        return NULL;
+    }
+    RewindResolveStatus st =
+        rewind_resolve_realpath_status(effective, follow_last, target_buf, target_cap);
+    if (st == REWIND_RESOLVE_OK) {
+        return target_buf;
+    }
+    if (st == REWIND_RESOLVE_AMBIGUOUS_SYMLINK) {
+        return "<unresolved-symlink>";
+    }
+    return "<unresolved-realpath>";
 }
 
 static void rewind_trace_emit_with_follow(uint8_t opcode, const char *path, bool follow_last) {
@@ -1899,8 +1916,9 @@ static void rewind_trace_emit_with_follow(uint8_t opcode, const char *path, bool
         return;
     }
     char target_buf[4096];
-    bool have_target = rewind_resolve_realpath(effective, follow_last, target_buf, sizeof(target_buf));
-    rewind_trace_emit_pair(opcode, effective, have_target ? target_buf : NULL);
+    const char *resolved =
+        rewind_resolve_for_emit(effective, follow_last, target_buf, sizeof(target_buf));
+    rewind_trace_emit_pair(opcode, effective, resolved);
 }
 
 static void rewind_trace_emit(uint8_t opcode, const char *path) {
@@ -1923,8 +1941,9 @@ static void rewind_trace_emit_at_with_follow(uint8_t opcode,
         return;
     }
     char target_buf[4096];
-    bool have_target = rewind_resolve_realpath(effective, follow_last, target_buf, sizeof(target_buf));
-    rewind_trace_emit_pair(opcode, effective, have_target ? target_buf : NULL);
+    const char *resolved =
+        rewind_resolve_for_emit(effective, follow_last, target_buf, sizeof(target_buf));
+    rewind_trace_emit_pair(opcode, effective, resolved);
 }
 
 static void rewind_trace_emit_fd_resolved(uint8_t opcode,
@@ -1938,20 +1957,19 @@ static void rewind_trace_emit_fd_resolved(uint8_t opcode,
         return;
     }
     char target_buf[4096];
-    bool have_target = false;
-    if (fd >= 0) {
-        have_target = rewind_resolve_fd_path(fd, target_buf, sizeof(target_buf));
-    }
-    if (!have_target) {
+    const char *resolved = NULL;
+    if (fd >= 0 && rewind_resolve_fd_path(fd, target_buf, sizeof(target_buf))) {
+        resolved = target_buf;
+    } else {
         bool follow_last = true;
 #ifdef O_NOFOLLOW
         if ((oflag & O_NOFOLLOW) != 0) {
             follow_last = false;
         }
 #endif
-        have_target = rewind_resolve_realpath(effective_req, follow_last, target_buf, sizeof(target_buf));
+        resolved = rewind_resolve_for_emit(effective_req, follow_last, target_buf, sizeof(target_buf));
     }
-    rewind_trace_emit_pair(opcode, effective_req, have_target ? target_buf : NULL);
+    rewind_trace_emit_pair(opcode, effective_req, resolved);
 }
 
 static inline uint8_t rewind_open_opcode(int oflag) {

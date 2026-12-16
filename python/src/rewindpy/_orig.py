@@ -222,6 +222,7 @@ orig_Future_exception = concurrent.futures.Future.exception
 orig_Future_set_result = concurrent.futures.Future.set_result
 orig_Future_set_exception = concurrent.futures.Future.set_exception
 orig_Future_cancel = concurrent.futures.Future.cancel
+orig_Future_set_running_or_notify_cancel = concurrent.futures.Future.set_running_or_notify_cancel
 orig_ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor
 orig_cf_ThreadPoolExecutor = concurrent.futures.thread.ThreadPoolExecutor
 orig_cf_thread_threading = concurrent.futures.thread.threading
@@ -520,6 +521,14 @@ orig_builtins_import = _builtins.__import__
 orig_builtins_set = _builtins.set
 orig_builtins_frozenset = _builtins.frozenset
 orig_builtins_iter = _builtins.iter
+orig_set_iterator_types: tuple[type, ...] = tuple(
+    dict.fromkeys(
+        (
+            type(orig_builtins_iter(orig_builtins_set())),
+            type(orig_builtins_iter(orig_builtins_frozenset())),
+        )
+    )
+)
 orig_builtins_list = _builtins.list
 orig_builtins_tuple = _builtins.tuple
 orig_builtins_enumerate = _builtins.enumerate

@@ -290,10 +290,10 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
     private final class DelegateQueueView extends AbstractQueue<Runnable> implements BlockingQueue<Runnable> {
         @Override
         public Iterator<Runnable> iterator() {
-            List<Runnable> snapshot = delegate.snapshotQueue();
+            List<RewindExecutor.QueueEntry> snapshot = delegate.snapshotQueueEntries();
             return new Iterator<Runnable>() {
                 private int idx = 0;
-                private Runnable last = null;
+                private RewindExecutor.QueueEntry last = null;
 
                 @Override
                 public boolean hasNext() {
@@ -306,7 +306,8 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
                         throw new NoSuchElementException();
                     }
                     last = snapshot.get(idx++);
-                    return last;
+                    RewindScheduler.mergeHbClock(last.submitHb);
+                    return last.task;
                 }
 
                 @Override
@@ -314,7 +315,7 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
                     if (last == null) {
                         throw new IllegalStateException();
                     }
-                    delegate.removeQueuedTask(last);
+                    delegate.removeQueuedEntry(last);
                     last = null;
                 }
             };
@@ -372,13 +373,13 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
 
         @Override
         public Runnable take() throws InterruptedException {
-            throw new UnsupportedOperationException("take() not supported on executor queue view");
+            return delegate.takeQueuedTask();
         }
 
         @Override
         public Runnable poll(long timeout, TimeUnit unit) throws InterruptedException {
             Objects.requireNonNull(unit);
-            return delegate.pollQueuedTask();
+            return delegate.pollQueuedTask(timeout, unit);
         }
 
         @Override
@@ -402,12 +403,12 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
 
         @Override
         public Object[] toArray() {
-            return delegate.snapshotQueue().toArray();
+            return delegate.snapshotQueueWithHb().toArray();
         }
 
         @Override
         public <T> T[] toArray(T[] a) {
-            return delegate.snapshotQueue().toArray(a);
+            return delegate.snapshotQueueWithHb().toArray(a);
         }
     }
 }

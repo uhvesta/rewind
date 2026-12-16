@@ -2490,14 +2490,13 @@ struct TaskOutputProvenance {
 }
 
 fn normalize_provenance_rel_path(raw: &str, roots: &[&Path]) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         return None;
     }
     let candidate = if cfg!(windows) {
-        trimmed.replace('\\', "/")
+        raw.replace('\\', "/")
     } else {
-        trimmed.to_string()
+        raw.to_string()
     };
     let p = Path::new(&candidate);
     if p.is_absolute() {
@@ -6546,5 +6545,125 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
             .is_file());
         assert!(!inc_dst.path().join("bazel-bin").exists());
         assert!(!inc_dst.path().join("bazel-out").exists());
+    }
+
+    #[test]
+    fn ad_stat_02_provenance_normalization_preserves_trailing_and_leading_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        assert_eq!(normalize_provenance_rel_path("", &[root]), None);
+        assert_eq!(normalize_provenance_rel_path(".", &[root]), None);
+        assert_eq!(normalize_provenance_rel_path("./", &[root]), None);
+        assert_eq!(
+            normalize_provenance_rel_path(" ", &[root]).as_deref(),
+            Some(" ")
+        );
+        assert_eq!(
+            normalize_provenance_rel_path("custom/result.txt ", &[root]).as_deref(),
+            Some("custom/result.txt ")
+        );
+        assert_eq!(
+            normalize_provenance_rel_path("./ custom/result.txt ", &[root]).as_deref(),
+            Some(" custom/result.txt ")
+        );
+        let abs_ws = root.join("custom/result.txt ");
+        assert_eq!(
+            normalize_provenance_rel_path(&abs_ws.to_string_lossy(), &[root]).as_deref(),
+            Some("custom/result.txt ")
+        );
+
+        // End-to-end: a FROM-CACHE task writing `custom/result.txt ` (outside standard build/ dirs)
+        // with workspace-path leakage MUST be discovered via provenance and fail NotRelocatable,
+        // while keeping `custom/result.txt` distinct.
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["build".to_string()],
+            output_paths: Vec::new(),
+            gradle_args: Vec::new(),
+            max_diff_entries: 32,
+        };
+        let mut call = 0usize;
+        let dir_a_holder = std::sync::Mutex::new(None::<PathBuf>);
+        let report = verify_build_cache_with_runner(&cfg, |inv| {
+            call += 1;
+            let prov = serde_json::json!({
+                "tasks": [
+                    {
+                        "taskPath": ":genCustom",
+                        "outcome": if call == 2 { "FROM-CACHE" } else { "EXECUTED" },
+                        "outputs": ["custom/result.txt "]
+                    },
+                    {
+                        "taskPath": ":uncached",
+                        "outcome": "EXECUTED",
+                        "outputs": ["custom/result.txt"]
+                    }
+                ]
+            });
+            write_out(
+                &inv.work_dir,
+                ".rewind/verify-cache-task-outputs.json",
+                serde_json::to_string(&prov)?.as_bytes(),
+            )?;
+            write_out(
+                &inv.work_dir,
+                "custom/result.txt",
+                format!("own={}\n", inv.work_dir.display()).as_bytes(),
+            )?;
+            if call == 1 {
+                *dir_a_holder.lock().unwrap() = Some(inv.work_dir.clone());
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-custom"), b"cached")?;
+                write_out(
+                    &inv.work_dir,
+                    "custom/result.txt ",
+                    format!("leaked={}\n", inv.work_dir.display()).as_bytes(),
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :genCustom\n> Task :uncached\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else if call == 2 {
+                let dir_a = dir_a_holder.lock().unwrap().clone().unwrap();
+                write_out(
+                    &inv.work_dir,
+                    "custom/result.txt ",
+                    format!("leaked={}\n", dir_a.display()).as_bytes(),
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :genCustom FROM-CACHE\n> Task :uncached\nBUILD SUCCESSFUL\n"
+                        .to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                write_out(
+                    &inv.work_dir,
+                    "custom/result.txt ",
+                    format!("leaked={}\n", inv.work_dir.display()).as_bytes(),
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :genCustom\n> Task :uncached\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+
+        assert!(!report.relocatable, "{report:?}");
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotRelocatable);
+        assert!(
+            report
+                .diffs
+                .iter()
+                .any(|d| d.relative_path == "custom/result.txt "),
+            "expected diff for whitespace-suffixed cached output, got {:?}",
+            report.diffs
+        );
     }
 }

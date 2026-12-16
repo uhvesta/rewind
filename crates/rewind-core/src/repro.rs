@@ -1174,9 +1174,39 @@ fn fisher_exact_one_sided_p(
     p.clamp(0.0, 1.0)
 }
 
-fn normalize_test_id(id: &str) -> &str {
+fn is_python_test_id(id: &str) -> bool {
+    id.contains("::")
+        || id.contains('/')
+        || id.contains('\\')
+        || id.ends_with(".py")
+        || id.contains(".py[")
+        || id.contains(".py::")
+}
+
+/// Normalize a test identifier across JVM and Python runtimes.
+///
+/// Strips JVM method parameter signatures (such as `Class#method()` or `Class#method(int, String)`)
+/// while preserving Python/pytest node IDs (including parentheses inside parametrized IDs such as
+/// `test_demo.py::test_value[case(1)]`) intact.
+pub fn normalize_test_id(id: &str) -> &str {
     let id = id.trim();
-    id.split('(').next().unwrap_or(id).trim()
+    if is_python_test_id(id) {
+        return id;
+    }
+    let Some(paren_idx) = id.find('(') else {
+        return id;
+    };
+    let prefix = &id[..paren_idx];
+    if prefix.is_empty() || prefix.contains('[') || prefix.chars().any(char::is_whitespace) {
+        return id;
+    }
+    let suffix = &id[paren_idx..];
+    if let Some(close_idx) = suffix.find(')') {
+        if suffix[close_idx + 1..].trim().is_empty() {
+            return prefix.trim_end();
+        }
+    }
+    id
 }
 
 /// `id` names the victim (`Class#method`), or a method of the victim class when the victim is a
@@ -1188,7 +1218,9 @@ pub fn test_id_matches_victim(id: &str, victim: &str) -> bool {
         return false;
     }
     id == v
-        || (!v.contains('#') && id.strip_prefix(v).is_some_and(|rest| rest.starts_with('#')))
+        || (!v.contains('#')
+            && !is_python_test_id(v)
+            && id.strip_prefix(v).is_some_and(|rest| rest.starts_with('#')))
 }
 
 fn uninstrumented_failure_text(f: &UninstrumentedTestFailure) -> String {
@@ -1216,25 +1248,126 @@ fn victim_failure<'a>(
         .iter()
         .find(|f| test_id_matches_victim(&f.test_id, victim))
         .or_else(|| {
-            // A single launched test whose failure the runner did not attribute to an id.
+            // A single launched test whose failure the runner did not attribute to an id,
+            // unless that test explicitly recorded a passing outcome.
             (run.order.len() <= 1
                 && run.failed_tests.len() == 1
-                && run.failed_tests[0].test_id.trim().is_empty())
+                && run.failed_tests[0].test_id.trim().is_empty()
+                && !run
+                    .passed_tests
+                    .iter()
+                    .any(|t| test_id_matches_victim(t, victim)))
             .then(|| &run.failed_tests[0])
         })
 }
 
-fn structured_failure_exception_type(f: &UninstrumentedTestFailure) -> Option<String> {
-    f.failure_class
+fn parse_exception_header_type(header: &str) -> Option<String> {
+    let trimmed = header.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = match trimmed.split_once(':') {
+        Some((left, _)) => left.trim(),
+        None => trimmed,
+    };
+    if candidate.is_empty() || candidate.contains(char::is_whitespace) {
+        return None;
+    }
+    let valid_chars = candidate
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$'));
+    if !valid_chars {
+        return None;
+    }
+    let looks_like_exc = candidate.ends_with("Exception")
+        || candidate.ends_with("Error")
+        || candidate.ends_with("Throwable")
+        || candidate.ends_with("Failure")
+        || (candidate.contains('.')
+            && candidate
+                .rsplit('.')
+                .next()
+                .is_some_and(|last| last.starts_with(|c: char| c.is_ascii_uppercase())));
+    looks_like_exc.then(|| candidate.to_string())
+}
+
+fn strip_leading_message_from_stack<'a>(
+    stack: &'a str,
+    f: &UninstrumentedTestFailure,
+) -> &'a str {
+    let Some(msg) = f
+        .message
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            f.message
-                .as_deref()
-                .and_then(parse_exception_type_from_message)
+    else {
+        return stack;
+    };
+    let trimmed_stack = stack.trim_start();
+    if let Some(fc) = f
+        .failure_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(rest) = trimmed_stack
+            .strip_prefix(fc)
+            .and_then(|r| r.strip_prefix(':'))
+        {
+            if let Some(after) = rest.trim_start().strip_prefix(msg) {
+                return after;
+            }
+        }
+    }
+    if let Some(after) = trimmed_stack.strip_prefix(msg) {
+        return after;
+    }
+    stack
+}
+
+fn structured_failure_exception_types(f: &UninstrumentedTestFailure) -> Vec<String> {
+    let mut types = Vec::new();
+    if let Some(fc) = f
+        .failure_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        types.push(fc.to_string());
+    } else if let Some(msg_exc) = f
+        .message
+        .as_deref()
+        .and_then(parse_exception_type_from_message)
+    {
+        types.push(msg_exc);
+    } else if let Some(top_exc) = f
+        .stack_excerpt
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .filter(|l| {
+            !l.starts_with("at ")
+                && !l.starts_with("... ")
+                && !l.starts_with("Caused by:")
+                && !l.starts_with("Suppressed:")
         })
+        .and_then(parse_exception_header_type)
+    {
+        types.push(top_exc);
+    }
+
+    let stack_body = strip_leading_message_from_stack(&f.stack_excerpt, f);
+    for line in stack_body.lines() {
+        let trimmed = line.trim();
+        if let Some(after) = trimmed.strip_prefix("Caused by:") {
+            if let Some(cause_exc) = parse_exception_header_type(after.trim()) {
+                if !types.iter().any(|t| t.eq_ignore_ascii_case(&cause_exc)) {
+                    types.push(cause_exc);
+                }
+            }
+        }
+    }
+    types
 }
 
 fn exception_type_matches(expected: &str, observed: &str) -> bool {
@@ -1267,10 +1400,13 @@ fn structured_exception_contradicts_signature(
     else {
         return false;
     };
-    let Some(observed_exc) = structured_failure_exception_type(f) else {
+    let observed = structured_failure_exception_types(f);
+    if observed.is_empty() {
         return false;
-    };
-    !exception_type_matches(expected_exc, &observed_exc)
+    }
+    !observed
+        .iter()
+        .any(|obs| exception_type_matches(expected_exc, obs))
 }
 
 fn failure_matches_expected_signature(
@@ -1281,7 +1417,7 @@ fn failure_matches_expected_signature(
     let Some(sig) = sig.filter(|s| !s.is_empty()) else {
         return true;
     };
-    if f.stack_excerpt.trim().is_empty() && structured_exception_contradicts_signature(f, sig) {
+    if structured_exception_contradicts_signature(f, sig) {
         return false;
     }
     let failure_text = uninstrumented_failure_text(f);
@@ -1418,6 +1554,83 @@ fn resolve_victim_isolation(
     }
 }
 
+fn parse_jvm_stack_frame(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let (has_at, body) = if let Some(after_at) = trimmed.strip_prefix("at ") {
+        (true, after_at.trim_start())
+    } else {
+        (false, trimmed)
+    };
+    let paren_open = body.find('(')?;
+    let paren_close = body.rfind(')')?;
+    if paren_close <= paren_open {
+        return None;
+    }
+    let trailing = body[paren_close + 1..].trim();
+    if !trailing.is_empty() && !(has_at && (trailing.starts_with("~[") || trailing.starts_with('[')))
+    {
+        return None;
+    }
+    let mut qual = body[..paren_open].trim();
+    if qual.is_empty() || qual.chars().any(char::is_whitespace) || qual.contains(':') {
+        return None;
+    }
+    if !has_at {
+        // Without an `at ` prefix, require a plausible Java source/native location inside `(...)`
+        // so exception messages like `Foo.bar()` are never mistaken for stack frames.
+        let loc = body[paren_open + 1..paren_close].trim();
+        let valid_loc = loc == "Native Method"
+            || loc == "Unknown Source"
+            || loc.split_once(':').is_some_and(|(f, n)| {
+                !f.is_empty()
+                    && !f.chars().any(char::is_whitespace)
+                    && !n.is_empty()
+                    && n.chars().all(|c| c.is_ascii_digit())
+            })
+            || (!loc.chars().any(char::is_whitespace)
+                && (loc.ends_with(".java")
+                    || loc.ends_with(".kt")
+                    || loc.ends_with(".scala")
+                    || loc.ends_with(".groovy")));
+        if !valid_loc {
+            return None;
+        }
+    }
+    if let Some((_, rest)) = qual.rsplit_once('/') {
+        qual = rest;
+    }
+    let (class_name, method_name) = qual.rsplit_once('.')?;
+    if class_name.is_empty() || method_name.is_empty() {
+        return None;
+    }
+    Some((class_name, method_name))
+}
+
+fn failure_class_matches_worker(
+    event_class: Option<&str>,
+    worker_class: Option<&str>,
+) -> bool {
+    match (
+        event_class.map(str::trim).filter(|s| !s.is_empty()),
+        worker_class.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(b)) => exception_type_matches(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn jvm_test_class_and_method(test_id: &str) -> Option<(&str, &str)> {
+    let norm = normalize_test_id(test_id);
+    if is_python_test_id(norm) {
+        return None;
+    }
+    let (c, m_raw) = norm.split_once('#')?;
+    let c = c.trim();
+    let m = m_raw.split('[').next().unwrap_or(m_raw).trim();
+    (!c.is_empty() && !m.is_empty()).then_some((c, m))
+}
+
 /// Fill the structured evidence fields of `result` from what the uninstrumented `RewindRunner`
 /// leaves in its run directory when launched with `REWIND_RUN_DIR=<run_dir>` (no agent needed):
 /// `events.jsonl` (`RUN_START`, then one `ASSERTION_ENTRY` per finished test whose `detail` is the
@@ -1486,9 +1699,13 @@ pub fn apply_uninstrumented_run_dir_evidence(
         let status = field("status").unwrap_or_default();
         let class = field("failureClass");
         let msg = field("failureMessage");
-        let stack = field("stackTrace")
-            .map(|st| st.lines().take(STACK_EXCERPT_LINES).collect::<Vec<_>>().join("\n"))
-            .unwrap_or_default();
+        let stack_full = field("stackTrace").unwrap_or_default();
+        let stack = if stack_full.is_empty() {
+            String::new()
+        } else {
+            let lines: Vec<&str> = stack_full.lines().collect();
+            crate::gradle::failure::truncate_stack_keep_causes(&lines, STACK_EXCERPT_LINES).0
+        };
         let target_reached = w.get("targetReached").and_then(|x| x.as_bool());
         if target_reached == Some(false) && passed.is_empty() && failed.is_empty() {
             let blocker = w.get("firstBlocker");
@@ -1509,21 +1726,58 @@ pub fn apply_uninstrumented_run_dir_evidence(
             let phase = b("phase").map(|p| format!(" during {p}")).unwrap_or_default();
             not_reached = Some(format!("test runner never entered a test{phase} ({what})"));
         } else if status != "pass" && (class.is_some() || msg.is_some()) {
-            let frame_owner = order
+            let frames: Vec<(&str, &str)> = stack_full
+                .lines()
+                .filter_map(parse_jvm_stack_frame)
+                .collect();
+            let mut frame_matches: Vec<String> = Vec::new();
+            for t in order {
+                if let Some((c, m)) = jvm_test_class_and_method(t) {
+                    if frames.iter().any(|&(fc, fm)| fc == c && fm == m)
+                        && !frame_matches.iter().any(|existing| existing == t)
+                    {
+                        frame_matches.push(t.clone());
+                    }
+                }
+            }
+            let unenriched_class_matches: Vec<usize> = failed
                 .iter()
-                .find(|t| {
-                    normalize_test_id(t)
-                        .split_once('#')
-                        .is_some_and(|(c, m)| stack.contains(&format!("{c}.{m}(")))
+                .enumerate()
+                .filter(|(_, f)| {
+                    f.message.is_none()
+                        && failure_class_matches_worker(
+                            f.failure_class.as_deref(),
+                            class.as_deref(),
+                        )
                 })
-                .cloned();
+                .map(|(i, _)| i)
+                .collect();
+            let unique_class_fail = (unenriched_class_matches.len() == 1)
+                .then(|| unenriched_class_matches[0]);
+
+            let frame_owner = if frame_matches.len() == 1 {
+                let candidate = frame_matches.into_iter().next().unwrap();
+                let conflicts_with_pass = passed
+                    .iter()
+                    .any(|p| test_id_matches_victim(p, &candidate));
+                let conflicts_with_fail = !failed
+                    .iter()
+                    .any(|f| test_id_matches_victim(&f.test_id, &candidate))
+                    && unique_class_fail.is_some();
+                if conflicts_with_pass || conflicts_with_fail {
+                    None
+                } else {
+                    Some(candidate)
+                }
+            } else {
+                None
+            };
+
             let idx = match &frame_owner {
                 Some(owner) => failed
                     .iter()
                     .position(|f| test_id_matches_victim(&f.test_id, owner)),
-                None => failed
-                    .iter()
-                    .position(|f| f.message.is_none() && f.failure_class == class),
+                None => unique_class_fail,
             };
             match idx {
                 Some(i) => {
@@ -1534,11 +1788,26 @@ pub fn apply_uninstrumented_run_dir_evidence(
                     f.message = msg;
                     f.stack_excerpt = stack;
                 }
+                None if frame_owner.is_none()
+                    && !unenriched_class_matches.is_empty() =>
+                {
+                    // Multiple tests already failed with the same class in events.jsonl and
+                    // ownership of `.worker_result.json` is ambiguous: preserve explicit per-test
+                    // failures without inventing a duplicate entry or guessing which one failed.
+                }
                 None => {
-                    let test_id = frame_owner
-                        .or_else(|| (order.len() == 1).then(|| order[0].clone()))
-                        .unwrap_or_default();
-                    passed.retain(|p| !test_id_matches_victim(p, &test_id));
+                    let single_fallback = (order.len() == 1)
+                        .then(|| order[0].clone())
+                        .filter(|id| {
+                            !passed.iter().any(|p| test_id_matches_victim(p, id))
+                                && !frames.iter().any(|&(fc, fm)| {
+                                    passed.iter().any(|p| {
+                                        jvm_test_class_and_method(p)
+                                            .is_some_and(|(pc, pm)| pc == fc && pm == fm)
+                                    })
+                                })
+                        });
+                    let test_id = frame_owner.or(single_fallback).unwrap_or_default();
                     failed.push(UninstrumentedTestFailure {
                         test_id,
                         failure_class: class,
@@ -5982,5 +6251,293 @@ mod tests {
             classify_victim_outcome(&run_matching_exc, VICTIM, Some(&sig)),
             VictimOutcome::FailedMatching
         );
+    }
+
+    #[test]
+    fn ad_rust_01_structured_exception_checked_with_non_empty_stack_and_real_cause_chains() {
+        let dir = tempdir().unwrap();
+        let (cap, _) = sample_capsule(dir.path());
+        let sig = extract_expected_signature_from_capsule(&cap).expect("capsule signature");
+        assert_eq!(sig.exception_type.as_deref(), Some("AssertionError"));
+
+        // 1. Explicit contradicting `failure_class` with non-empty `stack_excerpt` and arbitrary
+        //    message substring mentioning `AssertionError` must still be rejected.
+        let mut run_contradict_non_empty = victim_pass_run(&[VICTIM.to_string()]);
+        run_contradict_non_empty.passed = false;
+        run_contradict_non_empty.exit_code = Some(1);
+        run_contradict_non_empty.passed_tests.clear();
+        run_contradict_non_empty
+            .failed_tests
+            .push(UninstrumentedTestFailure {
+                test_id: VICTIM.to_string(),
+                failure_class: Some("java.lang.NullPointerException".to_string()),
+                message: Some("AssertionError: stale read was expected earlier".to_string()),
+                stack_excerpt: "java.lang.NullPointerException: AssertionError: stale read was expected earlier\n\tat com.example.RaceTest.testRace(RaceTest.java:88)".to_string(),
+            });
+        assert_eq!(
+            classify_victim_outcome(&run_contradict_non_empty, VICTIM, Some(&sig)),
+            VictimOutcome::FailedUnmatched
+        );
+
+        // 2. Multi-line message injection containing `Caused by: java.lang.AssertionError` echoed
+        //    in stack_excerpt must NOT spoof a nested cause.
+        let mut run_spoofed_cause = victim_pass_run(&[VICTIM.to_string()]);
+        run_spoofed_cause.passed = false;
+        run_spoofed_cause.exit_code = Some(1);
+        run_spoofed_cause.passed_tests.clear();
+        let spoof_msg = "failed\nCaused by: java.lang.AssertionError: stale read";
+        run_spoofed_cause
+            .failed_tests
+            .push(UninstrumentedTestFailure {
+                test_id: VICTIM.to_string(),
+                failure_class: Some("java.lang.IllegalStateException".to_string()),
+                message: Some(spoof_msg.to_string()),
+                stack_excerpt: format!(
+                    "java.lang.IllegalStateException: {spoof_msg}\n\tat com.example.RaceTest.testRace(RaceTest.java:88)"
+                ),
+            });
+        assert_eq!(
+            classify_victim_outcome(&run_spoofed_cause, VICTIM, Some(&sig)),
+            VictimOutcome::FailedUnmatched
+        );
+
+        // 3. `failure_class == None` with contradicting exception type in `message` or leading
+        //    `stack_excerpt` header and non-empty stack is also rejected.
+        let mut run_msg_header_contradict = run_contradict_non_empty.clone();
+        run_msg_header_contradict.failed_tests[0].failure_class = None;
+        run_msg_header_contradict.failed_tests[0].message =
+            Some("com.example.OtherError: AssertionError: stale read".to_string());
+        assert_eq!(
+            classify_victim_outcome(&run_msg_header_contradict, VICTIM, Some(&sig)),
+            VictimOutcome::FailedUnmatched
+        );
+
+        let mut run_stack_header_contradict = run_contradict_non_empty.clone();
+        run_stack_header_contradict.failed_tests[0].failure_class = None;
+        run_stack_header_contradict.failed_tests[0].message = None;
+        run_stack_header_contradict.failed_tests[0].stack_excerpt =
+            "com.example.OtherError: expected AssertionError: stale read\n\tat com.example.RaceTest.testRace(RaceTest.java:88)".to_string();
+        assert_eq!(
+            classify_victim_outcome(&run_stack_header_contradict, VICTIM, Some(&sig)),
+            VictimOutcome::FailedUnmatched
+        );
+
+        // 4. Genuine nested `Caused by:` exception chain under a wrapper exception matches,
+        //    including when `.worker_result.json` has >12 outer frames before `Caused by:`.
+        let wrapped_dir = tempdir().unwrap();
+        let mut outer_frames = String::from("java.util.concurrent.ExecutionException: wrapper");
+        for i in 1..=14 {
+            outer_frames.push_str(&format!("\n\tat com.example.Wrapper.f{i}(Wrapper.java:{i})"));
+        }
+        outer_frames.push_str(
+            "\nCaused by: java.lang.AssertionError: stale read\n\tat com.example.RaceTest.testRace(RaceTest.java:88)",
+        );
+        fs::write(
+            wrapped_dir.path().join(".worker_result.json"),
+            serde_json::json!({
+                "status": "fail",
+                "targetReached": true,
+                "failureClass": "java.util.concurrent.ExecutionException",
+                "failureMessage": "wrapper",
+                "stackTrace": outer_frames,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut wrapped_run = UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        apply_uninstrumented_run_dir_evidence(
+            &mut wrapped_run,
+            wrapped_dir.path(),
+            &[VICTIM.to_string()],
+        );
+        assert_eq!(
+            classify_victim_outcome(&wrapped_run, VICTIM, Some(&sig)),
+            VictimOutcome::FailedMatching
+        );
+    }
+
+    #[test]
+    fn ad_rust_02_exact_frame_parsing_preserves_explicit_outcomes_and_treats_ambiguity_unattributed()
+    {
+        // 1. Class-suffix lookalike & prose mention never match `AlphaTest#testOk`.
+        let suffix_dir = tempdir().unwrap();
+        let order = vec![A.to_string(), VICTIM.to_string()];
+        fs::write(
+            suffix_dir.path().join(".worker_result.json"),
+            serde_json::json!({
+                "status": "fail",
+                "targetReached": true,
+                "failureClass": "java.lang.RuntimeException",
+                "failureMessage": "com.example.AlphaTest.testOk() failed",
+                "stackTrace": "java.lang.RuntimeException: com.example.AlphaTest.testOk() failed\n\tat com.other.SubAlphaTest.testOk(SubAlphaTest.java:5)\n\tat org.evil.com.example.AlphaTest.testOk(AlphaTest.java:9)",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut suffix_res = UninstrumentedRunResult::default();
+        apply_uninstrumented_run_dir_evidence(&mut suffix_res, suffix_dir.path(), &order);
+        assert_eq!(suffix_res.failed_tests.len(), 1);
+        assert_eq!(
+            suffix_res.failed_tests[0].test_id, "",
+            "suffix lookalike and prose must remain unattributed"
+        );
+
+        // 2. Java 9+ module/classloader prefix parses into exact class and method components.
+        let mod_dir = tempdir().unwrap();
+        fs::write(
+            mod_dir.path().join(".worker_result.json"),
+            serde_json::json!({
+                "status": "fail",
+                "targetReached": true,
+                "failureClass": "java.lang.NullPointerException",
+                "failureMessage": "boom",
+                "stackTrace": "java.lang.NullPointerException: boom\n\tat app//com.example.AlphaTest.testOk(AlphaTest.java:3)",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut mod_res = UninstrumentedRunResult::default();
+        apply_uninstrumented_run_dir_evidence(&mut mod_res, mod_dir.path(), &order);
+        assert_eq!(mod_res.failed_tests[0].test_id, A);
+
+        // 3. Ambiguous multi-test frames in stack trace -> unattributed.
+        let ambig_dir = tempdir().unwrap();
+        fs::write(
+            ambig_dir.path().join(".worker_result.json"),
+            serde_json::json!({
+                "status": "fail",
+                "targetReached": true,
+                "failureClass": "java.lang.IllegalStateException",
+                "failureMessage": "ambiguous",
+                "stackTrace": "java.lang.IllegalStateException: ambiguous\n\tat com.example.AlphaTest.testOk(AlphaTest.java:3)\n\tat com.example.RaceTest.testRace(RaceTest.java:88)",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut ambig_res = UninstrumentedRunResult::default();
+        apply_uninstrumented_run_dir_evidence(&mut ambig_res, ambig_dir.path(), &order);
+        assert_eq!(ambig_res.failed_tests.len(), 1);
+        assert_eq!(ambig_res.failed_tests[0].test_id, "");
+
+        // 4. Conflict with explicit PASS + explicit FAIL in `events.jsonl`:
+        //    `AlphaTest#testOk` explicitly passed and `RaceTest#testRace` explicitly failed
+        //    `AssertionError`, while `.worker_result.json` stack points to `AlphaTest.testOk`.
+        //    Explicit pass/fail outcomes MUST be preserved!
+        let conflict_dir = tempdir().unwrap();
+        fs::write(
+            conflict_dir.path().join("events.jsonl"),
+            format!(
+                "{}\n{}\n",
+                format_args!(r#"{{"step":0,"t":0,"tid":"T0","kind":"STEP","op":"ASSERTION_ENTRY","loc":"","res":"{A}","detail":""}}"#),
+                format_args!(r#"{{"step":1,"t":1,"tid":"T0","kind":"STEP","op":"ASSERTION_ENTRY","loc":"","res":"{VICTIM}","detail":"AssertionError"}}"#),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            conflict_dir.path().join(".worker_result.json"),
+            serde_json::json!({
+                "status": "fail",
+                "targetReached": true,
+                "failureClass": "java.lang.AssertionError",
+                "failureMessage": "stale read",
+                "stackTrace": "java.lang.AssertionError: stale read\n\tat com.example.AlphaTest.testOk(AlphaTest.java:10)",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut conflict_res = UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        apply_uninstrumented_run_dir_evidence(&mut conflict_res, conflict_dir.path(), &order);
+        assert_eq!(conflict_res.passed_tests, vec![A.to_string()]);
+        assert_eq!(conflict_res.failed_tests.len(), 1);
+        assert_eq!(conflict_res.failed_tests[0].test_id, VICTIM);
+        assert_eq!(
+            conflict_res.failed_tests[0].message.as_deref(),
+            Some("stale read")
+        );
+
+        // 5. Explicit PASS in `events.jsonl` with no failed entry must stay in `passed_tests`
+        //    even when `.worker_result.json` stack points to that test (including single-test order).
+        let single_pass_dir = tempdir().unwrap();
+        fs::write(
+            single_pass_dir.path().join("events.jsonl"),
+            format!(
+                "{}\n",
+                format_args!(r#"{{"step":0,"t":0,"tid":"T0","kind":"STEP","op":"ASSERTION_ENTRY","loc":"","res":"{A}","detail":""}}"#),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            single_pass_dir.path().join(".worker_result.json"),
+            serde_json::json!({
+                "status": "fail",
+                "targetReached": true,
+                "failureClass": "java.lang.RuntimeException",
+                "failureMessage": "teardown boom",
+                "stackTrace": "java.lang.RuntimeException: teardown boom\n\tat com.example.AlphaTest.testOk(AlphaTest.java:15)",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut single_pass_res = UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        apply_uninstrumented_run_dir_evidence(
+            &mut single_pass_res,
+            single_pass_dir.path(),
+            &[A.to_string()],
+        );
+        assert_eq!(single_pass_res.passed_tests, vec![A.to_string()]);
+        assert_eq!(single_pass_res.failed_tests.len(), 1);
+        assert_eq!(single_pass_res.failed_tests[0].test_id, "");
+        assert_eq!(
+            classify_victim_outcome(&single_pass_res, A, None),
+            VictimOutcome::Passed
+        );
+    }
+
+    #[test]
+    fn ad_rust_05_normalize_test_id_is_runtime_aware_for_pytest_parentheses_and_jvm_sigs() {
+        let py_case1 = "test_demo.py::test_value[case(1)]";
+        let py_case2 = "test_demo.py::test_value[case(2)]";
+        assert_eq!(normalize_test_id(py_case1), py_case1);
+        assert_eq!(normalize_test_id(py_case2), py_case2);
+        assert_eq!(
+            normalize_test_id("tests/sub/test_demo.py::TestCls::test_value[a(1)-b(2)]"),
+            "tests/sub/test_demo.py::TestCls::test_value[a(1)-b(2)]"
+        );
+        assert_eq!(
+            normalize_test_id("test_value[case(1)]"),
+            "test_value[case(1)]"
+        );
+        assert!(!test_id_matches_victim(py_case1, py_case2));
+        assert!(test_id_matches_victim(py_case1, py_case1));
+
+        // JVM method parameter signatures still normalize cleanly.
+        assert_eq!(
+            normalize_test_id("com.example.RaceTest#testRace()"),
+            "com.example.RaceTest#testRace"
+        );
+        assert_eq!(
+            normalize_test_id("com.example.RaceTest#testRace(java.lang.String, int)"),
+            "com.example.RaceTest#testRace"
+        );
+        assert!(test_id_matches_victim(
+            "com.example.RaceTest#testRace",
+            "com.example.RaceTest#testRace(String)"
+        ));
+        assert!(test_id_matches_victim(
+            "com.example.RaceTest#testRace()",
+            "com.example.RaceTest"
+        ));
     }
 }

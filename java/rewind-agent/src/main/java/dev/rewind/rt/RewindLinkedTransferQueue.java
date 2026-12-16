@@ -529,15 +529,20 @@ public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> impleme
     @Override
     public boolean contains(Object o) {
         if (o == null) return false;
+        RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
         lock.lock();
         try {
             for (Entry<E> entry : items) {
-                if (!entry.cancelled && !entry.taken && o.equals(entry.value)) {
-                    return true;
+                if (!entry.cancelled && !entry.taken) {
+                    RewindScheduler.restoreHbClockReadOnly(savedClock);
+                    if (o.equals(mergeAndReturn(entry.value, entry.hb))) {
+                        return true;
+                    }
                 }
             }
             return false;
         } finally {
+            RewindScheduler.restoreHbClockReadOnly(savedClock);
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
@@ -547,6 +552,8 @@ public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> impleme
     @Override
     public boolean remove(Object o) {
         if (o == null) return false;
+        RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
+        boolean matched = false;
         lock.lock();
         try {
             Iterator<Entry<E>> it = items.iterator();
@@ -556,9 +563,11 @@ public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> impleme
                     it.remove();
                     continue;
                 }
-                if (o.equals(entry.value)) {
+                RewindScheduler.restoreHbClockReadOnly(savedClock);
+                if (o.equals(mergeAndReturn(entry.value, entry.hb))) {
                     it.remove();
                     entry.taken = true;
+                    matched = true;
                     if (entry.transfer) {
                         cond.signalAll();
                     }
@@ -567,6 +576,9 @@ public class RewindLinkedTransferQueue<E> extends LinkedTransferQueue<E> impleme
             }
             return false;
         } finally {
+            if (!matched) {
+                RewindScheduler.restoreHbClockReadOnly(savedClock);
+            }
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }

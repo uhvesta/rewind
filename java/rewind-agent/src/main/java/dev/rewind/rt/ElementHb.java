@@ -548,31 +548,51 @@ final class ElementHb {
         }
 
         @Override public boolean removeFirstOccurrence(Object o) {
-            if (o == null) {
+            if (o == null || head == null) {
                 return false;
             }
-            for (Node<E> n = head; n != null; n = n.next) {
-                if (o.equals(n.item)) {
-                    unlink(n);
+            RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
+            boolean matched = false;
+            try {
+                for (Node<E> n = head; n != null; n = n.next) {
+                    RewindScheduler.restoreHbClockReadOnly(savedClock);
                     n.acquire();
-                    return true;
+                    if (o.equals(n.item)) {
+                        unlink(n);
+                        matched = true;
+                        return true;
+                    }
+                }
+                return false;
+            } finally {
+                if (!matched) {
+                    RewindScheduler.restoreHbClockReadOnly(savedClock);
                 }
             }
-            return false;
         }
 
         @Override public boolean removeLastOccurrence(Object o) {
-            if (o == null) {
+            if (o == null || tail == null) {
                 return false;
             }
-            for (Node<E> n = tail; n != null; n = n.prev) {
-                if (o.equals(n.item)) {
-                    unlink(n);
+            RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
+            boolean matched = false;
+            try {
+                for (Node<E> n = tail; n != null; n = n.prev) {
+                    RewindScheduler.restoreHbClockReadOnly(savedClock);
                     n.acquire();
-                    return true;
+                    if (o.equals(n.item)) {
+                        unlink(n);
+                        matched = true;
+                        return true;
+                    }
+                }
+                return false;
+            } finally {
+                if (!matched) {
+                    RewindScheduler.restoreHbClockReadOnly(savedClock);
                 }
             }
-            return false;
         }
 
         @Override public boolean add(E e) {
@@ -614,15 +634,22 @@ final class ElementHb {
         }
 
         @Override public boolean contains(Object o) {
-            if (o == null) {
+            if (o == null || head == null) {
                 return false;
             }
-            for (Node<E> n = head; n != null; n = n.next) {
-                if (o.equals(n.item)) {
-                    return true;
+            RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
+            try {
+                for (Node<E> n = head; n != null; n = n.next) {
+                    RewindScheduler.restoreHbClockReadOnly(savedClock);
+                    n.acquire();
+                    if (o.equals(n.item)) {
+                        return true;
+                    }
                 }
+                return false;
+            } finally {
+                RewindScheduler.restoreHbClockReadOnly(savedClock);
             }
-            return false;
         }
 
         @Override public int size() {
@@ -785,10 +812,17 @@ final class ElementHb {
                 @Override
                 @SuppressWarnings("unchecked")
                 public int compare(Node<E> a, Node<E> b) {
-                    if (comparator != null) {
-                        return comparator.compare(a.item, b.item);
+                    RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
+                    try {
+                        a.acquire();
+                        b.acquire();
+                        if (comparator != null) {
+                            return comparator.compare(a.item, b.item);
+                        }
+                        return ((Comparable<? super E>) a.item).compareTo(b.item);
+                    } finally {
+                        RewindScheduler.restoreHbClockReadOnly(savedClock);
                     }
-                    return ((Comparable<? super E>) a.item).compareTo(b.item);
                 }
             });
         }
@@ -874,31 +908,49 @@ final class ElementHb {
         }
 
         @Override public boolean contains(Object o) {
-            if (o == null) {
+            if (o == null || pq.isEmpty()) {
                 return false;
             }
-            for (Node<E> n : pq) {
-                if (o.equals(n.item)) {
-                    return true;
+            RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
+            try {
+                for (Node<E> n : pq) {
+                    RewindScheduler.restoreHbClockReadOnly(savedClock);
+                    n.acquire();
+                    if (o.equals(n.item)) {
+                        return true;
+                    }
                 }
+                return false;
+            } finally {
+                RewindScheduler.restoreHbClockReadOnly(savedClock);
             }
-            return false;
         }
 
         @Override public boolean remove(Object o) {
-            if (o == null) {
+            if (o == null || pq.isEmpty()) {
                 return false;
             }
-            for (Iterator<Node<E>> it = pq.iterator(); it.hasNext(); ) {
-                Node<E> n = it.next();
-                if (o.equals(n.item)) {
-                    it.remove();
-                    n.linked = false;
+            RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
+            Node<E> matchedNode = null;
+            try {
+                for (Iterator<Node<E>> it = pq.iterator(); it.hasNext(); ) {
+                    Node<E> n = it.next();
+                    RewindScheduler.restoreHbClockReadOnly(savedClock);
                     n.acquire();
-                    return true;
+                    if (o.equals(n.item)) {
+                        matchedNode = n;
+                        it.remove();
+                        n.linked = false;
+                        return true;
+                    }
+                }
+                return false;
+            } finally {
+                RewindScheduler.restoreHbClockReadOnly(savedClock);
+                if (matchedNode != null) {
+                    matchedNode.acquire();
                 }
             }
-            return false;
         }
 
         @Override public void clear() {

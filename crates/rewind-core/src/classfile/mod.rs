@@ -249,4 +249,41 @@ mod tests {
         assert_eq!(single.classes_scanned, 1);
         assert!(!single.incomplete);
     }
+
+    #[test]
+    fn ad_stat_09_audit_classpath_ignores_uppercase_class_in_dir_but_allows_loose_class() {
+        let dir = tempdir().expect("tempdir");
+        let upper_dir = dir.path().join("upper_classes");
+        let lower_dir = dir.path().join("lower_classes");
+        fs::create_dir_all(upper_dir.join("com/acme")).unwrap();
+        fs::create_dir_all(lower_dir.join("com/acme")).unwrap();
+
+        // Directory with only `Plain.CLASS` yields no classes.
+        let upper_only = upper_dir.join("com/acme/Plain.CLASS");
+        fs::write(&upper_only, b"not-a-valid-class").unwrap();
+        let err = audit_classpath(std::slice::from_ref(&upper_dir), false, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no classes analysed"), "{err}");
+
+        // Coexisting `Extra.CLASS` (same dir) and `upper_dir/Plain.CLASS` (earlier entry)
+        // never shadow or corrupt `Plain.class`.
+        fs::write(lower_dir.join("com/acme/Extra.CLASS"), b"not-a-valid-class").unwrap();
+        fs::write(
+            lower_dir.join("com/acme/Plain.class"),
+            minimal_class_bytes("com/acme/Plain"),
+        )
+        .unwrap();
+        let report = audit_classpath(&[upper_dir, lower_dir], false, None, None).unwrap();
+        assert_eq!(report.classes_scanned, 1);
+        assert!(!report.incomplete);
+        assert!(report.parse_failures.is_empty());
+
+        // Explicit loose `.CLASS` entry remains accepted.
+        let loose_upper = dir.path().join("Loose.CLASS");
+        fs::write(&loose_upper, minimal_class_bytes("com/acme/Loose")).unwrap();
+        let loose_report = audit_classpath(&[loose_upper], false, None, None).unwrap();
+        assert_eq!(loose_report.classes_scanned, 1);
+        assert!(!loose_report.incomplete);
+    }
 }

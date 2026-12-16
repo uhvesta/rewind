@@ -151,7 +151,8 @@ pub enum ConfigCacheProofMode {
     /// Cold run reused an entry that already existed (e.g. `--no-clear-cache`): only reuse
     /// was observed; problems recorded when that entry was originally stored are not re-checked.
     ReuseOnly,
-    /// Neither a store nor a reuse was observed in the cold run.
+    /// Cold run did not establish an unambiguous store+reuse or reuse-only proof (e.g. cold
+    /// run neither stored nor reused, or warm reuse failed/was ambiguous).
     #[default]
     NotEstablished,
 }
@@ -889,11 +890,29 @@ where
     let undeclared_inputs: Vec<String> = undeclared_input_set.into_iter().collect();
     let remediations: Vec<String> = remediation_set.into_iter().collect();
 
-    let proof_mode = if warm_contradictory_status {
+    let cold_unambiguous_store = cold_run.exit_code == 0
+        && cold_run.cache_stored
+        && !cold_run.cache_reused
+        && !cold_run.cache_discarded
+        && cold_run.reported_problem_count == 0;
+    let cold_unambiguous_reuse = cold_run.exit_code == 0
+        && cold_run.cache_reused
+        && !cold_run.cache_stored
+        && !cold_run.cache_discarded
+        && cold_run.reported_problem_count == 0;
+    let warm_unambiguous_reuse = warm_run.exit_code == 0
+        && warm_run.cache_reused
+        && !warm_run.cache_stored
+        && !warm_run.cache_discarded
+        && warm_run.cache_miss_reason.is_none()
+        && warm_run.reported_problem_count == 0
+        && findings.is_empty();
+
+    let proof_mode = if !warm_unambiguous_reuse {
         ConfigCacheProofMode::NotEstablished
-    } else if cold_run.cache_stored {
+    } else if cold_unambiguous_store {
         ConfigCacheProofMode::StoreThenReuse
-    } else if cold_run.cache_reused {
+    } else if cold_unambiguous_reuse {
         ConfigCacheProofMode::ReuseOnly
     } else {
         ConfigCacheProofMode::NotEstablished
@@ -3388,5 +3407,84 @@ mod tests {
             "{built_benign:?}"
         );
         assert!(built_benign.contains(&"/tmp/cache".to_string()), "{built_benign:?}");
+    }
+
+    #[test]
+    fn ad_stat_10_requires_unambiguous_successful_warm_reuse_for_store_then_reuse() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        // 1. Cold run stores cleanly, warm run misses and stores again -> NotEstablished.
+        let warm_miss = two_run_report(
+            &cfg,
+            "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+            "Calculating task graph as no cached configuration is available for tasks: build\nConfiguration cache entry stored.",
+        );
+        assert!(!warm_miss.passed);
+        assert_eq!(warm_miss.proof_mode, ConfigCacheProofMode::NotEstablished);
+
+        // 2. Cold run stores cleanly, warm run exits non-zero even after printing reuse -> NotEstablished.
+        let mut call = 0usize;
+        let warm_failed_exit = verify_config_cache_with(&cfg, |_| {
+            call += 1;
+            if call == 1 {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored.".to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(GradleInvocationOutput {
+                    exit_code: 1,
+                    stdout: "Reusing configuration cache.\nConfiguration cache entry reused.\nBUILD FAILED".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert!(!warm_failed_exit.passed);
+        assert_eq!(
+            warm_failed_exit.proof_mode,
+            ConfigCacheProofMode::NotEstablished
+        );
+
+        // 3. Cold run stores cleanly, warm run discards cache -> NotEstablished.
+        let warm_discarded = two_run_report(
+            &cfg,
+            "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+            "Reusing configuration cache.\nConfiguration cache entry discarded with 1 problem.",
+        );
+        assert!(!warm_discarded.passed);
+        assert_eq!(
+            warm_discarded.proof_mode,
+            ConfigCacheProofMode::NotEstablished
+        );
+
+        // 4. Cold run stores cleanly, warm run reuses WITH problems -> NotEstablished.
+        let warm_with_problem = two_run_report(
+            &cfg,
+            "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+            "Reusing configuration cache.\nConfiguration cache entry reused with 1 problem.",
+        );
+        assert!(!warm_with_problem.passed);
+        assert_eq!(
+            warm_with_problem.proof_mode,
+            ConfigCacheProofMode::NotEstablished
+        );
+
+        // 5. Cold run stores cleanly, warm run prints no reuse/store evidence -> NotEstablished.
+        let warm_silent = two_run_report(
+            &cfg,
+            "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+            "> Task :build UP-TO-DATE\nBUILD SUCCESSFUL",
+        );
+        assert!(!warm_silent.passed);
+        assert_eq!(
+            warm_silent.proof_mode,
+            ConfigCacheProofMode::NotEstablished
+        );
     }
 }

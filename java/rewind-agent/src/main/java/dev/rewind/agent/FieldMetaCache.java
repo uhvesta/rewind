@@ -79,6 +79,7 @@ public final class FieldMetaCache {
         final Set<String> volatileFields;
         final Map<String, Integer> fieldAccessByName;
         final Map<FieldKey, FieldSpec> fieldSpecs;
+        final Set<String> declaredMethods;
         final boolean hasDescriptorSpecs;
         final boolean isEnum;
         final boolean hasMutableStaticFields;
@@ -141,6 +142,25 @@ public final class FieldMetaCache {
                 boolean hasMutableStaticFields,
                 boolean hasClinit
         ) {
+            this(internalName, superName, interfaces, declaredFields, skipFields, volatileFields,
+                    fieldAccessByName, fieldSpecs, null, hasDescriptorSpecs, isEnum, hasMutableStaticFields, hasClinit);
+        }
+
+        ClassFieldInfo(
+                String internalName,
+                String superName,
+                List<String> interfaces,
+                Set<String> declaredFields,
+                Set<String> skipFields,
+                Set<String> volatileFields,
+                Map<String, Integer> fieldAccessByName,
+                Map<FieldKey, FieldSpec> fieldSpecs,
+                Set<String> declaredMethods,
+                boolean hasDescriptorSpecs,
+                boolean isEnum,
+                boolean hasMutableStaticFields,
+                boolean hasClinit
+        ) {
             this.internalName = internalName;
             this.superName = superName;
             this.interfaces = interfaces == null || interfaces.isEmpty()
@@ -158,6 +178,9 @@ public final class FieldMetaCache {
             this.fieldSpecs = fieldSpecs == null || fieldSpecs.isEmpty()
                     ? Collections.<FieldKey, FieldSpec>emptyMap()
                     : Collections.unmodifiableMap(new HashMap<>(fieldSpecs));
+            this.declaredMethods = declaredMethods == null || declaredMethods.isEmpty()
+                    ? Collections.<String>emptySet()
+                    : Collections.unmodifiableSet(new HashSet<>(declaredMethods));
             this.hasDescriptorSpecs = hasDescriptorSpecs;
             this.isEnum = isEnum;
             Set<String> names = new HashSet<>(this.skipFields);
@@ -167,7 +190,8 @@ public final class FieldMetaCache {
             this.hasMutableStaticFields = hasMutableStaticFields;
             this.hasClinit = hasClinit;
             this.flagsSummary = buildFlagsSummary(
-                    superName, this.skipFields, this.volatileFields, this.fieldSpecs, isEnum, hasMutableStaticFields)
+                    superName, this.skipFields, this.volatileFields, this.fieldSpecs, this.declaredMethods,
+                    isEnum, hasMutableStaticFields)
                     + "|d=" + new java.util.TreeSet<>(names);
         }
 
@@ -258,11 +282,16 @@ public final class FieldMetaCache {
             return volatileFields.contains(fieldName);
         }
 
+        boolean declaresMethodSignature(String nameAndDescriptor) {
+            return nameAndDescriptor != null && declaredMethods.contains(nameAndDescriptor);
+        }
+
         private static String buildFlagsSummary(
                 String superName,
                 Set<String> skipFields,
                 Set<String> volatileFields,
                 Map<FieldKey, FieldSpec> fieldSpecs,
+                Set<String> declaredMethods,
                 boolean isEnum,
                 boolean hasMutableStaticFields
         ) {
@@ -302,6 +331,15 @@ public final class FieldMetaCache {
                 for (int i = 0; i < sortedSpecs.size(); i++) {
                     if (i > 0) sb.append(',');
                     sb.append(sortedSpecs.get(i));
+                }
+            }
+            if (!declaredMethods.isEmpty()) {
+                List<String> sortedMethods = new ArrayList<>(declaredMethods);
+                Collections.sort(sortedMethods);
+                sb.append("|m=");
+                for (int i = 0; i < sortedMethods.size(); i++) {
+                    if (i > 0) sb.append(',');
+                    sb.append(sortedMethods.get(i));
                 }
             }
             return sb.toString();
@@ -521,6 +559,46 @@ public final class FieldMetaCache {
         return isSubclassOf(loader, internalName, "java/lang/ref/ReferenceQueue");
     }
 
+    /**
+     * Returns true when {@code INVOKESTATIC ownerInternalName.methodName(descriptor)} resolves to
+     * {@code java/lang/Thread} (or {@code dev/rewind/rt/RewindThread}) rather than a subclass-defined
+     * hiding method, and false if a subclass declares that signature or the hierarchy cannot be resolved.
+     */
+    public boolean resolvesToThreadStaticMethod(
+            ClassLoader loader,
+            String ownerInternalName,
+            String methodName,
+            String descriptor
+    ) {
+        if (ownerInternalName == null || methodName == null || descriptor == null
+                || ownerInternalName.startsWith("[")) {
+            return false;
+        }
+        if ("java/lang/Thread".equals(ownerInternalName)
+                || "dev/rewind/rt/RewindThread".equals(ownerInternalName)) {
+            return true;
+        }
+        String signature = methodName + descriptor;
+        String cur = ownerInternalName;
+        int depth = 0;
+        Set<String> visited = new HashSet<>();
+        while (cur != null && !"java/lang/Object".equals(cur) && depth < 64 && visited.add(cur)) {
+            if ("java/lang/Thread".equals(cur) || "dev/rewind/rt/RewindThread".equals(cur)) {
+                return true;
+            }
+            ClassFieldInfo meta = getMeta(loader, cur);
+            if (meta == null) {
+                return false;
+            }
+            if (meta.declaresMethodSignature(signature)) {
+                return false;
+            }
+            cur = meta.superName;
+            depth++;
+        }
+        return false;
+    }
+
     private boolean isSubclassOf(ClassLoader loader, String internalName, String target1) {
         return isSubclassOf(loader, internalName, target1, null);
     }
@@ -603,6 +681,9 @@ public final class FieldMetaCache {
                 int access = field.getModifiers() | (field.isSynthetic() ? Opcodes.ACC_SYNTHETIC : 0);
                 fields.add(access, field.getName(), org.objectweb.asm.Type.getDescriptor(field.getType()));
             }
+            for (java.lang.reflect.Method method : type.getDeclaredMethods()) {
+                fields.addMethod(method.getName(), org.objectweb.asm.Type.getMethodDescriptor(method));
+            }
             Class<?> parent = type.getSuperclass();
             Class<?>[] rawIfaces = type.getInterfaces();
             List<String> ifaces = null;
@@ -626,6 +707,7 @@ public final class FieldMetaCache {
         final Set<String> volatiles = new HashSet<>();
         final Map<String, Integer> accessByName = new HashMap<>();
         final Map<FieldKey, FieldSpec> fieldSpecs = new HashMap<>();
+        final Set<String> declaredMethods = new HashSet<>();
         boolean mutable;
 
         Fields() {
@@ -655,10 +737,16 @@ public final class FieldMetaCache {
                     && (!immutableBinding || mutableReference(safeDesc))) mutable = true;
         }
 
+        void addMethod(String name, String descriptor) {
+            if (name != null && descriptor != null && !"<init>".equals(name) && !"<clinit>".equals(name)) {
+                declaredMethods.add(name + descriptor);
+            }
+        }
+
         ClassFieldInfo info(String parent, List<String> interfaces, boolean clinit) {
             return new ClassFieldInfo(
                     ownerInternalName, parent, interfaces, declared, skip, volatiles,
-                    accessByName, fieldSpecs, true, ownerIsEnum, mutable, clinit);
+                    accessByName, fieldSpecs, declaredMethods, true, ownerIsEnum, mutable, clinit);
         }
     }
 
@@ -692,6 +780,8 @@ public final class FieldMetaCache {
             public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
                 if ("<clinit>".equals(name)) {
                     clinit[0] = true;
+                } else {
+                    fields.addMethod(name, descriptor);
                 }
                 return null;
             }

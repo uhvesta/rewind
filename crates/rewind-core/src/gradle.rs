@@ -654,6 +654,86 @@ fn file_mentions_rewind_plugin(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|s| s.contains("dev.rewind.jvm"))
 }
 
+fn is_build_logic_output_root(logic_root: &Path, dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !matches!(name, "build" | "target") {
+        return false;
+    }
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    let Ok(rel_parent) = parent.strip_prefix(logic_root) else {
+        return false;
+    };
+    if rel_parent
+        .components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new("src"))
+    {
+        return false;
+    }
+    if parent == logic_root {
+        return true;
+    }
+    ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "pom.xml"]
+        .iter()
+        .any(|f| parent.join(f).is_file())
+        || parent.join("src").is_dir()
+}
+
+fn is_gradle_lockfile_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == "gradle.lockfile"
+        || (name
+            .strip_suffix(".lockfile")
+            .is_some_and(|stem| !stem.is_empty())
+            && path
+                .parent()
+                .is_some_and(|p| p.ends_with("gradle/dependency-locks")))
+}
+
+fn is_common_local_libs_jar(root: &Path, path: &Path) -> bool {
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
+    {
+        return false;
+    }
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let Some(rel_parent) = rel.parent() else {
+        return false;
+    };
+    if rel_parent.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some(
+                "build"
+                    | "target"
+                    | ".git"
+                    | ".gradle"
+                    | ".rewind"
+                    | ".rewind-rt"
+                    | ".rewind-gradle-home"
+                    | "node_modules"
+            )
+        )
+    }) {
+        return false;
+    }
+    rel_parent
+        .components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new("libs"))
+        || rel_parent
+            .file_name()
+            .is_some_and(|n| n == std::ffi::OsStr::new("lib"))
+}
+
 /// Bounded text scan for the literal `dev.rewind.jvm` in the build's root settings/build files,
 /// `gradle/libs.versions.toml`, first-level subproject build files, and `buildSrc/` / `build-logic/`.
 fn build_applies_rewind_plugin(project_dir: &Path) -> bool {
@@ -699,7 +779,8 @@ fn build_applies_rewind_plugin(project_dir: &Path) -> bool {
         }
     }
     for logic in ["buildSrc", "build-logic"] {
-        let mut stack = vec![(project_dir.join(logic), 0usize)];
+        let logic_root = project_dir.join(logic);
+        let mut stack = vec![(logic_root.clone(), 0usize)];
         let mut files = 0usize;
         while let Some((dir, depth)) = stack.pop() {
             let Ok(entries) = fs::read_dir(&dir) else {
@@ -712,7 +793,10 @@ fn build_applies_rewind_plugin(project_dir: &Path) -> bool {
                     continue;
                 };
                 if ft.is_dir() {
-                    if depth < 8 && !name.starts_with('.') && name != "build" {
+                    if depth < 8
+                        && !name.starts_with('.')
+                        && !is_build_logic_output_root(&logic_root, &path)
+                    {
                         stack.push((path, depth + 1));
                     }
                 } else if ft.is_file()
@@ -7091,11 +7175,13 @@ pub fn probe_gradle_tasks(
 }
 
 /// Cache key of a classpath probe: task, forwarded properties, init script, probe environment,
-/// the JDK the wrapper will run on, and the size+mtime of every build input Gradle reads at
+/// the JDK the wrapper will run on, and the size+mtime+SHA-256 of every build input Gradle reads at
 /// configuration time: `settings.gradle*`, `build.gradle*`, `gradle.properties`,
-/// `gradle/libs.versions.toml`, the wrapper script and `gradle/wrapper/gradle-wrapper.properties`,
-/// and every file under `buildSrc/` and `build-logic/` (their `src` included; `build`, `.gradle`
-/// and the like skipped everywhere). Other included builds are not fingerprinted.
+/// `gradle.lockfile`, `gradle/dependency-locks/*.lockfile`, `gradle/libs.versions.toml`, local
+/// `libs/*.jar` / `lib/*.jar` dependency membership, the wrapper script and
+/// `gradle/wrapper/gradle-wrapper.properties`, and every file under `buildSrc/` and `build-logic/`
+/// (their `src` included, even subdirectories named `build` or `target`; actual project output
+/// roots `build`/`target`, `.gradle`, etc. skipped). Other included builds are not fingerprinted.
 fn gradle_probe_cache_key(
     root: &Path,
     wrapper: &Path,
@@ -7104,24 +7190,39 @@ fn gradle_probe_cache_key(
     script: &str,
     env: &GradleProbeEnv,
 ) -> Result<String> {
-    let build_logic = |p: &Path| {
-        p.strip_prefix(root).ok().is_some_and(|rel| {
-            rel.starts_with("buildSrc") || rel.starts_with("build-logic")
-        })
+    let build_logic_root = |p: &Path| -> Option<PathBuf> {
+        let rel = p.strip_prefix(root).ok()?;
+        let first = rel.components().next()?.as_os_str().to_str()?;
+        if matches!(first, "buildSrc" | "build-logic") {
+            Some(root.join(first))
+        } else {
+            None
+        }
     };
+    let build_logic = |p: &Path| build_logic_root(p).is_some();
     let mut files = BTreeMap::new();
     for entry in walkdir::WalkDir::new(root).into_iter().filter_entry(|e| {
         e.depth() == 0
             || match e.file_name().to_str() {
-                Some("build" | "target" | ".git" | ".gradle" | ".rewind-rt" | "node_modules") => {
+                Some(".git" | ".gradle" | ".rewind" | ".rewind-rt" | ".rewind-gradle-home" | "node_modules") => {
                     false
+                }
+                Some("build" | "target") => {
+                    if let Some(lr) = build_logic_root(e.path()) {
+                        !is_build_logic_output_root(&lr, e.path())
+                    } else {
+                        false
+                    }
                 }
                 Some("src") => build_logic(e.path()),
                 _ => true,
             }
     }) {
         let entry = entry?;
-        if !entry.file_type().is_file() {
+        let is_file = entry.file_type().is_file()
+            || (entry.file_type().is_symlink()
+                && fs::metadata(entry.path()).is_ok_and(|m| m.is_file()));
+        if !is_file {
             continue;
         }
         let name = entry.file_name().to_string_lossy();
@@ -7130,10 +7231,12 @@ fn gradle_probe_cache_key(
             || name == "gradle.properties"
             || entry.path().ends_with("gradle/libs.versions.toml")
             || entry.path().ends_with("gradle/wrapper/gradle-wrapper.properties")
+            || is_gradle_lockfile_path(entry.path())
+            || is_common_local_libs_jar(root, entry.path())
             || entry.path() == wrapper
             || build_logic(entry.path())
         {
-            let meta = entry.metadata()?;
+            let meta = fs::metadata(entry.path())?;
             let digest = crate::hash::sha256_hex(&fs::read(entry.path())?);
             files.insert(
                 entry.path().to_owned(),
@@ -11330,5 +11433,123 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
             crate::classpath_audit::resolve_project_classpath(&root).1.kind,
             crate::classpath_audit::ClasspathSourceKind::CachedGradleProbe
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ad_stat_05_06_07_probe_cache_tracks_lockfiles_local_jar_dirs_and_build_logic_src_build_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+
+        write("settings.gradle.kts", "rootProject.name = \"ad\"\ninclude(\":sub\")\n");
+        write("build.gradle.kts", "dependencies {}\n");
+        write("sub/build.gradle.kts", "dependencies {}\n");
+        write("libs/a.jar", "jar-a");
+        write("vendor-jars/v1.jar", "vendor-1");
+
+        let wrapper = root.join("gradlew");
+        let count_file = root.join("probe-count");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho x >> \"{}\"\necho 'REWIND_TEST_TASK_PATH=:test'\necho 'REWIND_TEST_PROJECT_DIR={}'\necho 'REWIND_TEST_CLASSPATH={}:{}'\n",
+                count_file.display(),
+                root.display(),
+                root.join("libs/a.jar").display(),
+                root.join("vendor-jars/v1.jar").display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let task = make_gradle_test_task_info("test");
+        let props = GradleForwardedProperties::default();
+        let env = GradleProbeEnv::default();
+        let key = || gradle_probe_cache_key(&root, &wrapper, &task, &props, "script", &env).unwrap();
+        let probe_count = || fs::read_to_string(&count_file).unwrap().lines().count();
+
+        // 1. AD-STAT-05: root & subproject `gradle.lockfile` and `gradle/dependency-locks/*.lockfile`
+        //    invalidate the probe cache key.
+        let mut keys = vec![key()];
+        for rel in [
+            "gradle.lockfile",
+            "sub/gradle.lockfile",
+            "gradle/dependency-locks/compileClasspath.lockfile",
+            "sub/gradle/dependency-locks/runtimeClasspath.lockfile",
+        ] {
+            write(rel, "com.acme:dep:1.0\n");
+            let k = key();
+            assert!(!keys.contains(&k), "{rel} must change probe cache key");
+            keys.push(k);
+        }
+
+        // 2. AD-STAT-06: adding `libs/b.jar` and `sub/libs/c.jar` changes the probe cache key.
+        for rel in ["libs/b.jar", "sub/libs/c.jar"] {
+            write(rel, "jar-added");
+            let k = key();
+            assert!(!keys.contains(&k), "{rel} must change probe cache key");
+            keys.push(k);
+        }
+
+        // 3. AD-STAT-07: files inside `buildSrc/src/main/java/.../build/` and `target/` and
+        //    `build-logic/.../src/main/kotlin/.../build/` must NOT be pruned from probe cache key
+        //    (or plugin scan), while actual `buildSrc/build/` and `build-logic/conventions/build/`
+        //    outputs remain pruned.
+        write(
+            "build-logic/conventions/src/main/kotlin/com/acme/build/Conv.kt",
+            "package com.acme.build\n",
+        );
+        let k_bl = key();
+        assert!(!keys.contains(&k_bl));
+        keys.push(k_bl);
+
+        write(
+            "buildSrc/src/main/java/com/acme/build/Plugin.java",
+            "package com.acme.build; class Plugin {}\n",
+        );
+        let k_bs_build = key();
+        assert!(!keys.contains(&k_bs_build));
+        keys.push(k_bs_build);
+
+        write(
+            "buildSrc/src/main/java/com/acme/target/Target.java",
+            "package com.acme.target; class Target {}\n",
+        );
+        let k_bs_target = key();
+        assert!(!keys.contains(&k_bs_target));
+        let before_outputs = k_bs_target.clone();
+        keys.push(k_bs_target);
+        write("buildSrc/build/libs/buildSrc.jar", "ignored");
+        write("build-logic/conventions/build/classes/Conv.class", "ignored");
+        assert_eq!(key(), before_outputs);
+
+        // `build_applies_rewind_plugin` also reaches `buildSrc/src/.../build/`.
+        assert!(!build_applies_rewind_plugin(&root));
+        write(
+            "buildSrc/src/main/java/com/acme/build/Plugin.java",
+            "package com.acme.build; class Plugin { String id = \"dev.rewind.jvm\"; }\n",
+        );
+        assert!(build_applies_rewind_plugin(&root));
+
+        // 4. End-to-end probe_gradle_tasks_with invalidates when `libs/c.jar` or `vendor-jars/v2.jar`
+        //    is added without editing build.gradle.
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(probe_count(), 1);
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(probe_count(), 1);
+
+        write("libs/d.jar", "jar-d");
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(probe_count(), 2);
+
+        write("vendor-jars/v2.jar", "vendor-2");
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(probe_count(), 3);
     }
 }

@@ -1285,13 +1285,27 @@ fn pythonpath_sources_digest_with_cap(
     entry_symlinks.sort();
     entry_symlinks.dedup();
 
+    let covered_rewindpy_canon: HashSet<PathBuf> = rewindpy_package_roots(worker)
+        .into_iter()
+        .filter(|r| r.is_dir())
+        .filter_map(|r| fs::canonicalize(&r).ok())
+        .collect();
+
     let push_field = |buf: &mut Vec<u8>, bytes: &[u8]| {
         buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         buf.extend_from_slice(bytes);
     };
     let mut manifest: Vec<u8> = Vec::new();
     for root in dir_roots {
-        let walked = rewind_core::hash::collect_pythonpath_tree(&root, max_data_files, max_data_bytes);
+        let skip_top_rewindpy = fs::canonicalize(root.join("rewindpy"))
+            .ok()
+            .is_some_and(|rw_canon| covered_rewindpy_canon.contains(&rw_canon));
+        let walked = rewind_core::hash::collect_pythonpath_tree_with_skip_top_rewindpy(
+            &root,
+            skip_top_rewindpy,
+            max_data_files,
+            max_data_bytes,
+        );
         uncacheable |= walked.uncacheable;
         push_field(&mut manifest, b"pp-root");
         push_field(
@@ -1346,13 +1360,7 @@ fn pythonpath_sources_digest_with_cap(
     }
 }
 
-/// Digest of every `rewindpy/**/*.py` visible through the worker's PYTHONPATH entries or venv
-/// site-packages, memoized per process (sources do not change under a running CLI).
-fn rewindpy_sources_digest(worker: &PythonWorker) -> String {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static MEMO: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
-
+fn rewindpy_package_roots(worker: &PythonWorker) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = worker
         .pythonpath_entries
         .iter()
@@ -1368,6 +1376,17 @@ fn rewindpy_sources_digest(worker: &PythonWorker) -> String {
             roots.push(venv.join(lib).join("site-packages").join("rewindpy"));
         }
     }
+    roots
+}
+
+/// Digest of every `rewindpy/**/*.py` visible through the worker's PYTHONPATH entries or venv
+/// site-packages, memoized per process (sources do not change under a running CLI).
+fn rewindpy_sources_digest(worker: &PythonWorker) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static MEMO: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+
+    let roots = rewindpy_package_roots(worker);
     let mut out = String::new();
     for root in roots.into_iter().filter(|r| r.is_dir()) {
         let root_key = rewind_core::hash::encode_path_lossless(&root);
@@ -3451,5 +3470,61 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ad_rust_04_worker_fingerprint_tracks_nested_and_ambient_rewindpy_dirs() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("ad_rust_04_worker_nested_rewindpy");
+        let app = ws.path.join("app");
+        let worker_pp = ws.path.join("worker_pp");
+        let ambient_pp = ws.path.join("ambient_pp");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(worker_pp.join("rewindpy")).unwrap();
+        fs::write(worker_pp.join("rewindpy/__init__.py"), "W = 1\n").unwrap();
+        fs::create_dir_all(worker_pp.join("vendor/rewindpy")).unwrap();
+        let nested_mod = worker_pp.join("vendor/rewindpy/plugin.py");
+        fs::write(&nested_mod, "V = 1\n").unwrap();
+
+        fs::create_dir_all(ambient_pp.join("rewindpy")).unwrap();
+        let ambient_top_rw = ambient_pp.join("rewindpy/__init__.py");
+        fs::write(&ambient_top_rw, "AMB = 1\n").unwrap();
+        fs::create_dir_all(ambient_pp.join("vendor/rewindpy")).unwrap();
+        let ambient_nested_rw = ambient_pp.join("vendor/rewindpy/mod.py");
+        fs::write(&ambient_nested_rw, "AMB_NESTED = 1\n").unwrap();
+
+        env::set_var("PYTHONPATH", &ambient_pp);
+        let mut worker = sample_worker(vec![app.clone(), worker_pp]);
+        worker.project_root = app;
+        let req = sample_req();
+
+        let fp0 = worker.launch_fingerprint(&req);
+        // Editing nested `vendor/rewindpy/plugin.py` inside worker_pp invalidates fingerprint.
+        fs::write(&nested_mod, "V = 2\n").unwrap();
+        let fp1 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp0, fp1,
+            "mutating nested vendor/rewindpy inside PYTHONPATH must invalidate launch_fingerprint"
+        );
+
+        // Editing nested `vendor/rewindpy/mod.py` inside ambient PYTHONPATH invalidates fingerprint.
+        fs::write(&ambient_nested_rw, "AMB_NESTED = 2\n").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp1, fp2,
+            "mutating nested vendor/rewindpy inside ambient PYTHONPATH must invalidate launch_fingerprint"
+        );
+
+        // Editing top-level `ambient_pp/rewindpy/__init__.py` (NOT covered by rewindpy_sources_digest)
+        // also invalidates fingerprint.
+        fs::write(&ambient_top_rw, "AMB = 2\n").unwrap();
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp2, fp3,
+            "mutating uncovered top-level rewindpy in ambient PYTHONPATH must invalidate launch_fingerprint"
+        );
     }
 }

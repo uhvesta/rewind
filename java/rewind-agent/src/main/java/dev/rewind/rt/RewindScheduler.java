@@ -4780,6 +4780,26 @@ public final class RewindScheduler {
         return (scoped != null && scoped.sessionEpoch == currentSessionEpoch()) ? scoped.clock : null;
     }
 
+    static ScopedHb snapshotHbClockReadOnly() {
+        return withManagedSession(null, (sched, me) ->
+                new ScopedHb(sched.sessionEpoch, vcClone(me.hbClock)));
+    }
+
+    static void restoreHbClockReadOnly(ScopedHb saved) {
+        if (saved != null && saved.clock != null) {
+            withManagedSession(null, (sched, me) -> {
+                if (saved.sessionEpoch == sched.sessionEpoch) {
+                    long selfTick = (me.id >= 0 && me.id < me.hbClock.length) ? me.hbClock[me.id] : 0L;
+                    me.hbClock = vcClone(saved.clock);
+                    if (me.id >= 0 && me.id < me.hbClock.length && selfTick > me.hbClock[me.id]) {
+                        me.hbClock[me.id] = selfTick;
+                    }
+                }
+                return null;
+            });
+        }
+    }
+
     public static void mergeHbClock(long[] clock) {
         if (clock != null) withManagedThread(null, me -> me.hbClock = vcMerge(me.hbClock, clock));
     }

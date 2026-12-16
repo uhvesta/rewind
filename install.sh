@@ -433,6 +433,40 @@ verify_bin_destinations() {
 
 CALLER_PWD="$(pwd -P)"
 
+resolve_tmp_base() {
+  local raw="${TMPDIR:-/tmp}"
+  if [[ -z "$raw" ]]; then
+    raw="/tmp"
+  fi
+  case "$raw" in
+    /*) ;;
+    *)
+      if [[ "$CALLER_PWD" == "/" ]]; then
+        raw="/$raw"
+      else
+        raw="$CALLER_PWD/$raw"
+      fi
+      ;;
+  esac
+  if [[ ! -d "$raw" ]]; then
+    mkdir -p "$raw"
+  fi
+  local phys
+  phys="$(cd "$raw" 2>/dev/null && pwd -P)" || {
+    echo "Error: cannot resolve TMPDIR '$raw' to a physical directory" >&2
+    exit 1
+  }
+  if [[ "$phys" != "/" ]]; then
+    phys="${phys%/}"
+  fi
+  printf '%s\n' "$phys"
+}
+
+ABS_TMP_BASE="$(resolve_tmp_base)"
+export TMPDIR="$ABS_TMP_BASE"
+ABS_TMP_PREFIX="$ABS_TMP_BASE"
+[[ "$ABS_TMP_PREFIX" == "/" ]] && ABS_TMP_PREFIX=""
+
 SCRIPT_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -447,7 +481,7 @@ if [[ -n "${REWIND_SRC_DIR:-}" ]]; then
 elif [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/Cargo.toml" && -d "$SCRIPT_DIR/crates/rewind-core" ]]; then
   SRC_DIR="$SCRIPT_DIR"
 else
-  TMP_DIR="$(mktemp -d)"
+  TMP_DIR="$(mktemp -d "$ABS_TMP_PREFIX/rewind-src.XXXXXX")"
   echo "Cloning $REPO_URL..."
   git clone --depth 1 "$REPO_URL" "$TMP_DIR" >/dev/null
   SRC_DIR="$(cd "$TMP_DIR" && pwd -P)"
@@ -478,12 +512,9 @@ HAVE_JAVA=false
 if command -v java >/dev/null 2>&1 && command -v javac >/dev/null 2>&1 \
    && java -version >/dev/null 2>&1 && javac -version >/dev/null 2>&1; then
   HAVE_JAVA=true
-  INSTALL_TMP_BASE="${TMPDIR:-/tmp}"
-  INSTALL_TMP_BASE="${INSTALL_TMP_BASE%/}"
-  [[ -z "$INSTALL_TMP_BASE" ]] && INSTALL_TMP_BASE="/tmp"
-  JAR_RESOLVE_DIR="$(mktemp -d "$INSTALL_TMP_BASE/rewind-jar-resolve.XXXXXX")"
+  JAR_RESOLVE_DIR="$(mktemp -d "$ABS_TMP_PREFIX/rewind-jar-resolve.XXXXXX")"
   JAR_RESOLVE_INIT="$JAR_RESOLVE_DIR/resolve.gradle"
-  JAR_OUTPUTS_FILE="$(mktemp "$INSTALL_TMP_BASE/rewind-jar-outputs.XXXXXX")"
+  JAR_OUTPUTS_FILE="$(mktemp "$ABS_TMP_PREFIX/rewind-jar-outputs.XXXXXX")"
   cat > "$JAR_RESOLVE_INIT" <<'EOF'
 gradle.projectsEvaluated {
   def outPath = System.getProperty("rewind.jarOutputsFile")
@@ -639,10 +670,7 @@ PYEOF
   fi
 }
 
-CARGO_TMP_BASE="${TMPDIR:-/tmp}"
-CARGO_TMP_BASE="${CARGO_TMP_BASE%/}"
-[[ -z "$CARGO_TMP_BASE" ]] && CARGO_TMP_BASE="/tmp"
-CARGO_JSON_TMP="$(mktemp "$CARGO_TMP_BASE/rewind-cargo-build.XXXXXX")"
+CARGO_JSON_TMP="$(mktemp "$ABS_TMP_PREFIX/rewind-cargo-build.XXXXXX")"
 
 if [[ "$HAVE_JAVA" == "true" ]]; then
   unset REWIND_SKIP_JVM_EMBED
@@ -678,7 +706,7 @@ done
 # Validate embedded JVM/Gradle artifacts from the freshly built binary in an
 # isolated staging directory BEFORE replacing any existing binaries in BIN_DIR.
 if [[ "$HAVE_JAVA" == "true" ]]; then
-  EMBED_VERIFY_DIR="$(mktemp -d "$CARGO_TMP_BASE/rewind-embed-verify.XXXXXX")"
+  EMBED_VERIFY_DIR="$(mktemp -d "$ABS_TMP_PREFIX/rewind-embed-verify.XXXXXX")"
   mkdir -p "$EMBED_VERIFY_DIR/bin" "$EMBED_VERIFY_DIR/home" "$EMBED_VERIFY_DIR/extract"
   cp "$BUILT_REWIND" "$EMBED_VERIFY_DIR/bin/rewind"
   chmod +x "$EMBED_VERIFY_DIR/bin/rewind"

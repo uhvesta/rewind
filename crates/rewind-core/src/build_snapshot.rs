@@ -452,8 +452,12 @@ fn normalize_extra_output_rel_key(raw: &str) -> Result<String> {
     if raw.is_empty() {
         bail!("output_files entry must not be empty");
     }
-    let replaced = raw.replace('\\', "/");
-    let raw_path = Path::new(&replaced);
+    let replaced = if cfg!(windows) {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let raw_path = Path::new(replaced.as_ref());
     if raw_path.is_absolute() {
         bail!("output_files entry '{raw}' must be relative to the project directory");
     }
@@ -464,7 +468,12 @@ fn normalize_extra_output_rel_key(raw: &str) -> Result<String> {
                 let s = part.to_str().ok_or_else(|| {
                     anyhow!("output_files entry '{raw}' contains non-UTF-8 path component")
                 })?;
-                if s.is_empty() || s == "." || s == ".." || s.contains(['/', '\\', '\0']) {
+                let has_invalid_sep = if cfg!(windows) {
+                    s.contains(['/', '\\', '\0'])
+                } else {
+                    s.contains(['/', '\0'])
+                };
+                if s.is_empty() || s == "." || s == ".." || has_invalid_sep {
                     bail!("invalid output_files component '{s}' in '{raw}'");
                 }
                 parts.push(s);
@@ -618,6 +627,15 @@ fn hash_file_payload(
     Ok(())
 }
 
+fn is_excluded_snapshot_input_path(rel: &Path, excluded_outputs: &BTreeSet<String>) -> bool {
+    let rel_norm = lexically_normalize(rel);
+    excluded_outputs.iter().any(|ex| {
+        let ex_norm = lexically_normalize(Path::new(ex));
+        !ex_norm.as_os_str().is_empty()
+            && (rel_norm == ex_norm || rel_norm.starts_with(&ex_norm))
+    })
+}
+
 fn hash_project_inputs_dir(
     root: &Path,
     dir: &Path,
@@ -643,13 +661,10 @@ fn hash_project_inputs_dir(
         let rel = path
             .strip_prefix(root)
             .with_context(|| format!("path '{}' is outside root '{}'", path.display(), root.display()))?;
-        let rel_posix = normalize_slash(&rel.to_string_lossy());
-        if excluded_outputs
-            .iter()
-            .any(|ex| rel_posix == *ex || rel_posix.starts_with(&format!("{ex}/")))
-        {
+        if is_excluded_snapshot_input_path(rel, excluded_outputs) {
             continue;
         }
+        let rel_posix = normalize_slash(&rel.to_string_lossy());
 
         if ft.is_dir() {
             if matches!(
@@ -1923,10 +1938,33 @@ fn probe_capability_snapshot(prober: &dyn CapabilityProber, host_os: &str, host_
     }
 }
 
+fn is_windows_origin_path(raw: &str) -> bool {
+    if cfg!(windows) {
+        return true;
+    }
+    let b = raw.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix("\\\\") {
+        if !rest.is_empty() && !rest.starts_with('\\') && rest.contains('\\') {
+            return true;
+        }
+    }
+    false
+}
+
 fn normalize_slash(raw: &str) -> String {
-    raw.replace('\\', "/")
-        .trim_start_matches("./")
-        .to_string()
+    let converted = if is_windows_origin_path(raw) {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let mut s = converted.as_ref();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.to_string()
 }
 
 fn collect_allowlist_mounts(
@@ -2733,10 +2771,14 @@ fn extract_first_quoted_string(arg: &str) -> Option<String> {
 }
 
 fn is_trace_abs_path(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    path.starts_with('/')
-        || path.starts_with('\\')
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    if cfg!(windows) {
+        let bytes = path.as_bytes();
+        path.starts_with('/')
+            || path.starts_with('\\')
+            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    } else {
+        path.starts_with('/') || is_windows_origin_path(path)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3904,11 +3946,15 @@ fn collect_declared_path_aliases(
     raw: &str,
     out: &mut BTreeSet<String>,
 ) {
-    let replaced = raw.replace('\\', "/");
+    let replaced = if is_windows_origin_path(raw) {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
     if replaced.is_empty() {
         return;
     }
-    let p = Path::new(&replaced);
+    let p = Path::new(replaced.as_ref());
     let vm_ws = Path::new(DEFAULT_VM_WORKSPACE);
 
     let insert_clean_rel = |rel: &Path, out: &mut BTreeSet<String>| {
@@ -3994,6 +4040,25 @@ fn collect_declared_path_aliases(
             insert_clean_rel(p, out);
         }
         insert_clean_rel(canon_rel, out);
+        if let Some((parent, leaf)) = split_parent_and_leaf(replaced.as_ref(), p) {
+            let parent_resolved = if parent.as_os_str().is_empty() {
+                Some(canonical_project.to_path_buf())
+            } else {
+                step_path_with_symlinks(
+                    canonical_project.to_path_buf(),
+                    &parent,
+                    Some(canonical_project),
+                )
+            };
+            if let Some(rp) = parent_resolved {
+                let leaf_resolved = rp.join(leaf);
+                if let Ok(rel) = leaf_resolved.strip_prefix(canonical_project) {
+                    insert_clean_rel(rel, out);
+                } else if let Ok(rel) = leaf_resolved.strip_prefix(norm_project) {
+                    insert_clean_rel(rel, out);
+                }
+            }
+        }
     }
 }
 
@@ -4267,18 +4332,74 @@ fn resolve_abs_with_symlinks(abs_path: &Path) -> PathBuf {
         .unwrap_or_else(|| abs_path.to_path_buf())
 }
 
+fn split_parent_and_leaf<'a>(raw: &str, p: &'a Path) -> Option<(PathBuf, &'a std::ffi::OsStr)> {
+    if raw.ends_with('/')
+        || (cfg!(windows) && raw.ends_with('\\'))
+        || raw == "."
+        || raw == ".."
+        || raw.ends_with("/.")
+        || raw.ends_with("/..")
+        || (cfg!(windows) && (raw.ends_with("\\.") || raw.ends_with("\\..")))
+    {
+        return None;
+    }
+    let mut comps: Vec<Component<'a>> = p.components().collect();
+    let Some(Component::Normal(leaf)) = comps.pop() else {
+        return None;
+    };
+    let parent: PathBuf = comps.into_iter().collect();
+    Some((parent, leaf))
+}
+
 fn resolve_trace_path_in_project(
     raw_path: &str,
     project_dir: &Path,
     canonical_project: &Path,
 ) -> Option<String> {
+    resolve_trace_path_in_project_with_leaf_policy(raw_path, project_dir, canonical_project, true)
+}
+
+fn resolve_trace_path_in_project_with_leaf_policy(
+    raw_path: &str,
+    project_dir: &Path,
+    canonical_project: &Path,
+    follow_leaf_symlink: bool,
+) -> Option<String> {
     if raw_path.is_empty() || raw_path == "." {
         return None;
     }
-    let p = Path::new(raw_path);
+    let normalized_raw = if is_windows_origin_path(raw_path) {
+        std::borrow::Cow::Owned(raw_path.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(raw_path)
+    };
+    let p = Path::new(normalized_raw.as_ref());
     let vm_ws = Path::new(DEFAULT_VM_WORKSPACE);
+    let leaf_split = if !follow_leaf_symlink {
+        split_parent_and_leaf(normalized_raw.as_ref(), p)
+    } else {
+        None
+    };
+
     let rel_str = if p.is_absolute() {
-        let resolved_p = if !vm_ws.exists() {
+        let resolved_p = if let Some((parent, leaf)) = leaf_split {
+            let resolved_parent = if !vm_ws.exists() {
+                if parent == vm_ws {
+                    canonical_project.to_path_buf()
+                } else if let Ok(vm_rel) = parent.strip_prefix(vm_ws) {
+                    step_path_with_symlinks(
+                        canonical_project.to_path_buf(),
+                        vm_rel,
+                        Some(canonical_project),
+                    )?
+                } else {
+                    resolve_abs_with_symlinks(&parent)
+                }
+            } else {
+                resolve_abs_with_symlinks(&parent)
+            };
+            resolved_parent.join(leaf)
+        } else if !vm_ws.exists() {
             if let Ok(vm_rel) = p.strip_prefix(vm_ws) {
                 step_path_with_symlinks(
                     canonical_project.to_path_buf(),
@@ -4302,7 +4423,16 @@ fn resolve_trace_path_in_project(
             return None;
         }
     } else {
-        let resolved_abs = resolve_abs_with_symlinks(&canonical_project.join(p));
+        let resolved_abs = if let Some((parent, leaf)) = leaf_split {
+            let parent_abs = if parent.as_os_str().is_empty() {
+                canonical_project.to_path_buf()
+            } else {
+                canonical_project.join(&parent)
+            };
+            resolve_abs_with_symlinks(&parent_abs).join(leaf)
+        } else {
+            resolve_abs_with_symlinks(&canonical_project.join(p))
+        };
         if let Ok(rel) = resolved_abs.strip_prefix(canonical_project) {
             normalize_slash(&rel.to_string_lossy())
         } else {
@@ -4412,9 +4542,13 @@ pub fn audit_build_syscalls_from_trace(
             }
             return;
         }
-        if let Some(rel) =
-            resolve_trace_path_in_project(raw_path, &cfg.project_dir, &canonical_project)
-        {
+        let follow_leaf = !matches!(op, BuildSyscallOp::Rename | BuildSyscallOp::Unlink);
+        if let Some(rel) = resolve_trace_path_in_project_with_leaf_policy(
+            raw_path,
+            &cfg.project_dir,
+            &canonical_project,
+            follow_leaf,
+        ) {
             if is_gradle_scaffolding_path(&rel) {
                 return;
             }
@@ -8643,5 +8777,209 @@ mod tests {
             ],
             "filename whitespace must be preserved throughout audit: {reads:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ad_stat_03_unix_preserves_literal_backslashes_in_syscall_auditing() {
+        assert_eq!(normalize_slash("config\\input.txt"), "config\\input.txt");
+        assert_eq!(normalize_slash("./config\\input.txt"), "config\\input.txt");
+        assert_eq!(
+            normalize_slash("C:\\proj\\config\\input.txt"),
+            "C:/proj/config/input.txt"
+        );
+        assert_eq!(
+            normalize_slash("\\\\server\\share\\config\\input.txt"),
+            "//server/share/config/input.txt"
+        );
+        assert!(!is_trace_abs_path("\\rel-backslash.txt"));
+        assert!(is_trace_abs_path("C:\\proj\\a.txt"));
+        assert!(is_trace_abs_path("\\\\server\\share\\a.txt"));
+
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::create_dir_all(proj.path().join("config")).unwrap();
+        fs::write(proj.path().join("config/input.txt"), "slash\n").unwrap();
+        fs::write(proj.path().join("config\\input.txt"), "backslash\n").unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":app",
+                    "inputFiles": ["config/input.txt"],
+                    "outputFiles": ["out/result.txt"]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let p = proj.path().display().to_string();
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+
+        // Reading `config/input.txt` is declared, while reading literal `config\input.txt`
+        // (and writing literal `out\result.txt` or `\\leading.txt`) MUST be flagged.
+        let trace = format!(
+            "\
+10 openat(AT_FDCWD, \"{p}/config/input.txt\", O_RDONLY) = 3
+10 openat(AT_FDCWD, \"{p}/config\\\\input.txt\", O_RDONLY) = 4
+10 openat(AT_FDCWD, \"config\\\\input.txt\", O_RDONLY) = 5
+10 openat(AT_FDCWD, \"\\\\leading.txt\", O_RDONLY) = 6
+10 openat(AT_FDCWD, \"{p}/out\\\\result.txt\", O_WRONLY|O_CREAT, 0644) = 7
+"
+        );
+        let rep = audit_build_syscalls_from_trace(&cfg, &trace, "strace").unwrap();
+        assert!(!rep.passed, "{rep:#?}");
+        let reads: Vec<&str> = rep.undeclared_reads.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(reads, vec!["config\\input.txt", "\\leading.txt"]);
+        let writes: Vec<&str> = rep.undeclared_writes.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(writes, vec!["out\\result.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ad_stat_04_rename_and_unlink_preserve_leaf_symlink_names() {
+        use std::os::unix::fs::symlink;
+
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::create_dir_all(proj.path().join("outputs")).unwrap();
+        fs::write(proj.path().join("outputs/target.txt"), "ok\n").unwrap();
+        fs::create_dir_all(proj.path().join("real_out")).unwrap();
+        symlink(proj.path().join("real_out"), proj.path().join("linked_out")).unwrap();
+        symlink(
+            proj.path().join("outputs/target.txt"),
+            proj.path().join("outputs/staged-link"),
+        )
+        .unwrap();
+        // Simulate post-rename state where `unexpected-link` exists as a symlink to `outputs/target.txt`,
+        // plus an undeclared `unlink-alias` symlink pointing to `outputs/target.txt`.
+        symlink(
+            proj.path().join("outputs/target.txt"),
+            proj.path().join("unexpected-link"),
+        )
+        .unwrap();
+        symlink(
+            proj.path().join("outputs/target.txt"),
+            proj.path().join("unlink-alias"),
+        )
+        .unwrap();
+        symlink(
+            proj.path().join("outputs/target.txt"),
+            proj.path().join("unexpected-renameat"),
+        )
+        .unwrap();
+        symlink(
+            proj.path().join("outputs/target.txt"),
+            proj.path().join("unexpected-renameat2"),
+        )
+        .unwrap();
+
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":app",
+                    "outputDirs": ["outputs", "linked_out"]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let p = proj.path().display().to_string();
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+
+        let trace = format!(
+            "\
+10 rename(\"{p}/outputs/staged-link\", \"{p}/unexpected-link\") = 0
+10 renameat(AT_FDCWD, \"{p}/outputs/staged-link\", AT_FDCWD, \"{p}/unexpected-renameat\") = 0
+10 renameat2(AT_FDCWD, \"{p}/linked_out/staged-in-linked\", AT_FDCWD, \"{p}/unexpected-renameat2\", 0) = 0
+10 unlink(\"{p}/unlink-alias\") = 0
+10 unlinkat(AT_FDCWD, \"{p}/unlinkat-alias\", 0) = 0
+"
+        );
+        let rep = audit_build_syscalls_from_trace(&cfg, &trace, "strace").unwrap();
+        assert!(!rep.passed, "{rep:#?}");
+        let writes: Vec<&str> = rep.undeclared_writes.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            writes,
+            vec![
+                "unexpected-link",
+                "unexpected-renameat",
+                "unexpected-renameat2",
+                "unlink-alias",
+                "unlinkat-alias",
+            ],
+            "expected all undeclared rename/unlink leaf names to be caught: {writes:?}"
+        );
+
+        // Also ensure unlinking an undeclared symlink pointing to a declared output file
+        // (when only `outputs/target.txt` is declared, not `outputs/staged-link`) is caught.
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":app",
+                    "outputFiles": ["outputs/target.txt"]
+                }]
+            }"#,
+        )
+        .unwrap();
+        let trace_leaf_only = format!(
+            "10 unlinkat(AT_FDCWD, \"{p}/outputs/staged-link\", 0) = 0\n"
+        );
+        let rep_leaf = audit_build_syscalls_from_trace(&cfg, &trace_leaf_only, "strace").unwrap();
+        assert!(!rep_leaf.passed, "{rep_leaf:#?}");
+        assert_eq!(
+            rep_leaf
+                .undeclared_writes
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["outputs/staged-link"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ad_stat_08_snapshot_input_hashing_does_not_exclude_unix_backslash_filenames() {
+        let proj = tempdir().unwrap();
+        fs::create_dir_all(proj.path().join("generated")).unwrap();
+        fs::write(proj.path().join("generated/result.txt"), "excluded-v1\n").unwrap();
+        fs::write(proj.path().join("generated\\result.txt"), "input-v1\n").unwrap();
+
+        let excluded = collect_tracked_extra_outputs(
+            proj.path(),
+            &["generated/result.txt".to_string()],
+        )
+        .unwrap();
+        assert!(excluded.contains("generated/result.txt"));
+
+        let fp1 = compute_project_input_fingerprint(proj.path(), &excluded).unwrap();
+
+        // Mutating excluded `generated/result.txt` must NOT change the input fingerprint.
+        fs::write(proj.path().join("generated/result.txt"), "excluded-v2\n").unwrap();
+        let fp2 = compute_project_input_fingerprint(proj.path(), &excluded).unwrap();
+        assert_eq!(fp1, fp2);
+
+        // Mutating literal `generated\result.txt` MUST change the input fingerprint.
+        fs::write(proj.path().join("generated\\result.txt"), "input-v2\n").unwrap();
+        let fp3 = compute_project_input_fingerprint(proj.path(), &excluded).unwrap();
+        assert_ne!(fp1, fp3);
     }
 }

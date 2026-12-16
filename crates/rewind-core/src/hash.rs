@@ -588,7 +588,7 @@ impl TreeWalkOutput {
 enum TreeWalkFilter {
     PythonProject,
     PythonExtraRoot,
-    PythonpathRoot,
+    PythonpathRoot { skip_top_rewindpy: bool },
     AllFiles,
 }
 
@@ -598,7 +598,7 @@ impl TreeWalkFilter {
             self,
             TreeWalkFilter::PythonProject
                 | TreeWalkFilter::PythonExtraRoot
-                | TreeWalkFilter::PythonpathRoot
+                | TreeWalkFilter::PythonpathRoot { .. }
         )
     }
 }
@@ -616,8 +616,24 @@ pub struct PythonpathTreeWalk {
 /// Walk an external `PYTHONPATH` directory root for fingerprinting (`rewindpy-cli`), sharing
 /// `rewind_core::hash`'s lossless path encoding, sorted directory-entry tracking, `__pycache__`
 /// filtering, Cargo `target/` skipping, and project data-file caps.
+///
+/// Only the top-level `<root>/rewindpy` directory is skipped (when `rewindpy_sources_digest()`
+/// already tracks it); nested directories named `rewindpy` (e.g. `vendor/rewindpy/`) and regular
+/// files named `rewindpy` are collected.
 pub fn collect_pythonpath_tree(
     root: &Path,
+    max_data_files: usize,
+    max_data_bytes: u64,
+) -> PythonpathTreeWalk {
+    collect_pythonpath_tree_with_skip_top_rewindpy(root, true, max_data_files, max_data_bytes)
+}
+
+/// Variant of [`collect_pythonpath_tree`] allowing the caller to skip only the exact top-level
+/// `<root>/rewindpy` package directory when it is already covered by `rewindpy_sources_digest()`,
+/// or walk all `rewindpy` directories (`skip_top_rewindpy = false`).
+pub fn collect_pythonpath_tree_with_skip_top_rewindpy(
+    root: &Path,
+    skip_top_rewindpy: bool,
     max_data_files: usize,
     max_data_bytes: u64,
 ) -> PythonpathTreeWalk {
@@ -631,7 +647,7 @@ pub fn collect_pythonpath_tree(
         root,
         root,
         "",
-        TreeWalkFilter::PythonpathRoot,
+        TreeWalkFilter::PythonpathRoot { skip_top_rewindpy },
         None,
         &mut ancestors,
         &mut followed_symlinks,
@@ -815,24 +831,31 @@ pub fn is_ignored_python_project_file(path: &Path) -> bool {
 
 fn should_collect_file(path: &Path, filter: TreeWalkFilter) -> bool {
     match filter {
-        TreeWalkFilter::PythonProject | TreeWalkFilter::PythonExtraRoot => {
-            !is_ignored_python_project_file(path)
-        }
-        TreeWalkFilter::PythonpathRoot => {
-            !is_ignored_python_project_file(path)
-                && path.file_name() != Some(OsStr::new("rewindpy"))
-        }
+        TreeWalkFilter::PythonProject
+        | TreeWalkFilter::PythonExtraRoot
+        | TreeWalkFilter::PythonpathRoot { .. } => !is_ignored_python_project_file(path),
         TreeWalkFilter::AllFiles => true,
     }
 }
 
-fn is_skipped_python_dir(name: &OsStr, path: &Path, filter: TreeWalkFilter) -> bool {
+fn is_skipped_python_dir(
+    name: &OsStr,
+    path: &Path,
+    dir: &Path,
+    root: &Path,
+    filter: TreeWalkFilter,
+) -> bool {
     if !filter.is_python_tree() {
         return false;
     }
-    is_excluded_py_name(name)
-        || (filter == TreeWalkFilter::PythonpathRoot && name == OsStr::new("rewindpy"))
-        || should_skip_python_target_dir(path)
+    let skip_top_rewindpy = matches!(
+        filter,
+        TreeWalkFilter::PythonpathRoot {
+            skip_top_rewindpy: true
+        }
+    ) && dir == root
+        && name == OsStr::new("rewindpy");
+    is_excluded_py_name(name) || skip_top_rewindpy || should_skip_python_target_dir(path)
 }
 
 fn collect_tree_recursive(
@@ -898,7 +921,7 @@ fn collect_tree_recursive(
                     }
                 }
                 Ok(meta) if meta.is_dir() => {
-                    if is_skipped_python_dir(&name, &path, filter) {
+                    if is_skipped_python_dir(&name, &path, dir, root, filter) {
                         continue;
                     }
                     let Ok(canon) = fs::canonicalize(&path) else {
@@ -951,7 +974,12 @@ fn collect_tree_recursive(
                     if (in_pycache_dir && is_pycache_bytecode_ext(&path))
                         || (filter.is_python_tree()
                             && (is_excluded_py_name(&name)
-                                || (filter == TreeWalkFilter::PythonpathRoot
+                                || (matches!(
+                                    filter,
+                                    TreeWalkFilter::PythonpathRoot {
+                                        skip_top_rewindpy: true
+                                    }
+                                ) && dir == root
                                     && name == OsStr::new("rewindpy"))
                                 || is_pycache_dir_name(&name)))
                     {
@@ -963,7 +991,7 @@ fn collect_tree_recursive(
                 }
             }
         } else if ft.is_dir() {
-            if is_skipped_python_dir(&name, &path, filter) {
+            if is_skipped_python_dir(&name, &path, dir, root, filter) {
                 continue;
             }
             if let Some(skip) = skip_subtree_canon {
@@ -9469,5 +9497,62 @@ mod tests {
                 assert!(w_raw.dirs.contains(&"ns_%ff".to_string()));
             }
         }
+    }
+
+    #[test]
+    fn ad_rust_04_collect_pythonpath_tree_keeps_nested_rewindpy_and_regular_files() {
+        let dir = tempdir().unwrap();
+        let ext = dir.path().join("ext");
+        fs::create_dir_all(ext.join("rewindpy")).unwrap();
+        fs::write(ext.join("rewindpy/__init__.py"), "TOP = 1\n").unwrap();
+        fs::create_dir_all(ext.join("vendor/rewindpy/sub")).unwrap();
+        fs::write(ext.join("vendor/rewindpy/__init__.py"), "NESTED = 1\n").unwrap();
+        fs::write(ext.join("vendor/rewindpy/sub/mod.py"), "SUB = 1\n").unwrap();
+        fs::create_dir_all(ext.join("bin")).unwrap();
+        fs::write(ext.join("bin/rewindpy"), "data\n").unwrap();
+
+        // Default `collect_pythonpath_tree` skips only top-level `ext/rewindpy`, keeping
+        // nested `vendor/rewindpy/` and regular files named `rewindpy`.
+        let walked_skip_top =
+            collect_pythonpath_tree(&ext, MAX_PYTHON_PROJECT_DATA_FILES, MAX_PYTHON_PROJECT_DATA_BYTES);
+        assert!(!walked_skip_top.dirs.iter().any(|d| d == "rewindpy"));
+        assert!(!walked_skip_top
+            .files
+            .iter()
+            .any(|(rel, _)| rel.starts_with("rewindpy/")));
+        assert!(walked_skip_top
+            .dirs
+            .iter()
+            .any(|d| d == "vendor/rewindpy"));
+        assert!(walked_skip_top
+            .files
+            .iter()
+            .any(|(rel, _)| rel == "vendor/rewindpy/__init__.py"));
+        assert!(walked_skip_top
+            .files
+            .iter()
+            .any(|(rel, _)| rel == "vendor/rewindpy/sub/mod.py"));
+        assert!(walked_skip_top
+            .files
+            .iter()
+            .any(|(rel, _)| rel == "bin/rewindpy"));
+
+        // With `skip_top_rewindpy = false` (e.g. ambient PYTHONPATH root not tracked by
+        // `rewindpy_sources_digest`), top-level `ext/rewindpy/` is also collected.
+        let walked_all = collect_pythonpath_tree_with_skip_top_rewindpy(
+            &ext,
+            false,
+            MAX_PYTHON_PROJECT_DATA_FILES,
+            MAX_PYTHON_PROJECT_DATA_BYTES,
+        );
+        assert!(walked_all.dirs.iter().any(|d| d == "rewindpy"));
+        assert!(walked_all
+            .files
+            .iter()
+            .any(|(rel, _)| rel == "rewindpy/__init__.py"));
+        assert!(walked_all
+            .files
+            .iter()
+            .any(|(rel, _)| rel == "vendor/rewindpy/__init__.py"));
     }
 }

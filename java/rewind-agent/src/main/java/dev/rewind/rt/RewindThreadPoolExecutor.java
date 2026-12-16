@@ -15,6 +15,8 @@ import java.util.Objects;
 import java.util.Spliterator;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
+import java.util.concurrent.DelayQueue;
+import java.util.concurrent.Delayed;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionHandler;
@@ -113,6 +115,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         this.workQueue = workQueue;
         this.threadFactory = threadFactory;
         this.rejectedHandler = handler;
+        if (workQueue instanceof RewindDelayQueue<?>) {
+            ((RewindDelayQueue<?>) workQueue).addHeadChangeListener(this::onDelayQueueHeadChanged);
+        }
         if (RewindScheduler.isCheckResourceLeaksActive()) {
             this.createdLoc = RewindHooks.captureUserCallerLoc();
         } else {
@@ -226,6 +231,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
     public void execute(Runnable command) {
         if (command == null) throw new NullPointerException();
         boolean rejected = false;
+        boolean callTerminated = false;
+        Throwable primary = null;
         lock.lock();
         try {
             reconcileTaskHbIfExcessLocked();
@@ -252,18 +259,83 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 if (activePool == 0 && maximumPoolSize > 0) {
                     spawnWorkerLocked(null);
                 } else {
-                    taskAvailable.signal();
+                    signalTaskAvailableLocked();
                 }
             } else if (activePool < maximumPoolSize) {
                 spawnWorkerLocked(command);
             } else {
                 rejected = true;
             }
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            unlockIfHeld();
+            if (lock.isHeldByCurrentThread()) {
+                callTerminated = checkTerminatedLocked();
+                unlockIfHeld();
+            }
+            invokeTerminatedAfterUnlock(callTerminated, primary);
         }
         if (rejected) {
             rejectedHandler.rejectedExecution(command, this);
+        }
+    }
+
+    private void signalTaskAvailableLocked() {
+        if (workQueue instanceof DelayQueue<?>) {
+            taskAvailable.signalAll();
+        } else {
+            taskAvailable.signal();
+        }
+    }
+
+    private void onDelayQueueHeadChanged() {
+        if (lock.isHeldByCurrentThread()) {
+            taskAvailable.signalAll();
+            return;
+        }
+        lock.lock();
+        try {
+            taskAvailable.signalAll();
+        } finally {
+            unlockIfHeld();
+        }
+    }
+
+    private long peekWorkQueueDelayNanosLocked() {
+        if (workQueue instanceof RewindDelayQueue<?>) {
+            return ((RewindDelayQueue<?>) workQueue).peekDelayNanos();
+        }
+        if (workQueue instanceof DelayQueue<?>) {
+            RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
+            try {
+                Runnable head = workQueue.peek();
+                if (head == null) {
+                    return Long.MIN_VALUE;
+                }
+                if (head instanceof Delayed) {
+                    return Math.max(0L, ((Delayed) head).getDelay(TimeUnit.NANOSECONDS));
+                }
+                return 0L;
+            } finally {
+                RewindScheduler.restoreHbClockReadOnly(savedClock);
+            }
+        }
+        return Long.MIN_VALUE;
+    }
+
+    private void invokeTerminatedAfterUnlock(boolean callTerminated, Throwable primary) {
+        if (!callTerminated) {
+            return;
+        }
+        if (primary == null) {
+            terminated();
+            return;
+        }
+        try {
+            terminated();
+        } catch (Throwable suppressed) {
+            primary.addSuppressed(suppressed);
         }
     }
 
@@ -284,11 +356,24 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             rt.setPriority(t.getPriority());
             t = rt;
         }
+        int addedIdx = workers.size();
         workers.add(t);
-        if (workers.size() > largestPoolSize) {
-            largestPoolSize = workers.size();
+        boolean started = false;
+        try {
+            t.start();
+            started = true;
+            if (workers.size() > largestPoolSize) {
+                largestPoolSize = workers.size();
+            }
+        } finally {
+            if (!started) {
+                if (addedIdx < workers.size() && workers.get(addedIdx) == t) {
+                    workers.remove(addedIdx);
+                } else {
+                    workers.remove(t);
+                }
+            }
         }
-        t.start();
     }
 
     private void workerLoop(Runnable firstTask, long[] firstTaskHb) {
@@ -331,24 +416,43 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                             long ka = keepAliveTimeNs;
                             int activePool = workers.size() - retiringWorkers;
                             boolean overMax = activePool > maximumPoolSize;
-                            boolean canTimeout = allowCoreTimeOut || activePool > corePoolSize;
+                            boolean canTimeout = (allowCoreTimeOut || activePool > corePoolSize)
+                                    && (activePool > 1 || isQueuesEmptyLocked());
                             if (overMax || (canTimeout && (ka <= 0L || (timedWait && remainingNanos <= 0L)))) {
                                 countedRetiring = true;
                                 retiringWorkers++;
                                 return;
                             }
-                            boolean timed = canTimeout && ka > 0L;
-                            if (timed) {
+                            boolean timedKeepAlive = canTimeout && ka > 0L;
+                            if (timedKeepAlive) {
                                 remainingNanos = !timedWait ? ka : Math.min(remainingNanos, ka);
                                 timedWait = true;
                             } else {
                                 timedWait = false;
                                 remainingNanos = -1L;
                             }
+                            long headDelayNanos = peekWorkQueueDelayNanosLocked();
+                            boolean hasHeadDelay = headDelayNanos >= 0L;
+                            long waitNanos;
+                            if (timedKeepAlive && hasHeadDelay) {
+                                waitNanos = Math.min(remainingNanos, headDelayNanos);
+                            } else if (timedKeepAlive) {
+                                waitNanos = remainingNanos;
+                            } else if (hasHeadDelay) {
+                                waitNanos = headDelayNanos;
+                            } else {
+                                waitNanos = -1L;
+                            }
                             idleWorkers++;
                             try {
-                                if (timed) {
-                                    remainingNanos = taskAvailable.awaitNanos(remainingNanos);
+                                if (waitNanos >= 0L) {
+                                    long rem = taskAvailable.awaitNanos(waitNanos);
+                                    if (timedKeepAlive) {
+                                        long elapsed = rem <= 0L
+                                                ? RewindScheduler.satAdd(waitNanos, -rem)
+                                                : Math.max(0L, waitNanos - rem);
+                                        remainingNanos = Math.max(0L, remainingNanos - elapsed);
+                                    }
                                 } else {
                                     taskAvailable.await();
                                 }
@@ -423,6 +527,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             completedAbruptly = true;
         } finally {
             boolean callTerminated = false;
+            Throwable pendingSpawnFailure = null;
             lock.lock();
             try {
                 if (countedActive) {
@@ -442,14 +547,20 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                         && ((!isQueuesEmptyLocked() && (workers.isEmpty()
                         || (completedAbruptly && liveAfterRemove < maximumPoolSize)))
                         || (completedAbruptly && !shutdown && liveAfterRemove < corePoolSize))) {
-                    spawnWorkerLocked(null);
+                    try {
+                        spawnWorkerLocked(null);
+                    } catch (Throwable t) {
+                        pendingSpawnFailure = t;
+                    }
                 }
                 callTerminated = checkTerminatedLocked();
             } finally {
                 unlockIfHeld();
             }
-            if (callTerminated) {
-                terminated();
+            try {
+                invokeTerminatedAfterUnlock(callTerminated, pendingSpawnFailure);
+            } catch (Throwable t) {
+                pendingSpawnFailure = t;
             }
             if (uncaught != null) {
                 Thread current = Thread.currentThread();
@@ -462,6 +573,15 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     } catch (Throwable ignored) {
                     }
                 }
+            }
+            if (pendingSpawnFailure != null) {
+                if (pendingSpawnFailure instanceof RuntimeException) {
+                    throw (RuntimeException) pendingSpawnFailure;
+                }
+                if (pendingSpawnFailure instanceof Error) {
+                    throw (Error) pendingSpawnFailure;
+                }
+                throw new RuntimeException(pendingSpawnFailure);
             }
         }
     }
@@ -572,7 +692,21 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             remaining = new ArrayList<>(handoffQueue);
             handoffQueue.clear();
             workQueue.drainTo(remaining);
-            taskHb.clear();
+            if (!workQueue.isEmpty()) {
+                Object[] residual = workQueue instanceof ElementHb.BookkeepingQueue
+                        ? ((ElementHb.BookkeepingQueue) workQueue).snapshotItemsWithoutHb()
+                        : workQueue.toArray();
+                for (Object item : residual) {
+                    if (workQueue.remove(item) && item instanceof Runnable) {
+                        remaining.add((Runnable) item);
+                    }
+                }
+            }
+            if (isQueuesEmptyLocked()) {
+                taskHb.clear();
+            } else {
+                reconcileTaskHbLocked();
+            }
             taskAvailable.signalAll();
             for (Thread w : workers) {
                 w.interrupt();
@@ -812,6 +946,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
     @Override
     public void setCorePoolSize(int corePoolSize) {
         if (corePoolSize < 0) throw new IllegalArgumentException();
+        boolean callTerminated = false;
+        Throwable primary = null;
         lock.lock();
         try {
             if (corePoolSize > this.maximumPoolSize) {
@@ -829,8 +965,15 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 }
             }
             taskAvailable.signalAll();
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            unlockIfHeld();
+            if (lock.isHeldByCurrentThread()) {
+                callTerminated = checkTerminatedLocked();
+                unlockIfHeld();
+            }
+            invokeTerminatedAfterUnlock(callTerminated, primary);
         }
     }
 
@@ -931,6 +1074,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
 
     @Override
     public boolean prestartCoreThread() {
+        boolean callTerminated = false;
+        Throwable primary = null;
         lock.lock();
         try {
             if (workers.size() - retiringWorkers < corePoolSize && !shutdown) {
@@ -938,8 +1083,15 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 return true;
             }
             return false;
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            unlockIfHeld();
+            if (lock.isHeldByCurrentThread()) {
+                callTerminated = checkTerminatedLocked();
+                unlockIfHeld();
+            }
+            invokeTerminatedAfterUnlock(callTerminated, primary);
         }
     }
 
@@ -1033,7 +1185,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     if (!workQueueSuppliesPerNodeHb()) {
                         taskHb.put(e);
                     }
-                    taskAvailable.signal();
+                    signalTaskAvailableLocked();
                 }
                 return added;
             } finally {
@@ -1053,7 +1205,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     if (!workQueueSuppliesPerNodeHb()) {
                         taskHb.put(e);
                     }
-                    taskAvailable.signal();
+                    signalTaskAvailableLocked();
                     return;
                 }
             } finally {
@@ -1071,7 +1223,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 if (!workQueueSuppliesPerNodeHb() && taskHb.size() < handoffQueue.size() + workQueue.size()) {
                     taskHb.putWithClock(e, epoch, snap);
                 }
-                taskAvailable.signal();
+                signalTaskAvailableLocked();
             } finally {
                 unlockIfHeld();
             }
@@ -1090,7 +1242,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     if (!workQueueSuppliesPerNodeHb()) {
                         taskHb.put(e);
                     }
-                    taskAvailable.signal();
+                    signalTaskAvailableLocked();
                     return true;
                 }
             } finally {
@@ -1112,7 +1264,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     if (!workQueueSuppliesPerNodeHb() && taskHb.size() < handoffQueue.size() + workQueue.size()) {
                         taskHb.putWithClock(e, epoch, snap);
                     }
-                    taskAvailable.signal();
+                    signalTaskAvailableLocked();
                 } finally {
                     unlockIfHeld();
                 }

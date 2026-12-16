@@ -122,6 +122,44 @@ internal object RewindCacheExplainSupport {
         val dependsOn: List<String>
     )
 
+    internal fun collectTaskDependencies(
+        task: Task,
+        precomputedDependsOn: Collection<String> = emptyList()
+    ): List<String> {
+        val deps = TreeSet<String>()
+        for (p in precomputedDependsOn) {
+            if (p != task.path && !isRewindInternalTaskPath(p)) {
+                deps.add(p)
+            }
+        }
+        runCatching {
+            for (d in task.taskDependencies.getDependencies(task)) {
+                if (d.path != task.path && !isRewindInternalTaskPath(d.path)) {
+                    deps.add(d.path)
+                }
+            }
+        }
+        runCatching {
+            for (d in task.inputs.files.buildDependencies.getDependencies(task)) {
+                if (d.path != task.path && !isRewindInternalTaskPath(d.path)) {
+                    deps.add(d.path)
+                }
+            }
+        }
+        val cpDeps = when (task) {
+            is AbstractCompile -> runCatching { task.classpath.buildDependencies.getDependencies(task) }.getOrDefault(emptySet())
+            is Test -> runCatching { task.classpath.buildDependencies.getDependencies(task) }.getOrDefault(emptySet())
+            is JavaExec -> runCatching { task.classpath.buildDependencies.getDependencies(task) }.getOrDefault(emptySet())
+            else -> emptySet()
+        }
+        for (d in cpDeps) {
+            if (d.path != task.path && !isRewindInternalTaskPath(d.path)) {
+                deps.add(d.path)
+            }
+        }
+        return deps.toList()
+    }
+
     internal fun collectTaskOutputsAndDependencies(
         task: Task,
         rootDir: File,
@@ -165,51 +203,20 @@ internal object RewindCacheExplainSupport {
             }
         }
 
-        val deps = TreeSet<String>()
-        for (p in precomputedDependsOn) {
-            if (p != task.path && !isRewindInternalTaskPath(p)) {
-                deps.add(p)
-            }
-        }
-        runCatching {
-            for (d in task.taskDependencies.getDependencies(task)) {
-                if (d.path != task.path && !isRewindInternalTaskPath(d.path)) {
-                    deps.add(d.path)
-                }
-            }
-        }
-        runCatching {
-            for (d in task.inputs.files.buildDependencies.getDependencies(task)) {
-                if (d.path != task.path && !isRewindInternalTaskPath(d.path)) {
-                    deps.add(d.path)
-                }
-            }
-        }
-        val cpDeps = when (task) {
-            is AbstractCompile -> runCatching { task.classpath.buildDependencies.getDependencies(task) }.getOrDefault(emptySet())
-            is Test -> runCatching { task.classpath.buildDependencies.getDependencies(task) }.getOrDefault(emptySet())
-            is JavaExec -> runCatching { task.classpath.buildDependencies.getDependencies(task) }.getOrDefault(emptySet())
-            else -> emptySet()
-        }
-        for (d in cpDeps) {
-            if (d.path != task.path && !isRewindInternalTaskPath(d.path)) {
-                deps.add(d.path)
-            }
-        }
-
         return TaskOutputsAndDeps(
             outputFiles = outputFiles.toList(),
             outputDirs = outputDirs.toList(),
-            dependsOn = deps.toList()
+            dependsOn = collectTaskDependencies(task, precomputedDependsOn)
         )
     }
 
-    fun captureTaskFingerprint(
+    internal fun captureTaskFingerprint(
         task: Task,
         projectDir: File,
         rootDir: File,
         fileHashCache: ConcurrentHashMap<String, String>? = null,
-        precomputedDependsOn: Collection<String> = emptyList()
+        precomputedDependsOn: Collection<String> = emptyList(),
+        precomputedEffectiveInputs: RewindHermeticityAuditor.EffectiveTaskInputs? = null
     ): TaskFingerprint {
         val rootPath = rootDir.canonicalFile.toPath().normalize()
         val inputProps = RewindHermeticityAuditor.collectTaskInputPropertiesPreservingPaths(task)
@@ -220,32 +227,28 @@ internal object RewindCacheExplainSupport {
         val byPath = TreeMap<String, InputFileFingerprint>()
         val emptyInputDirs = TreeSet<String>()
         runCatching {
-            val files = RewindHermeticityAuditor.collectMatchedInputFiles(task)
-            for (file in files) {
-                val (rawKeyPath, _) = RewindHermeticityAuditor.displayPathPreservingSymlinks(file, rootDir, rootPath)
-                val p = file.canonicalFile.toPath().normalize()
-                val canonKeyPath = if (p.startsWith(rootPath)) {
-                    RewindHermeticityAuditor.displayPath(p, rootPath)
-                } else {
-                    p.toString().replace(File.separatorChar, '/')
-                }
-                val size = if (Files.isRegularFile(p)) file.length() else 0L
-                val mtime = if (Files.exists(p)) file.lastModified() else 0L
+            val effectiveInputs = precomputedEffectiveInputs
+                ?: RewindHermeticityAuditor.collectEffectiveTaskInputs(task)
+            val snapshots = RewindHermeticityAuditor.snapshotMatchedInputFiles(
+                effectiveInputs.matchedFiles,
+                rootDir,
+                rootPath
+            )
+            for ((keyPath, snap) in snapshots) {
+                val p = snap.canonicalPath
+                val f = snap.file
+                val size = if (Files.isRegularFile(p)) f.length() else 0L
+                val mtime = if (Files.exists(p)) f.lastModified() else 0L
                 val hash = if (Files.isRegularFile(p)) {
                     runCatching { RewindArtifactAuditor.sha256(p.toFile()) }.getOrNull()
                 } else {
                     null
                 }
-                if (!byPath.containsKey(rawKeyPath)) {
-                    byPath[rawKeyPath] = InputFileFingerprint(rawKeyPath, size, mtime, hash)
-                }
-                if (canonKeyPath != rawKeyPath && !byPath.containsKey(canonKeyPath)) {
-                    byPath[canonKeyPath] = InputFileFingerprint(canonKeyPath, size, mtime, hash)
-                }
+                byPath[keyPath] = InputFileFingerprint(keyPath, size, mtime, hash)
             }
             emptyInputDirs.addAll(
                 RewindHermeticityAuditor.collectFormattedDirectoryPaths(
-                    RewindHermeticityAuditor.collectDeclaredEmptyInputDirs(task),
+                    effectiveInputs.emptyInputDirs,
                     rootDir,
                     rootPath
                 )

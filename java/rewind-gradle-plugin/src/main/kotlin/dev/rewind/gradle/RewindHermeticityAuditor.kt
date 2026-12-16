@@ -826,7 +826,30 @@ internal object RewindHermeticityAuditor {
         val declaredOutputs: List<String>,
         val classpathRoots: List<String>,
         val tempDirPath: String?,
-        val inputPropKeys: List<String>
+        val inputPropKeys: List<String>,
+        val emptyInputDirs: List<String> = emptyList()
+    )
+
+    internal data class EffectiveTaskInputs(
+        val matchedFiles: List<File>,
+        val emptyInputDirs: Set<File>
+    )
+
+    internal data class EffectiveInputFileSnapshot(
+        val key: String,
+        val insideRoot: Boolean,
+        val file: File,
+        val canonicalPath: Path
+    )
+
+    internal data class PreExecutionManifestSnapshot(
+        val taskPath: String,
+        val isTestTask: Boolean,
+        val hasActions: Boolean,
+        val inputProperties: Map<String, String>,
+        val inputFiles: Map<String, String>,
+        val emptyInputDirs: List<String>,
+        val dependsOn: List<String>
     )
 
     internal fun hasParentSegment(path: Path): Boolean {
@@ -953,11 +976,18 @@ internal object RewindHermeticityAuditor {
             }
         }
 
+        val rootPath = rootDir.canonicalFile.toPath().normalize()
         val nodes = tasks.sortedBy { it.path }.map { t ->
-            val declaredInputs = runCatching { t.inputs.files.files }.getOrDefault(emptySet())
+            val effectiveInputs = collectEffectiveTaskInputs(t)
+            val declaredInputs = effectiveInputs.matchedFiles
                 .map { it.canonicalFile.toPath().normalize().toString() }
                 .distinct()
                 .sorted()
+            val emptyInputDirs = collectFormattedDirectoryPaths(
+                effectiveInputs.emptyInputDirs,
+                rootDir,
+                rootPath
+            ).toList()
             val declaredOutputs = runCatching { t.outputs.files.files }.getOrDefault(emptySet())
                 .map { it.canonicalFile.toPath().normalize().toString() }
                 .distinct()
@@ -983,7 +1013,8 @@ internal object RewindHermeticityAuditor {
                 declaredOutputs = declaredOutputs,
                 classpathRoots = classpathRoots,
                 tempDirPath = tempDirPath,
-                inputPropKeys = inputPropKeys
+                inputPropKeys = inputPropKeys,
+                emptyInputDirs = emptyInputDirs
             )
         }
         return serializeSerializedTaskGraph(nodes)
@@ -1001,7 +1032,8 @@ internal object RewindHermeticityAuditor {
                 "declaredOutputs" to n.declaredOutputs,
                 "classpathRoots" to n.classpathRoots,
                 "tempDirPath" to n.tempDirPath,
-                "inputPropKeys" to n.inputPropKeys
+                "inputPropKeys" to n.inputPropKeys,
+                "emptyInputDirs" to n.emptyInputDirs
             )
         }
         return RewindJson.write(list)
@@ -1029,7 +1061,8 @@ internal object RewindHermeticityAuditor {
                 declaredOutputs = RewindJson.asStringList(obj["declaredOutputs"]),
                 classpathRoots = RewindJson.asStringList(obj["classpathRoots"]),
                 tempDirPath = RewindJson.asString(obj["tempDirPath"]),
-                inputPropKeys = RewindJson.asStringList(obj["inputPropKeys"])
+                inputPropKeys = RewindJson.asStringList(obj["inputPropKeys"]),
+                emptyInputDirs = RewindJson.asStringList(obj["emptyInputDirs"])
             )
         }
     }
@@ -1065,6 +1098,7 @@ internal object RewindHermeticityAuditor {
             ancestors[n.taskPath] = collectAncestors(fullPreds, n.taskPath)
             val inSet = LinkedHashSet<Path>()
             n.declaredInputs.forEach { inSet.add(resolveNormalizedPath(it, rootDir)) }
+            n.emptyInputDirs.forEach { inSet.add(resolveNormalizedPath(it, rootDir)) }
             observedInputs[n.taskPath].orEmpty().forEach { inSet.add(canonicalizePath(it)) }
             taskInputs[n.taskPath] = inSet.toList()
 
@@ -2151,13 +2185,53 @@ internal object RewindHermeticityAuditor {
         runs = emptyList()
     )
 
-    internal fun collectTaskManifestEntry(
-        task: Task,
-        state: TaskState,
+    internal fun collectEffectiveTaskInputs(task: Task): EffectiveTaskInputs =
+        EffectiveTaskInputs(
+            matchedFiles = collectMatchedInputFiles(task),
+            emptyInputDirs = collectDeclaredEmptyInputDirs(task)
+        )
+
+    internal fun snapshotMatchedInputFiles(
+        matchedFiles: Iterable<File>,
         rootDir: File,
-        includeTestReports: Boolean,
-        precomputedDependsOn: Collection<String> = emptyList()
-    ): TaskIoManifestEntry {
+        rootPath: Path
+    ): Map<String, EffectiveInputFileSnapshot> {
+        val byKey = java.util.TreeMap<String, EffectiveInputFileSnapshot>()
+        for (file in matchedFiles) {
+            val (rawKey, rawInside) = displayPathPreservingSymlinks(file, rootDir, rootPath)
+            val p = file.canonicalFile.toPath().normalize()
+            val canonInside = p.startsWith(rootPath)
+            val canonKey = if (canonInside) {
+                displayPath(p, rootPath)
+            } else {
+                p.toString().replace(File.separatorChar, '/')
+            }
+            if (!byKey.containsKey(rawKey)) {
+                byKey[rawKey] = EffectiveInputFileSnapshot(
+                    key = rawKey,
+                    insideRoot = rawInside,
+                    file = file,
+                    canonicalPath = p
+                )
+            }
+            if (canonKey != rawKey && !byKey.containsKey(canonKey)) {
+                byKey[canonKey] = EffectiveInputFileSnapshot(
+                    key = canonKey,
+                    insideRoot = canonInside,
+                    file = p.toFile(),
+                    canonicalPath = p
+                )
+            }
+        }
+        return byKey
+    }
+
+    internal fun captureTaskManifestInputs(
+        task: Task,
+        rootDir: File,
+        precomputedDependsOn: Collection<String> = emptyList(),
+        precomputedEffectiveInputs: EffectiveTaskInputs? = null
+    ): PreExecutionManifestSnapshot {
         val rootPath = rootDir.canonicalFile.toPath().normalize()
         val inputProps = LinkedHashMap<String, String>()
         runCatching {
@@ -2170,48 +2244,54 @@ internal object RewindHermeticityAuditor {
         val inputFiles = LinkedHashMap<String, String>()
         val emptyInputDirs = java.util.TreeSet<String>()
         runCatching {
-            val files = collectMatchedInputFiles(task)
-            val sortedEntries = java.util.TreeMap<String, String>()
-            for (file in files) {
-                val (rawKey, rawInside) = displayPathPreservingSymlinks(file, rootDir, rootPath)
-                val rawVal = if (rawInside) {
-                    runCatching { RewindArtifactAuditor.sha256(file) }.getOrElse { "unreadable" }
-                } else if (file.isFile) {
-                    "${file.length()}:${file.lastModified()}"
+            val effectiveInputs = precomputedEffectiveInputs ?: collectEffectiveTaskInputs(task)
+            val snapshots = snapshotMatchedInputFiles(effectiveInputs.matchedFiles, rootDir, rootPath)
+            for ((key, snap) in snapshots) {
+                val value = if (snap.insideRoot) {
+                    runCatching { RewindArtifactAuditor.sha256(snap.file) }.getOrElse { "unreadable" }
+                } else if (Files.isRegularFile(snap.canonicalPath)) {
+                    "${snap.file.length()}:${snap.file.lastModified()}"
                 } else {
                     "missing"
                 }
-                sortedEntries.putIfAbsent(rawKey, rawVal)
-
-                val p = file.canonicalFile.toPath().normalize()
-                val canonInside = p.startsWith(rootPath)
-                val canonKey = if (canonInside) {
-                    displayPath(p, rootPath)
-                } else {
-                    p.toString().replace(File.separatorChar, '/')
-                }
-                if (canonKey != rawKey) {
-                    val canonVal = if (canonInside) {
-                        runCatching { RewindArtifactAuditor.sha256(p.toFile()) }.getOrElse { "unreadable" }
-                    } else if (Files.isRegularFile(p)) {
-                        "${file.length()}:${file.lastModified()}"
-                    } else {
-                        "missing"
-                    }
-                    sortedEntries.putIfAbsent(canonKey, canonVal)
-                }
+                inputFiles[key] = value
             }
-            inputFiles.putAll(sortedEntries)
 
             emptyInputDirs.addAll(
                 collectFormattedDirectoryPaths(
-                    collectDeclaredEmptyInputDirs(task),
+                    effectiveInputs.emptyInputDirs,
                     rootDir,
                     rootPath
                 )
             )
         }
 
+        val dependsOn = runCatching {
+            RewindCacheExplainSupport.collectTaskDependencies(task, precomputedDependsOn)
+        }.getOrElse {
+            precomputedDependsOn.toSortedSet().toList()
+        }
+
+        return PreExecutionManifestSnapshot(
+            taskPath = task.path,
+            isTestTask = task is Test,
+            hasActions = task.actions.isNotEmpty(),
+            inputProperties = inputProps,
+            inputFiles = inputFiles,
+            emptyInputDirs = emptyInputDirs.toList(),
+            dependsOn = dependsOn
+        )
+    }
+
+    internal fun mergeTaskManifestOutputsAndOutcome(
+        preCaptured: PreExecutionManifestSnapshot,
+        task: Task,
+        state: TaskState,
+        rootDir: File,
+        includeTestReports: Boolean,
+        precomputedDependsOn: Collection<String> = emptyList()
+    ): TaskIoManifestEntry {
+        val rootPath = rootDir.canonicalFile.toPath().normalize()
         val tempDirPath = runCatching { task.temporaryDir.canonicalFile.toPath().normalize() }.getOrNull()
         val outputFiles = LinkedHashMap<String, String>()
         runCatching {
@@ -2236,20 +2316,43 @@ internal object RewindHermeticityAuditor {
         val filteredOutputDirs = outputsAndDeps.outputDirs.filterNot {
             RewindArtifactAuditor.isExcludedArtifactPath(it, includeTestReports)
         }
+        val mergedDependsOn = (preCaptured.dependsOn + outputsAndDeps.dependsOn).toSortedSet().toList()
 
         return TaskIoManifestEntry(
-            taskPath = task.path,
+            taskPath = preCaptured.taskPath,
             didWork = state.didWork,
             skipped = state.skipped,
-            isTestTask = task is Test,
-            hasActions = task.actions.isNotEmpty(),
-            inputProperties = inputProps,
-            inputFiles = inputFiles,
+            isTestTask = preCaptured.isTestTask,
+            hasActions = preCaptured.hasActions,
+            inputProperties = preCaptured.inputProperties,
+            inputFiles = preCaptured.inputFiles,
             outputFiles = outputFiles,
-            dependsOn = outputsAndDeps.dependsOn,
+            dependsOn = mergedDependsOn,
             outputDirs = filteredOutputDirs,
             inputDirs = emptyList(),
-            emptyInputDirs = emptyInputDirs.toList()
+            emptyInputDirs = preCaptured.emptyInputDirs
+        )
+    }
+
+    internal fun collectTaskManifestEntry(
+        task: Task,
+        state: TaskState,
+        rootDir: File,
+        includeTestReports: Boolean,
+        precomputedDependsOn: Collection<String> = emptyList()
+    ): TaskIoManifestEntry {
+        val preCaptured = captureTaskManifestInputs(
+            task = task,
+            rootDir = rootDir,
+            precomputedDependsOn = precomputedDependsOn
+        )
+        return mergeTaskManifestOutputsAndOutcome(
+            preCaptured = preCaptured,
+            task = task,
+            state = state,
+            rootDir = rootDir,
+            includeTestReports = includeTestReports,
+            precomputedDependsOn = precomputedDependsOn
         )
     }
 
@@ -4265,13 +4368,23 @@ internal object RewindHermeticityAuditor {
         }
     }
 
+    private fun buildMatchedInputPathList(matchedFiles: Iterable<File>): List<Path> {
+        val out = LinkedHashSet<Path>()
+        for (f in matchedFiles) {
+            out.add(resolvePathPreservingSymlinks(f.toPath()))
+            out.add(f.canonicalFile.toPath().normalize())
+        }
+        return out.toList()
+    }
+
     internal fun analyzeUndeclaredInputs(
         tasks: List<Task>,
         rootDir: File,
         tracedFiles: Map<String, Set<Path>>,
         tracedEnv: Map<String, Set<String>>,
         tracedSysProps: Map<String, Set<String>>,
-        taskOutcomes: Map<String, CacheTaskOutcome>
+        taskOutcomes: Map<String, CacheTaskOutcome>,
+        precomputedEffectiveInputs: Map<String, EffectiveTaskInputs> = emptyMap()
     ): List<UndeclaredInputFinding> {
         val rootPath = rootDir.canonicalFile.toPath().normalize()
         val userHomePath = System.getProperty("user.home")?.trim()?.takeIf { it.isNotEmpty() }
@@ -4294,8 +4407,9 @@ internal object RewindHermeticityAuditor {
         for (task in tasks.sortedBy { it.path }) {
             if (task.actions.isEmpty() || task.name.startsWith("rewind")) continue
 
-            val declaredInputFileSet = runCatching { task.inputs.files.files }.getOrDefault(emptySet())
-            val declaredInputs = declaredInputFileSet.map { it.canonicalFile.toPath().normalize() }
+            val effectiveInputs = precomputedEffectiveInputs[task.path] ?: collectEffectiveTaskInputs(task)
+            val declaredInputFileSet = effectiveInputs.matchedFiles.toSet()
+            val declaredInputs = buildMatchedInputPathList(effectiveInputs.matchedFiles)
             val declaredOutputs = runCatching { task.outputs.files.files }.getOrDefault(emptySet())
                 .map { it.canonicalFile.toPath().normalize() }
             val classpathRoots = when (task) {
@@ -4712,6 +4826,8 @@ abstract class RewindAuditService :
     private val processResourcesOutputDirs = Collections.synchronizedSet(LinkedHashSet<Path>())
     private val precomputedPredecessors = ConcurrentHashMap<String, Set<String>>()
     private val syntheticMustRunAfterEdges = ConcurrentHashMap<String, Set<String>>()
+    private val preExecutionManifestInputs = ConcurrentHashMap<String, RewindHermeticityAuditor.PreExecutionManifestSnapshot>()
+    private val preExecutionEffectiveInputs = ConcurrentHashMap<String, RewindHermeticityAuditor.EffectiveTaskInputs>()
 
     internal fun addConfigLeaks(leaks: List<RewindHermeticityAuditor.ConfigLeakFinding>) {
         if (leaks.isNotEmpty()) {
@@ -4840,7 +4956,30 @@ abstract class RewindAuditService :
                 RewindTracingProperties.activeInstance()?.recordConfigReads = false
                 testTaskPaths[task.path] = (task is Test)
                 recordObservedIo(task)
-                captureExplainFingerprintIfEnabled(task, overwrite = true)
+                val captureManifest = shouldCaptureTaskManifest()
+                val captureExplain = parameters.explainCache.getOrElse(false) &&
+                    task.actions.isNotEmpty() && task.name != "rewindExplainCache"
+                val effectiveInputs = if (captureManifest || captureExplain || traceTaskIo) {
+                    RewindHermeticityAuditor.collectEffectiveTaskInputs(task)
+                } else {
+                    null
+                }
+                if (effectiveInputs != null && traceTaskIo) {
+                    preExecutionEffectiveInputs[task.path] = effectiveInputs
+                }
+                if (effectiveInputs != null && captureManifest) {
+                    preExecutionManifestInputs[task.path] = RewindHermeticityAuditor.captureTaskManifestInputs(
+                        task = task,
+                        rootDir = parameters.rootDir.get().asFile,
+                        precomputedDependsOn = precomputedPredecessors[task.path].orEmpty(),
+                        precomputedEffectiveInputs = effectiveInputs
+                    )
+                }
+                captureExplainFingerprintIfEnabled(
+                    task,
+                    overwrite = true,
+                    precomputedEffectiveInputs = effectiveInputs
+                )
                 ioTracer?.beforeTask(task)
                 if (traceTaskIo) {
                     RewindTaskIoObserver.enterTask(task.path)
@@ -4861,6 +5000,13 @@ abstract class RewindAuditService :
         })
     }
 
+    private fun shouldCaptureTaskManifest(): Boolean {
+        val captureDirPath = parameters.auditCaptureDir.orNull?.takeIf { it.isNotBlank() }
+        val passiveOutputs = parameters.passiveMode.getOrElse(false) &&
+            (parameters.auditOutputs.getOrElse(false) || !parameters.compareDir.orNull.isNullOrBlank())
+        return captureDirPath != null || passiveOutputs
+    }
+
     private fun projectPathOf(taskPath: String): String {
         val idx = taskPath.lastIndexOf(':')
         return if (idx <= 0) ":" else taskPath.substring(0, idx)
@@ -4872,7 +5018,11 @@ abstract class RewindAuditService :
         return if (!mapped.isNullOrBlank()) File(mapped) else rootDir
     }
 
-    private fun captureExplainFingerprintIfEnabled(task: Task, overwrite: Boolean) {
+    private fun captureExplainFingerprintIfEnabled(
+        task: Task,
+        overwrite: Boolean,
+        precomputedEffectiveInputs: RewindHermeticityAuditor.EffectiveTaskInputs? = null
+    ) {
         if (!parameters.explainCache.getOrElse(false)) return
         if (task.actions.isEmpty() || task.name == "rewindExplainCache") return
         val rootDir = parameters.rootDir.get().asFile
@@ -4880,13 +5030,23 @@ abstract class RewindAuditService :
         val precomputedDeps = precomputedPredecessors[task.path].orEmpty()
         if (overwrite) {
             taskFingerprints[task.path] = RewindCacheExplainSupport.captureTaskFingerprint(
-                task, projDir, rootDir, dependencyHashCache, precomputedDeps
+                task,
+                projDir,
+                rootDir,
+                dependencyHashCache,
+                precomputedDeps,
+                precomputedEffectiveInputs
             )
         } else {
             taskFingerprints.compute(task.path) { _, existing ->
                 if (existing == null) {
                     RewindCacheExplainSupport.captureTaskFingerprint(
-                        task, projDir, rootDir, dependencyHashCache, precomputedDeps
+                        task,
+                        projDir,
+                        rootDir,
+                        dependencyHashCache,
+                        precomputedDeps,
+                        precomputedEffectiveInputs
                     )
                 } else {
                     RewindCacheExplainSupport.mergePostExecutionOutputsAndDeps(
@@ -4928,21 +5088,32 @@ abstract class RewindAuditService :
 
     private fun onTaskAfterExecute(task: Task, state: TaskState) {
         val captureDirPath = parameters.auditCaptureDir.orNull?.takeIf { it.isNotBlank() }
-        val passiveOutputs = parameters.passiveMode.getOrElse(false) &&
-            (parameters.auditOutputs.getOrElse(false) || !parameters.compareDir.orNull.isNullOrBlank())
-        if (captureDirPath == null && !passiveOutputs) return
+        if (!shouldCaptureTaskManifest()) return
 
         val rootDir = parameters.rootDir.get().asFile
         val rootPath = rootDir.canonicalFile.toPath().normalize()
         val includeTestReports = parameters.includeTestReports.getOrElse(false)
+        val precomputedDeps = precomputedPredecessors[task.path].orEmpty()
 
-        val entry = RewindHermeticityAuditor.collectTaskManifestEntry(
-            task = task,
-            state = state,
-            rootDir = rootDir,
-            includeTestReports = includeTestReports,
-            precomputedDependsOn = precomputedPredecessors[task.path].orEmpty()
-        )
+        val preCaptured = preExecutionManifestInputs.remove(task.path)
+        val entry = if (preCaptured != null) {
+            RewindHermeticityAuditor.mergeTaskManifestOutputsAndOutcome(
+                preCaptured = preCaptured,
+                task = task,
+                state = state,
+                rootDir = rootDir,
+                includeTestReports = includeTestReports,
+                precomputedDependsOn = precomputedDeps
+            )
+        } else {
+            RewindHermeticityAuditor.collectTaskManifestEntry(
+                task = task,
+                state = state,
+                rootDir = rootDir,
+                includeTestReports = includeTestReports,
+                precomputedDependsOn = precomputedDeps
+            )
+        }
         manifestEntries.add(entry)
 
         for (relPath in entry.outputFiles.keys) {
@@ -5046,6 +5217,8 @@ abstract class RewindAuditService :
             dependencyHashCache.clear()
             processResourcesOutputDirs.clear()
             precomputedPredecessors.clear()
+            preExecutionManifestInputs.clear()
+            preExecutionEffectiveInputs.clear()
             ioTracer = null
             if (sysPropWrapper != null) RewindTaskIoObserver.clear()
             RewindTracingProperties.restoreIfInstalled(sysPropWrapper)
@@ -5158,7 +5331,8 @@ abstract class RewindAuditService :
                     tracedFiles = mergedTracedFiles,
                     tracedEnv = mergedTracedEnv,
                     tracedSysProps = mergedTracedSysProps,
-                    taskOutcomes = outcomeByPath
+                    taskOutcomes = outcomeByPath,
+                    precomputedEffectiveInputs = preExecutionEffectiveInputs.toMap()
                 )
             } else if (serializedNodes.isNotEmpty()) {
                 RewindHermeticityAuditor.analyzeSerializedUndeclaredInputs(

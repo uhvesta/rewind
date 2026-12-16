@@ -2380,14 +2380,102 @@ const GRADLE_BUILD_FILES: &[&str] = &[
     "build.gradle",
     "build.gradle.kts",
     "gradle.properties",
+    "gradle.lockfile",
     "gradle/libs.versions.toml",
     "gradle/wrapper/gradle-wrapper.properties",
 ];
 
 const GRADLE_BUILD_LOGIC_DIRS: &[&str] = &["buildSrc", "build-logic"];
 
-fn is_gradle_subproject_build_file(name: &std::ffi::OsStr) -> bool {
-    let Some(s) = name.to_str() else {
+fn is_gradle_lockfile_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == "gradle.lockfile"
+        || (name
+            .strip_suffix(".lockfile")
+            .is_some_and(|stem| !stem.is_empty())
+            && path
+                .parent()
+                .is_some_and(|p| p.ends_with("gradle/dependency-locks")))
+}
+
+fn is_build_logic_output_root(logic_root: &Path, dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !matches!(name, "build" | "target") {
+        return false;
+    }
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    let Ok(rel_parent) = parent.strip_prefix(logic_root) else {
+        return false;
+    };
+    if rel_parent
+        .components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new("src"))
+    {
+        return false;
+    }
+    if parent == logic_root {
+        return true;
+    }
+    [
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "pom.xml",
+    ]
+    .iter()
+    .any(|f| parent.join(f).is_file())
+        || parent.join("src").is_dir()
+}
+
+fn is_common_local_libs_jar(root: &Path, path: &Path) -> bool {
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
+    {
+        return false;
+    }
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let Some(rel_parent) = rel.parent() else {
+        return false;
+    };
+    if rel_parent.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some(
+                "build"
+                    | "target"
+                    | "src"
+                    | ".git"
+                    | ".gradle"
+                    | ".rewind"
+                    | ".rewind-rt"
+                    | ".rewind-gradle-home"
+                    | "node_modules"
+            )
+        )
+    }) {
+        return false;
+    }
+    rel_parent
+        .components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new("libs"))
+        || rel_parent
+            .file_name()
+            .is_some_and(|n| n == std::ffi::OsStr::new("lib"))
+}
+
+fn is_gradle_subproject_build_file(root: &Path, path: &Path) -> bool {
+    let Some(s) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     s.strip_suffix(".gradle")
@@ -2396,6 +2484,8 @@ fn is_gradle_subproject_build_file(name: &std::ffi::OsStr) -> bool {
             .is_some_and(|stem| !stem.is_empty())
         || matches!(s, "gradle.properties" | "libs.versions.toml")
         || s.ends_with(".versions.toml")
+        || is_gradle_lockfile_path(path)
+        || is_common_local_libs_jar(root, path)
 }
 
 pub(crate) const PROBE_INPUT_INVENTORY_SCHEMA_VERSION: u32 = 2;
@@ -2461,8 +2551,9 @@ fn build_input_inventory_entry(
 fn collect_build_inputs_in_tree(
     root: &Path,
     dir: &Path,
+    logic_root: Option<&Path>,
     ancestors: &mut BTreeSet<PathBuf>,
-    include_file: &dyn Fn(&std::ffi::OsStr) -> bool,
+    include_file: &dyn Fn(&Path) -> bool,
     out: &mut BTreeMap<String, BuildInputInventoryEntry>,
 ) {
     let Ok(rd) = fs::read_dir(dir) else {
@@ -2476,12 +2567,12 @@ fn collect_build_inputs_in_tree(
             continue;
         };
         if ft.is_dir() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_dir())) {
+            let dir_name = entry.file_name();
+            let dir_name_str = dir_name.to_str();
             if matches!(
-                entry.file_name().to_str(),
+                dir_name_str,
                 Some(
-                    "build"
-                        | "target"
-                        | ".git"
+                    ".git"
                         | ".gradle"
                         | ".rewind"
                         | ".rewind-rt"
@@ -2491,14 +2582,29 @@ fn collect_build_inputs_in_tree(
             ) {
                 continue;
             }
+            if matches!(dir_name_str, Some("build" | "target"))
+                && logic_root.is_none_or(|lr| is_build_logic_output_root(lr, &path))
+            {
+                continue;
+            }
+            let child_logic_root = logic_root.or_else(|| {
+                matches!(dir_name_str, Some("buildSrc" | "build-logic")).then_some(path.as_path())
+            });
             if let Ok(canon) = fs::canonicalize(&path) {
                 if ancestors.insert(canon.clone()) {
-                    collect_build_inputs_in_tree(root, &path, ancestors, include_file, out);
+                    collect_build_inputs_in_tree(
+                        root,
+                        &path,
+                        child_logic_root,
+                        ancestors,
+                        include_file,
+                        out,
+                    );
                     ancestors.remove(&canon);
                 }
             }
         } else if (ft.is_file() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_file())))
-            && include_file(&entry.file_name())
+            && include_file(&path)
         {
             if let Ok(meta) = fs::metadata(&path) {
                 if let Ok(modified) = meta.modified() {
@@ -2510,9 +2616,111 @@ fn collect_build_inputs_in_tree(
     }
 }
 
+fn collect_local_jar_parent_dirs(
+    canon_root: &Path,
+    records: &[&GradleTaskProbeMetadata],
+) -> Vec<PathBuf> {
+    let mut dirs = BTreeSet::new();
+    for rec in records {
+        for p in &rec.classpath {
+            if !p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
+            {
+                continue;
+            }
+            let Some(parent) = p.parent() else {
+                continue;
+            };
+            let canon_parent = canonical_or_self(parent);
+            if !canon_parent.is_dir() {
+                continue;
+            }
+            let excluded = if let Ok(rel) = canon_parent.strip_prefix(canon_root) {
+                rel.components().any(|c| {
+                    matches!(
+                        c.as_os_str().to_str(),
+                        Some(
+                            "build"
+                                | "target"
+                                | "src"
+                                | ".git"
+                                | ".gradle"
+                                | ".rewind"
+                                | ".rewind-rt"
+                                | ".rewind-gradle-home"
+                                | "node_modules"
+                        )
+                    )
+                })
+            } else {
+                canon_parent.components().any(|c| {
+                    matches!(
+                        c.as_os_str().to_str(),
+                        Some(
+                            ".gradle"
+                                | ".m2"
+                                | ".ivy2"
+                                | ".coursier"
+                                | "caches"
+                                | "build"
+                                | "target"
+                                | ".git"
+                                | ".rewind"
+                                | ".rewind-rt"
+                                | ".rewind-gradle-home"
+                                | "node_modules"
+                        )
+                    )
+                })
+            };
+            if !excluded {
+                dirs.insert(canon_parent);
+            }
+        }
+    }
+    dirs.into_iter().collect()
+}
+
+fn collect_local_jar_dir_entries(
+    canon_root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, BuildInputInventoryEntry>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<fs::DirEntry> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
+        {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !(ft.is_file() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_file()))) {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&path) {
+            if let Ok(modified) = meta.modified() {
+                let item = build_input_inventory_entry(canon_root, &path, &meta, modified);
+                out.insert(item.rel_path.clone(), item);
+            }
+        }
+    }
+}
+
 fn collect_gradle_build_inputs(
     root: &Path,
     project: &Path,
+    local_jar_dirs: &[PathBuf],
 ) -> BTreeMap<String, BuildInputInventoryEntry> {
     let mut out = BTreeMap::new();
     let mut search_roots = vec![root];
@@ -2544,7 +2752,14 @@ fn collect_gradle_build_inputs(
             if let Ok(canon) = fs::canonicalize(&logic_dir) {
                 ancestors.insert(canon);
             }
-            collect_build_inputs_in_tree(root, &logic_dir, &mut ancestors, &|_| true, &mut out);
+            collect_build_inputs_in_tree(
+                root,
+                &logic_dir,
+                Some(&logic_dir),
+                &mut ancestors,
+                &|_| true,
+                &mut out,
+            );
         }
     }
 
@@ -2559,10 +2774,15 @@ fn collect_gradle_build_inputs(
         collect_build_inputs_in_tree(
             root,
             dir,
+            None,
             &mut ancestors,
-            &is_gradle_subproject_build_file,
+            &|path| is_gradle_subproject_build_file(root, path),
             &mut out,
         );
+    }
+
+    for dir in local_jar_dirs {
+        collect_local_jar_dir_entries(root, dir, &mut out);
     }
 
     out
@@ -2671,6 +2891,7 @@ pub(crate) fn persist_cached_gradle_probe_inventory(
     let probe_written_nanos = system_time_nanos(written);
     let probe_sha256 = sha256_prefixed(probe_bytes);
 
+    let records = parse_cached_probe_records(probe_bytes);
     let mut by_project = BTreeMap::new();
     let targets: Vec<&Path> = if project_dirs.is_empty() {
         vec![canon_root.as_path()]
@@ -2683,7 +2904,9 @@ pub(crate) fn persist_cached_gradle_probe_inventory(
         if by_project.contains_key(&project_key) {
             continue;
         }
-        let inputs = collect_gradle_build_inputs(&canon_root, &canon_proj);
+        let matching_records = probe_records_for_project(&records, &canon_root, &canon_proj);
+        let local_jar_dirs = collect_local_jar_parent_dirs(&canon_root, &matching_records);
+        let inputs = collect_gradle_build_inputs(&canon_root, &canon_proj, &local_jar_dirs);
         for item in inputs.values() {
             if !is_valid_sha256_prefixed(item.sha256.as_deref()) {
                 bail!(
@@ -2748,6 +2971,7 @@ pub(crate) fn cached_gradle_probe_inventory_is_fresh(
         return false;
     }
 
+    let records = parse_cached_probe_records(probe_bytes);
     let targets: Vec<&Path> = if project_dirs.is_empty() {
         vec![canon_root.as_path()]
     } else {
@@ -2759,7 +2983,9 @@ pub(crate) fn cached_gradle_probe_inventory_is_fresh(
         let Some(persisted) = inv.by_project.get(&project_key) else {
             return false;
         };
-        let current_inputs = collect_gradle_build_inputs(&canon_root, &canon_proj);
+        let matching_records = probe_records_for_project(&records, &canon_root, &canon_proj);
+        let local_jar_dirs = collect_local_jar_parent_dirs(&canon_root, &matching_records);
+        let current_inputs = collect_gradle_build_inputs(&canon_root, &canon_proj, &local_jar_dirs);
         if detect_gradle_build_input_staleness(
             &canon_root,
             probe_file,
@@ -2801,6 +3027,21 @@ fn parse_cached_probe_records(bytes: &[u8]) -> Vec<GradleTaskProbeMetadata> {
         .unwrap_or_default()
 }
 
+fn probe_records_for_project<'a>(
+    records: &'a [GradleTaskProbeMetadata],
+    canon_root: &Path,
+    canon_proj: &Path,
+) -> Vec<&'a GradleTaskProbeMetadata> {
+    records
+        .iter()
+        .filter(|r| !r.classpath.is_empty())
+        .filter(|r| match &r.project_dir {
+            Some(dir) => canonical_or_self(dir) == canon_proj,
+            None => canon_root == canon_proj,
+        })
+        .collect()
+}
+
 /// Look for a resolved `Test` task runtime classpath for `project_dir` cached by an earlier Gradle
 /// probe (`rewind check` writes `.rewind-rt/cache/classpath/<key>.json` at the Gradle root). Never
 /// launches Gradle. Probes lacking a current-schema build-input inventory (`.inputs` sidecar or
@@ -2837,6 +3078,10 @@ fn find_cached_gradle_probe(
             if matching.is_empty() {
                 continue;
             }
+            let local_jar_dirs = {
+                let refs: Vec<&GradleTaskProbeMetadata> = matching.iter().collect();
+                collect_local_jar_parent_dirs(root, &refs)
+            };
             let is_test = |r: &GradleTaskProbeMetadata| {
                 r.task_path
                     .as_deref()
@@ -2847,7 +3092,7 @@ fn find_cached_gradle_probe(
 
             let written_nanos = system_time_nanos(written);
             let probe_sha256 = sha256_prefixed(&bytes);
-            let current_inputs = collect_gradle_build_inputs(root, &project);
+            let current_inputs = collect_gradle_build_inputs(root, &project, &local_jar_dirs);
 
             if let Some(embedded) = chosen.build_inputs.as_deref() {
                 if let Some(ver) = chosen.build_inputs_schema_version {
@@ -6362,6 +6607,214 @@ mod tests {
                 .any(|n| n.contains("legacy schema")),
             "expected legacy embedded rejection note, got {:?}",
             legacy_embedded_src.notes
+        );
+    }
+
+    #[test]
+    fn ad_stat_05_06_07_inventory_tracks_lockfiles_local_jar_dirs_and_build_logic_src_build_dirs() {
+        let dir = tempdir().unwrap();
+        let root = canonical_or_self(dir.path());
+        let cache = root.join(".rewind-rt/cache/classpath");
+        fs::create_dir_all(&cache).unwrap();
+
+        let write_old = |rel: &str, content: &str, t: std::time::SystemTime| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, content).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+            p
+        };
+
+        let now = std::time::SystemTime::now();
+        let old = now - std::time::Duration::from_secs(3600);
+        let future = now + std::time::Duration::from_secs(3600);
+
+        write_old("settings.gradle.kts", "include(\":app\")\n", old);
+        write_old("build.gradle.kts", "", old);
+        write_old("app/build.gradle.kts", "", old);
+        let root_lock = write_old("gradle.lockfile", "com.acme:a:1.0\n", old);
+        let sub_lock = write_old("app/gradle.lockfile", "com.acme:b:1.0\n", old);
+        let root_dep_lock = write_old(
+            "gradle/dependency-locks/compileClasspath.lockfile",
+            "com.acme:c:1.0\n",
+            old,
+        );
+        let sub_dep_lock = write_old(
+            "app/gradle/dependency-locks/testRuntimeClasspath.lockfile",
+            "com.acme:d:1.0\n",
+            old,
+        );
+
+        write_old("libs/a.jar", "a-v1", old);
+        let custom_jar = write_old("vendor-jars/v1.jar", "v-v1", old);
+
+        let bs_build_src = write_old(
+            "buildSrc/src/main/java/com/acme/build/BuildRule.java",
+            "package com.acme.build;\n",
+            old,
+        );
+        let bs_target_src = write_old(
+            "buildSrc/src/main/kotlin/target/TargetRule.kt",
+            "package target\n",
+            old,
+        );
+        let bl_build_src = write_old(
+            "build-logic/conventions/src/main/kotlin/com/acme/build/Conv.kt",
+            "package com.acme.build\n",
+            old,
+        );
+        let bs_out = write_old("buildSrc/build/libs/buildSrc.jar", "out", future);
+        let bl_out = write_old("build-logic/conventions/build/classes/Conv.class", "out", future);
+
+        let record = serde_json::json!([{
+            "classpath": [
+                root.join("app/build/classes/java/test"),
+                root.join("libs/a.jar"),
+                custom_jar
+            ],
+            "task_path": ":app:test",
+            "project_dir": root.join("app"),
+        }]);
+        let probe_bytes = serde_json::to_vec(&record).unwrap();
+        let probe_file = cache.join("probe.json");
+        fs::write(&probe_file, &probe_bytes).unwrap();
+        persist_cached_gradle_probe_inventory(&root, &probe_file, &probe_bytes, &[&root.join("app")])
+            .unwrap();
+
+        assert_eq!(
+            resolve_project_classpath(&root.join("app")).1.kind,
+            ClasspathSourceKind::CachedGradleProbe
+        );
+        assert!(cached_gradle_probe_inventory_is_fresh(
+            &root,
+            &probe_file,
+            &probe_bytes,
+            &[&root.join("app")]
+        ));
+        // Outputs under `buildSrc/build` and `build-logic/conventions/build` do not invalidate.
+        assert!(bs_out.exists() && bl_out.exists());
+
+        // AD-STAT-05: editing any lockfile (including same-length mtime-preserving edits) invalidates.
+        for (path, label) in [
+            (&root_lock, "gradle.lockfile"),
+            (&sub_lock, "app/gradle.lockfile"),
+            (
+                &root_dep_lock,
+                "gradle/dependency-locks/compileClasspath.lockfile",
+            ),
+            (
+                &sub_dep_lock,
+                "app/gradle/dependency-locks/testRuntimeClasspath.lockfile",
+            ),
+        ] {
+            let orig = fs::read_to_string(path).unwrap();
+            let edited = orig.replace(":1.0", ":2.0");
+            assert_eq!(orig.len(), edited.len());
+            fs::write(path, edited).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+
+            let (_, src) = resolve_project_classpath(&root.join("app"));
+            assert_eq!(src.kind, ClasspathSourceKind::HeuristicDiscovery);
+            assert!(
+                src.notes
+                    .iter()
+                    .any(|n| n.contains("ignored cached Gradle probe") && n.contains(label)),
+                "expected lockfile invalidation note for {label}, got {:?}",
+                src.notes
+            );
+            assert!(!cached_gradle_probe_inventory_is_fresh(
+                &root,
+                &probe_file,
+                &probe_bytes,
+                &[&root.join("app")]
+            ));
+
+            fs::write(path, orig).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+
+        // AD-STAT-07: editing files inside `buildSrc/src/.../build/`, `buildSrc/src/.../target/`,
+        // or `build-logic/conventions/src/.../build/` invalidates instead of being pruned.
+        for (path, needle) in [
+            (&bs_build_src, "BuildRule.java"),
+            (&bs_target_src, "TargetRule.kt"),
+            (&bl_build_src, "Conv.kt"),
+        ] {
+            let orig = fs::read_to_string(path).unwrap();
+            fs::write(path, format!("{orig}// change\n")).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+
+            let (_, src) = resolve_project_classpath(&root.join("app"));
+            assert_eq!(src.kind, ClasspathSourceKind::HeuristicDiscovery);
+            assert!(
+                src.notes
+                    .iter()
+                    .any(|n| n.contains("ignored cached Gradle probe") && n.contains(needle)),
+                "expected build-logic src/build invalidation for {needle}, got {:?}",
+                src.notes
+            );
+            assert!(!cached_gradle_probe_inventory_is_fresh(
+                &root,
+                &probe_file,
+                &probe_bytes,
+                &[&root.join("app")]
+            ));
+
+            fs::write(path, orig).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+
+        // AD-STAT-06: adding `libs/b.jar`, `app/libs/c.jar`, or `vendor-jars/v2.jar` invalidates
+        // both `resolve_project_classpath` and `cached_gradle_probe_inventory_is_fresh`.
+        for added_rel in ["libs/b.jar", "app/libs/c.jar", "vendor-jars/v2.jar"] {
+            let added = write_old(added_rel, "new-jar", old);
+            let (_, src) = resolve_project_classpath(&root.join("app"));
+            assert_eq!(src.kind, ClasspathSourceKind::HeuristicDiscovery);
+            assert!(
+                src.notes
+                    .iter()
+                    .any(|n| n.contains("ignored cached Gradle probe") && n.contains(added_rel)),
+                "expected local jar addition invalidation for {added_rel}, got {:?}",
+                src.notes
+            );
+            assert!(!cached_gradle_probe_inventory_is_fresh(
+                &root,
+                &probe_file,
+                &probe_bytes,
+                &[&root.join("app")]
+            ));
+            fs::remove_file(added).unwrap();
+        }
+
+        // Restored -> valid again.
+        assert_eq!(
+            resolve_project_classpath(&root.join("app")).1.kind,
+            ClasspathSourceKind::CachedGradleProbe
         );
     }
 }

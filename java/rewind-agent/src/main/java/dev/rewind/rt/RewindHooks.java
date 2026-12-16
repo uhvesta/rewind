@@ -2433,6 +2433,9 @@ public final class RewindHooks {
 
     public static void timeUnitSleep(java.util.concurrent.TimeUnit unit, long timeout, String sourceFile, int line)
             throws InterruptedException {
+        if (unit == null) {
+            throw new NullPointerException();
+        }
         if (!RewindScheduler.isActive()) {
             unit.sleep(timeout);
             return;
@@ -2450,6 +2453,9 @@ public final class RewindHooks {
 
     public static void timeUnitTimedJoin(java.util.concurrent.TimeUnit unit, Thread target, long timeout, String sourceFile, int line)
             throws InterruptedException {
+        if (unit == null) {
+            throw new NullPointerException();
+        }
         if (!RewindScheduler.isActive()) {
             unit.timedJoin(target, timeout);
             return;
@@ -2469,6 +2475,9 @@ public final class RewindHooks {
 
     public static void timeUnitTimedWait(java.util.concurrent.TimeUnit unit, Object obj, long timeout, String sourceFile, int line)
             throws InterruptedException {
+        if (unit == null) {
+            throw new NullPointerException();
+        }
         if (timeout <= 0L) {
             return;
         }

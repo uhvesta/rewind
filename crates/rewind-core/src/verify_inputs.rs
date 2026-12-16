@@ -115,17 +115,64 @@ pub struct VerifyInputsReport {
 }
 
 #[derive(Clone, Debug, Default)]
+struct ParsedOutputs {
+    files: BTreeSet<String>,
+    dirs: BTreeSet<String>,
+}
+
+impl ParsedOutputs {
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.dirs.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct ParsedTaskFingerprint {
     input_files: BTreeSet<String>,
+    input_dirs: BTreeSet<String>,
     empty_input_dirs: BTreeSet<String>,
-    output_files: Option<BTreeSet<String>>,
+    outputs: Option<ParsedOutputs>,
     depends_on: Option<Vec<String>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StagedInputKind {
+    RegularFile,
+    Directory,
+    ExtraAllowed,
+}
+
+fn is_windows_absolute_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let is_drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'));
+    if is_drive {
+        return true;
+    }
+    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\") {
+        return !rest.is_empty()
+            && !rest.starts_with(['\\', '/'])
+            && rest.contains(['\\', '/']);
+    }
+    false
+}
+
+fn is_windows_formatted_path(raw: &str) -> bool {
+    cfg!(windows) || is_windows_absolute_path(raw)
+}
+
 fn normalize_slash_path(raw: &str) -> String {
-    raw.replace('\\', "/")
-        .trim_start_matches("./")
-        .to_string()
+    let normalized: std::borrow::Cow<'_, str> = if is_windows_formatted_path(raw) {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    strip_leading_curdir(&normalized).to_string()
 }
 
 fn normalize_absolute_gradle_task_path(raw: &str) -> String {
@@ -159,7 +206,7 @@ fn manifest_candidate_paths(project_dir: &Path) -> [PathBuf; 4] {
 
 fn manifest_has_dep_or_output_metadata(tasks: &BTreeMap<String, ParsedTaskFingerprint>) -> bool {
     tasks.values().any(|fp| {
-        fp.output_files.as_ref().is_some_and(|s| !s.is_empty())
+        fp.outputs.as_ref().is_some_and(|o| !o.is_empty())
             || fp.depends_on.as_ref().is_some_and(|d| !d.is_empty())
     })
 }
@@ -169,7 +216,7 @@ fn manifest_has_explicit_dep_or_output_fields(
 ) -> bool {
     tasks
         .values()
-        .any(|fp| fp.output_files.is_some() || fp.depends_on.is_some())
+        .any(|fp| fp.outputs.is_some() || fp.depends_on.is_some())
 }
 
 fn resolve_manifest_path(project_dir: &Path, explicit: Option<&Path>) -> Result<PathBuf> {
@@ -376,6 +423,10 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
                     }
                 }
             }
+            m
+        };
+        let input_dirs = {
+            let mut m = BTreeSet::new();
             for key in ["inputDirs", "input_dirs"] {
                 if let Some(val) = obj.get(key) {
                     m.extend(parse_input_files_value_strict(path, task_path, key, val)?);
@@ -392,14 +443,12 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
             }
             m
         };
-        let output_files = {
+        let outputs = {
             let mut seen_key = false;
-            let mut m = BTreeSet::new();
+            let mut parsed = ParsedOutputs::default();
             for key in [
                 "outputFiles",
                 "output_files",
-                "outputDirs",
-                "output_dirs",
                 "outputs",
                 "declaredOutputs",
                 "declared_outputs",
@@ -408,15 +457,26 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
             ] {
                 if let Some(val) = obj.get(key) {
                     seen_key = true;
-                    m.extend(parse_input_files_value_strict(path, task_path, key, val)?);
+                    parsed
+                        .files
+                        .extend(parse_input_files_value_strict(path, task_path, key, val)?);
                 }
             }
-            seen_key.then_some(m)
+            for key in ["outputDirs", "output_dirs"] {
+                if let Some(val) = obj.get(key) {
+                    seen_key = true;
+                    parsed
+                        .dirs
+                        .extend(parse_input_files_value_strict(path, task_path, key, val)?);
+                }
+            }
+            seen_key.then_some(parsed)
         };
         let parsed = ParsedTaskFingerprint {
             input_files,
+            input_dirs,
             empty_input_dirs,
-            output_files,
+            outputs,
             depends_on: parse_task_dependencies_value_strict(path, task_path, obj)?,
         };
         by_task.insert(task_path.to_string(), parsed);
@@ -427,10 +487,12 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
 struct TaskManifestContext {
     manifest_path: PathBuf,
     resolved_task_path: String,
-    declared_inputs: Vec<String>,
+    declared_input_files: Vec<String>,
+    declared_input_dirs: Vec<String>,
     empty_input_dirs: Vec<String>,
     upstream_tasks: Vec<String>,
     upstream_output_files: Vec<String>,
+    upstream_output_dirs: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -599,9 +661,9 @@ fn load_declared_inputs_for_task(
                         .iter_mut()
                         .find(|(k, _)| task_matches(k, sib_task))
                     {
-                        if existing_fp.output_files.is_none() {
-                            if let Some(sib_out) = &sib_fp.output_files {
-                                existing_fp.output_files = Some(sib_out.clone());
+                        if existing_fp.outputs.is_none() {
+                            if let Some(sib_out) = &sib_fp.outputs {
+                                existing_fp.outputs = Some(sib_out.clone());
                             }
                         }
                         if existing_fp.depends_on.is_none() {
@@ -632,8 +694,8 @@ fn load_declared_inputs_for_task(
                         match &mut merged_dep {
                             None => merged_dep = Some((sib_name.clone(), sib_fp.clone())),
                             Some((_, acc)) => {
-                                if acc.output_files.is_none() {
-                                    acc.output_files = sib_fp.output_files.clone();
+                                if acc.outputs.is_none() {
+                                    acc.outputs = sib_fp.outputs.clone();
                                 }
                                 if acc.depends_on.is_none() {
                                     acc.depends_on = sib_fp.depends_on.clone();
@@ -663,9 +725,9 @@ fn load_declared_inputs_for_task(
                             .iter_mut()
                             .find(|(k, _)| task_matches(k, &sib_task))
                         {
-                            if existing_fp.output_files.is_none() {
-                                if let Some(sib_out) = sib_fp.output_files {
-                                    existing_fp.output_files = Some(sib_out);
+                            if existing_fp.outputs.is_none() {
+                                if let Some(sib_out) = sib_fp.outputs {
+                                    existing_fp.outputs = Some(sib_out);
                                 }
                             }
                             if existing_fp.depends_on.is_none() {
@@ -673,7 +735,7 @@ fn load_declared_inputs_for_task(
                                     existing_fp.depends_on = Some(sib_deps);
                                 }
                             }
-                        } else if sib_fp.output_files.is_some() || sib_fp.depends_on.is_some() {
+                        } else if sib_fp.outputs.is_some() || sib_fp.depends_on.is_some() {
                             primary_tasks.insert(sib_task, sib_fp);
                         }
                     }
@@ -695,11 +757,25 @@ fn load_declared_inputs_for_task(
 
     let canonical_project =
         fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
-    let declared_inputs: Vec<String> = task_fp.input_files.iter().cloned().collect();
+    let declared_input_files: Vec<String> = task_fp.input_files.iter().cloned().collect();
+    let declared_input_dirs: Vec<String> = task_fp.input_dirs.iter().cloned().collect();
     let empty_input_dirs: Vec<String> = task_fp.empty_input_dirs.iter().cloned().collect();
-    let target_inputs_norm: Vec<String> = declared_inputs
+    let target_inputs_norm: Vec<(&String, String, StagedInputKind)> = declared_input_files
         .iter()
-        .map(|p| normalize_manifest_path_for_overlap(project_dir, &canonical_project, p))
+        .map(|p| {
+            (
+                p,
+                normalize_manifest_path_for_overlap(project_dir, &canonical_project, p),
+                StagedInputKind::RegularFile,
+            )
+        })
+        .chain(declared_input_dirs.iter().map(|p| {
+            (
+                p,
+                normalize_manifest_path_for_overlap(project_dir, &canonical_project, p),
+                StagedInputKind::Directory,
+            )
+        }))
         .collect();
 
     // Collect transitive declared dependencies of the target task so upstream tasks
@@ -736,9 +812,10 @@ fn load_declared_inputs_for_task(
         }
     }
 
-    let mut upstream_output_set = BTreeSet::new();
+    let mut upstream_output_file_set = BTreeSet::new();
+    let mut upstream_output_dir_set = BTreeSet::new();
     for (other_task_name, other_fp) in &tasks {
-        let Some(other_outputs) = other_fp.output_files.as_ref() else {
+        let Some(other_outputs) = other_fp.outputs.as_ref() else {
             continue;
         };
         if task_matches(other_task_name, matched_task_name) || other_outputs.is_empty() {
@@ -750,18 +827,31 @@ fn load_declared_inputs_for_task(
         if !norm_producer.is_empty() {
             upstream_task_set.insert(norm_producer);
         }
-        for out_raw in other_outputs {
+        for (out_raw, out_is_dir) in other_outputs
+            .files
+            .iter()
+            .map(|p| (p, false))
+            .chain(other_outputs.dirs.iter().map(|p| (p, true)))
+        {
             let out_norm =
                 normalize_manifest_path_for_overlap(project_dir, &canonical_project, out_raw);
-            for (in_raw, in_norm) in declared_inputs.iter().zip(&target_inputs_norm) {
+            for (in_raw, in_norm, in_kind) in &target_inputs_norm {
                 match classify_path_overlap(&out_norm, in_norm) {
                     Some(PathOverlapKind::Exact) | Some(PathOverlapKind::ChildInsideParent) => {
-                        upstream_output_set.insert(out_raw.clone());
+                        if out_is_dir {
+                            upstream_output_dir_set.insert(out_raw.clone());
+                        } else {
+                            upstream_output_file_set.insert(out_raw.clone());
+                        }
                     }
                     Some(PathOverlapKind::ParentCoversChild) => {
                         // Upstream task declares an output directory and consumer declares a child
-                        // file inside it: stage ONLY the consumer's declared child file.
-                        upstream_output_set.insert(in_raw.clone());
+                        // inside it: stage ONLY the consumer's declared child path with its own kind.
+                        if *in_kind == StagedInputKind::Directory {
+                            upstream_output_dir_set.insert((*in_raw).clone());
+                        } else {
+                            upstream_output_file_set.insert((*in_raw).clone());
+                        }
                     }
                     None => {}
                 }
@@ -773,10 +863,12 @@ fn load_declared_inputs_for_task(
     Ok(TaskManifestContext {
         manifest_path,
         resolved_task_path,
-        declared_inputs,
+        declared_input_files,
+        declared_input_dirs,
         empty_input_dirs,
         upstream_tasks,
-        upstream_output_files: upstream_output_set.into_iter().collect(),
+        upstream_output_files: upstream_output_file_set.into_iter().collect(),
+        upstream_output_dirs: upstream_output_dir_set.into_iter().collect(),
     })
 }
 
@@ -1070,6 +1162,7 @@ fn stage_private_copy(
     sandbox_dir: &Path,
     canonical_sandbox: &Path,
     rel: &Path,
+    allow_dir: bool,
 ) -> Result<()> {
     let (_, dst) = verify_sandbox_destination_strictly_beneath(sandbox_dir, canonical_sandbox, rel)?;
     if let Some(parent) = dst.parent() {
@@ -1088,7 +1181,14 @@ fn stage_private_copy(
     }
 
     let resolved_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
-    if resolved_src.is_dir() {
+    if resolved_src.is_dir() || fs::metadata(src).is_ok_and(|m| m.is_dir()) {
+        if !allow_dir {
+            bail!(
+                "refusing recursive directory staging for non-directory declaration '{}' (target '{}')",
+                rel.display(),
+                resolved_src.display()
+            );
+        }
         let mut active_ancestors = BTreeSet::new();
         return copy_dir_private(&resolved_src, &dst, &mut active_ancestors);
     }
@@ -1180,7 +1280,7 @@ fn populate_scaffolding_copies(
         {
             let canonical_src = fs::canonicalize(entry.path())
                 .unwrap_or_else(|_| entry.path().to_path_buf());
-            stage_private_copy(&canonical_src, sandbox_dir, &canonical_sandbox, rel)?;
+            stage_private_copy(&canonical_src, sandbox_dir, &canonical_sandbox, rel, false)?;
             recorded.insert(rel_norm);
             allowlisted_real_paths.insert(canonical_src);
         }
@@ -1207,14 +1307,24 @@ fn to_project_relative(
     if raw.is_empty() {
         bail!("staged input path must not be empty");
     }
-    let candidate = Path::new(raw);
+    if !cfg!(windows) && is_windows_absolute_path(raw) {
+        let win_norm = raw.replace('\\', "/");
+        if win_norm.split('/').any(|seg| seg == "..") {
+            bail!(
+                "staged input path '{}' must not contain '..' traversal",
+                raw
+            );
+        }
+        return Ok(None);
+    }
+    let normalized_raw = if cfg!(windows) {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_string()
+    };
+    let candidate = Path::new(&normalized_raw);
     if candidate.is_relative() {
-        let normalized_rel = if !cfg!(windows) && raw.contains('\\') {
-            raw.replace('\\', "/")
-        } else {
-            raw.to_string()
-        };
-        let stripped = strip_leading_curdir(&normalized_rel);
+        let stripped = strip_leading_curdir(&normalized_raw);
         let clean = validate_sandbox_rel_path(Path::new(stripped))?;
         return Ok(Some(clean));
     }
@@ -1251,6 +1361,7 @@ fn stage_allowed_input_path(
     sandbox_dir: &Path,
     canonical_sandbox: &Path,
     raw: &str,
+    kind: StagedInputKind,
     recorded: &mut BTreeSet<String>,
     allowlisted_real_paths: &mut BTreeSet<PathBuf>,
     staged_dirs: &mut Vec<(PathBuf, PathBuf)>,
@@ -1258,7 +1369,20 @@ fn stage_allowed_input_path(
     if let Some(rel) = to_project_relative(project_dir, canonical_project, raw)? {
         let src = canonical_project.join(&rel);
         if src.exists() {
-            let real_src = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+            let real_src = fs::canonicalize(&src).with_context(|| {
+                format!("failed to canonicalize declared input '{}'", src.display())
+            })?;
+            let target_is_dir =
+                real_src.is_dir() || fs::metadata(&src).is_ok_and(|m| m.is_dir());
+            if kind == StagedInputKind::RegularFile && target_is_dir {
+                bail!(
+                    "declared regular input file '{}' resolves to directory '{}' (directories must be declared explicitly via inputDirs)",
+                    raw,
+                    real_src.display()
+                );
+            }
+            let allow_dir = matches!(kind, StagedInputKind::Directory | StagedInputKind::ExtraAllowed)
+                && target_is_dir;
             let mut targets_to_stage = vec![rel.clone()];
             if real_src != src {
                 if let Ok(target_rel) = real_src.strip_prefix(canonical_project) {
@@ -1281,8 +1405,14 @@ fn stage_allowed_input_path(
                     }
                 });
                 if !covered_by_staged_dir {
-                    stage_private_copy(&real_src, sandbox_dir, canonical_sandbox, &stage_rel)?;
-                    if real_src.is_dir() {
+                    stage_private_copy(
+                        &real_src,
+                        sandbox_dir,
+                        canonical_sandbox,
+                        &stage_rel,
+                        allow_dir,
+                    )?;
+                    if allow_dir {
                         staged_dirs.push((stage_rel.clone(), real_src.clone()));
                     }
                 }
@@ -1295,10 +1425,20 @@ fn stage_allowed_input_path(
             allowlisted_real_paths.insert(src);
             allowlisted_real_paths.insert(real_src);
         }
-    } else {
+    } else if cfg!(windows) || !is_windows_absolute_path(raw) {
         let p = PathBuf::from(raw);
         if p.exists() {
-            let real_src = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            let real_src = fs::canonicalize(&p).with_context(|| {
+                format!("failed to canonicalize external allowed path '{}'", p.display())
+            })?;
+            let target_is_dir = real_src.is_dir() || fs::metadata(&p).is_ok_and(|m| m.is_dir());
+            if kind == StagedInputKind::RegularFile && target_is_dir {
+                bail!(
+                    "declared regular input file '{}' resolves to directory '{}' (directories must be declared explicitly via inputDirs)",
+                    raw,
+                    real_src.display()
+                );
+            }
             allowlisted_real_paths.insert(p);
             allowlisted_real_paths.insert(real_src);
         }
@@ -1312,33 +1452,65 @@ fn populate_declared_input_copies(
     canonical_project: &Path,
     sandbox_dir: &Path,
     canonical_sandbox: &Path,
-    declared_inputs: &[String],
-    upstream_outputs: &[String],
+    declared_input_files: &[String],
+    declared_input_dirs: &[String],
+    upstream_output_files: &[String],
+    upstream_output_dirs: &[String],
     extra_allowed: &[PathBuf],
     recorded: &mut BTreeSet<String>,
     allowlisted_real_paths: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
     let mut staged_dirs = Vec::new();
-    for raw in declared_inputs {
+    for raw in declared_input_files {
         stage_allowed_input_path(
             project_dir,
             canonical_project,
             sandbox_dir,
             canonical_sandbox,
             raw,
+            StagedInputKind::RegularFile,
             recorded,
             allowlisted_real_paths,
             &mut staged_dirs,
         )?;
     }
 
-    for raw in upstream_outputs {
+    for raw in declared_input_dirs {
         stage_allowed_input_path(
             project_dir,
             canonical_project,
             sandbox_dir,
             canonical_sandbox,
             raw,
+            StagedInputKind::Directory,
+            recorded,
+            allowlisted_real_paths,
+            &mut staged_dirs,
+        )?;
+    }
+
+    for raw in upstream_output_files {
+        stage_allowed_input_path(
+            project_dir,
+            canonical_project,
+            sandbox_dir,
+            canonical_sandbox,
+            raw,
+            StagedInputKind::RegularFile,
+            recorded,
+            allowlisted_real_paths,
+            &mut staged_dirs,
+        )?;
+    }
+
+    for raw in upstream_output_dirs {
+        stage_allowed_input_path(
+            project_dir,
+            canonical_project,
+            sandbox_dir,
+            canonical_sandbox,
+            raw,
+            StagedInputKind::Directory,
             recorded,
             allowlisted_real_paths,
             &mut staged_dirs,
@@ -1353,6 +1525,7 @@ fn populate_declared_input_copies(
             sandbox_dir,
             canonical_sandbox,
             &extra_str,
+            StagedInputKind::ExtraAllowed,
             recorded,
             allowlisted_real_paths,
             &mut staged_dirs,
@@ -2257,16 +2430,19 @@ fn normalize_missing_candidate(
 
     if !matched_prefix {
         let is_abs_or_drive = cleaned.starts_with('/')
-            || cleaned.starts_with('\\')
-            || (cleaned.len() >= 2
-                && cleaned.as_bytes()[0].is_ascii_alphabetic()
-                && cleaned.as_bytes()[1] == b':');
+            || (cfg!(windows) && cleaned.starts_with('\\'))
+            || is_windows_absolute_path(cleaned);
         if is_abs_or_drive {
             return None;
         }
     }
 
-    let rel = normalize_slash_path(stripped.trim_start_matches(['/', '\\']));
+    let trimmed_rel = if is_windows_formatted_path(cleaned) {
+        stripped.trim_start_matches(['/', '\\'])
+    } else {
+        stripped.trim_start_matches('/')
+    };
+    let rel = normalize_slash_path(trimmed_rel);
     if rel.is_empty() || rel.starts_with('/') || rel == "." || rel == ".." {
         return None;
     }
@@ -2721,7 +2897,10 @@ fn build_or_settings_path_escapes_sandbox(raw: &str, sandbox_dir: Option<&Path>)
     if raw.trim().is_empty() {
         return true;
     }
-    let normalized = if !cfg!(windows) && raw.contains('\\') {
+    if !cfg!(windows) && is_windows_absolute_path(raw) {
+        return true;
+    }
+    let normalized = if cfg!(windows) {
         raw.replace('\\', "/")
     } else {
         raw.to_string()
@@ -2998,8 +3177,10 @@ fn stage_verify_inputs_sandbox(
         canonical_project,
         &sandbox_dir,
         &canonical_sandbox,
-        &manifest_ctx.declared_inputs,
+        &manifest_ctx.declared_input_files,
+        &manifest_ctx.declared_input_dirs,
         &manifest_ctx.upstream_output_files,
+        &manifest_ctx.upstream_output_dirs,
         &cfg.extra_allowed_paths,
         &mut symlinked_inputs,
         &mut allowlisted_real_paths,
@@ -3061,13 +3242,10 @@ where
     )?;
 
     let combined_declared_inputs_for_report = || {
-        if manifest_ctx.empty_input_dirs.is_empty() {
-            manifest_ctx.declared_inputs.clone()
-        } else {
-            let mut all: BTreeSet<String> = manifest_ctx.declared_inputs.iter().cloned().collect();
-            all.extend(manifest_ctx.empty_input_dirs.iter().cloned());
-            all.into_iter().collect()
-        }
+        let mut all: BTreeSet<String> = manifest_ctx.declared_input_files.iter().cloned().collect();
+        all.extend(manifest_ctx.declared_input_dirs.iter().cloned());
+        all.extend(manifest_ctx.empty_input_dirs.iter().cloned());
+        all.into_iter().collect()
     };
 
     let finish_vm_report =
@@ -3182,8 +3360,17 @@ where
         // macOS Linux-VM verification path: stage allowlisted copies on host AND
         // enforce a guest-side allowlist inside `/workspace`.
         let sandbox = stage_verify_inputs_sandbox(cfg, &canonical_project, &manifest_ctx)?;
-        let mut staged_inputs = manifest_ctx.declared_inputs.clone();
-        for out in &manifest_ctx.upstream_output_files {
+        let mut staged_inputs = manifest_ctx.declared_input_files.clone();
+        for dir in &manifest_ctx.declared_input_dirs {
+            if !staged_inputs.contains(dir) {
+                staged_inputs.push(dir.clone());
+            }
+        }
+        for out in manifest_ctx
+            .upstream_output_files
+            .iter()
+            .chain(manifest_ctx.upstream_output_dirs.iter())
+        {
             if !staged_inputs.contains(out) {
                 staged_inputs.push(out.clone());
             }
@@ -3414,13 +3601,10 @@ where
         &sandbox.allowlisted_real_paths,
     )?;
 
-    let declared_inputs = if manifest_ctx.empty_input_dirs.is_empty() {
-        manifest_ctx.declared_inputs
-    } else {
-        let mut all: BTreeSet<String> = manifest_ctx.declared_inputs.into_iter().collect();
-        all.extend(manifest_ctx.empty_input_dirs);
-        all.into_iter().collect()
-    };
+    let mut all_declared: BTreeSet<String> = manifest_ctx.declared_input_files.into_iter().collect();
+    all_declared.extend(manifest_ctx.declared_input_dirs);
+    all_declared.extend(manifest_ctx.empty_input_dirs);
+    let declared_inputs: Vec<String> = all_declared.into_iter().collect();
 
     Ok(build_verify_inputs_report(
         cfg,
@@ -4122,9 +4306,9 @@ fn lexically_pop_path(path: &mut PathBuf) {
     }
 }
 
-fn resolve_existing_or_lexical_path(path: &Path) -> PathBuf {
+fn resolve_existing_or_lexical_path_with_ambiguity(path: &Path) -> (PathBuf, bool) {
     if let Ok(real) = fs::canonicalize(path) {
-        return real;
+        return (real, false);
     }
 
     let abs_storage;
@@ -4139,6 +4323,7 @@ fn resolve_existing_or_lexical_path(path: &Path) -> PathBuf {
 
     let mut base = PathBuf::new();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut ambiguous = false;
     for comp in effective_path.components() {
         match comp {
             Component::Prefix(p) => {
@@ -4154,6 +4339,9 @@ fn resolve_existing_or_lexical_path(path: &Path) -> PathBuf {
                 if !tail.is_empty() {
                     tail.pop();
                 } else {
+                    if fs::symlink_metadata(&base).is_ok_and(|m| m.file_type().is_symlink()) {
+                        ambiguous = true;
+                    }
                     let parent = base.join("..");
                     if let Ok(canon_parent) = fs::canonicalize(&parent) {
                         base = canon_parent;
@@ -4168,6 +4356,9 @@ fn resolve_existing_or_lexical_path(path: &Path) -> PathBuf {
                     if let Ok(canon_next) = fs::canonicalize(&next) {
                         base = canon_next;
                     } else {
+                        if fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
+                            ambiguous = true;
+                        }
                         tail.push(part.to_os_string());
                     }
                 } else {
@@ -4180,7 +4371,11 @@ fn resolve_existing_or_lexical_path(path: &Path) -> PathBuf {
     for part in tail {
         base.push(part);
     }
-    base
+    (base, ambiguous)
+}
+
+fn resolve_existing_or_lexical_path(path: &Path) -> PathBuf {
+    resolve_existing_or_lexical_path_with_ambiguity(path).0
 }
 
 /// Result of verifying traced read accesses against a project allowlist.
@@ -4197,6 +4392,10 @@ fn is_unresolved_trace_marker(path: &str) -> bool {
     path.starts_with("<unresolved-dirfd:")
         || path.starts_with("<unresolved-cwd>/")
         || path == "<unresolved-cwd>"
+        || path == "<unresolved-realpath>"
+        || path.starts_with("<unresolved-realpath:")
+        || path == "<unresolved-symlink>"
+        || path.starts_with("<unresolved-symlink:")
         || path.starts_with(TRACE_NON_UTF8_PREFIX)
 }
 
@@ -4276,6 +4475,10 @@ pub fn analyze_traced_reads(
 
         let candidate_aliases = if let Some(ref recorded_resolved) = ev.resolved_path {
             let res_path = Path::new(recorded_resolved);
+            if res_path.components().any(|c| matches!(c, Component::ParentDir)) {
+                unresolved_reads.insert(ev.path.clone());
+                continue;
+            }
             let abs_res = if res_path.is_relative() {
                 norm_project.join(res_path)
             } else {
@@ -4289,7 +4492,12 @@ pub fn analyze_traced_reads(
             } else {
                 raw_path.to_path_buf()
             };
-            let resolved_abs = resolve_existing_or_lexical_path(&abs_input);
+            let (resolved_abs, ambiguous) =
+                resolve_existing_or_lexical_path_with_ambiguity(&abs_input);
+            if ambiguous {
+                unresolved_reads.insert(ev.path.clone());
+                continue;
+            }
             macos_seatbelt_path_aliases(&resolved_abs)
         };
 
@@ -6417,6 +6625,7 @@ mod tests {
                 sandbox.path(),
                 &canon_sandbox,
                 Path::new("escape_dir/nested/link.txt"),
+                false,
             )
             .unwrap_err();
             assert!(
@@ -6534,7 +6743,7 @@ mod tests {
                 },
                 {
                     "taskPath": ":consumeDir",
-                    "inputFiles": ["build/generated"]
+                    "inputDirs": ["build/generated"]
                 }
             ]
         });
@@ -6583,7 +6792,7 @@ mod tests {
                 },
                 {
                     "taskPath": ":consumeDir",
-                    "inputFiles": ["build/generated"]
+                    "inputDirs": ["build/generated"]
                 }
             ]
         });
@@ -7719,7 +7928,9 @@ mod tests {
                     "taskPath": ":processCustom",
                     "inputFiles": [
                         "src/main/resources/declared.txt",
-                        "src/main/resources/readonly.txt",
+                        "src/main/resources/readonly.txt"
+                    ],
+                    "inputDirs": [
                         "src/main/resources/nested_dir"
                     ]
                 }
@@ -8344,7 +8555,7 @@ mod tests {
 
         let ctx = load_declared_inputs_for_task(&proj, ":consumer", Some(&manifest_path)).unwrap();
         assert_eq!(
-            ctx.declared_inputs,
+            ctx.declared_input_files,
             vec![
                 " leading.txt".to_string(),
                 "dir/ ".to_string(),
@@ -8364,8 +8575,10 @@ mod tests {
             &proj,
             &sandbox,
             &canon_sandbox,
-            &ctx.declared_inputs,
+            &ctx.declared_input_files,
+            &ctx.declared_input_dirs,
             &ctx.upstream_output_files,
+            &ctx.upstream_output_dirs,
             &[],
             &mut recorded,
             &mut allowlisted,
@@ -10777,5 +10990,415 @@ mod tests {
             .filter_map(|w| (w[0] == "-x").then_some(w[1].as_str()))
             .collect();
         assert_eq!(dedup_excluded, vec![":sub:prodB", "prodA"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ad_gbn_01_preserves_unix_backslashes_and_normalizes_only_windows_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(proj.join("sub")).unwrap();
+        fs::create_dir_all(proj.join("build/dir")).unwrap();
+        fs::create_dir_all(proj.join("build/reports/rewind")).unwrap();
+        fs::write(proj.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(proj.join("settings.gradle"), "rootProject.name = 'ad01'\n").unwrap();
+        fs::write(proj.join("build.gradle"), "// ad01\n").unwrap();
+
+        let bs_rel = proj.join(r"sub/a\b.txt");
+        let bs_lead = proj.join(r"\leading.txt");
+        let bs_build_file = proj.join(r"build/dir\file.txt");
+        let bs_scaffolding = proj.join(r"weird\settings.gradle");
+        let dotgradle_literal = proj.join(r".gradle\secret.txt");
+        let bs_undeclared = proj.join(r"sub/secret\file.txt");
+        let bs_missing = proj.join(r"sub/miss\ing.txt");
+        fs::write(&bs_rel, "bs-rel\n").unwrap();
+        fs::write(&bs_lead, "bs-lead\n").unwrap();
+        fs::write(&bs_build_file, "bs-build\n").unwrap();
+        fs::write(&bs_scaffolding, "// weird\n").unwrap();
+        fs::write(&dotgradle_literal, "not-dot-gradle-dir\n").unwrap();
+        fs::write(&bs_undeclared, "secret\n").unwrap();
+        fs::write(&bs_missing, "exists-in-proj\n").unwrap();
+
+        // 1. Windows-formatted paths normalize '\' -> '/'; Unix paths keep '\' intact.
+        assert_eq!(normalize_slash_path(r"C:\repo\src\in.txt"), "C:/repo/src/in.txt");
+        assert_eq!(
+            normalize_slash_path(r"\\server\share\dir\file.txt"),
+            "//server/share/dir/file.txt"
+        );
+        assert_eq!(normalize_slash_path(r"sub/a\b.txt"), r"sub/a\b.txt");
+        assert_eq!(normalize_slash_path(r"./\leading.txt"), r"\leading.txt");
+        assert_eq!(normalize_slash_path(r"./.gitignore"), ".gitignore");
+
+        // Windows absolute paths never resolve as project-relative on Unix and always escape sandbox.
+        assert_eq!(
+            to_project_relative(&proj, &proj, r"C:\repo\src\in.txt").unwrap(),
+            None
+        );
+        assert!(build_or_settings_path_escapes_sandbox(r"C:\outside\build.gradle", None));
+        assert!(build_or_settings_path_escapes_sandbox(
+            r"\\server\share\build.gradle",
+            None
+        ));
+        assert!(!build_or_settings_path_escapes_sandbox(r"weird\settings.gradle", None));
+
+        // 2. Overlap detection does NOT conflate `build/dir` directory with literal file `build/dir\file.txt`.
+        assert_eq!(
+            classify_path_overlap("build/dir", r"build/dir\file.txt"),
+            None
+        );
+
+        let manifest = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":producer",
+                    "inputFiles": [],
+                    "outputDirs": ["build/dir"]
+                },
+                {
+                    "taskPath": ":bsTask",
+                    "inputFiles": [
+                        { "path": r"sub/a\b.txt" },
+                        r"./\leading.txt",
+                        r"build/dir\file.txt",
+                        r"C:\external\win.txt"
+                    ]
+                }
+            ]
+        });
+        fs::write(
+            proj.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: proj.clone(),
+            task: ":bsTask".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            gradle_args: vec!["-c".to_string(), r"weird\settings.gradle".to_string()],
+            ..Default::default()
+        };
+
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            assert!(inv.work_dir.join(r"sub/a\b.txt").is_file());
+            assert!(inv.work_dir.join(r"\leading.txt").is_file());
+            assert!(inv.work_dir.join(r"build/dir\file.txt").is_file());
+            assert!(inv.work_dir.join(r"weird\settings.gradle").is_file());
+            assert!(!inv.work_dir.join("C:").exists());
+            assert!(!inv.work_dir.join("sub/a/b.txt").exists());
+            assert!(inv.args.windows(2).any(|w| w == ["-c", r"weird\settings.gradle"]));
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :bsTask\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report.passed);
+        assert!(report.symlinked_inputs.contains(&r"sub/a\b.txt".to_string()));
+        assert!(report.symlinked_inputs.contains(&r"\leading.txt".to_string()));
+        assert!(report.symlinked_inputs.contains(&r"build/dir\file.txt".to_string()));
+        assert!(report
+            .symlinked_scaffolding
+            .contains(&r"weird\settings.gradle".to_string()));
+
+        // 3. Missing-input mapping & traced-read verification preserve Unix '\' without corrupting paths.
+        let sbx = tempfile::tempdir().unwrap();
+        let canon_sbx = fs::canonicalize(sbx.path()).unwrap();
+        let stderr = format!(
+            "java.nio.file.NoSuchFileException: {}/sub/miss\\ing.txt\n\
+             java.nio.file.NoSuchFileException: {}/\\leading.txt\n",
+            canon_sbx.display(),
+            canon_sbx.display()
+        );
+        let mapped = map_missing_inputs(
+            &proj,
+            &proj,
+            sbx.path(),
+            &canon_sbx,
+            None,
+            ":bsTask",
+            "",
+            &stderr,
+        );
+        let mapped_paths: Vec<&str> = mapped.iter().map(|m| m.missing_path.as_str()).collect();
+        assert!(mapped_paths.contains(&r"sub/miss\ing.txt"), "{mapped:?}");
+        assert!(mapped_paths.contains(&r"\leading.txt"), "{mapped:?}");
+
+        let ctx = load_declared_inputs_for_task(&proj, ":bsTask", None).unwrap();
+        let staged = stage_verify_inputs_sandbox(&cfg, &proj, &ctx).unwrap();
+        let trace_events = vec![
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 1,
+                path: bs_rel.to_string_lossy().into_owned(),
+                resolved_path: Some(bs_rel.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 2,
+                path: bs_undeclared.to_string_lossy().into_owned(),
+                resolved_path: Some(bs_undeclared.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 3,
+                path: dotgradle_literal.to_string_lossy().into_owned(),
+                resolved_path: Some(dotgradle_literal.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+        ];
+        let undeclared =
+            find_undeclared_traced_reads(&trace_events, &proj, &staged.allowlisted_real_paths)
+                .unwrap();
+        assert_eq!(
+            undeclared,
+            vec![
+                r".gradle\secret.txt".to_string(),
+                r"sub/secret\file.txt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ad_gbn_02_fails_closed_when_input_file_resolves_to_directory_or_swapped_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = fs::canonicalize(dir.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_dir = outside.path().join("ext_secret_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("secret.txt"), "ext-secret\n").unwrap();
+
+        fs::create_dir_all(proj.join("src/actual_dir")).unwrap();
+        fs::create_dir_all(proj.join("src/explicit_dir")).unwrap();
+        fs::create_dir_all(proj.join("shared/target_dir")).unwrap();
+        fs::create_dir_all(proj.join("build/reports/rewind")).unwrap();
+        fs::write(proj.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(proj.join("settings.gradle"), "rootProject.name = 'ad02'\n").unwrap();
+        fs::write(proj.join("build.gradle"), "// ad02\n").unwrap();
+        fs::write(proj.join("src/actual_dir/item.txt"), "nested\n").unwrap();
+        fs::write(proj.join("src/explicit_dir/ok.txt"), "ok\n").unwrap();
+        fs::write(proj.join("shared/target_dir/secret.txt"), "target-secret\n").unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: proj.clone(),
+            task: ":typedTask".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        // 1. Direct directory placed inside `inputFiles` must fail closed.
+        let direct_dir_manifest = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [{
+                "taskPath": ":typedTask",
+                "inputFiles": ["src/actual_dir"]
+            }]
+        });
+        let fp_path = proj.join("build/reports/rewind/cache-fingerprints.json");
+        fs::write(&fp_path, serde_json::to_string_pretty(&direct_dir_manifest).unwrap()).unwrap();
+        let err_direct = verify_task_inputs_with_runner(&cfg, |_| {
+            panic!("runner must not execute when inputFiles resolves to a directory")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err_direct.contains("resolves to directory"), "{err_direct}");
+
+        // 2. External directory declared in `inputFiles` must also fail closed without allowlisting.
+        let ext_dir_manifest = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [{
+                "taskPath": ":typedTask",
+                "inputFiles": [outside_dir.to_string_lossy()]
+            }]
+        });
+        fs::write(&fp_path, serde_json::to_string_pretty(&ext_dir_manifest).unwrap()).unwrap();
+        let ctx_ext = load_declared_inputs_for_task(&proj, ":typedTask", None).unwrap();
+        let err_ext = stage_verify_inputs_sandbox(&cfg, &proj, &ctx_ext)
+            .err()
+            .expect("external directory in inputFiles must fail closed")
+            .to_string();
+        assert!(err_ext.contains("resolves to directory"), "{err_ext}");
+
+        // 3. Regular file replaced with a symlink to a directory (internal or external) fails closed,
+        //    even when the parent directory is explicitly listed in `inputDirs`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let swapped = proj.join("src/explicit_dir/was_file.txt");
+            symlink(proj.join("shared/target_dir"), &swapped).unwrap();
+
+            let swapped_manifest = serde_json::json!({
+                "schemaVersion": "rewind-cache-fingerprints/v1",
+                "tasks": [{
+                    "taskPath": ":typedTask",
+                    "inputFiles": ["src/explicit_dir/was_file.txt"],
+                    "inputDirs": ["src/explicit_dir"]
+                }]
+            });
+            fs::write(&fp_path, serde_json::to_string_pretty(&swapped_manifest).unwrap()).unwrap();
+            let err_swap = verify_task_inputs_with_runner(&cfg, |_| {
+                panic!("runner must not execute when symlinked inputFiles points to directory")
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(err_swap.contains("resolves to directory"), "{err_swap}");
+            fs::remove_file(&swapped).unwrap();
+
+            // External symlink target from `inputFiles` also fails closed.
+            let ext_sym = proj.join("src/sym_to_outside");
+            symlink(&outside_dir, &ext_sym).unwrap();
+            let ext_sym_manifest = serde_json::json!({
+                "schemaVersion": "rewind-cache-fingerprints/v1",
+                "tasks": [{
+                    "taskPath": ":typedTask",
+                    "inputFiles": ["src/sym_to_outside"]
+                }]
+            });
+            fs::write(&fp_path, serde_json::to_string_pretty(&ext_sym_manifest).unwrap()).unwrap();
+            let err_ext_sym = verify_task_inputs_with_runner(&cfg, |_| unreachable!())
+                .unwrap_err()
+                .to_string();
+            assert!(err_ext_sym.contains("resolves to directory"), "{err_ext_sym}");
+            fs::remove_file(&ext_sym).unwrap();
+        }
+
+        // 4. Explicit `inputDirs` continues to allow recursive directory staging cleanly.
+        let explicit_dir_manifest = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [{
+                "taskPath": ":typedTask",
+                "inputFiles": [],
+                "inputDirs": ["src/explicit_dir"]
+            }]
+        });
+        fs::write(&fp_path, serde_json::to_string_pretty(&explicit_dir_manifest).unwrap()).unwrap();
+        let report_ok = verify_task_inputs_with_runner(&cfg, |inv| {
+            assert!(inv.work_dir.join("src/explicit_dir/ok.txt").is_file());
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :typedTask\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report_ok.passed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ad_gbn_05_trace_preserves_missing_leaf_parent_and_marks_ambiguous_resolutions_incomplete() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(proj.join("declared")).unwrap();
+        fs::create_dir_all(proj.join("secret")).unwrap();
+        fs::write(proj.join("declared/ok.txt"), "ok\n").unwrap();
+
+        // 1. Missing final component under symlink parent captured at trace time retains its
+        //    access-time target even after the symlink is repointed to `declared`.
+        let link_dir = proj.join("link_dir");
+        symlink(proj.join("secret"), &link_dir).unwrap();
+        let access_req = link_dir.join("missing.txt");
+        let access_res = proj.join("secret/missing.txt");
+
+        let missing_leaf_events = vec![TraceEvent {
+            opcode: TraceOpcode::Stat,
+            pid: 1,
+            event_id: 1,
+            path: access_req.to_string_lossy().into_owned(),
+            resolved_path: Some(access_res.to_string_lossy().into_owned()),
+            truncated: false,
+        }];
+
+        // Repoint `link_dir` -> `declared` BEFORE running verification.
+        fs::remove_file(&link_dir).unwrap();
+        symlink(proj.join("declared"), &link_dir).unwrap();
+
+        let allow = BTreeSet::from([fs::canonicalize(proj.join("declared")).unwrap()]);
+        let undeclared =
+            find_undeclared_traced_reads(&missing_leaf_events, &proj, &allow).unwrap();
+        assert_eq!(undeclared, vec!["secret/missing.txt".to_string()]);
+
+        // 2. Unresolved symlink / realpath markers from native tracer mark read analysis incomplete
+        //    and fail `find_undeclared_traced_reads`, while write-only events do not.
+        for marker in ["<unresolved-symlink>", "<unresolved-realpath>"] {
+            let mut ring = Vec::new();
+            let req_path = format!("{}/declared/dangling", proj.display());
+            let mut payload = Vec::new();
+            payload.extend_from_slice(req_path.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(marker.as_bytes());
+            let n_slots = payload.len().div_ceil(TRACE_RING_SLOT_PATH_CAP);
+            ring.extend_from_slice(&build_trace_header(
+                0,
+                0,
+                n_slots as u64,
+                0,
+                n_slots as u64,
+            ));
+            let chunks: Vec<&[u8]> = payload.chunks(TRACE_RING_SLOT_PATH_CAP).collect();
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let op = if idx == 0 {
+                    TraceOpcode::Stat as u8
+                } else {
+                    TRACE_OP_CONT
+                };
+                let flags = TRACE_FLAG_COMMITTED
+                    | if idx + 1 < chunks.len() {
+                        TRACE_FLAG_MORE
+                    } else {
+                        0
+                    };
+                ring.extend_from_slice(&build_trace_slot(op, flags, 77, 1, chunk));
+            }
+            let (_hdr, events) = TraceRingReader::decode_bytes(&ring).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].resolved_path.as_deref(), Some(marker));
+
+            let analysis = analyze_traced_reads(&events, &proj, &allow);
+            assert!(analysis.incomplete, "marker {marker} must mark incomplete");
+            assert_eq!(analysis.unresolved_reads, vec![req_path.clone()]);
+            assert!(find_undeclared_traced_reads(&events, &proj, &allow).is_err());
+
+            let write_only = vec![TraceEvent {
+                opcode: TraceOpcode::OpenWrite,
+                pid: 77,
+                event_id: 2,
+                path: req_path,
+                resolved_path: Some(marker.to_string()),
+                truncated: false,
+            }];
+            assert!(find_undeclared_traced_reads(&write_only, &proj, &allow)
+                .unwrap()
+                .is_empty());
+        }
+
+        // 3. Fallback resolution (resolved_path: None) hitting a dangling symlink on disk
+        //    must also mark verification evidence incomplete instead of allowlisting it.
+        let dangling_in_declared = proj.join("declared/dangling_link");
+        symlink(proj.join("secret/nonexistent.txt"), &dangling_in_declared).unwrap();
+        let fallback_dangling = vec![TraceEvent {
+            opcode: TraceOpcode::Stat,
+            pid: 88,
+            event_id: 1,
+            path: dangling_in_declared.to_string_lossy().into_owned(),
+            resolved_path: None,
+            truncated: false,
+        }];
+        let fallback_analysis = analyze_traced_reads(&fallback_dangling, &proj, &allow);
+        assert!(fallback_analysis.incomplete);
+        assert_eq!(
+            fallback_analysis.unresolved_reads,
+            vec![dangling_in_declared.to_string_lossy().into_owned()]
+        );
+        assert!(find_undeclared_traced_reads(&fallback_dangling, &proj, &allow).is_err());
     }
 }

@@ -1,8 +1,10 @@
 package dev.rewind.rt;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Objects;
 import java.util.Spliterator;
 import java.util.concurrent.DelayQueue;
@@ -19,6 +21,7 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final ElementHb.HbPriorityQueue<E> q = new ElementHb.HbPriorityQueue<>(11);
     private final Condition available = lock.newCondition();
+    private final List<WeakReference<Runnable>> headChangeListeners = new ArrayList<>();
     private Thread leader = null;
 
     public RewindDelayQueue() {
@@ -61,19 +64,88 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
         return offer(e);
     }
 
+    void addHeadChangeListener(Runnable listener) {
+        if (listener == null) {
+            return;
+        }
+        synchronized (headChangeListeners) {
+            Iterator<WeakReference<Runnable>> it = headChangeListeners.iterator();
+            while (it.hasNext()) {
+                Runnable existing = it.next().get();
+                if (existing == null) {
+                    it.remove();
+                } else if (existing == listener) {
+                    return;
+                }
+            }
+            headChangeListeners.add(new WeakReference<>(listener));
+        }
+    }
+
+    private void notifyHeadChangeListeners() {
+        List<Runnable> listeners = null;
+        synchronized (headChangeListeners) {
+            if (headChangeListeners.isEmpty()) {
+                return;
+            }
+            Iterator<WeakReference<Runnable>> it = headChangeListeners.iterator();
+            while (it.hasNext()) {
+                Runnable r = it.next().get();
+                if (r == null) {
+                    it.remove();
+                } else {
+                    if (listeners == null) {
+                        listeners = new ArrayList<>(1);
+                    }
+                    listeners.add(r);
+                }
+            }
+        }
+        if (listeners != null) {
+            for (int i = 0; i < listeners.size(); i++) {
+                listeners.get(i).run();
+            }
+        }
+    }
+
+    /**
+     * Returns the remaining delay (clamped to {@code >= 0}) of the earliest entry,
+     * or {@link Long#MIN_VALUE} when the queue is empty, without leaving an HB edge
+     * on the peeking thread.
+     */
+    long peekDelayNanos() {
+        RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
+        lock.lock();
+        try {
+            E first = q.peekAndSee();
+            if (first == null) {
+                return Long.MIN_VALUE;
+            }
+            return Math.max(0L, first.getDelay(TimeUnit.NANOSECONDS));
+        } finally {
+            unlockIfHeld();
+            RewindScheduler.restoreHbClockReadOnly(savedClock);
+        }
+    }
+
     @Override
     public boolean offer(E e) {
         Objects.requireNonNull(e);
+        boolean headChanged = false;
         lock.lock();
         try {
             q.offer(e);
             if (q.peek() == e) {
                 leader = null;
                 available.signal();
+                headChanged = true;
             }
             return true;
         } finally {
             unlockIfHeld();
+            if (headChanged) {
+                notifyHeadChangeListeners();
+            }
         }
     }
 
@@ -244,7 +316,15 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
         }
         lock.lock();
         try {
-            return q.remove(o);
+            E oldHead = q.peek();
+            boolean removed = q.remove(o);
+            if (removed && q.peek() != oldHead) {
+                leader = null;
+                if (q.peek() != null) {
+                    available.signal();
+                }
+            }
+            return removed;
         } finally {
             unlockIfHeld();
         }
@@ -265,7 +345,13 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
         }
         lock.lock();
         try {
-            q.removeNode(node);
+            E oldHead = q.peek();
+            if (q.removeNode(node) && q.peek() != oldHead) {
+                leader = null;
+                if (q.peek() != null) {
+                    available.signal();
+                }
+            }
         } finally {
             unlockIfHeld();
         }
@@ -307,6 +393,7 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
     public void clear() {
         lock.lock();
         try {
+            leader = null;
             q.clear();
         } finally {
             unlockIfHeld();

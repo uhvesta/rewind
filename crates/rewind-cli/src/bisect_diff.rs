@@ -169,15 +169,18 @@ fn extract_victim_attribution_from_store(
     let mut passed_tests: Vec<String> = Vec::new();
     let mut failed_tests: Vec<String> = Vec::new();
     for ev in events {
-        if ev.op == "ASSERTION_ENTRY" && !ev.res.is_empty() {
+        let res = ev.res.trim();
+        if ev.op == "ASSERTION_ENTRY" && !res.is_empty() {
             if ev.detail.trim().is_empty() {
-                if !failed_tests.contains(&ev.res) && !passed_tests.contains(&ev.res) {
-                    passed_tests.push(ev.res);
+                if !failed_tests.iter().any(|f| f == res)
+                    && !passed_tests.iter().any(|p| p == res)
+                {
+                    passed_tests.push(res.to_string());
                 }
             } else {
-                passed_tests.retain(|p| p != &ev.res);
-                if !failed_tests.contains(&ev.res) {
-                    failed_tests.push(ev.res);
+                passed_tests.retain(|p| p != res);
+                if !failed_tests.iter().any(|f| f == res) {
+                    failed_tests.push(res.to_string());
                 }
             }
         }
@@ -1738,5 +1741,222 @@ mod tests {
             exec_affirmed.report.state_setters,
             vec!["test_setter".to_string()]
         );
+    }
+
+    struct MockAutoContradictAndParamBackend {
+        work_dir: PathBuf,
+        failing_id: String,
+    }
+
+    impl WorkerAdapter for MockAutoContradictAndParamBackend {
+        fn build_command(
+            &self,
+            req: &RunRequest,
+            run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let tests: Vec<&str> = req.target.split_whitespace().collect();
+            let passed = tests.len() <= 1;
+            let mut events = vec![CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".to_string(),
+                kind: EventKind::RunStart,
+                op: "start".to_string(),
+                loc: String::new(),
+                res: String::new(),
+                detail: req.target.clone(),
+            }];
+            if !passed {
+                events.push(CanonicalEvent {
+                    step: 1,
+                    t: 10,
+                    tid: "T0".to_string(),
+                    kind: EventKind::Step,
+                    op: "ASSERTION_ENTRY".to_string(),
+                    loc: String::new(),
+                    res: self.failing_id.clone(),
+                    detail: "AssertionError".to_string(),
+                });
+            }
+            let events_text = serialize_events(&events)?;
+            fs::write(run_dir.join("events.jsonl"), &events_text)?;
+            let hash = compute_event_hash(&events_text);
+            let result = WorkerResult {
+                status: if passed {
+                    RunStatus::Pass
+                } else {
+                    RunStatus::Fail
+                },
+                exit_code: if passed { 0 } else { 1 },
+                steps: events.len() as u64,
+                virtual_time_ns: 10,
+                event_count: Some(events.len() as u64),
+                event_hash: Some(hash),
+                failure: (!passed).then(|| FailureInfo {
+                    kind: "assertion_error".to_string(),
+                    message: "AssertionError: generic failure".to_string(),
+                    step: Some(1),
+                    thread: Some("T0".to_string()),
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                }),
+                first_concurrent_step: None,
+                last_concurrent_step: None,
+                had_unmanaged: false,
+                had_external_io: false,
+                replayable: Some(true),
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached: None,
+                target_name: None,
+                target_entry: None,
+                assertion_entry: None,
+                causal_boundary_reached: None,
+                valid_completion: None,
+                first_blocker: None,
+                fault_telemetry: None,
+                instrumentation_gaps: None,
+            };
+            fs::write(
+                run_dir.join(".worker_result.json"),
+                serde_json::to_string(&result)?,
+            )?;
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exit 0".to_string()],
+                env: Vec::new(),
+                cwd: Some(self.work_dir.clone()),
+            })
+        }
+    }
+
+    impl CliBackend for MockAutoContradictAndParamBackend {
+        fn tool_name(&self) -> &'static str {
+            "mock_auto_contradict"
+        }
+
+        fn resolve_for_check(
+            &self,
+            args: &CheckArgs,
+            _timeout_virtual_ns: u64,
+        ) -> Result<ResolvedRunContext> {
+            let target = args.target.join(" ");
+            Ok(ResolvedRunContext {
+                runtime: RuntimeKind::Python,
+                runtime_version: "3.12.0".to_string(),
+                target: target.clone(),
+                target_kind: "pytest".to_string(),
+                preempt_on: "line".to_string(),
+                inputs_hash: format!("sha256:{}", target.len()),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                perturbations: args.perturbations.to_config(),
+                adapter: Box::new(MockAutoContradictAndParamBackend {
+                    work_dir: self.work_dir.clone(),
+                    failing_id: self.failing_id.clone(),
+                }),
+            })
+        }
+
+        fn resolve_for_existing(
+            &self,
+            _record: &RunRecord,
+        ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn ad_rust_03_and_05_driver_validates_auto_discovery_and_pytest_paren_ids() {
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        // 1. AD-RUST-03: Automatic discovery (`victim: None`) where `[test_a]` passes and
+        //    `[test_a, test_b]` fails with `ASSERTION_ENTRY` attributing `test_a` (not `test_b`)
+        //    must return `inconclusive` and clean up ephemeral runs.
+        let store_auto = dir.path().join("runs_auto");
+        let args_auto = BisectOrderArgs {
+            runtime: RuntimeChoice::Python,
+            victim: None,
+            test_order_seed: None,
+            max_runs: 50,
+            seed: 0,
+            strategy: CliStrategy::Pct,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual: "30s".to_string(),
+            granularity: CliGranularity::Full,
+            debug: false,
+            store: Some(store_auto.clone()),
+            json: false,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            perturbations: CommonPerturbationArgs::default(),
+            jvm: JvmCliExtra::default(),
+            python: PythonCliExtra::default(),
+            tests: vec![
+                "test_a".to_string(),
+                "test_b".to_string(),
+                "test_c".to_string(),
+            ],
+        };
+        let exec_auto = execute_bisect_order_with_backend(
+            &args_auto,
+            &MockAutoContradictAndParamBackend {
+                work_dir: work_dir.clone(),
+                failing_id: "test_a".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(exec_auto.report.status, "inconclusive");
+        assert_eq!(exec_auto.report.victim, None);
+        assert_eq!(exec_auto.report.polluter, None);
+        assert!(RunStore::new(store_auto).list_runs(None, None, 50).unwrap().is_empty());
+
+        // 2. AD-RUST-05: `extract_victim_attribution_from_store` and driver distinguish pytest
+        //    parametrized IDs containing parentheses (`[case(1)]` vs `[case(2)]`).
+        let case1 = "test_demo.py::test_value[case(1)]";
+        let case2 = "test_demo.py::test_value[case(2)]";
+        let store_py = dir.path().join("runs_py");
+        let store = RunStore::new(store_py.clone());
+        let (_rid, rdir) = store.allocate_run_dir("py_paren_01").unwrap();
+        let evs = vec![CanonicalEvent {
+            step: 1,
+            t: 10,
+            tid: "T0".to_string(),
+            kind: EventKind::Step,
+            op: "ASSERTION_ENTRY".to_string(),
+            loc: String::new(),
+            res: case1.to_string(),
+            detail: "AssertionError".to_string(),
+        }];
+        fs::write(rdir.join("events.jsonl"), serialize_events(&evs).unwrap()).unwrap();
+        let (vf_other, failed_py) =
+            extract_victim_attribution_from_store(&store, "py_paren_01", Some(case2));
+        assert_eq!(vf_other, None);
+        assert_eq!(failed_py, vec![case1.to_string()]);
+        let (vf_same, _) =
+            extract_victim_attribution_from_store(&store, "py_paren_01", Some(case1));
+        assert_eq!(vf_same, Some(true));
+
+        let mut args_py = args_auto;
+        args_py.store = Some(store_py);
+        args_py.victim = Some(case2.to_string());
+        args_py.tests = vec![case1.to_string(), case2.to_string()];
+        let exec_py = execute_bisect_order_with_backend(
+            &args_py,
+            &MockAutoContradictAndParamBackend {
+                work_dir,
+                failing_id: case1.to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(exec_py.report.status, "inconclusive");
+        assert_eq!(exec_py.report.polluter, None);
     }
 }

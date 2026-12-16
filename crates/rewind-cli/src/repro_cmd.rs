@@ -489,7 +489,11 @@ impl ReproExecutor for JvmReproExecutor {
             ..Default::default()
         };
         let order = if plan.test_order.is_empty() {
-            vec![plan.target.clone()]
+            if plan.target.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![plan.target.clone()]
+            }
         } else {
             plan.test_order.clone()
         };
@@ -655,7 +659,11 @@ pub fn render_repro_human(report: &ReproReport) -> String {
             .map(|f| {
                 format!(
                     "{} ({})",
-                    if f.test_id.is_empty() { "<unattributed>" } else { &f.test_id },
+                    if f.test_id.trim().is_empty() {
+                        "<unattributed>"
+                    } else {
+                        &f.test_id
+                    },
                     f.failure_class.as_deref().unwrap_or("failure")
                 )
             })
@@ -1914,5 +1922,133 @@ mod tests {
         assert_eq!(parsed.args.trust_root, vec![PathBuf::from("/opt/a"), PathBuf::from("/opt/b")]);
         assert_eq!(parsed.args.allow_jvm_arg, vec!["-XX:+UnlockDiagnosticVMOptions"]);
         assert_eq!(parsed.args.java_home, Some(PathBuf::from("/opt/jdk")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ad_rust_02_run_uninstrumented_preserves_explicit_outcomes_and_unattributed_ambiguity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(&work_dir).unwrap();
+        let agent = dir.path().join("agent.jar");
+        fs::write(&agent, []).unwrap();
+
+        // Case 1: `events.jsonl` has explicit pass for `AlphaTest#a` and fail for `BetaTest#b`,
+        // while `.worker_result.json` stackTrace points to `AlphaTest.a`.
+        let java_conflict = dir.path().join("java_conflict");
+        fs::write(
+            &java_conflict,
+            r#"#!/bin/sh
+cat > "$REWIND_RUN_DIR/events.jsonl" <<'EOF'
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"session.start","loc":"","res":"","detail":"seed=0"}
+{"step":0,"t":0,"tid":"T0","kind":"STEP","op":"ASSERTION_ENTRY","loc":"","res":"com.example.AlphaTest#a","detail":""}
+{"step":1,"t":1,"tid":"T0","kind":"STEP","op":"ASSERTION_ENTRY","loc":"","res":"com.example.BetaTest#b","detail":"java.lang.AssertionError"}
+EOF
+cat > "$REWIND_RUN_DIR/.worker_result.json" <<'EOF'
+{"status":"fail","exitCode":1,"targetReached":true,"failureClass":"java.lang.AssertionError","failureMessage":"stale read","stackTrace":"java.lang.AssertionError: stale read\n\tat com.example.AlphaTest.a(AlphaTest.java:10)"}
+EOF
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&java_conflict, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let base_plan = ReproLaunchPlan {
+            task_path: ":test".to_string(),
+            target: "com.example.BetaTest#b".to_string(),
+            failing_class: Some("com.example.BetaTest".to_string()),
+            failing_method: Some("b".to_string()),
+            failing_fork: None,
+            test_order: vec![
+                "com.example.AlphaTest#a".to_string(),
+                "com.example.BetaTest#b".to_string(),
+            ],
+            jdk_version: None,
+            jdk_home: None,
+            executable: Some(java_conflict.to_string_lossy().into_owned()),
+            jvm_args: Vec::new(),
+            classpath: Vec::new(),
+            system_properties: std::collections::BTreeMap::new(),
+            working_dir: Some(work_dir.to_string_lossy().into_owned()),
+            max_parallel_forks: None,
+            fork_every: None,
+            redacted_args_filtered: 0,
+            redacted_props_filtered: 0,
+            capsule_path: PathBuf::from("capsule-v1.json"),
+        };
+
+        let executor = JvmReproExecutor {
+            jobs: None,
+            expected_signature: None,
+            project_dir: dir.path().to_path_buf(),
+            store_dir: dir.path().join("runs"),
+            agent_jar_override: Some(agent.clone()),
+            cp_override: None,
+            trust_policy: None,
+            java_home_override: None,
+        };
+        let conflict_out = executor.run_uninstrumented(&base_plan).unwrap();
+        assert!(!conflict_out.passed);
+        assert_eq!(
+            conflict_out.passed_tests,
+            vec!["com.example.AlphaTest#a".to_string()]
+        );
+        assert_eq!(conflict_out.failed_tests.len(), 1);
+        assert_eq!(conflict_out.failed_tests[0].test_id, "com.example.BetaTest#b");
+        assert_eq!(
+            conflict_out.failed_tests[0].message.as_deref(),
+            Some("stale read")
+        );
+
+        // Case 2: Ambiguous stack frames (both tests in `order` appear on stack, no ASSERTION_ENTRY)
+        // stays unattributed (`test_id = ""`) and renders as `<unattributed>`.
+        let java_ambig = dir.path().join("java_ambig");
+        fs::write(
+            &java_ambig,
+            r#"#!/bin/sh
+cat > "$REWIND_RUN_DIR/.worker_result.json" <<'EOF'
+{"status":"fail","exitCode":1,"targetReached":true,"failureClass":"java.lang.IllegalStateException","failureMessage":"ambiguous","stackTrace":"java.lang.IllegalStateException: ambiguous\n\tat com.example.AlphaTest.a(AlphaTest.java:10)\n\tat com.example.BetaTest.b(BetaTest.java:20)"}
+EOF
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&java_ambig, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut ambig_plan = base_plan.clone();
+        ambig_plan.executable = Some(java_ambig.to_string_lossy().into_owned());
+        let ambig_out = executor.run_uninstrumented(&ambig_plan).unwrap();
+        assert_eq!(ambig_out.failed_tests.len(), 1);
+        assert_eq!(ambig_out.failed_tests[0].test_id, "");
+
+        let report = ReproReport {
+            schema_version: REPRO_SCHEMA_VERSION.to_string(),
+            verdict: ReproVerdict::Inconclusive {
+                reason: "ambiguous".to_string(),
+            },
+            target: base_plan.target,
+            capsule_path: PathBuf::from("capsule-v1.json"),
+            env_mismatches: Vec::new(),
+            signatures: Vec::new(),
+            launch_plan: None,
+            stages: Vec::new(),
+            uninstrumented_runs: vec![ambig_out],
+            order_probe: None,
+            guided_outcome: None,
+            proof: None,
+            failing_run_id: None,
+            culprit_ranges: Vec::new(),
+            next_commands: Vec::new(),
+            expected_signature: None,
+            signature_matched_runs: 0,
+            unmatched_failures: 0,
+        };
+        let rendered = render_repro_human(&report);
+        assert!(
+            rendered.contains("<unattributed> (java.lang.IllegalStateException)"),
+            "rendered={rendered}"
+        );
     }
 }

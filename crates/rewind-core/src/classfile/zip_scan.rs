@@ -810,27 +810,20 @@ fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
     let (all_files, scan_notes) = collect_directory_files_with_symlinks(dir_path)?;
     let mut class_files = Vec::new();
     for (rel, path) in all_files {
-        if !path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("class"))
-        {
+        if !rel.ends_with(".class") {
             continue;
         }
         let file_name = rel.rsplit('/').next().unwrap_or(&rel);
-        if file_name.eq_ignore_ascii_case("module-info.class")
-            || file_name.eq_ignore_ascii_case("package-info.class")
-        {
+        if file_name == "module-info.class" || file_name == "package-info.class" {
             continue;
         }
-        let internal_name = match rel.rsplit_once('.') {
-            Some((stem, suffix)) if suffix.eq_ignore_ascii_case("class") => stem.to_string(),
-            _ => continue,
+        let Some(internal_name) = rel.strip_suffix(".class") else {
+            continue;
         };
-        if internal_name.is_empty() {
+        if internal_name.is_empty() || internal_name.ends_with('/') {
             continue;
         }
-        class_files.push((internal_name, path));
+        class_files.push((internal_name.to_string(), path));
     }
 
     class_files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1557,7 +1550,7 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::write(classes_dir.join("com/example/FromDir.CLASS"), from_dir).unwrap();
+        fs::write(classes_dir.join("com/example/FromDir.class"), from_dir).unwrap();
 
         let res = scan_classpath_with_release(
             &[empty_jar.clone(), corrupt_jar.clone(), valid_jar, classes_dir],
@@ -2369,5 +2362,60 @@ mod tests {
             bs_classes.is_empty(),
             "backslash class or manifest must not activate: {bs_classes:?}"
         );
+    }
+
+    #[test]
+    fn ad_stat_09_directory_discovery_requires_exact_lowercase_class_suffix() {
+        let dir = TempDir::new().unwrap();
+        let upper_dir = dir.path().join("upper_classes");
+        let classes_dir = dir.path().join("classes");
+        fs::create_dir_all(upper_dir.join("com/example")).unwrap();
+        fs::create_dir_all(classes_dir.join("com/example")).unwrap();
+
+        let mut real_cls = ClassBuilder::new("com/example/Foo");
+        real_cls.version(65, 0);
+        real_cls.add_field(0x0001, "realField", "I");
+        let real_bytes = real_cls.build();
+
+        let mut upper_cls = ClassBuilder::new("com/example/Foo");
+        upper_cls.version(65, 0);
+        upper_cls.add_field(0x0001, "shadowField", "I");
+        let upper_bytes = upper_cls.build();
+
+        // Only `Foo.CLASS` / `Other.Class` in directory -> ignored (matches JAR entry behavior).
+        fs::write(upper_dir.join("com/example/Foo.CLASS"), &upper_bytes).unwrap();
+        fs::write(upper_dir.join("com/example/Other.Class"), &upper_bytes).unwrap();
+        let upper_only = scan_classpath(std::slice::from_ref(&upper_dir)).unwrap();
+        assert!(
+            upper_only.classes.is_empty(),
+            "uppercase .CLASS in directory must be ignored: {:?}",
+            upper_only.classes
+        );
+        assert_eq!(upper_only.skipped_invalid, 0);
+
+        // Coexisting `Other.Class` in the same dir and `upper_dir/Foo.CLASS` as an earlier
+        // classpath entry never shadow `classes_dir/Foo.class`.
+        fs::write(classes_dir.join("com/example/Other.Class"), &upper_bytes).unwrap();
+        fs::write(classes_dir.join("com/example/Foo.class"), &real_bytes).unwrap();
+        let res = scan_classpath(&[upper_dir, classes_dir]).unwrap();
+        assert_eq!(res.classes.len(), 1);
+        assert_eq!(res.classes[0].internal_name, "com/example/Foo");
+        assert_eq!(res.classes[0].bytes, real_bytes);
+
+        let clean_dir = dir.path().join("clean_classes");
+        fs::create_dir_all(clean_dir.join("com/example")).unwrap();
+        fs::write(clean_dir.join("com/example/Foo.class"), &real_bytes).unwrap();
+        let clean_res = scan_classpath(&[clean_dir]).unwrap();
+        assert_eq!(res.classpath_sha256, clean_res.classpath_sha256);
+
+        // Explicitly supplied loose `.CLASS` file entry remains supported.
+        let loose_upper = dir.path().join("LooseUpper.CLASS");
+        let loose_bytes = make_class_bytes("com/example/LooseUpper", 65);
+        fs::write(&loose_upper, &loose_bytes).unwrap();
+        validate_classpath_entries(std::slice::from_ref(&loose_upper)).unwrap();
+        let loose_res = scan_classpath(&[loose_upper]).unwrap();
+        assert_eq!(loose_res.classes.len(), 1);
+        assert_eq!(loose_res.classes[0].internal_name, "com/example/LooseUpper");
+        assert_eq!(loose_res.classes[0].bytes, loose_bytes);
     }
 }

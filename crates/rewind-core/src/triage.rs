@@ -3502,4 +3502,48 @@ fi
         assert_eq!(unattr_rep.category, TriageCategory::OrderDependency);
         assert!(unattr_rep.order_dependent);
     }
+
+    #[test]
+    fn ad_rust_05_triage_distinguishes_pytest_parametrized_ids_with_parentheses() {
+        let dir = tempdir().unwrap();
+        let case1 = "test_demo.py::test_value[case(1)]";
+        let case2 = "test_demo.py::test_value[case(2)]";
+        let assertion = |res: &str, detail: &str| CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "T0".to_string(),
+            kind: EventKind::Step,
+            op: "ASSERTION_ENTRY".to_string(),
+            loc: String::new(),
+            res: res.to_string(),
+            detail: detail.to_string(),
+        };
+
+        // Sibling parametrized node `[case(1)]` failing in suite must NOT match victim `[case(2)]`.
+        let mut mismatch_obs =
+            single_run_obs(dummy_record("iso_p", case2, RunStatus::Pass, 3), dir.path());
+        mismatch_obs.suite_target = Some("test_demo.py".to_string());
+        mismatch_obs.runs_executed = 2;
+        mismatch_obs.suite_run = Some(TriageRunObservation {
+            record: dummy_record("suite_f", "test_demo.py", RunStatus::Fail, 3),
+            events: vec![assertion(case1, "AssertionError")],
+            stdout: String::new(),
+            stderr: String::new(),
+            entropy_reads: 0,
+        });
+        let mismatch_rep = classify_triage_observations(&mismatch_obs);
+        assert_ne!(mismatch_rep.category, TriageCategory::OrderDependency);
+        assert!(!mismatch_rep.order_dependent);
+        assert!(mismatch_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("victim absent")));
+
+        // Exact victim `[case(2)]` failing in suite confirms OrderDependency.
+        let mut match_obs = mismatch_obs;
+        match_obs.suite_run.as_mut().unwrap().events = vec![assertion(case2, "AssertionError")];
+        let match_rep = classify_triage_observations(&match_obs);
+        assert_eq!(match_rep.category, TriageCategory::OrderDependency);
+        assert!(match_rep.order_dependent);
+    }
 }

@@ -58,6 +58,7 @@ import threading
 import time
 import types
 import uuid
+import warnings
 import weakref
 from typing import Any, Callable, Iterable, Iterator
 
@@ -82,9 +83,11 @@ from .scheduler import (
     _UNSET_SLOT_SENTINEL,
     ManagedThread,
     RewindAbortError,
+    _InternalCfWaiterCallback,
     _extract_instance_attrs,
     _safe_attr_key_str,
     get_active_scheduler,
+    is_internal_cf_waiter,
     register_internal_os_thread,
     register_tracked_child_pid,
     unregister_internal_os_thread,
@@ -3335,10 +3338,10 @@ def _wait_process_future_cooperatively(
     def _on_done(_f: Any) -> None:
         done_ev.set()
 
-    _on_done._rewind_internal_cf_waiter = True  # type: ignore[attr-defined]
+    on_done_cb = _InternalCfWaiterCallback(_on_done)
     add_cb = getattr(fut, "add_done_callback", None)
     if callable(add_cb):
-        add_cb(_on_done)
+        add_cb(on_done_cb)
     cond = getattr(fut, "_condition", None)
     real_endtime = (
         _orig.orig_monotonic() + timeout
@@ -3349,6 +3352,8 @@ def _wait_process_future_cooperatively(
     sched.enter_external_wait()
     try:
         while not done_ev.is_set() and not fut.done():
+            if real_endtime is not None and _orig.orig_monotonic() >= real_endtime:
+                return bool(done_ev.is_set() or fut.done())
             if not sched.has_other_runnable_threads() and sched.has_sleeping_threads():
                 sched.touch_external_wait()
                 if sched._abort_requested:
@@ -3367,7 +3372,7 @@ def _wait_process_future_cooperatively(
                     cbs = getattr(fut, "_done_callbacks", None)
                     if isinstance(cbs, list):
                         try:
-                            cbs.remove(_on_done)
+                            cbs.remove(on_done_cb)
                         except ValueError:
                             pass
             except Exception:
@@ -3484,6 +3489,16 @@ def _patched_Future_cancel(self: Any) -> Any:
     return res
 
 
+@functools.wraps(_orig.orig_Future_set_running_or_notify_cancel)
+def _patched_Future_set_running_or_notify_cancel(self: Any) -> Any:
+    res = _orig.orig_Future_set_running_or_notify_cancel(self)
+    if not res:
+        sched = get_active_scheduler()
+        if sched is not None and not sched._should_bypass_sync():
+            sched.notify_native_cf_future(self)
+    return res
+
+
 _CF_FUTURE_SEQ_LOCK = _orig.orig_Lock()
 _CF_FUTURE_NEXT_SEQ = 0
 _UNSESSIONED_CF_FUTURE_SEQS_LOCK = _orig.orig_Lock()
@@ -3550,14 +3565,7 @@ def _cf_future_sort_key(fut: Any, sched: Any = _CF_SCHED_UNSET) -> tuple[int, in
     return (3, _get_unsessioned_cf_future_seq(fut))
 
 
-_SET_ITERATOR_TYPES: tuple[type, ...] = tuple(
-    dict.fromkeys(
-        (
-            type(_orig.orig_builtins_iter(_orig.orig_builtins_set())),
-            type(_orig.orig_builtins_iter(_orig.orig_builtins_frozenset())),
-        )
-    )
-)
+_SET_ITERATOR_TYPES: tuple[type, ...] = _orig.orig_set_iterator_types
 
 
 def _prepare_cf_futures(
@@ -3635,14 +3643,16 @@ def _patched_AcquireFutures_init(self: Any, futures: Any) -> None:
 def _patched_Future_invoke_callbacks(self: Any) -> None:
     sched = get_active_scheduler()
     if sched is not None and not sched._should_bypass_sync():
+        if (
+            (sched.detect_races or sched.detect_check_then_act)
+            and not self.cancelled()
+            and not hasattr(self, "_rewind_cf_done_vc")
+        ):
+            self._rewind_cf_done_vc = sched.hb_snapshot_put()
         sched.notify_native_cf_future(self)
     raw_callbacks = list(self._done_callbacks)
-    internal_cbs = [
-        cb for cb in raw_callbacks if getattr(cb, "_rewind_internal_cf_waiter", False)
-    ]
-    user_cbs = [
-        cb for cb in raw_callbacks if not getattr(cb, "_rewind_internal_cf_waiter", False)
-    ]
+    internal_cbs = [cb for cb in raw_callbacks if is_internal_cf_waiter(cb)]
+    user_cbs = [cb for cb in raw_callbacks if not is_internal_cf_waiter(cb)]
     if internal_cbs:
         for cb in internal_cbs:
             try:
@@ -3728,7 +3738,24 @@ def _patched_create_and_install_waiters(fs: Any, return_when: Any) -> Any:
         waiter.event = _ProcessWaitEvent()
         if hasattr(waiter, "lock"):
             waiter.lock = _orig.orig_Lock()
+    elif any(_is_native_condition_future(f) for f in fs):
+        waiter.event = _orig.orig_Event()
+        if hasattr(waiter, "lock"):
+            waiter.lock = _orig.orig_Lock()
+        waiter._rewind_native_waiter = True
     return waiter
+
+
+def _remove_cf_waiter_from_futures(fs: Iterable[Any], waiter: Any, sched: Any) -> None:
+    aborted = bool(sched is not None and getattr(sched, "_abort_requested", False))
+    for f in fs:
+        if _is_native_condition_future(f) or not aborted:
+            try:
+                with f._condition:
+                    if waiter in f._waiters:
+                        f._waiters.remove(waiter)
+            except Exception:
+                pass
 
 
 def _patched_cf_wait(
@@ -3747,6 +3774,8 @@ def _patched_cf_wait(
     def _finish(done_set: set[Any]) -> Any:
         sorted_done = sorted(done_set, key=lambda f: _cf_future_sort_key(f, sched))
         sorted_not_done = [f for f in fs_det if f not in done_set]
+        for f in sorted_done:
+            _merge_cf_done_vc(f, sched)
         sched.emit_futures_wait_event(
             done_count=len(sorted_done),
             total_count=len(fs_det),
@@ -3776,10 +3805,18 @@ def _patched_cf_wait(
             return _finish(done_set)
         waiter = cf_base._create_and_install_waiters(fs_det, return_when)
 
-    waiter.event.wait(timeout)
-    for f in fs_det:
-        with f._condition:
-            f._waiters.remove(waiter)
+    try:
+        if getattr(waiter, "_rewind_native_waiter", False):
+            sched.wait_native_cf_futures(
+                fs_det,
+                waiter.event,
+                timeout=timeout,
+                loc=_external_caller_loc(sched),
+            )
+        else:
+            waiter.event.wait(timeout)
+    finally:
+        _remove_cf_waiter_from_futures(fs_det, waiter, sched)
 
     done_set.update(waiter.finished_futures)
     return _finish(done_set)
@@ -3790,6 +3827,7 @@ def _iter_cf_as_completed(
     timeout: float | None,
 ) -> Iterator[Any]:
     cf_base = concurrent.futures._base
+    sched = get_active_scheduler()
     if timeout is not None:
         end_time = timeout + time.monotonic()
     total_futures = len(fs_det)
@@ -3815,7 +3853,19 @@ def _iter_cf_as_completed(
                     raise TimeoutError(
                         f"{len(pending)} (of {total_futures}) futures unfinished"
                     )
-            waiter.event.wait(wait_timeout)
+            if (
+                getattr(waiter, "_rewind_native_waiter", False)
+                and sched is not None
+                and not sched._should_bypass_sync()
+            ):
+                sched.wait_native_cf_futures(
+                    list(pending),
+                    waiter.event,
+                    timeout=wait_timeout,
+                    loc=_external_caller_loc(sched),
+                )
+            else:
+                waiter.event.wait(wait_timeout)
             with waiter.lock:
                 finished_list = waiter.finished_futures
                 waiter.finished_futures = []
@@ -3825,10 +3875,7 @@ def _iter_cf_as_completed(
                 finished_list, waiter, ref_collect=(fs_det, pending)
             )
     finally:
-        for f in fs_det:
-            with f._condition:
-                if waiter in f._waiters:
-                    f._waiters.remove(waiter)
+        _remove_cf_waiter_from_futures(fs_det, waiter, sched)
 
 
 def _patched_cf_as_completed(fs: Any, timeout: float | None = None) -> Iterator[Any]:
@@ -7046,24 +7093,69 @@ def _reconstruct_orig_eager_factory(ctor: Any, fallback: Any = None) -> Any:
     return fallback
 
 
+_UNSET_TASK_KWARG: Any = object()
+
+
+def _callable_accepts_kwarg(fn: Any, kw: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kw and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def _patched_asyncio_eager_task_factory(
     loop: Any,
     coro: Any,
     *,
     name: Any = None,
     context: Any = None,
+    eager_start: Any = True,
+    **kwargs: Any,
 ) -> Any:
     sched = get_active_scheduler()
     if _PATCHED or (sched is not None and not sched._should_bypass_sync()):
         return _RewindAsyncioTask(
-            coro, loop=loop, name=name, context=context, eager_start=True
+            coro,
+            loop=loop,
+            name=name,
+            context=context,
+            eager_start=eager_start,
+            **kwargs,
         )
     if _orig.orig_asyncio_eager_task_factory is not None:
-        return _orig.orig_asyncio_eager_task_factory(
-            loop, coro, name=name, context=context
-        )
+        if (
+            not kwargs
+            and eager_start is True
+            and not _callable_accepts_kwarg(_orig.orig_asyncio_eager_task_factory, "eager_start")
+        ):
+            return _orig.orig_asyncio_eager_task_factory(
+                loop, coro, name=name, context=context
+            )
+        if _callable_accepts_kwarg(_orig.orig_asyncio_eager_task_factory, "eager_start"):
+            return _orig.orig_asyncio_eager_task_factory(
+                loop,
+                coro,
+                name=name,
+                context=context,
+                eager_start=eager_start,
+                **kwargs,
+            )
     return _orig.orig_asyncio_Task(
-        coro, loop=loop, name=name, context=context, eager_start=True
+        coro,
+        loop=loop,
+        name=name,
+        context=context,
+        eager_start=eager_start,
+        **kwargs,
     )
 
 
@@ -7078,14 +7170,27 @@ def _patched_asyncio_create_eager_task_factory(custom_task_constructor: Any) -> 
         )
 
     def _eager_factory(
-        loop: Any, coro: Any, *, name: Any = None, context: Any = None
+        loop: Any,
+        coro: Any,
+        *,
+        name: Any = _UNSET_TASK_KWARG,
+        context: Any = _UNSET_TASK_KWARG,
+        eager_start: Any = True,
+        **kwargs: Any,
     ) -> Any:
+        eff_name = None if name is _UNSET_TASK_KWARG else name
+        eff_context = None if context is _UNSET_TASK_KWARG else context
         sched = get_active_scheduler()
         bypass = sched is None or sched._should_bypass_sync()
         if not _PATCHED and bypass:
             orig_ctor = _translate_orig_asyncio_task_ctor(custom_task_constructor)
+            call_kw = dict(kwargs)
+            if name is not _UNSET_TASK_KWARG or sys.version_info < (3, 14):
+                call_kw["name"] = eff_name
+            if context is not _UNSET_TASK_KWARG or sys.version_info < (3, 14):
+                call_kw["context"] = eff_context
             return orig_ctor(
-                coro, loop=loop, name=name, context=context, eager_start=True
+                coro, loop=loop, eager_start=eager_start, **call_kw
             )
         use_rewind_cls = custom_task_constructor is _RewindAsyncioTask or (
             (_PATCHED or not bypass)
@@ -7094,12 +7199,17 @@ def _patched_asyncio_create_eager_task_factory(custom_task_constructor: Any) -> 
         )
         if use_rewind_cls:
             return _RewindAsyncioTask(
-                coro, loop=loop, name=name, context=context, eager_start=True
+                coro,
+                loop=loop,
+                name=eff_name,
+                context=eff_context,
+                eager_start=eager_start,
+                **kwargs,
             )
         if (
             not bypass
             and sched is not None
-            and name is None
+            and eff_name is None
             and not (
                 isinstance(custom_task_constructor, type)
                 and _RewindAsyncioTask in getattr(custom_task_constructor, "__mro__", ())
@@ -7107,22 +7217,33 @@ def _patched_asyncio_create_eager_task_factory(custom_task_constructor: Any) -> 
             and custom_task_constructor is not _orig.orig_asyncio_PyTask
         ):
             task_num, wait_seq = sched.reserve_eager_asyncio_task_num()
-            eff_name = f"Task-{task_num}"
+            reserved_name = f"Task-{task_num}"
+            call_kw = dict(kwargs)
+            if context is not _UNSET_TASK_KWARG or sys.version_info < (3, 14):
+                call_kw["context"] = eff_context
+            if name is not _UNSET_TASK_KWARG or _callable_accepts_kwarg(
+                custom_task_constructor, "name"
+            ):
+                call_kw["name"] = reserved_name
             try:
                 task = custom_task_constructor(
                     coro,
                     loop=loop,
-                    name=eff_name,
-                    context=context,
-                    eager_start=True,
+                    eager_start=eager_start,
+                    **call_kw,
                 )
             except BaseException:
                 sched.cancel_reserved_asyncio_task_num(task_num)
                 raise
             sched.bind_reserved_asyncio_task_num(task, task_num, wait_seq)
             return task
+        call_kw = dict(kwargs)
+        if name is not _UNSET_TASK_KWARG or sys.version_info < (3, 14):
+            call_kw["name"] = eff_name
+        if context is not _UNSET_TASK_KWARG or sys.version_info < (3, 14):
+            call_kw["context"] = eff_context
         return custom_task_constructor(
-            coro, loop=loop, name=name, context=context, eager_start=True
+            coro, loop=loop, eager_start=eager_start, **call_kw
         )
 
     _eager_factory._rewind_eager_task_factory = True  # type: ignore[attr-defined]
@@ -7211,13 +7332,13 @@ def _patched_BaseEventLoop_set_task_factory(self: Any, factory: Any) -> None:
 def _patched_BaseEventLoop_create_task(
     self: Any,
     coro: Any,
-    *,
-    name: Any = None,
-    context: Any = None,
     **kwargs: Any,
 ) -> Any:
-    if context is not None:
-        kwargs["context"] = context
+    forward_name_to_factory = sys.version_info >= (3, 14)
+    name = kwargs.get("name", None)
+    context = kwargs.get("context", None)
+    if not forward_name_to_factory and context is None:
+        kwargs.pop("context", None)
     sched = get_active_scheduler()
     task = None
     if (
@@ -7230,7 +7351,7 @@ def _patched_BaseEventLoop_create_task(
         if check_closed is not None:
             check_closed()
         try:
-            task = _RewindAsyncioTask(coro, loop=self, name=name, **kwargs)
+            task = _RewindAsyncioTask(coro, loop=self, **kwargs)
         except TypeError:
             task = None
     if task is None:
@@ -7247,15 +7368,18 @@ def _patched_BaseEventLoop_create_task(
                 )
             else:
                 invoke_tf = task_factory
-            task = invoke_tf(self, coro, **kwargs)
-            # CPython 3.13 BaseEventLoop.create_task unconditionally calls
-            # task.set_name(None), turning default 'Task-<n>' into 'None'.
-            if name is not None:
+            factory_kwargs = dict(kwargs)
+            if not forward_name_to_factory:
+                factory_kwargs.pop("name", None)
+            task = invoke_tf(self, coro, **factory_kwargs)
+            # CPython < 3.14 BaseEventLoop.create_task does not pass name to task_factory
+            # and calls task.set_name(None) unconditionally, turning default 'Task-<n>' into 'None'.
+            if not forward_name_to_factory and name is not None:
                 set_name = getattr(task, "set_name", None)
                 if callable(set_name):
                     set_name(name)
         else:
-            task = _orig.orig_BaseEventLoop_create_task(self, coro, name=name, **kwargs)
+            task = _orig.orig_BaseEventLoop_create_task(self, coro, **kwargs)
     if sched is not None and not sched._should_bypass_sync():
         if name is None:
             _assign_deterministic_asyncio_task_name(
@@ -8003,6 +8127,7 @@ def _restore_imported_stdlib_refs() -> None:
 class _DeterministicTaskSet(_orig.orig_builtins_set):  # type: ignore[misc]
     """``set`` subclass iterating elements in a fixed deterministic order."""
 
+    _rewind_deterministic_set = True
     __slots__ = ("_ordered",)
 
     def __init__(self, ordered_items: Iterable[Any] = ()) -> None:
@@ -8444,6 +8569,35 @@ async def _patched_asyncio_wait_for(fut: Any, timeout: float | None) -> Any:
     return await _orig.orig_asyncio_wait_for(fut, timeout)
 
 
+def _is_unordered_awaitable_input(fs: Any) -> bool:
+    return isinstance(fs, _SET_ITERATOR_TYPES) or (
+        isinstance(fs, (_orig.orig_builtins_set, _orig.orig_builtins_frozenset))
+        and not isinstance(fs, _DeterministicTaskSet)
+    )
+
+
+def _materialize_raw_awaitable_list(fs: Any) -> list[Any]:
+    if (
+        isinstance(fs, _orig.orig_builtins_set)
+        and not isinstance(fs, _DeterministicTaskSet)
+    ):
+        return _orig.orig_builtins_list(_orig.orig_builtins_set.__iter__(fs))
+    if isinstance(fs, _orig.orig_builtins_frozenset):
+        return _orig.orig_builtins_list(_orig.orig_builtins_frozenset.__iter__(fs))
+    return _orig.orig_builtins_list(fs)
+
+
+def _deduplicate_ordered_items(items: list[Any]) -> list[Any]:
+    try:
+        return _orig.orig_builtins_list(dict.fromkeys(items))
+    except TypeError:
+        out: list[Any] = []
+        for item in items:
+            if item not in out:
+                out.append(item)
+        return out
+
+
 async def _patched_asyncio_wait(
     fs: Any,
     *,
@@ -8452,29 +8606,83 @@ async def _patched_asyncio_wait(
     **kwargs: Any,
 ) -> tuple[Any, Any]:
     sched = get_active_scheduler()
+    py310_loop_kwarg = (
+        sys.version_info < (3, 11)
+        and set(kwargs.keys()) <= {"loop"}
+    )
     if (
         sched is not None
         and not sched._should_bypass_sync()
-        and not kwargs
+        and (not kwargs or py310_loop_kwarg)
         and _orig.orig_asyncio_tasks_wait_impl is not None
     ):
         if asyncio.isfuture(fs) or asyncio.iscoroutine(fs):
             raise TypeError(f"expect a list of futures, not {type(fs).__name__}")
         if not fs:
-            raise ValueError("Set of Tasks/Futures is empty.")
+            raise ValueError(
+                "Set of coroutines/Futures is empty."
+                if sys.version_info < (3, 11)
+                else "Set of Tasks/Futures is empty."
+            )
         if return_when not in (
             asyncio.FIRST_COMPLETED,
             asyncio.FIRST_EXCEPTION,
             asyncio.ALL_COMPLETED,
         ):
             raise ValueError(f"Invalid return_when value: {return_when}")
-        raw_fs = _orig.orig_builtins_list(fs)
+        explicit_loop = kwargs.pop("loop", None) if py310_loop_kwarg else None
+        if explicit_loop is not None:
+            warnings.warn(
+                "The loop argument is deprecated since Python 3.8, "
+                "and scheduled for removal in Python 3.10.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        loop = explicit_loop if explicit_loop is not None else asyncio.get_running_loop()
+        is_unordered = _is_unordered_awaitable_input(fs)
+        raw_fs = _materialize_raw_awaitable_list(fs)
         if not raw_fs:
-            raise ValueError("Set of Tasks/Futures is empty.")
+            raise ValueError(
+                "Set of coroutines/Futures is empty."
+                if sys.version_info < (3, 11)
+                else "Set of Tasks/Futures is empty."
+            )
+        loc = _external_caller_loc(sched)
         if any(asyncio.iscoroutine(f) for f in raw_fs):
-            raise TypeError("Passing coroutines is forbidden, use tasks explicitly.")
-        ordered_fs = _DeterministicTaskSet(sched.sort_asyncio_tasks(raw_fs))
-        loop = asyncio.get_running_loop()
+            if sys.version_info >= (3, 11):
+                raise TypeError("Passing coroutines is forbidden, use tasks explicitly.")
+            warnings.warn(
+                "The explicit passing of coroutine objects to "
+                "asyncio.wait() is deprecated since Python 3.8, and "
+                "scheduled for removal in Python 3.11.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        if sys.version_info < (3, 11):
+            if is_unordered:
+                ordered_inputs = _sort_unordered_awaitables(
+                    raw_fs, sched, op="asyncio.wait"
+                )
+            else:
+                ordered_inputs = _deduplicate_ordered_items(raw_fs)
+            wrapped_fs: list[Any] = []
+            seen_wrapped: set[Any] = _orig.orig_builtins_set()
+            for item in ordered_inputs:
+                fut = asyncio.ensure_future(item, loop=loop)
+                if fut not in seen_wrapped:
+                    seen_wrapped.add(fut)
+                    wrapped_fs.append(fut)
+            ordered_fs = _DeterministicTaskSet(
+                sched.sort_asyncio_tasks(
+                    wrapped_fs, unordered=False, op="asyncio.wait", loc=loc
+                )
+            )
+        else:
+            ordered_fs = _DeterministicTaskSet(
+                sched.sort_asyncio_tasks(
+                    raw_fs, unordered=is_unordered, op="asyncio.wait", loc=loc
+                )
+            )
         done, pending = await _orig.orig_asyncio_tasks_wait_impl(
             ordered_fs, timeout, return_when, loop
         )
@@ -8610,10 +8818,17 @@ def _deterministic_awaitable_value_key(
     rid = id(val)
     if rid in fut_rank:
         return (8, 0, fut_rank[rid])
-    if sched._is_asyncio_task_obj(val):
-        return (8, 1, sched.get_asyncio_task_label(val))
-    if sched._is_asyncio_future_obj(val):
-        return (8, 2, sched.get_asyncio_sync_label(val, "afut"))
+    is_task = sched._is_asyncio_task_obj(val)
+    if is_task or sched._is_asyncio_future_obj(val):
+        seq = sched.peek_asyncio_waitable_seq(val)
+        if seq is not None:
+            return (8, 1 if is_task else 2, int(seq))
+        cls = type(val)
+        cls_name = f"{cls.__module__}.{cls.__qualname__}"
+        if is_task:
+            t_name = str(val.get_name()) if callable(getattr(val, "get_name", None)) else ""
+            return (8, 3, cls_name, t_name, sched._asyncio_coro_name(val))
+        return (8, 4, cls_name)
     if _seen is not None and rid in _seen:
         return (12, _seen[rid])
     if isinstance(val, type):
@@ -8872,16 +9087,40 @@ def _deterministic_awaitable_value_key(
     return (9, 0, f"{cls.__module__}.{cls.__qualname__}")
 
 
-def _sort_unordered_awaitables(raw_items: list[Any], sched: Any) -> list[Any]:
+def _close_unawaited_coroutines(items: Iterable[Any]) -> None:
+    for aw in items:
+        if inspect.iscoroutine(aw):
+            try:
+                aw.close()
+            except Exception:
+                pass
+
+
+def _sort_unordered_awaitables(
+    raw_items: list[Any],
+    sched: Any,
+    *,
+    op: str = "asyncio.as_completed",
+) -> list[Any]:
     """Canonically sort awaitables extracted from an unordered set/frozenset."""
     if len(raw_items) <= 1:
         return raw_items
+    loc = _external_caller_loc(sched)
     futs = [
         x
         for x in raw_items
         if sched._is_asyncio_task_obj(x) or sched._is_asyncio_future_obj(x)
     ]
-    ordered_futs = sched.sort_asyncio_tasks(futs) if futs else []
+    if futs:
+        try:
+            ordered_futs = sched.sort_asyncio_tasks(
+                futs, unordered=True, op=op, loc=loc
+            )
+        except RewindAbortError:
+            _close_unawaited_coroutines(raw_items)
+            raise
+    else:
+        ordered_futs = []
     if len(ordered_futs) == len(raw_items):
         return ordered_futs
     fut_rank = {id(f): idx for idx, f in enumerate(ordered_futs)}
@@ -8958,18 +9197,13 @@ def _sort_unordered_awaitables(raw_items: list[Any], sched: Any) -> list[Any]:
             tied_items += len(distinct_in_group)
         idx = j
     if tied_items >= 2:
-        for aw in raw_items:
-            if inspect.iscoroutine(aw):
-                try:
-                    aw.close()
-                except Exception:
-                    pass
+        _close_unawaited_coroutines(raw_items)
         report_fn = getattr(sched, "report_non_replayable_awaitables", None)
         if callable(report_fn):
             report_fn(
                 count=tied_items,
-                op="asyncio.as_completed",
-                loc=_external_caller_loc(sched),
+                op=op,
+                loc=loc,
             )
         else:
             sched.replayable = False
@@ -8981,20 +9215,8 @@ def _sort_unordered_awaitables(raw_items: list[Any], sched: Any) -> list[Any]:
 
 def _materialize_deterministic_awaitables(fs: Any, sched: Any) -> list[Any]:
     """Materialize and deduplicate awaitables for as_completed without hash-order sets."""
-    if isinstance(fs, _SET_ITERATOR_TYPES) or (
-        isinstance(fs, (_orig.orig_builtins_set, _orig.orig_builtins_frozenset))
-        and not isinstance(fs, _DeterministicTaskSet)
-    ):
-        raw_iter = (
-            _orig.orig_builtins_set.__iter__(fs)
-            if isinstance(fs, _orig.orig_builtins_set)
-            else (
-                _orig.orig_builtins_frozenset.__iter__(fs)
-                if isinstance(fs, _orig.orig_builtins_frozenset)
-                else fs
-            )
-        )
-        return _sort_unordered_awaitables(_orig.orig_builtins_list(raw_iter), sched)
+    if _is_unordered_awaitable_input(fs):
+        return _sort_unordered_awaitables(_materialize_raw_awaitable_list(fs), sched)
     raw_items = _orig.orig_builtins_list(fs)
     return _orig.orig_builtins_list(dict.fromkeys(raw_items))
 
@@ -9579,6 +9801,7 @@ def install_patches(
     concurrent.futures.Future.set_result = _patched_Future_set_result  # type: ignore[method-assign]
     concurrent.futures.Future.set_exception = _patched_Future_set_exception  # type: ignore[method-assign]
     concurrent.futures.Future.cancel = _patched_Future_cancel  # type: ignore[method-assign]
+    concurrent.futures.Future.set_running_or_notify_cancel = _patched_Future_set_running_or_notify_cancel  # type: ignore[method-assign]
     concurrent.futures._base.Future.__init__ = _patched_Future_init  # type: ignore[method-assign]
     concurrent.futures._base.Future._invoke_callbacks = _patched_Future_invoke_callbacks  # type: ignore[method-assign]
     concurrent.futures._base._AcquireFutures.__init__ = _patched_AcquireFutures_init  # type: ignore[method-assign]
@@ -9902,6 +10125,7 @@ def uninstall_patches() -> None:
     concurrent.futures.Future.set_result = _orig.orig_Future_set_result  # type: ignore[method-assign]
     concurrent.futures.Future.set_exception = _orig.orig_Future_set_exception  # type: ignore[method-assign]
     concurrent.futures.Future.cancel = _orig.orig_Future_cancel  # type: ignore[method-assign]
+    concurrent.futures.Future.set_running_or_notify_cancel = _orig.orig_Future_set_running_or_notify_cancel  # type: ignore[method-assign]
     concurrent.futures._base.Future.__init__ = _orig.orig_Future_init  # type: ignore[method-assign]
     concurrent.futures._base.Future._invoke_callbacks = _orig.orig_Future_invoke_callbacks  # type: ignore[method-assign]
     concurrent.futures._base._AcquireFutures.__init__ = _orig.orig_AcquireFutures_init  # type: ignore[method-assign]

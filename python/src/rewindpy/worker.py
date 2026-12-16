@@ -3632,10 +3632,13 @@ def resolve_worker_config_paths(
 ) -> WorkerConfig:
     """Resolve relative run/config paths on a WorkerConfig against base_dir."""
     eff_base = _resolve_worker_base_dir(base_dir)
+    has_default_root = default_project_root is not None and (
+        isinstance(default_project_root, Path) or bool(str(default_project_root).strip())
+    )
     if cfg.project_root is not None:
         eff_project_root: Path | None = resolve_base_path(cfg.project_root, eff_base)
-    elif default_project_root is not None:
-        eff_project_root = resolve_base_path(default_project_root, eff_base)
+    elif has_default_root:
+        eff_project_root = resolve_base_path(default_project_root, eff_base)  # type: ignore[arg-type]
     else:
         env_root = os.environ.get("REWIND_PROJECT_ROOT", "").strip()
         eff_project_root = resolve_base_path(env_root, eff_base) if env_root else None

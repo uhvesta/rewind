@@ -37,6 +37,40 @@ case "$BUILD_MODE" in
     ;;
 esac
 
+resolve_tmp_base() {
+  local raw="${TMPDIR:-/tmp}"
+  if [[ -z "$raw" ]]; then
+    raw="/tmp"
+  fi
+  case "$raw" in
+    /*) ;;
+    *)
+      if [[ "$CALLER_PWD" == "/" ]]; then
+        raw="/$raw"
+      else
+        raw="$CALLER_PWD/$raw"
+      fi
+      ;;
+  esac
+  if [[ ! -d "$raw" ]]; then
+    mkdir -p "$raw"
+  fi
+  local phys
+  phys="$(cd "$raw" 2>/dev/null && pwd -P)" || {
+    echo "Error: cannot resolve TMPDIR '$raw' to a physical directory" >&2
+    exit 1
+  }
+  if [[ "$phys" != "/" ]]; then
+    phys="${phys%/}"
+  fi
+  printf '%s\n' "$phys"
+}
+
+ABS_TMP_BASE="$(resolve_tmp_base)"
+export TMPDIR="$ABS_TMP_BASE"
+ABS_TMP_PREFIX="$ABS_TMP_BASE"
+[[ "$ABS_TMP_PREFIX" == "/" ]] && ABS_TMP_PREFIX=""
+
 echo "==> Verifying plugin skill/agent parity..."
 "$REPO_ROOT/scripts/sync_plugin_assets.sh" --check
 
@@ -222,12 +256,9 @@ PYEOF
   fi
 }
 
-BUILD_TMP_BASE="${TMPDIR:-/tmp}"
-BUILD_TMP_BASE="${BUILD_TMP_BASE%/}"
-[[ -z "$BUILD_TMP_BASE" ]] && BUILD_TMP_BASE="/tmp"
-JAR_RESOLVE_DIR="$(mktemp -d "$BUILD_TMP_BASE/rewind-jar-resolve.XXXXXX")"
+JAR_RESOLVE_DIR="$(mktemp -d "$ABS_TMP_PREFIX/rewind-jar-resolve.XXXXXX")"
 JAR_RESOLVE_INIT="$JAR_RESOLVE_DIR/resolve.gradle"
-JAR_OUTPUTS_FILE="$(mktemp "$BUILD_TMP_BASE/rewind-jar-outputs.XXXXXX")"
+JAR_OUTPUTS_FILE="$(mktemp "$ABS_TMP_PREFIX/rewind-jar-outputs.XXXXXX")"
 cat > "$JAR_RESOLVE_INIT" <<'EOF'
 gradle.projectsEvaluated {
   def outPath = System.getProperty("rewind.jarOutputsFile")
@@ -297,7 +328,7 @@ fi
 TARGET_DIR="$(canonical_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$TARGET_DIR"
 
-CARGO_JSON_TMP="$(mktemp "$BUILD_TMP_BASE/rewind-cargo-build.XXXXXX")"
+CARGO_JSON_TMP="$(mktemp "$ABS_TMP_PREFIX/rewind-cargo-build.XXXXXX")"
 (cd "$REPO_ROOT" && cargo build --release --workspace --message-format=json-render-diagnostics > "$CARGO_JSON_TMP")
 
 BUILT_REWIND=""

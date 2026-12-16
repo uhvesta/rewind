@@ -71,15 +71,49 @@ static bool trace_file_contains_path(const char *file_path,
     size_t n_slots = payload / sizeof(RewindTraceSlot);
     size_t needle_len = strlen(needle);
     bool found = false;
+
+    char assembled[4096];
+    size_t assembled_len = 0u;
+    uint32_t active_pid = 0u;
+    uint64_t active_id = 0u;
+    bool in_chain = false;
+
     for (size_t i = 0; i < n_slots; i++) {
         RewindTraceSlot slot;
         CHECK(rewind_pread_exact(fd, &slot, sizeof(slot),
                                  (off_t)(sizeof(hdr) + i * sizeof(slot))));
-        if ((slot.flags & REWIND_TRACE_FLAG_COMMITTED) != 0 &&
-            slot.path_len == needle_len &&
-            memcmp(slot.path, needle, needle_len) == 0) {
-            found = true;
-            break;
+        if ((slot.flags & REWIND_TRACE_FLAG_COMMITTED) == 0 ||
+            (slot.flags & REWIND_TRACE_FLAG_IN_PROGRESS) != 0) {
+            continue;
+        }
+        CHECK(slot.path_len <= REWIND_TRACE_SLOT_PATH_CAP);
+        bool has_more = (slot.flags & REWIND_TRACE_FLAG_MORE) != 0;
+        if (slot.opcode == REWIND_TRACE_OP_CONT) {
+            if (!in_chain || slot.pid != active_pid || slot.event_id != active_id) {
+                continue;
+            }
+            if (assembled_len + slot.path_len <= sizeof(assembled)) {
+                memcpy(assembled + assembled_len, slot.path, slot.path_len);
+                assembled_len += slot.path_len;
+            }
+        } else {
+            active_pid = slot.pid;
+            active_id = slot.event_id;
+            assembled_len = slot.path_len;
+            memcpy(assembled, slot.path, slot.path_len);
+            in_chain = true;
+        }
+
+        if (!has_more && in_chain) {
+            in_chain = false;
+            const void *nul = memchr(assembled, '\0', assembled_len);
+            size_t req_len = nul != NULL
+                                 ? (size_t)((const char *)nul - assembled)
+                                 : assembled_len;
+            if (req_len == needle_len && memcmp(assembled, needle, needle_len) == 0) {
+                found = true;
+                break;
+            }
         }
     }
 
@@ -1029,6 +1063,150 @@ static void test_rename_destination_canonicalizes_parent_when_leaf_missing(const
     CHECK(rmdir(real_dir) == 0);
 }
 
+static void test_following_missing_leaf_and_dangling_symlink_resolution(const char *tmp_dir) {
+    /* AD-GBN-05: Following ops on missing final component canonicalize the existing parent
+     * at trace time, while dangling symlinks and unresolvable intermediate parents are marked
+     * unresolved instead of silently collapsing to parent/leaf. */
+    reset_trace_state_for_test();
+    char trace_base[4096];
+    int n = snprintf(trace_base, sizeof(trace_base), "%s/ad05_trace.rwtr", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(trace_base));
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    char real_dir[4608];
+    char other_dir[4608];
+    char dir_link[4608];
+    char dangling_link[4608];
+    char dangling_target[4608];
+    char dangling_parent_link[4608];
+    CHECK(snprintf(real_dir, sizeof(real_dir), "%s/ad05_real", tmp_dir) > 0);
+    CHECK(snprintf(other_dir, sizeof(other_dir), "%s/ad05_other", tmp_dir) > 0);
+    CHECK(snprintf(dir_link, sizeof(dir_link), "%s/ad05_link", tmp_dir) > 0);
+    CHECK(snprintf(dangling_link, sizeof(dangling_link), "%s/ad05_dangling", real_dir) > 0);
+    CHECK(snprintf(dangling_target, sizeof(dangling_target), "%s/ad05_nowhere/secret.txt", tmp_dir) > 0);
+    CHECK(snprintf(dangling_parent_link, sizeof(dangling_parent_link), "%s/ad05_dangling_dir", tmp_dir) > 0);
+    CHECK(mkdir(real_dir, 0755) == 0);
+    CHECK(mkdir(other_dir, 0755) == 0);
+    CHECK(symlink(real_dir, dir_link) == 0);
+    CHECK(symlink(dangling_target, dangling_link) == 0);
+    CHECK(symlink(dangling_target, dangling_parent_link) == 0);
+
+    char canon_real[4096];
+    char canon_other[4096];
+    CHECK(realpath(real_dir, canon_real) != NULL);
+    CHECK(realpath(other_dir, canon_other) != NULL);
+
+    CHECK(rewind_trace_sink_ready());
+
+    /* 1. stat() / open() / openat() on missing leaf under symlink parent (no '..'). */
+    char stat_missing_req[4608];
+    char stat_missing_res[4608];
+    CHECK(snprintf(stat_missing_req, sizeof(stat_missing_req), "%s/missing_stat.txt", dir_link) > 0);
+    CHECK(snprintf(stat_missing_res, sizeof(stat_missing_res), "%s/missing_stat.txt", canon_real) > 0);
+    struct stat st;
+    errno = 0;
+    CHECK(TEST_STAT(stat_missing_req, &st) == -1 && errno == ENOENT);
+
+    char open_missing_req[4608];
+    char open_missing_res[4608];
+    CHECK(snprintf(open_missing_req, sizeof(open_missing_req), "%s/missing_open.txt", dir_link) > 0);
+    CHECK(snprintf(open_missing_res, sizeof(open_missing_res), "%s/missing_open.txt", canon_real) > 0);
+    errno = 0;
+    CHECK(TEST_OPEN(open_missing_req, O_RDONLY) == -1 && errno == ENOENT);
+
+    int dfd = rewind_raw_open(dir_link, O_RDONLY, 0);
+    CHECK(dfd >= 0);
+    errno = 0;
+    CHECK(TEST_OPENAT(dfd, "missing_at.txt", O_RDONLY) == -1 && errno == ENOENT);
+    CHECK(rewind_raw_close(dfd) == 0);
+
+    /* Repoint dir_link -> other_dir and stat missing_stat.txt again: trace must keep BOTH
+     * access-time canonical parents distinct and never conflate them. */
+    CHECK(unlink(dir_link) == 0);
+    CHECK(symlink(other_dir, dir_link) == 0);
+    char stat_missing_other_res[4608];
+    CHECK(snprintf(stat_missing_other_res, sizeof(stat_missing_other_res), "%s/missing_stat.txt", canon_other) > 0);
+    errno = 0;
+    CHECK(TEST_STAT(stat_missing_req, &st) == -1 && errno == ENOENT);
+
+    /* 2. Dangling symlink on following ops (both direct and via '..') must preserve dangling handling
+     *    and emit <unresolved-symlink> instead of canon_real/ad05_dangling. */
+    char dangling_via_dotdot[4608];
+    CHECK(snprintf(dangling_via_dotdot, sizeof(dangling_via_dotdot), "%s/../ad05_real/ad05_dangling", real_dir) > 0);
+    char bogus_dangling_join[4608];
+    CHECK(snprintf(bogus_dangling_join, sizeof(bogus_dangling_join), "%s/ad05_dangling", canon_real) > 0);
+    errno = 0;
+    CHECK(TEST_STAT(dangling_link, &st) == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(TEST_STAT(dangling_via_dotdot, &st) == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(TEST_OPEN(dangling_link, O_RDONLY) == -1 && errno == ENOENT);
+
+    /* Non-following lstat(dangling_link) still resolves the link entry inside canon_real,
+     * while trailing '/' forces follow and produces <unresolved-symlink>. */
+    char dangling_slash[4608];
+    CHECK(snprintf(dangling_slash, sizeof(dangling_slash), "%s/", dangling_link) > 0);
+    CHECK(TEST_LSTAT(dangling_link, &st) == 0 && S_ISLNK(st.st_mode));
+    errno = 0;
+    CHECK(TEST_LSTAT(dangling_slash, &st) == -1 && errno == ENOENT);
+
+    /* 3. Missing/dangling intermediate parents emit <unresolved-realpath>. */
+    char missing_parent_req[4608];
+    char dangling_parent_child_req[4608];
+    CHECK(snprintf(missing_parent_req, sizeof(missing_parent_req), "%s/missing_sub/file.txt", tmp_dir) > 0);
+    CHECK(snprintf(dangling_parent_child_req, sizeof(dangling_parent_child_req), "%s/child.txt", dangling_parent_link) > 0);
+    errno = 0;
+    CHECK(TEST_STAT(missing_parent_req, &st) == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(TEST_OPEN(dangling_parent_child_req, O_RDONLY) == -1 && errno == ENOENT);
+
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, stat_missing_req, stat_missing_res) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, stat_missing_req, stat_missing_other_res) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN, open_missing_req, open_missing_res) == 1u);
+
+    char at_req_canon[4608];
+    char at_req_raw[4608];
+    char at_res[4608];
+    CHECK(snprintf(at_req_canon, sizeof(at_req_canon), "%s/missing_at.txt", canon_real) > 0);
+    CHECK(snprintf(at_req_raw, sizeof(at_req_raw), "%s/missing_at.txt", dir_link) > 0);
+    CHECK(snprintf(at_res, sizeof(at_res), "%s/missing_at.txt", canon_real) > 0);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_OPEN, at_req_canon, at_res) +
+              trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_OPEN, at_req_raw, at_res) ==
+          1u);
+
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, dangling_link, "<unresolved-symlink>") == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, dangling_via_dotdot, "<unresolved-symlink>") == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN, dangling_link, "<unresolved-symlink>") == 1u);
+    /* Non-following lstat(dangling_link) resolves to canon_real/ad05_dangling once; following ops must not. */
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, dangling_link, bogus_dangling_join) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, dangling_via_dotdot, bogus_dangling_join) == 0u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, dangling_slash, "<unresolved-symlink>") == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_STAT, missing_parent_req, "<unresolved-realpath>") == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN, dangling_parent_child_req, "<unresolved-realpath>") == 1u);
+
+    int sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    CHECK(TEST_CLOSE(sink_fd) == 0);
+
+    CHECK(unlink(g_trace_file_path) == 0);
+    CHECK(unlink(dangling_parent_link) == 0);
+    CHECK(unlink(dangling_link) == 0);
+    CHECK(unlink(dir_link) == 0);
+    CHECK(rmdir(other_dir) == 0);
+    CHECK(rmdir(real_dir) == 0);
+}
+
 int main(void) {
     char tmp_dir[] = "/tmp/rewind-trace-test.XXXXXX";
     CHECK(mkdtemp(tmp_dir) != NULL);
@@ -1122,6 +1300,7 @@ int main(void) {
     test_lstat_trailing_slash_follows_directory_symlink(tmp_dir);
     test_relative_trace_dest_across_fork_and_chdir(tmp_dir);
     test_rename_destination_canonicalizes_parent_when_leaf_missing(tmp_dir);
+    test_following_missing_leaf_and_dangling_symlink_resolution(tmp_dir);
 
     rmdir(tmp_dir);
     printf("PASS: rewind_trace_test\n");

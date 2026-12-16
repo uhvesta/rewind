@@ -230,7 +230,10 @@ def _write_harness_error_result(run_dir: Path, message: str) -> None:
 
 
 def _parse_run_request(
-    raw: dict[str, Any], *, server_cwd: Path | None = None
+    raw: dict[str, Any],
+    *,
+    server_cwd: Path | None = None,
+    default_project_root: Path | str | None = None,
 ) -> tuple[Path, WorkerConfig, dict[str, str]]:
     """Parse RunRequest into (config_path, WorkerConfig, extra_env)."""
     eff_cwd = _resolve_server_cwd(server_cwd)
@@ -242,7 +245,11 @@ def _parse_run_request(
 
     if "configPath" in raw:
         cfg_path = resolve_base_path(str(raw["configPath"]), eff_cwd)
-        cfg = resolve_worker_config_paths(read_worker_config(cfg_path), eff_cwd)
+        cfg = resolve_worker_config_paths(
+            read_worker_config(cfg_path),
+            eff_cwd,
+            default_project_root=default_project_root,
+        )
         return cfg_path, cfg, extra_env
 
     if isinstance(raw.get("config"), dict):
@@ -277,7 +284,11 @@ def _parse_run_request(
     run_dir = resolve_base_path(str(run_dir_raw), eff_cwd)
     cfg_path = run_dir / ".worker_config.json"
     _write_worker_config_atomic(cfg_path, cfg_dict)
-    cfg = resolve_worker_config_paths(read_worker_config(cfg_path), eff_cwd)
+    cfg = resolve_worker_config_paths(
+        read_worker_config(cfg_path),
+        eff_cwd,
+        default_project_root=default_project_root,
+    )
     return cfg_path, cfg, extra_env
 
 
@@ -617,11 +628,14 @@ def _execute_forked(
     *,
     cfg_path: Path | None = None,
     server_cwd: Path | None = None,
+    default_project_root: Path | None = None,
 ) -> dict[str, Any]:
     """Fork a clean copy-on-write child to execute cfg and await its result."""
     eff_cwd = _resolve_server_cwd(server_cwd)
     eff_cfg_path = resolve_base_path(cfg_path, eff_cwd) if cfg_path is not None else None
-    cfg = resolve_worker_config_paths(cfg, eff_cwd)
+    cfg = resolve_worker_config_paths(
+        cfg, eff_cwd, default_project_root=default_project_root
+    )
     extra_env = _resolve_env_server_paths(extra_env, eff_cwd)
     sys.stdout.flush()
     sys.stderr.flush()
@@ -1235,7 +1249,11 @@ def _execute_checkpoint_mid_exec(
                 cfg_path,
                 extra_env,
                 server_cwd=eff_cwd,
-                default_project_root=resolved_root,
+                default_project_root=(
+                    base_cfg.project_root
+                    if base_cfg.project_root is not None
+                    else resolved_root
+                ),
             )
             ckpt_base_dir = Path(tempfile.mkdtemp(prefix="rewind-ckpt-"))
             base_session_cfg = replace(eff_cfg, run_dir=ckpt_base_dir, probe_outcome_path=None)
@@ -1685,6 +1703,9 @@ def _execute_checkpoint_mid_exec(
     return used_mid, frozen, records, True
 
 
+_SERVER_ROOT_UNSET: Any = object()
+
+
 def _execute_fork_at_step(
     raw: dict[str, Any],
     resolved_root: Path,
@@ -1692,13 +1713,19 @@ def _execute_fork_at_step(
     *,
     allow_fork: bool = True,
     server_cwd: Path | None = None,
+    default_project_root: Path | None = _SERVER_ROOT_UNSET,
 ) -> dict[str, Any]:
     """Handle `fork_at_step` checkpoint ladder RPC."""
     eff_cwd = _resolve_server_cwd(server_cwd)
     _push_server_cwd(eff_cwd)
     try:
         return _execute_fork_at_step_impl(
-            raw, resolved_root, out_stream, allow_fork=allow_fork, eff_cwd=eff_cwd
+            raw,
+            resolved_root,
+            out_stream,
+            allow_fork=allow_fork,
+            eff_cwd=eff_cwd,
+            default_project_root=default_project_root,
         )
     finally:
         _pop_server_cwd()
@@ -1711,8 +1738,16 @@ def _execute_fork_at_step_impl(
     *,
     allow_fork: bool = True,
     eff_cwd: Path,
+    default_project_root: Path | None = _SERVER_ROOT_UNSET,
 ) -> dict[str, Any]:
-    cfg_path, base_cfg, extra_env = _parse_run_request(raw)
+    eff_default_root = (
+        resolved_root
+        if default_project_root is _SERVER_ROOT_UNSET
+        else default_project_root
+    )
+    cfg_path, base_cfg, extra_env = _parse_run_request(
+        raw, default_project_root=eff_default_root
+    )
     base_cfg = _with_default_project_root(base_cfg, resolved_root)
     raw_ckpt = raw.get("checkpointStep", 0)
     if isinstance(raw_ckpt, str) and raw_ckpt.strip().upper() == "TARGET_START":
@@ -1893,8 +1928,23 @@ def serve(
         server_cwd = _resolve_server_cwd()
         _push_server_cwd(server_cwd)
         pushed_server_cwd = True
+        has_server_project_root = project_root is not None and (
+            isinstance(project_root, Path) or bool(str(project_root).strip())
+        )
+        explicit_server_root = (
+            resolve_base_path(project_root, server_cwd)
+            if has_server_project_root
+            else None
+        )
+        env_project_root = os.environ.get("REWIND_PROJECT_ROOT", "").strip()
         resolved_root = (
-            resolve_base_path(project_root, server_cwd) if project_root else server_cwd
+            explicit_server_root
+            if explicit_server_root is not None
+            else (
+                resolve_base_path(env_project_root, server_cwd)
+                if env_project_root
+                else server_cwd
+            )
         )
         if str(resolved_root) not in sys.path:
             sys.path.insert(0, str(resolved_root))
@@ -1943,6 +1993,7 @@ def serve(
                         resolved_root,
                         out_stream,
                         allow_fork=allow_fork,
+                        default_project_root=explicit_server_root,
                     )
                 except HarnessConfigError as exc:
                     run_dir = _extract_run_dir_from_request(raw)
@@ -1961,7 +2012,9 @@ def serve(
                 continue
 
             try:
-                cfg_path, cfg, extra_env = _parse_run_request(raw)
+                cfg_path, cfg, extra_env = _parse_run_request(
+                    raw, default_project_root=explicit_server_root
+                )
                 cfg = _with_default_project_root(cfg, resolved_root)
             except HarnessConfigError as exc:
                 run_dir = _extract_run_dir_from_request(raw)
@@ -1980,6 +2033,7 @@ def serve(
                         extra_env,
                         out_stream,
                         cfg_path=cfg_path,
+                        default_project_root=explicit_server_root,
                     )
                 else:
                     # Never run a target inside the server: fresh exec with isolated stdio, env and cwd.
