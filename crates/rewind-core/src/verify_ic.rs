@@ -22,6 +22,7 @@ use crate::verify_cache::{
 };
 
 const CLASS_FILE_MAGIC: u32 = 0xCAFE_BABE;
+const ACC_SYNTHETIC: u16 = 0x1000;
 const MAX_CP_RESOLVE_DEPTH: usize = 24;
 const MAX_CP_RESOLVE_NODES: usize = 131_072;
 const MAX_CP_RESOLVE_BYTES: usize = 8 * 1024 * 1024;
@@ -761,6 +762,7 @@ struct ClassAttributes {
     has_scala_sig: bool,
     scala_attr_digests: Vec<(String, String)>,
     raw_bootstrap_methods: Vec<RawBootstrapMethod>,
+    has_synthetic_attr: bool,
 }
 
 fn feed_str(hasher: &mut Sha256, s: &str) {
@@ -1925,6 +1927,15 @@ fn parse_class_attributes(
                     .push((attr_name.to_string(), digest));
                 attrs.scala_attr_digests.sort();
             }
+            "Synthetic" => {
+                if !payload.is_empty() {
+                    bail!(
+                        "invalid class Synthetic attribute length {} (expected 0)",
+                        payload.len()
+                    );
+                }
+                attrs.has_synthetic_attr = true;
+            }
             // Deliberately ignore SourceFile, SourceDebugExtension, etc.
             _ => {}
         }
@@ -2298,6 +2309,7 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
         let mut invisible_annotations = Vec::new();
         let mut visible_type_annotations = Vec::new();
         let mut invisible_type_annotations = Vec::new();
+        let mut has_synthetic_attr = false;
         for _ in 0..attr_count {
             let attr_name_idx = cursor.read_u16()?;
             let attr_len = cursor.read_u32()? as usize;
@@ -2334,14 +2346,24 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
                     parse_type_annotations_attr(payload, &cp, &mut invisible_type_annotations)?;
                     invisible_type_annotations.sort();
                 }
+                "Synthetic" => {
+                    if !payload.is_empty() {
+                        bail!(
+                            "invalid field Synthetic attribute length {} (expected 0)",
+                            payload.len()
+                        );
+                    }
+                    has_synthetic_attr = true;
+                }
                 _ => {}
             }
         }
+        let effective_field_flags = field_flags | if has_synthetic_attr { ACC_SYNTHETIC } else { 0 };
         raw_fields.push(RawField {
             canonical: CanonicalField {
                 name,
                 descriptor,
-                access_flags: field_flags,
+                access_flags: effective_field_flags,
                 signature,
                 constant_value,
                 visible_annotations,
@@ -2388,6 +2410,7 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
         let mut visible_type_annotations = Vec::new();
         let mut invisible_type_annotations = Vec::new();
         let mut annotation_default: Option<String> = None;
+        let mut has_synthetic_attr = false;
         for _ in 0..attr_count {
             let attr_name_idx = cursor.read_u16()?;
             let attr_len = cursor.read_u32()? as usize;
@@ -2448,12 +2471,22 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
                     let mut ac = ClassCursor::new(payload);
                     annotation_default = Some(parse_element_value(&mut ac, &cp, 0)?);
                 }
+                "Synthetic" => {
+                    if !payload.is_empty() {
+                        bail!(
+                            "invalid method Synthetic attribute length {} (expected 0)",
+                            payload.len()
+                        );
+                    }
+                    has_synthetic_attr = true;
+                }
                 _ => {}
             }
         }
         let (parameters, parameter_hash_names) = parameters.unwrap_or_default();
+        let effective_method_flags = method_flags | if has_synthetic_attr { ACC_SYNTHETIC } else { 0 };
         raw_methods.push(RawMethod {
-            access_flags: method_flags,
+            access_flags: effective_method_flags,
             name,
             descriptor,
             hash_name,
@@ -2477,6 +2510,12 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
 
     let class_attrs = parse_class_attributes(&mut cursor, &cp)?;
     validate_bootstrap_methods(&class_attrs.raw_bootstrap_methods, &cp)?;
+    let access_flags = access_flags
+        | if class_attrs.has_synthetic_attr {
+            ACC_SYNTHETIC
+        } else {
+            0
+        };
 
     raw_methods.sort_by(|a, b| {
         a.name
@@ -11957,6 +11996,174 @@ mod tests {
                 "both non-UTF-8 classes and sub_\\x81/Keep.class must be paired distinctly: {summary:?}"
             );
             assert_eq!(summary.total_findings, 1, "{summary:?}");
+        }
+    }
+
+    #[test]
+    fn ah_stat_06_synthetic_attribute_affects_abi_fingerprint_and_rejects_nonzero_payload() {
+        fn build_class_with_synthetic(
+            class_flags: u16,
+            class_synth_attr: Option<&[u8]>,
+            field_flags: u16,
+            field_synth_attr: Option<&[u8]>,
+            method_flags: u16,
+            method_synth_attr: Option<&[u8]>,
+        ) -> Vec<u8> {
+            let mut cp: Vec<Vec<u8>> = Vec::new();
+            let push_utf8 = |cp: &mut Vec<Vec<u8>>, s: &str| -> u16 {
+                let mut e = vec![1u8];
+                e.extend_from_slice(&(s.len() as u16).to_be_bytes());
+                e.extend_from_slice(s.as_bytes());
+                cp.push(e);
+                cp.len() as u16
+            };
+            let push_class = |cp: &mut Vec<Vec<u8>>, name_idx: u16| -> u16 {
+                let mut e = vec![7u8];
+                e.extend_from_slice(&name_idx.to_be_bytes());
+                cp.push(e);
+                cp.len() as u16
+            };
+
+            let this_utf8 = push_utf8(&mut cp, "pkg/SynthTest");
+            let super_utf8 = push_utf8(&mut cp, "java/lang/Object");
+            let this_cls = push_class(&mut cp, this_utf8);
+            let super_cls = push_class(&mut cp, super_utf8);
+            let f_name = push_utf8(&mut cp, "f");
+            let f_desc = push_utf8(&mut cp, "I");
+            let m_name = push_utf8(&mut cp, "m");
+            let m_desc = push_utf8(&mut cp, "()V");
+            let synth_name = push_utf8(&mut cp, "Synthetic");
+
+            let mut out = Vec::new();
+            out.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&61u16.to_be_bytes());
+            out.extend_from_slice(&((cp.len() + 1) as u16).to_be_bytes());
+            for item in cp {
+                out.extend_from_slice(&item);
+            }
+            out.extend_from_slice(&class_flags.to_be_bytes());
+            out.extend_from_slice(&this_cls.to_be_bytes());
+            out.extend_from_slice(&super_cls.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes()); // interfaces
+
+            let write_attr = |buf: &mut Vec<u8>, payload: Option<&[u8]>| {
+                if let Some(p) = payload {
+                    buf.extend_from_slice(&1u16.to_be_bytes());
+                    buf.extend_from_slice(&synth_name.to_be_bytes());
+                    buf.extend_from_slice(&(p.len() as u32).to_be_bytes());
+                    buf.extend_from_slice(p);
+                } else {
+                    buf.extend_from_slice(&0u16.to_be_bytes());
+                }
+            };
+
+            // 1 field
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&field_flags.to_be_bytes());
+            out.extend_from_slice(&f_name.to_be_bytes());
+            out.extend_from_slice(&f_desc.to_be_bytes());
+            write_attr(&mut out, field_synth_attr);
+
+            // 1 method
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&method_flags.to_be_bytes());
+            out.extend_from_slice(&m_name.to_be_bytes());
+            out.extend_from_slice(&m_desc.to_be_bytes());
+            write_attr(&mut out, method_synth_attr);
+
+            // class attributes
+            write_attr(&mut out, class_synth_attr);
+            out
+        }
+
+        let plain = build_class_with_synthetic(0x0021, None, 0x0001, None, 0x0001, None);
+        let class_synth_attr =
+            build_class_with_synthetic(0x0021, Some(&[]), 0x0001, None, 0x0001, None);
+        let field_synth_attr =
+            build_class_with_synthetic(0x0021, None, 0x0001, Some(&[]), 0x0001, None);
+        let method_synth_attr =
+            build_class_with_synthetic(0x0021, None, 0x0001, None, 0x0001, Some(&[]));
+
+        let fp_plain = fingerprint_class_bytes(&plain).unwrap();
+        let fp_cls_attr = fingerprint_class_bytes(&class_synth_attr).unwrap();
+        let fp_fld_attr = fingerprint_class_bytes(&field_synth_attr).unwrap();
+        let fp_mth_attr = fingerprint_class_bytes(&method_synth_attr).unwrap();
+
+        // 1. Class/field/method `Synthetic` attribute differences must NOT match `abi_sha256`
+        //    and must classify as `AbiMismatch` (never `CpReorderedIdentical`).
+        assert_ne!(fp_plain.abi_sha256, fp_cls_attr.abi_sha256);
+        assert_ne!(fp_plain.abi_sha256, fp_fld_attr.abi_sha256);
+        assert_ne!(fp_plain.abi_sha256, fp_mth_attr.abi_sha256);
+
+        let d_cls = compare_class_fingerprints("pkg/SynthTest.class", "jvm", &fp_cls_attr, &fp_plain)
+            .expect("class Synthetic attribute diff must be reported");
+        assert_eq!(d_cls.kind, IcDiscrepancyKind::AbiMismatch);
+        let d_fld = compare_class_fingerprints("pkg/SynthTest.class", "jvm", &fp_fld_attr, &fp_plain)
+            .expect("field Synthetic attribute diff must be reported");
+        assert_eq!(d_fld.kind, IcDiscrepancyKind::AbiMismatch);
+        let d_mth = compare_class_fingerprints("pkg/SynthTest.class", "jvm", &fp_mth_attr, &fp_plain)
+            .expect("method Synthetic attribute diff must be reported");
+        assert_eq!(d_mth.kind, IcDiscrepancyKind::AbiMismatch);
+
+        // End-to-end `compare_compiled_trees` must report Diverged (`findings.len() == 1`), not CpReorderedIdentical.
+        let tmp = tempdir().unwrap();
+        let inc_dir = tmp.path().join("inc");
+        let clean_dir = tmp.path().join("clean");
+        fs::create_dir_all(inc_dir.join("build/classes/java/main/pkg")).unwrap();
+        fs::create_dir_all(clean_dir.join("build/classes/java/main/pkg")).unwrap();
+        fs::write(
+            inc_dir.join("build/classes/java/main/pkg/SynthTest.class"),
+            &field_synth_attr,
+        )
+        .unwrap();
+        fs::write(
+            clean_dir.join("build/classes/java/main/pkg/SynthTest.class"),
+            &plain,
+        )
+        .unwrap();
+        let summary = compare_compiled_trees(
+            &inc_dir,
+            &clean_dir,
+            &[PathBuf::from("build/classes/java/main")],
+            50,
+        )
+        .unwrap();
+        assert_eq!(summary.cp_reordered_identical_count, 0);
+        assert_eq!(summary.total_findings, 1);
+        assert_eq!(summary.findings[0].kind, IcDiscrepancyKind::AbiMismatch);
+
+        // 2. Folding `Synthetic` attribute into effective `ACC_SYNTHETIC` makes flag-only and
+        //    attribute-only synthetic encodings hash identically.
+        let class_synth_flag =
+            build_class_with_synthetic(0x1021, None, 0x0001, None, 0x0001, None);
+        let field_synth_flag =
+            build_class_with_synthetic(0x0021, None, 0x1001, None, 0x0001, None);
+        let method_synth_flag =
+            build_class_with_synthetic(0x0021, None, 0x0001, None, 0x1001, None);
+        assert_eq!(
+            fingerprint_class_bytes(&class_synth_flag).unwrap().abi_sha256,
+            fp_cls_attr.abi_sha256
+        );
+        assert_eq!(
+            fingerprint_class_bytes(&field_synth_flag).unwrap().abi_sha256,
+            fp_fld_attr.abi_sha256
+        );
+        assert_eq!(
+            fingerprint_class_bytes(&method_synth_flag).unwrap().abi_sha256,
+            fp_mth_attr.abi_sha256
+        );
+
+        // 3. Non-zero `Synthetic` attribute payload must fail parsing at all three levels.
+        for bad in [
+            build_class_with_synthetic(0x0021, Some(&[1]), 0x0001, None, 0x0001, None),
+            build_class_with_synthetic(0x0021, None, 0x0001, Some(&[1, 2]), 0x0001, None),
+            build_class_with_synthetic(0x0021, None, 0x0001, None, 0x0001, Some(&[0])),
+        ] {
+            assert!(
+                fingerprint_class_bytes(&bad).is_err(),
+                "non-empty Synthetic attribute payload must be rejected"
+            );
         }
     }
 }

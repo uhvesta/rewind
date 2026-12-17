@@ -16,6 +16,74 @@ FIXED_ZIP_DATE_TIME = (1980, 1, 1, 0, 0, 0)
 _DIRECT_URL_PREFIX_RE = re.compile(
     r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\s*(?:\[[^\]]*\])?\s*@)\s*(\S+)(.*)$"
 )
+_VALID_DIST_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_VALID_VERSION_RE = re.compile(r"^[A-Za-z0-9._!+-]+$")
+
+
+def normalize_distribution_name(name: str) -> str:
+    """Normalize a distribution name for PEP 427 wheel filenames and .dist-info directories."""
+    if not name or not _VALID_DIST_NAME_RE.fullmatch(name) or not any(ch.isalnum() for ch in name):
+        raise ValueError(f"Invalid wheel distribution name '{name}'")
+    return re.sub(r"[-_.]+", "_", name).lower()
+
+
+def normalize_wheel_version(version: str) -> str:
+    """Validate and normalize a version string for PEP 427 wheel filenames and .dist-info."""
+    if not version or ".." in version or not _VALID_VERSION_RE.fullmatch(version):
+        raise ValueError(f"Invalid wheel version '{version}'")
+    return version.replace("-", "_")
+
+
+def validate_wheel_filename(output_path: str, norm_dist: str, norm_ver: str) -> None:
+    """Validate that output_path basename follows PEP 427 normalized naming."""
+    filename = os.path.basename(output_path)
+    if not filename.endswith(".whl"):
+        raise ValueError(f"Invalid wheel filename '{filename}': must end with '.whl'")
+    stem = filename[:-4]
+    parts = stem.split("-")
+    if len(parts) == 5:
+        file_dist, file_ver, py_tag, abi_tag, plat_tag = parts
+    elif len(parts) == 6:
+        file_dist, file_ver, build_tag, py_tag, abi_tag, plat_tag = parts
+        if not build_tag or not build_tag[0].isdigit():
+            raise ValueError(
+                f"Invalid wheel filename '{filename}': build tag '{build_tag}' must start with a digit"
+            )
+    else:
+        raise ValueError(
+            f"Invalid wheel filename '{filename}': expected PEP 427 format "
+            f"'{norm_dist}-{norm_ver}[-build]-<py>-<abi>-<plat>.whl'"
+        )
+    if file_dist != norm_dist:
+        raise ValueError(
+            f"Invalid wheel filename '{filename}': distribution component '{file_dist}' "
+            f"must be PEP 427 normalized '{norm_dist}'"
+        )
+    if file_ver != norm_ver:
+        raise ValueError(
+            f"Invalid wheel filename '{filename}': version component '{file_ver}' "
+            f"must match '{norm_ver}'"
+        )
+    if not py_tag or not abi_tag or not plat_tag:
+        raise ValueError(f"Invalid wheel filename '{filename}': empty compatibility tag")
+
+
+def validate_archive_tree(entry_sources: dict[str, str]) -> None:
+    """Reject any regular-file entry that is a strict path-component ancestor of another entry."""
+    dir_ancestors: dict[str, str] = {}
+    for arcname in sorted(entry_sources.keys()):
+        parts = arcname.split("/")
+        for idx in range(1, len(parts)):
+            anc = "/".join(parts[:idx])
+            dir_ancestors.setdefault(anc, arcname)
+    for arcname in sorted(entry_sources.keys()):
+        if arcname in dir_ancestors:
+            child = dir_ancestors[arcname]
+            raise ValueError(
+                f"Wheel archive path collision: regular file '{arcname}' "
+                f"(from '{entry_sources[arcname]}') is a directory ancestor of "
+                f"'{child}' (from '{entry_sources[child]}')"
+            )
 
 
 def normalize_arcname(raw_arcname: str) -> str:
@@ -99,7 +167,11 @@ def build_wheel(
     src_sources: dict[str, str] | None = None,
 ) -> None:
     """Build a deterministic pure-Python wheel from in-memory source entries."""
-    dist_info = f"{name}-{version}.dist-info"
+    norm_dist = normalize_distribution_name(name)
+    norm_ver = normalize_wheel_version(version)
+    validate_wheel_filename(output, norm_dist, norm_ver)
+
+    dist_info = f"{norm_dist}-{norm_ver}.dist-info"
     entries: dict[str, bytes] = {}
     entry_sources: dict[str, str] = {}
 
@@ -169,6 +241,8 @@ def build_wheel(
             f"Duplicate wheel archive path '{record_path}': "
             f"collides between '{entry_sources[record_path]}' and generated '{record_path}'"
         )
+    entry_sources[record_path] = f"generated:{record_path}"
+    validate_archive_tree(entry_sources)
     entries[record_path] = build_record(entries, record_path)
 
     os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)

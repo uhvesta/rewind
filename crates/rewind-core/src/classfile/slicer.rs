@@ -1499,11 +1499,19 @@ fn is_cat2_desc(desc: &str) -> bool {
     desc == "J" || desc == "D"
 }
 
+const MIN_SIMULATED_STACK_CAP: usize = 128;
+const MAX_SIMULATED_STACK_CAP: usize = 8192;
+
+fn simulated_stack_cap(max_stack: u16) -> usize {
+    usize::from(max_stack).clamp(MIN_SIMULATED_STACK_CAP, MAX_SIMULATED_STACK_CAP)
+}
+
 fn step_instruction(
     insn: &Instruction,
     cv: &ClassView<'_>,
     state: &mut DataflowState,
     param_slots: u16,
+    stack_cap: usize,
     deps_out: &mut BTreeSet<u32>,
     is_unmodified_param: &mut bool,
     call_args_out: &mut Option<Vec<BTreeSet<u32>>>,
@@ -1867,8 +1875,8 @@ fn step_instruction(
         _ => {}
     }
 
-    if stack.len() > 128 {
-        let excess = stack.len() - 128;
+    if stack.len() > stack_cap {
+        let excess = stack.len() - stack_cap;
         stack.drain(0..excess);
     }
 }
@@ -1885,6 +1893,7 @@ fn analyze_method(cv: &ClassView<'_>, method: &MethodView<'_>, code: &CodeView<'
 
     let is_static = (method.access_flags & ACC_STATIC) != 0;
     let param_slots = descriptor_param_slots(s(&method.descriptor)) as u16 + u16::from(!is_static);
+    let stack_cap = simulated_stack_cap(code.max_stack);
 
     let mut data_deps_sets = vec![BTreeSet::new(); insns.len()];
     let mut is_unmodified_param_load = vec![false; insns.len()];
@@ -1919,6 +1928,7 @@ fn analyze_method(cv: &ClassView<'_>, method: &MethodView<'_>, code: &CodeView<'
                     cv,
                     &mut state,
                     param_slots,
+                    stack_cap,
                     &mut data_deps_sets[idx],
                     &mut is_unmodified_param_load[idx],
                     &mut call_args,
@@ -3961,6 +3971,7 @@ Caused by: org.opentest4j.AssertionFailedError: expected: <10> but was: <7>
             &cv,
             &mut state,
             1,
+            MIN_SIMULATED_STACK_CAP,
             &mut deps,
             &mut unmod,
             &mut call_args,
@@ -3994,6 +4005,7 @@ Caused by: org.opentest4j.AssertionFailedError: expected: <10> but was: <7>
             &cv,
             &mut lneg_state,
             1,
+            MIN_SIMULATED_STACK_CAP,
             &mut lneg_deps,
             &mut unmod,
             &mut call_args,
@@ -4019,6 +4031,7 @@ Caused by: org.opentest4j.AssertionFailedError: expected: <10> but was: <7>
             &cv,
             &mut lshl_state,
             1,
+            MIN_SIMULATED_STACK_CAP,
             &mut lshl_deps,
             &mut unmod,
             &mut call_args,
@@ -5036,5 +5049,103 @@ Caused by: java.lang.RuntimeException: second cause
         let cv2 = parse_class(&bytes2).unwrap();
         class_map.insert("com/example/Work", &cv2);
         assert!(find_class_for_frame(&class_map, &hidden_plain.internal_class_name).is_some());
+    }
+
+    #[test]
+    fn ah_stat_12_simulated_stack_respects_method_max_stack_beyond_128_and_caps_runaway() {
+        // Build a valid deep-operand-stack method pushing 130 stack values (this.state + 129 ints)
+        // into a 130-argument sink method whose param 0 (this.state) triggers NPE.
+        assert_eq!(simulated_stack_cap(0), MIN_SIMULATED_STACK_CAP);
+        assert_eq!(simulated_stack_cap(135), 135);
+        assert_eq!(simulated_stack_cap(u16::MAX), MAX_SIMULATED_STACK_CAP);
+
+        let mut sink_desc = String::from("(Ljava/lang/String;");
+        for _ in 0..129 {
+            sink_desc.push('I');
+        }
+        sink_desc.push_str(")I");
+
+        let mut b = MiniClassBuilder::new("com/example/DeepWork", "java/lang/Object");
+        b.add_field(0x0002, "state", "Ljava/lang/String;");
+        let f_state = b.fieldref("com/example/DeepWork", "state", "Ljava/lang/String;");
+        let m_len = b.methodref("java/lang/String", "length", "()I");
+        let m_sink = b.methodref("com/example/DeepWork", "sink", &sink_desc);
+
+        // sink(String s, int... x129): ALOAD_0, INVOKEVIRTUAL String.length(), IRETURN
+        let mut sink_code = vec![OP_ALOAD_0, OP_INVOKEVIRTUAL];
+        sink_code.extend_from_slice(&u16_be(m_len));
+        sink_code.push(OP_IRETURN);
+        b.add_method(0x0009, "sink", &sink_desc, 2, 130, sink_code, vec![(0, 42)]);
+
+        // caller(): ALOAD_0, GETFIELD state, 129 x ICONST_0, INVOKESTATIC sink, IRETURN
+        // Operand stack peak = 130 (> 128), max_stack = 132.
+        let mut caller_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        caller_code.extend_from_slice(&u16_be(f_state));
+        for _ in 0..129 {
+            caller_code.push(0x03); // OP_ICONST_0
+        }
+        caller_code.push(OP_INVOKESTATIC);
+        caller_code.extend_from_slice(&u16_be(m_sink));
+        caller_code.push(OP_IRETURN);
+        b.add_method(0x0001, "caller", "()I", 132, 1, caller_code, vec![(0, 15)]);
+
+        let mut clear_code = vec![OP_ALOAD_0, OP_ACONST_NULL, OP_PUTFIELD];
+        clear_code.extend_from_slice(&u16_be(f_state));
+        clear_code.push(OP_RETURN);
+        b.add_method(0x0001, "clear", "()V", 2, 1, clear_code, vec![(0, 60)]);
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let trace = r#"java.lang.NullPointerException: Cannot invoke "java.lang.String.length()" because "s" is null
+	at com.example.DeepWork.sink(DeepWork.java:42)
+	at com.example.DeepWork.caller(DeepWork.java:15)"#;
+
+        let res = slice_crash_trace(trace, &[cv]).unwrap();
+        assert_eq!(res.resolved_frames.len(), 2);
+        assert!(
+            res.target_bci_set
+                .causal_shared_reads
+                .iter()
+                .any(|r| r == "com/example/DeepWork.state:Ljava/lang/String;"),
+            "deep operand stack (>128) must not truncate producer for arg 0: {:?}",
+            res.target_bci_set
+        );
+        assert!(
+            res.target_bci_set
+                .breakpoints
+                .iter()
+                .any(|bp| bp.role == BreakpointRole::ConflictWrite && bp.method_name == "clear"),
+            "missing ConflictWrite breakpoint from deep call chain: {:?}",
+            res.target_bci_set
+        );
+
+        // Safety cap still bounds runaway malformed stacks at `stack_cap`.
+        let mut cap_state = DataflowState::default();
+        let cap = simulated_stack_cap(u16::MAX);
+        let cv_ref = parse_class(&bytes).unwrap();
+        for bci in 0..=(cap as u32 + 10) {
+            let mut deps = BTreeSet::new();
+            let mut unmod = false;
+            let mut call_args = None;
+            let mut arr_ref = None;
+            step_instruction(
+                &Instruction {
+                    bci,
+                    opcode: 0x03, // OP_ICONST_0
+                    len: 1,
+                    wide: false,
+                    operand: Operand::None,
+                },
+                &cv_ref,
+                &mut cap_state,
+                1,
+                cap,
+                &mut deps,
+                &mut unmod,
+                &mut call_args,
+                &mut arr_ref,
+            );
+        }
+        assert_eq!(cap_state.stack.len(), MAX_SIMULATED_STACK_CAP);
     }
 }

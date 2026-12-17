@@ -1324,11 +1324,17 @@ impl BuildPrefixSnapshotCache {
         }
     }
 
+    fn invalidate_entry(&mut self, snapshot: &BuildPrefixSnapshot, req_ctx: &SnapshotCacheContext) {
+        self.entries
+            .retain(|e| !(e.snapshot == *snapshot && e.context.matches(req_ctx)));
+    }
+
     /// Restore a previously captured `BuildPrefixSnapshot` into `target_project_dir`.
     ///
     /// Preflights every snapshot destination (root `build`, `.gradle`, stale subproject `build/`
-    /// removals, and all `subproject_build_snapshots` targets) before performing any filesystem
-    /// mutations so a rejected key, symlink, or non-Gradle destination never leaves partial edits.
+    /// removals, and all `subproject_build_snapshots` targets) and verifies that every snapshot
+    /// component recorded as present still exists with its expected type before performing any
+    /// filesystem mutations.
     pub fn restore_prefix_snapshot(
         &self,
         snap: &BuildPrefixSnapshot,
@@ -1378,6 +1384,7 @@ impl BuildPrefixSnapshotCache {
                 target_project_dir.display()
             );
         }
+        validate_snapshot_artifacts_exist(snap)?;
 
         let mut planned: Vec<PlannedRestoreAction> = Vec::new();
         let mut planned_dsts: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1426,26 +1433,25 @@ impl BuildPrefixSnapshotCache {
         }
 
         if let Some(gradle_snap) = &snap.gradle_snapshot_dir {
-            if gradle_snap.is_dir() {
-                let (src_clean, dst_clean) =
-                    crate::bisect_tasks::validate_and_resolve_cow_restore_paths(
-                        gradle_snap,
-                        &project_root_canon,
-                        Path::new(".gradle"),
-                    )?;
-                ensure_existing_restore_destination_is_real_dir(&dst_clean)?;
-                if !planned_dsts.insert(dst_clean.clone()) {
-                    bail!(
-                        "duplicate snapshot restore destination '{}'",
-                        dst_clean.display()
-                    );
-                }
-                planned.push(PlannedRestoreAction::Clone {
-                    src_clean,
-                    dst_clean,
-                    record_strategy: false,
-                });
+            ensure_snapshot_component_dir(gradle_snap, ".gradle")?;
+            let (src_clean, dst_clean) =
+                crate::bisect_tasks::validate_and_resolve_cow_restore_paths(
+                    gradle_snap,
+                    &project_root_canon,
+                    Path::new(".gradle"),
+                )?;
+            ensure_existing_restore_destination_is_real_dir(&dst_clean)?;
+            if !planned_dsts.insert(dst_clean.clone()) {
+                bail!(
+                    "duplicate snapshot restore destination '{}'",
+                    dst_clean.display()
+                );
             }
+            planned.push(PlannedRestoreAction::Clone {
+                src_clean,
+                dst_clean,
+                record_strategy: false,
+            });
         }
 
         for (rel_path, existing_sub_build) in discover_subproject_build_dirs(&project_root_canon)? {
@@ -1473,33 +1479,27 @@ impl BuildPrefixSnapshotCache {
         }
 
         for (rel_path, snap_dir) in &snap.subproject_build_snapshots {
+            ensure_snapshot_component_dir(snap_dir, rel_path)?;
             let rel_key = validate_snapshot_rel_key(rel_path)?;
-            let validated_sub = crate::bisect_tasks::validate_project_restore_destination(
-                &project_root_canon,
-                &rel_key,
-            )?;
-            if snap_dir.is_dir() {
-                let (src_clean, dst_clean) =
-                    crate::bisect_tasks::validate_and_resolve_cow_restore_paths(
-                        snap_dir,
-                        &project_root_canon,
-                        &rel_key,
-                    )?;
-                if !crate::bisect_tasks::try_is_protected_build_dir(&dst_clean)? {
-                    if !planned_dsts.insert(dst_clean.clone()) {
-                        bail!(
-                            "duplicate snapshot restore destination '{}'",
-                            dst_clean.display()
-                        );
-                    }
-                    planned.push(PlannedRestoreAction::Clone {
-                        src_clean,
-                        dst_clean,
-                        record_strategy: false,
-                    });
+            let (src_clean, dst_clean) =
+                crate::bisect_tasks::validate_and_resolve_cow_restore_paths(
+                    snap_dir,
+                    &project_root_canon,
+                    &rel_key,
+                )?;
+            ensure_existing_restore_destination_is_real_dir(&dst_clean)?;
+            if !crate::bisect_tasks::try_is_protected_build_dir(&dst_clean)? {
+                if !planned_dsts.insert(dst_clean.clone()) {
+                    bail!(
+                        "duplicate snapshot restore destination '{}'",
+                        dst_clean.display()
+                    );
                 }
-            } else {
-                let _ = validated_sub;
+                planned.push(PlannedRestoreAction::Clone {
+                    src_clean,
+                    dst_clean,
+                    record_strategy: false,
+                });
             }
         }
 
@@ -1811,6 +1811,62 @@ where
     runner(req.order, true).map(Some)
 }
 
+fn ensure_snapshot_component_dir(path: &Path, label: &str) -> Result<()> {
+    let meta = fs::symlink_metadata(path).with_context(|| {
+        format!(
+            "snapshot directory component '{label}' at '{}' is missing or inaccessible",
+            path.display()
+        )
+    })?;
+    if !meta.file_type().is_dir() {
+        bail!(
+            "snapshot directory component '{label}' at '{}' has unexpected type (expected directory)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn ensure_snapshot_component_file(path: &Path, label: &str) -> Result<()> {
+    let meta = fs::symlink_metadata(path).with_context(|| {
+        format!(
+            "snapshot file component '{label}' at '{}' is missing or inaccessible",
+            path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "snapshot file component '{label}' at '{}' has unexpected type (expected regular file)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn validate_snapshot_artifacts_exist(snap: &BuildPrefixSnapshot) -> Result<()> {
+    if snap.root_build_state == RootBuildSnapshotState::Present {
+        ensure_snapshot_component_dir(&snap.build_snapshot_dir, "build")?;
+    }
+    if let Some(gradle_snap) = &snap.gradle_snapshot_dir {
+        ensure_snapshot_component_dir(gradle_snap, ".gradle")?;
+    }
+    for (rel_path, snap_dir) in &snap.subproject_build_snapshots {
+        ensure_snapshot_component_dir(snap_dir, rel_path)?;
+    }
+    for (rel_path, captured) in &snap.extra_output_snapshots {
+        match captured {
+            ExtraOutputSnapshot::File(src_file) => {
+                ensure_snapshot_component_file(src_file, rel_path)?;
+            }
+            ExtraOutputSnapshot::Dir(src_dir) => {
+                ensure_snapshot_component_dir(src_dir, rel_path)?;
+            }
+            ExtraOutputSnapshot::Absent | ExtraOutputSnapshot::Symlink(_) => {}
+        }
+    }
+    Ok(())
+}
+
 fn evaluate_task_order_with_snapshot_cache_inner<F>(
     cache: &mut BuildPrefixSnapshotCache,
     stats: &mut BuildSnapshotStats,
@@ -1839,9 +1895,13 @@ where
     let min_cache_hit_suffix_budget = if requires_unsplit_turbo_confirm { 2 } else { 1 };
     let min_split_budget = if requires_unsplit_turbo_confirm { 3 } else { 2 };
 
-    if let Some((entry, k)) = cache.find_longest_entry(req.order, cache_lookup_min_len, Some(&req_ctx)) {
+    while let Some((entry, k)) = cache.find_longest_entry(req.order, cache_lookup_min_len, Some(&req_ctx)) {
         let snap = entry.snapshot.clone();
         let cached_eval = entry.cached_eval.clone();
+        if validate_snapshot_artifacts_exist(&snap).is_err() {
+            cache.invalidate_entry(&snap, &req_ctx);
+            continue;
+        }
         if k == req.order.len() && cached_eval.is_none() {
             // A captured snapshot of the whole order with no recorded evaluation is no evidence
             // of pass or fail: run the order cold (clean build dir, full task list).
@@ -1889,6 +1949,7 @@ where
                 &mut runner,
             );
         }
+        break;
     }
 
     let can_afford_split = remaining_runs
@@ -9758,5 +9819,164 @@ mod tests {
         assert!(!snap_excluded.build_snapshot_dir.exists());
         cache.restore_prefix_snapshot(&snap_excluded, proj.path()).unwrap();
         assert!(build_dir.join("settings.gradle").is_file());
+    }
+
+    #[test]
+    fn ah_stat_03_missing_or_wrong_type_snapshot_component_fails_preflight_and_invalidates_exact_hit() {
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"ah03\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "// root\n").unwrap();
+        fs::create_dir_all(proj.path().join("subprojects/app")).unwrap();
+        fs::write(proj.path().join("subprojects/app/build.gradle.kts"), "// app\n").unwrap();
+
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+        let build_dir = proj.path().join("build");
+        let gradle_dir = proj.path().join(".gradle");
+        let sub_build = proj.path().join("subprojects/app/build");
+
+        // Capture a full snapshot with root `build/`, `.gradle/`, and `subprojects/app/build/`.
+        fs::create_dir_all(&build_dir).unwrap();
+        fs::write(build_dir.join("root.txt"), "clean-root").unwrap();
+        fs::create_dir_all(&gradle_dir).unwrap();
+        fs::write(gradle_dir.join("state.bin"), "clean-gradle").unwrap();
+        fs::create_dir_all(&sub_build).unwrap();
+        fs::write(sub_build.join("out.txt"), "clean-sub").unwrap();
+
+        let order = vec![":app:assemble".to_string()];
+        let out_files = vec!["subprojects/app/build/out.txt".to_string()];
+        let criu_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Criu,
+            threshold_steps: Some(1),
+            ..Default::default()
+        };
+        let req = AcceleratedEvalRequest {
+            project_dir: proj.path(),
+            tasks: &order,
+            gradle_args: &[],
+            output_files: &out_files,
+            order: &order,
+            snapshot: &criu_cfg,
+        };
+        let req_ctx = SnapshotCacheContext::from_request(&req).unwrap();
+        let snap = cache
+            .capture_prefix_snapshot_with_context(
+                &order,
+                &build_dir,
+                Some(&gradle_dir),
+                &out_files,
+                req_ctx,
+                Some(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::from([(
+                        "subprojects/app/build/out.txt".to_string(),
+                        "sha256:clean".to_string(),
+                    )]),
+                    excerpt: String::new(),
+                }),
+            )
+            .unwrap();
+
+        // 1. Corrupt working tree with stale outputs, and delete the captured subproject snapshot dir.
+        fs::write(build_dir.join("root.txt"), "stale-root").unwrap();
+        fs::write(gradle_dir.join("state.bin"), "stale-gradle").unwrap();
+        fs::write(sub_build.join("out.txt"), "stale-sub").unwrap();
+        let sub_snap_dir = snap
+            .subproject_build_snapshots
+            .get("subprojects/app/build")
+            .expect("subproject snapshot captured")
+            .clone();
+        fs::remove_dir_all(&sub_snap_dir).unwrap();
+
+        // Direct restore_prefix_snapshot must fail preflight BEFORE touching working-tree files.
+        let restore_err = cache.restore_prefix_snapshot(&snap, proj.path()).unwrap_err();
+        assert!(
+            format!("{restore_err:#}").contains("subprojects/app/build"),
+            "unexpected restore error: {restore_err:#}"
+        );
+        assert_eq!(fs::read_to_string(build_dir.join("root.txt")).unwrap(), "stale-root");
+        assert_eq!(fs::read_to_string(gradle_dir.join("state.bin")).unwrap(), "stale-gradle");
+        assert_eq!(fs::read_to_string(sub_build.join("out.txt")).unwrap(), "stale-sub");
+
+        // Exact-hit evaluation must invalidate the broken cache entry and fall back to cold eval.
+        let mut stats = BuildSnapshotStats::default();
+        let mut cold_runs = 0usize;
+        let eval = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &req,
+            |tasks, reset_clean| {
+                cold_runs += 1;
+                assert!(reset_clean, "broken snapshot entry must fall back to clean cold eval");
+                assert_eq!(tasks, order.as_slice());
+                fs::write(sub_build.join("out.txt"), "rebuilt-clean-sub")?;
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: hash_output_files(proj.path(), &out_files)?,
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(eval.passed);
+        assert_eq!(cold_runs, 1);
+        assert_eq!(stats.prefix_hits, 0);
+        assert_eq!(stats.full_runs, 1);
+        assert!(
+            cache.longest_prefix_match(&order, 1).is_none(),
+            "broken cache entry must be invalidated from cache"
+        );
+
+        // 2. Replacing `.gradle` snapshot dir with a regular file must also fail preflight
+        //    before mutating working tree and invalidate any cache entry referencing it.
+        fs::write(build_dir.join("root.txt"), "clean-root-2").unwrap();
+        fs::write(sub_build.join("out.txt"), "clean-sub-2").unwrap();
+        let snap2 = cache
+            .capture_prefix_snapshot_with_context(
+                &order,
+                &build_dir,
+                Some(&gradle_dir),
+                &out_files,
+                SnapshotCacheContext::from_request(&req).unwrap(),
+                Some(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                }),
+            )
+            .unwrap();
+        let gradle_snap_path = snap2.gradle_snapshot_dir.clone().unwrap();
+        fs::remove_dir_all(&gradle_snap_path).unwrap();
+        fs::write(&gradle_snap_path, "not-a-dir").unwrap();
+        fs::write(build_dir.join("root.txt"), "stale-root-2").unwrap();
+        fs::write(gradle_dir.join("state.bin"), "stale-gradle-2").unwrap();
+
+        let gradle_err = cache.restore_prefix_snapshot(&snap2, proj.path()).unwrap_err();
+        assert!(
+            format!("{gradle_err:#}").contains(".gradle")
+                && format!("{gradle_err:#}").contains("unexpected type"),
+            "unexpected error: {gradle_err:#}"
+        );
+        assert_eq!(fs::read_to_string(build_dir.join("root.txt")).unwrap(), "stale-root-2");
+
+        let mut stats2 = BuildSnapshotStats::default();
+        let mut cold_runs2 = 0usize;
+        let _ = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats2,
+            &req,
+            |_, reset_clean| {
+                cold_runs2 += 1;
+                assert!(reset_clean);
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(cold_runs2, 1);
+        assert_eq!(stats2.prefix_hits, 0);
     }
 }

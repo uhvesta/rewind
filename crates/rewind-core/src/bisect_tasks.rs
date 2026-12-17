@@ -106,6 +106,7 @@ pub(crate) enum BuildDiscoveryOutcomeKind {
 pub(crate) struct BisectTasksOutcome {
     pub report: BisectTasksReport,
     pub discovery_outcome: Option<BuildDiscoveryOutcomeKind>,
+    pub signal_terminated: bool,
 }
 
 /// Report produced by task-order inversion interpolation + `ddmin` reduction.
@@ -646,8 +647,10 @@ where
     }
 
     let mut runner = CachedEvaluator::new(eval, max_runs);
-    let ready = match prepare_bisection_baselines(&mut runner, passing_order, failing_order)? {
-        BaselinePreparation::EarlyReport(report) => {
+    let (norm_pass, norm_fail) = normalize_order_pair(passing_order, failing_order);
+    let interp_len = build_inversion_interpolation(&norm_pass, &norm_fail).len();
+    let ready = match prepare_bisection_baselines(&mut runner, passing_order, failing_order) {
+        Ok(BaselinePreparation::EarlyReport(report)) => {
             let discovery_outcome = match report.status.as_str() {
                 "both_orders_failed" | "baseline_failed" => {
                     Some(BuildDiscoveryOutcomeKind::BuildFailure)
@@ -657,11 +660,48 @@ where
             return Ok(BisectTasksOutcome {
                 report,
                 discovery_outcome,
+                signal_terminated: false,
             });
         }
-        BaselinePreparation::Ready(ready) => ready,
+        Ok(BaselinePreparation::Ready(ready)) => ready,
+        Err(err) => {
+            if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                return Ok(BisectTasksOutcome {
+                    report: build_signal_inconclusive_bisect_report(
+                        norm_pass,
+                        norm_fail,
+                        interp_len,
+                        runner.runs_executed,
+                        runner.cache_hits,
+                        sig_err,
+                    ),
+                    discovery_outcome: None,
+                    signal_terminated: true,
+                });
+            }
+            return Err(err);
+        }
     };
-    bisect_ready_baselines(&mut runner, ready, max_runs)
+    match bisect_ready_baselines(&mut runner, ready, max_runs) {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                return Ok(BisectTasksOutcome {
+                    report: build_signal_inconclusive_bisect_report(
+                        norm_pass,
+                        norm_fail,
+                        interp_len,
+                        runner.runs_executed,
+                        runner.cache_hits,
+                        sig_err,
+                    ),
+                    discovery_outcome: None,
+                    signal_terminated: true,
+                });
+            }
+            Err(err)
+        }
+    }
 }
 
 fn bisect_ready_baselines<F>(
@@ -750,6 +790,7 @@ where
                             snapshot_stats: None,
                         },
                         discovery_outcome: Some(discovery_outcome),
+                        signal_terminated: false,
                     });
                 }
             }
@@ -780,6 +821,7 @@ where
                 snapshot_stats: None,
             },
             discovery_outcome: Some(discovery_outcome),
+            signal_terminated: false,
         });
     }
 
@@ -937,6 +979,7 @@ where
             snapshot_stats: None,
         },
         discovery_outcome: Some(discovery_outcome),
+        signal_terminated: false,
     })
 }
 
@@ -2206,13 +2249,21 @@ fn execute_gradle_with_task_control_roots(
     let force_no_cc_initial = opts.configuration_cache == Some(false) || has_no_cc_flag;
     let mut effective_no_daemon = use_no_daemon;
     let mut effective_cc_mode = use_cc_mode;
+    let signal_tasks = verify_order.unwrap_or(tasks);
     let mut output = run_once(use_cc_mode, effective_no_daemon, force_no_cc_initial)?;
+    check_gradle_signal_termination(output.status, signal_tasks, &output.stdout, &output.stderr)?;
     if !output.status.success()
         && !effective_no_daemon
         && looks_like_daemon_crash(&output.stdout, &output.stderr)
     {
         effective_no_daemon = true;
         output = run_once(use_cc_mode, true, force_no_cc_initial)?;
+        check_gradle_signal_termination(
+            output.status,
+            signal_tasks,
+            &output.stdout,
+            &output.stderr,
+        )?;
     }
     if !output.status.success()
         && effective_cc_mode
@@ -2220,11 +2271,23 @@ fn execute_gradle_with_task_control_roots(
     {
         effective_cc_mode = false;
         output = run_once(false, effective_no_daemon, true)?;
+        check_gradle_signal_termination(
+            output.status,
+            signal_tasks,
+            &output.stdout,
+            &output.stderr,
+        )?;
         if !output.status.success()
             && !effective_no_daemon
             && looks_like_daemon_crash(&output.stdout, &output.stderr)
         {
             output = run_once(false, true, true)?;
+            check_gradle_signal_termination(
+                output.status,
+                signal_tasks,
+                &output.stdout,
+                &output.stderr,
+            )?;
         }
     }
 
@@ -2381,6 +2444,94 @@ impl std::fmt::Display for OrderNotVerified {
 }
 
 impl std::error::Error for OrderNotVerified {}
+
+/// A Gradle build invocation was terminated by an OS signal (`ExitStatus::code() == None`)
+/// rather than exiting normally with a build failure or pass.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GradleSignalTerminated {
+    pub tasks: Vec<String>,
+    pub signal: Option<i32>,
+    pub excerpt: String,
+}
+
+impl GradleSignalTerminated {
+    pub fn summary(&self) -> String {
+        let sig_desc = self
+            .signal
+            .map(|s| format!("signal {s}"))
+            .unwrap_or_else(|| "an OS signal".to_string());
+        if self.excerpt.trim().is_empty() {
+            format!(
+                "Gradle execution of [{}] was terminated by {sig_desc} (inconclusive).",
+                self.tasks.join(", ")
+            )
+        } else {
+            format!(
+                "Gradle execution of [{}] was terminated by {sig_desc} (inconclusive): {}",
+                self.tasks.join(", "),
+                self.excerpt.trim()
+            )
+        }
+    }
+}
+
+impl std::fmt::Display for GradleSignalTerminated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary())
+    }
+}
+
+impl std::error::Error for GradleSignalTerminated {}
+
+fn check_gradle_signal_termination(
+    status: std::process::ExitStatus,
+    tasks: &[String],
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<()> {
+    if status.code().is_none() {
+        #[cfg(unix)]
+        let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
+        return Err(GradleSignalTerminated {
+            tasks: tasks.to_vec(),
+            signal,
+            excerpt: build_error_excerpt(stdout, stderr),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn build_signal_inconclusive_bisect_report(
+    norm_pass: Vec<String>,
+    norm_fail: Vec<String>,
+    interpolation_steps: usize,
+    runs_executed: usize,
+    cache_hits: usize,
+    sig_err: &GradleSignalTerminated,
+) -> BisectTasksReport {
+    BisectTasksReport {
+        status: "inconclusive".to_string(),
+        passing_order: norm_pass,
+        failing_order: norm_fail,
+        interpolation_steps,
+        transition_index: None,
+        minimal_subset: Vec::new(),
+        critical_pass_order: Vec::new(),
+        critical_fail_order: Vec::new(),
+        critical_pair: None,
+        runs_executed,
+        cache_hits,
+        truncated_by_budget: false,
+        failure_excerpt: None,
+        divergent_output_paths: Vec::new(),
+        lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+        diagnosis: sig_err.summary(),
+        snapshot_stats: None,
+    }
+}
 
 /// Compare the executed order (`task-order.txt`) with `requested`:
 /// - For a passing build (`passed == true`), require ALL requested tasks to appear in
@@ -2612,11 +2763,18 @@ pub fn execute_gradle_task_order_with_snapshot_control(
     };
 
     let mut output = run_once(use_no_daemon)?;
+    check_gradle_signal_termination(output.status, tasks_to_run, &output.stdout, &output.stderr)?;
     if !output.status.success()
         && !use_no_daemon
         && looks_like_daemon_crash(&output.stdout, &output.stderr)
     {
         output = run_once(true)?;
+        check_gradle_signal_termination(
+            output.status,
+            tasks_to_run,
+            &output.stdout,
+            &output.stderr,
+        )?;
     }
 
     let passed = output.status.success();
@@ -2860,13 +3018,29 @@ where
 
     let mut report = outcome.report;
     if report.status == "both_orders_failed" {
-        return confirm_both_orders_failed_clean(
-            report,
+        return match confirm_both_orders_failed_clean(
+            report.clone(),
             &mut full_clean_orders,
             max_runs,
-            stats,
+            stats.clone(),
             &mut eval,
-        );
+        ) {
+            Ok(confirmed) => Ok(confirmed),
+            Err(err) => {
+                if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                    let mut rep = downgrade_snapshot_report_unconfirmed(
+                        report,
+                        stats,
+                        "inconclusive",
+                        sig_err.summary(),
+                        None,
+                    );
+                    rep.failure_excerpt = None;
+                    return Ok(rep);
+                }
+                Err(err)
+            }
+        };
     }
     if report.status != "found_critical_pair" {
         report.snapshot_stats = Some(stats);
@@ -2884,18 +3058,34 @@ where
     let pass_witness = report.critical_pass_order.clone();
     let fail_witness = report.critical_fail_order.clone();
 
-    let Some(confirm_pass) = confirm_full_clean_order(
+    let confirm_pass = match confirm_full_clean_order(
         &pass_witness,
         &mut full_clean_orders,
         &mut report.runs_executed,
         max_runs,
         &mut stats,
         &mut eval,
-    )?
-    else {
-        return Ok(downgrade_snapshot_report_budget_exhausted(
-            report, stats, max_runs,
-        ));
+    ) {
+        Ok(Some(ev)) => ev,
+        Ok(None) => {
+            return Ok(downgrade_snapshot_report_budget_exhausted(
+                report, stats, max_runs,
+            ));
+        }
+        Err(err) => {
+            if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                let mut rep = downgrade_snapshot_report_unconfirmed(
+                    report,
+                    stats,
+                    "inconclusive",
+                    sig_err.summary(),
+                    None,
+                );
+                rep.failure_excerpt = None;
+                return Ok(rep);
+            }
+            return Err(err);
+        }
     };
 
     if !confirm_pass.passed {
@@ -2911,18 +3101,34 @@ where
         ));
     }
 
-    let Some(confirm_fail) = confirm_full_clean_order(
+    let confirm_fail = match confirm_full_clean_order(
         &fail_witness,
         &mut full_clean_orders,
         &mut report.runs_executed,
         max_runs,
         &mut stats,
         &mut eval,
-    )?
-    else {
-        return Ok(downgrade_snapshot_report_budget_exhausted(
-            report, stats, max_runs,
-        ));
+    ) {
+        Ok(Some(ev)) => ev,
+        Ok(None) => {
+            return Ok(downgrade_snapshot_report_budget_exhausted(
+                report, stats, max_runs,
+            ));
+        }
+        Err(err) => {
+            if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                let mut rep = downgrade_snapshot_report_unconfirmed(
+                    report,
+                    stats,
+                    "inconclusive",
+                    sig_err.summary(),
+                    None,
+                );
+                rep.failure_excerpt = None;
+                return Ok(rep);
+            }
+            return Err(err);
+        }
     };
 
     match discovery_outcome {
@@ -3535,10 +3741,11 @@ where
         }
 
         let prior_cc_runs = std::cell::Cell::new(0usize);
+        let pass_calls = std::cell::Cell::new(0usize);
         let fallback_restart: std::cell::RefCell<Option<(Vec<String>, TaskOrderEval)>> =
             std::cell::RefCell::new(None);
 
-        let (mut report, pass_runs, pass_hits) = bisect_task_order_with_overlap_prefilter_pass(
+        let pass_res = bisect_task_order_with_overlap_prefilter_pass(
             passing_order,
             failing_order,
             overlap_pairs,
@@ -3550,6 +3757,7 @@ where
                     return Ok(None);
                 }
                 *remaining -= 1;
+                pass_calls.set(pass_calls.get() + 1);
                 let was_cc_disabled = pinned_cc.get() == Some(false);
                 let (ev, eff_cc) = eval_with_cc(order, pinned_cc.get())?;
                 if let Some(mode) = eff_cc {
@@ -3568,7 +3776,25 @@ where
                 }
                 Ok(Some(ev))
             },
-        )?;
+        );
+        let (mut report, pass_runs, pass_hits) = match pass_res {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                    let (norm_pass, norm_fail) = normalize_order_pair(passing_order, failing_order);
+                    let interp = build_inversion_interpolation(&norm_pass, &norm_fail);
+                    return Ok(build_signal_inconclusive_bisect_report(
+                        norm_pass,
+                        norm_fail,
+                        interp.len(),
+                        total_runs_executed + pass_calls.get(),
+                        total_cache_hits,
+                        sig_err,
+                    ));
+                }
+                return Err(err);
+            }
+        };
 
         total_runs_executed += pass_runs;
         total_cache_hits += pass_hits;
@@ -6629,5 +6855,74 @@ exit 0
         .unwrap();
         assert_eq!(diff_rep.status, "different_failures");
         assert_eq!(diff_rep.runs_executed, 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ah_rust_10_signal_terminated_gradle_is_excluded_from_bisect_and_yields_inconclusive() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::verify_cache::TempDirGuard::new("bisect-tasks-signal-term").unwrap();
+        let proj = dir.path();
+        fs::write(proj.join("settings.gradle"), "rootProject.name = 'demo'\n").unwrap();
+        fs::write(proj.join("build.gradle"), "plugins { id 'base' }\n").unwrap();
+        let gradlew = proj.join("gradlew");
+        // Emits failing-looking stderr AND dies by SIGKILL (`kill -9 $$`) without writing task-order.txt.
+        fs::write(
+            &gradlew,
+            "#!/bin/sh\necho \"FAILURE: Build failed with an exception.\" >&2\nkill -9 $$\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = execute_gradle_with_task_control_roots(
+            proj,
+            &gradlew,
+            &s(&[":gen", ":use"]),
+            &[],
+            &[],
+            Some(&s(&[":gen", ":use"])),
+            None,
+            None,
+            TaskControlOptions::default(),
+            &InitScriptLookupRoots::default(),
+        )
+        .unwrap_err();
+        let sig_err = err
+            .downcast_ref::<GradleSignalTerminated>()
+            .expect("must detect signal termination before OrderNotVerified / TaskOrderEval");
+        assert_eq!(sig_err.signal, Some(9));
+
+        let snap_cfg = BisectTasksConfig {
+            project_dir: proj.display().to_string(),
+            tasks: s(&[":gen", ":use"]),
+            passing_order: Some(s(&[":gen", ":use"])),
+            failing_order: Some(s(&[":use", ":gen"])),
+            ..Default::default()
+        };
+        let err_snap = execute_gradle_task_order_with_snapshot_control(
+            proj,
+            &gradlew,
+            &snap_cfg,
+            &s(&[":gen", ":use"]),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_snap
+                .downcast_ref::<GradleSignalTerminated>()
+                .expect("snapshot control must detect signal termination")
+                .signal,
+            Some(9)
+        );
+
+        let report = run_bisect_tasks(&snap_cfg).unwrap();
+        assert_eq!(report.status, "inconclusive");
+        assert!(report.failure_excerpt.is_none(), "{report:?}");
+        assert!(report.critical_pair.is_none(), "{report:?}");
+        assert!(
+            report.diagnosis.contains("terminated by signal 9"),
+            "{report:?}"
+        );
     }
 }

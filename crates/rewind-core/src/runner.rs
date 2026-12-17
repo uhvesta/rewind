@@ -668,6 +668,13 @@ pub enum WaitOutcome {
     TimedOut,
 }
 
+/// Outcome of waiting for a child process with cancellation signal polling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CancelWaitOutcome {
+    Exited(std::process::ExitStatus),
+    Cancelled(i32),
+}
+
 /// F-RTSOUND-18: process-group helpers for [`ChildKillGuard`] (no libc dependency in this crate).
 #[cfg(unix)]
 mod child_group {
@@ -689,14 +696,19 @@ mod child_group {
         pid > 1 && unsafe { getpgid(pid) } == pid && unsafe { getpgrp() } != pid
     }
 
-    /// SIGKILL the process group `pid` leads. Never our own group.
-    pub(super) fn kill_group(pid: u32) {
+    /// Send `sig` to the process group `pid` leads. Never our own group.
+    pub(super) fn signal_group(pid: u32, sig: i32) {
         let pid = pid as i32;
         if pid > 1 && unsafe { getpgrp() } != pid {
             unsafe {
-                kill(-pid, 9);
+                kill(-pid, sig);
             }
         }
+    }
+
+    /// SIGKILL the process group `pid` leads. Never our own group.
+    pub(super) fn kill_group(pid: u32) {
+        signal_group(pid, 9);
     }
 
     /// Whether the child `pid` has exited, WITHOUT reaping it (`WNOWAIT`): while unreaped, its pid and so its
@@ -756,6 +768,117 @@ mod child_group {
         }
     }
 }
+
+#[cfg(unix)]
+mod signal_cancel {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Mutex;
+
+    const SIGINT_NUM: i32 = 2;
+    const SIGTERM_NUM: i32 = 15;
+    const SIG_IGN_VAL: usize = 1;
+    const SIG_ERR_VAL: usize = usize::MAX;
+
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+
+    static CANCEL_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+    #[derive(Default)]
+    struct InstalledHandlers {
+        refcount: usize,
+        prev_sigint: Option<usize>,
+        prev_sigterm: Option<usize>,
+    }
+
+    static INSTALL_STATE: Mutex<InstalledHandlers> = Mutex::new(InstalledHandlers {
+        refcount: 0,
+        prev_sigint: None,
+        prev_sigterm: None,
+    });
+
+    extern "C" fn handle_cancel_signal(sig: i32) {
+        let _ = CANCEL_SIGNAL.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    fn install_one(sig: i32) -> Option<usize> {
+        let handler = handle_cancel_signal as *const () as usize;
+        let prev = unsafe { signal(sig, handler) };
+        if prev == SIG_ERR_VAL {
+            return None;
+        }
+        if prev == SIG_IGN_VAL {
+            unsafe {
+                let _ = signal(sig, SIG_IGN_VAL);
+            }
+            return None;
+        }
+        Some(prev)
+    }
+
+    /// Refcounted guard installing `SIGINT`/`SIGTERM` cancellation handlers and restoring
+    /// the prior handlers on last drop (preserving pre-existing `SIG_IGN`).
+    pub struct SignalCancelGuard {
+        _private: (),
+    }
+
+    impl SignalCancelGuard {
+        pub fn install() -> Self {
+            let mut state = INSTALL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if state.refcount == 0 {
+                CANCEL_SIGNAL.store(0, Ordering::SeqCst);
+                state.prev_sigint = install_one(SIGINT_NUM);
+                state.prev_sigterm = install_one(SIGTERM_NUM);
+            }
+            state.refcount += 1;
+            Self { _private: () }
+        }
+
+        pub fn triggered_signal() -> Option<i32> {
+            let sig = CANCEL_SIGNAL.load(Ordering::SeqCst);
+            (sig != 0).then_some(sig)
+        }
+    }
+
+    impl Drop for SignalCancelGuard {
+        fn drop(&mut self) {
+            let mut state = INSTALL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            state.refcount = state.refcount.saturating_sub(1);
+            if state.refcount == 0 {
+                if let Some(prev) = state.prev_sigint.take() {
+                    unsafe {
+                        let _ = signal(SIGINT_NUM, prev);
+                    }
+                }
+                if let Some(prev) = state.prev_sigterm.take() {
+                    unsafe {
+                        let _ = signal(SIGTERM_NUM, prev);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod signal_cancel {
+    pub struct SignalCancelGuard {
+        _private: (),
+    }
+
+    impl SignalCancelGuard {
+        pub fn install() -> Self {
+            Self { _private: () }
+        }
+
+        pub fn triggered_signal() -> Option<i32> {
+            None
+        }
+    }
+}
+
+pub use signal_cancel::SignalCancelGuard;
 
 /// RAII guard that keeps a child's piped stdin open and kills + reaps the child on drop or timeout.
 pub struct ChildKillGuard {
@@ -825,6 +948,53 @@ impl ChildKillGuard {
 
     pub fn close_stdin(&mut self) {
         drop(self.stdin.take());
+    }
+
+    pub fn signal_group(&self, sig: i32) {
+        #[cfg(unix)]
+        if self.group_leader && !self.leader_reaped {
+            if let Some(child) = self.child.as_ref() {
+                child_group::signal_group(child.id(), sig);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = sig;
+    }
+
+    /// Wait for the child to exit while polling `poll_cancel()`. When `poll_cancel()` returns
+    /// `Some(sig)`, forwards `sig` to the child process group, waits briefly for graceful exit,
+    /// then kills and reaps any remaining group members before returning `Cancelled(sig)`.
+    pub fn wait_with_cancel<F>(&mut self, mut poll_cancel: F) -> Result<CancelWaitOutcome>
+    where
+        F: FnMut() -> Option<i32>,
+    {
+        if self.child.is_none() {
+            anyhow::bail!("child process handle is absent");
+        }
+        const BACKOFF_US: [u64; 4] = [100, 500, 2_000, 10_000];
+        let mut step = 0usize;
+        loop {
+            if let Some(sig) = poll_cancel() {
+                self.signal_group(sig);
+                let grace_deadline = Instant::now() + std::time::Duration::from_millis(50);
+                while Instant::now() < grace_deadline {
+                    if matches!(self.try_wait(), Ok(Some(_))) {
+                        self.kill_and_reap();
+                        return Ok(CancelWaitOutcome::Cancelled(sig));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                self.kill_and_reap();
+                return Ok(CancelWaitOutcome::Cancelled(sig));
+            }
+            if let Some(status) = self.try_wait()? {
+                return Ok(CancelWaitOutcome::Exited(status));
+            }
+            std::thread::sleep(std::time::Duration::from_micros(BACKOFF_US[step]));
+            if step + 1 < BACKOFF_US.len() {
+                step += 1;
+            }
+        }
     }
 
     pub fn kill_and_reap(&mut self) {
@@ -12850,5 +13020,60 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
                 ch as u32
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ah_rust_13_child_kill_guard_wait_with_cancel_forwards_signal_and_reaps_group() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        let dir = tempdir().unwrap();
+        let child_pid_file = dir.path().join("sleeper.pid");
+        let script = dir.path().join("group.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 300 &\necho $! > \"{}\"\nwait\n",
+                child_pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = Command::new(&script);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let child = cmd.spawn().unwrap();
+        let mut guard = ChildKillGuard::from_group_leader(child);
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !child_pid_file.is_file() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(child_pid_file.is_file(), "child did not start sleeper");
+
+        let cancel_sig = AtomicI32::new(15);
+        let outcome = guard
+            .wait_with_cancel(|| {
+                let s = cancel_sig.load(Ordering::SeqCst);
+                (s != 0).then_some(s)
+            })
+            .unwrap();
+        assert_eq!(outcome, CancelWaitOutcome::Cancelled(15));
+        drop(guard);
+
+        let sleeper_pid = fs::read_to_string(&child_pid_file).unwrap().trim().to_string();
+        assert!(!sleeper_pid.is_empty());
+        let check = Command::new("kill")
+            .args(["-0", &sleeper_pid])
+            .status()
+            .unwrap();
+        assert!(
+            !check.success(),
+            "background sleeper {sleeper_pid} must be reaped/killed when cancelled"
+        );
     }
 }

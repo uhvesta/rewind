@@ -1,8 +1,12 @@
 //! Snapshot-based git bisect (`git archive`).
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -176,7 +180,109 @@ fn export_git_archive(repo_dir: &Path, rev: &str, dst_dir: &Path) -> Result<()> 
     Ok(())
 }
 
+const GIT_BISECT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const GIT_BISECT_OUTPUT_TAIL_CAP: usize = 64 * 1024;
+
+#[derive(Default)]
+struct BoundedPipeTailState {
+    tail: Vec<u8>,
+    done: bool,
+}
+
+struct BoundedPipeTailCollector {
+    state: Arc<(Mutex<BoundedPipeTailState>, Condvar)>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BoundedPipeTailCollector {
+    fn spawn<R: Read + Send + 'static>(mut reader: R, cap: usize) -> Self {
+        let state = Arc::new((Mutex::new(BoundedPipeTailState::default()), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let state_bg = Arc::clone(&state);
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while !stop_bg.load(Ordering::Acquire) {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut guard = state_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.tail.extend_from_slice(&chunk[..n]);
+                        if guard.tail.len() > cap.saturating_mul(2) {
+                            let cut = guard.tail.len() - cap;
+                            guard.tail.drain(..cut);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let mut guard = state_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.tail.len() > cap {
+                let cut = guard.tail.len() - cap;
+                guard.tail.drain(..cut);
+            }
+            guard.done = true;
+            state_bg.1.notify_all();
+        });
+        Self {
+            state,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish_until(mut self, deadline: Instant) -> Vec<u8> {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.done {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (next_guard, timeout_res) = cvar
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if timeout_res.timed_out() && !guard.done {
+                break;
+            }
+        }
+        let finished = guard.done;
+        if !finished {
+            self.stop.store(true, Ordering::Release);
+            if guard.tail.len() > GIT_BISECT_OUTPUT_TAIL_CAP {
+                let cut = guard.tail.len() - GIT_BISECT_OUTPUT_TAIL_CAP;
+                guard.tail.drain(..cut);
+            }
+        }
+        let bytes = guard.tail.clone();
+        drop(guard);
+        if finished {
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+        bytes
+    }
+}
+
 fn run_command_in_snapshot(snapshot_dir: &Path, command: &[String]) -> Result<BisectEvalOutcome> {
+    run_command_in_snapshot_with_drain_timeout(
+        snapshot_dir,
+        command,
+        GIT_BISECT_PIPE_DRAIN_TIMEOUT,
+    )
+}
+
+fn run_command_in_snapshot_with_drain_timeout(
+    snapshot_dir: &Path,
+    command: &[String],
+    drain_timeout: Duration,
+) -> Result<BisectEvalOutcome> {
     if command.is_empty() {
         bail!("bisect_change requires a non-empty command");
     }
@@ -193,19 +299,41 @@ fn run_command_in_snapshot(snapshot_dir: &Path, command: &[String]) -> Result<Bi
         PathBuf::from(program)
     };
 
-    let output = Command::new(&resolved_prog)
-        .current_dir(snapshot_dir)
+    let mut cmd = Command::new(&resolved_prog);
+    cmd.current_dir(snapshot_dir)
         .args(&command[1..])
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to execute '{}' in snapshot '{}'",
-                resolved_prog.display(),
-                snapshot_dir.display()
-            )
-        })?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "failed to execute '{}' in snapshot '{}'",
+            resolved_prog.display(),
+            snapshot_dir.display()
+        )
+    })?;
+    let stdout_pipe = child.stdout.take().context("child stdout pipe missing")?;
+    let stderr_pipe = child.stderr.take().context("child stderr pipe missing")?;
+    let mut guard = crate::runner::ChildKillGuard::from_group_leader(child);
+    let out_collector = BoundedPipeTailCollector::spawn(stdout_pipe, GIT_BISECT_OUTPUT_TAIL_CAP);
+    let err_collector = BoundedPipeTailCollector::spawn(stderr_pipe, GIT_BISECT_OUTPUT_TAIL_CAP);
+    let status = guard.wait().with_context(|| {
+        format!(
+            "failed while waiting for '{}' in snapshot '{}'",
+            resolved_prog.display(),
+            snapshot_dir.display()
+        )
+    })?;
+    drop(guard);
+    let drain_deadline = Instant::now() + drain_timeout;
+    let out_bytes = out_collector.finish_until(drain_deadline);
+    let err_bytes = err_collector.finish_until(drain_deadline);
+
+    let stderr = String::from_utf8_lossy(&err_bytes);
+    let stdout = String::from_utf8_lossy(&out_bytes);
     let tail_msg = {
         let msg = if stderr.trim().is_empty() {
             stdout.trim()
@@ -214,9 +342,9 @@ fn run_command_in_snapshot(snapshot_dir: &Path, command: &[String]) -> Result<Bi
         };
         msg.lines().last().unwrap_or("")
     };
-    let Some(exit_code) = output.status.code() else {
+    let Some(exit_code) = status.code() else {
         #[cfg(unix)]
-        let termination_signal = std::os::unix::process::ExitStatusExt::signal(&output.status);
+        let termination_signal = std::os::unix::process::ExitStatusExt::signal(&status);
         #[cfg(not(unix))]
         let termination_signal: Option<i32> = None;
         let sig_desc = termination_signal
@@ -911,5 +1039,82 @@ mod tests {
         assert!(!report_partial.steps[0].signal_terminated);
         assert!(report_partial.steps[1].signal_terminated);
         assert_eq!(report_partial.steps[1].termination_signal, Some(9));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ah_rust_09_snapshot_command_kills_group_descendants_and_bounds_pipe_drain() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDirGuard::new("git-bisect-bg-pipe").unwrap();
+        let pid_file = dir.path().join("bg.pid");
+        let script = dir.path().join("eval.sh");
+        // Spawns a background sleeper in the same process group inheriting stdout/stderr,
+        // records its PID, prints tail output, and exits 1 immediately.
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\necho \"evaluator failed\" >&2\nexit 1\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let start = Instant::now();
+        let outcome = run_command_in_snapshot(dir.path(), &[script.display().to_string()]).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "evaluator with background pipe-inheriting child must not hang (elapsed {:?})",
+            start.elapsed()
+        );
+        assert!(!outcome.passed);
+        assert_eq!(outcome.exit_code, 1);
+        assert!(outcome.detail.contains("evaluator failed"), "{outcome:?}");
+
+        // Group-descendant sleeper must be dead too.
+        let bg_pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        assert!(!bg_pid.is_empty());
+        let check = Command::new("kill").args(["-0", &bg_pid]).status().unwrap();
+        assert!(!check.success(), "background helper {bg_pid} must be terminated");
+
+        // Even if a descendant escapes process group (cannot wait or mock via setsid/nohup),
+        // an open pipe reader is bounded by `drain_timeout`.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let escape_dir = dir.path().to_path_buf();
+        let escape_script = escape_dir.join("escape_pipe.sh");
+        // Spawn a Python helper that calls os.setsid() while still holding stdout/stderr open.
+        let escaped_pid_file = escape_dir.join("escaped.pid");
+        fs::write(
+            &escape_script,
+            format!(
+                "#!/bin/sh\n/usr/bin/python3 -c 'import os, time; p = os.fork(); \n\nif p == 0:\n os.setsid()\n open(\"{}\", \"w\").write(str(os.getpid()))\n time.sleep(2)\n' \necho \"done\" >&2\nexit 0\n",
+                escaped_pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&escape_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = run_command_in_snapshot_with_drain_timeout(
+                &escape_dir,
+                &[escape_script.display().to_string()],
+                Duration::from_millis(80),
+            );
+            let _ = done_tx.send((res.map_err(|e| e.to_string()), t0.elapsed()));
+        });
+        let (res, elapsed) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("escaped pipe holder must hit bounded drain timeout without hanging");
+        let outcome2 = res.unwrap();
+        assert!(outcome2.passed, "{outcome2:?}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "bounded drain took unexpectedly long: {elapsed:?}"
+        );
+        if let Ok(epid) = fs::read_to_string(&escaped_pid_file) {
+            let _ = Command::new("kill").args(["-9", epid.trim()]).status();
+        }
     }
 }

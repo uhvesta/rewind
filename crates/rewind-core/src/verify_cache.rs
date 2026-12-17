@@ -1409,6 +1409,12 @@ fn is_build_output_rel_path(rel: &Path) -> bool {
         .any(|c| c == ".git" || c == ".gradle" || is_rewind_internal_component(c))
 }
 
+fn is_empty_dir_on_disk(dir: &Path) -> Result<bool> {
+    let mut entries = fs::read_dir(dir)
+        .with_context(|| format!("failed to read directory '{}'", dir.display()))?;
+    Ok(entries.next().transpose()?.is_none())
+}
+
 fn scan_build_outputs(root: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
     if !root.is_dir() {
         return Ok(());
@@ -1416,13 +1422,12 @@ fn scan_build_outputs(root: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
     for entry in walkdir::WalkDir::new(root).follow_links(false) {
         let entry = entry.with_context(|| format!("failed to walk '{}'", root.display()))?;
         let ft = entry.file_type();
-        if ft.is_dir() {
-            continue;
-        }
         let Ok(rel) = entry.path().strip_prefix(root) else {
             continue;
         };
-        let include = if ft.is_symlink() {
+        let include = if ft.is_dir() {
+            is_build_output_rel_path(rel) && is_empty_dir_on_disk(entry.path())?
+        } else if ft.is_symlink() {
             is_build_output_rel_path(rel) || is_build_dir_symlink_rel_path(rel)
         } else {
             is_build_output_rel_path(rel)
@@ -1553,7 +1558,7 @@ fn collect_from_cache_declared_outputs(
                         format!("failed to walk declared output '{}'", abs_dir.display())
                     })?;
                     let ft = entry.file_type();
-                    if ft.is_dir() {
+                    if ft.is_dir() && !is_empty_dir_on_disk(entry.path())? {
                         continue;
                     }
                     let Ok(sub_rel) = entry.path().strip_prefix(&abs_dir) else {
@@ -1957,11 +1962,13 @@ fn compare_build_outputs_with_provenance(
                                    roots: &[&Path]|
                  -> Result<(
                     BTreeMap<Vec<OsString>, PathBuf>,
+                    BTreeSet<Vec<OsString>>,
                     Vec<String>,
                     Vec<String>,
                     Vec<String>,
                 )> {
                     let mut contained_files = BTreeMap::new();
+                    let mut empty_dirs = BTreeSet::new();
                     let mut unverified_symlinks = Vec::new();
                     let mut unsupported_entries = Vec::new();
                     let mut sym_evidence = Vec::new();
@@ -1971,7 +1978,17 @@ fn compare_build_outputs_with_provenance(
                             format!("failed walking directory output '{}'", dir.display())
                         })?;
                         let ft = entry.file_type();
-                        if ft.is_dir() || ft.is_file() {
+                        if ft.is_file() {
+                            continue;
+                        }
+                        if ft.is_dir() {
+                            let rel_sub_path = entry.path().strip_prefix(dir).unwrap_or(entry.path());
+                            if !rel_sub_path.as_os_str().is_empty()
+                                && !is_internal_metadata_rel_path(rel_sub_path)
+                                && is_empty_dir_on_disk(entry.path())?
+                            {
+                                empty_dirs.insert(collect_normal_rel_segments(rel_sub_path));
+                            }
                             continue;
                         }
                         let rel_sub_path = entry.path().strip_prefix(dir).unwrap_or(entry.path());
@@ -2023,16 +2040,101 @@ fn compare_build_outputs_with_provenance(
 
                     Ok((
                         contained_files,
+                        empty_dirs,
                         unverified_symlinks,
                         unsupported_entries,
                         sym_evidence,
                     ))
                 };
 
-                let (contained_a, unverified_a, unsupported_a, sym_ev_a) =
+                let (contained_a, empty_dirs_a, unverified_a, unsupported_a, sym_ev_a) =
                     scan_nested(&path_a, &canon_a, &roots_a)?;
-                let (contained_b, unverified_b, unsupported_b, sym_ev_b) =
+                let (contained_b, empty_dirs_b, unverified_b, unsupported_b, sym_ev_b) =
                     scan_nested(&path_b, &canon_b, &roots_b)?;
+
+                let join_rel_sub = |segs: &[OsString]| -> String {
+                    segs.iter()
+                        .map(|s| s.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                };
+                let path_for_segs = |root: &Path, segs: &[OsString]| -> PathBuf {
+                    let mut p = root.to_path_buf();
+                    for s in segs {
+                        p.push(s);
+                    }
+                    p
+                };
+                for segs in &empty_dirs_a {
+                    if fs::symlink_metadata(path_for_segs(&path_b, segs)).is_err() {
+                        let rel_sub = join_rel_sub(segs);
+                        identical = false;
+                        report.bytes_identical = false;
+                        report.kind = ArtifactDiffKind::ContentDiff;
+                        report.only_in_a += 1;
+                        report.total_diffs += 1;
+                        status = report.kind.to_string();
+                        ensure_content_diff_category(&mut categories, &mut report, &mut category_set);
+                        if report.entry_diffs.len() < max_entries {
+                            report.entry_diffs.push(ArtifactEntryDiff {
+                                path: rel_sub.clone(),
+                                kind: EntryDiffKind::OnlyInA,
+                                detail: "only in A (empty directory)".to_string(),
+                                sha256_a: None,
+                                sha256_b: None,
+                                timestamp_a: None,
+                                timestamp_b: None,
+                                index_a: None,
+                                index_b: None,
+                                category: Some(DiffCategory::ContentDiff),
+                                categories: vec![DiffCategory::ContentDiff],
+                                text_diffs: Vec::new(),
+                                remediation: Some(
+                                    remediation_for_category(DiffCategory::ContentDiff).to_string(),
+                                ),
+                                writer_task: None,
+                            });
+                        }
+                        summary.push_str(&format!(
+                            "; empty directory '{rel_sub}' only in first workspace"
+                        ));
+                    }
+                }
+                for segs in &empty_dirs_b {
+                    if fs::symlink_metadata(path_for_segs(&path_a, segs)).is_err() {
+                        let rel_sub = join_rel_sub(segs);
+                        identical = false;
+                        report.bytes_identical = false;
+                        report.kind = ArtifactDiffKind::ContentDiff;
+                        report.only_in_b += 1;
+                        report.total_diffs += 1;
+                        status = report.kind.to_string();
+                        ensure_content_diff_category(&mut categories, &mut report, &mut category_set);
+                        if report.entry_diffs.len() < max_entries {
+                            report.entry_diffs.push(ArtifactEntryDiff {
+                                path: rel_sub.clone(),
+                                kind: EntryDiffKind::OnlyInB,
+                                detail: "only in B (empty directory)".to_string(),
+                                sha256_a: None,
+                                sha256_b: None,
+                                timestamp_a: None,
+                                timestamp_b: None,
+                                index_a: None,
+                                index_b: None,
+                                category: Some(DiffCategory::ContentDiff),
+                                categories: vec![DiffCategory::ContentDiff],
+                                text_diffs: Vec::new(),
+                                remediation: Some(
+                                    remediation_for_category(DiffCategory::ContentDiff).to_string(),
+                                ),
+                                writer_task: None,
+                            });
+                        }
+                        summary.push_str(&format!(
+                            "; empty directory '{rel_sub}' only in second workspace"
+                        ));
+                    }
+                }
 
                 let mut combined_sym_evidence = sym_ev_a;
                 for item in sym_ev_b {
@@ -7275,6 +7377,129 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
         assert_eq!(dst.join("root_abs_link").canonicalize().unwrap(), dst_canon);
         assert_eq!(dst.join("root_rel_link").canonicalize().unwrap(), dst_canon);
         assert_eq!(dst.join("sub/root_nested_link").canonicalize().unwrap(), dst_canon);
+        assert_eq!(dst.join("sub/root_nested_link").canonicalize().unwrap(), dst_canon);
         assert!(dst.join("root_abs_link/settings.gradle").is_file());
+    }
+
+    #[test]
+    fn ah_stat_01_detects_missing_nested_empty_directories_and_compares_empty_dirs() {
+        let valid_empty_zip: &[u8] =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+
+        // 1. Discovered output: clean build creates `build/generated/required-empty-dir/` alongside
+        //    identical `build/libs/app.jar`, while cached dirB omits the empty directory -> NotRelocatable.
+        let missing_discovered = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            let prov = serde_json::json!({
+                "tasks": [
+                    {
+                        "taskPath": ":jar",
+                        "outcome": if run == 1 { "FROM-CACHE" } else { "EXECUTED" },
+                        "outputs": ["build/libs/app.jar", "build/generated"]
+                    }
+                ]
+            });
+            write_out(
+                dir,
+                ".rewind/verify-cache-task-outputs.json",
+                serde_json::to_string(&prov)?.as_bytes(),
+            )?;
+            write_out(dir, "build/libs/app.jar", valid_empty_zip)?;
+            write_out(dir, "build/generated/manifest.txt", b"ok\n")?;
+            if run == 2 {
+                fs::create_dir_all(dir.join("build/generated/required-empty-dir"))?;
+            }
+            Ok(())
+        });
+        assert!(!missing_discovered.relocatable, "{missing_discovered:?}");
+        assert_eq!(
+            missing_discovered.verdict,
+            CacheRelocationVerdict::NotRelocatable
+        );
+        assert!(
+            missing_discovered
+                .diffs
+                .iter()
+                .any(|d| d.relative_path == "build/generated/required-empty-dir"
+                    && d.status == "missing_in_first"),
+            "expected missing_in_first diff for nested empty dir, got {:?}",
+            missing_discovered.diffs
+        );
+
+        // 2. Declared-output expansion under `build/reports/gen` (not scanned by `scan_build_outputs`):
+        //    clean build produces `build/reports/gen/required-empty-dir/`, cached dirB omits it -> NotRelocatable.
+        let missing_declared = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            let prov = serde_json::json!({
+                "tasks": [
+                    {
+                        "taskPath": ":jar",
+                        "outcome": if run == 1 { "FROM-CACHE" } else { "EXECUTED" },
+                        "outputs": ["build/reports/gen"]
+                    }
+                ]
+            });
+            write_out(
+                dir,
+                ".rewind/verify-cache-task-outputs.json",
+                serde_json::to_string(&prov)?.as_bytes(),
+            )?;
+            write_out(dir, "build/reports/gen/manifest.txt", b"ok\n")?;
+            if run == 2 {
+                fs::create_dir_all(dir.join("build/reports/gen/required-empty-dir"))?;
+            }
+            Ok(())
+        });
+        assert!(!missing_declared.relocatable, "{missing_declared:?}");
+        assert_eq!(
+            missing_declared.verdict,
+            CacheRelocationVerdict::NotRelocatable
+        );
+        assert!(
+            missing_declared
+                .diffs
+                .iter()
+                .any(|d| d.relative_path == "build/reports/gen/required-empty-dir"),
+            "expected diff for declared nested empty dir, got {:?}",
+            missing_declared.diffs
+        );
+
+        // 3. Explicit `--output-path build/generated` directory comparison also catches missing nested empty dir.
+        let missing_explicit = run_mock_verify_cache(
+            vec!["build/generated".to_string()],
+            true,
+            true,
+            |run, dir| {
+                write_out(dir, "build/generated/manifest.txt", b"ok\n")?;
+                if run == 2 {
+                    fs::create_dir_all(dir.join("build/generated/required-empty-dir"))?;
+                }
+                Ok(())
+            },
+        );
+        assert!(!missing_explicit.relocatable, "{missing_explicit:?}");
+        assert_ne!(missing_explicit.verdict, CacheRelocationVerdict::Relocatable);
+
+        // 4. Both dirB and dirB_clean produce the empty directory (and it is the ONLY FROM-CACHE output) -> Relocatable.
+        let matching_empty = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            let prov = serde_json::json!({
+                "tasks": [
+                    {
+                        "taskPath": ":jar",
+                        "outcome": if run == 1 { "FROM-CACHE" } else { "EXECUTED" },
+                        "outputs": ["build/generated"]
+                    }
+                ]
+            });
+            write_out(
+                dir,
+                ".rewind/verify-cache-task-outputs.json",
+                serde_json::to_string(&prov)?.as_bytes(),
+            )?;
+            fs::create_dir_all(dir.join("build/generated/required-empty-dir"))?;
+            Ok(())
+        });
+        assert!(matching_empty.relocatable, "{matching_empty:?}");
+        assert_eq!(matching_empty.verdict, CacheRelocationVerdict::Relocatable);
+        assert_eq!(matching_empty.compared_outputs, 1);
+        assert_eq!(matching_empty.identical_outputs, 1);
     }
 }

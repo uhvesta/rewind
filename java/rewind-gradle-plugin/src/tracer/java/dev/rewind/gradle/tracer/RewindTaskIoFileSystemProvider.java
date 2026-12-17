@@ -649,7 +649,17 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
 
     @Override
     public boolean isSameFile(Path path, Path path2) throws IOException {
-        return delegate.isSameFile(unwrap(path), unwrap(path2));
+        Path u1 = unwrap(path);
+        Path u2 = unwrap(path2);
+        try {
+            return delegate.isSameFile(u1, u2);
+        } finally {
+            if (u1 != null && u2 != null && !u1.equals(u2)
+                && Objects.equals(u1.getFileSystem(), u2.getFileSystem())) {
+                recordReadPath(path, true);
+                recordReadPath(path2, true);
+            }
+        }
     }
 
     @Override
@@ -666,9 +676,12 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
 
     @Override
     public void checkAccess(Path path, AccessMode... modes) throws IOException {
-        delegate.checkAccess(unwrap(path), modes);
-        if (!isWriteOnlyAccess(modes)) {
-            recordReadPath(path);
+        try {
+            delegate.checkAccess(unwrap(path), modes);
+        } finally {
+            if (!isWriteOnlyAccess(modes)) {
+                recordReadPath(path);
+            }
         }
     }
 
@@ -721,13 +734,13 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
                 @Override
                 public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
                     try {
-                        Object result = method.invoke(view, args);
+                        return method.invoke(view, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    } finally {
                         if (method.getDeclaringClass() != Object.class && isAttributeViewReadMethod(method.getName())) {
                             recordReadPath(path, followLinks);
                         }
-                        return result;
-                    } catch (InvocationTargetException e) {
-                        throw e.getCause();
                     }
                 }
             };
@@ -754,9 +767,11 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         Class<A> type,
         LinkOption... options
     ) throws IOException {
-        A attrs = delegate.readAttributes(unwrap(path), type, options);
-        recordReadPath(path, !hasNoFollowLinks(options));
-        return attrs;
+        try {
+            return delegate.readAttributes(unwrap(path), type, options);
+        } finally {
+            recordReadPath(path, !hasNoFollowLinks(options));
+        }
     }
 
     @Override
@@ -765,9 +780,11 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         String attributes,
         LinkOption... options
     ) throws IOException {
-        Map<String, Object> attrs = delegate.readAttributes(unwrap(path), attributes, options);
-        recordReadPath(path, !hasNoFollowLinks(options));
-        return attrs;
+        try {
+            return delegate.readAttributes(unwrap(path), attributes, options);
+        } finally {
+            recordReadPath(path, !hasNoFollowLinks(options));
+        }
     }
 
     @Override

@@ -388,11 +388,18 @@ public final class RewindHooks {
             throw new NullPointerException();
         }
         RewindTimer.TimerEntry entry;
+        boolean newlyRecordedPreCancel = false;
         synchronized (TIMER_TASK_LOCK) {
             expungeStaleTimerTasksLocked();
-            entry = TIMER_TASKS.get(new WeakIdentityKey(task, null));
+            WeakIdentityKey lookup = new WeakIdentityKey(task, null);
+            entry = TIMER_TASKS.get(lookup);
+            if (entry == null) {
+                entry = RewindTimer.cancelledMarkerEntry();
+                TIMER_TASKS.put(new WeakIdentityKey(task, TIMER_TASK_QUEUE), entry);
+                newlyRecordedPreCancel = true;
+            }
         }
-        if (entry != null) {
+        if (!newlyRecordedPreCancel) {
             boolean wasScheduled = entry.cancelFromTask();
             task.cancel();
             return wasScheduled;
@@ -3617,6 +3624,579 @@ public final class RewindHooks {
         if (sched == null) return tlr.nextBoolean();
         recordEntropyManifest(1L);
         return (sched.nextUserLong() & 1L) != 0L;
+    }
+
+    public static void tlrNextBytes(ThreadLocalRandom tlr, byte[] bytes) {
+        if (tlr == null || bytes == null) {
+            throw new NullPointerException();
+        }
+        if (!RewindScheduler.isActive()) {
+            tlr.nextBytes(bytes);
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            tlr.nextBytes(bytes);
+            return;
+        }
+        recordEntropyManifest(bytes.length > 0 ? bytes.length : 1L);
+        sched.nextUserBytes(bytes);
+    }
+
+    public static IntStream tlrInts(ThreadLocalRandom tlr) {
+        if (tlr == null) throw new NullPointerException();
+        if (!RewindScheduler.isActive() || RewindScheduler.current() == null) {
+            return tlr.ints();
+        }
+        return StreamSupport.intStream(
+                new RandomIntSpliterator(tlr, 0L, Long.MAX_VALUE, false, false, 0, 0), false);
+    }
+
+    public static IntStream tlrInts(ThreadLocalRandom tlr, long streamSize) {
+        if (tlr == null) throw new NullPointerException();
+        if (streamSize < 0L) {
+            throw new IllegalArgumentException("size must be non-negative");
+        }
+        if (!RewindScheduler.isActive() || RewindScheduler.current() == null) {
+            return tlr.ints(streamSize);
+        }
+        return StreamSupport.intStream(
+                new RandomIntSpliterator(tlr, 0L, streamSize, true, false, 0, 0), false);
+    }
+
+    public static IntStream tlrInts(ThreadLocalRandom tlr, int randomNumberOrigin, int randomNumberBound) {
+        if (tlr == null) throw new NullPointerException();
+        if (randomNumberOrigin >= randomNumberBound) {
+            throw new IllegalArgumentException("bound must be greater than origin");
+        }
+        if (!RewindScheduler.isActive() || RewindScheduler.current() == null) {
+            return tlr.ints(randomNumberOrigin, randomNumberBound);
+        }
+        return StreamSupport.intStream(
+                new RandomIntSpliterator(tlr, 0L, Long.MAX_VALUE, false, true,
+                        randomNumberOrigin, randomNumberBound),
+                false);
+    }
+
+    public static IntStream tlrInts(
+            ThreadLocalRandom tlr, long streamSize, int randomNumberOrigin, int randomNumberBound) {
+        if (tlr == null) throw new NullPointerException();
+        if (streamSize < 0L) {
+            throw new IllegalArgumentException("size must be non-negative");
+        }
+        if (randomNumberOrigin >= randomNumberBound) {
+            throw new IllegalArgumentException("bound must be greater than origin");
+        }
+        if (!RewindScheduler.isActive() || RewindScheduler.current() == null) {
+            return tlr.ints(streamSize, randomNumberOrigin, randomNumberBound);
+        }
+        return StreamSupport.intStream(
+                new RandomIntSpliterator(tlr, 0L, streamSize, true, true,
+                        randomNumberOrigin, randomNumberBound),
+                false);
+    }
+
+    public static LongStream tlrLongs(ThreadLocalRandom tlr) {
+        if (tlr == null) throw new NullPointerException();
+        if (!RewindScheduler.isActive() || RewindScheduler.current() == null) {
+            return tlr.longs();
+        }
+        return StreamSupport.longStream(
+                new RandomLongSpliterator(tlr, 0L, Long.MAX_VALUE, false, false, 0L, 0L), false);
+    }
+
+    public static LongStream tlrLongs(ThreadLocalRandom tlr, long streamSize) {
+        if (tlr == null) throw new NullPointerException();
+        if (streamSize < 0L) {
+            throw new IllegalArgumentException("size must be non-negative");
+        }
+        if (!RewindScheduler.isActive() || RewindScheduler.current() == null) {
+            return tlr.longs(streamSize);
+        }
+        return StreamSupport.longStream(
+                new RandomLongSpliterator(tlr, 0L, streamSize, true, false, 0L, 0L), false);
+    }
+
+    public static LongStream tlrLongs(ThreadLocalRandom tlr, long randomNumberOrigin, long randomNumberBound) {
+        if (tlr == null) throw new NullPointerException();
+        if (randomNumberOrigin >= randomNumberBound) {
+            throw new IllegalArgumentException("bound must be greater than origin");
+        }
+        if (!RewindScheduler.isActive() || RewindScheduler.current() == null) {
+            return tlr.longs(randomNumberOrigin, randomNumberBound);
+        }
+        return StreamSupport.longStream(
+                new RandomLongSpliterator(tlr, 0L, Long.MAX_VALUE, false, true,
+                        randomNumberOrigin, randomNumberBound),
+                false);
+    }
+
+    public static LongStream tlrLongs(
+            ThreadLocalRandom tlr, long streamSize, long randomNumberOrigin, long randomNumberBound) {
+        if (tlr == null) throw new NullPointerException();
+        if (streamSize < 0L) {
+            throw new IllegalArgumentException("size must be non-negative");
+        }
+        if (randomNumberOrigin >= randomNumberBound) {
+            throw new IllegalArgumentException("bound must be greater than origin");
+        }
+        if (!RewindScheduler.isActive() || RewindScheduler.current() == null) {
+            return tlr.longs(streamSize, randomNumberOrigin, randomNumberBound);
+        }
+        return StreamSupport.longStream(
+                new RandomLongSpliterator(tlr, 0L, streamSize, true, true,
+                        randomNumberOrigin, randomNumberBound),
+                false);
+    }
+
+    public static DoubleStream tlrDoubles(ThreadLocalRandom tlr) {
+        if (tlr == null) throw new NullPointerException();
+        if (!RewindScheduler.isActive() || RewindScheduler.current() == null) {
+            return tlr.doubles();
+        }
+        return StreamSupport.doubleStream(
+                new RandomDoubleSpliterator(tlr, 0L, Long.MAX_VALUE, false, false, 0.0, 0.0), false);
+    }
+
+    public static DoubleStream tlrDoubles(ThreadLocalRandom tlr, long streamSize) {
+        if (tlr == null) throw new NullPointerException();
+        if (streamSize < 0L) {
+            throw new IllegalArgumentException("size must be non-negative");
+        }
+        if (!RewindScheduler.isActive() || RewindScheduler.current() == null) {
+            return tlr.doubles(streamSize);
+        }
+        return StreamSupport.doubleStream(
+                new RandomDoubleSpliterator(tlr, 0L, streamSize, true, false, 0.0, 0.0), false);
+    }
+
+    public static DoubleStream tlrDoubles(
+            ThreadLocalRandom tlr, double randomNumberOrigin, double randomNumberBound) {
+        if (tlr == null) throw new NullPointerException();
+        if (!Double.isFinite(randomNumberOrigin) || !Double.isFinite(randomNumberBound)
+                || !(randomNumberOrigin < randomNumberBound)) {
+            throw new IllegalArgumentException("bound must be greater than origin");
+        }
+        if (!RewindScheduler.isActive() || RewindScheduler.current() == null) {
+            return tlr.doubles(randomNumberOrigin, randomNumberBound);
+        }
+        return StreamSupport.doubleStream(
+                new RandomDoubleSpliterator(tlr, 0L, Long.MAX_VALUE, false, true,
+                        randomNumberOrigin, randomNumberBound),
+                false);
+    }
+
+    public static DoubleStream tlrDoubles(
+            ThreadLocalRandom tlr, long streamSize, double randomNumberOrigin, double randomNumberBound) {
+        if (tlr == null) throw new NullPointerException();
+        if (streamSize < 0L) {
+            throw new IllegalArgumentException("size must be non-negative");
+        }
+        if (!Double.isFinite(randomNumberOrigin) || !Double.isFinite(randomNumberBound)
+                || !(randomNumberOrigin < randomNumberBound)) {
+            throw new IllegalArgumentException("bound must be greater than origin");
+        }
+        if (!RewindScheduler.isActive() || RewindScheduler.current() == null) {
+            return tlr.doubles(streamSize, randomNumberOrigin, randomNumberBound);
+        }
+        return StreamSupport.doubleStream(
+                new RandomDoubleSpliterator(tlr, 0L, streamSize, true, true,
+                        randomNumberOrigin, randomNumberBound),
+                false);
+    }
+
+    private static final class RandomIntSpliterator implements Spliterator.OfInt {
+        private final ThreadLocalRandom tlr;
+        private long index;
+        private final long fence;
+        private final boolean sized;
+        private final boolean bounded;
+        private final int origin;
+        private final int bound;
+
+        RandomIntSpliterator(
+                ThreadLocalRandom tlr, long index, long fence,
+                boolean sized, boolean bounded, int origin, int bound) {
+            this.tlr = tlr;
+            this.index = index;
+            this.fence = fence;
+            this.sized = sized;
+            this.bounded = bounded;
+            this.origin = origin;
+            this.bound = bound;
+        }
+
+        @Override
+        public Spliterator.OfInt trySplit() {
+            long i = index;
+            long s = (i + fence) >>> 1;
+            return (s <= i) ? null : new RandomIntSpliterator(tlr, i, index = s, sized, bounded, origin, bound);
+        }
+
+        @Override
+        public long estimateSize() {
+            return fence - index;
+        }
+
+        @Override
+        public int characteristics() {
+            int c = Spliterator.NONNULL | Spliterator.IMMUTABLE;
+            return sized ? (c | Spliterator.SIZED | Spliterator.SUBSIZED) : c;
+        }
+
+        @Override
+        public boolean tryAdvance(IntConsumer action) {
+            if (action == null) throw new NullPointerException();
+            long i = index;
+            if (i < fence) {
+                index = i + 1;
+                action.accept(bounded ? tlrNextInt(tlr, origin, bound) : tlrNextInt(tlr));
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public void forEachRemaining(IntConsumer action) {
+            if (action == null) throw new NullPointerException();
+            while (index < fence) {
+                index++;
+                action.accept(bounded ? tlrNextInt(tlr, origin, bound) : tlrNextInt(tlr));
+            }
+        }
+    }
+
+    private static final class RandomLongSpliterator implements Spliterator.OfLong {
+        private final ThreadLocalRandom tlr;
+        private long index;
+        private final long fence;
+        private final boolean sized;
+        private final boolean bounded;
+        private final long origin;
+        private final long bound;
+
+        RandomLongSpliterator(
+                ThreadLocalRandom tlr, long index, long fence,
+                boolean sized, boolean bounded, long origin, long bound) {
+            this.tlr = tlr;
+            this.index = index;
+            this.fence = fence;
+            this.sized = sized;
+            this.bounded = bounded;
+            this.origin = origin;
+            this.bound = bound;
+        }
+
+        @Override
+        public Spliterator.OfLong trySplit() {
+            long i = index;
+            long s = (i + fence) >>> 1;
+            return (s <= i) ? null : new RandomLongSpliterator(tlr, i, index = s, sized, bounded, origin, bound);
+        }
+
+        @Override
+        public long estimateSize() {
+            return fence - index;
+        }
+
+        @Override
+        public int characteristics() {
+            int c = Spliterator.NONNULL | Spliterator.IMMUTABLE;
+            return sized ? (c | Spliterator.SIZED | Spliterator.SUBSIZED) : c;
+        }
+
+        @Override
+        public boolean tryAdvance(LongConsumer action) {
+            if (action == null) throw new NullPointerException();
+            long i = index;
+            if (i < fence) {
+                index = i + 1;
+                action.accept(bounded ? tlrNextLong(tlr, origin, bound) : tlrNextLong(tlr));
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public void forEachRemaining(LongConsumer action) {
+            if (action == null) throw new NullPointerException();
+            while (index < fence) {
+                index++;
+                action.accept(bounded ? tlrNextLong(tlr, origin, bound) : tlrNextLong(tlr));
+            }
+        }
+    }
+
+    private static final class RandomDoubleSpliterator implements Spliterator.OfDouble {
+        private final ThreadLocalRandom tlr;
+        private long index;
+        private final long fence;
+        private final boolean sized;
+        private final boolean bounded;
+        private final double origin;
+        private final double bound;
+
+        RandomDoubleSpliterator(
+                ThreadLocalRandom tlr, long index, long fence,
+                boolean sized, boolean bounded, double origin, double bound) {
+            this.tlr = tlr;
+            this.index = index;
+            this.fence = fence;
+            this.sized = sized;
+            this.bounded = bounded;
+            this.origin = origin;
+            this.bound = bound;
+        }
+
+        @Override
+        public Spliterator.OfDouble trySplit() {
+            long i = index;
+            long s = (i + fence) >>> 1;
+            return (s <= i) ? null : new RandomDoubleSpliterator(tlr, i, index = s, sized, bounded, origin, bound);
+        }
+
+        @Override
+        public long estimateSize() {
+            return fence - index;
+        }
+
+        @Override
+        public int characteristics() {
+            int c = Spliterator.NONNULL | Spliterator.IMMUTABLE;
+            return sized ? (c | Spliterator.SIZED | Spliterator.SUBSIZED) : c;
+        }
+
+        @Override
+        public boolean tryAdvance(DoubleConsumer action) {
+            if (action == null) throw new NullPointerException();
+            long i = index;
+            if (i < fence) {
+                index = i + 1;
+                action.accept(bounded ? tlrNextDouble(tlr, origin, bound) : tlrNextDouble(tlr));
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public void forEachRemaining(DoubleConsumer action) {
+            if (action == null) throw new NullPointerException();
+            while (index < fence) {
+                index++;
+                action.accept(bounded ? tlrNextDouble(tlr, origin, bound) : tlrNextDouble(tlr));
+            }
+        }
+    }
+
+    private static final Method RANDOM_NEXT_INT_RANGE_METHOD =
+            resolveMethod(Random.class, "nextInt", int.class, int.class);
+    private static final Method RANDOM_NEXT_LONG_BOUND_METHOD =
+            resolveMethod(Random.class, "nextLong", long.class);
+    private static final Method RANDOM_NEXT_LONG_RANGE_METHOD =
+            resolveMethod(Random.class, "nextLong", long.class, long.class);
+    private static final Method RANDOM_NEXT_DOUBLE_BOUND_METHOD =
+            resolveMethod(Random.class, "nextDouble", double.class);
+    private static final Method RANDOM_NEXT_DOUBLE_RANGE_METHOD =
+            resolveMethod(Random.class, "nextDouble", double.class, double.class);
+
+    @SuppressWarnings("unchecked")
+    private static <T> T invokeRandomRangeFallback(Method m, Random r, Object... args) {
+        if (r == null) {
+            throw new NullPointerException();
+        }
+        if (m == null) {
+            throw new NoSuchMethodError("Random method not available on this JDK");
+        }
+        try {
+            return (T) m.invoke(r, args);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+            if (cause instanceof Error) throw (Error) cause;
+            throw new RuntimeException(cause);
+        } catch (IllegalAccessException e) {
+            throw new IllegalAccessError(e.getMessage());
+        }
+    }
+
+    public static int randomNextInt(Random r) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrNextInt((ThreadLocalRandom) r);
+        }
+        return r.nextInt();
+    }
+
+    public static int randomNextInt(Random r, int bound) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrNextInt((ThreadLocalRandom) r, bound);
+        }
+        return r.nextInt(bound);
+    }
+
+    public static int randomNextInt(Random r, int origin, int bound) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrNextInt((ThreadLocalRandom) r, origin, bound);
+        }
+        return invokeRandomRangeFallback(RANDOM_NEXT_INT_RANGE_METHOD, r, origin, bound);
+    }
+
+    public static long randomNextLong(Random r) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrNextLong((ThreadLocalRandom) r);
+        }
+        return r.nextLong();
+    }
+
+    public static long randomNextLong(Random r, long bound) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrNextLong((ThreadLocalRandom) r, bound);
+        }
+        return invokeRandomRangeFallback(RANDOM_NEXT_LONG_BOUND_METHOD, r, bound);
+    }
+
+    public static long randomNextLong(Random r, long origin, long bound) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrNextLong((ThreadLocalRandom) r, origin, bound);
+        }
+        return invokeRandomRangeFallback(RANDOM_NEXT_LONG_RANGE_METHOD, r, origin, bound);
+    }
+
+    public static double randomNextDouble(Random r) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrNextDouble((ThreadLocalRandom) r);
+        }
+        return r.nextDouble();
+    }
+
+    public static double randomNextDouble(Random r, double bound) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrNextDouble((ThreadLocalRandom) r, bound);
+        }
+        return invokeRandomRangeFallback(RANDOM_NEXT_DOUBLE_BOUND_METHOD, r, bound);
+    }
+
+    public static double randomNextDouble(Random r, double origin, double bound) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrNextDouble((ThreadLocalRandom) r, origin, bound);
+        }
+        return invokeRandomRangeFallback(RANDOM_NEXT_DOUBLE_RANGE_METHOD, r, origin, bound);
+    }
+
+    public static float randomNextFloat(Random r) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrNextFloat((ThreadLocalRandom) r);
+        }
+        return r.nextFloat();
+    }
+
+    public static double randomNextGaussian(Random r) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrNextGaussian((ThreadLocalRandom) r);
+        }
+        return r.nextGaussian();
+    }
+
+    public static boolean randomNextBoolean(Random r) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrNextBoolean((ThreadLocalRandom) r);
+        }
+        return r.nextBoolean();
+    }
+
+    public static void randomNextBytes(Random r, byte[] bytes) {
+        if (r instanceof ThreadLocalRandom) {
+            tlrNextBytes((ThreadLocalRandom) r, bytes);
+            return;
+        }
+        r.nextBytes(bytes);
+    }
+
+    public static IntStream randomInts(Random r) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrInts((ThreadLocalRandom) r);
+        }
+        return r.ints();
+    }
+
+    public static IntStream randomInts(Random r, long streamSize) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrInts((ThreadLocalRandom) r, streamSize);
+        }
+        return r.ints(streamSize);
+    }
+
+    public static IntStream randomInts(Random r, int randomNumberOrigin, int randomNumberBound) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrInts((ThreadLocalRandom) r, randomNumberOrigin, randomNumberBound);
+        }
+        return r.ints(randomNumberOrigin, randomNumberBound);
+    }
+
+    public static IntStream randomInts(
+            Random r, long streamSize, int randomNumberOrigin, int randomNumberBound) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrInts((ThreadLocalRandom) r, streamSize, randomNumberOrigin, randomNumberBound);
+        }
+        return r.ints(streamSize, randomNumberOrigin, randomNumberBound);
+    }
+
+    public static LongStream randomLongs(Random r) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrLongs((ThreadLocalRandom) r);
+        }
+        return r.longs();
+    }
+
+    public static LongStream randomLongs(Random r, long streamSize) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrLongs((ThreadLocalRandom) r, streamSize);
+        }
+        return r.longs(streamSize);
+    }
+
+    public static LongStream randomLongs(Random r, long randomNumberOrigin, long randomNumberBound) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrLongs((ThreadLocalRandom) r, randomNumberOrigin, randomNumberBound);
+        }
+        return r.longs(randomNumberOrigin, randomNumberBound);
+    }
+
+    public static LongStream randomLongs(
+            Random r, long streamSize, long randomNumberOrigin, long randomNumberBound) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrLongs((ThreadLocalRandom) r, streamSize, randomNumberOrigin, randomNumberBound);
+        }
+        return r.longs(streamSize, randomNumberOrigin, randomNumberBound);
+    }
+
+    public static DoubleStream randomDoubles(Random r) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrDoubles((ThreadLocalRandom) r);
+        }
+        return r.doubles();
+    }
+
+    public static DoubleStream randomDoubles(Random r, long streamSize) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrDoubles((ThreadLocalRandom) r, streamSize);
+        }
+        return r.doubles(streamSize);
+    }
+
+    public static DoubleStream randomDoubles(
+            Random r, double randomNumberOrigin, double randomNumberBound) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrDoubles((ThreadLocalRandom) r, randomNumberOrigin, randomNumberBound);
+        }
+        return r.doubles(randomNumberOrigin, randomNumberBound);
+    }
+
+    public static DoubleStream randomDoubles(
+            Random r, long streamSize, double randomNumberOrigin, double randomNumberBound) {
+        if (r instanceof ThreadLocalRandom) {
+            return tlrDoubles((ThreadLocalRandom) r, streamSize, randomNumberOrigin, randomNumberBound);
+        }
+        return r.doubles(streamSize, randomNumberOrigin, randomNumberBound);
     }
 
     public static double mathRandom() {

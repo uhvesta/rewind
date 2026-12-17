@@ -7,7 +7,7 @@ use crate::bisect_tasks::{
     execute_gradle_task_order_with_cc_mode, execute_gradle_task_order_with_snapshot_control,
     execute_gradle_with_task_control_options_with_cc, find_single_adjacent_swap,
     has_substantive_build_failure_identity, validate_real_gradle_project_dir, BisectTasksConfig,
-    BuildDiscoveryOutcomeKind, PreservedFileGuard, TaskOrderEval,
+    BuildDiscoveryOutcomeKind, GradleSignalTerminated, PreservedFileGuard, TaskOrderEval,
 };
 use crate::build_snapshot::{
     evaluate_task_order_with_snapshot_cache, AcceleratedEvalRequest, BuildPrefixSnapshotCache,
@@ -5495,6 +5495,31 @@ where
     )?;
     let report = bisect_outcome.report;
     let discovery_outcome = bisect_outcome.discovery_outcome;
+    if bisect_outcome.signal_terminated {
+        let proof = build_inconclusive_proof(
+            "interrupted_by_signal",
+            report.diagnosis,
+            None,
+            (!cfg.tasks.is_empty()).then(|| cfg.tasks.join(" ")),
+            cfg.task_order_seed,
+            report.runs_executed,
+        );
+        persist_if_requested(&proof, cfg.out_path.as_deref())?;
+        return Ok(proof);
+    }
+
+    let make_signal_proof = |sig_err: &GradleSignalTerminated, probes: usize| -> Result<CausalProof> {
+        let proof = build_inconclusive_proof(
+            "interrupted_by_signal",
+            sig_err.summary(),
+            None,
+            (!cfg.tasks.is_empty()).then(|| cfg.tasks.join(" ")),
+            cfg.task_order_seed,
+            probes,
+        );
+        persist_if_requested(&proof, cfg.out_path.as_deref())?;
+        Ok(proof)
+    };
 
     match report.status.as_str() {
         "both_orders_failed" | "passing_order_failed" | "baseline_failed" => {
@@ -5510,17 +5535,60 @@ where
                 persist_if_requested(&proof, cfg.out_path.as_deref())?;
                 return Ok(proof);
             }
-            let mut recheck_a = verify(&report.passing_order)?;
+            let mut probes = report.runs_executed;
+            let mut recheck_a = match verify(&report.passing_order) {
+                Ok(ev) => {
+                    probes += 1;
+                    ev
+                }
+                Err(err) => {
+                    if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                        return make_signal_proof(sig_err, probes);
+                    }
+                    return Err(err);
+                }
+            };
             let cc_a = get_cc();
-            let mut recheck_b = verify(&report.failing_order)?;
+            let mut recheck_b = match verify(&report.failing_order) {
+                Ok(ev) => {
+                    probes += 1;
+                    ev
+                }
+                Err(err) => {
+                    if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                        return make_signal_proof(sig_err, probes);
+                    }
+                    return Err(err);
+                }
+            };
             let cc_b = get_cc();
-            let mut probes = report.runs_executed + 2;
             // If either witness triggered CC fallback, re-evaluate both under the fallback mode
             // so the proof never mixes CC-on and CC-off across the two distinct orders.
             if cc_a != cc_b {
-                recheck_a = verify(&report.passing_order)?;
-                recheck_b = verify(&report.failing_order)?;
-                probes += 2;
+                recheck_a = match verify(&report.passing_order) {
+                    Ok(ev) => {
+                        probes += 1;
+                        ev
+                    }
+                    Err(err) => {
+                        if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                            return make_signal_proof(sig_err, probes);
+                        }
+                        return Err(err);
+                    }
+                };
+                recheck_b = match verify(&report.failing_order) {
+                    Ok(ev) => {
+                        probes += 1;
+                        ev
+                    }
+                    Err(err) => {
+                        if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                            return make_signal_proof(sig_err, probes);
+                        }
+                        return Err(err);
+                    }
+                };
             }
             let orig_fail_eval = report.failure_excerpt.as_deref().map(|ex| TaskOrderEval {
                 passed: false,
@@ -5641,23 +5709,61 @@ where
                 })?;
 
             // Re-verify pass and fail twins twice for deterministic reproducibility.
-            let mut p1 = verify(&order_pass)?;
+            let mut probes = report.runs_executed;
+            let mut verify_witness = |order: &[String]| -> Result<std::result::Result<TaskOrderEval, CausalProof>> {
+                match verify(order) {
+                    Ok(ev) => {
+                        probes += 1;
+                        Ok(Ok(ev))
+                    }
+                    Err(err) => {
+                        if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                            Ok(Err(make_signal_proof(sig_err, probes)?))
+                        } else {
+                            Err(err)
+                        }
+                    }
+                }
+            };
+            let mut p1 = match verify_witness(&order_pass)? {
+                Ok(ev) => ev,
+                Err(proof) => return Ok(proof),
+            };
             let cc_p1 = get_cc();
-            let mut p2 = verify(&order_pass)?;
+            let mut p2 = match verify_witness(&order_pass)? {
+                Ok(ev) => ev,
+                Err(proof) => return Ok(proof),
+            };
             let cc_p2 = get_cc();
-            let mut f1 = verify(&order_fail)?;
+            let mut f1 = match verify_witness(&order_fail)? {
+                Ok(ev) => ev,
+                Err(proof) => return Ok(proof),
+            };
             let cc_f1 = get_cc();
-            let mut f2 = verify(&order_fail)?;
+            let mut f2 = match verify_witness(&order_fail)? {
+                Ok(ev) => ev,
+                Err(proof) => return Ok(proof),
+            };
             let cc_f2 = get_cc();
-            let mut probes = report.runs_executed + 4;
             // If either twin triggered CC fallback during confirmation, re-evaluate all four
             // confirmation runs under the fallback mode so both twins share one CC mode.
             if cc_p1 != cc_f2 || cc_p2 != cc_f2 || cc_f1 != cc_f2 {
-                p1 = verify(&order_pass)?;
-                p2 = verify(&order_pass)?;
-                f1 = verify(&order_fail)?;
-                f2 = verify(&order_fail)?;
-                probes += 4;
+                p1 = match verify_witness(&order_pass)? {
+                    Ok(ev) => ev,
+                    Err(proof) => return Ok(proof),
+                };
+                p2 = match verify_witness(&order_pass)? {
+                    Ok(ev) => ev,
+                    Err(proof) => return Ok(proof),
+                };
+                f1 = match verify_witness(&order_fail)? {
+                    Ok(ev) => ev,
+                    Err(proof) => return Ok(proof),
+                };
+                f2 = match verify_witness(&order_fail)? {
+                    Ok(ev) => ev,
+                    Err(proof) => return Ok(proof),
+                };
             }
 
             let pass_missing: Vec<String> = missing_expected_outputs(&p1, &cfg.output_files)
@@ -6227,44 +6333,71 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
             .filter(|p| !p.is_empty())
             .cloned()
             .unwrap_or_else(|| cfg.tasks.clone());
+        let mut targeted_probes = 0usize;
         for (writer, reader) in resolve_targeted_pairs(&raw_pairs, &known_tasks) {
             let order_wr = vec![writer.clone(), reader.clone()];
             let order_rw = vec![reader, writer];
-            let eval_wr = if cfg.snapshot.mode == crate::snapshot::SnapshotMode::None {
-                execute_gradle_task_order_with_cc_mode(
-                    &project_dir,
-                    &gradlew,
-                    &bisect_cfg,
-                    &order_wr,
-                    infer_cc_from_gradle_args(&eval_cfg.gradle_args),
-                )?
-                .0
-            } else {
-                execute_gradle_task_order_with_snapshot_control(
-                    &project_dir,
-                    &gradlew,
-                    &bisect_cfg,
-                    &order_wr,
-                    true,
-                )?
+            let eval_order = |ord: &[String]| {
+                if cfg.snapshot.mode == crate::snapshot::SnapshotMode::None {
+                    execute_gradle_task_order_with_cc_mode(
+                        &project_dir,
+                        &gradlew,
+                        &bisect_cfg,
+                        ord,
+                        infer_cc_from_gradle_args(&eval_cfg.gradle_args),
+                    )
+                    .map(|(ev, _)| ev)
+                } else {
+                    execute_gradle_task_order_with_snapshot_control(
+                        &project_dir,
+                        &gradlew,
+                        &bisect_cfg,
+                        ord,
+                        true,
+                    )
+                }
             };
-            let eval_rw = if cfg.snapshot.mode == crate::snapshot::SnapshotMode::None {
-                execute_gradle_task_order_with_cc_mode(
-                    &project_dir,
-                    &gradlew,
-                    &bisect_cfg,
-                    &order_rw,
-                    infer_cc_from_gradle_args(&eval_cfg.gradle_args),
-                )?
-                .0
-            } else {
-                execute_gradle_task_order_with_snapshot_control(
-                    &project_dir,
-                    &gradlew,
-                    &bisect_cfg,
-                    &order_rw,
-                    true,
-                )?
+            let eval_wr = match eval_order(&order_wr) {
+                Ok(ev) => {
+                    targeted_probes += 1;
+                    ev
+                }
+                Err(err) => {
+                    if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                        let proof = build_inconclusive_proof(
+                            "interrupted_by_signal",
+                            sig_err.summary(),
+                            None,
+                            (!cfg.tasks.is_empty()).then(|| cfg.tasks.join(" ")),
+                            cfg.task_order_seed,
+                            targeted_probes,
+                        );
+                        persist_if_requested(&proof, effective_out.as_deref())?;
+                        return Ok(proof);
+                    }
+                    return Err(err);
+                }
+            };
+            let eval_rw = match eval_order(&order_rw) {
+                Ok(ev) => {
+                    targeted_probes += 1;
+                    ev
+                }
+                Err(err) => {
+                    if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                        let proof = build_inconclusive_proof(
+                            "interrupted_by_signal",
+                            sig_err.summary(),
+                            None,
+                            (!cfg.tasks.is_empty()).then(|| cfg.tasks.join(" ")),
+                            cfg.task_order_seed,
+                            targeted_probes,
+                        );
+                        persist_if_requested(&proof, effective_out.as_deref())?;
+                        return Ok(proof);
+                    }
+                    return Err(err);
+                }
             };
             let matched = if eval_wr.passed && build_eval_diverges(&eval_rw, &eval_wr) {
                 Some((order_wr, order_rw))
@@ -6283,7 +6416,7 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
                     &direct_pass,
                     &direct_fail,
                 )?;
-                proof.probes_executed += 2;
+                proof.probes_executed += targeted_probes;
                 if proof.verdict == ProofVerdict::ProvenBuildCausal {
                     persist_if_requested(&proof, effective_out.as_deref())?;
                     return Ok(proof);
@@ -6383,6 +6516,41 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
     Ok(proof)
 }
 
+fn merge_phase_outcome_breakdown(
+    acc: &mut OutcomeBreakdown,
+    phase_bd: &OutcomeBreakdown,
+    orig_class: OutcomeClass,
+) {
+    let mut phase = phase_bd.clone();
+    // Each proof phase seeds its own `outcome_breakdown` with the original failing run once.
+    match orig_class {
+        OutcomeClass::TargetPass => phase.target_pass = phase.target_pass.saturating_sub(1),
+        OutcomeClass::TargetFailure => {
+            phase.target_failure = phase.target_failure.saturating_sub(1);
+        }
+        OutcomeClass::InstrumentationAbort => {
+            phase.instrumentation_abort = phase.instrumentation_abort.saturating_sub(1);
+        }
+        OutcomeClass::EnvironmentFailure => {
+            phase.environment_failure = phase.environment_failure.saturating_sub(1);
+        }
+        OutcomeClass::HarnessError => phase.harness_error = phase.harness_error.saturating_sub(1),
+        OutcomeClass::TargetNotReached => {
+            phase.target_not_reached = phase.target_not_reached.saturating_sub(1);
+        }
+        OutcomeClass::StepBudgetExhausted => {
+            phase.step_budget_exhausted = phase.step_budget_exhausted.saturating_sub(1);
+        }
+    }
+    acc.target_pass += phase.target_pass;
+    acc.target_failure += phase.target_failure;
+    acc.instrumentation_abort += phase.instrumentation_abort;
+    acc.environment_failure += phase.environment_failure;
+    acc.harness_error += phase.harness_error;
+    acc.target_not_reached += phase.target_not_reached;
+    acc.step_budget_exhausted += phase.step_budget_exhausted;
+}
+
 /// Automatically select the causal proof pipeline matching `fail_run_id`'s configuration
 /// (perturbation -> environment/input -> schedule causation).
 pub fn prove_auto(
@@ -6408,20 +6576,27 @@ pub fn prove_auto(
         return Ok(proof);
     }
 
+    let orig_class = classify_outcome(&fail_rec);
+    let mut accumulated_breakdown = OutcomeBreakdown::default();
+    accumulated_breakdown.add_outcome(orig_class);
+
     let mut remaining = config.clone();
-    let mut spent = 0;
+    let mut spent = 0usize;
     if remaining.max_probes > 0
         && (is_deterministic_perturbation_failure(&fail_rec)
             || !enumerate_active_perturbations(&fail_rec).is_empty())
     {
-        let proof = prove_perturbation_causation(store, adapter, fail_run_id, &remaining)?;
+        let mut proof = prove_perturbation_causation(store, adapter, fail_run_id, &remaining)?;
+        merge_phase_outcome_breakdown(&mut accumulated_breakdown, &proof.outcome_breakdown, orig_class);
         if proof.verdict == ProofVerdict::ProvenPerturbationCausal
             || proof.probes_executed >= remaining.max_probes
         {
+            proof.outcome_breakdown = accumulated_breakdown;
+            proof.write_proof_file(&proof_path)?;
             return Ok(proof);
         }
         spent += proof.probes_executed;
-        remaining.max_probes -= proof.probes_executed;
+        remaining.max_probes = remaining.max_probes.saturating_sub(proof.probes_executed);
     }
 
     let fail_policy = load_recorded_launch_policy(&fail_rec, Some(&fail_dir));
@@ -6429,19 +6604,23 @@ pub fn prove_auto(
         && !non_default_env_dimensions_with_policy(&fail_rec, &fail_policy).is_empty()
     {
         let mut proof = prove_env_causation(store, adapter, fail_run_id, &remaining)?;
+        merge_phase_outcome_breakdown(&mut accumulated_breakdown, &proof.outcome_breakdown, orig_class);
         if proof.verdict == ProofVerdict::ProvenInputCausal
             || proof.probes_executed >= remaining.max_probes
         {
             proof.probes_executed += spent;
+            proof.outcome_breakdown = accumulated_breakdown;
             proof.write_proof_file(&proof_path)?;
             return Ok(proof);
         }
         spent += proof.probes_executed;
-        remaining.max_probes -= proof.probes_executed;
+        remaining.max_probes = remaining.max_probes.saturating_sub(proof.probes_executed);
     }
 
     let mut proof = prove_schedule_causation(store, adapter, fail_run_id, &remaining)?;
+    merge_phase_outcome_breakdown(&mut accumulated_breakdown, &proof.outcome_breakdown, orig_class);
     proof.probes_executed += spent;
+    proof.outcome_breakdown = accumulated_breakdown;
     proof.write_proof_file(&proof_path)?;
     Ok(proof)
 }
@@ -9670,10 +9849,33 @@ impl<'a, 'f> BuildVerifyRunner<'a, 'f> {
         &mut self,
         order_a: &[String],
         order_b: Option<&[String]>,
-    ) -> Result<std::result::Result<(TaskOrderEval, Option<TaskOrderEval>, usize), (String, usize)>> {
+    ) -> Result<
+        std::result::Result<
+            (TaskOrderEval, Option<TaskOrderEval>, usize),
+            (&'static str, String, usize),
+        >,
+    > {
         let mut probes = 0usize;
-        let (mut ev_a, cc_a) = self.eval(order_a)?;
-        probes += 1;
+        let eval_handling_signal = |runner: &mut Self, ord: &[String], probes: &mut usize| {
+            match runner.eval(ord) {
+                Ok(res) => Ok(Ok(res)),
+                Err(err) => {
+                    if let Some(sig_err) = err.downcast_ref::<GradleSignalTerminated>() {
+                        Ok(Err(("interrupted_by_signal", sig_err.summary(), *probes)))
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        };
+
+        let (mut ev_a, cc_a) = match eval_handling_signal(self, order_a, &mut probes)? {
+            Ok(res) => {
+                probes += 1;
+                res
+            }
+            Err(err_tuple) => return Ok(Err(err_tuple)),
+        };
 
         let required_cc = match self {
             Self::Gradle { required_cc, .. } => *required_cc,
@@ -9681,23 +9883,27 @@ impl<'a, 'f> BuildVerifyRunner<'a, 'f> {
         };
         if required_cc == Some(true) && cc_a == Some(false) {
             return Ok(Err((
+                "verification_unexpected_failure",
                 "Build verification aborted: Configuration Cache was enabled in the proof, but Gradle unexpectedly fell back to --no-configuration-cache during verification.".to_string(),
                 probes,
             )));
         }
 
         let mut ev_b_and_cc = match order_b {
-            Some(b) => {
-                let res = self.eval(b)?;
-                probes += 1;
-                Some(res)
-            }
+            Some(b) => match eval_handling_signal(self, b, &mut probes)? {
+                Ok(res) => {
+                    probes += 1;
+                    Some(res)
+                }
+                Err(err_tuple) => return Ok(Err(err_tuple)),
+            },
             None => None,
         };
 
         if let Some((_, cc_b)) = ev_b_and_cc {
             if required_cc == Some(true) && cc_b == Some(false) {
                 return Ok(Err((
+                    "verification_unexpected_failure",
                     "Build verification aborted: Configuration Cache was enabled in the proof, but Gradle unexpectedly fell back to --no-configuration-cache during verification.".to_string(),
                     probes,
                 )));
@@ -9711,12 +9917,24 @@ impl<'a, 'f> BuildVerifyRunner<'a, 'f> {
                     };
                     *pinned_cc = fallback;
                 }
-                let (re_a, re_cc_a) = self.eval(order_a)?;
-                probes += 1;
-                let (re_b, re_cc_b) = self.eval(order_b.unwrap())?;
-                probes += 1;
+                let (re_a, re_cc_a) = match eval_handling_signal(self, order_a, &mut probes)? {
+                    Ok(res) => {
+                        probes += 1;
+                        res
+                    }
+                    Err(err_tuple) => return Ok(Err(err_tuple)),
+                };
+                let (re_b, re_cc_b) =
+                    match eval_handling_signal(self, order_b.unwrap(), &mut probes)? {
+                        Ok(res) => {
+                            probes += 1;
+                            res
+                        }
+                        Err(err_tuple) => return Ok(Err(err_tuple)),
+                    };
                 if re_cc_a != re_cc_b {
                     return Ok(Err((
+                        "verification_unexpected_failure",
                         "Build verification aborted: witness evaluations could not complete under one consistent Configuration Cache mode.".to_string(),
                         probes,
                     )));
@@ -9825,10 +10043,10 @@ fn verify_build_causal_proof(
         match runner.eval_pair_consistent_cc(&evidence.pass_order, Some(&evidence.fail_order))? {
             Ok((p, Some(f), probes)) => (p, f, probes),
             Ok((_, None, _)) => unreachable!("pair eval always evaluates second order when Some"),
-            Err((reason, probes)) => {
+            Err((cause_kind, reason, probes)) => {
                 return Ok(build_verify_inconclusive(
                     proof,
-                    "verification_unexpected_failure",
+                    cause_kind,
                     reason,
                     probes,
                 ));
@@ -10046,10 +10264,10 @@ fn verify_build_deterministic_proof(
     let (ev1, ev2_opt, probes) =
         match runner.eval_pair_consistent_cc(&evidence.fail_order, second_order)? {
             Ok(res) => res,
-            Err((reason, probes)) => {
+            Err((cause_kind, reason, probes)) => {
                 return Ok(build_verify_inconclusive(
                     proof,
-                    "verification_unexpected_failure",
+                    cause_kind,
                     reason,
                     probes,
                 ));
@@ -17367,5 +17585,325 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
             assert_eq!(out.probes_executed, 0);
             assert_eq!(calls.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ah_rust_10_prove_build_and_verify_treat_signal_terminated_gradle_as_inconclusive() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let proj = tmp.path();
+        fs::write(proj.join("settings.gradle"), "rootProject.name = 'sig'\n").unwrap();
+        fs::write(proj.join("build.gradle"), "plugins { id 'base' }\n").unwrap();
+        let gradlew = proj.join("gradlew");
+        fs::write(
+            &gradlew,
+            "#!/bin/sh\necho \"FAILURE: Build failed with an exception.\" >&2\nkill -9 $$\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = ProveBuildConfig {
+            project_dir: proj.display().to_string(),
+            tasks: vec![":gen".to_string(), ":use".to_string()],
+            passing_order: Some(vec![":gen".to_string(), ":use".to_string()]),
+            failing_order: Some(vec![":use".to_string(), ":gen".to_string()]),
+            ..Default::default()
+        };
+        let proof = prove_build_causation(&cfg).unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(proof.cause_kind, "interrupted_by_signal");
+        assert!(proof.build_evidence.is_none());
+
+        // Confirmation failure via signal after bisection returned `both_orders_failed` must
+        // ALSO yield Inconclusive (`interrupted_by_signal`), never ProvenDeterministic.
+        let calls = std::cell::Cell::new(0usize);
+        let proof_confirm = prove_build_causation_with_eval_verify_and_cc(
+            &[":gen".to_string(), ":use".to_string()],
+            &[":use".to_string(), ":gen".to_string()],
+            &cfg,
+            |_ord| {
+                Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: "Execution failed for task ':gen': fail".to_string(),
+                })
+            },
+            |ord| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    return Err(GradleSignalTerminated {
+                        tasks: ord.to_vec(),
+                        signal: Some(15),
+                        excerpt: String::new(),
+                    }
+                    .into());
+                }
+                Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: "Execution failed for task ':gen': fail".to_string(),
+                })
+            },
+            &|| None,
+        )
+        .unwrap();
+        assert_eq!(proof_confirm.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(proof_confirm.cause_kind, "interrupted_by_signal");
+        assert!(proof_confirm.build_evidence.is_none());
+
+        // `verify_proof` against a stored build proof when Gradle dies by signal must yield
+        // Inconclusive (`interrupted_by_signal`), never `Fixed` or `Refuted`.
+        let stored_proof = CausalProof {
+            schema_version: PROOF_SCHEMA_VERSION.to_string(),
+            verdict: ProofVerdict::ProvenBuildCausal,
+            cause_kind: "single_adjacent_task_swap".to_string(),
+            common_prefix_steps: 0,
+            minimal_diff_size: 1,
+            pivot: None,
+            flipped_order: None,
+            minimal_events_diff: Vec::new(),
+            pass_twin: None,
+            fail_twin: None,
+            necessity_proven: true,
+            sufficiency_proven: true,
+            verification: ProofVerification::default(),
+            explanation: "stored".to_string(),
+            original_run_id: None,
+            target: Some(":gen :use".to_string()),
+            seed: None,
+            factor: None,
+            build_evidence: Some(BuildCausalEvidence {
+                project_dir: proj.display().to_string(),
+                tasks: vec![":gen".to_string(), ":use".to_string()],
+                pass_order: vec![":gen".to_string(), ":use".to_string()],
+                fail_order: vec![":use".to_string(), ":gen".to_string()],
+                second_fail_order: Vec::new(),
+                swapped_pair: (":gen".to_string(), ":use".to_string()),
+                ..Default::default()
+            }),
+            probes_executed: 2,
+            outcome_breakdown: OutcomeBreakdown::default(),
+            snapshot_stats: None,
+            replay_target: None,
+            replay_config: None,
+            signature_matched: None,
+        };
+        let verified = verify_proof(None, None, &stored_proof, None).unwrap();
+        assert_eq!(verified.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(verified.cause_kind, "interrupted_by_signal");
+    }
+
+    #[test]
+    fn ah_rust_11_prove_auto_accumulates_outcome_breakdown_across_phases_counting_original_once() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("store"));
+
+        // Original failing run has BOTH an active perturbation (`clock_chaos=true`) AND a
+        // non-default env factor (`virtual_cpus=4`), neither explaining the failure alone, while
+        // schedule replay/fork proves `ProvenCausal` at step 3 (`T1` before `T0`).
+        let events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", "seed=7"),
+            make_event(1, "T0", EventKind::ThreadCreate, "thread.start", "race.py:5", "T1"),
+            make_event(2, "T0", EventKind::Step, "prep", "race.py:8", ""),
+            CanonicalEvent {
+                step: 3,
+                t: 3000,
+                tid: "T0".to_string(),
+                kind: EventKind::MemRead,
+                op: "read".to_string(),
+                loc: "race.py:12".to_string(),
+                res: "shared_x".to_string(),
+                detail: "wrong".to_string(),
+            },
+            CanonicalEvent {
+                step: 4,
+                t: 4000,
+                tid: "T1".to_string(),
+                kind: EventKind::MemWrite,
+                op: "write".to_string(),
+                loc: "race.py:21".to_string(),
+                res: "shared_x".to_string(),
+                detail: "wrong".to_string(),
+            },
+        ];
+        let sched = Schedule::new(
+            7,
+            vec![
+                ScheduleStep {
+                    thread_id: 0,
+                    kind: DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+                ScheduleStep {
+                    thread_id: 0,
+                    kind: DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+                ScheduleStep {
+                    thread_id: 0,
+                    kind: DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+                ScheduleStep {
+                    thread_id: 1,
+                    kind: DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+            ],
+        );
+        let run_dir = write_mock_run(
+            &store,
+            "auto_multi_fail",
+            RunStatus::Fail,
+            4,
+            &events,
+            Some(&sched),
+            Some(true),
+        );
+        let (mut fail_rec, _) = store.read_run_record("auto_multi_fail").unwrap();
+        fail_rec.perturbations = PerturbationConfig {
+            clock_chaos: true,
+            ..Default::default()
+        };
+        fail_rec.virtual_cpus = 4;
+        fail_rec.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "race lost".to_string(),
+            step: Some(4),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        store.write_run_record(&run_dir, &fail_rec).unwrap();
+        let bp_file = BranchPointsFile {
+            schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
+            total_branch_points: Some(1),
+            truncated: Some(false),
+            points: vec![BranchPoint {
+                step: 3,
+                chosen_tid: 0,
+                alternatives: vec![1],
+                loc: "race.py:8".to_string(),
+                op: "prep".to_string(),
+            }],
+        };
+        fs::write(
+            run_dir.join("branch_points.json"),
+            serde_json::to_string(&bp_file).unwrap(),
+        )
+        .unwrap();
+
+        struct MultiPhaseScheduleMock;
+        impl WorkerAdapter for MultiPhaseScheduleMock {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+mode = cfg["mode"]
+forced_step = cfg.get("forcedStep")
+forced_tid = cfg.get("forcedTid")
+
+def emit(evs):
+    with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+        for ev in evs:
+            out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+
+def write_sched(tids):
+    data = bytearray(b"RWND")
+    data += (1).to_bytes(2, "little")
+    data += (0).to_bytes(2, "little")
+    data += int(cfg["seed"]).to_bytes(8, "little")
+    for tid in tids:
+        data.append(tid & 0x7F)
+        data.append(0)
+    with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+        f.write(data)
+
+if mode == "replay":
+    with open(cfg["parentEventsPath"], "r") as pf:
+        lines = [json.loads(line) for line in pf if line.strip()]
+    has_fail = any(ev.get("detail") == "wrong" for ev in lines)
+    emit(lines)
+    status = "fail" if has_fail else "pass"
+    res = {"status": status, "exitCode": 0 if status == "pass" else 1, "steps": len(lines)-1, "virtualTimeNs": 4000,
+           "failure": None if status == "pass" else {"kind": "assertion", "message": "race lost", "step": 4}}
+else:
+    chose_t1 = (forced_step == 3 and forced_tid == 1)
+    evs = [
+        {"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": "seed=7"},
+        {"step": 1, "t": 1000, "tid": "T0", "kind": "THREAD_CREATE", "op": "thread.start", "loc": "race.py:5", "res": "T1", "detail": ""},
+        {"step": 2, "t": 2000, "tid": "T0", "kind": "STEP", "op": "prep", "loc": "race.py:8", "res": "", "detail": ""},
+    ]
+    if chose_t1:
+        evs.append({"step": 3, "t": 3000, "tid": "T1", "kind": "MEM_WRITE", "op": "write", "loc": "race.py:21", "res": "shared_x", "detail": "ok"})
+        evs.append({"step": 4, "t": 4000, "tid": "T0", "kind": "MEM_READ", "op": "read", "loc": "race.py:12", "res": "shared_x", "detail": "ok"})
+        write_sched([0, 0, 1, 0])
+    else:
+        evs.append({"step": 3, "t": 3000, "tid": "T0", "kind": "MEM_READ", "op": "read", "loc": "race.py:12", "res": "shared_x", "detail": "wrong"})
+        evs.append({"step": 4, "t": 4000, "tid": "T1", "kind": "MEM_WRITE", "op": "write", "loc": "race.py:21", "res": "shared_x", "detail": "wrong"})
+        write_sched([0, 0, 0, 1])
+    emit(evs)
+    if cfg.get("recordBranchPoints") or not chose_t1:
+        bp = {"step": 3, "chosenTid": 1 if chose_t1 else 0, "alternatives": [0 if chose_t1 else 1], "loc": "race.py:8", "op": "prep"}
+        with open(os.path.join(run_dir, "branch_points.json"), "w") as out:
+            json.dump({"schemaVersion": "rewind-branch-points/v1", "runId": cfg.get("runId"), "totalBranchPoints": 1, "truncated": False, "branchPoints": [bp]}, out)
+    res = {"status": "pass" if chose_t1 else "fail", "exitCode": 0 if chose_t1 else 1, "steps": 4, "virtualTimeNs": 4000,
+           "failure": None if chose_t1 else {"kind": "assertion", "message": "race lost", "step": 4}}
+
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        let cfg = ProveConfig {
+            max_probes: 32,
+            no_warm_pool: true,
+            ..Default::default()
+        };
+        let proof = prove_auto(&store, &MultiPhaseScheduleMock, &fail_rec.run_id, &cfg).unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenCausal);
+        // Phase 1 (perturbation) and Phase 2 (env) each fail to prove after running failing
+        // probes; Phase 3 (schedule) executes replay + fork pass/fail probes. All phase breakdowns
+        // must be accumulated while counting `auto_multi_fail` once!
+        assert!(proof.probes_executed >= 4, "{proof:?}");
+        assert_eq!(
+            proof.outcome_breakdown.total_runs(),
+            1 + proof.probes_executed,
+            "breakdown {:?} must equal 1 original + {} probes across all executed phases",
+            proof.outcome_breakdown,
+            proof.probes_executed
+        );
+        assert!(
+            proof.outcome_breakdown.target_failure >= 4,
+            "expected phase 1 + phase 2 failing probes retained in breakdown: {:?}",
+            proof.outcome_breakdown
+        );
+        assert!(proof.outcome_breakdown.target_pass >= 1);
+
+        let disk_raw = fs::read_to_string(run_dir.join("proof.json")).unwrap();
+        let disk_proof: CausalProof = serde_json::from_str(&disk_raw).unwrap();
+        assert_eq!(disk_proof.outcome_breakdown, proof.outcome_breakdown);
+        assert_eq!(disk_proof.probes_executed, proof.probes_executed);
     }
 }

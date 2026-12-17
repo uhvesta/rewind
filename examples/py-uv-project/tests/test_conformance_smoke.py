@@ -1012,8 +1012,9 @@ def test_sleep_jitter_and_watchdog_handoff_and_fail_on_unmanaged(tmp_path: Path)
         r_fd, w_fd = os.pipe()
         try:
             def pipe_workload() -> None:
-                os_read = os.read
-                os_write = os.write
+                from rewindpy import _orig
+                os_read = _orig.orig_os_read or os.read
+                os_write = _orig.orig_os_write or os.write
                 t1 = threading.Thread(target=lambda: os_write(w_fd, b"x"))
                 t1.start()
                 data = os_read(r_fd, 1)
@@ -1061,9 +1062,10 @@ def test_sleep_jitter_and_watchdog_handoff_and_fail_on_unmanaged(tmp_path: Path)
         "\n".join(
             [
                 "import os, threading",
+                "from rewindpy import _orig",
                 "r_fd, w_fd = os.pipe()",
-                "os_read = os.read",
-                "os_write = os.write",
+                "os_read = _orig.orig_os_read or os.read",
+                "os_write = _orig.orig_os_write or os.write",
                 "t1 = threading.Thread(target=lambda: os_write(w_fd, b'x'))",
                 "t1.start()",
                 "data = os_read(r_fd, 1)",

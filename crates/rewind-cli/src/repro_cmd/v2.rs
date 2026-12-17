@@ -1829,14 +1829,15 @@ fn is_valid_pytest_line_nodeid(raw: &str, targets: &[&str]) -> bool {
         || targets.iter().any(|t| normalize_py_nodeid(t) == norm)
 }
 
-fn parse_pytest_stdout_node_attribution(
+fn parse_pytest_stdout_node_attribution_with_order(
     stdout: &str,
     stderr: &str,
     targets: &[&str],
     expect_failure: bool,
-) -> (Vec<String>, Vec<UninstrumentedTestFailure>) {
+) -> (Vec<String>, Vec<UninstrumentedTestFailure>, Vec<String>) {
     let mut passed_tests = Vec::new();
     let mut failed_tests: Vec<UninstrumentedTestFailure> = Vec::new();
+    let mut executed_order = Vec::new();
 
     for line in stdout.lines().chain(stderr.lines()) {
         let trimmed = line.trim();
@@ -1850,6 +1851,9 @@ fn parse_pytest_stdout_node_attribution(
             };
             if is_valid_pytest_line_nodeid(raw_node, targets) {
                 let node_id = normalize_py_nodeid(raw_node);
+                if !executed_order.contains(&node_id) {
+                    executed_order.push(node_id.clone());
+                }
                 if !failed_tests.iter().any(|f| f.test_id == node_id) {
                     let (failure_class, message) = details_opt
                         .map(parse_exc_and_message_line)
@@ -1866,8 +1870,44 @@ fn parse_pytest_stdout_node_attribution(
             let raw_node = rest.split_whitespace().next().unwrap_or("");
             if is_valid_pytest_line_nodeid(raw_node, targets) {
                 let node_id = normalize_py_nodeid(raw_node);
+                if !executed_order.contains(&node_id) {
+                    executed_order.push(node_id.clone());
+                }
                 if !passed_tests.contains(&node_id) {
                     passed_tests.push(node_id);
+                }
+            }
+        } else {
+            // Support verbose pytest node lines (`nodeid PASSED|FAILED|ERROR [ 50%]`), while
+            // never treating `SKIPPED` or `XFAIL` lines as executed.
+            let mut parts = trimmed.split_whitespace();
+            if let (Some(raw_node), Some(status)) = (parts.next(), parts.next()) {
+                if is_valid_pytest_line_nodeid(raw_node, targets) {
+                    let node_id = normalize_py_nodeid(raw_node);
+                    match status {
+                        "PASSED" => {
+                            if !executed_order.contains(&node_id) {
+                                executed_order.push(node_id.clone());
+                            }
+                            if !passed_tests.contains(&node_id) {
+                                passed_tests.push(node_id);
+                            }
+                        }
+                        "FAILED" | "ERROR" => {
+                            if !executed_order.contains(&node_id) {
+                                executed_order.push(node_id.clone());
+                            }
+                            if !failed_tests.iter().any(|f| f.test_id == node_id) {
+                                failed_tests.push(UninstrumentedTestFailure {
+                                    test_id: node_id,
+                                    failure_class: None,
+                                    message: None,
+                                    stack_excerpt: String::new(),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -1889,7 +1929,7 @@ fn parse_pytest_stdout_node_attribution(
         failed_tests.push(extract_pytest_failure_from_text("", stdout, stderr));
     }
 
-    (passed_tests, failed_tests)
+    (passed_tests, failed_tests, executed_order)
 }
 
 fn python_victim_failures<'a>(
@@ -1994,10 +2034,51 @@ fn classify_python_victim_outcome(
     VictimOutcome::NotEntered
 }
 
+struct PythonUninstrumentedRun {
+    result: UninstrumentedRunResult,
+    /// Non-skipped tests observed executing, in execution order (from JUnit XML `<testcase>`
+    /// sequence, falling back to stdout `PASSED`/`FAILED`/`ERROR` lines when JUnit lacks cases).
+    executed_order: Vec<String>,
+}
+
+fn verify_predecessors_before_victim(
+    executed_order: &[String],
+    safe_prefix: &[String],
+    target: &str,
+) -> (Vec<String>, Option<String>, bool) {
+    let Some((victim_pos, victim_exec_id)) = executed_order
+        .iter()
+        .enumerate()
+        .find(|(_, id)| pytest_nodeid_matches_target(id, target))
+    else {
+        return (Vec::new(), None, false);
+    };
+    let preds: Vec<String> = executed_order[..victim_pos]
+        .iter()
+        .filter(|exec_id| {
+            !pytest_nodeid_matches_target(exec_id, target)
+                && safe_prefix
+                    .iter()
+                    .any(|pred| pytest_nodeid_matches_target(exec_id, pred))
+        })
+        .cloned()
+        .collect();
+    let verified = !preds.is_empty();
+    (preds, Some(victim_exec_id.clone()), verified)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn run_python_pytest_uninstrumented(
     plan: &PythonReproPlan,
     targets: &[&str],
 ) -> Result<UninstrumentedRunResult> {
+    Ok(run_python_pytest_uninstrumented_detailed(plan, targets)?.result)
+}
+
+fn run_python_pytest_uninstrumented_detailed(
+    plan: &PythonReproPlan,
+    targets: &[&str],
+) -> Result<PythonUninstrumentedRun> {
     let tmp_dir = env::temp_dir().join(format!(
         "rewind-py-uninst-{}-{}",
         std::process::id(),
@@ -2079,16 +2160,19 @@ fn run_python_pytest_uninstrumented(
     let order: Vec<String> = targets.iter().map(|s| (*s).to_string()).collect();
 
     if timed_out {
-        return Ok(UninstrumentedRunResult {
-            passed: false,
-            exit_code,
-            stdout,
-            stderr,
-            duration_ms,
-            order,
-            runner_started: Some(true),
-            timed_out: true,
-            ..Default::default()
+        return Ok(PythonUninstrumentedRun {
+            result: UninstrumentedRunResult {
+                passed: false,
+                exit_code,
+                stdout,
+                stderr,
+                duration_ms,
+                order,
+                runner_started: Some(true),
+                timed_out: true,
+                ..Default::default()
+            },
+            executed_order: Vec::new(),
         });
     }
 
@@ -2097,15 +2181,20 @@ fn run_python_pytest_uninstrumented(
     } else {
         Vec::new()
     };
+    let junit_had_cases = !junit_cases.is_empty();
 
     let mut junit_passed_tests = Vec::new();
     let mut junit_failed_tests = Vec::new();
-    if !junit_cases.is_empty() {
+    let mut junit_executed_order = Vec::new();
+    if junit_had_cases {
         for tc in junit_cases {
             let node_id =
                 resolve_pytest_junit_node_id(&plan.work_dir, targets, &tc.classname, &tc.name);
             let has_failure =
                 tc.exc_type.is_some() || tc.message.is_some() || tc.body.is_some();
+            if !tc.skipped && !node_id.is_empty() && !junit_executed_order.contains(&node_id) {
+                junit_executed_order.push(node_id.clone());
+            }
             if has_failure {
                 let (failure_class, message, stack_excerpt) = extract_pytest_failure_details(
                     tc.exc_type.as_deref(),
@@ -2123,18 +2212,14 @@ fn run_python_pytest_uninstrumented(
             }
         }
     }
-    let has_junit_cases = !junit_passed_tests.is_empty()
-        || !junit_failed_tests.is_empty()
-        || junit_path
-            .is_file()
-            .then(|| !parse_py_junit_xml_cases(&read(&junit_path)).is_empty())
-            .unwrap_or(false);
+    let has_junit_cases =
+        !junit_passed_tests.is_empty() || !junit_failed_tests.is_empty() || junit_had_cases;
     let has_junit_executed = !junit_passed_tests.is_empty() || !junit_failed_tests.is_empty();
 
-    let (stdout_passed, stdout_failed) = if !passed && !has_junit_executed {
-        parse_pytest_stdout_node_attribution(&stdout, &stderr, targets, false)
+    let (stdout_passed, stdout_failed, _stdout_order) = if !passed && !has_junit_executed {
+        parse_pytest_stdout_node_attribution_with_order(&stdout, &stderr, targets, false)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
     let has_stdout_executed = !stdout_passed.is_empty()
         || stdout_failed
@@ -2157,35 +2242,96 @@ fn run_python_pytest_uninstrumented(
             .find(|l| !l.trim().is_empty())
             .map(|l| l.trim().to_string())
             .unwrap_or_else(|| format!("pytest exited with code {:?}", exit_code));
-        return Ok(UninstrumentedRunResult {
-            passed: false,
-            exit_code,
-            stdout,
-            stderr,
-            duration_ms,
-            order,
-            runner_started: Some(false),
-            launch_error: Some(launch_err),
-            ..Default::default()
+        return Ok(PythonUninstrumentedRun {
+            result: UninstrumentedRunResult {
+                passed: false,
+                exit_code,
+                stdout,
+                stderr,
+                duration_ms,
+                order,
+                runner_started: Some(false),
+                launch_error: Some(launch_err),
+                ..Default::default()
+            },
+            executed_order: Vec::new(),
         });
     }
 
     if has_junit_cases {
         let mut passed_tests = junit_passed_tests;
         let mut failed_tests = junit_failed_tests;
+        let mut executed_order = junit_executed_order;
         if is_test_fail && failed_tests.is_empty() {
-            let (extra_passed, extra_failed) =
-                parse_pytest_stdout_node_attribution(&stdout, &stderr, targets, true);
+            let (extra_passed, extra_failed, extra_order) =
+                parse_pytest_stdout_node_attribution_with_order(&stdout, &stderr, targets, true);
             for p in extra_passed {
                 if !passed_tests.contains(&p) {
                     passed_tests.push(p);
                 }
             }
+            for node in extra_order {
+                if !executed_order.contains(&node) {
+                    executed_order.push(node);
+                }
+            }
             failed_tests = extra_failed;
         }
         let tests_executed = Some(passed_tests.len() + failed_tests.len());
-        return Ok(UninstrumentedRunResult {
-            passed,
+        return Ok(PythonUninstrumentedRun {
+            result: UninstrumentedRunResult {
+                passed,
+                exit_code,
+                stdout,
+                stderr,
+                duration_ms,
+                order,
+                runner_started: Some(true),
+                tests_executed,
+                passed_tests,
+                failed_tests,
+                ..Default::default()
+            },
+            executed_order,
+        });
+    }
+
+    if passed {
+        let (stdout_passed, _, stdout_order) =
+            parse_pytest_stdout_node_attribution_with_order(&stdout, &stderr, targets, false);
+        let passed_tests = if !stdout_passed.is_empty() {
+            stdout_passed
+        } else {
+            order.clone()
+        };
+        let tests_executed = Some(passed_tests.len());
+        return Ok(PythonUninstrumentedRun {
+            result: UninstrumentedRunResult {
+                passed: true,
+                exit_code,
+                stdout,
+                stderr,
+                duration_ms,
+                order: order.clone(),
+                runner_started: Some(true),
+                tests_executed,
+                passed_tests,
+                ..Default::default()
+            },
+            executed_order: stdout_order,
+        });
+    }
+
+    let (passed_tests, failed_tests, stdout_order) =
+        parse_pytest_stdout_node_attribution_with_order(&stdout, &stderr, targets, true);
+    let tests_executed = Some(if passed_tests.is_empty() && failed_tests.is_empty() {
+        targets.len()
+    } else {
+        passed_tests.len() + failed_tests.len()
+    });
+    Ok(PythonUninstrumentedRun {
+        result: UninstrumentedRunResult {
+            passed: false,
             exit_code,
             stdout,
             stderr,
@@ -2196,43 +2342,8 @@ fn run_python_pytest_uninstrumented(
             passed_tests,
             failed_tests,
             ..Default::default()
-        });
-    }
-
-    if passed {
-        return Ok(UninstrumentedRunResult {
-            passed: true,
-            exit_code,
-            stdout,
-            stderr,
-            duration_ms,
-            order: order.clone(),
-            runner_started: Some(true),
-            tests_executed: Some(targets.len()),
-            passed_tests: order,
-            ..Default::default()
-        });
-    }
-
-    let (passed_tests, failed_tests) =
-        parse_pytest_stdout_node_attribution(&stdout, &stderr, targets, true);
-    let tests_executed = Some(if passed_tests.is_empty() && failed_tests.is_empty() {
-        targets.len()
-    } else {
-        passed_tests.len() + failed_tests.len()
-    });
-    Ok(UninstrumentedRunResult {
-        passed: false,
-        exit_code,
-        stdout,
-        stderr,
-        duration_ms,
-        order,
-        runner_started: Some(true),
-        tests_executed,
-        passed_tests,
-        failed_tests,
-        ..Default::default()
+        },
+        executed_order: stdout_order,
     })
 }
 
@@ -2468,6 +2579,7 @@ fn finish_python_repro_report(
 
 fn finalize_python_stage5_verdict(
     proof: &CausalProof,
+    iso_passed_runs: usize,
     guided_saw_pass: bool,
     guided_passed_runs: usize,
     effective_sig: Option<&ExpectedSignature>,
@@ -2476,11 +2588,25 @@ fn finalize_python_stage5_verdict(
     let mut verdict = map_proof_to_repro_verdict(proof);
     let mut detail = proof.explanation.clone();
     if verdict == ReproVerdict::DeterministicFailure {
-        if guided_saw_pass {
-            let reason = format!(
-                "Stage 5 returned ProvenDeterministic on {failing_run_id}, but Stage 4 already observed {guided_passed_runs} passing run(s) under schedule/perturbation variation; downgrading from deterministic_failure to flake_suspected ({})",
-                proof.explanation
-            );
+        if iso_passed_runs > 0 || guided_saw_pass || guided_passed_runs > 0 {
+            let reason = match (
+                iso_passed_runs > 0,
+                guided_saw_pass || guided_passed_runs > 0,
+            ) {
+                (true, true) => format!(
+                    "Stage 5 returned ProvenDeterministic on {failing_run_id}, but isolated Stage 2 observed {iso_passed_runs} passing run(s) and Stage 4 observed {guided_passed_runs} passing run(s); downgrading from deterministic_failure to flake_suspected ({})",
+                    proof.explanation
+                ),
+                (true, false) => format!(
+                    "Stage 5 returned ProvenDeterministic on {failing_run_id}, but isolated Stage 2 already observed {iso_passed_runs} passing victim run(s); downgrading from deterministic_failure to flake_suspected ({})",
+                    proof.explanation
+                ),
+                (false, true) => format!(
+                    "Stage 5 returned ProvenDeterministic on {failing_run_id}, but Stage 4 already observed {guided_passed_runs} passing run(s) under schedule/perturbation variation; downgrading from deterministic_failure to flake_suspected ({})",
+                    proof.explanation
+                ),
+                (false, false) => unreachable!(),
+            };
             detail = reason.clone();
             verdict = ReproVerdict::FlakeSuspected { reason };
         } else if effective_sig.is_some() && proof.signature_matched != Some(true) {
@@ -2784,23 +2910,47 @@ pub(crate) fn run_python_v2_repro_to(
     };
 
     let mut order_suspected = false;
+    let mut unpreceded_order_probe_fail = false;
     if !safe_prefix.is_empty() && iso_pass > 0 {
         const ORDER_RUNS: usize = 2;
         let mut order_vec = safe_prefix.clone();
         order_vec.push(plan.target.clone());
         let order_refs: Vec<&str> = order_vec.iter().map(String::as_str).collect();
         let mut order_matched_fail = 0usize;
+        let mut verified_order_fail = 0usize;
         let mut order_unmatched_fail = 0usize;
         let mut order_pass = 0usize;
         let mut probe_runs = Vec::with_capacity(ORDER_RUNS);
+        let mut verified_failing_order: Option<Vec<String>> = None;
 
         for idx in 0..ORDER_RUNS {
-            let res = run_python_pytest_uninstrumented(plan, &order_refs)?;
-            let outcome =
-                classify_python_victim_outcome(&res, &plan.target, effective_sig.as_ref());
+            let detailed = run_python_pytest_uninstrumented_detailed(plan, &order_refs)?;
+            let outcome = classify_python_victim_outcome(
+                &detailed.result,
+                &plan.target,
+                effective_sig.as_ref(),
+            );
+            let (exec_preds, victim_exec_id, preceded_by_pred) =
+                verify_predecessors_before_victim(
+                    &detailed.executed_order,
+                    &safe_prefix,
+                    &plan.target,
+                );
             match outcome {
                 VictimOutcome::Passed => order_pass += 1,
-                VictimOutcome::FailedMatching => order_matched_fail += 1,
+                VictimOutcome::FailedMatching => {
+                    order_matched_fail += 1;
+                    if preceded_by_pred {
+                        verified_order_fail += 1;
+                        if verified_failing_order.is_none() {
+                            let mut actual_order = exec_preds;
+                            actual_order.push(
+                                victim_exec_id.unwrap_or_else(|| plan.target.clone()),
+                            );
+                            verified_failing_order = Some(actual_order);
+                        }
+                    }
+                }
                 VictimOutcome::FailedUnmatched => order_unmatched_fail += 1,
                 VictimOutcome::TimedOut
                 | VictimOutcome::LaunchError
@@ -2814,8 +2964,13 @@ pub(crate) fn run_python_v2_repro_to(
                     | VictimOutcome::Unknown
                     | VictimOutcome::NotEntered
             );
+            let recorded_run_order = if !detailed.executed_order.is_empty() {
+                detailed.executed_order
+            } else {
+                order_vec.clone()
+            };
             probe_runs.push(OrderProbeRun {
-                order: order_vec.clone(),
+                order: recorded_run_order,
                 run_id: format!("order-{}", idx + 1),
                 purpose: "prefix".to_string(),
                 victim_outcome: outcome,
@@ -2828,28 +2983,35 @@ pub(crate) fn run_python_v2_repro_to(
             report.unmatched_failures += order_unmatched_fail;
         }
 
-        let order_dependent =
-            order_matched_fail == ORDER_RUNS && iso_pass == BASELINE_RUNS && order_matched_fail > 0;
-        order_suspected = !order_dependent && order_matched_fail > 0 && iso_pass > 0;
-        let detail = format!(
-            "prefix of {} test(s) before {}: {order_matched_fail}/{ORDER_RUNS} matching failure(s), {order_pass} pass(es); isolated passed {iso_pass}/{BASELINE_RUNS}",
-            safe_prefix.len(),
-            plan.target
-        );
+        let order_dependent = verified_order_fail == ORDER_RUNS
+            && iso_pass == BASELINE_RUNS
+            && verified_order_fail > 0;
+        order_suspected = !order_dependent && verified_order_fail > 0 && iso_pass > 0;
+        unpreceded_order_probe_fail = order_matched_fail > verified_order_fail;
+        let detail = if order_matched_fail > verified_order_fail {
+            format!(
+                "prefix of {} test(s) before {}: {order_matched_fail}/{ORDER_RUNS} matching failure(s) ({verified_order_fail}/{ORDER_RUNS} with verified executed predecessor before victim), {order_pass} pass(es); isolated passed {iso_pass}/{BASELINE_RUNS} (recorded predecessors skipped, deselected, or reordered after victim)",
+                safe_prefix.len(),
+                plan.target
+            )
+        } else {
+            format!(
+                "prefix of {} test(s) before {}: {verified_order_fail}/{ORDER_RUNS} matching failure(s) with verified predecessor execution, {order_pass} pass(es); isolated passed {iso_pass}/{BASELINE_RUNS}",
+                safe_prefix.len(),
+                plan.target
+            )
+        };
+        let probe_failing_order = verified_failing_order.clone().unwrap_or_default();
         let probe = OrderProbeResult {
             order_dependent,
             isolated_passed: Some(iso_pass > 0 && iso_fail == 0),
-            shuffled_failures: order_matched_fail,
+            shuffled_failures: verified_order_fail,
             shuffled_passes: order_pass,
             polluter: None,
             detail: detail.clone(),
             isolated_passes: iso_pass,
             isolated_failures: iso_fail,
-            failing_order: if order_matched_fail > 0 {
-                order_vec.clone()
-            } else {
-                Vec::new()
-            },
+            failing_order: probe_failing_order.clone(),
             runs: probe_runs,
         };
         report.order_probe = Some(probe);
@@ -2865,7 +3027,7 @@ pub(crate) fn run_python_v2_repro_to(
                 kind: FlakeKind::Order,
             };
             report.culprit_ranges = build_python_culprit_ranges(plan, None, false);
-            let order_args = order_vec
+            let order_args = probe_failing_order
                 .iter()
                 .map(|s| shell_quote_arg(s))
                 .collect::<Vec<_>>()
@@ -3052,11 +3214,19 @@ pub(crate) fn run_python_v2_repro_to(
                     "Uninstrumented reruns failed with a matching failure {iso_matched_fail}/{BASELINE_RUNS} times, while instrumented schedule/perturbation variation produced {passed} passing run(s) across {seeds} schedule(s) without reproducing the failure."
                 ),
             }
-        } else if partial_uninstrumented_failure || order_suspected {
+        } else if (partial_uninstrumented_failure || order_suspected)
+            || (unpreceded_order_probe_fail && guided_saw_pass)
+        {
             ReproVerdict::FlakeSuspected {
-                reason: format!(
-                    "Uninstrumented/prefix runs observed failure(s), but {seeds} instrumented Python schedule(s) did not reproduce the failure."
-                ),
+                reason: if unpreceded_order_probe_fail && !partial_uninstrumented_failure && !order_suspected {
+                    format!(
+                        "Stage 3 observed victim failure(s) without verified predecessor execution before the victim, while {seeds} instrumented Python schedule(s) produced {passed} passing run(s) without reproducing the failure."
+                    )
+                } else {
+                    format!(
+                        "Uninstrumented/prefix runs observed failure(s), but {seeds} instrumented Python schedule(s) did not reproduce the failure."
+                    )
+                },
             }
         } else if all_uninstrumented_failed {
             ReproVerdict::Inconclusive {
@@ -3103,6 +3273,7 @@ pub(crate) fn run_python_v2_repro_to(
         report.verdict = if (iso_matched_fail > 0 && guided_saw_pass)
             || partial_uninstrumented_failure
             || order_suspected
+            || (unpreceded_order_probe_fail && guided_saw_pass)
         {
             ReproVerdict::FlakeSuspected {
                 reason: format!(
@@ -3163,6 +3334,7 @@ pub(crate) fn run_python_v2_repro_to(
     let proof = prove_auto(&store, &worker, &failing_run_id, &prove_cfg)?;
     let (verdict, stage5_detail, allow_proven) = finalize_python_stage5_verdict(
         &proof,
+        iso_pass,
         guided_saw_pass,
         passed,
         effective_sig.as_ref(),
@@ -4709,26 +4881,33 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         };
 
         // 1. Passing run seen in Stage 4 downgrades ProvenDeterministic -> FlakeSuspected.
-        let (v, _, allow) = finalize_python_stage5_verdict(&proof, true, 1, Some(&sig), "r1");
+        let (v, _, allow) = finalize_python_stage5_verdict(&proof, 0, true, 1, Some(&sig), "r1");
         assert!(matches!(v, ReproVerdict::FlakeSuspected { .. }), "{v:?}");
         assert!(!allow);
 
-        // 2. Signature not confirmed when expected_sig is present -> FlakeSuspected.
+        // 2. Passing isolated run seen in Stage 2 (even when Stage 4 saw 0 passes) downgrades
+        //    ProvenDeterministic -> FlakeSuspected and suppresses proven culprit ranges.
+        let (v, detail, allow) = finalize_python_stage5_verdict(&proof, 1, false, 0, Some(&sig), "r1");
+        assert!(matches!(v, ReproVerdict::FlakeSuspected { .. }), "{v:?}");
+        assert!(detail.contains("isolated Stage 2"), "{detail}");
+        assert!(!allow);
+
+        // 3. Signature not confirmed when expected_sig is present -> FlakeSuspected.
         proof.signature_matched = None;
-        let (v, _, allow) = finalize_python_stage5_verdict(&proof, false, 0, Some(&sig), "r1");
+        let (v, _, allow) = finalize_python_stage5_verdict(&proof, 0, false, 0, Some(&sig), "r1");
         assert!(matches!(v, ReproVerdict::FlakeSuspected { .. }), "{v:?}");
         assert!(!allow);
 
-        // 3. Replay verification false -> FlakeSuspected.
+        // 4. Replay verification false -> FlakeSuspected.
         proof.signature_matched = Some(true);
         proof.verification.fail_replayed_identical = false;
-        let (v, _, allow) = finalize_python_stage5_verdict(&proof, false, 0, Some(&sig), "r1");
+        let (v, _, allow) = finalize_python_stage5_verdict(&proof, 0, false, 0, Some(&sig), "r1");
         assert!(matches!(v, ReproVerdict::FlakeSuspected { .. }), "{v:?}");
         assert!(!allow);
 
-        // 4. All safeguards satisfied -> DeterministicFailure allowed.
+        // 5. All safeguards satisfied (0 passes in both Stage 2 and Stage 4) -> DeterministicFailure allowed.
         proof.verification.fail_replayed_identical = true;
-        let (v, _, allow) = finalize_python_stage5_verdict(&proof, false, 0, Some(&sig), "r1");
+        let (v, _, allow) = finalize_python_stage5_verdict(&proof, 0, false, 0, Some(&sig), "r1");
         assert_eq!(v, ReproVerdict::DeterministicFailure);
         assert!(allow);
     }
@@ -5009,6 +5188,286 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         match prev {
             Some(v) => env::set_var("FAKE_PY_MODE", v),
             None => env::remove_var("FAKE_PY_MODE"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ah_rust_04_isolated_stage2_pass_downgrades_stage5_deterministic_and_suppresses_proven_culprits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::write(proj.join("tests/test_flake.py"), "").unwrap();
+        let store_dir = tmp.path().join("store");
+        let call_count_file = tmp.path().join("iso_calls.txt");
+
+        let fake_py = tmp.path().join("fake_py.sh");
+        // Isolated pytest passes on run #1 and fails on run #2 (iso_pass=1, iso_matched_fail=1).
+        // Instrumented worker fails on 1/1 seed with 0 preemptions (Stage 5 => ProvenDeterministic).
+        fs::write(
+            &fake_py,
+            format!(
+                r#"#!/bin/sh
+if [ "$2" = "pytest" ]; then
+  junit=""
+  for a in "$@"; do
+    case "$a" in
+      --junitxml=*) junit="${{a#--junitxml=}}" ;;
+    esac
+  done
+  n=0
+  if [ -f "{cnt}" ]; then
+    n=$(cat "{cnt}")
+  fi
+  n=$((n + 1))
+  echo "$n" > "{cnt}"
+  if [ "$n" = "1" ]; then
+    cat > "$junit" <<'XML'
+<testsuite tests="1" failures="0">
+  <testcase classname="tests.test_flake" name="test_flake" time="0.01"/>
+</testsuite>
+XML
+    exit 0
+  fi
+  cat > "$junit" <<'XML'
+<testsuite tests="1" failures="1">
+  <testcase classname="tests.test_flake" name="test_flake" time="0.01">
+    <failure type="AssertionError" message="intermittent bug">tests/test_flake.py:12: in test_flake
+E   AssertionError: intermittent bug</failure>
+  </testcase>
+</testsuite>
+XML
+  echo "FAILED tests/test_flake.py::test_flake - AssertionError: intermittent bug"
+  exit 1
+fi
+
+exec /usr/bin/python3 -c '
+import json, os
+with open(os.environ["REWIND_CONFIG"]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+events = [
+    {{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}},
+    {{"step":1,"t":1000,"tid":"T0","kind":"STEP","op":"line","loc":"tests/test_flake.py:12","res":"","detail":""}},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+if cfg["mode"] != "replay":
+    with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+        f.write(b"RWND\x01\x00\x00\x00" + (0).to_bytes(8, "little") + b"\x00\x00")
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump({{
+        "status": "fail",
+        "exitCode": 1,
+        "steps": 1,
+        "virtualTimeNs": 1000,
+        "targetReached": True,
+        "validCompletion": True,
+        "replayable": True,
+        "failure": {{"kind": "assertion", "message": "AssertionError: intermittent bug", "step": 1,
+                    "location": {{"file": "tests/test_flake.py", "line": 12, "function": "test_flake"}}}},
+    }}, out)
+'
+"#,
+                cnt = call_count_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cap_path = proj.join("cap.bin");
+        fs::write(&cap_path, b"dummy").unwrap();
+        let plan = make_python_repro_plan(
+            &proj,
+            &fake_py,
+            "tests/test_flake.py::test_flake",
+            Vec::new(),
+            "AssertionError",
+            "intermittent bug",
+        );
+
+        let mut a = args(&proj, None);
+        a.seeds = 1;
+        a.store = Some(store_dir);
+        a.json = true;
+
+        let mut out = Vec::new();
+        let code = run_python_v2_repro_to(&a, &cap_path, &plan, None, &mut out).unwrap();
+        let rep: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(code, 1, "{rep}");
+        assert_eq!(rep["guidedOutcome"]["passed"], 0, "{rep}");
+        assert_eq!(
+            rep["verdict"]["verdict"], "flake_suspected",
+            "isolated pass must downgrade ProvenDeterministic to flake_suspected: {rep}"
+        );
+        let culprit_ranges = rep["culpritRanges"].as_array().unwrap();
+        assert!(
+            culprit_ranges.iter().all(|c| c["proven"] == false),
+            "downgraded verdict must suppress proven culprit ranges: {rep}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ah_rust_05_order_probe_requires_actual_predecessor_execution_before_victim() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::write(proj.join("tests/test_order.py"), "").unwrap();
+        let store_dir = tmp.path().join("store");
+
+        let fake_py = tmp.path().join("fake_py.sh");
+        // Isolated [victim] passes; multi-test [pred, victim] modes via FAKE_ORDER_MODE:
+        // - skipped: pred is `<skipped/>`, victim fails
+        // - deselected: only victim appears in JUnit, victim fails
+        // - reordered_after: victim executes BEFORE pred, victim fails
+        // - executed_before: pred passes BEFORE victim fails
+        fs::write(
+            &fake_py,
+            r#"#!/bin/sh
+if [ "$2" = "pytest" ]; then
+  junit=""
+  has_pred=0
+  for a in "$@"; do
+    case "$a" in
+      --junitxml=*) junit="${a#--junitxml=}" ;;
+      *test_pred*) has_pred=1 ;;
+    esac
+  done
+  if [ "$has_pred" = "1" ]; then
+    case "$FAKE_ORDER_MODE" in
+      skipped)
+        cat > "$junit" <<'XML'
+<testsuite tests="2" failures="1" skipped="1">
+  <testcase classname="tests.test_order" name="test_pred" time="0.00">
+    <skipped/>
+  </testcase>
+  <testcase classname="tests.test_order" name="test_victim" time="0.01">
+    <failure type="AssertionError" message="expected 2">tests/test_order.py:12: in test_victim
+E   AssertionError: expected 2</failure>
+  </testcase>
+</testsuite>
+XML
+        exit 1
+        ;;
+      deselected)
+        cat > "$junit" <<'XML'
+<testsuite tests="1" failures="1">
+  <testcase classname="tests.test_order" name="test_victim" time="0.01">
+    <failure type="AssertionError" message="expected 2">tests/test_order.py:12: in test_victim
+E   AssertionError: expected 2</failure>
+  </testcase>
+</testsuite>
+XML
+        exit 1
+        ;;
+      reordered_after)
+        cat > "$junit" <<'XML'
+<testsuite tests="2" failures="1">
+  <testcase classname="tests.test_order" name="test_victim" time="0.01">
+    <failure type="AssertionError" message="expected 2">tests/test_order.py:12: in test_victim
+E   AssertionError: expected 2</failure>
+  </testcase>
+  <testcase classname="tests.test_order" name="test_pred" time="0.01"/>
+</testsuite>
+XML
+        exit 1
+        ;;
+      executed_before)
+        cat > "$junit" <<'XML'
+<testsuite tests="2" failures="1">
+  <testcase classname="tests.test_order" name="test_pred" time="0.01"/>
+  <testcase classname="tests.test_order" name="test_victim" time="0.01">
+    <failure type="AssertionError" message="expected 2">tests/test_order.py:12: in test_victim
+E   AssertionError: expected 2</failure>
+  </testcase>
+</testsuite>
+XML
+        exit 1
+        ;;
+    esac
+  else
+    cat > "$junit" <<'XML'
+<testsuite tests="1" failures="0">
+  <testcase classname="tests.test_order" name="test_victim" time="0.01"/>
+</testsuite>
+XML
+    exit 0
+  fi
+fi
+
+exec /usr/bin/python3 -c '
+import json, os
+with open(os.environ["REWIND_CONFIG"]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as f:
+    f.write(json.dumps({"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}) + "\n")
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
+    json.dump({"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":1000,"targetReached":True,"validCompletion":True,"replayable":True,"failure":None}, f)
+'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cap_path = proj.join("cap.bin");
+        fs::write(&cap_path, b"dummy").unwrap();
+        let plan = make_python_repro_plan(
+            &proj,
+            &fake_py,
+            "tests/test_order.py::test_victim",
+            vec!["tests/test_order.py::test_pred"],
+            "AssertionError",
+            "expected 2",
+        );
+
+        let mut a = args(&proj, None);
+        a.seeds = 1;
+        a.store = Some(store_dir);
+        a.json = true;
+
+        let prev = env::var_os("FAKE_ORDER_MODE");
+        for bad_mode in ["skipped", "deselected", "reordered_after"] {
+            env::set_var("FAKE_ORDER_MODE", bad_mode);
+            let mut out = Vec::new();
+            let _code = run_python_v2_repro_to(&a, &cap_path, &plan, None, &mut out).unwrap();
+            let rep: Value = serde_json::from_slice(&out).unwrap();
+            assert_ne!(
+                rep["verdict"]["verdict"], "flake_proven",
+                "mode={bad_mode} must NOT certify FlakeProven(Order): {rep}"
+            );
+            assert_eq!(rep["orderProbe"]["orderDependent"], false, "{bad_mode}: {rep}");
+            assert_eq!(rep["orderProbe"]["shuffledFailures"], 0, "{bad_mode}: {rep}");
+            assert_eq!(
+                rep["orderProbe"]["runs"][0]["victimOutcome"], "failed_matching",
+                "{bad_mode}: victim matched signature, only lacked executed predecessor: {rep}"
+            );
+        }
+
+        env::set_var("FAKE_ORDER_MODE", "executed_before");
+        let mut out_ok = Vec::new();
+        let code_ok = run_python_v2_repro_to(&a, &cap_path, &plan, None, &mut out_ok).unwrap();
+        let rep_ok: Value = serde_json::from_slice(&out_ok).unwrap();
+        assert_eq!(code_ok, 1, "{rep_ok}");
+        assert_eq!(rep_ok["verdict"]["verdict"], "flake_proven", "{rep_ok}");
+        assert_eq!(rep_ok["verdict"]["kind"], "order", "{rep_ok}");
+        assert_eq!(rep_ok["orderProbe"]["orderDependent"], true, "{rep_ok}");
+        assert_eq!(rep_ok["orderProbe"]["shuffledFailures"], 2, "{rep_ok}");
+        assert_eq!(
+            rep_ok["orderProbe"]["failingOrder"],
+            serde_json::json!(["tests/test_order.py::test_pred", "tests/test_order.py::test_victim"]),
+            "{rep_ok}"
+        );
+
+        match prev {
+            Some(v) => env::set_var("FAKE_ORDER_MODE", v),
+            None => env::remove_var("FAKE_ORDER_MODE"),
         }
     }
 }

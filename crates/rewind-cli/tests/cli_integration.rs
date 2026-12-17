@@ -2901,18 +2901,20 @@ if echo "$target" | grep -q "suite.py"; then
   cat > "$run_dir/events.jsonl" <<EOF
 {"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
 {"step":1,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"suite.py:10","res":"","detail":""}
+{"step":2,"t":1,"tid":"T0","kind":"STEP","op":"ASSERTION_ENTRY","loc":"isolated.py:5","res":"isolated.py::test_x","detail":"AssertionError"}
 EOF
   cat > "$run_dir/.worker_result.json" <<EOF
-{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{"kind":"assertion","message":"polluted state","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+{"status":"fail","exitCode":1,"steps":2,"virtualTimeNs":10,"failure":{"kind":"assertion","message":"polluted state","step":2,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
 EOF
   exit 1
 else
   cat > "$run_dir/events.jsonl" <<EOF
 {"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
 {"step":1,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"isolated.py:5","res":"","detail":""}
+{"step":2,"t":1,"tid":"T0","kind":"STEP","op":"ASSERTION_ENTRY","loc":"isolated.py:5","res":"isolated.py::test_x","detail":""}
 EOF
   cat > "$run_dir/.worker_result.json" <<EOF
-{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":null}
+{"status":"pass","exitCode":0,"steps":2,"virtualTimeNs":10,"failure":null}
 EOF
   exit 0
 fi

@@ -3,8 +3,8 @@
 
 use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter, WorkerCommand};
 use crate::schema::{
-    tag_perturbation_and_signature, CanonicalEvent, EventKind, ExpectedSignature, RunRecord,
-    RunStatus, RuntimeKind, StrategyKind,
+    classify_outcome, tag_perturbation_and_signature, CanonicalEvent, EventKind, ExpectedSignature,
+    OutcomeBreakdown, OutcomeClass, RunRecord, RunStatus, RuntimeKind, StrategyKind,
 };
 use crate::store::RunStore;
 use anyhow::Result;
@@ -107,6 +107,10 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Result of forking from a single `(SleepSite, SleepScaleMode)` probe.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +120,8 @@ pub struct SleepSweepProbeResult {
     pub fork_from_step: u64,
     pub run_id: String,
     pub status: RunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_class: Option<OutcomeClass>,
     pub flipped: bool,
     pub failure_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,6 +145,8 @@ pub struct SleepSweepProbeResult {
 pub struct SleepSweepReport {
     pub baseline_run_id: String,
     pub baseline_status: RunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_outcome: Option<OutcomeClass>,
     pub discovered_sites: Vec<SleepSite>,
     pub probes: Vec<SleepSweepProbeResult>,
     pub flipping_sites: Vec<SleepSite>,
@@ -151,6 +159,14 @@ pub struct SleepSweepReport {
     pub signature_matched_runs: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub unmatched_failures: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub invalid_probes: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inconclusive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inconclusive_reason: Option<String>,
+    #[serde(default)]
+    pub outcome_breakdown: OutcomeBreakdown,
 }
 
 fn extract_delta_ns(detail: &str) -> Option<u64> {
@@ -256,6 +272,34 @@ pub fn execute_sleep_sweep_with_signature(
     baseline_req.no_cache = true;
 
     let baseline_rec = execute_single_run(store, adapter, &baseline_req)?;
+    let baseline_class = classify_outcome(&baseline_rec);
+    let mut outcome_breakdown = OutcomeBreakdown::default();
+    outcome_breakdown.add_outcome(baseline_class);
+    let retained_run_ids = vec![baseline_rec.run_id.clone()];
+
+    if !baseline_class.is_valid_run() {
+        return Ok(SleepSweepReport {
+            baseline_run_id: baseline_rec.run_id,
+            baseline_status: baseline_rec.status,
+            baseline_outcome: Some(baseline_class),
+            discovered_sites: Vec::new(),
+            probes: Vec::new(),
+            flipping_sites: Vec::new(),
+            retained_run_ids,
+            perturbation_induced_flips: 0,
+            original_race_flips: 0,
+            signature_matched_runs: 0,
+            unmatched_failures: 0,
+            invalid_probes: 0,
+            inconclusive: true,
+            inconclusive_reason: Some(format!(
+                "baseline probe ended with {} instead of a valid target outcome",
+                baseline_class
+            )),
+            outcome_breakdown,
+        });
+    }
+
     let baseline_dir = store.root().join(&baseline_rec.run_id);
     let events = if baseline_dir.join("events.jsonl").is_file() {
         store.read_run_events(&baseline_dir)?.0
@@ -267,11 +311,13 @@ pub fn execute_sleep_sweep_with_signature(
     let mut probes = Vec::new();
     let mut flipping_sites = Vec::new();
     let mut flipping_locs = BTreeSet::new();
-    let mut retained_run_ids = vec![baseline_rec.run_id.clone()];
+    let mut retained_run_ids = retained_run_ids;
     let mut perturbation_induced_flips = 0usize;
     let mut original_race_flips = 0usize;
     let mut signature_matched_runs = 0usize;
     let mut unmatched_failures = 0usize;
+    let mut invalid_probes = 0usize;
+    let mut first_invalid_reason: Option<String> = None;
 
     let modes = [
         SleepScaleMode::ZeroX,
@@ -326,7 +372,20 @@ pub fn execute_sleep_sweep_with_signature(
                 expected_signature,
                 Some(&format!("sleep_sweep:{}", mode.as_str())),
             );
-            let raw_flipped = probe_rec.status.is_pass() != baseline_rec.status.is_pass();
+            let probe_class = classify_outcome(&probe_rec);
+            outcome_breakdown.add_outcome(probe_class);
+            if !probe_class.is_valid_run() {
+                invalid_probes += 1;
+                if first_invalid_reason.is_none() {
+                    first_invalid_reason = Some(format!(
+                        "probe [{}] @ {} ended with {} instead of a valid target outcome",
+                        mode, site.loc, probe_class
+                    ));
+                }
+            }
+            let raw_flipped = baseline_class.is_valid_run()
+                && probe_class.is_valid_run()
+                && probe_class != baseline_class;
             // Making an unconditional sleep (`time.sleep` / `Thread.sleep`) never return always
             // causes a synthetic timeout/deadlock even when there is no race; do not report that
             // as a real flipping site unless a 0x/2x or non-perturbation probe also flipped.
@@ -343,13 +402,16 @@ pub fn execute_sleep_sweep_with_signature(
                     original_race_flips += 1;
                 }
             }
-            if probe_rec.signature_matched == Some(true) {
+            if probe_class == OutcomeClass::TargetFailure && probe_rec.signature_matched == Some(true)
+            {
                 signature_matched_runs += 1;
-            } else if !probe_rec.status.is_pass() && probe_rec.signature_matched == Some(false) {
+            } else if probe_class == OutcomeClass::TargetFailure
+                && probe_rec.signature_matched == Some(false)
+            {
                 unmatched_failures += 1;
             }
 
-            if flipped || !probe_rec.status.is_pass() {
+            if flipped || probe_class != OutcomeClass::TargetPass {
                 store.write_run_record(&store.root().join(&probe_rec.run_id), &probe_rec)?;
                 retained_run_ids.push(probe_rec.run_id.clone());
             } else {
@@ -366,6 +428,7 @@ pub fn execute_sleep_sweep_with_signature(
                 fork_from_step,
                 run_id: probe_rec.run_id,
                 status: probe_rec.status,
+                outcome_class: Some(probe_class),
                 flipped,
                 failure_message,
                 perturbation_induced: probe_rec.perturbation_induced,
@@ -381,12 +444,12 @@ pub fn execute_sleep_sweep_with_signature(
         // Only the JVM agent implements it, and only for plain sleeps.
         if template_req.runtime != RuntimeKind::Jvm
             || !is_unconditional_sleep(site)
-            || !baseline_rec.status.is_pass()
+            || baseline_class != OutcomeClass::TargetPass
         {
             continue;
         }
         let mode = SleepScaleMode::Starve;
-        let mut reported: Option<(u64, RunRecord, Option<u64>)> = None;
+        let mut reported: Option<(u64, RunRecord, OutcomeClass, Option<u64>)> = None;
         for seed in 0..STARVE_PROBE_SEEDS {
             let mut req = template_req.clone();
             req.mode = RunMode::Check;
@@ -408,18 +471,29 @@ pub fn execute_sleep_sweep_with_signature(
                 expected_signature,
                 Some(&format!("sleep_sweep:{}", mode.as_str())),
             );
-            let margin = if rec.status.is_pass() {
-                None
-            } else {
+            let rec_class = classify_outcome(&rec);
+            outcome_breakdown.add_outcome(rec_class);
+            if !rec_class.is_valid_run() {
+                invalid_probes += 1;
+                if first_invalid_reason.is_none() {
+                    first_invalid_reason = Some(format!(
+                        "probe [{}] @ {} (seed={}) ended with {} instead of a valid target outcome",
+                        mode, site.loc, seed, rec_class
+                    ));
+                }
+            }
+            let margin = if rec_class == OutcomeClass::TargetFailure {
                 let dir = store.root().join(&rec.run_id);
                 if dir.join("events.jsonl").is_file() {
                     starved_sleep_margin_ns(&store.read_run_events(&dir)?.0)
                 } else {
                     None
                 }
+            } else {
+                None
             };
-            if let Some((_, prev, _)) = reported.take() {
-                if prev.status.is_pass() {
+            if let Some((_, prev, prev_class, _)) = reported.take() {
+                if prev_class == OutcomeClass::TargetPass {
                     let _ = store.delete_run(&prev.run_id);
                 } else {
                     store.write_run_record(&store.root().join(&prev.run_id), &prev)?;
@@ -427,17 +501,17 @@ pub fn execute_sleep_sweep_with_signature(
                 }
             }
             let done = margin.is_some();
-            reported = Some((seed, rec, margin));
+            reported = Some((seed, rec, rec_class, margin));
             if done {
                 break;
             }
         }
-        let Some((seed, rec, margin)) = reported else {
+        let Some((seed, rec, rec_class, margin)) = reported else {
             continue;
         };
-        // Only a failure that followed a starved sleep is this site's flip; any other failure is
-        // retained and reported but not attributed to the sleep.
-        let flipped = margin.is_some();
+        // Only a valid target failure that followed a starved sleep is this site's flip; any other
+        // non-pass outcome is retained and reported separately without counting as a flip.
+        let flipped = rec_class == OutcomeClass::TargetFailure && margin.is_some();
         if flipped {
             if rec.perturbation_induced == Some(true) {
                 perturbation_induced_flips += 1;
@@ -445,12 +519,12 @@ pub fn execute_sleep_sweep_with_signature(
                 original_race_flips += 1;
             }
         }
-        if rec.signature_matched == Some(true) {
+        if rec_class == OutcomeClass::TargetFailure && rec.signature_matched == Some(true) {
             signature_matched_runs += 1;
-        } else if !rec.status.is_pass() && rec.signature_matched == Some(false) {
+        } else if rec_class == OutcomeClass::TargetFailure && rec.signature_matched == Some(false) {
             unmatched_failures += 1;
         }
-        if !rec.status.is_pass() {
+        if rec_class != OutcomeClass::TargetPass {
             store.write_run_record(&store.root().join(&rec.run_id), &rec)?;
             retained_run_ids.push(rec.run_id.clone());
         } else {
@@ -465,6 +539,7 @@ pub fn execute_sleep_sweep_with_signature(
             fork_from_step: 0,
             run_id: rec.run_id,
             status: rec.status,
+            outcome_class: Some(rec_class),
             flipped,
             failure_message: rec.failure.as_ref().map(|f| f.message.clone()),
             perturbation_induced: rec.perturbation_induced,
@@ -475,9 +550,17 @@ pub fn execute_sleep_sweep_with_signature(
         });
     }
 
+    let inconclusive = invalid_probes > 0 || outcome_breakdown.invalid_runs() > 0;
+    let inconclusive_reason = if inconclusive {
+        first_invalid_reason
+    } else {
+        None
+    };
+
     Ok(SleepSweepReport {
         baseline_run_id: baseline_rec.run_id,
         baseline_status: baseline_rec.status,
+        baseline_outcome: Some(baseline_class),
         discovered_sites,
         probes,
         flipping_sites,
@@ -486,6 +569,10 @@ pub fn execute_sleep_sweep_with_signature(
         original_race_flips,
         signature_matched_runs,
         unmatched_failures,
+        invalid_probes,
+        inconclusive,
+        inconclusive_reason,
+        outcome_breakdown,
     })
 }
 
@@ -945,5 +1032,160 @@ exit 0
         let (zero_x_rec, _) = store.read_run_record(&zero_x_probe.run_id).unwrap();
         assert_eq!(zero_x_rec.perturbation_induced, None);
         assert_eq!(zero_x_rec.signature_matched, Some(true));
+    }
+
+    struct InvalidProbeMockAdapter {
+        mode: &'static str,
+    }
+
+    impl WorkerAdapter for InvalidProbeMockAdapter {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            _run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let mode = self.mode;
+            let script = format!(
+                r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+run_mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+{{"step":1,"t":10,"tid":"T0","kind":"SLEEP","op":"Thread.sleep","loc":"SleepBug.java:15","res":"","detail":"delta_ns=5000000"}}
+EOF
+
+if [ "{mode}" = "invalid_baseline" ] && [ "$run_mode" = "run" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"harness_error","exitCode":2,"steps":0,"virtualTimeNs":0,"failure":{{"kind":"harness_error","message":"classpath missing","step":null,"thread":null,"location":null,"deadlock":null,"divergence":null}}}}
+EOF
+  exit 2
+fi
+
+if [ "$run_mode" = "fork" ] || ([ "{mode}" = "invalid_starve_margin" ] && [ "$REWIND_SLEEP_SCALE" = "starve" ]); then
+  if [ "{mode}" = "invalid_probes" ]; then
+    case "$REWIND_SLEEP_SCALE" in
+      0x)
+        cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"harness_error","exitCode":2,"steps":0,"virtualTimeNs":0,"failure":{{"kind":"harness_error","message":"agent crash","step":null,"thread":null,"location":null,"deadlock":null,"divergence":null}}}}
+EOF
+        exit 2
+        ;;
+      2x)
+        cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"divergence","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{{"kind":"divergence","message":"replay diverged","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+        exit 1
+        ;;
+      never)
+        cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"timeout","exitCode":1,"steps":1000,"virtualTimeNs":10,"failure":{{"kind":"step_budget_exhausted","message":"max_steps exceeded","step":1000,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+        exit 1
+        ;;
+    esac
+  elif [ "{mode}" = "invalid_starve_margin" ]; then
+    if [ "$REWIND_SLEEP_SCALE" = "starve" ]; then
+      cat >> "$run_dir/events.jsonl" <<EOF
+{{"step":2,"t":5000000,"tid":"T0","kind":"STEP","op":"diag.timing_margin","loc":"SleepBug.java:15","res":"timing_margin","detail":"timing_margin sleep_starved=true margin_ns=5000000"}}
+EOF
+      cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"error","exitCode":1,"steps":2,"virtualTimeNs":5000000,"failure":{{"kind":"instrumentation_abort","message":"aborted","step":2,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+      exit 1
+    fi
+  fi
+fi
+
+cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":5000010,"failure":null}}
+EOF
+exit 0
+"#
+            );
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
+    #[test]
+    fn ah_rust_01_sleep_sweep_excludes_invalid_outcomes_from_flips() {
+        // 1. Fork probes hitting HarnessError, Divergence, and StepBudgetExhausted must NOT
+        //    count as flips, must populate invalid_probes + outcome_breakdown, and mark inconclusive.
+        let dir1 = tempdir().unwrap();
+        let store1 = RunStore::new(dir1.path().to_path_buf());
+        let mut req1 = base_req("SleepBug");
+        req1.runtime = RuntimeKind::Python;
+        let rep1 = execute_sleep_sweep(
+            &store1,
+            &InvalidProbeMockAdapter {
+                mode: "invalid_probes",
+            },
+            &req1,
+        )
+        .unwrap();
+        assert_eq!(rep1.baseline_outcome, Some(OutcomeClass::TargetPass));
+        assert!(rep1.flipping_sites.is_empty(), "{rep1:?}");
+        assert_eq!(rep1.original_race_flips, 0);
+        assert_eq!(rep1.perturbation_induced_flips, 0);
+        assert_eq!(rep1.invalid_probes, 3);
+        assert!(rep1.inconclusive);
+        assert!(rep1.inconclusive_reason.is_some());
+        assert_eq!(rep1.outcome_breakdown.target_pass, 1);
+        assert_eq!(rep1.outcome_breakdown.harness_error, 1);
+        assert_eq!(rep1.outcome_breakdown.instrumentation_abort, 1);
+        assert_eq!(rep1.outcome_breakdown.step_budget_exhausted, 1);
+        assert!(rep1.probes.iter().all(|p| !p.flipped));
+        assert_eq!(
+            rep1.probes[0].outcome_class,
+            Some(OutcomeClass::HarnessError)
+        );
+        assert_eq!(
+            rep1.probes[1].outcome_class,
+            Some(OutcomeClass::InstrumentationAbort)
+        );
+        assert_eq!(
+            rep1.probes[2].outcome_class,
+            Some(OutcomeClass::StepBudgetExhausted)
+        );
+        assert_eq!(rep1.retained_run_ids.len(), 4);
+
+        // 2. Invalid baseline (HarnessError) aborts immediately as inconclusive with 0 probes.
+        let dir2 = tempdir().unwrap();
+        let store2 = RunStore::new(dir2.path().to_path_buf());
+        let rep2 = execute_sleep_sweep(
+            &store2,
+            &InvalidProbeMockAdapter {
+                mode: "invalid_baseline",
+            },
+            &req1,
+        )
+        .unwrap();
+        assert!(rep2.inconclusive);
+        assert_eq!(rep2.baseline_outcome, Some(OutcomeClass::HarnessError));
+        assert!(rep2.probes.is_empty());
+        assert!(rep2.flipping_sites.is_empty());
+        assert_eq!(rep2.outcome_breakdown.harness_error, 1);
+
+        // 3. Starve probe ending in InstrumentationAbort with diag.timing_margin must NOT flip.
+        let dir3 = tempdir().unwrap();
+        let store3 = RunStore::new(dir3.path().to_path_buf());
+        let req_jvm = base_req("SleepBug");
+        let rep3 = execute_sleep_sweep(
+            &store3,
+            &InvalidProbeMockAdapter {
+                mode: "invalid_starve_margin",
+            },
+            &req_jvm,
+        )
+        .unwrap();
+        assert!(rep3.flipping_sites.is_empty(), "{rep3:?}");
+        assert!(rep3.inconclusive);
+        assert_eq!(rep3.outcome_breakdown.instrumentation_abort, 4);
     }
 }

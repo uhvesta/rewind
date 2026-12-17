@@ -1,5 +1,5 @@
 use crate::artifact_diff::read_zip_entries_with_data;
-use crate::classfile::zip_scan::collect_directory_files_with_symlinks;
+use crate::classfile::zip_scan::{collect_directory_files_with_symlinks, ResourcePathKey};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -370,6 +370,7 @@ pub struct ClasspathDuplicate {
 
 #[derive(Clone)]
 struct ScannedCopy {
+    resource_path: String,
     classpath_index: usize,
     classpath_entry: String,
     sha256: String,
@@ -438,16 +439,16 @@ pub struct ClasspathEntryProblem {
 const NOT_AN_ARCHIVE: &str = "not a directory or JAR/ZIP archive";
 
 struct ClasspathScan {
-    class_index: BTreeMap<String, Vec<ScannedCopy>>,
-    resource_index: BTreeMap<String, Vec<ScannedCopy>>,
+    class_index: BTreeMap<ResourcePathKey, Vec<ScannedCopy>>,
+    resource_index: BTreeMap<ResourcePathKey, Vec<ScannedCopy>>,
     readable_entries: usize,
     problems: Vec<ClasspathEntryProblem>,
     notes: Vec<String>,
 }
 
 struct EntryScanData {
-    classes: Vec<(String, String, Vec<u8>)>,
-    resources: Vec<(String, String, Vec<u8>)>,
+    classes: Vec<(ResourcePathKey, String, String, Vec<u8>)>,
+    resources: Vec<(ResourcePathKey, String, String, Vec<u8>)>,
     notes: Vec<String>,
 }
 
@@ -600,7 +601,9 @@ fn scan_entry(
         let (files, dir_notes) = collect_directory_files_with_symlinks(entry)
             .map_err(|e| unreadable(&format!("failed walking directory: {e:#}")))?;
         notes.extend(dir_notes);
-        for (norm, full_path) in files {
+        for walked in files {
+            let norm = walked.rel_display;
+            let full_path = walked.full_path;
             if norm.is_empty() || norm.ends_with('/') {
                 continue;
             }
@@ -614,9 +617,9 @@ fn scan_entry(
             })?;
             let sha256 = sha256_prefixed(&bytes);
             if is_runtime_class {
-                classes.push((norm, sha256, bytes));
+                classes.push((walked.key, norm, sha256, bytes));
             } else {
-                resources.push((norm, sha256, bytes));
+                resources.push((walked.key, norm, sha256, bytes));
             }
         }
     } else {
@@ -689,12 +692,12 @@ fn scan_entry(
         classes.extend(
             selected_classes
                 .into_iter()
-                .map(|(path, (_, sha256, bytes))| (path, sha256, bytes)),
+                .map(|(path, (_, sha256, bytes))| (ResourcePathKey::Utf8(path.clone()), path, sha256, bytes)),
         );
         resources.extend(
             selected_resources
                 .into_iter()
-                .map(|(path, (_, sha256, bytes))| (path, sha256, bytes)),
+                .map(|(path, (_, sha256, bytes))| (ResourcePathKey::Utf8(path.clone()), path, sha256, bytes)),
         );
     }
     Ok(EntryScanData {
@@ -709,8 +712,8 @@ fn scan_classpath_with_release(
     include_metadata: bool,
     target_java_release: Option<u16>,
 ) -> ClasspathScan {
-    let mut class_index: BTreeMap<String, Vec<ScannedCopy>> = BTreeMap::new();
-    let mut resource_index: BTreeMap<String, Vec<ScannedCopy>> = BTreeMap::new();
+    let mut class_index: BTreeMap<ResourcePathKey, Vec<ScannedCopy>> = BTreeMap::new();
+    let mut resource_index: BTreeMap<ResourcePathKey, Vec<ScannedCopy>> = BTreeMap::new();
     let mut readable_entries = 0usize;
     let mut problems = Vec::new();
     let mut notes = Vec::new();
@@ -721,16 +724,18 @@ fn scan_classpath_with_release(
             Ok(data) => {
                 readable_entries += 1;
                 notes.extend(data.notes);
-                for (norm, sha256, bytes) in data.classes {
-                    class_index.entry(norm).or_default().push(ScannedCopy {
+                for (key, display_path, sha256, bytes) in data.classes {
+                    class_index.entry(key).or_default().push(ScannedCopy {
+                        resource_path: display_path,
                         classpath_index: cp_idx,
                         classpath_entry: cp_label.clone(),
                         sha256,
                         bytes,
                     });
                 }
-                for (norm, sha256, bytes) in data.resources {
-                    resource_index.entry(norm).or_default().push(ScannedCopy {
+                for (key, display_path, sha256, bytes) in data.resources {
+                    resource_index.entry(key).or_default().push(ScannedCopy {
+                        resource_path: display_path,
                         classpath_index: cp_idx,
                         classpath_entry: cp_label.clone(),
                         sha256,
@@ -1006,12 +1011,18 @@ fn to_classpath_copy(c: &ScannedCopy) -> ClasspathCopy {
     }
 }
 
-fn duplicates_from_index(index: &BTreeMap<String, Vec<ScannedCopy>>) -> Vec<ClasspathDuplicate> {
+fn duplicates_from_index(
+    index: &BTreeMap<ResourcePathKey, Vec<ScannedCopy>>,
+) -> Vec<ClasspathDuplicate> {
     let mut duplicates = Vec::new();
-    for (resource_path, copies) in index {
+    for (key, copies) in index {
         if copies.len() < 2 {
             continue;
         }
+        let resource_path = copies
+            .first()
+            .map(|c| c.resource_path.clone())
+            .unwrap_or_else(|| key.to_display_string());
         let is_class = resource_path.ends_with(".class");
         let first_sha = &copies[0].sha256;
         let bytes_differ = copies.iter().skip(1).any(|c| &c.sha256 != first_sha);
@@ -1021,7 +1032,7 @@ fn duplicates_from_index(index: &BTreeMap<String, Vec<ScannedCopy>>) -> Vec<Clas
             None
         };
         duplicates.push(ClasspathDuplicate {
-            resource_path: resource_path.clone(),
+            resource_path,
             is_class,
             bytes_differ,
             winner: to_classpath_copy(&copies[0]),
@@ -1917,7 +1928,7 @@ fn match_member_in_class_filtered(
 }
 
 struct AncestorWalkState<'a> {
-    class_index: &'a BTreeMap<String, Vec<ScannedCopy>>,
+    class_index: &'a BTreeMap<ResourcePathKey, Vec<ScannedCopy>>,
     kind: LinkageErrorKind,
     member_name: &'a str,
     member_desc: Option<&'a str>,
@@ -1946,8 +1957,8 @@ impl<'a> AncestorWalkState<'a> {
             return;
         }
 
-        let resource_path = format!("{internal_name}.class");
-        let Some(copies) = self.class_index.get(&resource_path) else {
+        let resource_key = ResourcePathKey::Utf8(format!("{internal_name}.class"));
+        let Some(copies) = self.class_index.get(&resource_key) else {
             if internal_name == "java/lang/Object" && !expect_interface {
                 let check_methods = matches!(
                     self.kind,
@@ -2016,7 +2027,7 @@ impl<'a> AncestorWalkState<'a> {
 fn inspect_member_with_inheritance(
     copy: &ScannedCopy,
     expected_internal_name: &str,
-    class_index: &BTreeMap<String, Vec<ScannedCopy>>,
+    class_index: &BTreeMap<ResourcePathKey, Vec<ScannedCopy>>,
     kind: LinkageErrorKind,
     member_name: &str,
     member_desc: Option<&str>,
@@ -2082,13 +2093,13 @@ fn inspect_member_with_inheritance(
 
 fn resolve_query(
     query: LinkageQuery,
-    class_index: &BTreeMap<String, Vec<ScannedCopy>>,
+    class_index: &BTreeMap<ResourcePathKey, Vec<ScannedCopy>>,
     entries_scanned: usize,
     unscanned_entries: usize,
 ) -> LinkageResolution {
     let internal_name = query.class_name.replace('.', "/");
-    let resource_path = format!("{internal_name}.class");
-    let Some(copies) = class_index.get(&resource_path) else {
+    let resource_key = ResourcePathKey::Utf8(format!("{internal_name}.class"));
+    let Some(copies) = class_index.get(&resource_key) else {
         let caveat = if unscanned_entries > 0 {
             format!(
                 " {unscanned_entries} missing/unreadable entry/entries were NOT scanned; the class may be there."
@@ -7514,5 +7525,74 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rep.resolutions[0].winner_has_member, Some(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ah_stat_10_non_utf8_directory_resources_do_not_produce_false_duplicates() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root_key = ResourcePathKey::Utf8(String::new());
+        let (k_80, d_80) = root_key.join_segment("", OsStr::from_bytes(b"res\x80.txt"));
+        let (k_81, d_81) = root_key.join_segment("", OsStr::from_bytes(b"res\x81.txt"));
+        let (k_fffd, d_fffd) = root_key.join_segment("", OsStr::new("res\u{FFFD}.txt"));
+
+        assert_eq!(d_80, "res\u{FFFD}.txt");
+        assert_eq!(d_81, "res\u{FFFD}.txt");
+        assert_eq!(d_fffd, "res\u{FFFD}.txt");
+
+        // Distinct non-UTF-8 keys in resource_index must NOT be grouped into a single duplicate.
+        let mut resource_index: BTreeMap<ResourcePathKey, Vec<ScannedCopy>> = BTreeMap::new();
+        for (idx, (key, disp, body)) in [
+            (k_80.clone(), d_80.clone(), b"80".as_slice()),
+            (k_81.clone(), d_81.clone(), b"81".as_slice()),
+            (k_fffd.clone(), d_fffd.clone(), b"fffd".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            resource_index.entry(key).or_default().push(ScannedCopy {
+                resource_path: disp,
+                classpath_index: idx,
+                classpath_entry: format!("dir{idx}"),
+                sha256: sha256_prefixed(body),
+                bytes: body.to_vec(),
+            });
+        }
+        assert!(
+            duplicates_from_index(&resource_index).is_empty(),
+            "distinct non-UTF-8 filenames must not collide into false duplicate"
+        );
+
+        // True duplicate (same raw bytes k_80 on another entry) IS reported, with lossy display string.
+        resource_index.entry(k_80).or_default().push(ScannedCopy {
+            resource_path: d_80,
+            classpath_index: 99,
+            classpath_entry: "dir_dup".to_string(),
+            sha256: sha256_prefixed(b"80_v2"),
+            bytes: b"80_v2".to_vec(),
+        });
+        let dups = duplicates_from_index(&resource_index);
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].resource_path, "res\u{FFFD}.txt");
+        assert!(dups[0].bytes_differ);
+
+        // End-to-end directory classpath audit when filesystem accepts raw non-UTF-8 names (Linux).
+        let dir = tempdir().unwrap();
+        let d1 = dir.path().join("cp1");
+        let d2 = dir.path().join("cp2");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        let f1 = d1.join(OsStr::from_bytes(b"cfg\x80.properties"));
+        let f2 = d2.join(OsStr::from_bytes(b"cfg\x81.properties"));
+        if fs::write(&f1, b"a=1\n").is_ok() && fs::write(&f2, b"a=2\n").is_ok() {
+            let report = audit_classpath(&[d1, d2], &[]).unwrap();
+            assert!(
+                report.duplicates.is_empty(),
+                "distinct non-UTF-8 files across classpath dirs must not report duplicate: {:?}",
+                report.duplicates
+            );
+        }
     }
 }

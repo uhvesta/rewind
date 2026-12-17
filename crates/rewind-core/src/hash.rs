@@ -2065,6 +2065,7 @@ const ZIP_LFH_SIG: u32 = 0x0403_4b50;
 const MAX_JAR_CD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_JAR_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
+#[derive(Debug, Eq, PartialEq)]
 enum JarManifestRead {
     Found(Vec<u8>),
     Absent,
@@ -2212,6 +2213,15 @@ fn read_jar_manifest_bytes(jar_path: &Path) -> std::io::Result<JarManifestRead> 
     file.seek(SeekFrom::Start(cd_offset))?;
     file.read_exact(&mut cd_buf)?;
 
+    struct ManifestCdEntry {
+        compression_method: u16,
+        crc32: u32,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        local_header_offset: u64,
+    }
+
+    let mut last_manifest: Option<ManifestCdEntry> = None;
     let mut cd_pos = 0usize;
     while cd_pos < cd_buf.len() {
         if cd_pos + 46 > cd_buf.len()
@@ -2238,74 +2248,85 @@ fn read_jar_manifest_bytes(jar_path: &Path) -> std::io::Result<JarManifestRead> 
             return Ok(JarManifestRead::CorruptOrUnsupported);
         }
 
-        let name = String::from_utf8_lossy(&cd_buf[name_start..extra_start]);
-        if name.eq_ignore_ascii_case("META-INF/MANIFEST.MF") {
+        if cd_buf[name_start..extra_start].eq_ignore_ascii_case(b"META-INF/MANIFEST.MF") {
             apply_zip64_extra_fields(
                 &cd_buf[extra_start..comment_start],
                 &mut uncompressed_size,
                 &mut compressed_size,
                 &mut local_header_offset,
             );
-            if compressed_size > MAX_JAR_MANIFEST_BYTES
-                || uncompressed_size > MAX_JAR_MANIFEST_BYTES
-                || local_header_offset
-                    .checked_add(30)
-                    .is_none_or(|end| end > file_len)
-            {
-                return Ok(JarManifestRead::CorruptOrUnsupported);
-            }
-            let mut lfh = [0u8; 30];
-            file.seek(SeekFrom::Start(local_header_offset))?;
-            file.read_exact(&mut lfh)?;
-            if read_u32_le_slice(&lfh, 0) != Some(ZIP_LFH_SIG) {
-                return Ok(JarManifestRead::CorruptOrUnsupported);
-            }
-            let lfh_name_len = u64::from(read_u16_le_slice(&lfh, 26).unwrap_or(0));
-            let lfh_extra_len = u64::from(read_u16_le_slice(&lfh, 28).unwrap_or(0));
-            let Some(payload_start) = local_header_offset
-                .checked_add(30)
-                .and_then(|v| v.checked_add(lfh_name_len))
-                .and_then(|v| v.checked_add(lfh_extra_len))
-            else {
-                return Ok(JarManifestRead::CorruptOrUnsupported);
-            };
-            if payload_start
-                .checked_add(compressed_size)
-                .is_none_or(|end| end > file_len)
-            {
-                return Ok(JarManifestRead::CorruptOrUnsupported);
-            }
-            let mut payload = vec![0u8; compressed_size as usize];
-            file.seek(SeekFrom::Start(payload_start))?;
-            file.read_exact(&mut payload)?;
-
-            return Ok(match compression_method {
-                0 => {
-                    if payload.len() as u64 != uncompressed_size
-                        || crate::artifact_diff::crc32_ieee(&payload) != crc32
-                    {
-                        JarManifestRead::CorruptOrUnsupported
-                    } else {
-                        JarManifestRead::Found(payload)
-                    }
-                }
-                8 => match crate::artifact_diff::inflate_raw(&payload) {
-                    Ok(inflated)
-                        if inflated.len() as u64 == uncompressed_size
-                            && crate::artifact_diff::crc32_ieee(&inflated) == crc32 =>
-                    {
-                        JarManifestRead::Found(inflated)
-                    }
-                    _ => JarManifestRead::CorruptOrUnsupported,
-                },
-                _ => JarManifestRead::CorruptOrUnsupported,
+            last_manifest = Some(ManifestCdEntry {
+                compression_method,
+                crc32,
+                compressed_size,
+                uncompressed_size,
+                local_header_offset,
             });
         }
 
         cd_pos = next_pos;
     }
 
-    Ok(JarManifestRead::Absent)
+    let Some(cand) = last_manifest else {
+        return Ok(JarManifestRead::Absent);
+    };
+
+    if cand.compressed_size > MAX_JAR_MANIFEST_BYTES
+        || cand.uncompressed_size > MAX_JAR_MANIFEST_BYTES
+        || cand
+            .local_header_offset
+            .checked_add(30)
+            .is_none_or(|end| end > file_len)
+    {
+        return Ok(JarManifestRead::CorruptOrUnsupported);
+    }
+    let mut lfh = [0u8; 30];
+    file.seek(SeekFrom::Start(cand.local_header_offset))?;
+    file.read_exact(&mut lfh)?;
+    if read_u32_le_slice(&lfh, 0) != Some(ZIP_LFH_SIG) {
+        return Ok(JarManifestRead::CorruptOrUnsupported);
+    }
+    let lfh_name_len = u64::from(read_u16_le_slice(&lfh, 26).unwrap_or(0));
+    let lfh_extra_len = u64::from(read_u16_le_slice(&lfh, 28).unwrap_or(0));
+    let Some(payload_start) = cand
+        .local_header_offset
+        .checked_add(30)
+        .and_then(|v| v.checked_add(lfh_name_len))
+        .and_then(|v| v.checked_add(lfh_extra_len))
+    else {
+        return Ok(JarManifestRead::CorruptOrUnsupported);
+    };
+    if payload_start
+        .checked_add(cand.compressed_size)
+        .is_none_or(|end| end > file_len)
+    {
+        return Ok(JarManifestRead::CorruptOrUnsupported);
+    }
+    let mut payload = vec![0u8; cand.compressed_size as usize];
+    file.seek(SeekFrom::Start(payload_start))?;
+    file.read_exact(&mut payload)?;
+
+    Ok(match cand.compression_method {
+        0 => {
+            if payload.len() as u64 != cand.uncompressed_size
+                || crate::artifact_diff::crc32_ieee(&payload) != cand.crc32
+            {
+                JarManifestRead::CorruptOrUnsupported
+            } else {
+                JarManifestRead::Found(payload)
+            }
+        }
+        8 => match crate::artifact_diff::inflate_raw(&payload) {
+            Ok(inflated)
+                if inflated.len() as u64 == cand.uncompressed_size
+                    && crate::artifact_diff::crc32_ieee(&inflated) == cand.crc32 =>
+            {
+                JarManifestRead::Found(inflated)
+            }
+            _ => JarManifestRead::CorruptOrUnsupported,
+        },
+        _ => JarManifestRead::CorruptOrUnsupported,
+    })
 }
 
 fn split_manifest_byte_lines(bytes: &[u8]) -> Vec<&[u8]> {
@@ -10046,5 +10067,61 @@ mod tests {
             dst.extend_from_slice(b"\r\n ");
             dst.extend_from_slice(suffix);
         }
+    }
+
+    #[test]
+    fn ah_stat_05_read_jar_manifest_bytes_uses_last_matching_entry_like_jvm_and_scanners() {
+        let dir = tempdir().unwrap();
+        let agent = dir.path().join("agent.jar");
+        fs::write(&agent, build_test_jar(&[("Agent.class", b"a", false)])).unwrap();
+
+        let first_dep = dir.path().join("first.jar");
+        let last_dep = dir.path().join("last.jar");
+        fs::write(&first_dep, build_test_jar(&[("First.class", b"f1", false)])).unwrap();
+        fs::write(&last_dep, build_test_jar(&[("Last.class", b"l1", false)])).unwrap();
+
+        let dup_mf_jar = dir.path().join("dup-mf.jar");
+        let first_mf = b"Manifest-Version: 1.0\r\nClass-Path: first.jar\r\n";
+        let last_mf = b"Manifest-Version: 1.0\r\nClass-Path: last.jar\r\n";
+        fs::write(
+            &dup_mf_jar,
+            build_test_jar(&[
+                ("META-INF/MANIFEST.MF", first_mf, false),
+                ("meta-inf/manifest.mf", last_mf, true),
+            ]),
+        )
+        .unwrap();
+
+        let read_res = read_jar_manifest_bytes(&dup_mf_jar).unwrap();
+        assert_eq!(read_res, JarManifestRead::Found(last_mf.to_vec()));
+
+        let hash_cp = || {
+            hash_jvm_inputs_with_config(
+                &agent,
+                std::slice::from_ref(&dup_mf_jar),
+                "21.0.5",
+                "MainTest#t",
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+            )
+            .unwrap()
+        };
+
+        let h1 = hash_cp();
+        assert!(!is_uncacheable_inputs_hash(&h1));
+
+        // Mutating the shadowed first manifest's Class-Path target must NOT affect inputs_hash,
+        // while mutating the winning last manifest's Class-Path target MUST invalidate it.
+        fs::write(&first_dep, build_test_jar(&[("First.class", b"f2", false)])).unwrap();
+        assert_eq!(h1, hash_cp());
+
+        fs::write(&last_dep, build_test_jar(&[("Last.class", b"l2", false)])).unwrap();
+        let h2 = hash_cp();
+        assert_ne!(h1, h2);
     }
 }

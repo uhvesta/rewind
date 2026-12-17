@@ -81,6 +81,9 @@ static _Atomic int g_trace_header_fd = -1;
 static RewindReentrantLock g_trace_fd_lock = {0};
 static _Atomic uint32_t g_trace_fd_writers = 0;
 static _Atomic uint64_t g_file_seq = 0;
+static _Atomic uint64_t g_dropped_events = 0;
+static _Atomic uint64_t g_pending_sink_dropped = 0;
+static _Atomic bool g_pending_trace_incomplete = false;
 static _Atomic bool g_trace_sink_error = false;
 static _Atomic bool g_file_sink_configured = false;
 static _Atomic bool g_fd_table_unshared = false;
@@ -627,6 +630,9 @@ static void rewind_atfork_child(void) {
         g_dropped_during_fd_swap = false;
         g_trace_file_path[0] = '\0';
         atomic_store_explicit(&g_file_seq, 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_dropped_events, 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_pending_sink_dropped, 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_pending_trace_incomplete, false, memory_order_relaxed);
         atomic_store_explicit(&g_init_state, 0, memory_order_release);
     }
     rewind_unlock_spawn();
@@ -745,13 +751,17 @@ static bool rewind_init_shm(void) {
                 return false;
             }
 
+            uint64_t pending_drop = atomic_exchange_explicit(
+                &g_pending_sink_dropped, 0u, memory_order_acq_rel);
+            bool pending_inc = atomic_exchange_explicit(
+                &g_pending_trace_incomplete, false, memory_order_acq_rel);
             RewindTraceRingHeader *hdr = (RewindTraceRingHeader *)addr;
             hdr->version = REWIND_TRACE_VERSION;
             hdr->slot_size = REWIND_TRACE_SLOT_SIZE;
             hdr->slot_count = slot_count;
-            hdr->flags = 0u;
+            hdr->flags = pending_inc ? (uint32_t)REWIND_TRACE_HDR_FLAG_INCOMPLETE : 0u;
             atomic_store_explicit(&hdr->head, 0u, memory_order_relaxed);
-            atomic_store_explicit(&hdr->dropped, 0u, memory_order_relaxed);
+            atomic_store_explicit(&hdr->dropped, pending_drop, memory_order_relaxed);
             atomic_store_explicit(&hdr->written, 0u, memory_order_relaxed);
             memset(hdr->reserved, 0, sizeof(hdr->reserved));
             memcpy(&hdr->magic[1], &REWIND_TRACE_MAGIC[1], REWIND_TRACE_MAGIC_LEN - 1u);
@@ -839,6 +849,19 @@ static bool rewind_init_shm(void) {
             rechecked_slots != active_slots) {
             (void)munmap(addr, ring_bytes);
             return false;
+        }
+
+        uint64_t pending_drop = atomic_exchange_explicit(
+            &g_pending_sink_dropped, 0u, memory_order_acq_rel);
+        bool pending_inc = atomic_exchange_explicit(
+            &g_pending_trace_incomplete, false, memory_order_acq_rel);
+        if (pending_drop > 0u) {
+            atomic_fetch_add_explicit(&hdr->dropped, pending_drop, memory_order_relaxed);
+        }
+        if (pending_inc) {
+            __atomic_fetch_or(&hdr->flags,
+                              (uint32_t)REWIND_TRACE_HDR_FLAG_INCOMPLETE,
+                              __ATOMIC_RELEASE);
         }
 
         g_shm_ring = hdr;
@@ -935,8 +958,22 @@ static bool rewind_pwrite_exact(int fd, const void *buf, size_t len, off_t offse
     return true;
 }
 
+static void rewind_clear_nonblock(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    int flags = fcntl(fd, F_GETFL);
+    if (flags >= 0 && (flags & O_NONBLOCK) != 0) {
+        (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    }
+}
+
 static void rewind_patch_file_header_flags_fd(int hfd, uint32_t add_flags) {
     if (hfd < 0) {
+        return;
+    }
+    struct stat hst;
+    if (fstat(hfd, &hst) != 0 || !S_ISREG(hst.st_mode)) {
         return;
     }
     int prev_in_hook = t_in_hook;
@@ -948,6 +985,38 @@ static void rewind_patch_file_header_flags_fd(int hfd, uint32_t add_flags) {
         (void)rewind_pwrite_exact(
             hfd, &new_flags, sizeof(new_flags),
             (off_t)offsetof(RewindTraceRingHeader, flags));
+    }
+    t_in_hook = prev_in_hook;
+}
+
+static void rewind_patch_file_header_dropped_incomplete_fd(int hfd,
+                                                           uint64_t add_dropped,
+                                                           bool mark_incomplete) {
+    if (hfd < 0 || (add_dropped == 0u && !mark_incomplete)) {
+        return;
+    }
+    struct stat hst;
+    if (fstat(hfd, &hst) != 0 || !S_ISREG(hst.st_mode)) {
+        return;
+    }
+    int prev_in_hook = t_in_hook;
+    t_in_hook = 1;
+    RewindTraceRingHeader hdr;
+    if (rewind_pread_exact(hfd, &hdr, sizeof(hdr), 0) &&
+        memcmp(hdr.magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN) == 0) {
+        if (mark_incomplete && (hdr.flags & REWIND_TRACE_HDR_FLAG_INCOMPLETE) == 0u) {
+            uint32_t new_flags = hdr.flags | REWIND_TRACE_HDR_FLAG_INCOMPLETE;
+            (void)rewind_pwrite_exact(
+                hfd, &new_flags, sizeof(new_flags),
+                (off_t)offsetof(RewindTraceRingHeader, flags));
+        }
+        if (add_dropped > 0u) {
+            uint64_t cur_dropped = atomic_load_explicit(&hdr.dropped, memory_order_relaxed);
+            uint64_t new_dropped = cur_dropped + add_dropped;
+            (void)rewind_pwrite_exact(
+                hfd, &new_dropped, sizeof(new_dropped),
+                (off_t)offsetof(RewindTraceRingHeader, dropped));
+        }
     }
     t_in_hook = prev_in_hook;
 }
@@ -967,12 +1036,74 @@ static void rewind_patch_file_header_flags_locked(uint32_t add_flags) {
     }
     int prev_in_hook = t_in_hook;
     t_in_hook = 1;
-    hfd = rewind_raw_open(g_trace_file_path, O_RDWR | O_CLOEXEC, 0);
+    hfd = rewind_raw_open(g_trace_file_path, O_RDWR | O_CLOEXEC | O_NONBLOCK, 0);
     if (hfd >= 0) {
-        rewind_patch_file_header_flags_fd(hfd, add_flags);
+        struct stat hst;
+        if (fstat(hfd, &hst) == 0 && S_ISREG(hst.st_mode)) {
+            rewind_clear_nonblock(hfd);
+            rewind_patch_file_header_flags_fd(hfd, add_flags);
+        }
         (void)rewind_raw_close(hfd);
     }
     t_in_hook = prev_in_hook;
+    errno = saved_errno;
+}
+
+static void rewind_note_dropped_incomplete(uint64_t count) {
+    if (count == 0u) {
+        return;
+    }
+    int saved_errno = errno;
+    atomic_fetch_add_explicit(&g_dropped_events, count, memory_order_relaxed);
+    if (g_shm_ring != NULL) {
+        atomic_fetch_add_explicit(&g_shm_ring->dropped, count, memory_order_relaxed);
+        __atomic_fetch_or(&g_shm_ring->flags,
+                          (uint32_t)REWIND_TRACE_HDR_FLAG_INCOMPLETE,
+                          __ATOMIC_RELEASE);
+        errno = saved_errno;
+        return;
+    }
+    if (!atomic_load_explicit(&g_file_sink_configured, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&g_pending_sink_dropped, count, memory_order_relaxed);
+        atomic_store_explicit(&g_pending_trace_incomplete, true, memory_order_release);
+        errno = saved_errno;
+        return;
+    }
+    int old_cancel_state = PTHREAD_CANCEL_ENABLE;
+    int cancel_rc = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
+    rewind_lock_trace_fd();
+    if (g_shm_ring != NULL) {
+        atomic_fetch_add_explicit(&g_shm_ring->dropped, count, memory_order_relaxed);
+        __atomic_fetch_or(&g_shm_ring->flags,
+                          (uint32_t)REWIND_TRACE_HDR_FLAG_INCOMPLETE,
+                          __ATOMIC_RELEASE);
+    } else if (atomic_load_explicit(&g_file_sink_configured, memory_order_acquire) &&
+               !atomic_load_explicit(&g_fd_table_unshared, memory_order_acquire) &&
+               !atomic_load_explicit(&g_trace_sink_error, memory_order_acquire)) {
+        int hfd = atomic_load_explicit(&g_trace_header_fd, memory_order_acquire);
+        if (hfd >= 0) {
+            rewind_patch_file_header_dropped_incomplete_fd(hfd, count, true);
+        } else if (g_trace_file_path[0] != '\0') {
+            int prev_in_hook = t_in_hook;
+            t_in_hook = 1;
+            hfd = rewind_raw_open(
+                g_trace_file_path, O_RDWR | O_CLOEXEC | O_NONBLOCK, 0);
+            if (hfd >= 0) {
+                struct stat hst;
+                if (fstat(hfd, &hst) == 0 && S_ISREG(hst.st_mode)) {
+                    rewind_clear_nonblock(hfd);
+                    rewind_patch_file_header_dropped_incomplete_fd(hfd, count, true);
+                }
+                (void)rewind_raw_close(hfd);
+            }
+            t_in_hook = prev_in_hook;
+        }
+    }
+    rewind_unlock_trace_fd();
+    if (cancel_rc == 0) {
+        int unused_state = 0;
+        pthread_setcancelstate(old_cancel_state, &unused_state);
+    }
     errno = saved_errno;
 }
 
@@ -1461,16 +1592,24 @@ static bool rewind_init_file(void) {
     struct stat st;
     int n;
 
-    if (rewind_raw_stat(resolved_file_env, &st) == 0 && S_ISDIR(st.st_mode)) {
-        size_t dir_len = strlen(resolved_file_env);
-        while (dir_len > 1u && resolved_file_env[dir_len - 1u] == '/') {
-            dir_len--;
-        }
-        if (dir_len == 1u && resolved_file_env[0] == '/') {
-            n = snprintf(path_buf, path_cap, "/rewind-trace.%u.bin", pid);
+    if (rewind_raw_stat(resolved_file_env, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            size_t dir_len = strlen(resolved_file_env);
+            while (dir_len > 1u && resolved_file_env[dir_len - 1u] == '/') {
+                dir_len--;
+            }
+            if (dir_len == 1u && resolved_file_env[0] == '/') {
+                n = snprintf(path_buf, path_cap, "/rewind-trace.%u.bin", pid);
+            } else {
+                n = snprintf(path_buf, path_cap, "%.*s/rewind-trace.%u.bin",
+                             (int)dir_len, resolved_file_env, pid);
+            }
+        } else if (!S_ISREG(st.st_mode)) {
+            atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
+            rewind_scratch_leave(scratch_mark, scratch_entered);
+            return false;
         } else {
-            n = snprintf(path_buf, path_cap, "%.*s/rewind-trace.%u.bin",
-                         (int)dir_len, resolved_file_env, pid);
+            n = snprintf(path_buf, path_cap, "%s.%u", resolved_file_env, pid);
         }
     } else {
         n = snprintf(path_buf, path_cap, "%s.%u", resolved_file_env, pid);
@@ -1491,11 +1630,12 @@ static bool rewind_init_file(void) {
     int fd = -1;
     int hfd = -1;
     for (int attempt = 0; attempt < 2; attempt++) {
-        fd = rewind_raw_open(path_buf, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        fd = rewind_raw_open(
+            path_buf, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NONBLOCK, 0600);
         if (fd < 0) {
             break;
         }
-        hfd = rewind_raw_open(path_buf, O_RDWR | O_CLOEXEC, 0);
+        hfd = rewind_raw_open(path_buf, O_RDWR | O_CLOEXEC | O_NONBLOCK, 0);
         if (hfd < 0) {
             int open_err = errno;
             (void)rewind_raw_close(fd);
@@ -1507,6 +1647,13 @@ static bool rewind_init_file(void) {
         }
         struct stat hst;
         if (fstat(fd, &st) != 0 || fstat(hfd, &hst) != 0) {
+            (void)rewind_raw_close(hfd);
+            (void)rewind_raw_close(fd);
+            fd = -1;
+            hfd = -1;
+            break;
+        }
+        if (!S_ISREG(st.st_mode) || !S_ISREG(hst.st_mode)) {
             (void)rewind_raw_close(hfd);
             (void)rewind_raw_close(fd);
             fd = -1;
@@ -1536,6 +1683,8 @@ static bool rewind_init_file(void) {
         return false;
     }
 
+    rewind_clear_nonblock(fd);
+    rewind_clear_nonblock(hfd);
     fd = rewind_move_to_high_fd_cloexec(fd);
     hfd = rewind_move_to_high_fd_cloexec(hfd);
 
@@ -1562,6 +1711,13 @@ static bool rewind_init_file(void) {
     atomic_store_explicit(&g_trace_fd, fd, memory_order_release);
     atomic_store_explicit(&g_trace_header_fd, hfd, memory_order_release);
     atomic_store_explicit(&g_file_sink_configured, true, memory_order_release);
+    uint64_t pending_drop = atomic_exchange_explicit(
+        &g_pending_sink_dropped, 0u, memory_order_acq_rel);
+    bool pending_inc = atomic_exchange_explicit(
+        &g_pending_trace_incomplete, false, memory_order_acq_rel);
+    if (pending_drop > 0u || pending_inc) {
+        rewind_patch_file_header_dropped_incomplete_fd(hfd, pending_drop, pending_inc);
+    }
     rewind_unlock_trace_fd();
     rewind_scratch_leave(scratch_mark, scratch_entered);
     return true;
@@ -1820,6 +1976,7 @@ static void rewind_trace_emit_pair(uint8_t opcode,
 
         if (!rewind_shm_acquire_slots(hdr, slots, mask, base, n_slots)) {
             atomic_fetch_add_explicit(&hdr->dropped, 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_dropped_events, 1u, memory_order_relaxed);
             rewind_scratch_leave(scratch_mark, scratch_entered);
             return;
         }
@@ -2432,6 +2589,7 @@ typedef struct {
     bool has_overridden_high_fd;
     int first_open_idx;
     int last_open_idx;
+    uint64_t dropped_opens;
     char dir_buf[4096];
 } RewindSpawnActionsEntry;
 
@@ -2465,12 +2623,14 @@ static void rewind_spawn_free_opens_locked(RewindSpawnActionsEntry *slot) {
     }
     slot->first_open_idx = -1;
     slot->last_open_idx = -1;
+    slot->dropped_opens = 0u;
 }
 
 static void rewind_spawn_record_init(const posix_spawn_file_actions_t *fa) {
     if (fa == NULL) {
         return;
     }
+    bool exhausted = false;
     rewind_lock_spawn();
     RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(fa);
     if (slot != NULL) {
@@ -2490,8 +2650,14 @@ static void rewind_spawn_record_init(const posix_spawn_file_actions_t *fa) {
         slot->base_fd = -1;
         slot->first_open_idx = -1;
         slot->last_open_idx = -1;
+        slot->dropped_opens = 0u;
+    } else {
+        exhausted = true;
     }
     rewind_unlock_spawn();
+    if (exhausted) {
+        rewind_note_dropped_incomplete(1u);
+    }
 }
 
 static void rewind_spawn_record_destroy(const posix_spawn_file_actions_t *fa) {
@@ -2514,6 +2680,7 @@ static void rewind_spawn_record_fd_override(const posix_spawn_file_actions_t *fa
     if (fa == NULL) {
         return;
     }
+    bool missing_slot = false;
     rewind_lock_spawn();
     RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(fa);
     if (slot != NULL) {
@@ -2522,8 +2689,13 @@ static void rewind_spawn_record_fd_override(const posix_spawn_file_actions_t *fa
         } else if (fd >= 64) {
             slot->has_overridden_high_fd = true;
         }
+    } else {
+        missing_slot = true;
     }
     rewind_unlock_spawn();
+    if (missing_slot) {
+        rewind_note_dropped_incomplete(1u);
+    }
 }
 
 static void rewind_spawn_record_open(const posix_spawn_file_actions_t *fa,
@@ -2532,6 +2704,7 @@ static void rewind_spawn_record_open(const posix_spawn_file_actions_t *fa,
     if (fa == NULL || path == NULL || path[0] == '\0') {
         return;
     }
+    uint64_t dropped_now = 0u;
     rewind_lock_spawn();
     RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(fa);
     if (slot != NULL) {
@@ -2607,15 +2780,24 @@ static void rewind_spawn_record_open(const posix_spawn_file_actions_t *fa,
                 g_spawn_open_pool[slot->last_open_idx].next_idx = free_idx;
                 slot->last_open_idx = free_idx;
             }
+        } else {
+            slot->dropped_opens++;
+            dropped_now = 1u;
         }
+    } else {
+        dropped_now = 1u;
     }
     rewind_unlock_spawn();
+    if (dropped_now > 0u) {
+        rewind_note_dropped_incomplete(dropped_now);
+    }
 }
 
 static void rewind_spawn_record_chdir(const posix_spawn_file_actions_t *fa, const char *path) {
     if (fa == NULL) {
         return;
     }
+    bool missing_slot = false;
     rewind_lock_spawn();
     RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(fa);
     if (slot != NULL) {
@@ -2655,14 +2837,20 @@ static void rewind_spawn_record_chdir(const posix_spawn_file_actions_t *fa, cons
                 }
             }
         }
+    } else {
+        missing_slot = true;
     }
     rewind_unlock_spawn();
+    if (missing_slot) {
+        rewind_note_dropped_incomplete(1u);
+    }
 }
 
 static void rewind_spawn_record_fchdir(const posix_spawn_file_actions_t *fa, int fd) {
     if (fa == NULL) {
         return;
     }
+    bool missing_slot = false;
     rewind_lock_spawn();
     RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(fa);
     if (slot != NULL) {
@@ -2682,8 +2870,13 @@ static void rewind_spawn_record_fchdir(const posix_spawn_file_actions_t *fa, int
             slot->base_fd = fd;
             slot->dir_buf[0] = '\0';
         }
+    } else {
+        missing_slot = true;
     }
     rewind_unlock_spawn();
+    if (missing_slot) {
+        rewind_note_dropped_incomplete(1u);
+    }
 }
 
 static bool rewind_spawn_resolve_cwd_buf(const posix_spawn_file_actions_t *file_actions,
@@ -2973,6 +3166,8 @@ static void rewind_trace_emit_posix_spawn_opens(const posix_spawn_file_actions_t
     }
 
     int cur_idx = -1;
+    bool missing_slot = false;
+    uint64_t dropped_opens = 0u;
     for (size_t step = 0; step < REWIND_SPAWN_OPEN_POOL_CAP; step++) {
         int oflag = 0;
         bool cwd_unresolved = false;
@@ -2983,7 +3178,12 @@ static void rewind_trace_emit_posix_spawn_opens(const posix_spawn_file_actions_t
         rewind_lock_spawn();
         RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(file_actions);
         if (step == 0u) {
-            cur_idx = (slot != NULL) ? slot->first_open_idx : -1;
+            if (slot == NULL) {
+                missing_slot = true;
+            } else {
+                cur_idx = slot->first_open_idx;
+                dropped_opens = slot->dropped_opens;
+            }
         }
         if (slot != NULL && cur_idx >= 0 && (size_t)cur_idx < REWIND_SPAWN_OPEN_POOL_CAP) {
             const RewindSpawnOpenAction *node = &g_spawn_open_pool[cur_idx];
@@ -3035,6 +3235,40 @@ static void rewind_trace_emit_posix_spawn_opens(const posix_spawn_file_actions_t
             } else if (snprintf(req_buf, req_cap, "<unresolved-spawn-cwd>/%s", act_path) > 0) {
                 rewind_trace_emit_pair(opcode, req_buf, NULL);
             }
+        }
+    }
+
+    if (cur_idx >= 0) {
+        rewind_note_dropped_incomplete(1u);
+    } else if (missing_slot) {
+        if (atomic_load_explicit(&g_dropped_events, memory_order_acquire) == 0u) {
+            rewind_note_dropped_incomplete(1u);
+        } else {
+            if (g_shm_ring != NULL) {
+                __atomic_fetch_or(&g_shm_ring->flags,
+                                  (uint32_t)REWIND_TRACE_HDR_FLAG_INCOMPLETE,
+                                  __ATOMIC_RELEASE);
+            } else if (atomic_load_explicit(&g_file_sink_configured, memory_order_acquire)) {
+                rewind_lock_trace_fd();
+                int hfd = atomic_load_explicit(&g_trace_header_fd, memory_order_acquire);
+                if (hfd >= 0) {
+                    rewind_patch_file_header_dropped_incomplete_fd(hfd, 0u, true);
+                }
+                rewind_unlock_trace_fd();
+            }
+        }
+    } else if (dropped_opens > 0u) {
+        if (g_shm_ring != NULL) {
+            __atomic_fetch_or(&g_shm_ring->flags,
+                              (uint32_t)REWIND_TRACE_HDR_FLAG_INCOMPLETE,
+                              __ATOMIC_RELEASE);
+        } else if (atomic_load_explicit(&g_file_sink_configured, memory_order_acquire)) {
+            rewind_lock_trace_fd();
+            int hfd = atomic_load_explicit(&g_trace_header_fd, memory_order_acquire);
+            if (hfd >= 0) {
+                rewind_patch_file_header_dropped_incomplete_fd(hfd, 0u, true);
+            }
+            rewind_unlock_trace_fd();
         }
     }
 

@@ -243,33 +243,79 @@ fn rewind_home_dir() -> Option<PathBuf> {
         })
 }
 
+static NEXT_AGENT_EXTRACT_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn cached_agent_jar_matches(target: &Path, expected_len: usize, expected_sha256: &str) -> bool {
+    let Ok(meta) = fs::metadata(target) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected_len as u64 {
+        return false;
+    }
+    fs::read(target)
+        .map(|existing| sha256_hex(&existing) == expected_sha256)
+        .unwrap_or(false)
+}
+
 /// Extract embedded agent JAR bytes into a content-addressed cache file (`rewind-agent-all-<sha16>.jar`).
 pub fn extract_embedded_agent_jar(bytes: &[u8], cache_dir: &Path) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+
     if bytes.is_empty() {
         bail!("embedded rewind-agent-all.jar is empty");
     }
     let digest = sha256_hex(bytes);
     let sha16 = &digest[..digest.len().min(16)];
     let target = cache_dir.join(format!("rewind-agent-all-{sha16}.jar"));
-    if let Ok(meta) = fs::metadata(&target) {
-        if meta.is_file() && meta.len() == bytes.len() as u64 {
-            return Ok(fs_canon(&target));
-        }
+    if cached_agent_jar_matches(&target, bytes.len(), &digest) {
+        return Ok(fs_canon(&target));
     }
     fs::create_dir_all(cache_dir)
         .with_context(|| format!("failed to create agent cache dir {}", cache_dir.display()))?;
-    let tmp = cache_dir.join(format!(
-        "rewind-agent-all-{sha16}.{}.tmp",
-        std::process::id()
-    ));
-    fs::write(&tmp, bytes)
-        .with_context(|| format!("failed to write temporary agent jar {}", tmp.display()))?;
+
+    let pid = std::process::id();
+    let (mut tmp_file, tmp) = loop {
+        let seq = NEXT_AGENT_EXTRACT_ID.fetch_add(1, Ordering::Relaxed);
+        let candidate = cache_dir.join(format!("rewind-agent-all-{sha16}.{pid}.{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (f, candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to create temporary agent jar {}",
+                        candidate.display()
+                    )
+                });
+            }
+        }
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| {
+            format!("failed to write temporary agent jar {}", tmp.display())
+        });
+    }
+    drop(tmp_file);
+
     if let Err(err) = fs::rename(&tmp, &target) {
-        if target.is_file() {
-            let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&tmp);
+        if cached_agent_jar_matches(&target, bytes.len(), &digest) {
             return Ok(fs_canon(&target));
         }
-        let _ = fs::remove_file(&tmp);
         return Err(err).with_context(|| {
             format!(
                 "failed to move temporary agent jar {} to {}",
@@ -2900,5 +2946,53 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
                 format!("-XX:Flags={}", sub.join("conf/app.flags").display()),
             ]
         );
+    }
+
+    #[test]
+    fn ah_rust_12_agent_cache_verifies_full_sha256_and_uses_unique_temp_files() {
+        let dir = TestTempDir::new("ah-rust-12-agent-cache");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let payload = b"PK\x03\x04valid-agent-jar-contents-1234567890".to_vec();
+        let digest = sha256_hex(&payload);
+        let sha16 = &digest[..16];
+        let target = cache_dir.join(format!("rewind-agent-all-{sha16}.jar"));
+
+        // Seed a corrupted cached file of the EXACT SAME BYTE LENGTH as `payload`.
+        let corrupted = vec![b'X'; payload.len()];
+        assert_eq!(corrupted.len(), payload.len());
+        std::fs::write(&target, &corrupted).unwrap();
+
+        let out = extract_embedded_agent_jar(&payload, &cache_dir).unwrap();
+        assert_eq!(out, fs_canon(&target));
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            payload,
+            "same-length corrupted cached jar must be replaced with valid bytes"
+        );
+
+        // Second extraction is a valid SHA-256 cache hit and leaves no `.tmp` files behind.
+        let out2 = extract_embedded_agent_jar(&payload, &cache_dir).unwrap();
+        assert_eq!(out2, out);
+
+        // Concurrent extractions in the same process must not collide on temp file names.
+        let concurrent_dir = dir.path().join("concurrent");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let p = payload.as_slice();
+                let cd = concurrent_dir.as_path();
+                scope.spawn(move || {
+                    let extracted = extract_embedded_agent_jar(p, cd).unwrap();
+                    assert_eq!(std::fs::read(&extracted).unwrap(), p);
+                });
+            }
+        });
+        let tmp_leftovers: Vec<_> = std::fs::read_dir(&concurrent_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmp_leftovers.is_empty(), "{tmp_leftovers:?}");
     }
 }

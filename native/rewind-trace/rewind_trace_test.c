@@ -190,6 +190,11 @@ static void reset_trace_state_for_test(void) {
     g_trace_file_env_abs[0] = '\0';
     g_is_fork_child = false;
     atomic_store_explicit(&g_file_seq, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_dropped_events, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_pending_sink_dropped, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_pending_trace_incomplete, false, memory_order_relaxed);
+    memset(g_spawn_actions, 0, sizeof(g_spawn_actions));
+    memset(g_spawn_open_pool, 0, sizeof(g_spawn_open_pool));
     for (uint32_t i = 0; i < REWIND_DEDUP_SIZE; i++) {
         atomic_store_explicit(&g_dedup_table[i], 0u, memory_order_relaxed);
     }
@@ -2163,6 +2168,187 @@ static void test_dup2_header_backup_excludes_invalid_oldfd(const char *tmp_dir) 
     CHECK(unlink(g_trace_file_path) == 0);
 }
 
+static void read_file_trace_header(const char *file_path, RewindTraceRingHeader *out_hdr) {
+    int fd = rewind_raw_open(file_path, O_RDONLY, 0);
+    CHECK(fd >= 0);
+    CHECK(rewind_pread_exact(fd, out_hdr, sizeof(*out_hdr), 0));
+    CHECK(memcmp(out_hdr->magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN) == 0);
+    (void)rewind_raw_close(fd);
+}
+
+static void test_fifo_and_nonregular_trace_destination_rejected(const char *tmp_dir) {
+    /* AH-GBN-02: Non-regular / FIFO destinations must not block or be opened as trace sinks. */
+    reset_trace_state_for_test();
+
+    char fifo_base[512];
+    char fifo_target[512];
+    CHECK(snprintf(fifo_base, sizeof(fifo_base), "%s/ah02_fifo.rwtr", tmp_dir) > 0);
+    CHECK(snprintf(fifo_target, sizeof(fifo_target), "%s.%u", fifo_base, rewind_get_pid()) > 0);
+    CHECK(mkfifo(fifo_target, 0600) == 0);
+
+    /* 1. FIFO with NO reader: must fail immediately with O_NONBLOCK (not hang). */
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, fifo_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+    CHECK(!rewind_trace_sink_ready());
+    CHECK(atomic_load_explicit(&g_trace_sink_error, memory_order_acquire));
+    CHECK(atomic_load_explicit(&g_trace_fd, memory_order_acquire) == -1);
+    CHECK(atomic_load_explicit(&g_trace_header_fd, memory_order_acquire) == -1);
+
+    /* 2. FIFO WITH a reader open (so O_NONBLOCK open succeeds): must still be rejected by S_ISREG. */
+    reset_trace_state_for_test();
+    int rw_fifo_fd = rewind_raw_open(fifo_target, O_RDWR | O_NONBLOCK, 0);
+    CHECK(rw_fifo_fd >= 0);
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, fifo_base, 1) == 0);
+    CHECK(!rewind_trace_sink_ready());
+    CHECK(atomic_load_explicit(&g_trace_sink_error, memory_order_acquire));
+    CHECK(atomic_load_explicit(&g_trace_fd, memory_order_acquire) == -1);
+    char probe_byte = 0;
+    errno = 0;
+    CHECK(read(rw_fifo_fd, &probe_byte, 1) == -1 && errno == EAGAIN);
+    CHECK(rewind_raw_close(rw_fifo_fd) == 0);
+    CHECK(unlink(fifo_target) == 0);
+
+    /* 3. Direct FIFO env path and header reopen swapped to FIFO must also reject cleanly. */
+    reset_trace_state_for_test();
+    CHECK(snprintf(fifo_base, sizeof(fifo_base), "%s/ah02_direct_fifo", tmp_dir) > 0);
+    CHECK(mkfifo(fifo_base, 0600) == 0);
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, fifo_base, 1) == 0);
+    CHECK(!rewind_trace_sink_ready());
+    CHECK(atomic_load_explicit(&g_trace_sink_error, memory_order_acquire));
+    CHECK(unlink(fifo_base) == 0);
+
+    reset_trace_state_for_test();
+    CHECK(snprintf(fifo_base, sizeof(fifo_base), "%s/ah02_reopen.rwtr", tmp_dir) > 0);
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, fifo_base, 1) == 0);
+    CHECK(rewind_trace_sink_ready());
+    int reg_hfd = atomic_exchange_explicit(&g_trace_header_fd, -1, memory_order_acq_rel);
+    CHECK(reg_hfd >= 0);
+    CHECK(rewind_raw_close(reg_hfd) == 0);
+    CHECK(unlink(g_trace_file_path) == 0);
+    CHECK(mkfifo(g_trace_file_path, 0600) == 0);
+    rewind_lock_trace_fd();
+    rewind_patch_file_header_flags_locked(REWIND_TRACE_HDR_FLAG_INCOMPLETE);
+    rewind_unlock_trace_fd();
+    CHECK(unlink(g_trace_file_path) == 0);
+    int sink_fd = atomic_exchange_explicit(&g_trace_fd, -1, memory_order_acq_rel);
+    if (sink_fd >= 0) {
+        (void)rewind_raw_close(sink_fd);
+    }
+}
+
+static void test_spawn_action_and_open_pool_exhaustion_marks_incomplete(const char *tmp_dir) {
+    /* AH-GBN-09: Exhausting posix_spawn_file_actions_t (64) or open-action pool (512) must drop-count and mark incomplete. */
+    extern char **environ;
+    char tool_path[512];
+    char trace_base[512];
+    char open_path[512];
+    CHECK(snprintf(tool_path, sizeof(tool_path), "%s/ah09_tool", tmp_dir) > 0);
+    write_exec_script(tool_path);
+
+    /* 1. Exhaust 64-entry posix_spawn_file_actions_t table before/during tracing. */
+    reset_trace_state_for_test();
+    CHECK(snprintf(trace_base, sizeof(trace_base), "%s/ah09_actions.rwtr", tmp_dir) > 0);
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+    CHECK(rewind_trace_sink_ready());
+
+    CHECK(snprintf(open_path, sizeof(open_path), "%s/ah09_null_target", tmp_dir) > 0);
+    int tf0 = rewind_raw_open(open_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(tf0 >= 0);
+    CHECK(rewind_raw_close(tf0) == 0);
+
+    posix_spawn_file_actions_t fas[REWIND_SPAWN_ACTIONS_CAP + 1u];
+    for (size_t i = 0; i <= REWIND_SPAWN_ACTIONS_CAP; i++) {
+        CHECK(TEST_SPAWN_FA_INIT(&fas[i]) == 0);
+    }
+    CHECK(atomic_load_explicit(&g_dropped_events, memory_order_acquire) >= 1u);
+    CHECK(TEST_SPAWN_FA_ADDOPEN(&fas[REWIND_SPAWN_ACTIONS_CAP], 10, open_path, O_RDONLY, 0) == 0);
+
+    char *argv[] = {"ah09_tool", NULL};
+    pid_t child1 = -1;
+    CHECK(TEST_POSIX_SPAWN(&child1, tool_path, &fas[REWIND_SPAWN_ACTIONS_CAP], NULL, argv, environ) == 0);
+    int st1 = 0;
+    CHECK(waitpid(child1, &st1, 0) == child1);
+    CHECK(WIFEXITED(st1) && WEXITSTATUS(st1) == 0);
+
+    RewindTraceRingHeader hdr1;
+    read_file_trace_header(g_trace_file_path, &hdr1);
+    CHECK((hdr1.flags & REWIND_TRACE_HDR_FLAG_INCOMPLETE) != 0u);
+    CHECK(atomic_load_explicit(&hdr1.dropped, memory_order_relaxed) >= 1u);
+
+    for (size_t i = 0; i <= REWIND_SPAWN_ACTIONS_CAP; i++) {
+        CHECK(TEST_SPAWN_FA_DESTROY(&fas[i]) == 0);
+    }
+    int sink1 = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    CHECK(sink1 >= 0);
+    CHECK(TEST_CLOSE(sink1) == 0);
+    CHECK(unlink(g_trace_file_path) == 0);
+
+    /* 2. Exhaust 512-entry open-action pool on a single file_actions_t, including pre-init pending drops. */
+    reset_trace_state_for_test();
+    CHECK(snprintf(trace_base, sizeof(trace_base), "%s/ah09_opens.rwtr", tmp_dir) > 0);
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    posix_spawn_file_actions_t big_fa;
+    CHECK(TEST_SPAWN_FA_INIT(&big_fa) == 0);
+    CHECK(snprintf(open_path, sizeof(open_path), "%s/ah09_null_target", tmp_dir) > 0);
+    int tf = rewind_raw_open(open_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(tf >= 0);
+    CHECK(rewind_raw_close(tf) == 0);
+
+    for (size_t i = 0; i < REWIND_SPAWN_OPEN_POOL_CAP + 3u; i++) {
+        CHECK(TEST_SPAWN_FA_ADDOPEN(&big_fa, 10, open_path, O_RDONLY, 0) == 0);
+    }
+    CHECK(atomic_load_explicit(&g_dropped_events, memory_order_acquire) == 3u);
+
+    pid_t child2 = -1;
+    CHECK(TEST_POSIX_SPAWN(&child2, tool_path, &big_fa, NULL, argv, environ) == 0);
+    int st2 = 0;
+    CHECK(waitpid(child2, &st2, 0) == child2);
+    CHECK(WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
+
+    RewindTraceRingHeader hdr2;
+    read_file_trace_header(g_trace_file_path, &hdr2);
+    CHECK((hdr2.flags & REWIND_TRACE_HDR_FLAG_INCOMPLETE) != 0u);
+    CHECK(atomic_load_explicit(&hdr2.dropped, memory_order_relaxed) == 3u);
+
+    CHECK(TEST_SPAWN_FA_DESTROY(&big_fa) == 0);
+    int sink2 = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    CHECK(sink2 >= 0);
+    CHECK(TEST_CLOSE(sink2) == 0);
+    CHECK(unlink(g_trace_file_path) == 0);
+
+    /* 3. Verify SHM ring path also marks incomplete & increments hdr->dropped on pool overflow. */
+    reset_trace_state_for_test();
+    static struct {
+        RewindTraceRingHeader hdr;
+        RewindTraceSlot slots[REWIND_TRACE_MIN_SLOTS];
+    } shm_buf;
+    memset(&shm_buf, 0, sizeof(shm_buf));
+    memcpy(shm_buf.hdr.magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN);
+    shm_buf.hdr.version = REWIND_TRACE_VERSION;
+    shm_buf.hdr.slot_size = REWIND_TRACE_SLOT_SIZE;
+    shm_buf.hdr.slot_count = REWIND_TRACE_MIN_SLOTS;
+    g_shm_ring = &shm_buf.hdr;
+    g_shm_slot_mask = REWIND_TRACE_MIN_SLOTS - 1u;
+    atomic_store_explicit(&g_init_state, 1, memory_order_release);
+
+    posix_spawn_file_actions_t shm_fa;
+    CHECK(TEST_SPAWN_FA_INIT(&shm_fa) == 0);
+    for (size_t i = 0; i < REWIND_SPAWN_OPEN_POOL_CAP + 2u; i++) {
+        CHECK(TEST_SPAWN_FA_ADDOPEN(&shm_fa, 10, open_path, O_RDONLY, 0) == 0);
+    }
+    CHECK((shm_buf.hdr.flags & REWIND_TRACE_HDR_FLAG_INCOMPLETE) != 0u);
+    CHECK(atomic_load_explicit(&shm_buf.hdr.dropped, memory_order_relaxed) == 2u);
+    CHECK(TEST_SPAWN_FA_DESTROY(&shm_fa) == 0);
+    g_shm_ring = NULL;
+    g_shm_slot_mask = 0u;
+
+    CHECK(unlink(open_path) == 0);
+    CHECK(unlink(tool_path) == 0);
+}
+
 int main(void) {
     char tmp_dir[] = "/tmp/rewind-trace-test.XXXXXX";
     CHECK(mkdtemp(tmp_dir) != NULL);
@@ -2264,6 +2450,8 @@ int main(void) {
     test_fd_table_unshare_disables_file_sink(tmp_dir);
     test_posix_spawn_addopen_tracing(tmp_dir);
     test_dup2_header_backup_excludes_invalid_oldfd(tmp_dir);
+    test_fifo_and_nonregular_trace_destination_rejected(tmp_dir);
+    test_spawn_action_and_open_pool_exhaustion_marks_incomplete(tmp_dir);
 
     rmdir(tmp_dir);
     printf("PASS: rewind_trace_test\n");

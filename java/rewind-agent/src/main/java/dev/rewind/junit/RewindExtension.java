@@ -131,20 +131,8 @@ public final class RewindExtension implements
     }
 
     private static boolean isPlainUnparameterizedMethodUniqueId(String uniqueId, String className, String methodName) {
-        String prefix = "/[class:" + className + "]/[method:" + methodName + "(";
-        int idx = uniqueId.lastIndexOf(prefix);
-        if (idx < 0 || !uniqueId.endsWith(")]")) {
-            return false;
-        }
-        int paramsStart = idx + prefix.length();
-        int paramsEnd = uniqueId.length() - 2;
-        if (paramsEnd < paramsStart) {
-            return false;
-        }
-        String params = uniqueId.substring(paramsStart, paramsEnd);
-        return params.indexOf('/') < 0
-                && params.indexOf('[') < 0
-                && params.indexOf(']') < 0
+        String suffix = "/[class:" + className + "]/[method:" + methodName + "()]";
+        return uniqueId.endsWith(suffix)
                 && uniqueId.indexOf("[test-template") < 0
                 && uniqueId.indexOf("[dynamic-test") < 0;
     }

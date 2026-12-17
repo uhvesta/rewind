@@ -1806,9 +1806,51 @@ fn escape_seatbelt_path(path: &Path) -> String {
     out
 }
 
-fn swap_macos_private_prefix(path: &Path) -> Option<PathBuf> {
+fn matching_macos_private_prefix(path: &Path) -> Option<&'static str> {
     let s = path.to_string_lossy();
-    if s == "/var" || s.starts_with("/var/") || s == "/tmp" || s.starts_with("/tmp/") || s == "/etc" || s.starts_with("/etc/") {
+    if s == "/var" || s.starts_with("/var/") || s == "/private/var" || s.starts_with("/private/var/")
+    {
+        Some("var")
+    } else if s == "/tmp"
+        || s.starts_with("/tmp/")
+        || s == "/private/tmp"
+        || s.starts_with("/private/tmp/")
+    {
+        Some("tmp")
+    } else if s == "/etc"
+        || s.starts_with("/etc/")
+        || s == "/private/etc"
+        || s.starts_with("/private/etc/")
+    {
+        Some("etc")
+    } else {
+        None
+    }
+}
+
+fn is_verified_macos_private_prefix_equivalent(prefix: &str) -> bool {
+    let (plain, private) = match prefix {
+        "var" => ("/var", "/private/var"),
+        "tmp" => ("/tmp", "/private/tmp"),
+        "etc" => ("/etc", "/private/etc"),
+        _ => return false,
+    };
+    cfg!(target_os = "macos")
+        || matches!(
+            (fs::canonicalize(plain), fs::canonicalize(private)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+fn swap_macos_private_prefix_unconditional(path: &Path) -> Option<PathBuf> {
+    let s = path.to_string_lossy();
+    if s == "/var"
+        || s.starts_with("/var/")
+        || s == "/tmp"
+        || s.starts_with("/tmp/")
+        || s == "/etc"
+        || s.starts_with("/etc/")
+    {
         Some(PathBuf::from(format!("/private{s}")))
     } else if s == "/private/var"
         || s.starts_with("/private/var/")
@@ -1821,6 +1863,25 @@ fn swap_macos_private_prefix(path: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+fn swap_macos_private_prefix_with(
+    path: &Path,
+    allow_macos_private_aliases: Option<bool>,
+) -> Option<PathBuf> {
+    let prefix = matching_macos_private_prefix(path)?;
+    let allowed = match allow_macos_private_aliases {
+        Some(flag) => flag,
+        None => is_verified_macos_private_prefix_equivalent(prefix),
+    };
+    if !allowed {
+        return None;
+    }
+    swap_macos_private_prefix_unconditional(path)
+}
+
+fn swap_macos_private_prefix(path: &Path) -> Option<PathBuf> {
+    swap_macos_private_prefix_with(path, None)
 }
 
 fn canonicalize_macos_seatbelt_path(path: &Path) -> PathBuf {
@@ -1845,7 +1906,10 @@ fn canonicalize_macos_seatbelt_path(path: &Path) -> PathBuf {
     }
 }
 
-fn macos_seatbelt_path_aliases(path: &Path) -> Vec<PathBuf> {
+fn macos_path_aliases_with(
+    path: &Path,
+    allow_macos_private_aliases: Option<bool>,
+) -> Vec<PathBuf> {
     let mut aliases = Vec::new();
     let mut seen = BTreeSet::new();
     let mut push_unique = |p: PathBuf| {
@@ -1856,17 +1920,24 @@ fn macos_seatbelt_path_aliases(path: &Path) -> Vec<PathBuf> {
 
     // Always preserve the original path as the first entry.
     push_unique(path.to_path_buf());
-    if let Some(swapped) = swap_macos_private_prefix(path) {
+    if let Some(swapped) = swap_macos_private_prefix_with(path, allow_macos_private_aliases) {
         push_unique(swapped);
     }
-    let canonical = canonicalize_macos_seatbelt_path(path);
-    if let Some(swapped_canon) = swap_macos_private_prefix(&canonical) {
-        push_unique(swapped_canon);
+    let synthesize_private_canonical = allow_macos_private_aliases.unwrap_or(cfg!(target_os = "macos"));
+    if synthesize_private_canonical {
+        let canonical = canonicalize_macos_seatbelt_path(path);
+        if let Some(swapped_canon) =
+            swap_macos_private_prefix_with(&canonical, allow_macos_private_aliases)
+        {
+            push_unique(swapped_canon);
+        }
+        push_unique(canonical);
     }
-    push_unique(canonical);
     if path.exists() {
         if let Ok(real) = fs::canonicalize(path) {
-            if let Some(swapped_real) = swap_macos_private_prefix(&real) {
+            if let Some(swapped_real) =
+                swap_macos_private_prefix_with(&real, allow_macos_private_aliases)
+            {
                 push_unique(swapped_real);
             }
             push_unique(real);
@@ -1875,8 +1946,12 @@ fn macos_seatbelt_path_aliases(path: &Path) -> Vec<PathBuf> {
     aliases
 }
 
+fn seatbelt_profile_path_aliases(path: &Path) -> Vec<PathBuf> {
+    macos_path_aliases_with(path, Some(true))
+}
+
 fn is_path_equal_or_inside_any(candidate: &Path, roots: &[PathBuf]) -> bool {
-    let candidate_aliases = macos_seatbelt_path_aliases(candidate);
+    let candidate_aliases = seatbelt_profile_path_aliases(candidate);
     for cand in &candidate_aliases {
         for root in roots {
             if cand == root || cand.starts_with(root) {
@@ -1894,7 +1969,7 @@ fn build_seatbelt_profile(
 ) -> String {
     let mut profile = String::from("(version 1)\n(allow default)\n");
 
-    let project_aliases = macos_seatbelt_path_aliases(canonical_project);
+    let project_aliases = seatbelt_profile_path_aliases(canonical_project);
     let mut denied_projects = BTreeSet::new();
     for alias in &project_aliases {
         denied_projects.insert(alias.clone());
@@ -1919,7 +1994,7 @@ fn build_seatbelt_profile(
     }
     let mut emitted_toolchain_paths = BTreeSet::new();
     for tc_path in toolchain_ro_paths {
-        for alias in macos_seatbelt_path_aliases(&tc_path) {
+        for alias in seatbelt_profile_path_aliases(&tc_path) {
             if !is_path_equal_or_inside_any(&alias, &project_aliases)
                 && emitted_toolchain_paths.insert(alias.clone())
             {
@@ -1932,7 +2007,7 @@ fn build_seatbelt_profile(
     }
 
     let mut ancestors = BTreeSet::new();
-    for sb_alias in macos_seatbelt_path_aliases(sandbox_dir) {
+    for sb_alias in seatbelt_profile_path_aliases(sandbox_dir) {
         let escaped = escape_seatbelt_path(&sb_alias);
         let covers_project = project_aliases
             .iter()
@@ -1946,7 +2021,7 @@ fn build_seatbelt_profile(
 
     for p in allowlisted_real_paths {
         let filter = if p.is_dir() { "subpath" } else { "literal" };
-        for alias in macos_seatbelt_path_aliases(p) {
+        for alias in seatbelt_profile_path_aliases(p) {
             profile.push_str(&format!(
                 "(allow file-read* ({filter} \"{}\"))\n",
                 escape_seatbelt_path(&alias)
@@ -4600,7 +4675,10 @@ fn is_unresolved_trace_marker(path: &str) -> bool {
         || path.starts_with(TRACE_NON_UTF8_PREFIX)
 }
 
-fn recorded_resolved_aliases(path: &Path) -> Vec<PathBuf> {
+fn recorded_resolved_aliases_with(
+    path: &Path,
+    allow_macos_private_aliases: Option<bool>,
+) -> Vec<PathBuf> {
     let has_parent = path.components().any(|c| matches!(c, Component::ParentDir));
     let base = if has_parent {
         path.to_path_buf()
@@ -4618,7 +4696,7 @@ fn recorded_resolved_aliases(path: &Path) -> Vec<PathBuf> {
     if seen.insert(base.clone()) {
         aliases.push(base.clone());
     }
-    if let Some(swapped) = swap_macos_private_prefix(&base) {
+    if let Some(swapped) = swap_macos_private_prefix_with(&base, allow_macos_private_aliases) {
         if seen.insert(swapped.clone()) {
             aliases.push(swapped);
         }
@@ -4634,8 +4712,17 @@ pub fn analyze_traced_reads(
     canonical_project: &Path,
     allowlisted_entries: &BTreeMap<PathBuf, AllowlistEntryKind>,
 ) -> TracedReadAnalysis {
+    analyze_traced_reads_with_macos_aliases(events, canonical_project, allowlisted_entries, None)
+}
+
+fn analyze_traced_reads_with_macos_aliases(
+    events: &[TraceEvent],
+    canonical_project: &Path,
+    allowlisted_entries: &BTreeMap<PathBuf, AllowlistEntryKind>,
+    allow_macos_private_aliases: Option<bool>,
+) -> TracedReadAnalysis {
     let norm_project = resolve_existing_or_lexical_path(canonical_project);
-    let project_aliases = macos_seatbelt_path_aliases(&norm_project);
+    let project_aliases = macos_path_aliases_with(&norm_project, allow_macos_private_aliases);
 
     let mut allow_aliases: Vec<(PathBuf, AllowlistEntryKind)> = Vec::new();
     for (allowed, entry_kind) in allowlisted_entries {
@@ -4646,7 +4733,7 @@ pub fn analyze_traced_reads(
         } else {
             allowed.to_path_buf()
         };
-        for alias in recorded_resolved_aliases(&norm_allowed) {
+        for alias in recorded_resolved_aliases_with(&norm_allowed, allow_macos_private_aliases) {
             allow_aliases.push((alias, *entry_kind));
         }
     }
@@ -4686,7 +4773,7 @@ pub fn analyze_traced_reads(
             } else {
                 res_path.to_path_buf()
             };
-            recorded_resolved_aliases(&abs_res)
+            recorded_resolved_aliases_with(&abs_res, allow_macos_private_aliases)
         } else {
             let raw_path = Path::new(&ev.path);
             let abs_input = if raw_path.is_relative() {
@@ -4700,7 +4787,7 @@ pub fn analyze_traced_reads(
                 unresolved_reads.insert(ev.path.clone());
                 continue;
             }
-            macos_seatbelt_path_aliases(&resolved_abs)
+            macos_path_aliases_with(&resolved_abs, allow_macos_private_aliases)
         };
 
         let rel_path = candidate_aliases.iter().find_map(|cand| {
@@ -12122,5 +12209,108 @@ mod tests {
         );
         assert!(passed_report.passed, "{passed_report:?}");
         assert!(!passed_report.inconclusive);
+    }
+
+    #[test]
+    fn ah_stat_11_macos_private_prefix_aliases_respect_host_os_and_equivalence() {
+        // Explicit non-macOS mode suppresses synthetic `/private` <-> `/tmp|/var|/etc` aliasing.
+        for p in [
+            "/tmp/ah_stat_11_missing/a.txt",
+            "/var/folders/ah_stat_11_missing/a.txt",
+            "/etc/ah_stat_11_missing",
+            "/private/tmp/ah_stat_11_missing/a.txt",
+            "/private/var/folders/ah_stat_11_missing/a.txt",
+            "/private/etc/ah_stat_11_missing",
+        ] {
+            let path = Path::new(p);
+            assert_eq!(swap_macos_private_prefix_with(path, Some(false)), None, "{p}");
+            assert_eq!(
+                recorded_resolved_aliases_with(path, Some(false)),
+                vec![path.to_path_buf()],
+                "{p}"
+            );
+            assert!(
+                !macos_path_aliases_with(path, Some(false))
+                    .iter()
+                    .any(|alias| alias != path),
+                "unexpected alias for non-existent path on non-macOS: {p}"
+            );
+        }
+
+        // Traced reads on non-macOS: `/var/proj/secret.txt` in allowlist MUST NOT allow reading
+        // `/private/var/proj/secret.txt`, and reads under `/tmp/proj/...` must NOT be treated as
+        // inside `/private/tmp/proj` (deterministic on both macOS and Linux).
+        let proj_var = Path::new("/private/var/ah_stat_11_proj");
+        let allow_var = BTreeMap::from([(
+            PathBuf::from("/var/ah_stat_11_proj/secret.txt"),
+            AllowlistEntryKind::RegularFile,
+        )]);
+        let evs_resolved = vec![TraceEvent {
+            opcode: TraceOpcode::Open,
+            pid: 1,
+            event_id: 1,
+            path: "/private/var/ah_stat_11_proj/secret.txt".to_string(),
+            resolved_path: Some("/private/var/ah_stat_11_proj/secret.txt".to_string()),
+            truncated: false,
+        }];
+        let evs_fallback = vec![TraceEvent {
+            opcode: TraceOpcode::Open,
+            pid: 1,
+            event_id: 2,
+            path: "/private/var/ah_stat_11_proj/secret.txt".to_string(),
+            resolved_path: None,
+            truncated: false,
+        }];
+
+        let linux_res_rec =
+            analyze_traced_reads_with_macos_aliases(&evs_resolved, proj_var, &allow_var, Some(false));
+        assert_eq!(linux_res_rec.undeclared_reads, vec!["secret.txt".to_string()]);
+        let linux_res_fb =
+            analyze_traced_reads_with_macos_aliases(&evs_fallback, proj_var, &allow_var, Some(false));
+        assert_eq!(linux_res_fb.undeclared_reads, vec!["secret.txt".to_string()]);
+
+        // With macOS `/private` aliases active (`Some(true)`), both paths refer to the same file.
+        let macos_res_rec =
+            analyze_traced_reads_with_macos_aliases(&evs_resolved, proj_var, &allow_var, Some(true));
+        assert!(macos_res_rec.undeclared_reads.is_empty(), "{macos_res_rec:?}");
+        let macos_res_fb =
+            analyze_traced_reads_with_macos_aliases(&evs_fallback, proj_var, &allow_var, Some(true));
+        assert!(macos_res_fb.undeclared_reads.is_empty(), "{macos_res_fb:?}");
+
+        // `/tmp/proj` vs `/private/tmp/proj` read isolation on non-macOS.
+        let proj_tmp = Path::new("/private/tmp/ah_stat_11_proj");
+        let tmp_ev = vec![TraceEvent {
+            opcode: TraceOpcode::Open,
+            pid: 2,
+            event_id: 1,
+            path: "/tmp/ah_stat_11_proj/external.txt".to_string(),
+            resolved_path: Some("/tmp/ah_stat_11_proj/external.txt".to_string()),
+            truncated: false,
+        }];
+        let linux_outside = analyze_traced_reads_with_macos_aliases(
+            &tmp_ev,
+            proj_tmp,
+            &BTreeMap::new(),
+            Some(false),
+        );
+        assert!(linux_outside.undeclared_reads.is_empty(), "{linux_outside:?}");
+        let macos_inside = analyze_traced_reads_with_macos_aliases(
+            &tmp_ev,
+            proj_tmp,
+            &BTreeMap::new(),
+            Some(true),
+        );
+        assert_eq!(macos_inside.undeclared_reads, vec!["external.txt".to_string()]);
+
+        // Default host behavior: only swap on macOS or when roots are filesystem-equivalent.
+        let host_swapped = swap_macos_private_prefix(Path::new("/tmp/ah_stat_11_host"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                host_swapped.as_deref(),
+                Some(Path::new("/private/tmp/ah_stat_11_host"))
+            );
+        } else if !is_verified_macos_private_prefix_equivalent("tmp") {
+            assert_eq!(host_swapped, None);
+        }
     }
 }

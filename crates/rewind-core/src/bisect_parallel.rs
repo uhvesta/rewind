@@ -3,7 +3,9 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Barrier, Mutex};
+#[cfg(test)]
+use std::sync::Barrier;
+use std::sync::{Condvar, Mutex};
 
 /// Configuration for parallel-collision delta-debugging.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -156,12 +158,80 @@ fn aggregate_subset_outcome(
     }
 }
 
+struct StartupGateState {
+    expected: usize,
+    ready: usize,
+    open: bool,
+    aborted: bool,
+}
+
+struct StartupGate {
+    state: Mutex<StartupGateState>,
+    cvar: Condvar,
+}
+
+impl StartupGate {
+    fn new(expected: usize) -> Self {
+        Self {
+            state: Mutex::new(StartupGateState {
+                expected,
+                ready: 0,
+                open: false,
+                aborted: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn wait_or_abort(&self) -> bool {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.ready += 1;
+        if !guard.aborted && guard.ready >= guard.expected {
+            guard.open = true;
+            self.cvar.notify_all();
+            return true;
+        }
+        while !guard.open && !guard.aborted {
+            guard = match self.cvar.wait(guard) {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        guard.open && !guard.aborted
+    }
+
+    fn abort(&self) {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.aborted = true;
+        self.cvar.notify_all();
+    }
+}
+
 /// Execute `subset` using up to `jobs` concurrent worker threads, synchronizing worker startup
-/// with a barrier so concurrent tests genuinely overlap in execution.
+/// with a cancellable startup gate so concurrent tests genuinely overlap in execution and partial
+/// thread-creation failures never deadlock already-spawned workers.
 pub fn run_subset_concurrently<F>(
     subset: &[String],
     jobs: usize,
     run_one: F,
+) -> Result<BisectParallelSubsetOutcome>
+where
+    F: Fn(&str) -> Result<BisectParallelSingleOutcome> + Sync,
+{
+    run_subset_concurrently_impl(subset, jobs, run_one, &|_| Ok(()))
+}
+
+fn run_subset_concurrently_impl<F>(
+    subset: &[String],
+    jobs: usize,
+    run_one: F,
+    before_spawn: &(dyn Fn(usize) -> std::io::Result<()> + Sync),
 ) -> Result<BisectParallelSubsetOutcome>
 where
     F: Fn(&str) -> Result<BisectParallelSingleOutcome> + Sync,
@@ -190,36 +260,54 @@ where
     }
 
     let worker_count = jobs.min(subset.len());
-    let barrier = Barrier::new(worker_count);
+    let gate = StartupGate::new(worker_count);
     // Start work-stealing cursor after each worker's dedicated initial index (`0..worker_count`)
     // so a fast worker never runs both `subset[0]` and `subset[1]` sequentially before a peer
-    // wakes up from the barrier.
+    // wakes up from the startup gate.
     let cursor = AtomicUsize::new(worker_count);
     let slots: Mutex<Vec<Option<Result<BisectParallelSingleOutcome>>>> =
         Mutex::new((0..subset.len()).map(|_| None).collect());
 
-    std::thread::scope(|scope| {
+    let spawn_res: Result<()> = std::thread::scope(|scope| {
         for worker_id in 0..worker_count {
-            let barrier = &barrier;
-            let cursor = &cursor;
-            let slots = &slots;
-            let run_one = &run_one;
-            scope.spawn(move || {
-                barrier.wait();
-                let mut next_idx = worker_id;
-                loop {
-                    if next_idx >= subset.len() {
-                        break;
+            if let Err(err) = before_spawn(worker_id) {
+                gate.abort();
+                return Err(anyhow!(
+                    "failed to spawn parallel bisect worker {worker_id}: {err}"
+                ));
+            }
+            let gate_ref = &gate;
+            let cursor_ref = &cursor;
+            let slots_ref = &slots;
+            let run_one_ref = &run_one;
+            let spawned = std::thread::Builder::new()
+                .name(format!("rewind-bisect-{worker_id}"))
+                .spawn_scoped(scope, move || {
+                    if !gate_ref.wait_or_abort() {
+                        return;
                     }
-                    let outcome = run_one(&subset[next_idx]);
-                    if let Ok(mut guard) = slots.lock() {
-                        guard[next_idx] = Some(outcome);
+                    let mut next_idx = worker_id;
+                    loop {
+                        if next_idx >= subset.len() {
+                            break;
+                        }
+                        let outcome = run_one_ref(&subset[next_idx]);
+                        if let Ok(mut guard) = slots_ref.lock() {
+                            guard[next_idx] = Some(outcome);
+                        }
+                        next_idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
                     }
-                    next_idx = cursor.fetch_add(1, Ordering::Relaxed);
-                }
-            });
+                });
+            if let Err(err) = spawned {
+                gate.abort();
+                return Err(anyhow!(
+                    "failed to spawn parallel bisect worker {worker_id}: {err}"
+                ));
+            }
         }
+        Ok(())
     });
+    spawn_res?;
 
     let mut guard = slots
         .into_inner()
@@ -1028,5 +1116,46 @@ mod tests {
         .expect("both workers must run simultaneously");
         assert!(out.passed);
         assert_eq!(out.outcomes.len(), 2);
+    }
+
+    #[test]
+    fn ah_rust_06_partial_worker_spawn_failure_aborts_startup_gate_without_panic_or_deadlock() {
+        let subset = test_names(4);
+        let run_one_calls = AtomicUsize::new(0);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let res = run_subset_concurrently_impl(
+                &subset,
+                4,
+                |_test| {
+                    run_one_calls.fetch_add(1, Ordering::SeqCst);
+                    unreachable!("run_one must not execute when startup gate is aborted")
+                },
+                &|worker_id| {
+                    if worker_id == 2 {
+                        // Give workers 0 and 1 time to enter StartupGate::wait_or_abort so we
+                        // prove the Condvar abort wakes already-blocked workers cleanly.
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "simulated OS thread spawn failure",
+                        ));
+                    }
+                    Ok(())
+                },
+            );
+            let _ = done_tx.send(res.map_err(|e| e.to_string()));
+        });
+
+        let result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("partial spawn failure must wake workers and return cleanly without deadlock");
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("failed to spawn parallel bisect worker 2"),
+            "{err}"
+        );
+        assert!(err.contains("simulated OS thread spawn failure"), "{err}");
     }
 }

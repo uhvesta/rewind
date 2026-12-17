@@ -373,6 +373,12 @@ fn parse_config_cache_stdout_with_options(
     (summary, findings)
 }
 
+struct ParsedConfigCacheReport {
+    findings: Vec<ConfigCacheFinding>,
+    total_problem_count: usize,
+    cache_action: Option<String>,
+}
+
 /// Parse Gradle's configuration-cache JSON diagnostic payload into [`ConfigCacheFinding`] items.
 ///
 /// Benign `input`-only entries (without a `problem` or `error` field) are ignored so declared
@@ -382,8 +388,22 @@ pub fn parse_config_cache_report_json(
     json_text: &str,
     source_label: &str,
 ) -> Result<Vec<ConfigCacheFinding>> {
+    Ok(parse_config_cache_report_json_detailed(json_text, source_label)?.findings)
+}
+
+fn parse_config_cache_report_json_detailed(
+    json_text: &str,
+    source_label: &str,
+) -> Result<ParsedConfigCacheReport> {
     let root: Value = serde_json::from_str(json_text)
         .with_context(|| format!("failed to parse configuration-cache JSON ({source_label})"))?;
+
+    let total_problem_count = extract_total_problem_count(&root);
+    let cache_action = root
+        .get("cacheAction")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
 
     let mut findings = Vec::new();
     let entries = collect_diagnostic_entries(&root);
@@ -433,7 +453,26 @@ pub fn parse_config_cache_report_json(
     }
 
     dedup_findings(&mut findings);
-    Ok(findings)
+    if total_problem_count > 0 && findings.is_empty() {
+        let kind = ConfigCacheFindingKind::OtherProblem;
+        findings.push(ConfigCacheFinding {
+            kind,
+            location: None,
+            input_name: None,
+            message: format!(
+                "Gradle configuration cache report declared {total_problem_count} problem(s) (`totalProblemCount={total_problem_count}`) but included no diagnostic details"
+            ),
+            remediation: remediation_for_finding(kind, None, None),
+            source: source_label.to_string(),
+            culprit_frame: None,
+        });
+    }
+
+    Ok(ParsedConfigCacheReport {
+        findings,
+        total_problem_count,
+        cache_action,
+    })
 }
 
 /// Inspect observed/declared configuration-cache `input` entries from a CC JSON report payload.
@@ -467,6 +506,10 @@ pub fn parse_config_cache_report_inputs(json_text: &str) -> Result<Vec<String>> 
 /// Supports both Gradle 7/8 (`// begin-report-data ... // end-report-data`) and
 /// Gradle 9 (`<script type="application/json" id="diagnostics"> ... </script>`).
 pub fn parse_config_cache_report_html(html: &str) -> Result<Vec<ConfigCacheFinding>> {
+    Ok(parse_config_cache_report_html_detailed(html)?.findings)
+}
+
+fn parse_config_cache_report_html_detailed(html: &str) -> Result<ParsedConfigCacheReport> {
     const BEGIN_MARKER: &str = "// begin-report-data";
     const END_MARKER: &str = "// end-report-data";
 
@@ -476,7 +519,7 @@ pub fn parse_config_cache_report_html(html: &str) -> Result<Vec<ConfigCacheFindi
             .find(END_MARKER)
             .context("configuration-cache HTML report missing '// end-report-data' marker")?;
         let json_payload = after_begin[..end_idx].trim().trim_end_matches(';').trim();
-        return parse_config_cache_report_json(json_payload, "report-html");
+        return parse_config_cache_report_json_detailed(json_payload, "report-html");
     }
 
     const G9_DIAG_TAG: &str = "<script type=\"application/json\" id=\"diagnostics\">";
@@ -491,12 +534,26 @@ pub fn parse_config_cache_report_html(html: &str) -> Result<Vec<ConfigCacheFindi
             .find("</script>")
             .context("Gradle 9 configuration-cache HTML report missing closing </script> for diagnostics")?;
         let json_payload = after_tag[..end_idx].trim();
-        return parse_config_cache_report_json(json_payload, "report-html");
+        return parse_config_cache_report_json_detailed(json_payload, "report-html");
     }
 
     bail!(
         "configuration-cache HTML report missing '// begin-report-data' marker or Gradle 9 diagnostics script block"
     );
+}
+
+fn parse_config_cache_report_file_detailed(path: &Path) -> Result<ParsedConfigCacheReport> {
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("failed to read report '{}'", path.display()))?;
+    let is_html = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("html"));
+    if is_html {
+        parse_config_cache_report_html_detailed(&content)
+    } else {
+        parse_config_cache_report_json_detailed(&content, "report-json")
+    }
 }
 
 /// Discover `configuration-cache-report.html` and `*.json` files under `build/reports/configuration-cache`.
@@ -696,7 +753,19 @@ where
     cold_run.args = cold_args;
     cold_run.exit_code = cold_out.exit_code;
 
-    let mut run_warm = |label: &str| -> Result<(ConfigCacheRunSummary, Vec<ConfigCacheFinding>)> {
+    let mut report_snap_cursor = snapshot_existing_reports(&cfg.project_dir);
+    let (_, cold_fresh_reports) = fresh_report_paths(&cfg.project_dir, &pre_existing_reports);
+    for path in &cold_fresh_reports {
+        if let Ok(parsed) = parse_config_cache_report_file_detailed(path) {
+            cold_run.reported_problem_count = cold_run
+                .reported_problem_count
+                .max(parsed.total_problem_count);
+        }
+    }
+
+    let mut run_warm = |label: &str,
+                        prev_reports: &mut BTreeMap<PathBuf, ReportFileSnapshot>|
+     -> Result<(ConfigCacheRunSummary, Vec<ConfigCacheFinding>, bool)> {
         let warm_out = runner(&GradleInvocation {
             work_dir: cfg.project_dir.clone(),
             args: args.clone(),
@@ -706,7 +775,20 @@ where
         parsed_warm.label = label.to_string();
         parsed_warm.args = args.clone();
         parsed_warm.exit_code = warm_out.exit_code;
-        Ok((parsed_warm, parsed_findings))
+        let (_, step_fresh_reports) = fresh_report_paths(&cfg.project_dir, prev_reports);
+        let mut step_report_has_findings = false;
+        for path in &step_fresh_reports {
+            if let Ok(parsed) = parse_config_cache_report_file_detailed(path) {
+                parsed_warm.reported_problem_count = parsed_warm
+                    .reported_problem_count
+                    .max(parsed.total_problem_count);
+                if !parsed.findings.is_empty() {
+                    step_report_has_findings = true;
+                }
+            }
+        }
+        *prev_reports = snapshot_existing_reports(&cfg.project_dir);
+        Ok((parsed_warm, parsed_findings, step_report_has_findings))
     };
 
     // Run 2: Warm run (verify configuration cache reuse).
@@ -714,11 +796,12 @@ where
     let cold_unambiguous_failed_store = cold_run.cache_stored
         && !cold_run.cache_reused
         && !cold_run.cache_discarded;
-    let (warm_run, warm_findings) =
+    let (mut warm_run, warm_findings) =
         if (cold_run.exit_code == 0 && !cold_run.cache_discarded)
             || cold_unambiguous_failed_store
         {
-            let (first_warm, first_findings) = run_warm("warm")?;
+            let (first_warm, first_findings, first_report_has_findings) =
+                run_warm("warm", &mut report_snap_cursor)?;
             // If `--rerun-tasks` is part of the cache key, the warm run stores a fresh entry
             // (no invalidation reason). Prove reuse with one more run without it, but ONLY after
             // an unambiguous successful store.
@@ -729,10 +812,12 @@ where
                 && !first_warm.cache_discarded
                 && first_warm.cache_miss_reason.is_none()
                 && first_findings.is_empty()
+                && !first_report_has_findings
                 && first_warm.reported_problem_count == 0
             {
                 rerun_changed_cache_key = true;
-                let (mut second_warm, mut second_findings) = run_warm("warm-after-rerun-store")?;
+                let (mut second_warm, mut second_findings, _) =
+                    run_warm("warm-after-rerun-store", &mut report_snap_cursor)?;
                 second_warm.reported_problem_count = second_warm
                     .reported_problem_count
                     .saturating_add(first_warm.reported_problem_count);
@@ -788,22 +873,24 @@ where
     // a stale report from an earlier build must never be blamed for this run (A5:V03).
     let paths_to_parse: &[PathBuf] = &fresh_report_paths;
     let mut report_findings = Vec::new();
+    let mut report_problem_count = 0usize;
 
     for path in paths_to_parse {
-        let Ok(content) = fs::read_to_string(path) else {
-            continue;
-        };
-        let is_html = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("html"));
-        let parsed = if is_html {
-            parse_config_cache_report_html(&content)
-        } else {
-            parse_config_cache_report_json(&content, "report-json")
-        };
-        if let Ok(items) = parsed {
-            report_findings.extend(items);
+        if let Ok(parsed) = parse_config_cache_report_file_detailed(path) {
+            report_problem_count = report_problem_count.max(parsed.total_problem_count);
+            if parsed.total_problem_count > 0
+                && cold_run.reported_problem_count == 0
+                && warm_run.reported_problem_count == 0
+            {
+                if parsed.cache_action.as_deref() == Some("reusing") {
+                    warm_run.reported_problem_count =
+                        warm_run.reported_problem_count.max(parsed.total_problem_count);
+                } else {
+                    cold_run.reported_problem_count =
+                        cold_run.reported_problem_count.max(parsed.total_problem_count);
+                }
+            }
+            report_findings.extend(parsed.findings);
         }
     }
     // The report carries the stack and the culprit frame: it supersedes the console bullet
@@ -820,11 +907,13 @@ where
 
     dedup_findings(&mut findings);
 
-    // Gradle printed a non-zero problem count but neither stdout nor any report file gave
-    // details: never let that become a clean pass. Record a synthetic finding that explains it.
+    // Gradle printed a non-zero problem count (in stdout or report totalProblemCount) but neither
+    // stdout nor any report file gave details: never let that become a clean pass. Record a
+    // synthetic finding that explains it.
     let reported_problems = cold_run
         .reported_problem_count
-        .max(warm_run.reported_problem_count);
+        .max(warm_run.reported_problem_count)
+        .max(report_problem_count);
     if reported_problems > 0 && findings.is_empty() {
         let kind = ConfigCacheFindingKind::OtherProblem;
         findings.push(ConfigCacheFinding {
@@ -885,6 +974,7 @@ where
         && !warm_run.cache_discarded
         && warm_run.cache_miss_reason.is_none()
         && warm_run.reported_problem_count == 0
+        && report_problem_count == 0
         && findings.is_empty();
 
     let proof_mode = if !warm_unambiguous_reuse {
@@ -1662,14 +1752,38 @@ fn classify_problem_text(text: &str) -> (ConfigCacheFindingKind, Option<String>)
     (ConfigCacheFindingKind::OtherProblem, None)
 }
 
+fn extract_total_problem_count(root: &Value) -> usize {
+    for key in ["totalProblemCount", "total_problem_count", "problemCount"] {
+        if let Some(n) = root.get(key).and_then(Value::as_u64) {
+            return usize::try_from(n).unwrap_or(usize::MAX);
+        }
+    }
+    if let Some(summary) = root.get("summary") {
+        for key in ["totalProblemCount", "total_problem_count", "problemCount"] {
+            if let Some(n) = summary.get(key).and_then(Value::as_u64) {
+                return usize::try_from(n).unwrap_or(usize::MAX);
+            }
+        }
+    }
+    0
+}
+
 fn collect_diagnostic_entries<'a>(root: &'a Value) -> Vec<&'a Value> {
     let mut out = Vec::new();
     if let Some(arr) = root.as_array() {
         out.extend(arr.iter());
         return out;
     }
-    if let Some(arr) = root.get("diagnostics").and_then(Value::as_array) {
-        out.extend(arr.iter());
+    if let Some(diag) = root.get("diagnostics") {
+        if let Some(arr) = diag.as_array() {
+            out.extend(arr.iter());
+        } else if let Some(obj) = diag.as_object() {
+            for key in ["problems", "entries", "items"] {
+                if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                    out.extend(arr.iter());
+                }
+            }
+        }
     }
     if let Some(arr) = root.get("problems").and_then(Value::as_array) {
         out.extend(arr.iter());
@@ -3929,5 +4043,115 @@ Configuration cache entry stored.
         let (_, section_findings) = parse_config_cache_stdout(in_section_stdout, "");
         assert_eq!(section_findings.len(), 1, "{section_findings:?}");
         assert_eq!(section_findings[0].location.as_deref(), Some("build.gradle"));
+    }
+
+    #[test]
+    fn ah_stat_02_positive_total_problem_count_with_empty_diagnostics_fails_and_synthesizes_finding() {
+        // 1. Direct JSON/HTML report parsing with empty `diagnostics` and positive `totalProblemCount`
+        //    must synthesize a finding.
+        let json_empty = r#"{"diagnostics":[],"totalProblemCount":3,"cacheAction":"storing"}"#;
+        let json_findings = parse_config_cache_report_json(json_empty, "report-json")
+            .expect("parse empty-diagnostics JSON report");
+        assert_eq!(json_findings.len(), 1, "{json_findings:?}");
+        assert_eq!(json_findings[0].kind, ConfigCacheFindingKind::OtherProblem);
+        assert!(json_findings[0].message.contains("3 problem(s)"));
+
+        // Benign input-only diagnostics with positive `totalProblemCount` also synthesize a finding.
+        let json_benign_only = r#"{
+            "diagnostics": [{"input": [{"text": "system property "}, {"name": "os.name"}]}],
+            "totalProblemCount": 1
+        }"#;
+        let benign_findings = parse_config_cache_report_json(json_benign_only, "report-json")
+            .expect("parse benign-only JSON report");
+        assert_eq!(benign_findings.len(), 1, "{benign_findings:?}");
+        assert!(benign_findings[0].message.contains("1 problem(s)"));
+
+        // Zero `totalProblemCount` with empty diagnostics produces no findings.
+        let clean_json = r#"{"diagnostics":[],"totalProblemCount":0}"#;
+        assert!(
+            parse_config_cache_report_json(clean_json, "report-json")
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. End-to-end `verify_config_cache_with`: stdout reports no problem count, while cold run
+        //    writes a CC JSON report with `diagnostics: []` and `totalProblemCount: 2` -> must NOT pass!
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            problems_mode: ConfigCacheProblemsMode::Warn,
+            ..Default::default()
+        };
+        let mut call = 0usize;
+        let report = verify_config_cache_with(&cfg, |inv| {
+            call += 1;
+            if call == 1 {
+                let report_dir = inv
+                    .work_dir
+                    .join("build/reports/configuration-cache/k1/r1");
+                fs::create_dir_all(&report_dir)?;
+                fs::write(
+                    report_dir.join("report.json"),
+                    r#"{"diagnostics":[],"totalProblemCount":2,"cacheAction":"storing"}"#,
+                )?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored.".to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "Reusing configuration cache.\n> Task :build UP-TO-DATE\nConfiguration cache entry reused.".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .expect("verify_config_cache_with should succeed");
+
+        assert!(!report.passed, "positive totalProblemCount in CC report must prevent passing: {report:?}");
+        assert_eq!(report.proof_mode, ConfigCacheProofMode::NotEstablished);
+        assert_eq!(report.cold_run.reported_problem_count, 2);
+        assert!(!report.findings.is_empty(), "expected synthetic finding for totalProblemCount=2");
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.message.contains("2 problem(s)") || f.message.contains("2 configuration cache problem(s)")));
+
+        // 3. Also test HTML report with `totalProblemCount` > 0 and empty `diagnostics` written during warm run.
+        let dir_html = make_project_dir();
+        let cfg_html = VerifyConfigCacheConfig {
+            project_dir: dir_html.path().to_path_buf(),
+            problems_mode: ConfigCacheProblemsMode::Warn,
+            ..Default::default()
+        };
+        let mut html_call = 0usize;
+        let html_report = verify_config_cache_with(&cfg_html, |inv| {
+            html_call += 1;
+            if html_call == 1 {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :build\n1 actionable task: 1 executed\nConfiguration cache entry stored.".to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                write_report(
+                    &inv.work_dir,
+                    "k2/r2",
+                    "// begin-report-data\n{\"diagnostics\":[],\"totalProblemCount\":1,\"cacheAction\":\"reusing\"}\n// end-report-data",
+                );
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "Reusing configuration cache.\n> Task :build UP-TO-DATE\nConfiguration cache entry reused.".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .expect("verify_config_cache_with should succeed");
+
+        assert!(!html_report.passed, "{html_report:?}");
+        assert_eq!(html_report.proof_mode, ConfigCacheProofMode::NotEstablished);
+        assert_eq!(html_report.warm_run.reported_problem_count, 1);
+        assert!(!html_report.findings.is_empty());
     }
 }

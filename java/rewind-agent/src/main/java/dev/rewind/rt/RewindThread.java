@@ -16,10 +16,12 @@ public class RewindThread extends Thread {
 
     public RewindThread() {
         super();
+        applySessionDefaultName();
     }
 
     public RewindThread(Runnable target) {
         super(target);
+        applySessionDefaultName();
     }
 
     public RewindThread(String name) {
@@ -32,6 +34,14 @@ public class RewindThread extends Thread {
 
     public RewindThread(ThreadGroup group, Runnable target) {
         super(group, target);
+        applySessionDefaultName();
+    }
+
+    private void applySessionDefaultName() {
+        RewindScheduler sched = RewindScheduler.isActive() ? RewindScheduler.current() : null;
+        if (sched != null) {
+            super.setName("Thread-" + sched.nextDefaultThreadSerial());
+        }
     }
 
     public RewindThread(ThreadGroup group, String name) {

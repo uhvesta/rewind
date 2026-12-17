@@ -222,17 +222,20 @@ fn compare_suite_victim_pollution(
     iso_state: Option<VictimAssertionState>,
     suite_state: Option<VictimAssertionState>,
 ) -> SuiteVictimComparison {
-    if iso_state.is_some_and(|s| s.has_per_test_entries && !s.victim_present) {
+    if iso_state.is_some_and(|s| {
+        (s.has_per_test_entries && !s.victim_present)
+            || (s.victim_present && s.victim_failed == Some(true))
+    }) {
         return SuiteVictimComparison::Inconclusive;
     }
     match suite_state {
-        Some(s) if s.has_per_test_entries && !s.victim_present => {
-            SuiteVictimComparison::Inconclusive
-        }
         Some(s) if s.victim_present && s.victim_failed == Some(false) => {
             SuiteVictimComparison::Refuted
         }
-        _ => SuiteVictimComparison::Confirmed,
+        Some(s) if s.victim_present && s.victim_failed == Some(true) => {
+            SuiteVictimComparison::Confirmed
+        }
+        _ => SuiteVictimComparison::Inconclusive,
     }
 }
 
@@ -247,14 +250,27 @@ fn compare_suite_victim_brittle(
         return SuiteVictimComparison::Inconclusive;
     }
     match suite_state {
-        Some(s) if s.has_per_test_entries && !s.victim_present => {
-            SuiteVictimComparison::Inconclusive
-        }
         Some(s) if s.victim_present && s.victim_failed == Some(true) => {
             SuiteVictimComparison::Refuted
         }
-        _ => SuiteVictimComparison::Confirmed,
+        Some(s) if s.victim_present && s.victim_failed == Some(false) => {
+            SuiteVictimComparison::Confirmed
+        }
+        _ => SuiteVictimComparison::Inconclusive,
     }
+}
+
+fn suite_failure_attributed_to_victim(
+    suite_run: Option<&TriageRunObservation>,
+    suite_state: Option<VictimAssertionState>,
+) -> bool {
+    let Some(suite) = suite_run else {
+        return false;
+    };
+    if classify_outcome(&suite.record) != OutcomeClass::TargetFailure {
+        return false;
+    }
+    suite_state.is_some_and(|s| s.victim_present && s.victim_failed == Some(true))
 }
 
 fn is_external_or_network_io_failure(rec: &RunRecord, stdout: &str, stderr: &str) -> bool {
@@ -516,12 +532,38 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
         }
     }
 
+    let iso_victim_state = obs
+        .isolated_run
+        .as_ref()
+        .map(|r| victim_assertion_state_in_run(r, &obs.target));
+    let suite_victim_state = obs
+        .suite_run
+        .as_ref()
+        .map(|r| victim_assertion_state_in_run(r, &obs.target));
+    let suite_fail_attributed =
+        suite_failure_attributed_to_victim(obs.suite_run.as_ref(), suite_victim_state);
+    let is_excluded_suite_fail = |r: &TriageRunObservation| -> bool {
+        obs.suite_run
+            .as_ref()
+            .is_some_and(|s| std::ptr::eq(r, s))
+            && classify_outcome(&r.record) == OutcomeClass::TargetFailure
+            && !suite_fail_attributed
+    };
+
     let isolated_status = obs.isolated_run.as_ref().map(|r| r.record.status);
     let isolated_run_id = obs.isolated_run.as_ref().map(|r| r.record.run_id.clone());
     let failing_run_id = all_runs
         .iter()
+        .copied()
+        .filter(|r| !is_excluded_suite_fail(r))
         .find(|r| classify_outcome(&r.record) == OutcomeClass::TargetFailure)
-        .or_else(|| all_runs.iter().find(|r| !r.record.status.is_pass()))
+        .or_else(|| {
+            all_runs
+                .iter()
+                .copied()
+                .filter(|r| !is_excluded_suite_fail(r))
+                .find(|r| !r.record.status.is_pass())
+        })
         .map(|r| r.record.run_id.clone());
 
     let signatures = collect_signatures(&all_runs, obs.extra_log.as_ref(), &obs.project_dir);
@@ -640,15 +682,6 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
     // A state-leak signal alone, a suite failure of another test, or an inconclusive comparison
     // where per-test assertion entries exist without the victim is only a hint, never order
     // dependency of the victim.
-    let iso_victim_state = obs
-        .isolated_run
-        .as_ref()
-        .map(|r| victim_assertion_state_in_run(r, &obs.target));
-    let suite_victim_state = obs
-        .suite_run
-        .as_ref()
-        .map(|r| victim_assertion_state_in_run(r, &obs.target));
-
     let suite_failed_raw = obs
         .isolated_run
         .as_ref()
@@ -668,10 +701,19 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
                 false
             }
             SuiteVictimComparison::Inconclusive => {
-                diagnostics.push(format!(
-                    "inconclusive: suite run failed while the isolated run passed, but per-test assertion entries did not include '{}' (victim absent)",
-                    obs.target
-                ));
+                if suite_victim_state
+                    .is_some_and(|s| s.has_per_test_entries && !s.victim_present)
+                {
+                    diagnostics.push(format!(
+                        "inconclusive: suite run failed while the isolated run passed, but per-test assertion entries did not include '{}' (victim absent)",
+                        obs.target
+                    ));
+                } else {
+                    diagnostics.push(format!(
+                        "inconclusive: suite run failed while the isolated run passed, but affirmative victim-level assertion evidence for '{}' was missing",
+                        obs.target
+                    ));
+                }
                 false
             }
         }
@@ -730,9 +772,18 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
                         "inconclusive: suite run passed while the isolated run failed, but per-test assertion entries recorded '{}' passing in the isolated run (ambiguous aggregate failure ownership)",
                         obs.target
                     ));
-                } else {
+                } else if suite_victim_state
+                    .is_some_and(|s| s.has_per_test_entries && !s.victim_present)
+                    || iso_victim_state
+                        .is_some_and(|s| s.has_per_test_entries && !s.victim_present)
+                {
                     diagnostics.push(format!(
                         "inconclusive: suite run passed while the isolated run failed, but per-test assertion entries did not include '{}' (victim absent)",
+                        obs.target
+                    ));
+                } else {
+                    diagnostics.push(format!(
+                        "inconclusive: suite run passed while the isolated run failed, but affirmative victim-level assertion evidence for '{}' was missing",
                         obs.target
                     ));
                 }
@@ -1230,10 +1281,12 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
     }
 
     // Dispatch strictly by OutcomeClass: deterministic/concurrency verdicts are restricted to
-    // validated `TargetFailure` outcomes; censored/non-target outcomes are never misclassified.
+    // validated `TargetFailure` outcomes belonging to the target; refuted or unattributed
+    // suite failures are never blamed on the passing victim.
     let target_fail_obs = all_runs
         .iter()
         .copied()
+        .filter(|r| !is_excluded_suite_fail(r))
         .find(|r| classify_outcome(&r.record) == OutcomeClass::TargetFailure);
     if let Some(fail_obs) = target_fail_obs {
         let (conc_first, _) = infer_concurrent_step_window(&fail_obs.events);
@@ -1420,6 +1473,7 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
     if let Some(non_pass_obs) = all_runs
         .iter()
         .copied()
+        .filter(|r| !is_excluded_suite_fail(r))
         .find(|r| classify_outcome(&r.record) != OutcomeClass::TargetPass)
     {
         let cls = classify_outcome(&non_pass_obs.record);
@@ -1534,11 +1588,11 @@ fn read_run_observation_from_dir(
     store: &RunStore,
     record: RunRecord,
     run_dir: &Path,
-) -> TriageRunObservation {
-    let events = store
-        .read_run_events(run_dir)
-        .map(|(evs, _)| evs)
-        .unwrap_or_default();
+) -> (TriageRunObservation, bool) {
+    let (events, events_readable) = match store.read_run_events(run_dir) {
+        Ok((evs, _)) => (evs, true),
+        Err(_) => (Vec::new(), false),
+    };
     let stdout = fs::read_to_string(run_dir.join("stdout.log")).unwrap_or_default();
     let stderr = fs::read_to_string(run_dir.join("stderr.log")).unwrap_or_default();
     let manifest_entropy = crate::manifest::InputManifest::read_from_file(&run_dir.join("manifest.json"))
@@ -1549,20 +1603,23 @@ fn read_run_observation_from_dir(
         .filter(|ev| ev.kind == EventKind::Random)
         .count() as u64;
     let entropy_reads = manifest_entropy.max(random_event_count);
-    TriageRunObservation {
-        record,
-        events,
-        stdout,
-        stderr,
-        entropy_reads,
-    }
+    (
+        TriageRunObservation {
+            record,
+            events,
+            stdout,
+            stderr,
+            entropy_reads,
+        },
+        events_readable,
+    )
 }
 
 fn execute_probe_run(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
     req: &RunRequest,
-) -> Result<(TriageRunObservation, bool)> {
+) -> Result<(TriageRunObservation, bool, bool)> {
     let mut probe_req = req.clone();
     probe_req.mode = RunMode::Check;
     probe_req.pass_fast = false;
@@ -1570,7 +1627,7 @@ fn execute_probe_run(
 
     let outcome = execute_single_run_detailed(store, adapter, &probe_req)?;
     let run_dir = store.root().join(&outcome.record.run_id);
-    let obs = read_run_observation_from_dir(store, outcome.record, &run_dir);
+    let (obs, events_readable) = read_run_observation_from_dir(store, outcome.record, &run_dir);
 
     let mut deleted = false;
     if classify_outcome(&obs.record) == OutcomeClass::TargetPass && !outcome.cache_hit {
@@ -1578,7 +1635,7 @@ fn execute_probe_run(
             deleted = true;
         }
     }
-    Ok((obs, deleted))
+    Ok((obs, deleted, events_readable))
 }
 
 fn read_extra_log(path: Option<&Path>) -> Result<Option<(String, String)>> {
@@ -1619,7 +1676,7 @@ pub fn run_triage(
             .into_iter()
             .filter(|r| r.run_id != record.run_id)
             .collect();
-        let obs = read_run_observation_from_dir(store, record, &run_dir);
+        let (obs, _) = read_run_observation_from_dir(store, record, &run_dir);
 
         let observations = TriageObservations {
             target,
@@ -1642,10 +1699,12 @@ pub fn run_triage(
     let prior_runs = load_prior_runs(store, &target);
 
     let mut runs_executed = 0usize;
-    let (iso_obs, iso_deleted) = execute_probe_run(store, adapter, &req.base_req)?;
+    let (iso_obs, iso_deleted, iso_events_readable) =
+        execute_probe_run(store, adapter, &req.base_req)?;
     runs_executed += 1;
 
     let mut suite_obs: Option<TriageRunObservation> = None;
+    let mut suite_events_readable = true;
     let mut order_runs: Vec<TriageRunObservation> = Vec::new();
     let mut schedule_runs: Vec<TriageRunObservation> = Vec::new();
     let mut entropy_runs: Vec<TriageRunObservation> = Vec::new();
@@ -1660,16 +1719,19 @@ pub fn run_triage(
 
     if baseline_clean_pass || iso_outcome == OutcomeClass::TargetFailure {
         if let Some(suite) = &req.suite_target {
-            let mut suite_req = req.base_req.clone();
-            suite_req.target = suite.clone();
-            let (obs, _deleted) = execute_probe_run(store, adapter, &suite_req)?;
-            runs_executed += 1;
-            suite_obs = Some(obs);
+            if iso_events_readable {
+                let mut suite_req = req.base_req.clone();
+                suite_req.target = suite.clone();
+                let (obs, _deleted, s_readable) = execute_probe_run(store, adapter, &suite_req)?;
+                runs_executed += 1;
+                suite_events_readable = s_readable;
+                suite_obs = Some(obs);
+            }
         } else if is_suite_target && req.order_seeds > 0 {
             for order_seed in 1..=req.order_seeds {
                 let mut order_req = req.base_req.clone();
                 order_req.perturbations.test_order_seed = Some(order_seed);
-                let (obs, _deleted) = execute_probe_run(store, adapter, &order_req)?;
+                let (obs, _deleted, _) = execute_probe_run(store, adapter, &order_req)?;
                 runs_executed += 1;
                 let order_outcome = classify_outcome(&obs.record);
                 let disagreed = if baseline_clean_pass {
@@ -1705,7 +1767,7 @@ pub fn run_triage(
             let mut sched_req = req.base_req.clone();
             sched_req.seed = probe_seed;
             sched_req.perturbations.seed_entropy = false;
-            let (obs, _deleted) = execute_probe_run(store, adapter, &sched_req)?;
+            let (obs, _deleted, _) = execute_probe_run(store, adapter, &sched_req)?;
             runs_executed += 1;
             schedule_runs.push(obs);
         }
@@ -1713,7 +1775,7 @@ pub fn run_triage(
             let mut ent_req = req.base_req.clone();
             ent_req.seed = probe_seed;
             ent_req.perturbations.seed_entropy = true;
-            let (obs, _deleted) = execute_probe_run(store, adapter, &ent_req)?;
+            let (obs, _deleted, _) = execute_probe_run(store, adapter, &ent_req)?;
             runs_executed += 1;
             entropy_runs.push(obs);
         }
@@ -1735,6 +1797,18 @@ pub fn run_triage(
     };
 
     let mut report = classify_triage_observations(&observations);
+    if !iso_events_readable {
+        report.diagnostics.push(
+            "inconclusive: isolated run events.jsonl could not be read for victim attribution"
+                .to_string(),
+        );
+    }
+    if !suite_events_readable {
+        report.diagnostics.push(
+            "inconclusive: suite run events.jsonl could not be read for victim attribution"
+                .to_string(),
+        );
+    }
     if iso_deleted {
         report.isolated_run_id = None;
     }
@@ -1912,6 +1986,10 @@ if [ "$target" = "tests/test_suite.py::test_victim" ]; then
 EOF
   exit 0
 else
+  cat >> "$run_dir/events.jsonl" <<EOF
+{"step":2,"t":20,"tid":"T0","kind":"STEP","op":"ASSERTION_ENTRY","loc":"suite.py:2","res":"tests/test_suite.py::test_polluter","detail":""}
+{"step":3,"t":30,"tid":"T0","kind":"STEP","op":"ASSERTION_ENTRY","loc":"suite.py:3","res":"tests/test_suite.py::test_victim","detail":"AssertionError"}
+EOF
   cat > "$run_dir/.worker_result.json" <<EOF
 {"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{"kind":"assertion","message":"expected clean state","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
 EOF
@@ -2860,7 +2938,16 @@ fi
             }),
             suite_run: Some(TriageRunObservation {
                 record: suite_leak_zero,
-                events: Vec::new(),
+                events: vec![CanonicalEvent {
+                    step: 1,
+                    t: 10,
+                    tid: "T0".to_string(),
+                    kind: EventKind::Step,
+                    op: "ASSERTION_ENTRY".to_string(),
+                    loc: String::new(),
+                    res: target.to_string(),
+                    detail: "state_leak".to_string(),
+                }],
                 stdout: String::new(),
                 stderr: "connect ECONNREFUSED 127.0.0.1:8080".to_string(),
                 entropy_reads: 0,
@@ -2888,7 +2975,16 @@ fi
             }),
             suite_run: Some(TriageRunObservation {
                 record: dummy_record("suite", target, RunStatus::Pass, 4),
-                events: Vec::new(),
+                events: vec![CanonicalEvent {
+                    step: 1,
+                    t: 10,
+                    tid: "T0".to_string(),
+                    kind: EventKind::Step,
+                    op: "ASSERTION_ENTRY".to_string(),
+                    loc: String::new(),
+                    res: target.to_string(),
+                    detail: String::new(),
+                }],
                 stdout: String::new(),
                 stderr: String::new(),
                 entropy_reads: 0,
@@ -3639,7 +3735,8 @@ fi
         assert_eq!(brittle_present_rep.category, TriageCategory::OrderDependency);
         assert!(brittle_present_rep.order_dependent);
 
-        // 4. Unattributed empty-res ASSERTION_ENTRY markers do not falsely trigger victim-absent.
+        // 4. Unattributed empty-res ASSERTION_ENTRY markers in a multi-test suite lack
+        //    affirmative victim attribution and must be treated as inconclusive.
         let mut unattr_obs =
             single_run_obs(dummy_record("iso_p2", target, RunStatus::Pass, 3), dir.path());
         unattr_obs.suite_target = Some("com.example.Suite".to_string());
@@ -3652,8 +3749,13 @@ fi
             entropy_reads: 0,
         });
         let unattr_rep = classify_triage_observations(&unattr_obs);
-        assert_eq!(unattr_rep.category, TriageCategory::OrderDependency);
-        assert!(unattr_rep.order_dependent);
+        assert_ne!(unattr_rep.category, TriageCategory::OrderDependency);
+        assert_ne!(unattr_rep.category, TriageCategory::DeterministicFailure);
+        assert!(!unattr_rep.order_dependent);
+        assert!(unattr_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("inconclusive")));
     }
 
     #[test]
@@ -3874,5 +3976,207 @@ fi
         });
         let rep_probe_nr = classify_triage_observations(&probe_nr_obs);
         assert_eq!(rep_probe_nr.category, TriageCategory::HarnessError);
+    }
+
+    #[test]
+    fn ah_rust_02_refuted_or_unattributed_suite_failure_never_blames_passing_victim() {
+        let dir = tempdir().unwrap();
+        let target = "com.example.VictimTest#v";
+        let assertion = |res: &str, detail: &str| CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "T0".to_string(),
+            kind: EventKind::Step,
+            op: "ASSERTION_ENTRY".to_string(),
+            loc: String::new(),
+            res: res.to_string(),
+            detail: detail.to_string(),
+        };
+
+        // 1. Isolated VictimTest#v passes; suite OtherTest#o fails (Refuted).
+        //    Must NOT blame VictimTest#v as DeterministicFailure or ConcurrencyOrTiming with
+        //    suite failure summary / failing_run_id.
+        let mut suite_rec = dummy_record("suite_other_fail", "com.example.Suite", RunStatus::Fail, 5);
+        suite_rec.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "OtherTest failed".to_string(),
+            step: Some(4),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let mut obs_refuted =
+            single_run_obs(dummy_record("iso_pass", target, RunStatus::Pass, 3), dir.path());
+        obs_refuted.suite_target = Some("com.example.Suite".to_string());
+        obs_refuted.runs_executed = 2;
+        obs_refuted.suite_run = Some(TriageRunObservation {
+            record: suite_rec.clone(),
+            events: vec![
+                assertion("com.example.OtherTest#o", "java.lang.AssertionError"),
+                assertion(target, ""),
+                step_event(1, "T0", EventKind::Step),
+                step_event(2, "T1", EventKind::Step),
+            ],
+            stdout: String::new(),
+            stderr: String::new(),
+            entropy_reads: 0,
+        });
+        let rep_refuted = classify_triage_observations(&obs_refuted);
+        assert_ne!(rep_refuted.category, TriageCategory::OrderDependency);
+        assert_ne!(rep_refuted.category, TriageCategory::DeterministicFailure);
+        assert!(!rep_refuted.order_dependent);
+        assert_eq!(rep_refuted.failing_run_id, None, "{rep_refuted:?}");
+        assert!(!rep_refuted.summary.contains("OtherTest failed"), "{rep_refuted:?}");
+        assert!(!rep_refuted.summary.contains("exhibits concurrency"), "{rep_refuted:?}");
+        assert!(rep_refuted.summary.contains("passed cleanly"), "{rep_refuted:?}");
+        assert!(!rep_refuted
+            .next_commands
+            .iter()
+            .any(|c| c.contains("suite_other_fail")));
+
+        // 2. Same when suite failure lacks victim attribution (Inconclusive).
+        let mut obs_unattr = obs_refuted;
+        obs_unattr.suite_run.as_mut().unwrap().events = vec![step_event(1, "T0", EventKind::Step)];
+        let rep_unattr = classify_triage_observations(&obs_unattr);
+        assert_ne!(rep_unattr.category, TriageCategory::OrderDependency);
+        assert_ne!(rep_unattr.category, TriageCategory::DeterministicFailure);
+        assert_eq!(rep_unattr.failing_run_id, None, "{rep_unattr:?}");
+        assert!(!rep_unattr.summary.contains("OtherTest failed"), "{rep_unattr:?}");
+        assert!(rep_unattr.summary.contains("passed cleanly"), "{rep_unattr:?}");
+    }
+
+    #[test]
+    fn ah_rust_03_suite_comparisons_require_affirmative_victim_evidence_and_handle_unreadable_events() {
+        let dir = tempdir().unwrap();
+        let target = "com.example.VictimTest#v";
+        let no_entries = Some(VictimAssertionState {
+            has_per_test_entries: false,
+            victim_present: false,
+            victim_failed: None,
+        });
+        let victim_absent = Some(VictimAssertionState {
+            has_per_test_entries: true,
+            victim_present: false,
+            victim_failed: None,
+        });
+        let victim_pass = Some(VictimAssertionState {
+            has_per_test_entries: true,
+            victim_present: true,
+            victim_failed: Some(false),
+        });
+        let victim_fail = Some(VictimAssertionState {
+            has_per_test_entries: true,
+            victim_present: true,
+            victim_failed: Some(true),
+        });
+
+        // 1. Direct unit checks: missing ASSERTION_ENTRY or None -> Inconclusive (never Confirmed).
+        assert_eq!(
+            compare_suite_victim_pollution(no_entries, no_entries),
+            SuiteVictimComparison::Inconclusive
+        );
+        assert_eq!(
+            compare_suite_victim_pollution(no_entries, None),
+            SuiteVictimComparison::Inconclusive
+        );
+        assert_eq!(
+            compare_suite_victim_pollution(no_entries, victim_absent),
+            SuiteVictimComparison::Inconclusive
+        );
+        assert_eq!(
+            compare_suite_victim_pollution(no_entries, victim_pass),
+            SuiteVictimComparison::Refuted
+        );
+        assert_eq!(
+            compare_suite_victim_pollution(no_entries, victim_fail),
+            SuiteVictimComparison::Confirmed
+        );
+
+        assert_eq!(
+            compare_suite_victim_brittle(no_entries, no_entries),
+            SuiteVictimComparison::Inconclusive
+        );
+        assert_eq!(
+            compare_suite_victim_brittle(no_entries, None),
+            SuiteVictimComparison::Inconclusive
+        );
+        assert_eq!(
+            compare_suite_victim_brittle(no_entries, victim_absent),
+            SuiteVictimComparison::Inconclusive
+        );
+        assert_eq!(
+            compare_suite_victim_brittle(no_entries, victim_fail),
+            SuiteVictimComparison::Refuted
+        );
+        assert_eq!(
+            compare_suite_victim_brittle(no_entries, victim_pass),
+            SuiteVictimComparison::Confirmed
+        );
+
+        // 2. Direct `read_run_observation_from_dir` + `classify_triage_observations` where suite
+        //    `events.jsonl` is corrupt/unreadable: must detect `!events_readable` and exclude
+        //    the unattributed suite `TargetFailure` rather than blaming the victim.
+        let store_direct = RunStore::new(dir.path().join("runs_direct_unreadable"));
+        let suite_run_dir = store_direct.root().join("suite_unreadable");
+        fs::create_dir_all(&suite_run_dir).unwrap();
+        let suite_rec = dummy_record("suite_unreadable", "com.example.Suite", RunStatus::Fail, 5);
+        store_direct
+            .write_run_record(&suite_run_dir, &suite_rec)
+            .unwrap();
+        fs::write(suite_run_dir.join("events.jsonl"), "{not valid json\n").unwrap();
+        let (loaded_suite, events_readable) =
+            read_run_observation_from_dir(&store_direct, suite_rec, &suite_run_dir);
+        assert!(!events_readable);
+        assert!(loaded_suite.events.is_empty());
+
+        let mut direct_obs = single_run_obs(
+            dummy_record("iso_ok", target, RunStatus::Pass, 5),
+            dir.path(),
+        );
+        direct_obs.suite_target = Some("com.example.Suite".to_string());
+        direct_obs.runs_executed = 2;
+        direct_obs.suite_run = Some(loaded_suite);
+        let direct_rep = classify_triage_observations(&direct_obs);
+        assert_ne!(direct_rep.category, TriageCategory::OrderDependency, "{direct_rep:?}");
+        assert_ne!(direct_rep.category, TriageCategory::DeterministicFailure, "{direct_rep:?}");
+        assert!(!direct_rep.order_dependent);
+        assert_eq!(direct_rep.failing_run_id, None, "{direct_rep:?}");
+        assert!(direct_rep.summary.contains("passed cleanly"), "{direct_rep:?}");
+
+        // 3. End-to-end `run_triage` where suite `events.jsonl` is corrupt/unreadable:
+        //    must NEVER report OrderDependency or DeterministicFailure.
+        let store = RunStore::new(dir.path().join("runs_corrupt_suite"));
+        let adapter = ScriptedTriageAdapter::new(
+            r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+target=$(sed -n 's/.*"target": *"\([^"]*\)".*/\1/p' "$cfg")
+if [ "$target" = "com.example.VictimTest#v" ]; then
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"line","loc":"V.java:1","res":"","detail":""}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":null}
+EOF
+  exit 0
+else
+  # Corrupt/unreadable events.jsonl in suite run
+  printf '{not valid json\n' > "$run_dir/events.jsonl"
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{"kind":"assertion","message":"suite failed","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+fi
+"#,
+        );
+        let mut req = TriageRequest::new(base_test_req(target), dir.path().to_path_buf());
+        req.suite_target = Some("com.example.Suite".to_string());
+        let rep = run_triage(&store, &adapter, &req).unwrap();
+        assert_ne!(rep.category, TriageCategory::OrderDependency, "{rep:?}");
+        assert_ne!(rep.category, TriageCategory::DeterministicFailure, "{rep:?}");
+        assert!(!rep.order_dependent);
+        assert!(rep.diagnostics.iter().any(|d| d.contains("inconclusive")));
     }
 }

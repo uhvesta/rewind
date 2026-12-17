@@ -578,6 +578,18 @@ internal class RewindTracingProperties(
 
     fun snapshotConfigReads(): Set<String> = synchronized(configReads) { configReads.toSet() }
 
+    private fun isGradleManagedSysPropProviderCall(): Boolean {
+        return StackWalker.getInstance().walk { frames ->
+            frames.limit(32).anyMatch { frame ->
+                val cls = frame.className
+                cls == "org.gradle.api.internal.provider.sources.SystemPropertyValueSource" ||
+                    cls.startsWith("org.gradle.api.internal.provider.sources.SystemPropertyValueSource$") ||
+                    cls == "org.gradle.api.internal.provider.sources.SystemPropertiesPrefixedByValueSource" ||
+                    cls.startsWith("org.gradle.api.internal.provider.sources.SystemPropertiesPrefixedByValueSource$")
+            }
+        }
+    }
+
     private fun recordKeyIfRelevant(key: String?) {
         if (!active || key == null || inHook.get()) return
         inHook.set(true)
@@ -588,7 +600,7 @@ internal class RewindTracingProperties(
                 if (recordTaskReads) {
                     RewindTaskIoObserver.recordSysPropRead(activeTask, key)
                 }
-            } else if (recordConfigReads) {
+            } else if (recordConfigReads && !isGradleManagedSysPropProviderCall()) {
                 configReads.add(key)
             }
         } finally {
@@ -601,7 +613,7 @@ internal class RewindTracingProperties(
         return delegate.getProperty(key)
     }
 
-    override fun getProperty(key: String, defaultValue: String?): String {
+    override fun getProperty(key: String, defaultValue: String?): String? {
         recordKeyIfRelevant(key)
         return delegate.getProperty(key, defaultValue)
     }
@@ -5337,34 +5349,36 @@ internal object RewindHermeticityAuditor {
                 emit = ::emit
             )
 
-            val workingDir = node.workingDirPath?.takeIf { it.isNotBlank() }?.let(::File) ?: rootDir
-            val fallbackExePath = node.resolvedExecutablePath?.takeIf { it.isNotBlank() }?.let {
-                stringToPreservedPath(it, rootDir, rootLex, rootPath, userHomeLex, userHomePath)
-            }
-            val effectiveExactForExe = LinkedHashSet(declaredInputExactPaths).apply {
-                for (r in pendingFileRoots) {
-                    add(r.lexicalPath)
-                    add(r.resolvedPath)
-                    add(r.canonicalPath)
+            if (!taskDidNotExecute) {
+                val workingDir = node.workingDirPath?.takeIf { it.isNotBlank() }?.let(::File) ?: rootDir
+                val fallbackExePath = node.resolvedExecutablePath?.takeIf { it.isNotBlank() }?.let {
+                    stringToPreservedPath(it, rootDir, rootLex, rootPath, userHomeLex, userHomePath)
                 }
-                for (r in pendingCollectionRoots) {
-                    add(r.lexicalPath)
-                    add(r.resolvedPath)
-                    add(r.canonicalPath)
+                val effectiveExactForExe = LinkedHashSet(declaredInputExactPaths).apply {
+                    for (r in pendingFileRoots) {
+                        add(r.lexicalPath)
+                        add(r.resolvedPath)
+                        add(r.canonicalPath)
+                    }
+                    for (r in pendingCollectionRoots) {
+                        add(r.lexicalPath)
+                        add(r.resolvedPath)
+                        add(r.canonicalPath)
+                    }
                 }
+                collectExecutableInputFindings(
+                    taskPath = node.taskPath,
+                    executableRaw = node.executableRaw,
+                    workingDir = workingDir,
+                    fallbackResolvedPath = fallbackExePath,
+                    inputPropKeys = inputPropKeys,
+                    declaredInputExactPaths = effectiveExactForExe,
+                    compiledTrees = compiledTrees,
+                    rootPath = rootPath,
+                    javaHomePath = javaHomePath,
+                    emit = ::emit
+                )
             }
-            collectExecutableInputFindings(
-                taskPath = node.taskPath,
-                executableRaw = node.executableRaw,
-                workingDir = workingDir,
-                fallbackResolvedPath = fallbackExePath,
-                inputPropKeys = inputPropKeys,
-                declaredInputExactPaths = effectiveExactForExe,
-                compiledTrees = compiledTrees,
-                rootPath = rootPath,
-                javaHomePath = javaHomePath,
-                emit = ::emit
-            )
         }
 
         return findings
@@ -5660,7 +5674,7 @@ internal object RewindHermeticityAuditor {
             )
 
             // 5. undeclared_executable_input
-            if (task is AbstractExecTask<*> && task !is JavaExec) {
+            if (!taskDidNotExecute && task is AbstractExecTask<*> && task !is JavaExec) {
                 val exeRaw = runCatching {
                     task.executable?.takeIf { it.isNotBlank() }
                         ?: task.commandLine.firstOrNull()?.toString()?.takeIf { it.isNotBlank() }
@@ -6004,6 +6018,29 @@ internal object RewindHermeticityAuditor {
         }
         return result
     }
+
+    private const val MAX_PENDING_CONFIG_INVOCATION_STARTS = 256
+    private val pendingConfigInvocationStarts = Collections.synchronizedMap(
+        LinkedHashMap<String, Long>(16, 0.75f, false)
+    )
+
+    internal fun registerConfigInvocationStart(invocationId: String, startEpochMs: Long) {
+        if (invocationId.isBlank() || startEpochMs <= 0L) return
+        synchronized(pendingConfigInvocationStarts) {
+            while (pendingConfigInvocationStarts.size >= MAX_PENDING_CONFIG_INVOCATION_STARTS) {
+                val oldestKey = pendingConfigInvocationStarts.keys.firstOrNull() ?: break
+                pendingConfigInvocationStarts.remove(oldestKey)
+            }
+            pendingConfigInvocationStarts[invocationId] = startEpochMs
+        }
+    }
+
+    internal fun consumeConfigInvocationStart(invocationId: String?): Long? {
+        if (invocationId.isNullOrBlank()) return null
+        return synchronized(pendingConfigInvocationStarts) {
+            pendingConfigInvocationStarts.remove(invocationId)
+        }
+    }
 }
 
 /**
@@ -6045,12 +6082,15 @@ abstract class RewindAuditService :
         val cacheFingerprintsFile: RegularFileProperty
         val cachePrevFingerprintsFile: RegularFileProperty
         val cacheExplainFile: RegularFileProperty
-        val buildStartEpochMs: Property<Long>
+        val configInvocationId: Property<String>
     }
 
     internal val invocationId: String = java.util.UUID.randomUUID().toString()
 
     private val serviceStartEpochMs: Long = System.currentTimeMillis()
+    private val configInvocationStartEpochMs: Long? =
+        RewindHermeticityAuditor.consumeConfigInvocationStart(parameters.configInvocationId.orNull)
+    private val earliestTaskStartEpochMs = java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE)
 
     private val graphTasks = Collections.synchronizedList(mutableListOf<Task>())
     private val testTaskPaths = ConcurrentHashMap<String, Boolean>()
@@ -6407,6 +6447,10 @@ abstract class RewindAuditService :
 
     override fun onFinish(event: FinishEvent) {
         if (event !is TaskFinishEvent) return
+        val taskStartMs = event.result.startTime
+        if (taskStartMs > 0L) {
+            earliestTaskStartEpochMs.accumulateAndGet(taskStartMs, ::minOf)
+        }
         val cacheCapturePath = parameters.auditCacheCaptureFile.orNull?.takeIf { it.isNotBlank() }
         val passiveCache = parameters.passiveMode.getOrElse(false) && parameters.auditCache.getOrElse(false)
         val explainCache = parameters.explainCache.getOrElse(false)
@@ -6935,8 +6979,13 @@ abstract class RewindAuditService :
             synchronized(executionConfigIoFindings) {
                 combined.addAll(executionConfigIoFindings)
             }
-            val minCcReportLastModifiedMs = parameters.buildStartEpochMs.orNull?.takeIf { it > 0L }
-                ?: serviceStartEpochMs
+            val earliestTaskMs = earliestTaskStartEpochMs.get()
+            val executionStartEpochMs = if (earliestTaskMs in 1L until Long.MAX_VALUE) {
+                minOf(earliestTaskMs, serviceStartEpochMs)
+            } else {
+                serviceStartEpochMs
+            }
+            val minCcReportLastModifiedMs = configInvocationStartEpochMs ?: executionStartEpochMs
             combined.addAll(
                 RewindHermeticityAuditor.ingestConfigurationCacheReports(
                     rootDir,

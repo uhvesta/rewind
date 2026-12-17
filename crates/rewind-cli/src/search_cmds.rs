@@ -716,14 +716,24 @@ fn write_sleep_sweep_output(
     let mut keep = write_line_ignoring_broken_pipe(
         out,
         format_args!(
-            "sleep-sweep: baseline={} status={} discovered_sites={} probes={} flipping_sites={}",
+            "sleep-sweep: baseline={} status={} discovered_sites={} probes={} flipping_sites={} invalid_probes={} inconclusive={}",
             report.baseline_run_id,
             report.baseline_status,
             report.discovered_sites.len(),
             report.probes.len(),
-            report.flipping_sites.len()
+            report.flipping_sites.len(),
+            report.invalid_probes,
+            report.inconclusive
         ),
     )?;
+    if keep {
+        if let Some(reason) = report.inconclusive_reason.as_deref() {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("  inconclusive_reason: {reason}"),
+            )?;
+        }
+    }
     if keep && (report.perturbation_induced_flips > 0 || report.original_race_flips > 0) {
         keep = write_line_ignoring_broken_pipe(
             out,
@@ -786,6 +796,9 @@ fn write_sleep_sweep_output(
                 &probe.site.loc
             };
             let mut annotations = Vec::new();
+            if let Some(oc) = probe.outcome_class.filter(|c| !c.is_valid_run()) {
+                annotations.push(format!("[invalid_outcome:{oc}]"));
+            }
             if probe.perturbation_induced == Some(true) {
                 let kind = probe.perturbation_kind.as_deref().unwrap_or("unknown");
                 annotations.push(format!("[perturbation:{kind}]"));
@@ -845,6 +858,29 @@ fn write_sleep_sweep_output(
     flush_ignoring_broken_pipe(out)
 }
 
+pub(crate) fn sleep_sweep_exit_code(report: &SleepSweepReport) -> i32 {
+    let baseline_valid = report.baseline_outcome.map_or(
+        report.baseline_status.is_pass() || report.baseline_status.is_test_failure(),
+        |c| c.is_valid_run(),
+    );
+    let baseline_failed = report.baseline_outcome.map_or(
+        report.baseline_status.is_test_failure(),
+        |c| c == rewind_core::schema::OutcomeClass::TargetFailure,
+    );
+    if !baseline_valid {
+        2
+    } else if !report.flipping_sites.is_empty() || baseline_failed {
+        1
+    } else if report.inconclusive
+        || report.invalid_probes > 0
+        || report.outcome_breakdown.invalid_runs() > 0
+    {
+        2
+    } else {
+        0
+    }
+}
+
 /// Handler for `rewind check --sleep-sweep`.
 pub(crate) fn handle_sleep_sweep(args: &SleepSweepParams<'_>) -> Result<i32> {
     let setup = resolve_target_execution_from_check_args(
@@ -869,15 +905,7 @@ pub(crate) fn handle_sleep_sweep(args: &SleepSweepParams<'_>) -> Result<i32> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write_sleep_sweep_output(&report, &setup.store_dir, &next, args.check.json, &mut out)?;
-    Ok(
-        if !report.flipping_sites.is_empty()
-            || report.baseline_status != rewind_core::schema::RunStatus::Pass
-        {
-            1
-        } else {
-            0
-        },
-    )
+    Ok(sleep_sweep_exit_code(&report))
 }
 
 // ============================================================================
@@ -1925,6 +1953,7 @@ public class TimerTest {
         let report = SleepSweepReport {
             baseline_run_id: "base0001".to_string(),
             baseline_status: RunStatus::Pass,
+            baseline_outcome: Some(rewind_core::schema::OutcomeClass::TargetPass),
             discovered_sites: vec![site_orig.clone(), site_never.clone()],
             probes: vec![
                 SleepSweepProbeResult {
@@ -1933,6 +1962,7 @@ public class TimerTest {
                     fork_from_step: 3,
                     run_id: "probe_orig".to_string(),
                     status: RunStatus::Fail,
+                    outcome_class: Some(rewind_core::schema::OutcomeClass::TargetFailure),
                     flipped: true,
                     failure_message: Some("race failed".to_string()),
                     perturbation_induced: Some(false),
@@ -1947,6 +1977,7 @@ public class TimerTest {
                     fork_from_step: 6,
                     run_id: "probe_pert".to_string(),
                     status: RunStatus::Timeout,
+                    outcome_class: Some(rewind_core::schema::OutcomeClass::TargetFailure),
                     flipped: true,
                     failure_message: Some("timeout under never".to_string()),
                     perturbation_induced: Some(true),
@@ -1961,6 +1992,7 @@ public class TimerTest {
                     fork_from_step: 0,
                     run_id: "probe_starve".to_string(),
                     status: RunStatus::Fail,
+                    outcome_class: Some(rewind_core::schema::OutcomeClass::TargetFailure),
                     flipped: true,
                     failure_message: Some("expected 42".to_string()),
                     perturbation_induced: None,
@@ -1980,6 +2012,14 @@ public class TimerTest {
             original_race_flips: 1,
             signature_matched_runs: 1,
             unmatched_failures: 1,
+            invalid_probes: 0,
+            inconclusive: false,
+            inconclusive_reason: None,
+            outcome_breakdown: rewind_core::schema::OutcomeBreakdown {
+                target_pass: 1,
+                target_failure: 3,
+                ..Default::default()
+            },
         };
 
         let next = build_sleep_sweep_next_pointers(&report, None);
@@ -2827,5 +2867,96 @@ else:
             .unwrap();
         let env_txt = String::from_utf8(env_out).unwrap();
         assert!(env_txt.contains("run=<pruned>"), "env_txt={env_txt}");
+    }
+
+    #[test]
+    fn ah_rust_01_sleep_sweep_exit_code_and_invalid_probe_output() {
+        use rewind_core::schema::{OutcomeBreakdown, OutcomeClass};
+        use rewind_core::sleep_sweep::{
+            SleepScaleMode, SleepSite, SleepSweepProbeResult, SleepSweepReport,
+        };
+
+        let site = SleepSite {
+            step: 2,
+            loc: "App.java:10".to_string(),
+            op: "Thread.sleep".to_string(),
+            tid: "T0".to_string(),
+            delta_ns: Some(1_000_000),
+            detail: String::new(),
+        };
+
+        // 1. Inconclusive when baseline passed, no flipping sites, and invalid probes exist -> exit 2.
+        let report_inc = SleepSweepReport {
+            baseline_run_id: "b1".into(),
+            baseline_status: RunStatus::Pass,
+            baseline_outcome: Some(OutcomeClass::TargetPass),
+            discovered_sites: vec![site.clone()],
+            probes: vec![SleepSweepProbeResult {
+                site: site.clone(),
+                mode: SleepScaleMode::ZeroX,
+                fork_from_step: 1,
+                run_id: "p1".into(),
+                status: RunStatus::HarnessError,
+                outcome_class: Some(OutcomeClass::HarnessError),
+                flipped: false,
+                failure_message: Some("agent missing".into()),
+                perturbation_induced: None,
+                perturbation_kind: None,
+                signature_matched: None,
+                seed: None,
+                timing_margin_ns: None,
+            }],
+            flipping_sites: Vec::new(),
+            retained_run_ids: vec!["b1".into(), "p1".into()],
+            perturbation_induced_flips: 0,
+            original_race_flips: 0,
+            signature_matched_runs: 0,
+            unmatched_failures: 0,
+            invalid_probes: 1,
+            inconclusive: true,
+            inconclusive_reason: Some("probe [0x] @ App.java:10 ended with harness_error".into()),
+            outcome_breakdown: OutcomeBreakdown {
+                target_pass: 1,
+                harness_error: 1,
+                ..Default::default()
+            },
+        };
+        assert_eq!(sleep_sweep_exit_code(&report_inc), 2);
+        let mut txt_buf = Vec::new();
+        write_sleep_sweep_output(&report_inc, Path::new("/tmp/store"), &[], false, &mut txt_buf)
+            .unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+        assert!(txt.contains("invalid_probes=1 inconclusive=true"), "{txt}");
+        assert!(txt.contains("inconclusive_reason:"), "{txt}");
+        assert!(txt.contains("[invalid_outcome:harness_error]"), "{txt}");
+
+        // 2. Invalid baseline -> exit 2.
+        let mut report_bad_base = report_inc.clone();
+        report_bad_base.baseline_status = RunStatus::HarnessError;
+        report_bad_base.baseline_outcome = Some(OutcomeClass::HarnessError);
+        assert_eq!(sleep_sweep_exit_code(&report_bad_base), 2);
+
+        // 3. Clean pass with 0 invalid probes -> exit 0.
+        let report_clean = SleepSweepReport {
+            baseline_run_id: "b1".into(),
+            baseline_status: RunStatus::Pass,
+            baseline_outcome: Some(OutcomeClass::TargetPass),
+            discovered_sites: vec![site],
+            probes: Vec::new(),
+            flipping_sites: Vec::new(),
+            retained_run_ids: vec!["b1".into()],
+            perturbation_induced_flips: 0,
+            original_race_flips: 0,
+            signature_matched_runs: 0,
+            unmatched_failures: 0,
+            invalid_probes: 0,
+            inconclusive: false,
+            inconclusive_reason: None,
+            outcome_breakdown: OutcomeBreakdown {
+                target_pass: 1,
+                ..Default::default()
+            },
+        };
+        assert_eq!(sleep_sweep_exit_code(&report_clean), 0);
     }
 }

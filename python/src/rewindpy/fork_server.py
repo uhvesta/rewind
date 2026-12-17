@@ -66,6 +66,10 @@ from .worker import (
 )
 
 
+_OWNED_WORKER_PIDS_LOCK = _orig.orig_Lock()
+_OWNED_WORKER_PIDS: set[int] = set()
+
+
 def _has_background_threads() -> bool:
     """Return True if any non-main Python or native OS thread is currently alive."""
     if _orig.orig_active_count() > 1 or len(_orig.orig_enumerate()) > 1:
@@ -657,6 +661,8 @@ def _execute_forked(
 
     eff_cfg = cfg
     if pid == 0:
+        with _OWNED_WORKER_PIDS_LOCK:
+            _OWNED_WORKER_PIDS.clear()
         exit_code = 1
         child_result_written = False
         child_err_msg: str | None = None
@@ -744,6 +750,9 @@ def _execute_forked(
     if was_patched:
         install_patches()
 
+    with _OWNED_WORKER_PIDS_LOCK:
+        _OWNED_WORKER_PIDS.add(pid)
+
     wait_status = -1
     reaped = False
     try:
@@ -768,13 +777,17 @@ def _execute_forked(
                     continue
                 except ChildProcessError:
                     break
-        while True:
+        with _OWNED_WORKER_PIDS_LOCK:
+            _OWNED_WORKER_PIDS.discard(pid)
+            remaining_owned = list(_OWNED_WORKER_PIDS)
+        for owned_pid in remaining_owned:
             try:
-                wpid, _ = os.waitpid(-1, os.WNOHANG)
-                if wpid == 0:
-                    break
+                wpid, _ = os.waitpid(owned_pid, os.WNOHANG)
             except ChildProcessError:
-                break
+                wpid = owned_pid
+            if wpid == owned_pid:
+                with _OWNED_WORKER_PIDS_LOCK:
+                    _OWNED_WORKER_PIDS.discard(owned_pid)
 
     result_dict = _reconcile_attempt_result(
         eff_cfg, f"Forked worker pid={pid}", wait_status if reaped else None, extra_env=extra_env

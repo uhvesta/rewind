@@ -1419,7 +1419,11 @@ public class WaveEJvmSoundnessAndOssFixesTest {
 
             Field pendingThreadsField = RewindScheduler.class.getDeclaredField("pendingSchedulerInterruptThreads");
             pendingThreadsField.setAccessible(true);
-            Set<Thread> pendingThreads = (Set<Thread>) pendingThreadsField.get(sched);
+            Object pendingThreads = pendingThreadsField.get(sched);
+            Method pendingAdd = pendingThreads.getClass().getDeclaredMethod("add", Object.class);
+            pendingAdd.setAccessible(true);
+            Method pendingRemove = pendingThreads.getClass().getDeclaredMethod("remove", Object.class);
+            pendingRemove.setAccessible(true);
 
             Field pendingCountField = RewindScheduler.class.getDeclaredField("pendingSchedulerInterruptCount");
             pendingCountField.setAccessible(true);
@@ -1441,7 +1445,7 @@ public class WaveEJvmSoundnessAndOssFixesTest {
             }, "schedLock-holder");
             helper.setDaemon(true);
 
-            pendingThreads.add(target);
+            pendingAdd.invoke(pendingThreads, target);
             pendingCountField.setInt(sched, 1);
             helper.start();
             try {
@@ -1455,7 +1459,7 @@ public class WaveEJvmSoundnessAndOssFixesTest {
                             "Non-pending thread must return false lock-free while schedLock is held");
                 });
             } finally {
-                pendingThreads.remove(target);
+                pendingRemove.invoke(pendingThreads, target);
                 pendingCountField.setInt(sched, 0);
                 release.countDown();
                 helper.join(5000L);

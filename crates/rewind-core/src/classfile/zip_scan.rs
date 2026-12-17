@@ -586,7 +586,7 @@ pub fn scan_jar_class_entries(
 }
 
 struct EntryScanOutput {
-    classes: Vec<LoadedClass>,
+    classes: Vec<(ResourcePathKey, LoadedClass)>,
     jar_count: usize,
     dir_count: usize,
     skipped_multi_release: usize,
@@ -594,6 +594,64 @@ struct EntryScanOutput {
     invalid_classes: Vec<InvalidClassFile>,
     incomplete: bool,
     scan_notes: Vec<String>,
+}
+
+/// Lossless identity key for a walked directory entry or archive resource path.
+///
+/// Valid UTF-8 paths normalize to `Utf8(posix_rel)` so directory entries and JAR
+/// entries share canonical keys across platforms; paths with non-UTF-8 OS segments
+/// preserve raw OS bytes in `RawRelPath` so distinct byte sequences never collide
+/// under lossy `U+FFFD` replacement.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum ResourcePathKey {
+    Utf8(String),
+    RawRelPath(PathBuf),
+}
+
+impl ResourcePathKey {
+    pub(crate) fn join_segment(&self, display_prefix: &str, seg: &std::ffi::OsStr) -> (Self, String) {
+        let lossy = seg.to_string_lossy();
+        let child_display = if display_prefix.is_empty() {
+            lossy.into_owned()
+        } else {
+            format!("{display_prefix}/{lossy}")
+        };
+        let child_key = match (self, seg.to_str()) {
+            (Self::Utf8(_), Some(_)) => Self::Utf8(child_display.clone()),
+            (Self::Utf8(prefix), None) => {
+                let mut p = PathBuf::new();
+                if !prefix.is_empty() {
+                    for part in prefix.split('/') {
+                        p.push(part);
+                    }
+                }
+                p.push(seg);
+                Self::RawRelPath(p)
+            }
+            (Self::RawRelPath(prefix), _) => Self::RawRelPath(prefix.join(seg)),
+        };
+        (child_key, child_display)
+    }
+
+    pub(crate) fn to_display_string(&self) -> String {
+        match self {
+            Self::Utf8(s) => s.clone(),
+            Self::RawRelPath(p) => {
+                let mut parts = Vec::new();
+                for comp in p.components() {
+                    parts.push(comp.as_os_str().to_string_lossy().into_owned());
+                }
+                parts.join("/")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WalkedDirFile {
+    pub(crate) key: ResourcePathKey,
+    pub(crate) rel_display: String,
+    pub(crate) full_path: PathBuf,
 }
 
 fn is_valid_classfile_header(bytes: &[u8]) -> bool {
@@ -779,21 +837,45 @@ pub(crate) fn dir_class_internal_name(rel: &str) -> Option<&str> {
     Some(internal_name)
 }
 
+pub(crate) fn dir_class_identity(
+    key: &ResourcePathKey,
+    rel_display: &str,
+) -> Option<(ResourcePathKey, String)> {
+    let internal_display = dir_class_internal_name(rel_display)?.to_string();
+    let class_key = match key {
+        ResourcePathKey::Utf8(_) => ResourcePathKey::Utf8(internal_display.clone()),
+        ResourcePathKey::RawRelPath(rel_path) => {
+            let file_name = rel_path.file_name()?;
+            #[cfg(unix)]
+            let stripped_name: std::ffi::OsString = {
+                use std::os::unix::ffi::OsStrExt;
+                let stem = file_name.as_bytes().strip_suffix(b".class")?;
+                std::ffi::OsStr::from_bytes(stem).to_os_string()
+            };
+            #[cfg(not(unix))]
+            let stripped_name: std::ffi::OsString = rel_path.file_stem()?.to_os_string();
+            ResourcePathKey::RawRelPath(rel_path.with_file_name(stripped_name))
+        }
+    };
+    Some((class_key, internal_display))
+}
+
 /// Traverse `dir_path` following symlinked package directories while preventing cycles via
 /// canonical ancestor tracking.
 ///
-/// Returns `(sorted (rel_posix, full_path) pairs, scan_notes)`. Fails only when `dir_path`
-/// itself cannot be canonicalized or read; unreadable/broken/cyclic symlinks and unreadable
-/// subdirectories inside the tree are skipped and recorded in `scan_notes`.
+/// Returns `(sorted WalkedDirFile entries with lossless identity keys, scan_notes)`. Fails only
+/// when `dir_path` itself cannot be canonicalized or read; unreadable/broken/cyclic symlinks and
+/// unreadable subdirectories inside the tree are skipped and recorded in `scan_notes`.
 pub(crate) fn collect_directory_files_with_symlinks(
     dir_path: &Path,
-) -> Result<(Vec<(String, PathBuf)>, Vec<String>)> {
+) -> Result<(Vec<WalkedDirFile>, Vec<String>)> {
     fn visit_dir(
         logical_dir: &Path,
-        rel_prefix: &str,
+        rel_key_prefix: &ResourcePathKey,
+        rel_display_prefix: &str,
         is_root: bool,
         ancestors: &mut BTreeSet<PathBuf>,
-        files: &mut Vec<(String, PathBuf)>,
+        files: &mut Vec<WalkedDirFile>,
         notes: &mut Vec<String>,
     ) -> Result<()> {
         let entries_res = fs::read_dir(logical_dir);
@@ -839,23 +921,32 @@ pub(crate) fn collect_directory_files_with_symlinks(
                     continue;
                 }
             };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.is_empty() {
+            let raw_name = entry.file_name();
+            if raw_name.is_empty() {
                 continue;
             }
-            let child_rel = if rel_prefix.is_empty() {
-                name
-            } else {
-                format!("{rel_prefix}/{name}")
-            };
+            let (child_key, child_display) =
+                rel_key_prefix.join_segment(rel_display_prefix, &raw_name);
 
             if ft.is_file() {
-                files.push((child_rel, child_path));
+                files.push(WalkedDirFile {
+                    key: child_key,
+                    rel_display: child_display,
+                    full_path: child_path,
+                });
             } else if ft.is_dir() {
                 match fs::canonicalize(&child_path) {
                     Ok(canon) => {
                         if ancestors.insert(canon.clone()) {
-                            visit_dir(&child_path, &child_rel, false, ancestors, files, notes)?;
+                            visit_dir(
+                                &child_path,
+                                &child_key,
+                                &child_display,
+                                false,
+                                ancestors,
+                                files,
+                                notes,
+                            )?;
                             ancestors.remove(&canon);
                         } else {
                             notes.push(format!(
@@ -875,14 +966,19 @@ pub(crate) fn collect_directory_files_with_symlinks(
             } else if ft.is_symlink() {
                 match fs::metadata(&child_path) {
                     Ok(meta) if meta.is_file() => {
-                        files.push((child_rel, child_path));
+                        files.push(WalkedDirFile {
+                            key: child_key,
+                            rel_display: child_display,
+                            full_path: child_path,
+                        });
                     }
                     Ok(meta) if meta.is_dir() => match fs::canonicalize(&child_path) {
                         Ok(canon) => {
                             if ancestors.insert(canon.clone()) {
                                 visit_dir(
                                     &child_path,
-                                    &child_rel,
+                                    &child_key,
+                                    &child_display,
                                     false,
                                     ancestors,
                                     files,
@@ -923,35 +1019,41 @@ pub(crate) fn collect_directory_files_with_symlinks(
     ancestors.insert(canon_root);
     let mut files = Vec::new();
     let mut notes = Vec::new();
-    visit_dir(dir_path, "", true, &mut ancestors, &mut files, &mut notes)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let root_key = ResourcePathKey::Utf8(String::new());
+    visit_dir(dir_path, &root_key, "", true, &mut ancestors, &mut files, &mut notes)?;
+    files.sort_by(|a, b| a.key.cmp(&b.key));
     Ok((files, notes))
 }
 
 fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
     let (all_files, scan_notes) = collect_directory_files_with_symlinks(dir_path)?;
     let mut class_files = Vec::new();
-    for (rel, path) in all_files {
-        let Some(internal_name) = dir_class_internal_name(&rel) else {
+    for walked in all_files {
+        let Some((class_key, internal_display)) =
+            dir_class_identity(&walked.key, &walked.rel_display)
+        else {
             continue;
         };
-        class_files.push((internal_name.to_string(), path));
+        class_files.push((class_key, internal_display, walked.full_path));
     }
 
     class_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let classes: Vec<LoadedClass> = class_files
+    let classes: Vec<(ResourcePathKey, LoadedClass)> = class_files
         .par_iter()
-        .map(|(internal_name, file_path)| {
+        .map(|(class_key, internal_name, file_path)| {
             let bytes = fs::read(file_path)
                 .with_context(|| format!("reading class file '{}'", file_path.display()))?;
             let source_origin = file_path.to_string_lossy().into_owned();
-            Ok(LoadedClass {
-                internal_name: internal_name.clone(),
-                expected_internal_name: Some(internal_name.clone()),
-                source_origin,
-                bytes,
-            })
+            Ok((
+                class_key.clone(),
+                LoadedClass {
+                    internal_name: internal_name.clone(),
+                    expected_internal_name: Some(internal_name.clone()),
+                    source_origin,
+                    bytes,
+                },
+            ))
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -991,12 +1093,18 @@ fn scan_loose_class_file(path: &Path) -> Result<EntryScanOutput> {
         scan_notes: Vec::new(),
     };
     match parsed {
-        Ok(internal_name) => out.classes.push(LoadedClass {
-            internal_name,
-            expected_internal_name: None,
-            source_origin,
-            bytes,
-        }),
+        Ok(internal_name) => {
+            let key = ResourcePathKey::Utf8(internal_name.clone());
+            out.classes.push((
+                key,
+                LoadedClass {
+                    internal_name,
+                    expected_internal_name: None,
+                    source_origin,
+                    bytes,
+                },
+            ));
+        }
         Err(reason) => {
             out.skipped_invalid = 1;
             out.incomplete = true;
@@ -1073,8 +1181,12 @@ fn scan_single_classpath_entry(
             }
         };
 
+    let classes = raw_classes
+        .into_iter()
+        .map(|cls| (ResourcePathKey::Utf8(cls.internal_name.clone()), cls))
+        .collect();
     Ok(EntryScanOutput {
-        classes: raw_classes,
+        classes,
         jar_count: 1,
         dir_count: 0,
         skipped_multi_release,
@@ -1098,8 +1210,8 @@ pub fn scan_classpath_with_release(
         .map(|path| scan_single_classpath_entry(path, target_java_release))
         .collect::<Result<Vec<_>>>()?;
 
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut classes = Vec::new();
+    let mut seen: HashSet<ResourcePathKey> = HashSet::new();
+    let mut accepted: Vec<(ResourcePathKey, LoadedClass)> = Vec::new();
     let mut jar_count = 0usize;
     let mut dir_count = 0usize;
     let mut skipped_multi_release = 0usize;
@@ -1116,9 +1228,9 @@ pub fn scan_classpath_with_release(
         invalid_classes.extend(output.invalid_classes);
         incomplete |= output.incomplete;
         scan_notes.extend(output.scan_notes);
-        for cls in output.classes {
+        for (class_key, cls) in output.classes {
             if let Some(expected) = cls.expected_internal_name.as_deref() {
-                if !seen.insert(cls.internal_name.clone()) {
+                if !seen.insert(class_key.clone()) {
                     continue;
                 }
                 if !is_valid_classfile_header(&cls.bytes) {
@@ -1131,7 +1243,7 @@ pub fn scan_classpath_with_release(
                     continue;
                 }
                 match read_class_this_name(&cls.bytes) {
-                    Ok(actual) if actual == expected => classes.push(cls),
+                    Ok(actual) if actual == expected => accepted.push((class_key, cls)),
                     Ok(actual) => {
                         skipped_invalid += 1;
                         invalid_classes.push(InvalidClassFile {
@@ -1151,22 +1263,32 @@ pub fn scan_classpath_with_release(
                         incomplete = true;
                     }
                 }
-            } else if seen.insert(cls.internal_name.clone()) {
-                classes.push(cls);
+            } else if seen.insert(class_key.clone()) {
+                accepted.push((class_key, cls));
             }
         }
     }
     incomplete |= !invalid_classes.is_empty();
 
-    classes.sort_by(|a, b| a.internal_name.cmp(&b.internal_name));
+    accepted.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();
-    for cls in &classes {
-        hasher.update((cls.internal_name.len() as u64).to_le_bytes());
-        hasher.update(cls.internal_name.as_bytes());
+    for (class_key, cls) in &accepted {
+        match class_key {
+            ResourcePathKey::Utf8(name) => {
+                hasher.update((name.len() as u64).to_le_bytes());
+                hasher.update(name.as_bytes());
+            }
+            ResourcePathKey::RawRelPath(rel) => {
+                let raw = rel.as_os_str().as_encoded_bytes();
+                hasher.update((raw.len() as u64).to_le_bytes());
+                hasher.update(raw);
+            }
+        }
         hasher.update((cls.bytes.len() as u64).to_le_bytes());
         hasher.update(&cls.bytes);
     }
+    let classes: Vec<LoadedClass> = accepted.into_iter().map(|(_, cls)| cls).collect();
     let classpath_sha256: [u8; 32] = hasher.finalize().into();
 
     Ok(ClasspathScanResult {
@@ -2289,7 +2411,7 @@ mod tests {
 
         let (raw_files, raw_notes) = collect_directory_files_with_symlinks(&classes_dir).unwrap();
         assert!(raw_notes.is_empty(), "diamond symlinks must not trigger cycle notes: {raw_notes:?}");
-        let raw_rels: Vec<&str> = raw_files.iter().map(|(r, _)| r.as_str()).collect();
+        let raw_rels: Vec<&str> = raw_files.iter().map(|f| f.rel_display.as_str()).collect();
         assert!(raw_rels.contains(&"com/diamond_one/marker.txt"));
         assert!(raw_rels.contains(&"com/diamond_two/marker.txt"));
 
@@ -2344,6 +2466,57 @@ mod tests {
             !res_broken.scan_notes.is_empty(),
             "expected note for dangling symlink"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ah_stat_10_non_utf8_directory_keys_never_collide() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root_key = ResourcePathKey::Utf8(String::new());
+        let (pkg_key, pkg_disp) = root_key.join_segment("", OsStr::new("pkg"));
+        let (k_80, d_80) = pkg_key.join_segment(&pkg_disp, OsStr::from_bytes(b"Cls\x80.class"));
+        let (k_81, d_81) = pkg_key.join_segment(&pkg_disp, OsStr::from_bytes(b"Cls\x81.class"));
+        let (k_fffd, d_fffd) = pkg_key.join_segment(&pkg_disp, OsStr::new("Cls\u{FFFD}.class"));
+
+        assert_eq!(d_80, "pkg/Cls\u{FFFD}.class");
+        assert_eq!(d_81, "pkg/Cls\u{FFFD}.class");
+        assert_eq!(d_fffd, "pkg/Cls\u{FFFD}.class");
+        assert_ne!(k_80, k_81);
+        assert_ne!(k_80, k_fffd);
+        assert_ne!(k_81, k_fffd);
+
+        let (c_80, cd_80) = dir_class_identity(&k_80, &d_80).unwrap();
+        let (c_81, cd_81) = dir_class_identity(&k_81, &d_81).unwrap();
+        let (c_fffd, cd_fffd) = dir_class_identity(&k_fffd, &d_fffd).unwrap();
+        assert_eq!(cd_80, "pkg/Cls\u{FFFD}");
+        assert_eq!(cd_81, "pkg/Cls\u{FFFD}");
+        assert_eq!(cd_fffd, "pkg/Cls\u{FFFD}");
+        assert_ne!(c_80, c_81);
+        assert_ne!(c_80, c_fffd);
+        assert_ne!(c_81, c_fffd);
+
+        // Classpath deduplication via ResourcePathKey retains distinct non-UTF-8 keys
+        // rather than colliding under lossy `internal_name`.
+        let mut seen = HashSet::new();
+        assert!(seen.insert(c_80.clone()));
+        assert!(seen.insert(c_81.clone()));
+        assert!(seen.insert(c_fffd.clone()));
+        assert!(!seen.insert(c_80));
+
+        // End-to-end directory walk when OS allows raw non-UTF-8 filenames (Linux tmpfs/ext4).
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("pkg");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        let p_80 = pkg_dir.join(OsStr::from_bytes(b"res\x80.txt"));
+        let p_81 = pkg_dir.join(OsStr::from_bytes(b"res\x81.txt"));
+        if fs::write(&p_80, b"a").is_ok() && fs::write(&p_81, b"b").is_ok() {
+            let (walked, notes) = collect_directory_files_with_symlinks(dir.path()).unwrap();
+            assert!(notes.is_empty(), "{notes:?}");
+            assert_eq!(walked.len(), 2);
+            assert_ne!(walked[0].key, walked[1].key);
+        }
     }
 
     #[test]

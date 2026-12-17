@@ -51,6 +51,7 @@ import secrets
 import select
 import selectors
 import socket
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -105,16 +106,22 @@ _IN_ENV_HOOK: set[int] = set()
 _IN_ENTROPY_HOOK: set[int] = set()
 _IN_COLLECTION_HOOK: set[int] = set()
 _IN_ASYNCIO_SLEEP_HOOK: set[int] = set()
+_IN_MAKE_SELF_PIPE: set[int] = set()
 _SHIELDED_TASKS: weakref.WeakSet[Any] = weakref.WeakSet()
 _IN_REAL_WAIT_THREADS: dict[int, int] = {}
 _REAL_WAIT_DEADLINES: dict[int, list[tuple[Any, float | None]]] = {}
+_EVENT_FALLBACK_LOCK = _orig.orig_Lock()
 _MP_POOL_INIT_LOCK = _orig.orig_Lock()
 _TRACKED_FD_LOCK = _orig.orig_Lock()
 _TRACKED_OPEN_FD_PATHS: dict[int, str] = {}
 _INTERNAL_WIRE_SOCKETS_LOCK = _orig.orig_Lock()
 _INTERNAL_WIRE_SOCKETS: dict[int, Any] = {}
+_LISTENING_SOCKETS_LOCK = _orig.orig_Lock()
+_LISTENING_SOCKETS: dict[int, Any] = {}
+_CONNECTED_ENDPOINT_SOCKETS_LOCK = _orig.orig_Lock()
+_CONNECTED_ENDPOINT_SOCKETS: dict[int, Any] = {}
 _PRIO_HB_LOCK = _orig.orig_Lock()
-_TRACKED_PRIO_HB_QUEUES: weakref.WeakSet[Any] = weakref.WeakSet()
+_TRACKED_PRIO_HB_QUEUES: dict[int, weakref.ref[Any]] = {}
 _AT_FDCWD: int | None = getattr(os, "AT_FDCWD", None)
 _WALL_CLOCK_IDS: frozenset[int] = frozenset(
     val
@@ -1240,17 +1247,30 @@ class RewindEvent:
         self._fallback: Any = None
         self._committed_flag: bool = False
 
+    def _get_fallback_locked(self) -> Any:
+        fb = self._fallback
+        if fb is None:
+            fb = _orig.orig_Event()
+            if self._committed_flag:
+                fb.set()
+            self._fallback = fb
+        return fb
+
     def _get_fallback(self) -> Any:
-        if self._fallback is None:
-            self._fallback = _orig.orig_Event()
-        return self._fallback
+        fb = self._fallback
+        if fb is not None:
+            return fb
+        with _orig.suspend_blockbuster():
+            with _EVENT_FALLBACK_LOCK:
+                return self._get_fallback_locked()
 
     def is_set(self) -> bool:
         sched = get_active_scheduler()
         if sched is not None and sched.active and not sched.finished:
             return sched.event_is_set(self, loc=_caller_loc(sched))
-        if self._fallback is not None:
-            return bool(self._fallback.is_set())
+        fb = self._fallback
+        if fb is not None:
+            return bool(fb.is_set())
         return self._committed_flag
 
     isSet = is_set
@@ -1260,34 +1280,38 @@ class RewindEvent:
         if sched is not None and sched.active and not sched.finished:
             sched.event_set(self, loc=_caller_loc(sched))
             return
-        self._committed_flag = True
-        self._get_fallback().set()
+        with _orig.suspend_blockbuster():
+            with _EVENT_FALLBACK_LOCK:
+                self._committed_flag = True
+                self._get_fallback_locked().set()
 
     def clear(self) -> None:
         sched = get_active_scheduler()
         if sched is not None and sched.active and not sched.finished:
             sched.event_clear(self)
             return
-        self._committed_flag = False
-        self._get_fallback().clear()
+        with _orig.suspend_blockbuster():
+            with _EVENT_FALLBACK_LOCK:
+                self._committed_flag = False
+                self._get_fallback_locked().clear()
 
     def wait(self, timeout: float | None = None) -> bool:
         sched = get_active_scheduler()
         if sched is not None and sched.active and not sched.finished:
             return sched.event_wait(self, timeout=timeout, loc=_caller_loc(sched))
-        was_none = self._fallback is None
         fb = self._get_fallback()
-        if was_none and self._committed_flag:
-            fb.set()
         return fb.wait(timeout=timeout)
 
     def _sync_flag(self, flag: bool) -> None:
-        self._committed_flag = bool(flag)
-        if self._fallback is not None:
-            if self._committed_flag:
-                self._fallback.set()
-            else:
-                self._fallback.clear()
+        with _orig.suspend_blockbuster():
+            with _EVENT_FALLBACK_LOCK:
+                self._committed_flag = bool(flag)
+                fb = self._fallback
+                if fb is not None:
+                    if self._committed_flag:
+                        fb.set()
+                    else:
+                        fb.clear()
 
 
 class RewindBarrier:
@@ -4208,7 +4232,9 @@ def _patched_cf_as_completed(fs: Any, timeout: float | None = None) -> Iterator[
 # ----------------------------------------------------------------------
 
 
-def _register_internal_wire_socket(sock: Any) -> None:
+def _register_weak_socket_entry(
+    table: dict[int, Any], lock: Any, sock: Any
+) -> None:
     if sock is None:
         return
     sk = id(sock)
@@ -4216,31 +4242,62 @@ def _register_internal_wire_socket(sock: Any) -> None:
         ref: Any = weakref.ref(sock)
         _orig.orig_weakref_finalize(
             sock,
-            lambda _k=sk, _r=ref: _unregister_internal_wire_socket_ref(_k, _r),
+            lambda _k=sk, _r=ref, _t=table, _l=lock: _unregister_weak_socket_ref(_t, _l, _k, _r),
         )
     except TypeError:
         ref = sock
-    with _INTERNAL_WIRE_SOCKETS_LOCK:
-        _INTERNAL_WIRE_SOCKETS[sk] = ref
+    with lock:
+        table[sk] = ref
 
 
-def _unregister_internal_wire_socket_ref(sock_key: int, expected_ref: Any) -> None:
-    with _INTERNAL_WIRE_SOCKETS_LOCK:
-        if _INTERNAL_WIRE_SOCKETS.get(sock_key) is expected_ref:
-            _INTERNAL_WIRE_SOCKETS.pop(sock_key, None)
+def _unregister_weak_socket_ref(
+    table: dict[int, Any], lock: Any, sock_key: int, expected_ref: Any
+) -> None:
+    with lock:
+        if table.get(sock_key) is expected_ref:
+            table.pop(sock_key, None)
 
 
-def _unregister_internal_wire_socket(sock: Any) -> None:
+def _unregister_weak_socket_entry(
+    table: dict[int, Any], lock: Any, sock: Any
+) -> None:
     if sock is None:
         return
     sk = id(sock)
-    with _INTERNAL_WIRE_SOCKETS_LOCK:
-        cur = _INTERNAL_WIRE_SOCKETS.get(sk)
+    with lock:
+        cur = table.get(sk)
         if cur is None:
             return
         cur_obj = cur() if isinstance(cur, weakref.ReferenceType) else cur
         if cur_obj is sock or cur_obj is None:
-            _INTERNAL_WIRE_SOCKETS.pop(sk, None)
+            table.pop(sk, None)
+
+
+def _is_weak_socket_entry(
+    table: dict[int, Any], lock: Any, sock: Any
+) -> bool:
+    if sock is None:
+        return False
+    sk = id(sock)
+    with lock:
+        cur = table.get(sk)
+    if cur is None:
+        return False
+    if isinstance(cur, weakref.ReferenceType):
+        return cur() is sock
+    return cur is sock
+
+
+def _register_internal_wire_socket(sock: Any) -> None:
+    _register_weak_socket_entry(_INTERNAL_WIRE_SOCKETS, _INTERNAL_WIRE_SOCKETS_LOCK, sock)
+
+
+def _unregister_internal_wire_socket_ref(sock_key: int, expected_ref: Any) -> None:
+    _unregister_weak_socket_ref(_INTERNAL_WIRE_SOCKETS, _INTERNAL_WIRE_SOCKETS_LOCK, sock_key, expected_ref)
+
+
+def _unregister_internal_wire_socket(sock: Any) -> None:
+    _unregister_weak_socket_entry(_INTERNAL_WIRE_SOCKETS, _INTERNAL_WIRE_SOCKETS_LOCK, sock)
 
 
 def _register_loop_self_pipe_sockets(loop: Any) -> None:
@@ -4256,16 +4313,55 @@ def _unregister_loop_self_pipe_sockets(ssock: Any, csock: Any) -> None:
 
 
 def _is_internal_wire_socket(sock: Any) -> bool:
-    if sock is None:
+    return _is_weak_socket_entry(_INTERNAL_WIRE_SOCKETS, _INTERNAL_WIRE_SOCKETS_LOCK, sock)
+
+
+def _is_listening_socket(sock: Any) -> bool:
+    return _is_weak_socket_entry(_LISTENING_SOCKETS, _LISTENING_SOCKETS_LOCK, sock)
+
+
+def _is_connected_endpoint_socket(sock: Any) -> bool:
+    return _is_weak_socket_entry(
+        _CONNECTED_ENDPOINT_SOCKETS, _CONNECTED_ENDPOINT_SOCKETS_LOCK, sock
+    )
+
+
+def _is_connected_socket(sock: Any) -> bool:
+    getpeername = getattr(sock, "getpeername", None)
+    if not callable(getpeername):
         return False
-    sk = id(sock)
-    with _INTERNAL_WIRE_SOCKETS_LOCK:
-        cur = _INTERNAL_WIRE_SOCKETS.get(sk)
-    if cur is None:
+    try:
+        getpeername()
+        return True
+    except OSError:
         return False
-    if isinstance(cur, weakref.ReferenceType):
-        return cur() is sock
-    return cur is sock
+
+
+def _is_eligible_select_replay_socket(sock: Any) -> bool:
+    if not isinstance(sock, socket.socket):
+        return False
+    if _is_internal_wire_socket(sock) or _is_listening_socket(sock):
+        return False
+    if _is_connected_endpoint_socket(sock) or _is_connected_socket(sock):
+        return True
+    try:
+        return (sock.type & socket.SOCK_DGRAM) == socket.SOCK_DGRAM
+    except Exception:
+        return False
+
+
+def _prepare_select_replay_targets(wire: Any, items: Iterable[Any]) -> None:
+    if not wire.has_replay_session:
+        return
+    for item in items:
+        if not isinstance(item, socket.socket):
+            continue
+        if _is_internal_wire_socket(item) or _is_listening_socket(item):
+            continue
+        if wire.is_virtual_socket(item) or wire.is_closed_virtual_socket(item):
+            continue
+        if _is_eligible_select_replay_socket(item):
+            wire.ensure_replay_socket(item)
 
 
 def _extract_host_port(address: Any) -> tuple[str, Any]:
@@ -4326,6 +4422,8 @@ def _patched_socket_bind(self: Any, address: Any) -> Any:
 
 def _patched_socket_listen(self: Any, *args: Any) -> None:
     _orig.orig_socket_listen(self, *args)
+    if not _is_internal_wire_socket(self):
+        _register_weak_socket_entry(_LISTENING_SOCKETS, _LISTENING_SOCKETS_LOCK, self)
     sched = get_active_scheduler()
     if sched is not None and not sched._should_bypass_sync():
         on_listen = getattr(sched, "on_socket_listen", None)
@@ -4494,6 +4592,10 @@ def _patched_socket_close(self: Any) -> Any:
         pass
     if has_open_io_refs:
         return None
+    _unregister_weak_socket_entry(_LISTENING_SOCKETS, _LISTENING_SOCKETS_LOCK, self)
+    _unregister_weak_socket_entry(
+        _CONNECTED_ENDPOINT_SOCKETS, _CONNECTED_ENDPOINT_SOCKETS_LOCK, self
+    )
     sota_cfg = get_sota_config() if is_sota_enabled() else None
     if sota_cfg is not None and sota_cfg.net_replay:
         try:
@@ -4502,15 +4604,53 @@ def _patched_socket_close(self: Any) -> Any:
             _orig.orig_socket_close(self)
         return None
     if sota_cfg is not None and sota_cfg.net_record:
-        get_active_wire_controller().release_recorded_socket(self)
+        try:
+            get_active_wire_controller().release_recorded_socket(self)
+        finally:
+            _orig.orig_socket_close(self)
+        return None
     return _orig.orig_socket_close(self)
+
+
+def _after_socket_accept(server_sock: Any, accepted: Any) -> Any:
+    if not (isinstance(accepted, tuple) and len(accepted) == 2):
+        return accepted
+    conn, addr = accepted
+    if not _is_internal_wire_socket(server_sock):
+        _register_weak_socket_entry(
+            _CONNECTED_ENDPOINT_SOCKETS, _CONNECTED_ENDPOINT_SOCKETS_LOCK, conn
+        )
+        sota_cfg = get_sota_config() if is_sota_enabled() else None
+        if sota_cfg is not None and sota_cfg.net_replay:
+            get_active_wire_controller().register_replay_endpoint(
+                conn, address=addr, protocol=WireProtocol.TCP
+            )
+    return accepted
+
+
+def _patched_socket_socketpair(*args: Any, **kwargs: Any) -> tuple[Any, Any]:
+    assert _orig.orig_socket_socketpair is not None
+    a, b = _orig.orig_socket_socketpair(*args, **kwargs)
+    if _orig.orig_get_ident() not in _IN_MAKE_SELF_PIPE:
+        _register_weak_socket_entry(
+            _CONNECTED_ENDPOINT_SOCKETS, _CONNECTED_ENDPOINT_SOCKETS_LOCK, a
+        )
+        _register_weak_socket_entry(
+            _CONNECTED_ENDPOINT_SOCKETS, _CONNECTED_ENDPOINT_SOCKETS_LOCK, b
+        )
+        sota_cfg = get_sota_config() if is_sota_enabled() else None
+        if sota_cfg is not None and sota_cfg.net_replay:
+            wire = get_active_wire_controller()
+            wire.register_replay_endpoint(a)
+            wire.register_replay_endpoint(b)
+    return a, b
 
 
 def _patched_socket_accept(self: Any) -> Any:
     sched = get_active_scheduler()
     use_coop, orig_timeout = _should_coop_socket_io(self, sched)
     if not use_coop:
-        return _orig.orig_socket_accept(self)
+        return _after_socket_accept(self, _orig.orig_socket_accept(self))
     assert sched is not None
 
     deadline_ns = _compute_socket_deadline_ns(sched, orig_timeout)
@@ -4520,7 +4660,7 @@ def _patched_socket_accept(self: Any) -> Any:
         while True:
             self.settimeout(poll_timeout)
             try:
-                return _orig.orig_socket_accept(self)
+                return _after_socket_accept(self, _orig.orig_socket_accept(self))
             except (TimeoutError, socket.timeout):
                 if _should_abort_coop_socket_poll(sched):
                     if deadline_ns is not None:
@@ -4530,7 +4670,7 @@ def _patched_socket_accept(self: Any) -> Any:
                         self.settimeout(rem)
                     else:
                         self.settimeout(None)
-                    return _orig.orig_socket_accept(self)
+                    return _after_socket_accept(self, _orig.orig_socket_accept(self))
                 if deadline_ns is not None:
                     remaining_ns = deadline_ns - sched.virtual_time_ns
                     if remaining_ns <= 0:
@@ -6389,11 +6529,91 @@ def _patched_os_close(fd: int) -> None:
     _orig.orig_os_close(fd)
 
 
+def _is_coop_pipe_fd(fd: int, sched: Any) -> bool:
+    if (
+        os.name != "posix"
+        or sched is None
+        or sched._should_bypass_sync()
+        or sched.live_thread_count <= 1
+        or sched.get_managed_thread() is None
+    ):
+        return False
+    try:
+        st = _orig.orig_os_fstat(fd)
+    except OSError:
+        return False
+    if not stat.S_ISFIFO(st.st_mode):
+        return False
+    try:
+        return bool(os.get_blocking(fd))
+    except OSError:
+        return False
+
+
+def _coop_pipe_yield_step(
+    fd: int, sched: Any, loc: str, *, for_write: bool
+) -> None:
+    if (
+        sched.has_uncaught_thread_error()
+        and sched.all_other_threads_blocked_without_deadline()
+    ):
+        sched.abort_if_uncaught_thread_error()
+    before_ns = sched.virtual_time_ns
+    has_other_runnable = False
+    try:
+        has_other_runnable = bool(sched.has_other_runnable_threads())
+    except Exception:
+        has_other_runnable = False
+    sched.selector_yield(loc=loc, step_ns=1_000_000)
+    if (
+        not has_other_runnable
+        and sched.virtual_time_ns > before_ns
+        and sched.all_other_threads_blocked_without_deadline()
+    ):
+        try:
+            if for_write:
+                _orig.orig_select_select([], [fd], [], 0.001)
+            else:
+                _orig.orig_select_select([fd], [], [], 0.001)
+        except (OSError, ValueError):
+            pass
+
+
 def _patched_os_read(fd: int, n: int) -> bytes:
     if is_sota_enabled() and not _is_sota_fs_internal_caller():
         if get_sota_config().fs_chaos:
             n = get_active_fs_chaos().cap_read(n)
-    return _orig.orig_os_read(fd, n)
+    sched = get_active_scheduler()
+    if n <= 0 or not _is_coop_pipe_fd(fd, sched):
+        return _orig.orig_os_read(fd, n)
+    assert sched is not None
+    loc = _caller_loc(sched)
+    while True:
+        if _should_abort_coop_socket_poll(sched):
+            return _orig.orig_os_read(fd, n)
+        try:
+            r_ready, _, _ = _orig.orig_select_select([fd], [], [], 0)
+        except (OSError, ValueError):
+            return _orig.orig_os_read(fd, n)
+        if r_ready:
+            was_blocking = False
+            try:
+                was_blocking = bool(os.get_blocking(fd))
+                if was_blocking:
+                    os.set_blocking(fd, False)
+                return _orig.orig_os_read(fd, n)
+            except BlockingIOError:
+                pass
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
+            finally:
+                if was_blocking:
+                    try:
+                        os.set_blocking(fd, True)
+                    except OSError:
+                        pass
+        _coop_pipe_yield_step(fd, sched, loc, for_write=False)
 
 
 def _patched_os_write(fd: int, data: Any) -> int:
@@ -6402,7 +6622,62 @@ def _patched_os_write(fd: int, data: Any) -> int:
             capped = get_active_fs_chaos().cap_write(len(data))
             if capped < len(data):
                 data = data[:capped]
-    return _ORIG_OS_WRITE(fd, data)
+    sched = get_active_scheduler()
+    if not _is_coop_pipe_fd(fd, sched):
+        return _ORIG_OS_WRITE(fd, data)
+    assert sched is not None
+    with memoryview(data).cast("B") as view:
+        total = view.nbytes
+        if total == 0:
+            return _ORIG_OS_WRITE(fd, data)
+        loc = _caller_loc(sched)
+        offset = 0
+        while offset < total:
+            if _should_abort_coop_socket_poll(sched):
+                chunk = data if offset == 0 else view[offset:]
+                try:
+                    rem = int(_ORIG_OS_WRITE(fd, chunk))
+                except OSError:
+                    if offset > 0:
+                        return offset
+                    raise
+                return offset + rem
+            try:
+                _, w_ready, _ = _orig.orig_select_select([], [fd], [], 0)
+            except (OSError, ValueError):
+                if offset > 0:
+                    return offset
+                return _ORIG_OS_WRITE(fd, data)
+            if w_ready:
+                was_blocking = False
+                written = 0
+                try:
+                    was_blocking = bool(os.get_blocking(fd))
+                    if was_blocking:
+                        os.set_blocking(fd, False)
+                    chunk = data if offset == 0 else view[offset:]
+                    written = int(_ORIG_OS_WRITE(fd, chunk))
+                except BlockingIOError:
+                    written = 0
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        if offset > 0:
+                            return offset
+                        raise
+                    written = 0
+                finally:
+                    if was_blocking:
+                        try:
+                            os.set_blocking(fd, True)
+                        except OSError:
+                            pass
+                if written > 0:
+                    offset += written
+                    if offset >= total:
+                        return offset
+                    continue
+            _coop_pipe_yield_step(fd, sched, loc, for_write=True)
+        return offset
 
 
 def _patched_os_remove(path: Any, *, dir_fd: int | None = None) -> None:
@@ -6760,7 +7035,10 @@ def _make_patched_selector_select(orig_select: Any) -> Any:
         sota_cfg = get_sota_config() if is_sota_enabled() else None
         if sota_cfg is not None and sota_cfg.net_replay:
             wire = get_active_wire_controller()
-            if wire.selector_has_virtual_keys(self.get_map()):
+            fd_map = self.get_map()
+            if fd_map:
+                _prepare_select_replay_targets(wire, (k.fileobj for k in fd_map.values()))
+            if wire.selector_has_virtual_keys(fd_map):
                 if sched is None or sched._should_bypass_sync():
                     return _poll_selector_with_net_replay(orig_select, self, wire, timeout)
                 if _orig.orig_get_ident() in _IN_REAL_WAIT_THREADS:
@@ -6814,6 +7092,7 @@ def _patched_select_select(
         wlist_seq = list(wlist)
         xlist_seq = list(xlist)
         wire = get_active_wire_controller()
+        _prepare_select_replay_targets(wire, (*rlist_seq, *wlist_seq, *xlist_seq))
         if wire.has_virtual_targets(rlist_seq, wlist_seq, xlist_seq):
             if sched is None or sched._should_bypass_sync():
                 return _poll_select_with_net_replay(wire, rlist_seq, wlist_seq, xlist_seq, timeout)
@@ -8370,6 +8649,23 @@ def _patched_asyncio_Queue_wakeup_next(self: Any, waiters: Any) -> None:
         chosen.set_result(None)
 
 
+def _untrack_prio_hb_queue_ref(qid: int, expected_ref: weakref.ref[Any]) -> None:
+    with _PRIO_HB_LOCK:
+        if _TRACKED_PRIO_HB_QUEUES.get(qid) is expected_ref:
+            _TRACKED_PRIO_HB_QUEUES.pop(qid, None)
+
+
+def _track_prio_hb_queue(q: Any) -> None:
+    qid = id(q)
+    try:
+        ref = weakref.ref(q)
+        _orig.orig_weakref_finalize(q, _untrack_prio_hb_queue_ref, qid, ref)
+    except TypeError:
+        return
+    with _PRIO_HB_LOCK:
+        _TRACKED_PRIO_HB_QUEUES[qid] = ref
+
+
 @functools.wraps(_orig.orig_asyncio_Queue_put_nowait)
 def _patched_asyncio_Queue_put_nowait(self: Any, item: Any) -> None:
     sched = get_active_scheduler()
@@ -8391,8 +8687,7 @@ def _patched_asyncio_Queue_put_nowait(self: Any, item: Any) -> None:
             if prio_hb is None:
                 prio_hb = {}
                 self.__dict__["_rewind_prio_hb"] = prio_hb
-                with _PRIO_HB_LOCK:
-                    _TRACKED_PRIO_HB_QUEUES.add(self)
+                _track_prio_hb_queue(self)
             prio_hb.setdefault(id(item), collections.deque()).append(snap)
         return
     _orig.orig_asyncio_Queue_put_nowait(self, item)
@@ -8707,6 +9002,7 @@ def _iter_stdlib_alias_pairs() -> list[tuple[Any, Any]]:
         (_ORIG_RANDOM_URANDOM, _rewind_os_urandom),
         (_orig.orig_mp_spawnv_passfds, _patched_mp_spawnv_passfds),
         (_orig.orig_process_cpu_count, _rewind_process_cpu_count),
+        (_orig.orig_socket_socketpair, _patched_socket_socketpair),
     ]
     for orig_obj, patched_obj in optional_pairs:
         if orig_obj is not None and patched_obj is not None:
@@ -9216,8 +9512,18 @@ def _patched_asyncio_shield(arg: Any) -> Any:
 def _patched_BaseEventLoop_run_in_executor(self: Any, executor: Any, func: Any, *args: Any) -> Any:
     run = _orig.orig_BaseEventLoop_run_in_executor
     sched = get_active_scheduler()
-    if (sched is None or sched._should_bypass_sync() or not (sched.detect_races or sched.detect_check_then_act)
-            or isinstance(executor, _orig.orig_ProcessPoolExecutor)):
+    interp_executor_cls = getattr(concurrent.futures, "InterpreterPoolExecutor", None)
+    excluded_executors: tuple[type[Any], ...] = (
+        (_orig.orig_ProcessPoolExecutor, interp_executor_cls)
+        if isinstance(interp_executor_cls, type)
+        else (_orig.orig_ProcessPoolExecutor,)
+    )
+    if (
+        sched is None
+        or sched._should_bypass_sync()
+        or not (sched.detect_races or sched.detect_check_then_act)
+        or isinstance(executor, excluded_executors)
+    ):
         return run(self, executor, func, *args)
     caller = sched.get_managed_thread()
     if caller is None:
@@ -10048,7 +10354,12 @@ def _patched_asyncio_as_completed(
 
 def _patched_BaseSelectorEventLoop_make_self_pipe(self: Any) -> Any:
     assert _orig.orig_BaseSelectorEventLoop_make_self_pipe is not None
-    res = _orig.orig_BaseSelectorEventLoop_make_self_pipe(self)
+    ident = _orig.orig_get_ident()
+    _IN_MAKE_SELF_PIPE.add(ident)
+    try:
+        res = _orig.orig_BaseSelectorEventLoop_make_self_pipe(self)
+    finally:
+        _IN_MAKE_SELF_PIPE.discard(ident)
     _register_loop_self_pipe_sockets(self)
     return res
 
@@ -10647,6 +10958,8 @@ def install_patches(
     socket.socket.sendall = _patched_socket_sendall  # type: ignore[method-assign]
     socket.getaddrinfo = _patched_getaddrinfo  # type: ignore[assignment]
     socket.create_connection = _patched_create_connection  # type: ignore[assignment]
+    if _orig.orig_socket_socketpair is not None:
+        socket.socketpair = _patched_socket_socketpair  # type: ignore[assignment]
     subprocess.Popen = _RewindPopen  # type: ignore[misc]
 
     # multiprocessing
@@ -10975,6 +11288,8 @@ def uninstall_patches() -> None:
     socket.socket.sendall = _ORIG_SOCKET_SENDALL  # type: ignore[method-assign]
     socket.getaddrinfo = _ORIG_SOCKET_GETADDRINFO  # type: ignore[assignment]
     socket.create_connection = _orig.orig_create_connection  # type: ignore[assignment]
+    if _orig.orig_socket_socketpair is not None:
+        socket.socketpair = _orig.orig_socket_socketpair  # type: ignore[assignment]
     subprocess.Popen = _orig.orig_Popen  # type: ignore[misc]
 
     # multiprocessing
@@ -11177,9 +11492,12 @@ def uninstall_patches() -> None:
     asyncio.queues.Queue.put_nowait = _orig.orig_asyncio_Queue_put_nowait  # type: ignore[method-assign]
     asyncio.queues.Queue.get_nowait = _orig.orig_asyncio_Queue_get_nowait  # type: ignore[method-assign]
     with _PRIO_HB_LOCK:
-        tracked_prio_queues = list(_TRACKED_PRIO_HB_QUEUES)
+        tracked_prio_refs = list(_TRACKED_PRIO_HB_QUEUES.values())
         _TRACKED_PRIO_HB_QUEUES.clear()
-    for pq in tracked_prio_queues:
+    for pq_ref in tracked_prio_refs:
+        pq = pq_ref()
+        if pq is None:
+            continue
         pq.__dict__.pop("_rewind_prio_hb", None)
         q_list = getattr(pq, "_queue", None)
         if isinstance(q_list, list) and any(

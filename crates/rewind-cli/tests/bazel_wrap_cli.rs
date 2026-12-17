@@ -143,3 +143,91 @@ fn bazel_wrap_python_fails_closed_without_session_receipt() {
         "{stderr}"
     );
 }
+
+#[test]
+fn ah_rust_13_sigterm_and_sigint_to_bazel_wrap_kill_child_group_and_exit_with_signal_code() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    for (sig_flag, expected_code) in [("-TERM", 143), ("-INT", 130)] {
+        let tmp = tempdir().unwrap();
+        let pid_file = tmp.path().join("pids.txt");
+        let shell_script = format!(
+            "sleep 300 &\necho $! >> \"{}\"\necho $$ >> \"{}\"\nwait",
+            pid_file.display(),
+            pid_file.display()
+        );
+        let mut cmd = Command::new(rewind_bin());
+        cmd.args([
+            "bazel-wrap",
+            "--json",
+            "--",
+            "/bin/sh",
+            "-c",
+            &shell_script,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        for (key, _) in std::env::vars() {
+            if key.starts_with("TEST_") {
+                cmd.env_remove(key);
+            }
+        }
+        let mut child = cmd.spawn().expect("spawn rewind bazel-wrap");
+        let wrap_pid = child.id().to_string();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pids: Vec<String> = Vec::new();
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                let lines: Vec<String> = raw
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                if lines.len() >= 2 {
+                    pids = lines;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            pids.len() >= 2,
+            "wrapped process did not record leader + sleeper pids ({sig_flag})"
+        );
+
+        let sig_res = Command::new("kill")
+            .args([sig_flag, &wrap_pid])
+            .status()
+            .expect("send signal to rewind bazel-wrap");
+        assert!(sig_res.success(), "kill {sig_flag} {wrap_pid} failed");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if Instant::now() >= wait_deadline {
+                let _ = child.kill();
+                panic!("rewind bazel-wrap did not exit promptly after {sig_flag}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            status.code(),
+            Some(expected_code),
+            "expected signal-derived exit code {expected_code} for {sig_flag}"
+        );
+
+        for p in &pids {
+            let alive = Command::new("kill").args(["-0", p]).status().unwrap();
+            assert!(
+                !alive.success(),
+                "child/descendant pid {p} leaked after {sig_flag} to rewind bazel-wrap"
+            );
+        }
+    }
+}

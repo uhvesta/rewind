@@ -1582,9 +1582,7 @@ fn tail_text(tail: &[u8], truncated: bool) -> String {
 }
 
 /// Map an exit status: a Unix signal N becomes exit `128 + N` (shell convention) and is
-/// reported separately. The wrapper does not forward signals it receives itself to the
-/// child: rewind-core has no signal-handling dependency (no `libc`); under `bazel test` the
-/// whole process group is killed on timeout anyway.
+/// reported separately.
 fn exit_code_of(status: std::process::ExitStatus) -> (i32, Option<i32>) {
     if let Some(code) = status.code() {
         return (code, None);
@@ -1625,6 +1623,30 @@ where
     O: std::io::Write + Send + 'static,
     E: std::io::Write + Send + 'static,
 {
+    let _sig_guard = crate::runner::SignalCancelGuard::install();
+    run_streaming_with_cancel_and_drain_timeout(
+        invocation,
+        out,
+        err,
+        tail_cap,
+        drain_timeout,
+        || crate::runner::SignalCancelGuard::triggered_signal(),
+    )
+}
+
+fn run_streaming_with_cancel_and_drain_timeout<O, E, C>(
+    invocation: &BazelWrappedInvocation,
+    out: O,
+    err: E,
+    tail_cap: usize,
+    drain_timeout: std::time::Duration,
+    poll_cancel: C,
+) -> Result<BazelProcessOutput>
+where
+    O: std::io::Write + Send + 'static,
+    E: std::io::Write + Send + 'static,
+    C: FnMut() -> Option<i32>,
+{
     use std::process::Stdio;
     let mut cmd = Command::new(&invocation.program);
     cmd.args(&invocation.args)
@@ -1640,12 +1662,15 @@ where
     let mut guard = crate::runner::ChildKillGuard::from_group_leader(child);
     let t_out = StreamCollector::spawn(child_out, out, tail_cap);
     let t_err = StreamCollector::spawn(child_err, err, tail_cap);
-    let status = guard.wait()?;
+    let wait_outcome = guard.wait_with_cancel(poll_cancel)?;
     drop(guard);
     let drain_deadline = std::time::Instant::now().checked_add(drain_timeout);
     let (out_tail, out_trunc) = t_out.finish_until(drain_deadline);
     let (err_tail, err_trunc) = t_err.finish_until(drain_deadline);
-    let (exit_code, termination_signal) = exit_code_of(status);
+    let (exit_code, termination_signal) = match wait_outcome {
+        crate::runner::CancelWaitOutcome::Exited(status) => exit_code_of(status),
+        crate::runner::CancelWaitOutcome::Cancelled(sig) => (128 + sig, Some(sig)),
+    };
     Ok(BazelProcessOutput {
         exit_code,
         stdout: tail_text(&out_tail, out_trunc),
@@ -3267,5 +3292,52 @@ mod tests {
         assert_eq!(p("//a/t", None, None).unwrap(), format!("bazel-testlogs/a/t/t/{tail}"));
         assert_eq!(p("//a:t", Some(0), Some(1)).unwrap(), format!("bazel-testlogs/a/t/{tail}"));
         assert_eq!(p("no-label", None, None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ah_rust_13_run_streaming_with_cancel_kills_child_group_and_returns_signal_exit() {
+        let dir = crate::verify_cache::TempDirGuard::new("bazel-wrap-cancel").unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let inv = BazelWrappedInvocation {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!("sleep 300 &\necho $! > \"{}\"\nwait\n", pid_file.display()),
+            ],
+            env: BTreeMap::new(),
+            injected_args: Vec::new(),
+            session_report: None,
+            target_kind: BazelTargetKind::Unknown,
+        };
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let trigger_ref = std::sync::Arc::clone(&cancel_flag);
+        let pid_watch = pid_file.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !pid_watch.is_file() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            trigger_ref.store(15, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let out = run_streaming_with_cancel_and_drain_timeout(
+            &inv,
+            std::io::sink(),
+            std::io::sink(),
+            4096,
+            std::time::Duration::from_millis(200),
+            || {
+                let s = cancel_flag.load(std::sync::atomic::Ordering::SeqCst);
+                (s != 0).then_some(s)
+            },
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 143);
+        assert_eq!(out.termination_signal, Some(15));
+        let bg_pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        assert!(!bg_pid.is_empty());
+        let check = Command::new("kill").args(["-0", &bg_pid]).status().unwrap();
+        assert!(!check.success(), "background process {bg_pid} must be terminated");
     }
 }

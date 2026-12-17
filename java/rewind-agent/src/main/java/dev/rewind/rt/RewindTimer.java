@@ -21,6 +21,23 @@ public class RewindTimer extends Timer {
     static final int STATE_SCHEDULED = 1;
     static final int STATE_EXECUTED = 2;
     static final int STATE_CANCELLED = 3;
+    private static final TimerEntry CANCELLED_MARKER = createCancelledMarker();
+
+    private static TimerEntry createCancelledMarker() {
+        TimerEntry entry = new TimerEntry(0L, 0L);
+        entry.state = STATE_CANCELLED;
+        return entry;
+    }
+
+    static TimerEntry cancelledMarkerEntry() {
+        return CANCELLED_MARKER;
+    }
+
+    private static String nextDefaultTimerName() {
+        RewindScheduler sched = RewindScheduler.isActive() ? RewindScheduler.current() : null;
+        int serial = sched != null ? sched.nextDefaultTimerSerial() : NEXT_SERIAL.getAndIncrement();
+        return "Timer-" + serial;
+    }
 
     // A2:JMM-11: no HB through the bookkeeping lock; schedule -> run travels through RewindExecutor's queue.
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
@@ -29,11 +46,11 @@ public class RewindTimer extends Timer {
     private volatile boolean cancelled = false;
 
     public RewindTimer() {
-        this("Timer-" + NEXT_SERIAL.getAndIncrement(), false);
+        this(nextDefaultTimerName(), false);
     }
 
     public RewindTimer(boolean isDaemon) {
-        this("Timer-" + NEXT_SERIAL.getAndIncrement(), isDaemon);
+        this(nextDefaultTimerName(), isDaemon);
     }
 
     public RewindTimer(String name) {
@@ -119,11 +136,11 @@ public class RewindTimer extends Timer {
         if (period <= 0L) {
             throw new IllegalArgumentException("Non-positive period.");
         }
-        long delayMs = Math.max(0L, targetMs - RewindHooks.currentTimeMillis());
-        scheduleInternal(task, delayMs, targetMs, period);
+        long signedDelayMs = RewindScheduler.satAdd(targetMs, -RewindHooks.currentTimeMillis());
+        scheduleInternal(task, signedDelayMs, targetMs, period);
     }
 
-    private void scheduleInternal(TimerTask task, long delayMs, long firstExecTimeMs, long periodMs) {
+    private void scheduleInternal(TimerTask task, long signedDelayMs, long firstExecTimeMs, long periodMs) {
         Objects.requireNonNull(task);
         lock.lock();
         try {
@@ -136,8 +153,9 @@ public class RewindTimer extends Timer {
             }
             entries.add(entry);
             Runnable runner = () -> {
-                if (cancelled || !entry.onStartRun()) {
-                    ScheduledFuture<?> f = entry.getFuture();
+                long fireMs = periodMs < 0L ? RewindHooks.currentTimeMillis() : 0L;
+                if (cancelled || !entry.onStartRun(fireMs)) {
+                    ScheduledFuture<?> f = entry.detachFuture();
                     if (f != null) {
                         f.cancel(false);
                     }
@@ -145,19 +163,26 @@ public class RewindTimer extends Timer {
                 }
                 try {
                     task.run();
+                } catch (Throwable t) {
+                    if (t instanceof RewindAbortError) {
+                        throw (RewindAbortError) t;
+                    }
+                    cancelAllAndShutdown();
+                    throw t;
                 } finally {
                     if (periodMs == 0L) {
+                        entry.detachFuture();
                         removeEntry(entry);
                     }
                 }
             };
             ScheduledFuture<?> future;
-            if (periodMs == 0L) {
-                future = executor.schedule(runner, delayMs, TimeUnit.MILLISECONDS);
-            } else if (periodMs > 0L) {
-                future = executor.scheduleAtFixedRate(runner, delayMs, periodMs, TimeUnit.MILLISECONDS);
-            } else {
-                future = executor.scheduleWithFixedDelay(runner, delayMs, -periodMs, TimeUnit.MILLISECONDS);
+            try {
+                future = executor.scheduleTimerTask(runner, signedDelayMs, periodMs);
+            } catch (Throwable t) {
+                entries.remove(entry);
+                entry.cancelFromTimer();
+                throw t;
             }
             entry.setFuture(future);
         } finally {
@@ -178,8 +203,7 @@ public class RewindTimer extends Timer {
         }
     }
 
-    @Override
-    public void cancel() {
+    private void cancelAllAndShutdown() {
         List<TimerEntry> snapshot;
         lock.lock();
         try {
@@ -196,6 +220,11 @@ public class RewindTimer extends Timer {
         }
         executor.clearQueue();
         executor.shutdown();
+    }
+
+    @Override
+    public void cancel() {
+        cancelAllAndShutdown();
     }
 
     @Override
@@ -235,47 +264,70 @@ public class RewindTimer extends Timer {
             this.lastScheduledExecTimeMs = firstExecTimeMs;
         }
 
-        synchronized void setFuture(ScheduledFuture<?> future) {
-            this.future = future;
-            if (state == STATE_CANCELLED && future != null) {
+        void setFuture(ScheduledFuture<?> future) {
+            boolean cancelNow = false;
+            synchronized (this) {
+                if (state == STATE_SCHEDULED) {
+                    this.future = future;
+                } else {
+                    cancelNow = (state == STATE_CANCELLED && future != null);
+                    this.future = null;
+                }
+            }
+            if (cancelNow) {
                 future.cancel(false);
             }
         }
 
-        synchronized ScheduledFuture<?> getFuture() {
-            return future;
+        synchronized ScheduledFuture<?> detachFuture() {
+            ScheduledFuture<?> f = this.future;
+            this.future = null;
+            return f;
         }
 
-        synchronized boolean onStartRun() {
+        synchronized boolean onStartRun(long nowMs) {
             if (state != STATE_SCHEDULED) {
                 return false;
             }
-            lastScheduledExecTimeMs = nextExecTimeMs;
             if (periodMs == 0L) {
+                lastScheduledExecTimeMs = nextExecTimeMs;
                 state = STATE_EXECUTED;
             } else if (periodMs > 0L) {
+                lastScheduledExecTimeMs = nextExecTimeMs;
                 nextExecTimeMs = RewindScheduler.satAdd(nextExecTimeMs, periodMs);
             } else {
-                nextExecTimeMs = RewindScheduler.satAdd(RewindHooks.currentTimeMillis(), -periodMs);
+                lastScheduledExecTimeMs = nowMs;
+                nextExecTimeMs = RewindScheduler.satAdd(nowMs, -periodMs);
             }
             return true;
         }
 
-        synchronized boolean cancelFromTask() {
-            boolean wasScheduled = (state == STATE_SCHEDULED);
-            state = STATE_CANCELLED;
-            if (future != null) {
-                future.cancel(false);
+        boolean cancelFromTask() {
+            boolean wasScheduled;
+            ScheduledFuture<?> f;
+            synchronized (this) {
+                wasScheduled = (state == STATE_SCHEDULED);
+                state = STATE_CANCELLED;
+                f = this.future;
+                this.future = null;
+            }
+            if (f != null) {
+                f.cancel(false);
             }
             return wasScheduled;
         }
 
-        synchronized void cancelFromTimer() {
-            if (state == STATE_SCHEDULED) {
-                state = STATE_CANCELLED;
+        void cancelFromTimer() {
+            ScheduledFuture<?> f;
+            synchronized (this) {
+                if (state == STATE_SCHEDULED) {
+                    state = STATE_CANCELLED;
+                }
+                f = this.future;
+                this.future = null;
             }
-            if (future != null) {
-                future.cancel(false);
+            if (f != null) {
+                f.cancel(false);
             }
         }
 

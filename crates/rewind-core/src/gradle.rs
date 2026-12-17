@@ -4835,16 +4835,17 @@ pub fn run_gradle_diagnose_with_log(
 
     let xml_files = collect_junit_xml_files(&project_dir)?;
     let xml_files_scanned = xml_files.len();
+    let mut xml_entries: Vec<(PathBuf, Option<String>, Vec<TestFailureCandidate>)> = Vec::new();
     for xml_path in &xml_files {
         let Ok(xml_content) = fs::read_to_string(xml_path) else {
             continue;
         };
         let inferred_task = infer_test_task_path_from_xml(&project_dir, xml_path);
         let parsed = parse_junit_xml_failures(&xml_content, inferred_task.as_deref());
-        test_candidates.extend(parsed);
+        if !parsed.is_empty() {
+            xml_entries.push((xml_path.clone(), inferred_task, parsed));
+        }
     }
-
-    let mut failed_tests = merge_test_candidates(test_candidates, params.max_stack_frames);
 
     let project_dir_str = project_dir.to_string_lossy().into_owned();
     let resolved_log_path = match log_path {
@@ -4872,10 +4873,20 @@ pub fn run_gradle_diagnose_with_log(
     // A failure-report.json or capsule-v1.json left by a previous build (this build failed
     // before Layer 0 wrote one, e.g. at configuration time, or passed) is not this build's evidence.
     let raw_report_stale = match (&log_analysis, &extra_log, &raw_report) {
-        (Some(la), Some((_, body)), Some(_)) => {
-            let report_tasks: Vec<String> =
-                failed_tasks.iter().map(|t| t.task_path.clone()).collect();
-            !crate::gradle::failure::report_matches_log(la, body, &report_tasks)
+        (Some(la), Some((_, body)), Some(rep)) => {
+            let rep_has_failure = rep
+                .status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("failed"))
+                || !failed_tasks.is_empty()
+                || !test_candidates.is_empty();
+            if la.build_succeeded && !la.build_failed && rep_has_failure {
+                !body.contains("[rewind-diagnose] Failure report:")
+            } else {
+                let report_tasks: Vec<String> =
+                    failed_tasks.iter().map(|t| t.task_path.clone()).collect();
+                !crate::gradle::failure::report_matches_log(la, body, &report_tasks)
+            }
         }
         _ => false,
     };
@@ -4887,7 +4898,7 @@ pub fn run_gradle_diagnose_with_log(
                 .is_some_and(|o| o.eq_ignore_ascii_case("FAILED"))
                 || !cap.failures.is_empty()
                 || !failed_tasks.is_empty()
-                || !failed_tests.is_empty();
+                || !test_candidates.is_empty();
             if la.build_succeeded && !la.build_failed && cap_has_failure {
                 true
             } else {
@@ -4903,13 +4914,24 @@ pub fn run_gradle_diagnose_with_log(
         let tasks = failed_tasks.iter().map(|t| t.task_path.clone()).collect();
         failed_tasks.clear();
         seen_failed_tasks.clear();
-        failed_tests.clear();
+        test_candidates.clear();
         tasks
     } else {
         Vec::new()
     };
     let raw_report = raw_report.filter(|_| !raw_report_stale);
     let active_capsule = capsule_loaded.filter(|_| !capsule_stale);
+
+    let (fresh_xml_candidates, ignored_stale_xml_files, ignored_stale_xml_tests) =
+        filter_fresh_junit_xml_candidates(
+            xml_entries,
+            log_analysis.as_ref(),
+            extra_log.as_ref().map(|(_, b)| b.as_str()),
+            raw_report.as_ref(),
+            active_capsule.as_ref().map(|(_, c)| c),
+        );
+    test_candidates.extend(fresh_xml_candidates);
+    let mut failed_tests = merge_test_candidates(test_candidates, params.max_stack_frames);
     let mut log_failures: Vec<crate::gradle::failure::GradleLogFailure> = Vec::new();
     if let Some(ref la) = log_analysis {
         log_failures = la.failures.clone();
@@ -5339,6 +5361,11 @@ pub fn run_gradle_diagnose_with_log(
     if xml_files_scanned > 0 {
         evidence.push(format!("{xml_files_scanned} JUnit XML file(s)"));
     }
+    if ignored_stale_xml_files > 0 {
+        evidence.push(format!(
+            "ignored {ignored_stale_xml_tests} failure(s) from {ignored_stale_xml_files} stale/uncorroborated JUnit XML file(s) against current build outcome"
+        ));
+    }
     if let (Some((src, _)), Some(la)) = (&extra_log, &log_analysis) {
         let outcome = if la.build_failed {
             "build failed"
@@ -5479,6 +5506,203 @@ pub fn run_gradle_diagnose_with_log(
         report_stale,
         next_actions,
     })
+}
+
+fn parse_executed_tasks_from_gradle_log(body: &str) -> (BTreeSet<String>, bool) {
+    let mut executed = BTreeSet::new();
+    let mut saw_any_task_header = false;
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("> Task ") else {
+            continue;
+        };
+        saw_any_task_header = true;
+        let mut toks = rest.split_whitespace();
+        let Some(task) = toks.next() else {
+            continue;
+        };
+        if !task.starts_with(':') {
+            continue;
+        }
+        let skipped = toks.any(|tok| {
+            matches!(
+                tok,
+                "UP-TO-DATE" | "FROM-CACHE" | "SKIPPED" | "NO-SOURCE"
+            )
+        });
+        if !skipped {
+            executed.insert(task.to_string());
+        }
+    }
+    (executed, saw_any_task_header)
+}
+
+fn filter_fresh_junit_xml_candidates(
+    xml_entries: Vec<(PathBuf, Option<String>, Vec<TestFailureCandidate>)>,
+    log_analysis: Option<&crate::gradle::failure::GradleLogAnalysis>,
+    extra_log_body: Option<&str>,
+    active_raw_report: Option<&RawFailureReport>,
+    active_capsule: Option<&crate::capsule::CapsuleV1>,
+) -> (Vec<TestFailureCandidate>, usize, usize) {
+    if xml_entries.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+
+    let Some(la) = log_analysis else {
+        // Without a console log, only suppress XML from tasks explicitly excluded by a passing
+        // failure-report.json whose executedTasks are recorded.
+        let report_passed_without_task = |inferred_task: Option<&str>| -> bool {
+            let Some(rep) = active_raw_report else {
+                return false;
+            };
+            let is_pass = matches!(
+                rep.status.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+                Some("passed" | "pass" | "success" | "ok" | "no_failures_found")
+            );
+            if !is_pass || rep.executed_tasks.is_empty() {
+                return false;
+            }
+            match inferred_task {
+                Some(tp) => !rep.executed_tasks.iter().any(|t| t.as_path() == tp),
+                None => true,
+            }
+        };
+        let mut kept = Vec::new();
+        let mut stale_files = 0usize;
+        let mut stale_tests = 0usize;
+        for (_xml_path, inferred_task, cands) in xml_entries {
+            if report_passed_without_task(inferred_task.as_deref()) {
+                stale_files += 1;
+                stale_tests += cands.len();
+            } else {
+                kept.extend(cands);
+            }
+        }
+        return (kept, stale_files, stale_tests);
+    };
+
+    let body = extra_log_body.unwrap_or("");
+    let (executed_log_tasks, saw_any_task_header) = parse_executed_tasks_from_gradle_log(body);
+    let log_failed_tests = parse_gradle_log_failed_tests(body, None);
+    let log_mentions_failing_tests = body.contains("There were failing tests");
+
+    let matches_log_failed_test = |cand: &TestFailureCandidate| -> bool {
+        log_failed_tests.iter().any(|lt| {
+            lt.method_name == cand.method_name
+                && (lt.class_name == cand.class_name
+                    || (!lt.class_name.contains('.')
+                        && cand.class_name.ends_with(&format!(".{}", lt.class_name))))
+        })
+    };
+
+    let corroborated_by_active_report_or_capsule =
+        |cand: &TestFailureCandidate, inferred_task: Option<&str>| -> bool {
+            if let Some(rep) = active_raw_report {
+                let test_match = rep.failed_tests.iter().any(|ft| {
+                    ft.class_name.as_deref().map(str::trim) == Some(cand.class_name.as_str())
+                        && normalize_junit_method_name(&ft.method_name) == cand.method_name
+                });
+                let task_match = inferred_task.is_some_and(|tp| {
+                    rep.failed_tasks.iter().any(|ft| match ft {
+                        RawFailedTaskEntry::Path(p) => p.trim() == tp,
+                        RawFailedTaskEntry::Obj(obj) => obj.path.trim() == tp,
+                    })
+                });
+                if test_match || task_match {
+                    return true;
+                }
+            }
+            if let Some(cap) = active_capsule {
+                let test_match = cap
+                    .test_runs
+                    .iter()
+                    .filter(|tr| tr.outcome.eq_ignore_ascii_case("FAILED"))
+                    .any(|tr| {
+                        tr.class_name.as_deref().map(str::trim) == Some(cand.class_name.as_str())
+                            && normalize_junit_method_name(&tr.method_name) == cand.method_name
+                    })
+                    || cap.failures.iter().any(|f| {
+                        f.class_name.as_deref().map(str::trim) == Some(cand.class_name.as_str())
+                            && f.method_name
+                                .as_deref()
+                                .map(normalize_junit_method_name)
+                                .as_deref()
+                                == Some(cand.method_name.as_str())
+                    });
+                let task_match = inferred_task.is_some_and(|tp| {
+                    cap.tasks
+                        .iter()
+                        .any(|t| t.task_path.trim() == tp && t.outcome.eq_ignore_ascii_case("FAILED"))
+                        || cap.failures.iter().any(|f| f.task_path.trim() == tp)
+                });
+                if test_match || task_match {
+                    return true;
+                }
+            }
+            false
+        };
+
+    let mut kept = Vec::new();
+    let mut stale_files = 0usize;
+    let mut stale_tests = 0usize;
+
+    for (_xml_path, inferred_task, cands) in xml_entries {
+        let task_executed_in_log = inferred_task
+            .as_deref()
+            .is_some_and(|tp| executed_log_tasks.contains(tp));
+        let task_failed_in_log = inferred_task.as_deref().is_some_and(|tp| {
+            la.failed_task_headers.iter().any(|h| h == tp)
+                || la.failures.iter().any(|f| f.task_path.as_deref() == Some(tp))
+        });
+
+        let mut kept_in_file = Vec::new();
+        for cand in cands {
+            let keep = if la.build_succeeded && !la.build_failed {
+                // Under `BUILD SUCCESSFUL`, ignore historical XML unless corroborated by
+                // current-build failure evidence (e.g. `ignoreFailures = true` console lines or
+                // active report/capsule failure records for an executed test task).
+                corroborated_by_active_report_or_capsule(&cand, inferred_task.as_deref())
+                    || matches_log_failed_test(&cand)
+                    || (task_executed_in_log && log_mentions_failing_tests)
+            } else if la.build_failed {
+                // Under `BUILD FAILED`, keep XML if its test task ran/failed in this build, if
+                // corroborated by log/report/capsule, or if the log is a bare fragment lacking
+                // any task headers or failure blocks.
+                let has_task_or_failure_context = saw_any_task_header
+                    || !la.failures.is_empty()
+                    || active_raw_report.is_some()
+                    || active_capsule.is_some();
+                if !has_task_or_failure_context {
+                    true
+                } else {
+                    task_executed_in_log
+                        || task_failed_in_log
+                        || matches_log_failed_test(&cand)
+                        || corroborated_by_active_report_or_capsule(&cand, inferred_task.as_deref())
+                }
+            } else if saw_any_task_header {
+                task_executed_in_log
+                    || matches_log_failed_test(&cand)
+                    || corroborated_by_active_report_or_capsule(&cand, inferred_task.as_deref())
+            } else {
+                true
+            };
+
+            if keep {
+                kept_in_file.push(cand);
+            } else {
+                stale_tests += 1;
+            }
+        }
+
+        if kept_in_file.is_empty() {
+            stale_files += 1;
+        } else {
+            kept.extend(kept_in_file);
+        }
+    }
+
+    (kept, stale_files, stale_tests)
 }
 
 /// JVM heap/stack options of a worker's argv (what `maxHeapSize` / `jvmArgs` produced).
@@ -12183,5 +12407,70 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
         assert_eq!(safe1[0].system_properties, safe2[0].system_properties);
         assert_eq!(safe1[0].environment, safe2[0].environment);
         assert_eq!(safe1[0].classpath, safe2[0].classpath);
+    }
+
+    #[test]
+    fn ah_stat_04_stale_junit_xml_does_not_override_build_successful_console_log() {
+        let stale_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.example.OldTest" tests="1" failures="1" errors="0">
+  <testcase name="oldFailure()" classname="com.example.OldTest" time="0.01">
+    <failure type="java.lang.AssertionError" message="stale failure">AssertionError: stale failure</failure>
+  </testcase>
+</testsuite>"#;
+
+        // 1. Passing `assemble` log with NO failure-report.json and NO capsule-v1.json,
+        //    plus stale JUnit XML from an earlier `:test` run -> must report `no_failures_found`.
+        let (_d1, rep_assemble) = diagnose_dir_with_files(
+            None,
+            "> Task :compileJava\n> Task :jar\n> Task :assemble\n\nBUILD SUCCESSFUL in 1s\n",
+            &[("build/test-results/test/TEST-com.example.OldTest.xml", stale_xml)],
+            15,
+        );
+        assert_eq!(rep_assemble.status, "no_failures_found", "{rep_assemble:?}");
+        assert!(rep_assemble.kind.is_none());
+        assert!(rep_assemble.failed_tests.is_empty());
+        assert!(rep_assemble.next_actions.is_empty());
+        assert!(rep_assemble
+            .evidence
+            .iter()
+            .any(|e| e.contains("stale/uncorroborated JUnit XML")));
+
+        // 2. Passing `:test` run (`BUILD SUCCESSFUL` with no failing tests) next to leftover
+        //    `TEST-OldTest.xml` from a removed/renamed test class -> also `no_failures_found`.
+        let (_d2, rep_passing_test) = diagnose_dir_with_files(
+            None,
+            "> Task :compileTestJava\n> Task :test\n\nBUILD SUCCESSFUL in 2s\n",
+            &[("build/test-results/test/TEST-com.example.OldTest.xml", stale_xml)],
+            15,
+        );
+        assert_eq!(
+            rep_passing_test.status, "no_failures_found",
+            "{rep_passing_test:?}"
+        );
+        assert!(rep_passing_test.failed_tests.is_empty());
+
+        // 3. Failing build on `:compileJava` next to leftover `TEST-OldTest.xml` (no report) ->
+        //    must classify as `compilation_failure` and NOT blame the stale test XML.
+        let (_d3, rep_compile) = diagnose_dir_with_files(
+            None,
+            "> Task :compileJava FAILED\n/w/src/Main.java:3: error: cannot find symbol\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':compileJava'.\n> Compilation failed\n\nBUILD FAILED in 1s\n",
+            &[("build/test-results/test/TEST-com.example.OldTest.xml", stale_xml)],
+            15,
+        );
+        assert_eq!(rep_compile.status, "failed");
+        assert_eq!(rep_compile.kind.as_deref(), Some("compilation_failure"));
+        assert!(rep_compile.failed_tests.is_empty());
+
+        // 4. Genuine `ignoreFailures = true` test failure corroborated in the console log
+        //    under `BUILD SUCCESSFUL` IS still surfaced.
+        let (_d4, rep_ignored_failure) = diagnose_dir_with_files(
+            None,
+            "> Task :test\n\nOldTest > oldFailure() FAILED\n    java.lang.AssertionError: stale failure\n\nBUILD SUCCESSFUL in 1s\n",
+            &[("build/test-results/test/TEST-com.example.OldTest.xml", stale_xml)],
+            15,
+        );
+        assert_eq!(rep_ignored_failure.status, "failed");
+        assert_eq!(rep_ignored_failure.failed_tests.len(), 1);
+        assert_eq!(rep_ignored_failure.failed_tests[0].class_name, "com.example.OldTest");
     }
 }

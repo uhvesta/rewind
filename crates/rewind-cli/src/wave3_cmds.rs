@@ -44,6 +44,65 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+static NEXT_ATOMIC_TMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    ensure_parent_dir(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let pid = std::process::id();
+    let (mut file, tmp_path) = loop {
+        let seq = NEXT_ATOMIC_TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (f, candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to create temporary file '{}'", candidate.display())
+                });
+            }
+        }
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!("failed to write temporary file '{}'", tmp_path.display())
+        });
+    }
+    drop(file);
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to atomically replace '{}' from '{}'",
+                path.display(),
+                tmp_path.display()
+            )
+        });
+    }
+    Ok(())
+}
+
 fn emit_json_with_next(value: Value, next: Vec<String>) -> Result<()> {
     let payload = attach_next_json(value, next);
     let stdout = std::io::stdout();
@@ -278,6 +337,7 @@ fn build_bazel_wrap_next(report: &BazelWrapReport) -> Vec<String> {
 
 /// CLI handler for `rewind bazel-wrap`.
 pub fn handle_bazel_wrap(args: &BazelWrapArgs) -> Result<i32> {
+    let _sig_guard = rewind_core::runner::SignalCancelGuard::install();
     let extra_env = parse_env_pairs(&args.extra_env)?;
     let runtime_override = match args.runtime {
         CliBazelRuntime::Auto => None,
@@ -317,6 +377,9 @@ pub fn handle_bazel_wrap(args: &BazelWrapArgs) -> Result<i32> {
         emit_text_with_next(&render_bazel_wrap_lines(&report), &next)?;
     }
 
+    if let Some(sig) = rewind_core::runner::SignalCancelGuard::triggered_signal() {
+        return Ok(128 + sig);
+    }
     Ok(report.exit_code)
 }
 
@@ -425,18 +488,41 @@ struct PytestAlwaysOnMetadata {
     always_on: bool,
 }
 
-fn find_pytest_marker_bounds(content: &str) -> Option<(usize, usize)> {
-    let begin = content.find(PYTEST_BEGIN_MARKER)?;
-    let end_marker_start = content[begin..].find(PYTEST_END_MARKER)? + begin;
-    let after_end = end_marker_start + PYTEST_END_MARKER.len();
-    let end = if content[after_end..].starts_with("\r\n") {
-        after_end + 2
-    } else if content[after_end..].starts_with('\n') {
-        after_end + 1
-    } else {
-        after_end
-    };
-    Some((begin, end))
+fn find_pytest_marker_bounds(content: &str) -> Result<Option<(usize, usize)>> {
+    let mut offset = 0usize;
+    let mut begin_lines: Vec<(usize, usize)> = Vec::new();
+    let mut end_lines: Vec<(usize, usize)> = Vec::new();
+
+    for segment in content.split_inclusive('\n') {
+        let seg_start = offset;
+        let seg_end = offset + segment.len();
+        offset = seg_end;
+        let trimmed = segment.trim_end_matches(['\r', '\n']).trim();
+        if trimmed == PYTEST_BEGIN_MARKER {
+            begin_lines.push((seg_start, seg_end));
+        } else if trimmed == PYTEST_END_MARKER {
+            end_lines.push((seg_start, seg_end));
+        }
+    }
+
+    if begin_lines.is_empty() && end_lines.is_empty() {
+        return Ok(None);
+    }
+    if begin_lines.len() != 1 || end_lines.len() != 1 {
+        bail!(
+            "invalid Rewind conftest markers in conftest.py: found {} begin marker line(s) and {} end marker line(s); expected a single matched '{PYTEST_BEGIN_MARKER}' / '{PYTEST_END_MARKER}' pair",
+            begin_lines.len(),
+            end_lines.len()
+        );
+    }
+    let (begin_start, begin_end) = begin_lines[0];
+    let (end_start, end_end) = end_lines[0];
+    if end_start < begin_end {
+        bail!(
+            "invalid Rewind conftest markers in conftest.py: '{PYTEST_END_MARKER}' appears before '{PYTEST_BEGIN_MARKER}'"
+        );
+    }
+    Ok(Some((begin_start, end_end)))
 }
 
 fn render_pytest_always_on_block(profile_tier: &str) -> String {
@@ -478,38 +564,38 @@ del _rewind_importlib_util, _rewind_os, _rewind_sys
     )
 }
 
-fn upsert_pytest_conftest(existing: Option<&str>, profile_tier: &str) -> String {
+fn upsert_pytest_conftest(existing: Option<&str>, profile_tier: &str) -> Result<String> {
     let block = render_pytest_always_on_block(profile_tier);
     match existing {
-        None => block,
-        Some(raw) if raw.trim().is_empty() => block,
+        None => Ok(block),
+        Some(raw) if raw.trim().is_empty() => Ok(block),
         Some(raw) => {
-            if let Some((begin, end)) = find_pytest_marker_bounds(raw) {
+            if let Some((begin, end)) = find_pytest_marker_bounds(raw)? {
                 let mut out = String::with_capacity(raw.len() + block.len());
                 out.push_str(&raw[..begin]);
                 out.push_str(&block);
                 out.push_str(&raw[end..]);
-                out
+                Ok(out)
             } else {
                 let trimmed_end = raw.trim_end_matches(['\r', '\n']);
-                format!("{trimmed_end}\n\n{block}")
+                Ok(format!("{trimmed_end}\n\n{block}"))
             }
         }
     }
 }
 
-fn strip_pytest_conftest_block(raw: &str) -> String {
-    let Some((begin, end)) = find_pytest_marker_bounds(raw) else {
-        return raw.to_string();
+fn strip_pytest_conftest_block(raw: &str) -> Result<String> {
+    let Some((begin, end)) = find_pytest_marker_bounds(raw)? else {
+        return Ok(raw.to_string());
     };
     let before = raw[..begin].trim_end_matches(['\r', '\n']);
     let after = raw[end..].trim_start_matches(['\r', '\n']);
-    match (before.is_empty(), after.is_empty()) {
+    Ok(match (before.is_empty(), after.is_empty()) {
         (true, true) => String::new(),
         (false, true) => format!("{before}\n"),
         (true, false) => format!("{}\n", after.trim_end_matches(['\r', '\n'])),
         (false, false) => format!("{before}\n\n{}\n", after.trim_end_matches(['\r', '\n'])),
-    }
+    })
 }
 
 pub fn pytest_install_status(project_dir: &Path) -> Result<PytestInstallStatus> {
@@ -519,7 +605,7 @@ pub fn pytest_install_status(project_dir: &Path) -> Result<PytestInstallStatus> 
     let conftest_configured = if conftest_path.is_file() {
         let raw = fs::read_to_string(&conftest_path)
             .with_context(|| format!("failed to read {}", conftest_path.display()))?;
-        find_pytest_marker_bounds(&raw).is_some()
+        matches!(find_pytest_marker_bounds(&raw), Ok(Some(_)))
     } else {
         false
     };
@@ -567,10 +653,9 @@ pub fn install_pytest_always_on(
     } else {
         None
     };
-    let next_conftest = upsert_pytest_conftest(existing_conftest.as_deref(), profile_tier);
+    let next_conftest = upsert_pytest_conftest(existing_conftest.as_deref(), profile_tier)?;
     if existing_conftest.as_deref() != Some(next_conftest.as_str()) {
-        ensure_parent_dir(&conftest_path)?;
-        fs::write(&conftest_path, &next_conftest)
+        atomic_write_bytes(&conftest_path, next_conftest.as_bytes())
             .with_context(|| format!("failed to write {}", conftest_path.display()))?;
         modified_files.push(conftest_path);
     }
@@ -589,8 +674,7 @@ pub fn install_pytest_always_on(
         None
     };
     if existing_meta.as_deref() != Some(next_meta.as_str()) {
-        ensure_parent_dir(&metadata_path)?;
-        fs::write(&metadata_path, &next_meta)
+        atomic_write_bytes(&metadata_path, next_meta.as_bytes())
             .with_context(|| format!("failed to write {}", metadata_path.display()))?;
         modified_files.push(metadata_path);
     }
@@ -619,13 +703,13 @@ pub fn uninstall_pytest_always_on(project_dir: &Path) -> Result<PytestInstallRes
     if conftest_path.is_file() {
         let existing = fs::read_to_string(&conftest_path)
             .with_context(|| format!("failed to read {}", conftest_path.display()))?;
-        let stripped = strip_pytest_conftest_block(&existing);
+        let stripped = strip_pytest_conftest_block(&existing)?;
         if stripped != existing {
             if stripped.trim().is_empty() {
                 fs::remove_file(&conftest_path)
                     .with_context(|| format!("failed to remove {}", conftest_path.display()))?;
             } else {
-                fs::write(&conftest_path, &stripped)
+                atomic_write_bytes(&conftest_path, stripped.as_bytes())
                     .with_context(|| format!("failed to write {}", conftest_path.display()))?;
             }
             modified_files.push(conftest_path);
@@ -1288,7 +1372,44 @@ fn apply_lexical_tail(base: PathBuf, tail: &[std::ffi::OsString]) -> PathBuf {
     out
 }
 
-fn resolve_path_identity(path: &Path, depth: usize) -> Result<PathBuf> {
+#[derive(Clone, Debug)]
+struct PathIdentity {
+    canonical_path: PathBuf,
+    #[cfg(unix)]
+    inode: Option<(u64, u64)>,
+}
+
+impl PathIdentity {
+    fn from_canonical_path(canonical_path: PathBuf) -> Self {
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&canonical_path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()))
+        };
+        Self {
+            canonical_path,
+            #[cfg(unix)]
+            inode,
+        }
+    }
+
+    fn aliases(&self, other: &Self) -> bool {
+        if self.canonical_path == other.canonical_path {
+            return true;
+        }
+        #[cfg(unix)]
+        if let (Some(a), Some(b)) = (self.inode, other.inode) {
+            if a == b {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn resolve_path_identity(path: &Path, depth: usize) -> Result<PathIdentity> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -1299,7 +1420,7 @@ fn resolve_path_identity(path: &Path, depth: usize) -> Result<PathBuf> {
     if let Ok(meta) = fs::symlink_metadata(&abs) {
         if meta.file_type().is_symlink() {
             if let Ok(canon) = fs::canonicalize(&abs) {
-                return Ok(canon);
+                return Ok(PathIdentity::from_canonical_path(canon));
             }
             if depth < 16 {
                 if let Ok(target) = fs::read_link(&abs) {
@@ -1314,7 +1435,7 @@ fn resolve_path_identity(path: &Path, depth: usize) -> Result<PathBuf> {
                 }
             }
         } else if let Ok(canon) = fs::canonicalize(&abs) {
-            return Ok(canon);
+            return Ok(PathIdentity::from_canonical_path(canon));
         }
     }
     let mut cur = abs;
@@ -1323,7 +1444,9 @@ fn resolve_path_identity(path: &Path, depth: usize) -> Result<PathBuf> {
         if fs::symlink_metadata(&cur).is_ok() {
             if let Ok(canon) = fs::canonicalize(&cur) {
                 tail.reverse();
-                return Ok(apply_lexical_tail(canon, &tail));
+                return Ok(PathIdentity::from_canonical_path(apply_lexical_tail(
+                    canon, &tail,
+                )));
             }
         }
         let Some(name) = cur.file_name().map(std::ffi::OsStr::to_os_string) else {
@@ -1335,11 +1458,13 @@ fn resolve_path_identity(path: &Path, depth: usize) -> Result<PathBuf> {
         }
     }
     tail.reverse();
-    Ok(apply_lexical_tail(cur, &tail))
+    Ok(PathIdentity::from_canonical_path(apply_lexical_tail(
+        cur, &tail,
+    )))
 }
 
 fn validate_import_path_identities(args: &ImportFailureArgs) -> Result<()> {
-    let mut entries: Vec<(&str, &PathBuf, PathBuf)> = Vec::new();
+    let mut entries: Vec<(&str, &PathBuf, PathIdentity)> = Vec::new();
     for (flag, opt) in [
         ("--input", &args.input),
         ("--out-capsule", &args.out_capsule),
@@ -1349,13 +1474,21 @@ fn validate_import_path_identities(args: &ImportFailureArgs) -> Result<()> {
         if let Some(p) = opt {
             let ident = resolve_path_identity(p, 0)?;
             for (prev_flag, prev_raw, prev_ident) in &entries {
-                if *prev_ident == ident {
-                    bail!(
-                        "conflicting path arguments: {prev_flag} '{}' and {flag} '{}' resolve to the same path '{}'",
-                        prev_raw.display(),
-                        p.display(),
-                        ident.display()
-                    );
+                if prev_ident.aliases(&ident) {
+                    if prev_ident.canonical_path == ident.canonical_path {
+                        bail!(
+                            "conflicting path arguments: {prev_flag} '{}' and {flag} '{}' resolve to the same path '{}'",
+                            prev_raw.display(),
+                            p.display(),
+                            ident.canonical_path.display()
+                        );
+                    } else {
+                        bail!(
+                            "conflicting path arguments: {prev_flag} '{}' and {flag} '{}' refer to the same underlying file (hard link)",
+                            prev_raw.display(),
+                            p.display()
+                        );
+                    }
                 }
             }
             entries.push((flag, p, ident));
@@ -1435,28 +1568,42 @@ pub fn handle_import_failure(args: &ImportFailureArgs) -> Result<i32> {
     };
 
     if let Some(first) = imported.get(selected_index) {
-        if let Some(ref out_cap) = args.out_capsule {
-            ensure_parent_dir(out_cap)?;
-            fs::write(out_cap, first.capsule.encode_binary()).with_context(|| {
+        let cap_bytes = args
+            .out_capsule
+            .as_ref()
+            .map(|_| first.capsule.encode_binary());
+        let sig_bytes = args
+            .out_signature
+            .as_ref()
+            .map(|_| -> Result<Vec<u8>> {
+                Ok(format!("{}\n", serde_json::to_string_pretty(&first.expected_signature)?)
+                    .into_bytes())
+            })
+            .transpose()?;
+        let spec_bytes = match (&args.out_fault_spec, &first.fault_spec) {
+            (Some(_), Some(spec)) => {
+                Some(format!("{}\n", serde_json::to_string_pretty(spec)?).into_bytes())
+            }
+            _ => None,
+        };
+
+        if let (Some(ref out_cap), Some(bytes)) = (&args.out_capsule, cap_bytes.as_deref()) {
+            atomic_write_bytes(out_cap, bytes).with_context(|| {
                 format!("failed to write capsule-v2 binary to '{}'", out_cap.display())
             })?;
             capsule_path = Some(out_cap.clone());
         }
 
-        if let Some(ref out_sig) = args.out_signature {
-            ensure_parent_dir(out_sig)?;
-            let sig_json = format!("{}\n", serde_json::to_string_pretty(&first.expected_signature)?);
-            fs::write(out_sig, sig_json).with_context(|| {
+        if let (Some(ref out_sig), Some(bytes)) = (&args.out_signature, sig_bytes.as_deref()) {
+            atomic_write_bytes(out_sig, bytes).with_context(|| {
                 format!("failed to write signature JSON to '{}'", out_sig.display())
             })?;
             signature_path = Some(out_sig.clone());
         }
 
         if let Some(ref out_spec) = args.out_fault_spec {
-            if let Some(ref spec) = first.fault_spec {
-                ensure_parent_dir(out_spec)?;
-                let spec_json = format!("{}\n", serde_json::to_string_pretty(spec)?);
-                fs::write(out_spec, spec_json).with_context(|| {
+            if let Some(bytes) = spec_bytes.as_deref() {
+                atomic_write_bytes(out_spec, bytes).with_context(|| {
                     format!("failed to write fault spec JSON to '{}'", out_spec.display())
                 })?;
                 fault_spec_path = Some(out_spec.clone());
@@ -2325,6 +2472,162 @@ index 1111111..2222222 100644
                 "{err4}"
             );
             assert_eq!(fs::read(&cap_path).unwrap(), b"PRESERVED");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ah_rust_07_repro_import_rejects_hard_link_aliasing_and_writes_atomically() {
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        let xml = r#"<testsuite name="s"><testcase classname="com.acme.ATest" name="one"><failure type="java.lang.AssertionError" message="a"/></testcase></testsuite>"#;
+
+        let cap_path = root.join("cap.bin");
+        fs::write(&cap_path, b"PRESERVED").unwrap();
+        let cap_hardlink = root.join("cap-hardlink.bin");
+        fs::hard_link(&cap_path, &cap_hardlink).unwrap();
+
+        // 1. Hard-linked `--out-capsule` vs `--out-signature` must be rejected before writing.
+        let err_out = handle_import_failure(&ImportFailureArgs {
+            input: None,
+            log: Some(xml.to_string()),
+            select: None,
+            out_capsule: Some(cap_path.clone()),
+            out_signature: Some(cap_hardlink.clone()),
+            out_fault_spec: None,
+            json: true,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_out.contains("--out-capsule") && err_out.contains("--out-signature"),
+            "{err_out}"
+        );
+        assert_eq!(fs::read(&cap_path).unwrap(), b"PRESERVED");
+        assert_eq!(fs::read(&cap_hardlink).unwrap(), b"PRESERVED");
+
+        // 2. Hard-linked `--input` vs `--out-capsule` must also be rejected before reading/writing.
+        let ci_log = root.join("ci.log");
+        fs::write(&ci_log, xml).unwrap();
+        let ci_log_hardlink = root.join("ci-hardlink.log");
+        fs::hard_link(&ci_log, &ci_log_hardlink).unwrap();
+        let err_in = handle_import_failure(&ImportFailureArgs {
+            input: Some(ci_log.clone()),
+            log: None,
+            select: None,
+            out_capsule: Some(ci_log_hardlink.clone()),
+            out_signature: None,
+            out_fault_spec: None,
+            json: true,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_in.contains("--input") && err_in.contains("--out-capsule"),
+            "{err_in}"
+        );
+        assert_eq!(fs::read_to_string(&ci_log).unwrap(), xml);
+
+        // 3. Atomic write replaces target cleanly via a fresh inode (leaving external hard link untouched)
+        //    and leaves no `.tmp.` artifacts behind.
+        let existing_out = root.join("fresh-cap.bin");
+        fs::write(&existing_out, b"OLD_DATA").unwrap();
+        let spectator_hardlink = root.join("spectator.bin");
+        fs::hard_link(&existing_out, &spectator_hardlink).unwrap();
+        handle_import_failure(&ImportFailureArgs {
+            input: Some(ci_log),
+            log: None,
+            select: None,
+            out_capsule: Some(existing_out.clone()),
+            out_signature: None,
+            out_fault_spec: None,
+            json: true,
+        })
+        .expect("import succeeds to distinct path");
+        assert_eq!(fs::read(&spectator_hardlink).unwrap(), b"OLD_DATA");
+        assert_ne!(fs::read(&existing_out).unwrap(), b"OLD_DATA");
+        let leftovers: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn ah_rust_08_pytest_markers_require_valid_standalone_pair_and_preserve_files_on_error() {
+        let tmp = tempdir().expect("tempdir");
+
+        // 1. Substring occurrences inside string literals / inline comments do NOT count as markers
+        //    and are preserved verbatim on install and uninstall.
+        let root_lit = tmp.path().join("lit");
+        fs::create_dir_all(&root_lit).unwrap();
+        let lit_conftest = root_lit.join("conftest.py");
+        let lit_user = concat!(
+            "MARKER_A = \"# rewind:always-on:begin\"\n",
+            "MARKER_B = \"# rewind:always-on:end\"\n",
+            "# see also # rewind:always-on:begin in docs\n",
+            "def user_fixture():\n    return 123\n",
+        );
+        fs::write(&lit_conftest, lit_user).unwrap();
+        install_pytest_always_on(&root_lit, "tier1").expect("install with string literals");
+        let after_install = fs::read_to_string(&lit_conftest).unwrap();
+        assert!(after_install.contains("def user_fixture():"), "{after_install}");
+        assert!(after_install.contains("MARKER_A = \"# rewind:always-on:begin\""), "{after_install}");
+        assert!(after_install.contains("REWIND_ALWAYS_ON"), "{after_install}");
+        uninstall_pytest_always_on(&root_lit).expect("uninstall keeps string literals");
+        let after_uninstall = fs::read_to_string(&lit_conftest).unwrap();
+        assert_eq!(after_uninstall, lit_user);
+
+        // 2. Orphaned begin, orphaned end, inverted, or nested markers MUST error and preserve
+        //    both `conftest.py` AND `.rewind/pytest_always_on.json`.
+        let invalid_cases = [
+            (
+                "orphan_begin",
+                format!("{PYTEST_BEGIN_MARKER}\ndef user_fixture():\n    return 1\n"),
+            ),
+            (
+                "orphan_end",
+                format!("def user_fixture():\n    return 1\n{PYTEST_END_MARKER}\n"),
+            ),
+            (
+                "inverted",
+                format!("{PYTEST_END_MARKER}\ndef user_fixture(): pass\n{PYTEST_BEGIN_MARKER}\n"),
+            ),
+            (
+                "nested",
+                format!("{PYTEST_BEGIN_MARKER}\n{PYTEST_BEGIN_MARKER}\n{PYTEST_END_MARKER}\n{PYTEST_END_MARKER}\n"),
+            ),
+        ];
+
+        for (label, content) in invalid_cases {
+            let dir = tmp.path().join(label);
+            fs::create_dir_all(dir.join(".rewind")).unwrap();
+            let cf = dir.join("conftest.py");
+            let meta = dir.join(".rewind").join("pytest_always_on.json");
+            let meta_orig = "{\n  \"profileTier\": \"tier0\",\n  \"alwaysOn\": true\n}\n";
+            fs::write(&cf, &content).unwrap();
+            fs::write(&meta, meta_orig).unwrap();
+
+            let err_install = install_pytest_always_on(&dir, "tier2").unwrap_err();
+            assert!(
+                err_install.to_string().contains("conftest markers"),
+                "{label}: {err_install}"
+            );
+            assert_eq!(fs::read_to_string(&cf).unwrap(), content, "{label} install");
+            assert_eq!(fs::read_to_string(&meta).unwrap(), meta_orig, "{label} meta");
+
+            let err_uninstall = uninstall_pytest_always_on(&dir).unwrap_err();
+            assert!(
+                err_uninstall.to_string().contains("conftest markers"),
+                "{label}: {err_uninstall}"
+            );
+            assert_eq!(fs::read_to_string(&cf).unwrap(), content, "{label} uninstall");
+            assert_eq!(
+                fs::read_to_string(&meta).unwrap(),
+                meta_orig,
+                "{label} uninstall must preserve metadata on error"
+            );
         }
     }
 }

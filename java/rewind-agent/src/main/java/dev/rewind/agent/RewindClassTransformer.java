@@ -4101,6 +4101,79 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if ("nextBoolean".equals(name) && "()Z".equals(descriptor)) {
                 return "tlrNextBoolean";
             }
+            if ("nextBytes".equals(name) && "([B)V".equals(descriptor)) {
+                return "tlrNextBytes";
+            }
+            if ("ints".equals(name)
+                    && ("()Ljava/util/stream/IntStream;".equals(descriptor)
+                    || "(J)Ljava/util/stream/IntStream;".equals(descriptor)
+                    || "(II)Ljava/util/stream/IntStream;".equals(descriptor)
+                    || "(JII)Ljava/util/stream/IntStream;".equals(descriptor))) {
+                return "tlrInts";
+            }
+            if ("longs".equals(name)
+                    && ("()Ljava/util/stream/LongStream;".equals(descriptor)
+                    || "(J)Ljava/util/stream/LongStream;".equals(descriptor)
+                    || "(JJ)Ljava/util/stream/LongStream;".equals(descriptor)
+                    || "(JJJ)Ljava/util/stream/LongStream;".equals(descriptor))) {
+                return "tlrLongs";
+            }
+            if ("doubles".equals(name)
+                    && ("()Ljava/util/stream/DoubleStream;".equals(descriptor)
+                    || "(J)Ljava/util/stream/DoubleStream;".equals(descriptor)
+                    || "(DD)Ljava/util/stream/DoubleStream;".equals(descriptor)
+                    || "(JDD)Ljava/util/stream/DoubleStream;".equals(descriptor))) {
+                return "tlrDoubles";
+            }
+            return null;
+        }
+
+        private static String randomHook(String name, String descriptor) {
+            if ("nextInt".equals(name)
+                    && ("()I".equals(descriptor) || "(I)I".equals(descriptor) || "(II)I".equals(descriptor))) {
+                return "randomNextInt";
+            }
+            if ("nextLong".equals(name)
+                    && ("()J".equals(descriptor) || "(J)J".equals(descriptor) || "(JJ)J".equals(descriptor))) {
+                return "randomNextLong";
+            }
+            if ("nextDouble".equals(name)
+                    && ("()D".equals(descriptor) || "(D)D".equals(descriptor) || "(DD)D".equals(descriptor))) {
+                return "randomNextDouble";
+            }
+            if ("nextFloat".equals(name) && "()F".equals(descriptor)) {
+                return "randomNextFloat";
+            }
+            if ("nextGaussian".equals(name) && "()D".equals(descriptor)) {
+                return "randomNextGaussian";
+            }
+            if ("nextBoolean".equals(name) && "()Z".equals(descriptor)) {
+                return "randomNextBoolean";
+            }
+            if ("nextBytes".equals(name) && "([B)V".equals(descriptor)) {
+                return "randomNextBytes";
+            }
+            if ("ints".equals(name)
+                    && ("()Ljava/util/stream/IntStream;".equals(descriptor)
+                    || "(J)Ljava/util/stream/IntStream;".equals(descriptor)
+                    || "(II)Ljava/util/stream/IntStream;".equals(descriptor)
+                    || "(JII)Ljava/util/stream/IntStream;".equals(descriptor))) {
+                return "randomInts";
+            }
+            if ("longs".equals(name)
+                    && ("()Ljava/util/stream/LongStream;".equals(descriptor)
+                    || "(J)Ljava/util/stream/LongStream;".equals(descriptor)
+                    || "(JJ)Ljava/util/stream/LongStream;".equals(descriptor)
+                    || "(JJJ)Ljava/util/stream/LongStream;".equals(descriptor))) {
+                return "randomLongs";
+            }
+            if ("doubles".equals(name)
+                    && ("()Ljava/util/stream/DoubleStream;".equals(descriptor)
+                    || "(J)Ljava/util/stream/DoubleStream;".equals(descriptor)
+                    || "(DD)Ljava/util/stream/DoubleStream;".equals(descriptor)
+                    || "(JDD)Ljava/util/stream/DoubleStream;".equals(descriptor))) {
+                return "randomDoubles";
+            }
             return null;
         }
 
@@ -4719,6 +4792,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     if (tlrHook != null) {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, tlrHook,
                                 "(Ljava/util/concurrent/ThreadLocalRandom;" + desc.substring(1), false);
+                    }
+                }
+                if ("java/util/Random".equals(effectiveTlrOwner)) {
+                    String randHook = randomHook(name, desc);
+                    if (randHook != null) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, randHook,
+                                "(Ljava/util/Random;" + desc.substring(1), false);
                     }
                 }
                 if ("java/lang/Runtime".equals(owner) && "availableProcessors".equals(name) && "()I".equals(desc)) {
@@ -5600,7 +5680,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if (isClinit) {
                 if (tryRewriteFilesystem(opcode, owner, name, descriptor)
                         || tryRewriteExternalIo(opcode, owner, name, descriptor, isInterface)
-                        || tryEmitVarHandleStaticUndoInClinit(opcode, owner, name, descriptor, isInterface)) {
+                        || tryEmitVarHandleStaticUndoInClinit(opcode, owner, name, descriptor, isInterface)
+                        || tryRewriteRandomCall(opcode, owner, name, descriptor)) {
                     return;
                 }
                 super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
@@ -6043,28 +6124,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
 
             // Random
-            if (opcode == Opcodes.INVOKESTATIC && "java/lang/Math".equals(owner)
-                    && "random".equals(name) && "()D".equals(descriptor)) {
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "mathRandom", "()D", false);
-                return;
-            }
             if (opcode == Opcodes.INVOKESTATIC && "java/util/Collections".equals(owner)
                     && "shuffle".equals(name) && "(Ljava/util/List;)V".equals(descriptor)) {
                 super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "shuffle", "(Ljava/util/List;)V", false);
                 return;
             }
-            if (opcode == Opcodes.INVOKESTATIC && "java/util/concurrent/ThreadLocalRandom".equals(owner)
-                    && "current".equals(name) && "()Ljava/util/concurrent/ThreadLocalRandom;".equals(descriptor)) {
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadLocalRandom", "()Ljava/util/concurrent/ThreadLocalRandom;", false);
+            if (tryRewriteRandomCall(opcode, owner, name, descriptor)) {
                 return;
-            }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/util/concurrent/ThreadLocalRandom".equals(owner)) {
-                String tlrHook = threadLocalRandomHook(name, descriptor);
-                if (tlrHook != null) {
-                    String hookDesc = "(Ljava/util/concurrent/ThreadLocalRandom;" + descriptor.substring(1);
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, tlrHook, hookDesc, false);
-                    return;
-                }
             }
 
             if (tryRewriteFilesystem(opcode, owner, name, descriptor)
@@ -6077,6 +6143,37 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
 
             super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+        }
+
+        private boolean tryRewriteRandomCall(int opcode, String owner, String name, String descriptor) {
+            if (opcode == Opcodes.INVOKESTATIC && "java/lang/Math".equals(owner)
+                    && "random".equals(name) && "()D".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "mathRandom", "()D", false);
+                return true;
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/util/concurrent/ThreadLocalRandom".equals(owner)
+                    && "current".equals(name) && "()Ljava/util/concurrent/ThreadLocalRandom;".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadLocalRandom",
+                        "()Ljava/util/concurrent/ThreadLocalRandom;", false);
+                return true;
+            }
+            if (opcode == Opcodes.INVOKEVIRTUAL && "java/util/concurrent/ThreadLocalRandom".equals(owner)) {
+                String tlrHook = threadLocalRandomHook(name, descriptor);
+                if (tlrHook != null) {
+                    String hookDesc = "(Ljava/util/concurrent/ThreadLocalRandom;" + descriptor.substring(1);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, tlrHook, hookDesc, false);
+                    return true;
+                }
+            }
+            if (opcode == Opcodes.INVOKEVIRTUAL && "java/util/Random".equals(owner)) {
+                String randHook = randomHook(name, descriptor);
+                if (randHook != null) {
+                    String hookDesc = "(Ljava/util/Random;" + descriptor.substring(1);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, randHook, hookDesc, false);
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static boolean isMockitoObservationCall(String owner, String name) {

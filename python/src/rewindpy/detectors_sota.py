@@ -463,9 +463,11 @@ class _ShufflingCursorProxy:
         self._check_open()
         if not self._should_shuffle():
             return next(self._cursor)
-        row = self.fetchone()
-        if row is None:
+        rows = self._ensure_buffered()
+        if self._buf_idx >= len(rows):
             raise StopIteration
+        row = rows[self._buf_idx]
+        self._buf_idx += 1
         return row
 
     def __getattr__(self, name: str) -> Any:
@@ -2216,6 +2218,9 @@ def _is_unwinding_exception() -> bool:
     return False
 
 
+_NON_WEAKREF_SENTINEL = object()
+
+
 class WireFrameNetController:
     """Thread-safe recorder and replayer for capsule_v2 WireFrame payloads."""
 
@@ -2227,9 +2232,11 @@ class WireFrameNetController:
         self._replay_consumed: set[int] = set()
         self._conn_replay_cursors: dict[int, int] = {}
         self._replay_loaded: bool = False
+        self._sock_refs: dict[int, Any] = {}
         self._conn_id_by_sock: dict[int, int] = {}
         self._next_conn_ordinal: int = 1
         self._virtual_conns: dict[int, tuple[int, Any, Any]] = {}
+        self._pending_endpoints: dict[int, tuple[Any, Any]] = {}
         self._virtual_proto_filters: dict[int, str | None] = {}
         self._pinned_conn_ids: set[int] = set()
         self._recv_buffers: dict[int, bytearray] = {}
@@ -2240,7 +2247,7 @@ class WireFrameNetController:
         self._failed_outbound_conns: set[int] = set()
         self._deferred_outbound_mismatches: list[tuple[str, str, str]] = []
         self._replay_sent: list[tuple[int, Any, bytes]] = []
-        self._closed_socks: set[int] = set()
+        self._closed_socks: dict[int, Any] = {}
         self._eof_socks: set[int] = set()
         self._fd_to_sock_key: dict[int, int] = {}
         self._sock_key_to_fd: dict[int, int] = {}
@@ -2361,9 +2368,11 @@ class WireFrameNetController:
             self._replay_consumed.clear()
             self._conn_replay_cursors.clear()
             self._replay_loaded = True
+            self._sock_refs.clear()
             self._conn_id_by_sock.clear()
             self._next_conn_ordinal = 1
             self._virtual_conns.clear()
+            self._pending_endpoints.clear()
             self._virtual_proto_filters.clear()
             self._pinned_conn_ids.clear()
             self._recv_buffers.clear()
@@ -2380,10 +2389,81 @@ class WireFrameNetController:
             self._sock_key_to_fd.clear()
             self._allow_unrecorded_outbound = bool(allow_unrecorded_outbound)
 
+    def _purge_sock_key_locked(self, sock_key: int) -> None:
+        self._sock_refs.pop(sock_key, None)
+        self._closed_socks.pop(sock_key, None)
+        self._pending_endpoints.pop(sock_key, None)
+        self._conn_id_by_sock.pop(sock_key, None)
+        self._virtual_conns.pop(sock_key, None)
+        self._virtual_proto_filters.pop(sock_key, None)
+        self._recv_buffers.pop(sock_key, None)
+        self._send_buffers.pop(sock_key, None)
+        self._send_frame_queues.pop(sock_key, None)
+        self._eof_socks.discard(sock_key)
+        mapped_fd = self._sock_key_to_fd.pop(sock_key, None)
+        if mapped_fd is not None and self._fd_to_sock_key.get(mapped_fd) == sock_key:
+            self._fd_to_sock_key.pop(mapped_fd, None)
+
+    def _on_sock_finalized(self, sock_key: int, expected_ref: Any) -> None:
+        with self._lock:
+            if self._sock_refs.get(sock_key) is expected_ref:
+                self._purge_sock_key_locked(sock_key)
+
+    def _ensure_sock_identity_locked(self, sock: Any) -> int:
+        sock_key = id(sock)
+        cur_ref = self._sock_refs.get(sock_key)
+        if cur_ref is not None:
+            if isinstance(cur_ref, weakref.ReferenceType):
+                if cur_ref() is sock:
+                    return sock_key
+                self._purge_sock_key_locked(sock_key)
+            elif cur_ref is _NON_WEAKREF_SENTINEL:
+                return sock_key
+        try:
+            new_ref: Any = weakref.ref(sock)
+        except TypeError:
+            self._sock_refs[sock_key] = _NON_WEAKREF_SENTINEL
+            return sock_key
+        self._sock_refs[sock_key] = new_ref
+        _orig.orig_weakref_finalize(sock, self._on_sock_finalized, sock_key, new_ref)
+        return sock_key
+
+    def _is_closed_sock_locked(self, sock: Any) -> bool:
+        if isinstance(sock, int) and not isinstance(sock, bool):
+            return False
+        sock_key = id(sock)
+        cref = self._closed_socks.get(sock_key)
+        if cref is None:
+            return False
+        if isinstance(cref, weakref.ReferenceType):
+            if cref() is sock:
+                return True
+            if self._sock_refs.get(sock_key) is cref:
+                self._purge_sock_key_locked(sock_key)
+            else:
+                self._closed_socks.pop(sock_key, None)
+            return False
+        return cref is _NON_WEAKREF_SENTINEL
+
+    def _validate_existing_sock_key_locked(
+        self, sock_key: int, target: Any | None = None
+    ) -> bool:
+        ref = self._sock_refs.get(sock_key)
+        if ref is None:
+            return True
+        if isinstance(ref, weakref.ReferenceType):
+            obj = ref()
+            if obj is None:
+                self._purge_sock_key_locked(sock_key)
+                return False
+            if target is not None and obj is not target:
+                return False
+        return True
+
     def get_or_assign_conn_id(self, sock: Any) -> int:
         """Return a deterministic 1-based connection ordinal for a socket."""
-        sock_key = id(sock)
         with self._lock:
+            sock_key = self._ensure_sock_identity_locked(sock)
             cid = self._conn_id_by_sock.get(sock_key)
             if cid is None:
                 cid = self._next_conn_ordinal
@@ -2397,14 +2477,15 @@ class WireFrameNetController:
             return
         sock_key = id(sock)
         with self._lock:
-            self._conn_id_by_sock.pop(sock_key, None)
-            self._eof_socks.discard(sock_key)
-            mapped_fd = self._sock_key_to_fd.pop(sock_key, None)
-            if mapped_fd is not None and self._fd_to_sock_key.get(mapped_fd) == sock_key:
-                self._fd_to_sock_key.pop(mapped_fd, None)
+            cur_ref = self._sock_refs.get(sock_key)
+            if cur_ref is not None and isinstance(cur_ref, weakref.ReferenceType):
+                cur_obj = cur_ref()
+                if cur_obj is not None and cur_obj is not sock:
+                    return
+            self._purge_sock_key_locked(sock_key)
 
     def _check_socket_open_locked(self, sock: Any) -> None:
-        if id(sock) in self._closed_socks or _is_socket_closed(sock):
+        if self._is_closed_sock_locked(sock) or _is_socket_closed(sock):
             raise OSError(errno.EBADF, "Bad file descriptor")
 
     def _pin_virtual_socket_locked(
@@ -2419,7 +2500,8 @@ class WireFrameNetController:
         _, wire_proto_cls, _, _ = _import_capsule_v2_symbols()
         norm_proto = _normalize_wire_enum(protocol, wire_proto_cls, "TCP")
         target_proto_key = _protocol_key(norm_proto)
-        sock_key = id(sock)
+        sock_key = self._ensure_sock_identity_locked(sock)
+        self._pending_endpoints.pop(sock_key, None)
 
         existing = self._virtual_conns.get(sock_key)
         if existing is not None:
@@ -2504,10 +2586,57 @@ class WireFrameNetController:
             )
             return mapped_conn_id
 
+    def register_replay_endpoint(
+        self, sock: Any, address: Any = None, protocol: Any = None
+    ) -> None:
+        """Record an unpinned replay endpoint candidate (e.g. socketpair/accept) before first I/O or select."""
+        with self._lock:
+            if self._is_closed_sock_locked(sock) or _is_socket_closed(sock):
+                return
+            sock_key = self._ensure_sock_identity_locked(sock)
+            if sock_key in self._virtual_conns:
+                return
+            self._pending_endpoints.setdefault(sock_key, (address, protocol))
+            fd = _safe_socket_fileno(sock)
+            if fd is not None and fd >= 0:
+                self._fd_to_sock_key[fd] = sock_key
+                self._sock_key_to_fd[sock_key] = fd
+
+    def ensure_replay_socket(
+        self, sock: Any, address: Any = None, protocol: Any = None
+    ) -> bool:
+        """Pin an eligible socket for virtual replay before its first readiness check."""
+        with self._lock:
+            if not self._replay_loaded:
+                return False
+            if self._is_closed_sock_locked(sock) or _is_socket_closed(sock):
+                return False
+            sock_key = self._ensure_sock_identity_locked(sock)
+            if sock_key in self._virtual_conns:
+                return True
+            if sock_key in self._pending_endpoints:
+                addr, proto = self._pending_endpoints.pop(sock_key)
+                if address is not None and addr is None:
+                    addr = address
+                if protocol is not None and proto is None:
+                    proto = protocol
+            else:
+                addr, proto = address, protocol
+            self._pin_virtual_socket_locked(sock, addr, proto)
+            return True
+
     def is_virtual_socket(self, sock: Any) -> bool:
         """Return True if sock is registered as a virtual replay socket."""
         with self._lock:
-            return id(sock) in self._virtual_conns
+            sk = id(sock)
+            if not self._validate_existing_sock_key_locked(sk, sock):
+                return False
+            return sk in self._virtual_conns
+
+    def is_closed_virtual_socket(self, sock: Any) -> bool:
+        """Return True if sock is tracked as a closed virtual replay socket."""
+        with self._lock:
+            return self._is_closed_sock_locked(sock)
 
     @staticmethod
     def _raise_replay_divergence(expected_str: str, actual_str: str, msg: str | None = None) -> None:
@@ -2574,6 +2703,14 @@ class WireFrameNetController:
         mismatch: tuple[str, str] | None = None
         mismatch_msg: str | None = None
         with self._lock:
+            self._check_socket_open_locked(sock)
+            if not self._replay_loaded:
+                raise OSError(
+                    errno.ENETUNREACH,
+                    "net_replay enabled without recorded wire frames",
+                )
+            if not payload:
+                return 0
             conn_id, _, conn_proto = self._pin_virtual_socket_locked(
                 sock, None, protocol
             )
@@ -2604,9 +2741,6 @@ class WireFrameNetController:
                 )
                 for frame in self._replay_frames
             )
-
-            if not payload:
-                return 0
 
             if not send_buf:
                 cursor = self._advance_conn_cursor_locked(conn_id)
@@ -2759,20 +2893,78 @@ class WireFrameNetController:
                 fallback_idx = idx
         return fallback_idx, matched_any
 
-    def _resolve_virtual_sock_key_locked(self, target: Any) -> int | None:
+    def _promote_replay_target_locked(self, target: Any) -> int | None:
+        if not self._replay_loaded:
+            return None
         if isinstance(target, int) and not isinstance(target, bool):
             sk = self._fd_to_sock_key.get(target)
-            if sk is not None and sk in self._virtual_conns:
+            if sk is not None and sk in self._pending_endpoints:
+                ref = self._sock_refs.get(sk)
+                sock_obj = ref() if isinstance(ref, weakref.ReferenceType) else None
+                if sock_obj is None or _is_socket_closed(sock_obj) or self._is_closed_sock_locked(sock_obj):
+                    self._purge_sock_key_locked(sk)
+                    return None
+                addr, proto = self._pending_endpoints.pop(sk)
+                self._pin_virtual_socket_locked(sock_obj, addr, proto)
                 return sk
             return None
         sk = id(target)
-        if sk in self._virtual_conns:
+        self._validate_existing_sock_key_locked(sk, target)
+        if sk in self._pending_endpoints:
+            if self._is_closed_sock_locked(target) or _is_socket_closed(target):
+                return None
+            addr, proto = self._pending_endpoints.pop(sk)
+            self._pin_virtual_socket_locked(target, addr, proto)
             return sk
         fd = _safe_socket_fileno(target)
         if fd is not None and fd >= 0:
             sk2 = self._fd_to_sock_key.get(fd)
-            if sk2 is not None and sk2 in self._virtual_conns:
+            if sk2 is not None and sk2 in self._pending_endpoints:
+                ref2 = self._sock_refs.get(sk2)
+                sock_obj2 = ref2() if isinstance(ref2, weakref.ReferenceType) else None
+                if sock_obj2 is None or _is_socket_closed(sock_obj2) or self._is_closed_sock_locked(sock_obj2):
+                    self._purge_sock_key_locked(sk2)
+                    return None
+                if isinstance(target, socket.socket) and sock_obj2 is not target:
+                    return None
+                addr, proto = self._pending_endpoints.pop(sk2)
+                self._pin_virtual_socket_locked(sock_obj2, addr, proto)
                 return sk2
+        return None
+
+    def _resolve_virtual_sock_key_locked(self, target: Any) -> int | None:
+        if isinstance(target, int) and not isinstance(target, bool):
+            sk = self._fd_to_sock_key.get(target)
+            if sk is not None:
+                ref = self._sock_refs.get(sk)
+                if isinstance(ref, weakref.ReferenceType):
+                    obj = ref()
+                    if obj is None or _is_socket_closed(obj):
+                        self._purge_sock_key_locked(sk)
+                        return None
+                if sk in self._virtual_conns:
+                    return sk
+            return self._promote_replay_target_locked(target)
+        sk = id(target)
+        if self._validate_existing_sock_key_locked(sk, target) and sk in self._virtual_conns:
+            return sk
+        promoted = self._promote_replay_target_locked(target)
+        if promoted is not None:
+            return promoted
+        fd = _safe_socket_fileno(target)
+        if fd is not None and fd >= 0:
+            sk2 = self._fd_to_sock_key.get(fd)
+            if sk2 is not None:
+                ref2 = self._sock_refs.get(sk2)
+                if isinstance(ref2, weakref.ReferenceType):
+                    obj2 = ref2()
+                    if obj2 is None or _is_socket_closed(obj2):
+                        self._purge_sock_key_locked(sk2)
+                        return None
+                    if isinstance(target, socket.socket) and obj2 is not target:
+                        return None
+                if sk2 in self._virtual_conns:
+                    return sk2
         return None
 
     def _is_virtual_readable_locked(self, sock_key: int) -> bool:
@@ -2813,7 +3005,7 @@ class WireFrameNetController:
             if target < 0:
                 raise ValueError("file descriptor cannot be a negative integer (-1)")
             return
-        if id(target) in self._closed_socks:
+        if self._is_closed_sock_locked(target):
             raise OSError(errno.EBADF, "Bad file descriptor")
         fileno_fn = getattr(target, "fileno", None)
         if callable(fileno_fn):
@@ -2827,7 +3019,7 @@ class WireFrameNetController:
                 for item in seq:
                     if self._resolve_virtual_sock_key_locked(item) is not None:
                         return True
-                    if not isinstance(item, int) and id(item) in self._closed_socks:
+                    if not isinstance(item, int) and self._is_closed_sock_locked(item):
                         return True
         return False
 
@@ -2845,7 +3037,7 @@ class WireFrameNetController:
         with self._lock:
             for item in rlist:
                 sk = self._resolve_virtual_sock_key_locked(item)
-                if sk is not None or (not isinstance(item, int) and id(item) in self._closed_socks):
+                if sk is not None or (not isinstance(item, int) and self._is_closed_sock_locked(item)):
                     self._check_select_target_open_locked(item)
                     assert sk is not None
                     virt_r_ids.add(id(item))
@@ -2855,7 +3047,7 @@ class WireFrameNetController:
                     real_r.append(item)
             for item in wlist:
                 sk = self._resolve_virtual_sock_key_locked(item)
-                if sk is not None or (not isinstance(item, int) and id(item) in self._closed_socks):
+                if sk is not None or (not isinstance(item, int) and self._is_closed_sock_locked(item)):
                     self._check_select_target_open_locked(item)
                     assert sk is not None
                     virt_w_ids.add(id(item))
@@ -2865,7 +3057,7 @@ class WireFrameNetController:
                     real_w.append(item)
             for item in xlist:
                 sk = self._resolve_virtual_sock_key_locked(item)
-                if sk is not None or (not isinstance(item, int) and id(item) in self._closed_socks):
+                if sk is not None or (not isinstance(item, int) and self._is_closed_sock_locked(item)):
                     self._check_select_target_open_locked(item)
                 else:
                     real_x.append(item)
@@ -2880,7 +3072,7 @@ class WireFrameNetController:
                     return True
                 if self._resolve_virtual_sock_key_locked(key.fd) is not None:
                     return True
-                if not isinstance(key.fileobj, int) and id(key.fileobj) in self._closed_socks:
+                if not isinstance(key.fileobj, int) and self._is_closed_sock_locked(key.fileobj):
                     return True
         return False
 
@@ -2895,8 +3087,8 @@ class WireFrameNetController:
                 sk = self._resolve_virtual_sock_key_locked(key.fileobj)
                 if sk is None:
                     sk = self._resolve_virtual_sock_key_locked(key.fd)
-                if sk is not None or (not isinstance(key.fileobj, int) and id(key.fileobj) in self._closed_socks):
-                    if id(key.fileobj) in self._closed_socks or key.fd < 0:
+                if sk is not None or (not isinstance(key.fileobj, int) and self._is_closed_sock_locked(key.fileobj)):
+                    if self._is_closed_sock_locked(key.fileobj) or key.fd < 0:
                         raise OSError(errno.EBADF, "Bad file descriptor")
                     assert sk is not None
                     ev = 0
@@ -3243,8 +3435,10 @@ class WireFrameNetController:
         pending = b""
         unwinding = _is_unwinding_exception()
         with self._lock:
+            sock_key = self._ensure_sock_identity_locked(sock)
             vc = self._virtual_conns.pop(sock_key, None)
             proto_filter = self._virtual_proto_filters.pop(sock_key, None)
+            self._pending_endpoints.pop(sock_key, None)
             self._recv_buffers.pop(sock_key, None)
             send_buf = self._send_buffers.pop(sock_key, None)
             self._send_frame_queues.pop(sock_key, None)
@@ -3253,12 +3447,9 @@ class WireFrameNetController:
             mapped_fd = self._sock_key_to_fd.pop(sock_key, None)
             if mapped_fd is not None and self._fd_to_sock_key.get(mapped_fd) == sock_key:
                 self._fd_to_sock_key.pop(mapped_fd, None)
-            if sock_key not in self._closed_socks:
-                self._closed_socks.add(sock_key)
-                try:
-                    _orig.orig_weakref_finalize(sock, self._closed_socks.discard, sock_key)
-                except TypeError:
-                    pass
+            self._closed_socks[sock_key] = self._sock_refs.get(
+                sock_key, _NON_WEAKREF_SENTINEL
+            )
             if vc is not None:
                 conn_id = vc[0]
                 if conn_id not in self._failed_outbound_conns:
@@ -3337,9 +3528,11 @@ class WireFrameNetController:
             self._replay_consumed.clear()
             self._conn_replay_cursors.clear()
             self._replay_loaded = False
+            self._sock_refs.clear()
             self._conn_id_by_sock.clear()
             self._next_conn_ordinal = 1
             self._virtual_conns.clear()
+            self._pending_endpoints.clear()
             self._virtual_proto_filters.clear()
             self._pinned_conn_ids.clear()
             self._recv_buffers.clear()

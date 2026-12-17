@@ -1415,7 +1415,22 @@ def pytest_runtest_teardown(item: pytest.Item) -> Any:
     static_snap = getattr(item, "_rewind_static_snapshot", None)
     setup_was_patched = getattr(item, "_rewind_setup_was_patched", None)
     try:
-        res = yield
+        try:
+            res = yield
+        except BaseException as yield_exc:
+            teardown_exc = getattr(item, "_rewind_teardown_exc", None)
+            if teardown_exc is not None:
+                base_exc_group = getattr(builtins, "BaseExceptionGroup", None)
+                if base_exc_group is not None:
+                    raise base_exc_group(
+                        "errors during test teardown",
+                        [teardown_exc, yield_exc],
+                    ) from None
+                raise teardown_exc from yield_exc
+            raise
+        teardown_exc = getattr(item, "_rewind_teardown_exc", None)
+        if teardown_exc is not None:
+            raise teardown_exc
         sched = get_active_scheduler()
         if snap is not None:
             if sched is not None and not getattr(sched, "_abort_requested", False):
@@ -1457,7 +1472,12 @@ def pytest_runtest_teardown(item: pytest.Item) -> Any:
                 raise AssertionError(f"[rewindpy] Static mutation detected: {detail}")
         return res
     finally:
-        for attr in ("_rewind_state_snapshot", "_rewind_static_snapshot", "_rewind_setup_was_patched"):
+        for attr in (
+            "_rewind_state_snapshot",
+            "_rewind_static_snapshot",
+            "_rewind_setup_was_patched",
+            "_rewind_teardown_exc",
+        ):
             try:
                 delattr(item, attr)
             except AttributeError:
@@ -1475,7 +1495,7 @@ def _sanitize_run_dir_component(name: str) -> str:
     return safe
 
 
-def _reset_function_fixtures(item: pytest.Item) -> None:
+def _reset_function_fixtures(item: pytest.Item) -> bool:
     try:
         from _pytest.tmpdir import tmppath_result_key
     except Exception:
@@ -1487,11 +1507,19 @@ def _reset_function_fixtures(item: pytest.Item) -> None:
     )
     state = getattr(item.session, "_setupstate", None)
     managed = hasattr(state, "teardown_exact") and hasattr(state, "setup")
-    if managed:
-        # Keep shared class/module/session fixtures alive.
-        state.teardown_exact(item.parent)
-    else:
-        item.teardown()
+    try:
+        if managed:
+            # Keep shared class/module/session fixtures alive.
+            state.teardown_exact(item.parent)
+        else:
+            item.teardown()
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, pytest.exit.Exception)):
+            raise
+        # Defer intermediate fixture teardown failure to pytest's teardown phase
+        # so call-phase xfail matching cannot swallow it and mask strict XPASS.
+        setattr(item, "_rewind_teardown_exc", exc)
+        return False
     if (
         isinstance(item, pytest.Function)
         and isinstance(item.parent, pytest.Class)
@@ -1506,12 +1534,19 @@ def _reset_function_fixtures(item: pytest.Item) -> None:
         init_request()
     elif hasattr(item, "funcargs"):
         item.funcargs.clear()
-    if managed:
-        state.setup(item)
-    else:
-        item.setup()
+    try:
+        if managed:
+            state.setup(item)
+        else:
+            item.setup()
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, pytest.exit.Exception)):
+            raise
+        setattr(item, "_rewind_teardown_exc", exc)
+        return False
     if tmppath_result_key is not None and saved_tmppath is not None:
         item.stash.setdefault(tmppath_result_key, dict(saved_tmppath))
+    return True
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -1537,12 +1572,17 @@ def pytest_runtest_call(item: pytest.Item) -> Any:
         was_patched = is_patched()
         install_patches()
         try:
+            try:
+                delattr(item, "_rewind_teardown_exc")
+            except AttributeError:
+                pass
             base_seed = int(opts["seed"])
             num_seeds = max(1, int(opts["seeds"]))
             for offset in range(num_seeds):
                 seed = base_seed + offset
                 if offset:
-                    _reset_function_fixtures(item)
+                    if not _reset_function_fixtures(item):
+                        break
                 run = contextvars.copy_context().run
                 if store_opt:
                     run_key = getattr(item, "nodeid", None) or item.name

@@ -901,10 +901,9 @@ public class WaveAGJvmFixesTest {
                     "[engine:junit-jupiter]/[class:dev.rewind.WaveAGJvmFixesTest$J5TemplateTarget]/[test-template:paramCase(java.lang.String)]/[test-template-invocation:#2]");
             ExtensionContext ctxPlain = mockExtensionContext(
                     WaveAGJvmFixesTest.class,
-                    WaveAGJvmFixesTest.class.getDeclaredMethod(
-                            "scheduleCodecRejectsOverflowingLeb128FinalBytesAndAcceptsMaxValues", Path.class),
+                    WaveAGJvmFixesTest.class.getDeclaredMethod("saveState"),
                     "[engine:junit-jupiter]/[class:" + WaveAGJvmFixesTest.class.getName()
-                            + "]/[method:scheduleCodecRejectsOverflowingLeb128FinalBytesAndAcceptsMaxValues(java.nio.file.Path)]");
+                            + "]/[method:saveState()]");
 
             SessionConfig c1a = (SessionConfig) buildCfg.invoke(null, ctx1, 42L);
             SessionConfig c1b = (SessionConfig) buildCfg.invoke(null, ctx1, 42L);
@@ -918,8 +917,7 @@ public class WaveAGJvmFixesTest {
             String name1 = c1a.runDir.getFileName().toString();
             assertFalse(name1.contains("/") || name1.contains(":") || name1.contains("[") || name1.contains("#"),
                     "Slug must be filesystem-safe: " + name1);
-            assertTrue(cPlain.runDir.getFileName().toString().endsWith(
-                    "_scheduleCodecRejectsOverflowingLeb128FinalBytesAndAcceptsMaxValues_seed42"));
+            assertTrue(cPlain.runDir.getFileName().toString().endsWith("_saveState_seed42"));
         } finally {
             restoreProperty("rewind.active", prevActive);
             restoreProperty("rewind.storeDir", prevStoreDir);

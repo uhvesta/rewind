@@ -428,7 +428,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 if (addedIdx < workers.size() && workers.get(addedIdx) == t) {
                     workers.remove(addedIdx);
                 } else {
-                    workers.remove(t);
+                    RewindExecutor.removeWorkerByIdentity(workers, t);
                 }
             }
         }
@@ -597,7 +597,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 }
                 exitHb.recordJoin();
                 Thread currWorker = Thread.currentThread();
-                workers.remove(currWorker);
+                RewindExecutor.removeWorkerByIdentity(workers, currWorker);
                 if (currWorker instanceof RewindThread) {
                     ((RewindThread) currWorker).markExiting();
                 }

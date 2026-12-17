@@ -3150,7 +3150,9 @@ abstract class RewindPlugin @Inject constructor(
                     parameters.cacheFingerprintsFile.set(cacheFingerprintsFile)
                     parameters.cachePrevFingerprintsFile.set(cachePrevFingerprintsFile)
                     parameters.cacheExplainFile.set(cacheExplainFile)
-                    parameters.buildStartEpochMs.set(buildStartEpochMs)
+                    val configInvocationId = java.util.UUID.randomUUID().toString()
+                    RewindHermeticityAuditor.registerConfigInvocationStart(configInvocationId, buildStartEpochMs)
+                    parameters.configInvocationId.set(configInvocationId)
                 }
                 listenerRegistry.onTaskCompletion(serviceProvider)
                 if (traceTaskIo) {

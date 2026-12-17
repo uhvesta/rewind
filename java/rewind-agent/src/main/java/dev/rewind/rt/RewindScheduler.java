@@ -1676,7 +1676,7 @@ public final class RewindScheduler {
     }
 
     static final class WeakIdentityMap<K, V> {
-        private static final class WeakIdentityKey<K> extends WeakReference<K> {
+        static final class WeakIdentityKey<K> extends WeakReference<K> {
             final int hash;
 
             WeakIdentityKey(K referent, ReferenceQueue<K> queue) {
@@ -1764,11 +1764,71 @@ public final class RewindScheduler {
         }
     }
 
+    /**
+     * Concurrent identity-keyed set backed by weak identity keys so Thread/Object
+     * membership never invokes user hashCode()/equals() or retains dead instances.
+     */
+    static final class ConcurrentWeakIdentitySet<T> {
+        private final ReferenceQueue<T> queue = new ReferenceQueue<>();
+        private final ConcurrentHashMap<WeakIdentityMap.WeakIdentityKey<T>, Boolean> map =
+                new ConcurrentHashMap<>();
+
+        @SuppressWarnings("unchecked")
+        void expungeStale() {
+            WeakIdentityMap.WeakIdentityKey<T> ref;
+            while ((ref = (WeakIdentityMap.WeakIdentityKey<T>) queue.poll()) != null) {
+                map.remove(ref);
+            }
+        }
+
+        boolean add(T item) {
+            if (item == null) {
+                return false;
+            }
+            expungeStale();
+            return map.putIfAbsent(new WeakIdentityMap.WeakIdentityKey<>(item, queue), Boolean.TRUE) == null;
+        }
+
+        boolean contains(T item) {
+            if (item == null) {
+                return false;
+            }
+            return map.containsKey(new WeakIdentityMap.WeakIdentityKey<>(item, null));
+        }
+
+        boolean remove(T item) {
+            if (item == null) {
+                return false;
+            }
+            expungeStale();
+            return map.remove(new WeakIdentityMap.WeakIdentityKey<>(item, null)) != null;
+        }
+
+        boolean isEmpty() {
+            return map.isEmpty();
+        }
+
+        void removeIf(java.util.function.Predicate<? super T> filter) {
+            expungeStale();
+            map.keySet().removeIf(k -> {
+                T item = k.get();
+                return item == null || filter.test(item);
+            });
+        }
+
+        void clear() {
+            map.clear();
+            while (queue.poll() != null) {
+                // drain stale keys
+            }
+        }
+    }
+
     private final IdentityHashMap<Thread, ThreadState> threadMap = new IdentityHashMap<>();
     private final WeakIdentityMap<Thread, ThreadState> exitedThreadMap = new WeakIdentityMap<>();
     private volatile int pendingSchedulerInterruptCount = 0;
-    private final Set<Thread> pendingSchedulerInterruptThreads =
-            Collections.newSetFromMap(new ConcurrentHashMap<Thread, Boolean>());
+    private final ConcurrentWeakIdentitySet<Thread> pendingSchedulerInterruptThreads =
+            new ConcurrentWeakIdentitySet<>();
     private final TreeMap<Integer, ThreadState> threadsById = new TreeMap<>();
     private final TreeMap<Integer, ThreadState> liveThreadsById = new TreeMap<>();
     private final WeakIdentityMap<Object, VirtualMonitor> monitors = new WeakIdentityMap<>();
@@ -1806,6 +1866,17 @@ public final class RewindScheduler {
                     return size() > MAX_RACE_FIELD_ENTRIES;
                 }
             };
+
+    private final AtomicInteger nextDefaultThreadSerial = new AtomicInteger(0);
+    private final AtomicInteger nextDefaultTimerSerial = new AtomicInteger(0);
+
+    int nextDefaultThreadSerial() {
+        return nextDefaultThreadSerial.getAndIncrement();
+    }
+
+    int nextDefaultTimerSerial() {
+        return nextDefaultTimerSerial.getAndIncrement();
+    }
 
     private static final AtomicLong NEXT_SESSION_EPOCH = new AtomicLong(1L);
     private final long sessionEpoch = NEXT_SESSION_EPOCH.getAndIncrement();
@@ -8552,9 +8623,9 @@ public final class RewindScheduler {
 
     // F-RTSOUND-19: threads that entered endSession of an aborted session. Once the session is finished, virtual
     // holds left by them or by exited threads are abandoned (nothing can release or replay them) and dropped.
-    private final Set<Thread> detachedHoldEnders = ConcurrentHashMap.newKeySet();
+    private final ConcurrentWeakIdentitySet<Thread> detachedHoldEnders = new ConcurrentWeakIdentitySet<>();
     private volatile boolean abortedBeforeEnd = false;
-    private final Set<Object> detachedWaitWarned = ConcurrentHashMap.newKeySet();
+    private final ConcurrentWeakIdentitySet<Object> detachedWaitWarned = new ConcurrentWeakIdentitySet<>();
 
     /** First thing in {@link #endSession}: remembers the threads that end an aborted session. */
     private void noteDetachedLockEnder() {
@@ -9897,6 +9968,15 @@ public final class RewindScheduler {
         schedLock.lock();
         try {
             return virtualTimeNs;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    long peekVirtualNanoTime() {
+        schedLock.lock();
+        try {
+            return satAdd(1_000_000_000L, satAdd(virtualTimeNs, nanoReadOffset));
         } finally {
             schedLock.unlock();
         }
@@ -11800,6 +11880,24 @@ public final class RewindScheduler {
         schedLock.lock();
         try {
             return userRng.nextLongRange(origin, bound);
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void nextUserBytes(byte[] bytes) {
+        if (bytes == null) {
+            throw new NullPointerException();
+        }
+        schedLock.lock();
+        try {
+            for (int i = 0; i < bytes.length; ) {
+                long rnd = userRng.nextU64();
+                for (int n = Math.min(bytes.length - i, 8); n > 0; n--) {
+                    bytes[i++] = (byte) rnd;
+                    rnd >>= 8;
+                }
+            }
         } finally {
             schedLock.unlock();
         }
@@ -15468,8 +15566,7 @@ public final class RewindScheduler {
     private static volatile boolean runnerOwnedProcess = false;
     private volatile int abortSupervisorPhase = 0;
     /** F-RTSOUND-17 (R2): threads whose interrupt flag the supervisor set (they had none of their own). */
-    private final Set<Thread> abortInterruptedThreads =
-            Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<Thread, Boolean>());
+    private final ConcurrentWeakIdentitySet<Thread> abortInterruptedThreads = new ConcurrentWeakIdentitySet<>();
     private volatile Thread abortFinalizerThread = null;
     private volatile SessionResult abortFinalizedResult = null;
     private final java.util.concurrent.CountDownLatch abortFinalizedLatch = new java.util.concurrent.CountDownLatch(1);

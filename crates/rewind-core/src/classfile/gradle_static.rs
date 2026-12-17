@@ -144,7 +144,8 @@ struct ClassPropertyMeta {
 struct VisitState {
     class_idx: usize,
     method_idx: usize,
-    tracked_param_mask: u64,
+    tracked_input_param_mask: u64,
+    tracked_output_param_mask: u64,
     from_task_action: bool,
 }
 
@@ -184,10 +185,11 @@ fn dir_contains_gradle_bytecode(classes_dir: &Path) -> bool {
     let Ok((files, _)) = collect_directory_files_with_symlinks(classes_dir) else {
         return false;
     };
-    for (rel, path) in files {
-        if dir_class_internal_name(&rel).is_none() {
+    for entry in files {
+        if dir_class_internal_name(&entry.rel_display).is_none() {
             continue;
         }
+        let path = entry.full_path;
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             if stem.starts_with("Build_gradle") {
                 return true;
@@ -214,7 +216,7 @@ fn dir_has_class_files(dir: &Path) -> bool {
     };
     files
         .iter()
-        .any(|(rel, _)| dir_class_internal_name(rel).is_some())
+        .any(|entry| dir_class_internal_name(&entry.rel_display).is_some())
 }
 
 fn is_gradle_language_dir(name: &str) -> bool {
@@ -897,7 +899,8 @@ const MAX_BLOCK_VISITS: usize = 16;
 
 struct DeferredLambda {
     state: VisitState,
-    sam_tracked_mask: u64,
+    sam_tracked_input_mask: u64,
+    sam_tracked_output_mask: u64,
 }
 
 fn join_block_state(
@@ -1125,12 +1128,15 @@ fn resolve_call_targets(
     name: &str,
     descriptor: &str,
     is_virtual_or_iface: bool,
+    allow_interface_defaults: bool,
     class_index: &HashMap<&str, usize>,
     classes: &[&ClassView<'_>],
     subclasses: &HashMap<&str, Vec<usize>>,
 ) -> Vec<(usize, usize)> {
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
+    let mut super_chain: Vec<usize> = Vec::new();
+    let mut found_in_super = false;
 
     // 1. Walk up super_class chain from `owner` to locate concrete implementation.
     let mut curr = Some(owner);
@@ -1141,6 +1147,7 @@ fn resolve_call_targets(
         }
         hops += 1;
         if let Some(&c_idx) = class_index.get(cls_name) {
+            super_chain.push(c_idx);
             if let Some(m_idx) = classes[c_idx]
                 .methods
                 .iter()
@@ -1149,11 +1156,85 @@ fn resolve_call_targets(
                 if seen.insert((c_idx, m_idx)) {
                     targets.push((c_idx, m_idx));
                 }
+                found_in_super = true;
                 break;
             }
             curr = classes[c_idx].super_class.as_deref();
         } else {
             break;
+        }
+    }
+
+    // 1b. If no concrete method was found in `owner` or its superclasses, search implemented
+    //     interfaces (and their superinterfaces transitively) for maximally-specific default methods.
+    if !found_in_super && allow_interface_defaults {
+        let mut iface_queue: VecDeque<&str> = VecDeque::new();
+        let mut visited_ifaces: HashSet<&str> = HashSet::new();
+        for &c_idx in &super_chain {
+            for iface in &classes[c_idx].interfaces {
+                iface_queue.push_back(iface.as_ref());
+            }
+        }
+        let mut iface_matches: Vec<(usize, usize)> = Vec::new();
+        let mut iface_hops = 0usize;
+        while let Some(iface_name) = iface_queue.pop_front() {
+            if iface_hops > 128 {
+                break;
+            }
+            iface_hops += 1;
+            if !visited_ifaces.insert(iface_name) {
+                continue;
+            }
+            if let Some(&i_idx) = class_index.get(iface_name) {
+                if let Some(m_idx) = classes[i_idx].methods.iter().position(|m| {
+                    m.name == name
+                        && m.descriptor == descriptor
+                        && m.code.is_some()
+                        && (m.access_flags & ACC_STATIC) == 0
+                }) {
+                    iface_matches.push((i_idx, m_idx));
+                    continue;
+                }
+                for parent_iface in &classes[i_idx].interfaces {
+                    iface_queue.push_back(parent_iface.as_ref());
+                }
+            }
+        }
+
+        if iface_matches.len() > 1 {
+            let is_ancestor_of = |ancestor: usize, start: usize| -> bool {
+                let mut q = VecDeque::new();
+                let mut vis = HashSet::new();
+                for p in &classes[start].interfaces {
+                    q.push_back(p.as_ref());
+                }
+                while let Some(iface_n) = q.pop_front() {
+                    if !vis.insert(iface_n) {
+                        continue;
+                    }
+                    if let Some(&idx) = class_index.get(iface_n) {
+                        if idx == ancestor {
+                            return true;
+                        }
+                        for p in &classes[idx].interfaces {
+                            q.push_back(p.as_ref());
+                        }
+                    }
+                }
+                false
+            };
+            let matched_classes: Vec<usize> = iface_matches.iter().map(|&(c, _)| c).collect();
+            iface_matches.retain(|&(c_idx, _)| {
+                !matched_classes
+                    .iter()
+                    .any(|&other| other != c_idx && is_ancestor_of(c_idx, other))
+            });
+        }
+
+        for (i_idx, m_idx) in iface_matches {
+            if seen.insert((i_idx, m_idx)) {
+                targets.push((i_idx, m_idx));
+            }
         }
     }
 
@@ -1197,10 +1278,7 @@ fn check_flagged_api_call(
     classes: &[&ClassView<'_>],
 ) -> Option<(GradleStaticFindingKind, &'static str, String, String)> {
     let first_arg_is_tracked_file = *first_arg_val == StackVal::TrackedInputFile;
-    let first_arg_is_tracked_io = matches!(
-        first_arg_val,
-        StackVal::TrackedInputFile | StackVal::TrackedOutputFile
-    );
+    let first_arg_is_tracked_output = *first_arg_val == StackVal::TrackedOutputFile;
     let receiver_is_tracked_file = *receiver_val == StackVal::TrackedInputFile;
 
     if owner.starts_with("kotlin/io/FilesKt") {
@@ -1235,7 +1313,7 @@ fn check_flagged_api_call(
             base_name,
             "writeText" | "writeBytes" | "appendText" | "appendBytes"
         ) {
-            if first_arg_is_tracked_io {
+            if first_arg_is_tracked_output {
                 return None;
             }
             return Some((
@@ -1473,7 +1551,7 @@ fn check_groovy_indy_sink(
             }
         }
         "writeText" | "writeBytes" | "appendText" | "appendBytes" => {
-            if any_arg_tracked_input || any_arg_tracked_output {
+            if any_arg_tracked_output {
                 None
             } else {
                 Some((
@@ -2132,8 +2210,13 @@ fn analyze_method(
     let init_locals_len = (local_base + param_slots).max(usize::from(code.max_locals));
     let mut init_locals: Vec<StackVal> = vec![StackVal::Other; init_locals_len];
     for (arg_idx, &offset) in arg_offsets.iter().enumerate() {
-        if arg_idx < 64 && (state.tracked_param_mask & (1u64 << arg_idx)) != 0 {
-            set_local(&mut init_locals, local_base + offset, StackVal::TrackedInputFile, 1);
+        if arg_idx < 64 {
+            let bit = 1u64 << arg_idx;
+            if (state.tracked_input_param_mask & bit) != 0 {
+                set_local(&mut init_locals, local_base + offset, StackVal::TrackedInputFile, 1);
+            } else if (state.tracked_output_param_mask & bit) != 0 {
+                set_local(&mut init_locals, local_base + offset, StackVal::TrackedOutputFile, 1);
+            }
         }
     }
 
@@ -2793,7 +2876,8 @@ fn analyze_method(
                                                 VisitState {
                                                     class_idx: target_c_idx,
                                                     method_idx: exec_m_idx,
-                                                    tracked_param_mask: 0,
+                                                    tracked_input_param_mask: 0,
+                                                    tracked_output_param_mask: 0,
                                                     from_task_action: state.from_task_action,
                                                 },
                                             );
@@ -2818,7 +2902,8 @@ fn analyze_method(
                                                     VisitState {
                                                         class_idx: t_c_idx,
                                                         method_idx: t_m_idx,
-                                                        tracked_param_mask: 0,
+                                                        tracked_input_param_mask: 0,
+                                                        tracked_output_param_mask: 0,
                                                         from_task_action: true,
                                                     },
                                                 );
@@ -2834,9 +2919,11 @@ fn analyze_method(
                                 }
                             }
 
-                            // Propagate TrackedInputFile into Stream lambda arguments (or flag untracked ExternalLambda)
+                            // Propagate TrackedInputFile / TrackedOutputFile into Stream lambda arguments (or flag untracked ExternalLambda)
                             if is_tracked_stream_lambda_consumer(owner, name) {
-                                let stream_tracked = receiver == StackVal::TrackedInputFile;
+                                let stream_tracked_input = receiver == StackVal::TrackedInputFile;
+                                let stream_tracked_output = receiver == StackVal::TrackedOutputFile;
+                                let stream_tracked = stream_tracked_input || stream_tracked_output;
                                 for arg in arg_slice {
                                     match arg {
                                         StackVal::Lambda {
@@ -2850,7 +2937,12 @@ fn analyze_method(
                                                     ..(*sam_arg_start + *sam_arg_count)
                                                 {
                                                     if i < 64 {
-                                                        deferred.sam_tracked_mask |= 1u64 << i;
+                                                        if stream_tracked_input {
+                                                            deferred.sam_tracked_input_mask |= 1u64 << i;
+                                                        }
+                                                        if stream_tracked_output {
+                                                            deferred.sam_tracked_output_mask |= 1u64 << i;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3031,20 +3123,30 @@ fn analyze_method(
                             }
 
                             // Enqueue callee(s) for interprocedural reachability
-                            let mut tracked_mask = 0u64;
+                            let mut tracked_input_mask = 0u64;
+                            let mut tracked_output_mask = 0u64;
                             for (arg_idx, &off) in arg_offsets.iter().enumerate() {
-                                if arg_idx < 64
-                                    && arg_slice.get(off) == Some(&StackVal::TrackedInputFile)
-                                {
-                                    tracked_mask |= 1u64 << arg_idx;
+                                if arg_idx < 64 {
+                                    match arg_slice.get(off) {
+                                        Some(StackVal::TrackedInputFile) => {
+                                            tracked_input_mask |= 1u64 << arg_idx;
+                                        }
+                                        Some(StackVal::TrackedOutputFile) => {
+                                            tracked_output_mask |= 1u64 << arg_idx;
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                             let is_virtual = matches!(op, 0xB6 | 0xB9);
+                            let allow_iface_defaults =
+                                op != 0xB8 && name != "<init>" && name != "<clinit>";
                             let targets = resolve_call_targets(
                                 owner,
                                 name,
                                 desc,
                                 is_virtual,
+                                allow_iface_defaults,
                                 class_index,
                                 classes,
                                 subclasses,
@@ -3094,7 +3196,8 @@ fn analyze_method(
                                     VisitState {
                                         class_idx: t_c_idx,
                                         method_idx: t_m_idx,
-                                        tracked_param_mask: tracked_mask,
+                                        tracked_input_param_mask: tracked_input_mask,
+                                        tracked_output_param_mask: tracked_output_mask,
                                         from_task_action: state.from_task_action,
                                     },
                                 );
@@ -3126,12 +3229,19 @@ fn analyze_method(
                             let (param_slots, arg_offsets, ret_slots) =
                                 parse_method_descriptor(indy.descriptor.as_ref());
                             let popped = pop_slots(&mut stack, param_slots);
-                            let mut tracked_mask = 0u64;
+                            let mut tracked_input_mask = 0u64;
+                            let mut tracked_output_mask = 0u64;
                             for (arg_idx, &off) in arg_offsets.iter().enumerate() {
-                                if arg_idx < 64
-                                    && popped.get(off) == Some(&StackVal::TrackedInputFile)
-                                {
-                                    tracked_mask |= 1u64 << arg_idx;
+                                if arg_idx < 64 {
+                                    match popped.get(off) {
+                                        Some(StackVal::TrackedInputFile) => {
+                                            tracked_input_mask |= 1u64 << arg_idx;
+                                        }
+                                        Some(StackVal::TrackedOutputFile) => {
+                                            tracked_output_mask |= 1u64 << arg_idx;
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
 
@@ -3202,11 +3312,17 @@ fn analyze_method(
                                             matches!(target.impl_ref_kind, 5 | 7 | 9);
                                         let is_callee_static =
                                             (callee.access_flags & ACC_STATIC) != 0;
-                                        let effective_mask =
+                                        let effective_input_mask =
                                             if is_instance_handle && !is_callee_static {
-                                                tracked_mask >> 1
+                                                tracked_input_mask >> 1
                                             } else {
-                                                tracked_mask
+                                                tracked_input_mask
+                                            };
+                                        let effective_output_mask =
+                                            if is_instance_handle && !is_callee_static {
+                                                tracked_output_mask >> 1
+                                            } else {
+                                                tracked_output_mask
                                             };
                                         let captured_count =
                                             if is_instance_handle && !is_callee_static {
@@ -3223,16 +3339,21 @@ fn analyze_method(
                                         deferred_lambdas
                                             .entry(inst.bci)
                                             .and_modify(|existing| {
-                                                existing.state.tracked_param_mask &= effective_mask;
+                                                existing.state.tracked_input_param_mask &=
+                                                    effective_input_mask;
+                                                existing.state.tracked_output_param_mask &=
+                                                    effective_output_mask;
                                             })
                                             .or_insert(DeferredLambda {
                                                 state: VisitState {
                                                     class_idx: t_c_idx,
                                                     method_idx: t_m_idx,
-                                                    tracked_param_mask: effective_mask,
+                                                    tracked_input_param_mask: effective_input_mask,
+                                                    tracked_output_param_mask: effective_output_mask,
                                                     from_task_action: state.from_task_action,
                                                 },
-                                                sam_tracked_mask: 0,
+                                                sam_tracked_input_mask: 0,
+                                                sam_tracked_output_mask: 0,
                                             });
                                         pushed = StackVal::Lambda {
                                             bci: inst.bci,
@@ -3306,7 +3427,8 @@ fn analyze_method(
                                         VisitState {
                                             class_idx: t_c_idx,
                                             method_idx: t_m_idx,
-                                            tracked_param_mask: 0,
+                                            tracked_input_param_mask: 0,
+                                            tracked_output_param_mask: 0,
                                             from_task_action: state.from_task_action,
                                         },
                                     );
@@ -3375,7 +3497,8 @@ fn analyze_method(
 
     for deferred in deferred_lambdas.into_values() {
         let mut vs = deferred.state;
-        vs.tracked_param_mask |= deferred.sam_tracked_mask;
+        vs.tracked_input_param_mask |= deferred.sam_tracked_input_mask;
+        vs.tracked_output_param_mask |= deferred.sam_tracked_output_mask;
         push_callee(&mut enqueued_callees, queue, vs);
     }
 }
@@ -3446,7 +3569,8 @@ pub fn audit_gradle_classes_with_summary(
         queue.push_back(VisitState {
             class_idx: entry.class_idx,
             method_idx: entry.method_idx,
-            tracked_param_mask: 0,
+            tracked_input_param_mask: 0,
+            tracked_output_param_mask: 0,
             from_task_action: entry.is_task_action,
         });
 
@@ -5146,5 +5270,308 @@ mod tests {
             discovered_with_lower.contains(&bl_libs.join("conventions.jar")),
             "{discovered_with_lower:?}"
         );
+    }
+
+    #[test]
+    fn ah_stat_07_write_detectors_require_tracked_output_and_report_writes_to_tracked_input() {
+        let mut b = SyntheticClassBuilder::new("com/acme/WriteTask", "org/gradle/api/DefaultTask");
+        let in_field = b.fieldref("com/acme/WriteTask", "inputFile", "Ljava/io/File;");
+        let out_field = b.fieldref("com/acme/WriteTask", "outputFile", "Ljava/io/File;");
+        let kt_write_ref = b.methodref(
+            "kotlin/io/FilesKt",
+            "writeText",
+            "(Ljava/io/File;Ljava/lang/String;)V",
+        );
+        let indy_bsm_ref = b.methodref(
+            "org/codehaus/groovy/vmplugin/v8/IndyInterface",
+            "bootstrap",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        );
+        let indy_bsm_mh = b.method_handle(6, indy_bsm_ref);
+        let bsm_idx = b.bootstrap_method(indy_bsm_mh, vec![]);
+        let groovy_write_indy = b.invoke_dynamic(
+            bsm_idx,
+            "writeText",
+            "(Ljava/io/File;Ljava/lang/String;)V",
+        );
+
+        b = b
+            .add_field(
+                0x0001,
+                "inputFile",
+                "Ljava/io/File;",
+                &["Lorg/gradle/api/tasks/InputFile;"],
+            )
+            .add_field(
+                0x0001,
+                "outputFile",
+                "Ljava/io/File;",
+                &["Lorg/gradle/api/tasks/OutputFile;"],
+            );
+
+        // 1. Kotlin write to @OutputFile + Groovy write to @OutputFile -> clean (0 findings).
+        let mut ok_code = vec![0x2A]; // ALOAD_0
+        emit_u16_op(&mut ok_code, 0xB4, out_field);
+        ok_code.push(0x01); // ACONST_NULL
+        emit_u16_op(&mut ok_code, 0xB8, kt_write_ref);
+        ok_code.push(0x2A); // ALOAD_0
+        emit_u16_op(&mut ok_code, 0xB4, out_field);
+        ok_code.push(0x01); // ACONST_NULL
+        emit_u16_op(&mut ok_code, 0xBA, groovy_write_indy);
+        ok_code.extend_from_slice(&[0x00, 0x00]);
+        ok_code.push(0xB1);
+
+        // 2. Kotlin write to @InputFile + Groovy write to @InputFile -> both flagged.
+        let mut bad_code = vec![0x2A]; // ALOAD_0
+        emit_u16_op(&mut bad_code, 0xB4, in_field);
+        bad_code.push(0x01); // ACONST_NULL
+        emit_u16_op(&mut bad_code, 0xB8, kt_write_ref);
+        bad_code.push(0x2A); // ALOAD_0
+        emit_u16_op(&mut bad_code, 0xB4, in_field);
+        bad_code.push(0x01); // ACONST_NULL
+        emit_u16_op(&mut bad_code, 0xBA, groovy_write_indy);
+        bad_code.extend_from_slice(&[0x00, 0x00]);
+        bad_code.push(0xB1);
+
+        b = b
+            .add_method(
+                0x0001,
+                "writeOk",
+                "()V",
+                &[TASK_ACTION_DESC],
+                4,
+                1,
+                Some(ok_code),
+                &[],
+            )
+            .add_method(
+                0x0001,
+                "writeBad",
+                "()V",
+                &[TASK_ACTION_DESC],
+                4,
+                1,
+                Some(bad_code),
+                &[],
+            );
+
+        let bytes = b.build();
+        let classes = vec![parse_class(&bytes).expect("parse WriteTask")];
+        let report = audit_gradle_classes(&classes, &["buildSrc".to_string()]).expect("audit");
+
+        let ok_findings: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.task_entry_point == "com.acme.WriteTask.writeOk")
+            .collect();
+        assert!(ok_findings.is_empty(), "writes to @OutputFile must be allowed: {ok_findings:?}");
+
+        let bad_findings: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.task_entry_point == "com.acme.WriteTask.writeBad")
+            .collect();
+        assert_eq!(bad_findings.len(), 2, "writes to @InputFile must be flagged: {bad_findings:?}");
+        assert!(bad_findings.iter().any(|f| f.target_api_or_property == "kotlin.io.FilesKt.writeText"));
+        assert!(bad_findings.iter().any(|f| f.target_api_or_property == "groovy.IndyInterface.writeText"));
+    }
+
+    #[test]
+    fn ah_stat_08_interprocedural_helper_and_lambda_preserve_tracked_output_file() {
+        let mut b = SyntheticClassBuilder::new("com/acme/HelperWriteTask", "org/gradle/api/DefaultTask");
+        let in_field = b.fieldref("com/acme/HelperWriteTask", "inputFile", "Ljava/io/File;");
+        let out_field = b.fieldref("com/acme/HelperWriteTask", "outputFile", "Ljava/io/File;");
+        let helper_ref = b.methodref("com/acme/HelperWriteTask", "writeHelper", "(Ljava/io/File;)V");
+        let kt_write_ref = b.methodref(
+            "kotlin/io/FilesKt",
+            "writeText",
+            "(Ljava/io/File;Ljava/lang/String;)V",
+        );
+
+        let lambda_bsm_ref = b.methodref(
+            "java/lang/invoke/LambdaMetafactory",
+            "metafactory",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        );
+        let lambda_bsm_mh = b.method_handle(6, lambda_bsm_ref);
+        let sam_mt = b.method_type("()V");
+        let impl_ref = b.methodref("com/acme/HelperWriteTask", "lambdaWrite", "(Ljava/io/File;)V");
+        let impl_mh = b.method_handle(6, impl_ref);
+        let instantiated_mt = b.method_type("()V");
+        let lam_bsm = b.bootstrap_method(lambda_bsm_mh, vec![sam_mt, impl_mh, instantiated_mt]);
+        let make_runnable = b.invoke_dynamic(lam_bsm, "run", "(Ljava/io/File;)Ljava/lang/Runnable;");
+        let run_iface = b.iface_methodref("java/lang/Runnable", "run", "()V");
+
+        b = b
+            .add_field(
+                0x0001,
+                "inputFile",
+                "Ljava/io/File;",
+                &["Lorg/gradle/api/tasks/InputFile;"],
+            )
+            .add_field(
+                0x0001,
+                "outputFile",
+                "Ljava/io/File;",
+                &["Lorg/gradle/api/tasks/OutputFile;"],
+            );
+
+        // writeHelper(File f): FilesKt.writeText(f, null)
+        let mut helper_code = vec![0x2B, 0x01]; // ALOAD_1, ACONST_NULL
+        emit_u16_op(&mut helper_code, 0xB8, kt_write_ref);
+        helper_code.push(0xB1);
+
+        // static lambdaWrite(File f): FilesKt.writeText(f, null)
+        let mut lam_code = vec![0x2A, 0x01]; // ALOAD_0, ACONST_NULL
+        emit_u16_op(&mut lam_code, 0xB8, kt_write_ref);
+        lam_code.push(0xB1);
+
+        // runClean(): calls writeHelper(outputFile) and lambda capturing outputFile -> 0 findings
+        let mut run_clean = vec![0x2A, 0x2A]; // ALOAD_0, ALOAD_0
+        emit_u16_op(&mut run_clean, 0xB4, out_field);
+        emit_u16_op(&mut run_clean, 0xB6, helper_ref);
+        run_clean.push(0x2A); // ALOAD_0
+        emit_u16_op(&mut run_clean, 0xB4, out_field);
+        emit_u16_op(&mut run_clean, 0xBA, make_runnable);
+        run_clean.extend_from_slice(&[0x00, 0x00]);
+        emit_u16_op(&mut run_clean, 0xB9, run_iface);
+        run_clean.extend_from_slice(&[0x01, 0x00]);
+        run_clean.push(0xB1);
+
+        // runBad(): calls writeHelper(inputFile) -> 1 finding
+        let mut run_bad = vec![0x2A, 0x2A]; // ALOAD_0, ALOAD_0
+        emit_u16_op(&mut run_bad, 0xB4, in_field);
+        emit_u16_op(&mut run_bad, 0xB6, helper_ref);
+        run_bad.push(0xB1);
+
+        b = b
+            .add_method(0x0002, "writeHelper", "(Ljava/io/File;)V", &[], 2, 2, Some(helper_code), &[])
+            .add_method(0x000A, "lambdaWrite", "(Ljava/io/File;)V", &[], 2, 1, Some(lam_code), &[])
+            .add_method(0x0001, "runClean", "()V", &[TASK_ACTION_DESC], 4, 1, Some(run_clean), &[])
+            .add_method(0x0001, "runBad", "()V", &[TASK_ACTION_DESC], 4, 1, Some(run_bad), &[]);
+
+        let bytes = b.build();
+        let classes = vec![parse_class(&bytes).expect("parse HelperWriteTask")];
+        let report = audit_gradle_classes(&classes, &["buildSrc".to_string()]).expect("audit");
+
+        let clean_findings: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.task_entry_point == "com.acme.HelperWriteTask.runClean")
+            .collect();
+        assert!(
+            clean_findings.is_empty(),
+            "TrackedOutputFile must propagate through helper and lambda without false findings: {clean_findings:?}"
+        );
+
+        let bad_findings: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.task_entry_point == "com.acme.HelperWriteTask.runBad")
+            .collect();
+        assert_eq!(bad_findings.len(), 1, "TrackedInputFile helper write must be flagged: {bad_findings:?}");
+    }
+
+    #[test]
+    fn ah_stat_09_resolves_transitive_interface_default_methods() {
+        // BaseIface has default badDefault() calling System.getenv(null)
+        let mut base_iface = SyntheticClassBuilder::new("com/acme/BaseIface", "java/lang/Object");
+        let getenv_ref = base_iface.methodref(
+            "java/lang/System",
+            "getenv",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+        );
+        let mut bad_default_code = vec![0x01]; // ACONST_NULL
+        emit_u16_op(&mut bad_default_code, 0xB8, getenv_ref);
+        bad_default_code.push(0x57); // POP
+        bad_default_code.push(0xB1); // RETURN
+        base_iface = base_iface.add_method(
+            0x0001,
+            "badDefault",
+            "()V",
+            &[],
+            1,
+            1,
+            Some(bad_default_code),
+            &[],
+        );
+
+        // SubIface extends BaseIface and adds a clean override for `overriddenDefault`,
+        // while inheriting `badDefault` transitively from BaseIface.
+        let mut sub_iface = SyntheticClassBuilder::new("com/acme/SubIface", "java/lang/Object")
+            .interface("com/acme/BaseIface");
+        sub_iface = sub_iface.add_method(
+            0x0001,
+            "overriddenDefault",
+            "()V",
+            &[],
+            1,
+            1,
+            Some(vec![0xB1]),
+            &[],
+        );
+
+        // BaseIface also defines a bad `overriddenDefault` that MUST be shadowed by SubIface.
+        let mut shadowed_code = vec![0x01];
+        emit_u16_op(&mut shadowed_code, 0xB8, getenv_ref);
+        shadowed_code.push(0x57);
+        shadowed_code.push(0xB1);
+        base_iface = base_iface.add_method(
+            0x0001,
+            "overriddenDefault",
+            "()V",
+            &[],
+            1,
+            1,
+            Some(shadowed_code),
+            &[],
+        );
+
+        // Task implements SubIface (and lists BaseIface too for diamond shadowing check) and
+        // invokes both `badDefault()` and `overriddenDefault()`.
+        let mut task = SyntheticClassBuilder::new("com/acme/IfaceTask", "org/gradle/api/DefaultTask")
+            .interface("com/acme/SubIface")
+            .interface("com/acme/BaseIface");
+        let call_bad = task.methodref("com/acme/IfaceTask", "badDefault", "()V");
+        let call_overridden = task.methodref("com/acme/IfaceTask", "overriddenDefault", "()V");
+        let mut act_code = vec![0x2A]; // ALOAD_0
+        emit_u16_op(&mut act_code, 0xB6, call_bad);
+        act_code.push(0x2A); // ALOAD_0
+        emit_u16_op(&mut act_code, 0xB6, call_overridden);
+        act_code.push(0xB1);
+        task = task.add_method(
+            0x0001,
+            "act",
+            "()V",
+            &[TASK_ACTION_DESC],
+            2,
+            1,
+            Some(act_code),
+            &[],
+        );
+
+        let base_bytes = base_iface.build();
+        let sub_bytes = sub_iface.build();
+        let task_bytes = task.build();
+        let classes = vec![
+            parse_class(&base_bytes).expect("parse BaseIface"),
+            parse_class(&sub_bytes).expect("parse SubIface"),
+            parse_class(&task_bytes).expect("parse IfaceTask"),
+        ];
+        let origins = vec![
+            "buildSrc".to_string(),
+            "buildSrc".to_string(),
+            "buildSrc".to_string(),
+        ];
+        let report = audit_gradle_classes(&classes, &origins).expect("audit");
+
+        assert_eq!(
+            report.findings.len(),
+            1,
+            "expected exactly 1 finding from inherited BaseIface.badDefault (and none from shadowed BaseIface.overriddenDefault), got {:?}",
+            report.findings
+        );
+        assert_eq!(report.findings[0].kind, GradleStaticFindingKind::UncapturedEnvVar);
+        assert_eq!(report.findings[0].method_name, "badDefault");
     }
 }

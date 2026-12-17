@@ -8524,13 +8524,22 @@ class RewindScheduler:
     def _merge_actor_vc_snapshot_locked(
         self,
         caller: ManagedThread,
-        snap: tuple[list[int], dict[tuple[int, int], int]] | None,
+        snap: (
+            tuple[list[int], dict[tuple[int, int], int]]
+            | tuple[int, list[int], dict[tuple[int, int], int]]
+            | None
+        ),
         *,
         task_num_override: int | None = None,
     ) -> None:
         if not snap:
             return
-        t_vc, a_vc = snap
+        if len(snap) == 3:
+            snap_gen, t_vc, a_vc = snap
+            if snap_gen != self._session_gen:
+                return
+        else:
+            t_vc, a_vc = snap
         if t_vc:
             self._merge_vc(caller.vc, t_vc)
         task_num = (
@@ -8551,7 +8560,7 @@ class RewindScheduler:
 
     def hb_snapshot_put(
         self,
-    ) -> tuple[list[int], dict[tuple[int, int], int]] | None:
+    ) -> tuple[int, list[int], dict[tuple[int, int], int]] | None:
         if (
             (not self.detect_races and not self.detect_check_then_act)
             or self._in_turbo_prefix
@@ -8564,7 +8573,8 @@ class RewindScheduler:
             caller = self.get_managed_thread()
             if caller is None:
                 return None
-            return self._snapshot_current_actor_vc_locked(caller)
+            t_vc, a_vc = self._snapshot_current_actor_vc_locked(caller)
+            return (self._session_gen, t_vc, a_vc)
 
     def hb_merge_get(self, snap: Any) -> None:
         if (
@@ -8600,7 +8610,8 @@ class RewindScheduler:
                 caller = self.get_managed_thread()
                 if caller is None:
                     return
-                snap = self._snapshot_current_actor_vc_locked(caller)
+                t_vc, a_vc = self._snapshot_current_actor_vc_locked(caller)
+                snap = (self._session_gen, t_vc, a_vc)
             fut_id = id(fut)
             self._asyncio_future_done_vcs[fut_id] = snap
             try:
@@ -10863,6 +10874,8 @@ class RewindScheduler:
                         w.timed_out = False
                 act = bst.action
                 if act is not None:
+                    if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
+                        self._merge_vc(caller.vc, bst.gen_vc)
                     bst.releasing = True
                     self._sched_lock.release()
                     try:
@@ -10888,6 +10901,7 @@ class RewindScheduler:
                     bst.count = 0
                     bst.generation += 1
                     if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
+                        self._merge_vc(bst.gen_vc, caller.vc)
                         snap_vc = list(bst.gen_vc)
                         bst.last_vc = snap_vc
                         bst.gen_vc.clear()

@@ -140,12 +140,13 @@ class RawCondition(orig_Condition):  # type: ignore[misc]
 class RawEvent:
     """Unpatched OS-level Event using only _thread.allocate_lock and Condition(Lock())."""
 
-    __slots__ = ("_lock", "_cond", "_flag")
+    __slots__ = ("_lock", "_cond", "_flag", "_set_gen")
 
     def __init__(self) -> None:
         self._lock = orig_Lock()
         self._cond = RawCondition(self._lock)
         self._flag = False
+        self._set_gen = 0
 
     def is_set(self) -> bool:
         return self._flag
@@ -155,6 +156,7 @@ class RawEvent:
         try:
             with self._cond:
                 self._flag = True
+                self._set_gen += 1
                 self._cond.notify_all()
         finally:
             _bb_restore(token)
@@ -173,17 +175,20 @@ class RawEvent:
             with self._cond:
                 if self._flag:
                     return True
+                if timeout is not None and timeout <= 0:
+                    return False
+                entry_gen = self._set_gen
                 if timeout is None:
-                    while not self._flag:
+                    while not self._flag and self._set_gen == entry_gen:
                         self._cond.wait()
                     return True
                 deadline = orig_monotonic() + timeout
-                while not self._flag:
+                while not self._flag and self._set_gen == entry_gen:
                     rem = deadline - orig_monotonic()
                     if rem <= 0:
-                        return self._flag
+                        return bool(self._flag or self._set_gen != entry_gen)
                     self._cond.wait(rem)
-                return self._flag
+                return True
         finally:
             _bb_restore(token)
 
@@ -409,6 +414,7 @@ orig_socket_bind = _socket.socket.bind
 orig_socket_connect = _socket.socket.connect
 orig_socket_connect_ex = _socket.socket.connect_ex
 orig_socket_accept = _socket.socket.accept
+orig_socket_socketpair = getattr(_socket, "socketpair", None)
 orig_socket_recv = _socket.socket.recv
 orig_socket_recv_into = _socket.socket.recv_into
 orig_create_connection = _socket.create_connection
